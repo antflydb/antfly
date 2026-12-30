@@ -23,7 +23,9 @@
 //! tokens and the first pass's raw scores, so another runtime's scores for
 //! the same pairs can be compared by order and difference. `--vary` gives
 //! every pass new padded widths, as a stream of distinct requests has.
-//! The forward runs through the model's plans, or eagerly with `--eager`.
+//! The forward runs through the model's plans, or eagerly with `--eager`;
+//! `--compare` times both arms in one process. `--input` may repeat: every
+//! input runs against the one loaded model.
 //! `"image_documents": [{"text": "...", "images": ["a.png"]}]` in the input
 //! scores image documents through the Qwen3-VL multimodal pipeline instead.
 
@@ -46,10 +48,12 @@ const Input = struct {
 };
 
 pub fn rerank(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyerror!void {
-    var input_path: ?[]const u8 = null;
+    var inputs: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer inputs.deinit(allocator);
     var batch: usize = 8;
     var vary = false;
     var eager = false;
+    var compare = false;
     var rest: std.ArrayListUnmanaged([]const u8) = .empty;
     defer rest.deinit(allocator);
     var i: usize = 0;
@@ -59,27 +63,23 @@ pub fn rerank(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
             vary = true;
         } else if (std.mem.eql(u8, arg, "--eager")) {
             eager = true;
+        } else if (std.mem.eql(u8, arg, "--compare")) {
+            compare = true;
         } else if (std.mem.eql(u8, arg, "--input") or std.mem.eql(u8, arg, "--batch")) {
             i += 1;
             if (i >= args.rest.len) return error.MissingArgument;
             if (std.mem.eql(u8, arg, "--input")) {
-                input_path = args.rest[i];
+                try inputs.append(allocator, args.rest[i]);
             } else {
                 batch = @max(1, try std.fmt.parseInt(usize, args.rest[i], 10));
             }
         } else try rest.append(allocator, arg);
     }
     const common = try direct.Common.parse(rest.items);
-    const path = input_path orelse {
+    if (inputs.items.len == 0) {
         std.debug.print("gpt rerank needs --input <file.json>\n", .{});
         return error.InvalidArguments;
-    };
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(256 * 1024 * 1024));
-    defer allocator.free(bytes);
-    const parsed = try std.json.parseFromSlice(Input, allocator, bytes, .{ .ignore_unknown_fields = true });
-    defer parsed.deinit();
-    const input = parsed.value;
-    if (input.documents.len == 0 and input.image_documents.len == 0) return error.InvalidArguments;
+    }
 
     const model = try direct.Model.open(allocator, io, args.model, common.backend);
     defer model.deinit();
@@ -88,10 +88,34 @@ pub fn rerank(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
         std.debug.print("gpt rerank needs a Qwen3 generative reranker\n", .{});
         return error.InvalidArguments;
     }
-    if (eager) session_factory.disableSessionPlans(model.session);
     std.debug.print("load_ms={d:.1}\n", .{@as(f64, @floatFromInt(model.load_ns)) / std.time.ns_per_ms});
-    if (input.image_documents.len != 0) return rerankImages(allocator, io, model, input, common.repeat);
 
+    // `--compare` times every input planned, then every input eagerly, in
+    // this one process; plans cannot be turned back on once off.
+    const arms: []const Arm = if (compare) &.{ .planned, .eager } else if (eager) &.{.eager} else &.{.planned};
+    for (arms) |arm| {
+        if (arm == .eager) session_factory.disableSessionPlans(model.session);
+        for (inputs.items) |path| {
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(256 * 1024 * 1024));
+            defer allocator.free(bytes);
+            const parsed = try std.json.parseFromSlice(Input, allocator, bytes, .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            const input = parsed.value;
+            if (input.documents.len == 0 and input.image_documents.len == 0) return error.InvalidArguments;
+            std.debug.print("arm={s} input={s}\n", .{ @tagName(arm), path });
+            if (input.image_documents.len != 0) {
+                try rerankImages(allocator, io, model, input, common.repeat);
+            } else {
+                try rerankTexts(allocator, io, model, input, batch, common.repeat, vary);
+            }
+        }
+    }
+}
+
+const Arm = enum { planned, eager };
+
+fn rerankTexts(allocator: std.mem.Allocator, io: std.Io, model: *direct.Model, input: Input, batch: usize, repeat: usize, vary: bool) !void {
+    const man = &model.manifest;
     var pipeline = reranking.RerankingPipeline.init(allocator, model.session, model.tokenizer(), .{
         .max_length = @min(man.maxTextSequenceLength(), qwen3vl_reranker.default_max_length),
         .mode = .generative_yes_no,
@@ -110,7 +134,7 @@ pub fn rerank(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
     // then compared only between arms, not between passes.
     const varied = try allocator.alloc([]const u8, input.documents.len);
     defer allocator.free(varied);
-    for (0..common.repeat) |pass| {
+    for (0..repeat) |pass| {
         for (input.documents, varied) |document, *out| {
             const cut = if (vary) @min(document.len -| 1, pass * 3) else 0;
             out.* = document[0 .. document.len - cut];
@@ -130,11 +154,7 @@ pub fn rerank(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
     }
 
     const longest = try pipeline.maxInputTokensPerItem(input.query, input.documents);
-    const sorted = try allocator.dupe(f64, times.items);
-    defer allocator.free(sorted);
-    std.mem.sort(f64, sorted, {}, std.sort.asc(f64));
-    const warm = if (sorted.len > 1) times.items[1..] else times.items;
-    const warm_sorted = try allocator.dupe(f64, warm);
+    const warm_sorted = try allocator.dupe(f64, if (times.items.len > 1) times.items[1..] else times.items);
     defer allocator.free(warm_sorted);
     std.mem.sort(f64, warm_sorted, {}, std.sort.asc(f64));
     std.debug.print("docs={d} batch={d} longest_tokens={d} first_ms={d:.2} warm_median_ms={d:.2} warm_min_ms={d:.2}\n", .{
