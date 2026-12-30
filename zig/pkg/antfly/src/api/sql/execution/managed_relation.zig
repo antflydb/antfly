@@ -1360,6 +1360,26 @@ const Point = struct {
     condition_arena: std.heap.ArenaAllocator,
     conditions: []const PublicCondition,
     cursor: catalog.Cursor,
+    own_work_budget: catalog.ManagedReadBudget = .{},
+    meter: catalog.ManagedMeter = undefined,
+
+    /// The direct read establishes visibility at capture. Admit it before
+    /// dispatch rather than delaying the RPC until the first cursor page.
+    fn admitRead(self: *Point, limits: catalog.ManagedReadBudget) !void {
+        self.own_work_budget.constrain(limits);
+        _ = try self.own_work_budget.nextRecords();
+        self.meter = .{ .remaining = &self.own_work_budget };
+        self.cursor.managed_meter = &self.meter;
+    }
+
+    fn accountRead(self: *Point) !void {
+        const bytes = if (self.result) |hit| hit.row.json.len +| (if (hit.row.private_value) |payload| payload.len else @as(usize, 0)) else 0;
+        try self.meter.account(.{
+            .records_examined = 1,
+            .primary_lookups = 1,
+            .projected_bytes = std.math.cast(u32, bytes) orelse return error.InvalidManagedReadResult,
+        }, @intFromBool(self.result != null), self.cursor.managed_access.?.private_cells_per_row);
+    }
 
     const PublicCondition = struct {
         column: []const u8,
@@ -1511,6 +1531,43 @@ const PageProjection = struct {
     }
 };
 
+/// The bound table is the authority for predicates as well as output.
+/// Keep it intact. After the planner resolves aliases, only materialize
+/// the public fields the coordinator needs. Conditions can still use
+/// unprojected columns inside the snapshot owner.
+const RangeProjection = struct {
+    const max_columns = protected.column_schema.max_columns;
+    names: [max_columns][]const u8 = undefined,
+    count: usize = 0,
+    narrowed: ?[]catalog.Column = null,
+
+    fn select(entry: catalog.StatementScan, a: A) !RangeProjection {
+        const columns = entry.table.columns;
+        if (columns.len > max_columns) return error.InvalidSqlBackendResponse;
+        var result: RangeProjection = .{};
+        var needed: std.StaticBitSet(max_columns) = .empty;
+        for (columns, 0..) |column, index| {
+            if (column.type != .bytea) {
+                const score = if (entry.request.managed_candidates) |order| std.mem.eql(u8, order.column, column.path) else false;
+                if (!score and columnOrdinal(entry.request.fields, column.path) == null) continue;
+                result.names[result.count] = column.path;
+                result.count += 1;
+            }
+            needed.set(index);
+        }
+        if (needed.count() == columns.len) return result;
+        const projected = try a.alloc(catalog.Column, needed.count());
+        var selected = needed.iterator(.{});
+        for (projected) |*column| column.* = columns[selected.next().?];
+        result.narrowed = projected;
+        return result;
+    }
+
+    fn publicColumns(self: *const RangeProjection) ?[]const []const u8 {
+        return if (self.narrowed == null) null else self.names[0..self.count];
+    }
+};
+
 const Range = struct {
     const Capture = struct { shard: usize, retained: range_wire.Client.Capture };
 
@@ -1519,11 +1576,14 @@ const Range = struct {
     context: local.api_operation.RequestContext,
     page_request: ?*const Adapter.PageRequest,
     columns: []const catalog.Column,
+    own_columns: bool = false,
     private_names: []const []const u8,
     captures: []Capture,
     initialized: usize = 0,
     slot: usize = 0,
     returned_in_slot: u16 = 0,
+    own_work_budget: catalog.ManagedReadBudget = .{},
+    meter: catalog.ManagedMeter = undefined,
     public_keys: []const []const u8 = &.{},
     next_key: usize = 0,
     sequence: u64 = 0,
@@ -1580,6 +1640,7 @@ const Range = struct {
         if (self.admitted.input.lower) |bound| self.alloc.free(bound.key_hex);
         if (self.admitted.input.upper) |bound| self.alloc.free(bound.key_hex);
         self.admitted.deinit();
+        if (self.own_columns) self.alloc.free(self.columns);
         self.alloc.free(self.captures);
         self.alloc.destroy(self);
     }
@@ -1617,11 +1678,12 @@ const Range = struct {
         while (self.slot < self.initialized) {
             try request.ensureActive();
             const capture = self.captures[self.slot];
-            const more = self.admitted.readPage(
+            const reply = self.admitted.readPage(
                 capture.shard,
                 capture.retained,
                 self.sequence,
                 page_rows,
+                try self.meter.remaining.nextRecords(),
                 .{ .ptr = &page, .row = PageBuilder.append },
                 request.*,
             ) catch |err| {
@@ -1629,14 +1691,18 @@ const Range = struct {
                 return err;
             };
             try request.ensureActive();
+            // A scoring or rejected page still consumes owner work even
+            // when it has no SQL rows. Meter it before following "more".
+            const access = self.cursor.managed_access orelse return error.InvalidManagedReadResult;
+            const bound = access.candidate_limit_per_shard;
+            if (reply.work.public_scores != 0 and bound == 0) return error.InvalidManagedReadResult;
+            try self.meter.account(reply.work, page.count, access.private_cells_per_row);
+            const more = reply.more;
             // A hard planner bound is authoritative only while the retained
             // reader honors the requested limit across every page of a shard.
-            if (self.cursor.managed_access) |access| {
-                const bound = access.candidate_limit_per_shard;
-                if (bound != 0) {
-                    if (page.count > bound - self.returned_in_slot) return error.InvalidManagedReadResult;
-                    self.returned_in_slot += @intCast(page.count);
-                }
+            if (bound != 0) {
+                if (page.count > bound - self.returned_in_slot) return error.InvalidManagedReadResult;
+                self.returned_in_slot += @intCast(page.count);
             }
             if (more) {
                 self.sequence += 1;
@@ -1800,13 +1866,17 @@ fn captureRange(root: *Adapter, a: A, identity: *const @import("../../http_serve
     // the projection here before handing the immutable request to storage.
     const candidates = entry.request.managed_candidates;
     if (candidates) |order| {
-        const checked = catalog.Scan.ManagedCandidates.plan(entry.table, entry.request.order, order.count) orelse return error.InvalidSqlBackendResponse;
+        const checked = catalog.Scan.ManagedCandidates.planScan(entry.table, &entry.request, entry.request.order, order.count) orelse return error.InvalidSqlBackendResponse;
         if (sparse != null or entry.request.row_goal != order.count or
-            entry.request.managed_primary_bounds.alternatives.len != 0 or entry.request.primary_key != null or
-            entry.request.expression_equalities.len != 0 or entry.request.index_equality != null or
-            entry.request.index_range != null or entry.request.primary_order or entry.request.ordered_window != null or
+            (entry.request.managed_primary_bounds.lower != null and lower == null) or
+            (entry.request.managed_primary_bounds.upper != null and upper == null) or
             checked.descending != order.descending or !std.mem.eql(u8, checked.column, order.column))
             return error.InvalidSqlBackendResponse;
+    }
+    const projection = try RangeProjection.select(entry, alloc);
+    if (projection.narrowed) |columns| {
+        range.columns = columns;
+        range.own_columns = true;
     }
     if (sparse) |keys| range.public_keys = try protected.ColumnTable.RangeOptions.copyPublicKeys(alloc, keys);
     var remaining = range.public_keys;
@@ -1817,14 +1887,18 @@ fn captureRange(root: *Adapter, a: A, identity: *const @import("../../http_serve
         if (sparse != null and keys.len == 0) continue;
         range.captures[range.initialized] = .{
             .shard = i,
-            .retained = try range.admitted.captureShard(i, conditions, keys, candidates, root.context),
+            .retained = try range.admitted.captureShard(i, conditions, projection.publicColumns(), keys, candidates, root.context),
         };
         range.initialized += 1;
     }
     if (remaining.len != 0) return error.InvalidManagedReadResult;
+    range.own_work_budget.constrain(entry.request.managed_budget);
+    range.meter = .{ .remaining = &range.own_work_budget };
+    range.cursor.managed_meter = &range.meter;
     range.cursor.managed_access = .{
         .path = if (range.initialized == 0) .empty else if (sparse != null) .sparse else if (lower != null or upper != null) .range else .scan,
         .public_conditions = @intCast(conditions.len),
+        .public_columns_per_row = @intCast(projection.count),
         .candidate_limit_per_shard = if (candidates) |order| order.count else 0,
         .private_cells_per_row = @intCast(entry.table.managed_private_projections.len),
     };
@@ -1852,6 +1926,7 @@ const RangeSet = struct {
     projections: std.heap.ArenaAllocator,
     cursors: []catalog.Cursor,
     managed: [64]*Range = undefined,
+    work_budget: catalog.ManagedReadBudget = .{},
     initialized: usize = 0,
     native: ?catalog.StatementRead = null,
 
@@ -1894,7 +1969,8 @@ fn joinedRange(a: A, entry: catalog.StatementScan) !catalog.StatementScan {
     if (needed.count() == granted.len) return scan;
 
     // Preserve policy order on the wire and schema order in the page.
-    // Public rows always carry all public fields, even for an ID-only scan.
+    // RangeProjection uses this full public schema to validate filters
+    // before narrowing the rows returned by each retained owner.
     const names = try a.alloc([]const u8, needed.count());
     var selected = needed.iterator(.{});
     for (names) |*name| name.* = granted[selected.next().?];
@@ -1989,6 +2065,8 @@ pub fn openStatement(root: *Adapter, a: A, entries: []const catalog.StatementSca
             traceManagedReadFailure("capture", err);
             return err;
         };
+        set.work_budget.constrain(range.own_work_budget);
+        range.meter.remaining = &set.work_budget;
         cursor.* = range.cursor;
         set.managed[set.initialized] = range;
         set.initialized += 1;
@@ -2076,20 +2154,9 @@ fn open(root: *Adapter, a: A, entry: catalog.StatementScan) !catalog.StatementRe
         .target = .{ .database = scope.database, .namespace = scope.namespace, .table = scope.name },
         .key_hex = key_hex,
     };
-    const row = if (mutation_preimage) try root.server.readManagedRelationalPreimage(a, identity, lookup, entry.table.id, entry.table.physical_name, expected, if (root.managed_point_write == .update) .update else .delete, root.context) else try root.server.readManagedRelationalPoint(
-        a,
-        identity,
-        lookup,
-        entry.table.id,
-        entry.table.physical_name,
-        expected,
-        0,
-        try projectionAuthority(entry.table),
-        root.context,
-    );
     point.* = .{
         .alloc = a,
-        .result = row,
+        .result = null,
         .key = owned_key,
         .columns = entry.table.columns,
         .private_names = entry.table.managed_private_columns,
@@ -2101,9 +2168,35 @@ fn open(root: *Adapter, a: A, entry: catalog.StatementScan) !catalog.StatementRe
     point.cursor.managed_access = .{
         .path = .point,
         .public_conditions = @intCast(conditions.len),
+        .public_columns_per_row = fields: {
+            var count: u32 = 0;
+            for (entry.table.columns) |column| {
+                if (column.type != .bytea) count += 1;
+            }
+            break :fields count;
+        },
         .private_cells_per_row = @intCast(entry.table.managed_private_projections.len),
     };
-    setRowBound(&point.cursor, @intFromBool(row != null));
+    if (mutation_preimage) {
+        point.result = try root.server.readManagedRelationalPreimage(a, identity, lookup, entry.table.id, entry.table.physical_name, expected, if (root.managed_point_write == .update) .update else .delete, root.context);
+    } else {
+        const authority = try projectionAuthority(entry.table);
+        try point.admitRead(request.managed_budget);
+        point.result = try root.server.readManagedRelationalPoint(
+            a,
+            identity,
+            lookup,
+            entry.table.id,
+            entry.table.physical_name,
+            expected,
+            0,
+            authority,
+            root.context,
+        );
+        errdefer if (point.result) |*hit| hit.deinit();
+        try point.accountRead();
+    }
+    setRowBound(&point.cursor, @intFromBool(point.result != null));
     return .{ .ptr = point, .cursors = @as(*const [1]catalog.Cursor, &point.cursor), .close = Point.close };
 }
 
@@ -2753,6 +2846,94 @@ test "managed page delivery checks the current Execute even at EOF and releases 
     try std.testing.expectEqual(2, check.calls);
 }
 
+test "managed point admits work at capture and charges hits and misses" {
+    const t = std.testing;
+    const scans = [_]catalog.StatementScan{.{
+        .table = .{
+            .id = 7,
+            .physical_name = "table:7",
+            .schema_version = 1,
+            .managed_relational = .{ .policy_id = @splat(1), .generation = 1, .catalog_epoch = 1 },
+            .columns = &.{.{ .name = "notes", .path = "notes", .type = .bytea }},
+        },
+        .request = .{ .fields = &.{"notes"}, .limit = 8, .primary_key = "k" },
+    }};
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const defaults = try catalog.StatementScan.withManagedBudget(arena.allocator(), &scans, .{});
+    try t.expect(defaults.ptr == scans[0..].ptr);
+    var point: Point = .{
+        .alloc = t.allocator,
+        .result = null,
+        .key = "k",
+        .public_preimage = false,
+        .columns = scans[0].table.columns,
+        .private_names = &.{"notes"},
+        .conditions = &.{},
+        .condition_arena = std.heap.ArenaAllocator.init(t.allocator),
+        .cursor = .{
+            .ptr = &arena,
+            .next = Point.next,
+            .close = Point.closeCursor,
+            .managed_access = .{ .path = .point, .public_conditions = 0, .private_cells_per_row = 1 },
+        },
+    };
+    defer point.condition_arena.deinit();
+    for ([_]catalog.ManagedReadBudget{ .{ .owner_pages = 0 }, .{ .records = 0 } }) |limits| {
+        const entries = try catalog.StatementScan.withManagedBudget(arena.allocator(), defaults, limits);
+        try t.expectError(error.SqlProgramLimitExceeded, point.admitRead(entries[0].request.managed_budget));
+        try t.expect(point.cursor.managed_meter == null);
+        try t.expectEqual(1024, try defaults[0].request.managed_budget.nextRecords());
+        point.own_work_budget = .{};
+    }
+    for ([_]bool{ false, true }) |found| {
+        point.own_work_budget = .{};
+        try point.admitRead(scans[0].request.withManagedBudget(.{ .owner_pages = 1, .records = 1 }).managed_budget);
+        if (found) {
+            const buffer = try t.allocator.dupe(u8, "{}ok");
+            point.result = .{ .alloc = t.allocator, .buffer = buffer, .row = .{ .json = buffer[0..2], .private_value = buffer[2..] } };
+        }
+        defer if (point.result) |*hit| hit.deinit();
+        try point.accountRead();
+        const meter = point.cursor.managed_meter.?;
+        try t.expectEqual(1, meter.work.owner_pages);
+        try t.expectEqual(1, meter.work.records_examined);
+        try t.expectEqual(1, meter.work.primary_lookups);
+        try t.expectEqual(@as(u64, @intFromBool(found)), meter.work.decrypted_cells);
+        try t.expectEqual(@as(u64, if (found) 4 else 0), meter.work.projected_bytes);
+        try t.expectError(error.SqlProgramLimitExceeded, point.accountRead());
+    }
+}
+
+test "managed joined readers charge public scoring and empty pages before hydration" {
+    const t = std.testing;
+    var budget: catalog.ManagedReadBudget = .{ .records = 3001, .owner_pages = 5 };
+    var first: catalog.ManagedMeter = .{ .remaining = &budget };
+    var second: catalog.ManagedMeter = .{ .remaining = &budget };
+    for ([_]u32{ 1024, 1024, 1001 }) |expected| {
+        try t.expectEqual(expected, try first.remaining.nextRecords());
+        try first.account(.{ .records_examined = 1000, .public_scores = 1000, .projected_bytes = 12000 }, 0, 1);
+    }
+    try t.expectEqual(3000, first.work.public_scores);
+    try t.expectEqual(36000, first.work.projected_bytes);
+    try t.expectEqual(0, first.work.decrypted_cells);
+    try t.expectEqual(1, try second.remaining.nextRecords());
+    try t.expectError(error.InvalidSqlBackendResponse, second.account(.{ .records_examined = 2 }, 1, 2));
+    try t.expectError(error.InvalidSqlBackendResponse, second.account(.{ .records_examined = 1, .public_scores = 1 }, 1, 2));
+    try t.expectEqual(1, try second.remaining.nextRecords());
+    try second.account(.{}, 0, 3);
+    try first.account(.{ .records_examined = 1, .primary_lookups = 1, .projected_bytes = 98 }, 1, 1);
+    try t.expectEqual(1, first.work.decrypted_cells);
+    try t.expectEqual(4, first.work.owner_pages);
+    try t.expectEqual(1, second.work.owner_pages);
+    try t.expectError(error.SqlProgramLimitExceeded, second.remaining.nextRecords());
+    budget = .{ .records = 100, .owner_pages = 1 };
+    budget.constrain(.{ .records = 50 });
+    try t.expectEqual(50, try first.remaining.nextRecords());
+    try second.account(.{}, 0, 0);
+    try t.expectError(error.SqlProgramLimitExceeded, first.remaining.nextRecords());
+}
+
 test "managed page projection narrows each joined range without changing retained permissions" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -2789,6 +2970,24 @@ test "managed page projection narrows each joined range without changing retaine
     try t.expectEqual(2, scan.table.managed_private_projections.len);
     try t.expectEqual(3, scan.table.columns.len);
     try t.expectEqual(2, (try projectionAuthority(scan.table)).selected.count());
+    const both = try RangeProjection.select(left, a);
+    try t.expect(both.narrowed == null and both.publicColumns() == null);
+    const ids = try RangeProjection.select(right, a);
+    try t.expectEqual(0, ids.narrowed.?.len);
+    try t.expectEqual(0, ids.publicColumns().?.len);
+    scan.request.fields = &.{"tags"};
+    const private = try joinedRange(a, scan);
+    const reduced = try RangeProjection.select(private, a);
+    try t.expectEqual(0, reduced.publicColumns().?.len);
+    try t.expectEqual(1, reduced.narrowed.?.len);
+    try t.expectEqualStrings("tags", reduced.narrowed.?[0].path);
+    // An unselected public score remains available for the final order.
+    var sorted = private;
+    sorted.request.managed_candidates = .{ .column = "visits", .count = 1, .descending = true };
+    const ranked = try RangeProjection.select(sorted, a);
+    try t.expect(ranked.narrowed == null);
+    try t.expectEqual(1, ranked.count);
+    try t.expectEqualStrings("visits", ranked.names[0]);
 }
 
 test "managed page projection shares the owned layout and enforces exact private cells" {

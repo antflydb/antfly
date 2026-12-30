@@ -772,10 +772,17 @@ antfly_error_code antfly_db_protected_verify_retired_file(antfly_db *db, antfly_
  * an empty digest and the authenticated reservation fence. The JSON result
  * is true if the file was removed and false if the path was already absent. */
 antfly_error_code antfly_db_protected_reclaim_retired_file(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice generation_suffix, antfly_slice envelope_sha256, antfly_buffer *out_removed_json);
+/* Bound a predecessor action by a positive uint32 timeout_ms. Supply
+ * action "verify", "dependencies" or "reclaim" and version (null for the
+ * original file or 32 lowercase hex digits). Only reclaim accepts the
+ * 64-digit lowercase envelope_sha256. Returns true, dependency JSON or
+ * the usual removal boolean. Release the response with antfly_buffer_free. */
+antfly_error_code antfly_db_protected_retired_file(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice request_json, antfly_buffer *out_json);
 /* Operator-only rotation. request_json specifies scope "file" or "field"
  * and a staged key_id in the corresponding mounted keyring. Retry a file
  * rotation with the same key ID, or pass cancel=true before catalog
- * cutover. Returns a JSON boolean indicating a change. */
+ * cutover. Optional timeout_ms is a positive uint32 checked at safe
+ * boundaries. Returns a JSON boolean indicating a change. */
 antfly_error_code antfly_db_protected_rewrap_key(antfly_db *db, antfly_slice table_name, antfly_slice operator_secret, antfly_slice request_json, antfly_buffer *out_changed_json);
 /* Advance a bounded, restartable managed field data-key replacement.
  * With stage_only=true, use after_rows=0 on the first copy, then the last

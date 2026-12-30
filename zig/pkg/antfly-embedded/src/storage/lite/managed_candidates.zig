@@ -36,6 +36,13 @@ pub const Selection = struct {
     count: usize = 0,
     sealed: bool = false,
 
+    /// The owner reserves these buffers before capturing its read handle.
+    /// Keep the charge next to the allocations so changes to the winner
+    /// layout or maximum key size are reflected automatically.
+    pub fn retainedBytes(order: Order) usize {
+        return order.column.len +| @as(usize, order.count) *| (@sizeOf(Winner) + max_key_bytes);
+    }
+
     pub fn init(a: A, order: Order) !Selection {
         if (!order.valid()) return error.InvalidArgument;
         const column = try a.dupe(u8, order.column);
@@ -72,6 +79,20 @@ pub const Selection = struct {
         // omits an explicit secondary order.
         if (left.score == right.score) return std.mem.order(u8, left.key, right.key) == .lt;
         return if (self.descending) left.score > right.score else left.score < right.score;
+    }
+
+    /// Both embedded and replicated readers submit only the certified public
+    /// score from their pinned row. The SQL owner applies final ORDER/OFFSET.
+    pub fn observeRow(self: *Selection, schema: anytype, row: anytype) !void {
+        const typed = row.typed orelse return error.CorruptInput;
+        if (typed != .object) return error.CorruptInput;
+        const value = typed.object.get(self.column) orelse return error.CorruptInput;
+        const score: i64 = switch (schema.columns.get(self.column) orelse return error.CorruptInput) {
+            .integer => if (value == .integer) value.integer else return error.CorruptInput,
+            .boolean => if (value == .bool) @intFromBool(value.bool) else return error.CorruptInput,
+            else => return error.CorruptInput,
+        };
+        try self.observe(row.key, row.version, score);
     }
 
     pub fn observe(self: *Selection, key: []const u8, version: u64, score: i64) !void {

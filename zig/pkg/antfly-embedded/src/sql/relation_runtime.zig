@@ -2151,6 +2151,7 @@ fn Engine(comptime Context: type) type {
                             try self.engine.context.admitScanPage();
                             const wanted = @min(if (self.prefix_producer) std.math.maxInt(usize) else self.batch_demand orelse std.math.maxInt(usize), @min(self.engine.context.limits.page_rows, @max(@as(usize, 1), self.engine.context.limits.retained_bytes / (16 * 1024 + self.node.columns.len * @sizeOf(Datum) * 16))));
                             self.page = try cursor.next(cursor.ptr, self.arena.allocator(), @intCast(wanted));
+                            if (self.engine.context.limits.profile) |p| p.captureAccess(self.profile_id, cursor);
                             if (self.page.?.rows.len > wanted) return error.InvalidSqlBackendResponse;
                             self.page_index = 0;
                             self.eof = self.page.?.after == null;
@@ -4278,24 +4279,19 @@ fn Source(comptime Context: type) type {
             const s = relation.statement;
             if (scans.len != 1 or s.limit == null or s.scalar_cardinality_limit or s.selection_prefix or
                 s.locking != null or s.distinct != null or s.invocation_constants.len != 0 or
-                !binding.identityProjections(context.binding.scalars.projections)) return null;
+                !binding.managedCandidateOutputs(&context.binding, s.columns)) return null;
             const source = binding.rowPreservingSource(relation.root) orelse return null;
             if (source.operation.scan.index != 0 or !scanCarriesPrivateValues(source, scans)) return null;
             const scan = scans[0];
             const request = scan.request;
             const bounds = request.managed_primary_bounds;
             if (s.predicate != null or context.binding.scalars.predicate != null) {
-                if (context.binding.scalars.predicate == null or !plan.covers(request.conditions)) return null;
-            } else if (request.conditions.len != 0) return null;
-            if (scan.table.external_base_source != null or scan.table.graph != null or
-                request.primary_key != null or bounds.lower != null or bounds.upper != null or bounds.alternatives.len != 0 or
-                request.expression_equalities.len != 0 or request.index_equality != null or request.index_range != null or
-                request.search != null or request.graph != null or request.text_predicate != null or request.include_primary_digest or request.include_document or
-                request.after != null or request.before != null or request.physical_selection != null or request.row_refs != null) return null;
+                if (context.binding.scalars.predicate == null or !plan.covers(scans)) return null;
+            } else if (request.conditions.len != 0 or bounds.lower != null or bounds.upper != null) return null;
             const limit = context.count(s.limit, std.math.maxInt(usize)) catch return null;
             const skip = context.offsetCount(s.offset) catch return null;
             if (limit == 0 or limit > context.limits.result_rows or skip +| limit > context.limits.scan_rows) return null;
-            return catalog.Scan.ManagedCandidates.plan(scan.table, order, skip +| limit);
+            return catalog.Scan.ManagedCandidates.planScan(scan.table, &request, order, skip +| limit);
         }
 
         fn createProjected(context: Context, complete_query: bool, force_prefix: bool) !*Self {
@@ -4405,6 +4401,8 @@ fn Source(comptime Context: type) type {
                 ordered = requested;
             }
             if (scans.len != 0) {
+                if (self.engine.managed_sources and context.statement_capture == null)
+                    scans = try catalog.StatementScan.withManagedBudget(search_arena.allocator(), scans, context.limits.managed_read);
                 if (context.statement_capture) |capture| {
                     self.engine.cursors = try capture.cursors(relation);
                 } else if (context.backend.vtable.open_statement) |open| {
@@ -4417,6 +4415,9 @@ fn Source(comptime Context: type) type {
                     self.single_list[0] = self.single.?;
                     self.engine.cursors = &self.single_list;
                 } else return error.SqlStatementSnapshotRequired;
+            }
+            for (self.engine.cursors) |cursor| {
+                if (cursor.managed_meter) |meter| meter.remaining.constrain(context.limits.managed_read);
             }
             if (ordered_scan) |index| {
                 if (self.engine.cursors[index].order_satisfied) self.engine.ordered_scan = index else ordered = &.{};
@@ -4715,15 +4716,19 @@ test "SQL derived demand reaches physical scan planning before opening readers" 
 test "SQL managed qualified top K keeps ties and OFFSET above the candidate scan" {
     const Fixture = struct {
         const keys = [_][]const u8{ "a", "b", "c", "d", "e" };
+        const blobs = [_]scalar.ByteaValue{ .{ .bytes = "a" }, .{ .bytes = "" }, .{ .bytes = "\x00\xff" }, .{ .bytes = "d" }, .{ .bytes = "e" } };
         const scores = [_]i64{ 0, 4, 4, 1, 5 };
         const all = [_]usize{ 0, 1, 2, 3, 4 };
         const winners = [_]usize{ 1, 2, 4 };
         cursor: catalog.Cursor = undefined,
         candidate: bool = false,
+        expect_interval: bool = false,
+        binary: bool = false,
         opened: bool = false,
         offset: usize = 0,
 
-        fn resolve(_: *anyopaque, _: Allocator, name: @import("ast.zig").Name, _: catalog.Action) !catalog.Table {
+        fn resolve(raw: *anyopaque, _: Allocator, name: @import("ast.zig").Name, _: catalog.Action) !catalog.Table {
+            const self: *@This() = @ptrCast(@alignCast(raw));
             return .{
                 .id = 1,
                 .physical_name = name.table,
@@ -4732,7 +4737,10 @@ test "SQL managed qualified top K keeps ties and OFFSET above the candidate scan
                 .managed_relational = .{ .policy_id = @splat(1), .generation = 1, .catalog_epoch = 1 },
                 .managed_private_columns = &.{"notes"},
                 .managed_private_projections = &.{"notes"},
-                .columns = &.{
+                .columns = if (self.binary) &.{
+                    .{ .name = "visits", .path = "visits", .type = .integer, .nullable = false },
+                    .{ .name = "notes", .path = "notes", .type = .bytea, .nullable = false },
+                } else &.{
                     .{ .name = "visits", .path = "visits", .type = .integer, .nullable = false },
                     .{ .name = "notes", .path = "notes", .type = .string, .nullable = false },
                 },
@@ -4744,6 +4752,14 @@ test "SQL managed qualified top K keeps ties and OFFSET above the candidate scan
             self.opened = true;
             const request = scans[0].request;
             try std.testing.expect(request.ordered_window == null);
+            if (self.expect_interval) {
+                const bounds = request.managed_primary_bounds;
+                const lower = bounds.lower orelse return error.TestExpectedEqual;
+                const upper = bounds.upper orelse return error.TestExpectedEqual;
+                try std.testing.expectEqualStrings("a", lower.key);
+                try std.testing.expectEqualStrings("e", upper.key);
+                try std.testing.expect(!lower.inclusive and upper.inclusive);
+            }
             if (request.managed_candidates) |order| {
                 self.candidate = true;
                 try std.testing.expectEqualStrings("visits", order.column);
@@ -4766,7 +4782,8 @@ test "SQL managed qualified top K keeps ties and OFFSET above the candidate scan
             const rows = try a.alloc(catalog.Row, end - self.offset);
             const layout = try catalog.Row.TypedLayout.init(a, &.{ "visits", "notes" });
             for (rows, identities[self.offset..end]) |*row, i| {
-                row.* = try catalog.Row.fromDatums(a, keys[i], layout, &.{ Datum.json(.{ .integer = scores[i] }), Datum.json(.{ .string = keys[i] }) });
+                const notes = if (self.binary) Datum.typedBytes(&blobs[i]) else Datum.json(.{ .string = keys[i] });
+                row.* = try catalog.Row.fromDatums(a, keys[i], layout, &.{ Datum.json(.{ .integer = scores[i] }), notes });
             }
             self.offset = end;
             return .{ .rows = rows, .after = if (end < identities.len) rows[rows.len - 1].id else null };
@@ -4775,8 +4792,14 @@ test "SQL managed qualified top K keeps ties and OFFSET above the candidate scan
         fn check(_: *anyopaque) !void {}
     };
     const a = std.testing.allocator;
-    const Case = struct { sql: []const u8, candidate: bool = false, expected: []const []const u8 = &.{ "b", "c" } };
+    const Case = struct { sql: []const u8, candidate: bool = false, interval: bool = false, binary: bool = false, expected: []const []const u8 = &.{ "b", "c" } };
     for ([_]Case{
+        .{ .sql = "SELECT d._id, octet_length(d.notes), length(d.notes), bit_length(d.notes) FROM docs d WHERE d.visits >= 1 ORDER BY d.visits DESC LIMIT 2 OFFSET 1", .binary = true, .candidate = true },
+        .{ .sql = "SELECT d._id, octet_length(d.notes), length(d.notes), bit_length(d.notes) FROM docs d WHERE octet_length(d.notes) >= 0 ORDER BY d.visits DESC LIMIT 2 OFFSET 1", .binary = true },
+        .{ .sql = "SELECT d.notes, octet_length(d.notes) FROM docs d ORDER BY d.visits DESC LIMIT 2 OFFSET 1" },
+        .{ .sql = "SELECT d.notes FROM docs d WHERE d._id > 'a' AND d._id <= 'e' ORDER BY d.visits DESC LIMIT 2 OFFSET 1", .candidate = true, .interval = true },
+        .{ .sql = "SELECT d.notes FROM docs d WHERE 'a' < d._id AND d.visits > 0 AND 'e' >= d._id ORDER BY d.visits DESC LIMIT 2 OFFSET 1", .candidate = true, .interval = true },
+        .{ .sql = "SELECT d.notes FROM docs d WHERE d._id > 'a' AND d._id <= 'e' AND d.notes <> 'e' ORDER BY d.visits DESC LIMIT 2 OFFSET 1", .interval = true, .expected = &.{ "c", "d" } },
         .{ .sql = "SELECT d.notes FROM docs d ORDER BY d.visits DESC LIMIT 2 OFFSET 1", .candidate = true },
         .{ .sql = "SELECT d.notes, d.visits AS hits FROM docs d ORDER BY hits DESC, d._id LIMIT 2 OFFSET 1", .candidate = true },
         .{ .sql = "SELECT d.notes, d.visits FROM docs d ORDER BY 2 DESC LIMIT 2 OFFSET 1", .candidate = true },
@@ -4794,7 +4817,7 @@ test "SQL managed qualified top K keeps ties and OFFSET above the candidate scan
         .{ .sql = "SELECT d.notes, d.visits+1 FROM docs d ORDER BY d.visits DESC LIMIT 2 OFFSET 1" },
         .{ .sql = "SELECT d.notes FROM docs d ORDER BY d.visits DESC LIMIT 2 OFFSET 63", .expected = &.{} },
     }) |case| {
-        var fixture: Fixture = .{};
+        var fixture: Fixture = .{ .expect_interval = case.interval, .binary = case.binary };
         const backend: catalog.Backend = .{ .ptr = &fixture, .supports_expression_access_hints = true, .vtable = &.{ .resolve = Fixture.resolve, .scan = SetTestBackend.scan, .mutate = SetTestBackend.mutate, .checkpoint = Fixture.check, .supports_scan_order = true, .open_statement = Fixture.capture } };
         var compiled = try @import("compiler.zig").compile(a, case.sql, .{});
         defer compiled.deinit();
@@ -4804,6 +4827,16 @@ test "SQL managed qualified top K keeps ties and OFFSET above the candidate scan
         try std.testing.expectEqual(case.candidate, fixture.candidate);
         try std.testing.expectEqual(case.expected.len, result.output.rows.len);
         for (result.output.rows, case.expected) |row, expected| try std.testing.expectEqualStrings(expected, row[0].string);
+        if (case.binary) {
+            // Public SQL results encode integer columns as lossless text.
+            for (result.output.rows, [_][]const u8{ "0", "2" }, [_][]const u8{ "0", "16" }) |row, bytes, bits| {
+                try std.testing.expectEqual(4, row.len);
+                for (row[1..]) |length| try std.testing.expect(length == .string);
+                try std.testing.expectEqualStrings(bytes, row[1].string);
+                try std.testing.expectEqualStrings(bytes, row[2].string);
+                try std.testing.expectEqualStrings(bits, row[3].string);
+            }
+        }
     }
 }
 

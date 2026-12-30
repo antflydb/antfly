@@ -64,8 +64,14 @@ pub const Request = struct {
     /// ready proof for this exact generation and owned range.
     index: ?[]const u8 = null,
     /// Bounded planner hint for equality prefixes, range suffixes and proven partial indexes.
-    /// Callers requiring primary-key order must leave this disabled.
     auto_index: bool = false,
+    /// An authorized automatic scan may switch indexes while preserving
+    /// ascending primary order only for a single exact index tuple.
+    /// The explicit allowlist also limits the planner's cardinality probes.
+    primary_ordered_equality: bool = false,
+    /// A retained caller with a finite statement budget cannot spend
+    /// another record just to discover that the last page was full.
+    resolve_primary_end: bool = false,
     /// A null list leaves the ordinary index planner unrestricted.
     allowed_indexes: ?[]const []const u8 = null,
     after: ?[]const u8 = null,
@@ -79,7 +85,8 @@ pub const Request = struct {
     fields: []const []const u8 = &.{},
     /// Optionally narrow sequential typed pages to a subset of fields.
     /// Point lookups still hydrate the original projection from the same
-    /// snapshot. Only primary readers support this two-stage access path.
+    /// snapshot. An authorized exact-equality index may score the
+    /// primary records before point hydration on that transaction.
     typed_page_fields: ?[]const []const u8 = null,
     /// Conjunction of typed comparisons; SQL UNKNOWN does not match WHERE.
     conditions: []const Condition = &.{},

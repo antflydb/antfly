@@ -769,16 +769,90 @@ pub fn rememberRetiredGeneration(a: std.mem.Allocator, previous: catalog.Protect
     if (next.file_rotation == null) return error.InvalidEmbeddedTableCatalog;
     try next.appendRetiredFile(a, previous.retired_generations, .{
         .version = previous.activeFileVersion(),
+        .rewrap_operation_id = if (previous.file_rewrap) |job| job.operation_id else null,
         .keys = switch (owner) {
             inline else => |t| try t.generationKeyDependencies(a, secret),
         },
     }, secret);
 }
 
+pub const RewrapStep = struct {
+    operation_id: ?[16]u8 = null,
+    stage_only: bool = false,
+    cancel: bool = false,
+    max_file_bytes: ?u64 = null,
+    verified_successor: ?struct { version: [16]u8, file_envelope_sha256: [32]u8 } = null,
+    work: @import("../storage/lite/protected_copy.zig").Work = .{},
+
+    fn validate(self: RewrapStep, scope: RotationScope) !void {
+        if (self.cancel and (scope != .file or self.stage_only or self.verified_successor != null or self.max_file_bytes != null)) return error.InvalidArgument;
+        if (self.operation_id) |id| {
+            if (scope != .file or std.mem.allEqual(u8, &id, 0)) return error.InvalidArgument;
+            if (!self.cancel and !self.stage_only and self.verified_successor == null) return error.InvalidArgument;
+        } else if (self.stage_only or self.verified_successor != null or self.max_file_bytes != null) return error.InvalidArgument;
+        if (self.max_file_bytes == 0) return error.InvalidArgument;
+        if (self.verified_successor) |proof| if (std.mem.allEqual(u8, &proof.version, 0)) return error.InvalidArgument;
+    }
+
+    fn matchPending(self: RewrapStep, pending: catalog.FileRewrap, key_id: []const u8) !void {
+        if (!std.meta.eql(self.operation_id, pending.operation_id) or
+            !std.mem.eql(u8, pending.successor.wrapping_key_id, key_id)) return error.FileBusy;
+        if (self.verified_successor) |proof| {
+            const recorded = pending.verified_envelope_sha256 orelse return error.SourceFileChanged;
+            if (!std.mem.eql(u8, &proof.version, &pending.successor.version) or
+                !std.crypto.timing_safe.eql([32]u8, proof.file_envelope_sha256, recorded))
+                return error.SourceFileChanged;
+        }
+        if (pending.published and (self.stage_only or self.cancel)) return error.SourceFileChanged;
+    }
+
+    /// Later cancellations do not supersede a publication. A later
+    /// publication does, even if the wrapping key ID is reused.
+    fn completed(self: RewrapStep, a: std.mem.Allocator, descriptor: catalog.Protection, owner: protected.Owner, secret: []const u8, key_id: []const u8) !bool {
+        const operation = self.operation_id orelse return false;
+        const history = descriptor.retired_generations orelse return false;
+        var latest = true;
+        var i = history.files.len;
+        while (i > 0) {
+            i -= 1;
+            const file = history.files[i];
+            if (file.cancelled_rekey) |job| {
+                if (std.mem.eql(u8, &job.operation_id, &operation)) return error.SourceFileChanged;
+                continue;
+            }
+            if (file.rewrap_operation_id) |op| if (std.mem.eql(u8, &operation, &op)) {
+                if (file.cancelled_rewrap) {
+                    if (!self.cancel or !std.mem.eql(u8, file.keys.file_wrapping_key_id, key_id)) return error.SourceFileChanged;
+                    return true;
+                }
+                if (!latest or self.stage_only or self.cancel) return error.SourceFileChanged;
+                const proof = self.verified_successor orelse return error.SourceFileChanged;
+                const current = descriptor.activeFileVersion() orelse return error.SourceFileChanged;
+                if (!std.mem.eql(u8, &proof.version, &current)) return error.SourceFileChanged;
+                const keys = switch (owner) {
+                    inline else => |table| try table.generationKeyDependencies(a, secret),
+                };
+                if (!std.mem.eql(u8, &file.keys.file_id, &keys.file_id) or
+                    !std.mem.eql(u8, keys.file_wrapping_key_id, key_id) or
+                    !std.crypto.timing_safe.eql([32]u8, proof.file_envelope_sha256, keys.file_envelope_sha256 orelse return error.SourceFileChanged))
+                    return error.SourceFileChanged;
+                try self.work.check();
+                return true;
+            };
+            if (!file.cancelled_rewrap) latest = false;
+        }
+        return false;
+    }
+};
+
 /// The caller holds the root mutation guard. The destination stays private
 /// until its wrapping key has been checked on a cold open and the catalog
 /// transaction has committed. Retain the predecessor for pinned readers.
-pub fn rewrapProtected(handle: *h.Handle, name: []const u8, secret: []const u8, scope: RotationScope, key_id: []const u8, cancel: bool) !bool {
+pub fn rewrapProtected(handle: *h.Handle, name: []const u8, secret: []const u8, scope: RotationScope, key_id: []const u8, step: RewrapStep) !bool {
+    try step.validate(scope);
+    const work = step.work;
+    const cancel = step.cancel;
+    try work.check();
     if (!h.liteOpenModeCanWrite(handle.open_mode)) return error.ReadOnly;
     const authority = handle.protected_authority orelse return error.Forbidden;
     try @import("../storage/lite/protected_documents.zig").requireOperator(authority.secret, secret);
@@ -789,32 +863,54 @@ pub fn rewrapProtected(handle: *h.Handle, name: []const u8, secret: []const u8, 
         wrapping.wrapping_key_id = key_id;
         try wrapping.validate();
         return switch (owner) {
-            inline else => |t| t.rewrapFieldKeyTo(secret, wrapping.provider(), key_id),
+            inline else => |t| t.rewrapFieldKeyTo(secret, wrapping.provider(), key_id, work),
         };
     }
-    const owner = try getProtected(handle, name);
-    const id = handle.embedded_table_records.get(name).?;
-    const record = handle.protected_records.getPtr(id).?;
+    try requireDatabase(handle);
+    try loadCatalog(handle);
+    const id = handle.embedded_table_records.get(name) orelse return error.UndefinedTable;
+    const record = handle.protected_records.getPtr(id) orelse return error.InvalidProtectedFieldPolicy;
     try authority.verifyCatalogEnrollment(record.value);
     if (record.value.field_rekey) |other| if (other.rows_copied == null) return error.FileBusy;
     const io = authority.io.io();
+    const sealed_source = if (record.value.file_rewrap) |pending| blk: {
+        try step.matchPending(pending, key_id);
+        if (pending.verified_envelope_sha256 != null and !pending.source_fenced) return error.SourceFileChanged;
+        break :blk !pending.published and pending.verified_envelope_sha256 != null;
+    } else step.verified_successor != null;
+    // The sealed source cannot change during verification or become a
+    // different predecessor at cutover. Opening an idle Lite writer here
+    // could checkpoint the file even when the operation only inspects it.
+    // The published job still needs its successor writer to release the fence.
+    const cold_source = sealed_source and !cancel and !handle.protected_owners.contains(id);
+    const owner = if (cold_source) cold: {
+        if (handle.owned_lite_backend != null) return error.UnsupportedSqlExecution;
+        const source = try protected.pathAlloc(handle.alloc, handle.embedded_path orelse return error.InvalidArgument, .{ .id = id, .name = name, .protection = record.value });
+        defer handle.alloc.free(source);
+        break :cold try protected.openRecordedFile(handle.alloc, io, source, try authority.config(record.value), record.value.relational_schema);
+    } else try getProtected(handle, name);
+    defer if (cold_source) owner.close();
     var wrapping = authority.disk;
     wrapping.wrapping_key_id = key_id;
     var scratch = std.heap.ArenaAllocator.init(handle.alloc);
     defer scratch.deinit();
     if (record.value.file_rewrap) |pending| {
-        if (!std.mem.eql(u8, pending.successor.wrapping_key_id, key_id)) return error.FileBusy;
         if (pending.published) {
-            if (cancel) return error.InvalidArgument;
+            try work.check();
             try finishFileRewrap(handle, id, record.value, owner, secret, pending);
             return true;
         }
     } else {
+        if (try step.completed(scratch.allocator(), record.value, owner, secret, key_id)) return false;
+        if (step.verified_successor != null) return error.SourceFileChanged;
         if (cancel) return false;
         const already = switch (owner) {
             inline else => |t| try t.fileUsesWrappingKey(secret, key_id),
         };
-        if (already) return false;
+        if (already) {
+            if (step.operation_id != null) return error.SourceFileChanged;
+            return false;
+        }
         try wrapping.validate();
         var version: [16]u8 = undefined;
         try io.randomSecure(&version);
@@ -823,6 +919,7 @@ pub fn rewrapProtected(handle: *h.Handle, name: []const u8, secret: []const u8, 
             inline else => |t| try t.generationKeyDependencies(scratch.allocator(), secret),
         };
         var plan: catalog.FileRewrap = .{
+            .operation_id = step.operation_id,
             .source_version = record.value.activeFileVersion(),
             .file_id = keys.file_id,
             .successor = .{ .version = version, .wrapping_key_id = key_id },
@@ -831,6 +928,7 @@ pub fn rewrapProtected(handle: *h.Handle, name: []const u8, secret: []const u8, 
         var rewrap_record = record.value;
         rewrap_record.file_rewrap = plan;
         rewrap_record.enrolled_file_id = keys.file_id;
+        try work.check();
         try replaceProtection(handle, id, rewrap_record);
     }
     var job = record.value.file_rewrap.?;
@@ -851,17 +949,20 @@ pub fn rewrapProtected(handle: *h.Handle, name: []const u8, secret: []const u8, 
                 .version = job.successor.version,
                 .keys = keys,
                 .cancelled_rewrap = true,
+                .rewrap_operation_id = job.operation_id,
             }, secret);
         } else |err| {
             if (err != error.FileNotFound) return err;
             try @import("antfly_runtime_fs").fs_paths.syncDirPortable(io, std.fs.path.dirname(path).?);
         }
+        try work.check();
         try fileRewrapFence(owner, secret, job.successor.version, .release);
         try replaceProtection(handle, id, cleared);
         return true;
     }
     try wrapping.validate();
     if (!job.source_fenced) {
+        try work.check();
         try fileRewrapFence(owner, secret, job.successor.version, .install);
         job.source_fenced = true;
         job.tag = try job.authenticate(handle.alloc, record.value.policy.id, secret);
@@ -879,27 +980,80 @@ pub fn rewrapProtected(handle: *h.Handle, name: []const u8, secret: []const u8, 
     const destination: Record = .{ .id = id, .name = name, .protection = next };
     const path = try protected.pathAlloc(handle.alloc, handle.embedded_path.?, destination);
     defer handle.alloc.free(path);
+    const limit = step.max_file_bytes orelse std.math.maxInt(u64);
     if (std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false })) |existing| {
         if (existing.kind != .file) return error.SourceFileChanged;
+        if (existing.size > limit) return error.LiteStorageBudgetExceeded;
         // The previous attempt could have stopped after the rename.
         try @import("antfly_runtime_fs").fs_paths.syncDirPortable(io, std.fs.path.dirname(path).?);
     } else |err| {
         if (err != error.FileNotFound) return err;
+        // Never silently regenerate a sealed candidate with a new envelope.
+        if (job.verified_envelope_sha256 != null or step.verified_successor != null) return error.SourceFileChanged;
         switch (owner) {
-            inline else => |t| _ = try t.copyRewrappedFile(secret, path, wrapping.provider(), key_id),
+            inline else => |t| _ = try t.copyRewrappedFileWithWork(secret, path, wrapping.provider(), key_id, limit, work),
         }
     }
-    const opened = try protected.mountNamed(handle, destination, .open);
-    var published = false;
-    errdefer if (!published) opened.close();
+    try work.check();
+    const file = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
+    if (file.kind != .file) return error.SourceFileChanged;
+    if (file.size > limit) return error.LiteStorageBudgetExceeded;
+    const opened = if (step.stage_only)
+        try protected.openRecordedFile(handle.alloc, io, path, try authority.config(next), next.relational_schema)
+    else
+        try protected.mountNamed(handle, destination, .open);
+    var cached = false;
+    defer if (!cached) opened.close();
     try fileRewrapFence(opened, secret, job.successor.version, .verify);
+    // Also re-admit a successor left by a lost reply after the rename.
+    // Verify the mounted generation, including the active page tree, before
+    // the catalog can select it. The source stays fenced on cancellation.
+    const envelope = switch (opened) {
+        inline else => |table| verified: {
+            const keys = try table.generationKeyDependencies(scratch.allocator(), secret);
+            if (!std.mem.eql(u8, &keys.file_id, &job.file_id) or
+                !std.mem.eql(u8, keys.file_wrapping_key_id, key_id)) return error.SourceFileChanged;
+            const actual = keys.file_envelope_sha256 orelse return error.SourceFileChanged;
+            if (job.verified_envelope_sha256) |expected| {
+                if (!std.crypto.timing_safe.eql([32]u8, expected, actual)) return error.SourceFileChanged;
+            }
+            try table.verifyFileIntegrity(secret, work);
+            const checked = try table.inventoryFileStat(secret);
+            if (checked.inode != file.inode) return error.SourceFileChanged;
+            if (checked.size > limit) return error.LiteStorageBudgetExceeded;
+            break :verified actual;
+        },
+    };
+    const observed = try std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
+    if (observed.kind != .file or observed.inode != file.inode) return error.SourceFileChanged;
+    if (observed.size > limit) return error.LiteStorageBudgetExceeded;
+    if (step.stage_only) {
+        // Keep the source selected and fenced. Repeated verification is
+        // read-only once the cold successor has a signed envelope receipt.
+        try work.check();
+        if (job.verified_envelope_sha256 == null) {
+            job.verified_envelope_sha256 = envelope;
+            job.tag = try job.authenticate(handle.alloc, previous.policy.id, secret);
+            var staged = previous;
+            staged.file_rewrap = job;
+            try replaceProtection(handle, id, staged);
+        }
+        return true;
+    }
     job.published = true;
     job.tag = try job.authenticate(handle.alloc, next.policy.id, secret);
     next.file_rewrap = job;
+    // Once the commit starts, finish the in-process handoff even if the
+    // deadline expires. A lost response is reconciled using file_rewrap.
+    try work.check();
     try replaceProtection(handle, id, next);
-    handle.protected_owners.getPtr(id).?.* = opened;
-    published = true;
-    owner.close();
+    // Only replace an existing cache entry. Offline cutover closes both
+    // handles before returning, so its next inventory is a cold observation.
+    if (!cold_source) {
+        handle.protected_owners.getPtr(id).?.* = opened;
+        cached = true;
+        owner.close();
+    }
     try finishFileRewrap(handle, id, record.value, opened, secret, record.value.file_rewrap.?);
     return true;
 }

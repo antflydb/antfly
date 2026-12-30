@@ -142,6 +142,16 @@ fn run(db: *DB, alloc: std.mem.Allocator, out: *contract.ProbeResult) !void {
     mark(out, "close_statement");
     snapshot.deinit();
     snapshot_open = false;
+    mark(out, "session_lookup_batch");
+    var hydration = std.heap.ArenaAllocator.init(alloc);
+    defer hydration.deinit();
+    const a = hydration.allocator();
+    const layout = try local.sql_catalog.Row.TypedLayout.init(a, &.{ "id", "label" });
+    const hydrated = try session.lookupSqlBatch(a, &.{ "missing", "a" }, layout, 256 * 1024);
+    if (hydrated.consumed != 2 or hydrated.rows.len != 2 or hydrated.rows[0] != null) return error.InvalidArgument;
+    const original = hydrated.rows[1] orelse return error.InvalidArgument;
+    if ((try original.typed_cells.?.at(0)).value.integer != 9007199254740993) return error.InvalidArgument;
+    // Hydration neither advances the ordered iterator nor refreshes the cut.
     mark(out, "page");
     var page = try session.nextViewPage(alloc, 1);
     var page_open = true;
@@ -162,9 +172,14 @@ fn run(db: *DB, alloc: std.mem.Allocator, out: *contract.ProbeResult) !void {
         if (err != error.Canceled) return err;
         out.canceled = 1;
     }
+    mark(out, "cancel_session_lookup");
+    if (session.lookupSqlBatch(a, &.{"missing"}, layout, 256 * 1024)) |_| return error.InvalidArgument else |err| {
+        if (err != error.Canceled) return err;
+    }
     mark(out, "close_session");
     session.deinit();
     session_open = false;
+    if (!std.mem.eql(u8, (try original.typed_cells.?.at(1)).value.string, "retained across close")) return error.InvalidArgument;
     mark(out, "reader_batch");
     try verifyReader(db, alloc, out);
     mark(out, "numeric_array_values");

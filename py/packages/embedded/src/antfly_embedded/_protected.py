@@ -43,6 +43,10 @@ def _copy_limits(timeout_ms: int | None, max_batch_bytes: int | None) -> dict[st
     return limits
 
 
+def _valid_lifecycle_id(value: object) -> bool:
+    return isinstance(value, str) and value != "0" * 32 and re.fullmatch("[0-9a-f]{32}", value) is not None
+
+
 def protected_call(
     root: Database,
     operation: str,
@@ -292,18 +296,46 @@ class ProtectedTable:
         (result,) = protected_call(self._root, "protected_key_dependencies", self._name, operator_secret, outputs=1)
         return _key_dependency_report(result, include_descriptors)
 
-    def retired_key_dependencies(self, version: str | None, *, operator_secret: bytes) -> dict:
+    def _lifecycle_options(self, timeout_ms: int | None) -> dict[str, int]:
+        limit = _copy_limits(timeout_ms, None)
+        # An older parser could silently ignore stage_only and publish the file.
+        if getattr(self._root._lib, "antfly_db_protected_retired_file", None) is None:
+            raise errors.UnsupportedError(
+                message="This native library does not support protected lifecycle timeouts or staged file rewraps"
+            )
+        return limit
+
+    def _bounded_retired_file(
+        self, action: str, version: str | None, operator_secret: bytes, timeout_ms: int, digest: bytes | None = None
+    ) -> bytes | None:
+        if version is not None and not _valid_lifecycle_id(version):
+            raise ValueError("version must be None or a nonzero 32-digit lowercase hexadecimal string")
+        request = {"action": action, "version": version, **self._lifecycle_options(timeout_ms)}
+        if digest is not None:
+            request["envelope_sha256"] = digest.hex()
+        (result,) = protected_call(
+            self._root, "protected_retired_file", self._name, operator_secret, encode_json_input(request), outputs=1
+        )
+        return result
+
+    def retired_key_dependencies(
+        self, version: str | None, *, operator_secret: bytes, timeout_ms: int | None = None
+    ) -> dict:
         """Authenticate a retained generation and return its file and field key descriptors.
 
         Pass a version from file_inventory(), using None for the original unsuffixed file.
-        Both historical wrapping keys must be available.
+        Both historical wrapping keys must be available. Optional timeout_ms
+        bounds this call in milliseconds.
         """
         if not isinstance(operator_secret, bytes):
             raise TypeError("operator_secret must be bytes")
-        suffix = b"" if version is None else encode_text(version)
-        (result,) = protected_call(
-            self._root, "protected_retired_key_dependencies", self._name, operator_secret, suffix, outputs=1
-        )
+        if timeout_ms is None:
+            suffix = b"" if version is None else encode_text(version)
+            (result,) = protected_call(
+                self._root, "protected_retired_key_dependencies", self._name, operator_secret, suffix, outputs=1
+            )
+        else:
+            result = self._bounded_retired_file("dependencies", version, operator_secret, timeout_ms)
         return _key_dependency_report(result, include_descriptors=True)
 
     def file_inventory(self, *, operator_secret: bytes) -> dict:
@@ -313,21 +345,42 @@ class ProtectedTable:
         (result,) = protected_call(self._root, "protected_inventory_files", self._name, operator_secret, outputs=1)
         return decode_protected_response(result)
 
-    def verify_retired_file(self, version: str | None, *, operator_secret: bytes) -> None:
-        """Authenticate a recorded predecessor and its historical file and field wrappers."""
+    def verify_retired_file(
+        self, version: str | None, *, operator_secret: bytes, timeout_ms: int | None = None
+    ) -> None:
+        """Authenticate a predecessor and its wrappers, optionally bounded in milliseconds."""
         if not isinstance(operator_secret, bytes):
             raise TypeError("operator_secret must be bytes")
+        if timeout_ms is not None:
+            result = self._bounded_retired_file("verify", version, operator_secret, timeout_ms)
+            if decode_protected_response(result) is not True:
+                raise RuntimeError("native library did not verify the retired file")
+            return
         suffix = b"" if version is None else encode_text(version)
         protected_call(self._root, "protected_verify_retired_file", self._name, operator_secret, suffix)
 
     def reclaim_retired_file(
-        self, version: str | None, *, envelope_sha256: bytes | None = None, operator_secret: bytes
+        self,
+        version: str | None,
+        *,
+        envelope_sha256: bytes | None = None,
+        operator_secret: bytes,
+        timeout_ms: int | None = None,
     ) -> bool:
-        """Remove an idle predecessor by digest or a cancelled file rewrap by suffix."""
+        """Remove an idle predecessor by digest or a cancelled file rewrap by suffix.
+
+        Optional timeout_ms bounds one attempt. Retry with the same version and digest.
+        """
         if not isinstance(operator_secret, bytes):
             raise TypeError("operator_secret must be bytes")
         if envelope_sha256 is not None and (not isinstance(envelope_sha256, bytes) or len(envelope_sha256) != 32):
             raise ValueError("envelope_sha256 must be 32 bytes")
+        if timeout_ms is not None:
+            result = self._bounded_retired_file("reclaim", version, operator_secret, timeout_ms, envelope_sha256)
+            removed = decode_protected_response(result)
+            if not isinstance(removed, bool):
+                raise RuntimeError("native library did not report retired file removal")
+            return removed
         suffix = b"" if version is None else encode_text(version)
         (result,) = protected_call(
             self._root,
@@ -420,17 +473,68 @@ class ProtectedTable:
         )
         return decode_protected_response(result)
 
-    def rewrap_key(self, scope: str, key_id: str, *, operator_secret: bytes, cancel: bool = False) -> bool:
+    def rewrap_key(
+        self,
+        scope: str,
+        key_id: str,
+        *,
+        operator_secret: bytes,
+        cancel: bool = False,
+        timeout_ms: int | None = None,
+        operation_id: str | None = None,
+        stage_only: bool = False,
+        verified_successor: dict[str, str] | None = None,
+        max_file_bytes: int | None = None,
+    ) -> bool:
         """Rotate a wrapping key or cancel a file rewrap before cutover.
 
-        Retry an interrupted file rewrap with the same key ID. A completed
-        retry returns False once the file or field already uses that key.
+        For a staged file rewrap, persist a fresh operation_id and use
+        stage_only=True to prepare the successor. Supply its version and
+        file_envelope_sha256 in verified_successor to recheck that exact
+        file with stage_only=True or publish it with stage_only=False.
+        Use cancel=True with just the operation and key IDs to abandon it.
+
+        Keep the same IDs on retry. Staging and verification return True.
+        A completed publication or cancellation retry returns False.
+        Optional timeout_ms bounds one attempt in milliseconds.
+        Optional max_file_bytes bounds the file copied or verified in a
+        staged operation, including publication.
         """
         if scope not in {"file", "field"} or not isinstance(operator_secret, bytes):
             raise ValueError("specify a file or field scope and an operator secret in bytes")
-        request: dict[str, str | bool] = {"scope": scope, "key_id": key_id}
+        if (
+            type(stage_only) is not bool
+            or type(cancel) is not bool
+            or (cancel and (scope != "file" or stage_only or verified_successor is not None))
+        ):
+            raise ValueError("invalid staged rewrap action")
+        request: dict[str, Any] = {"scope": scope, "key_id": key_id}
+        if operation_id is not None or stage_only or verified_successor is not None:
+            if scope != "file" or not _valid_lifecycle_id(operation_id):
+                raise ValueError("a staged file rewrap requires a nonzero 32-digit lowercase hexadecimal operation_id")
+            request["operation_id"] = operation_id
+            if stage_only:
+                request["stage_only"] = True
+            if verified_successor is not None:
+                if (
+                    type(verified_successor) is not dict
+                    or set(verified_successor) != {"version", "file_envelope_sha256"}
+                    or not _valid_lifecycle_id(verified_successor["version"])
+                    or type(verified_successor["file_envelope_sha256"]) is not str
+                    or not re.fullmatch("[0-9a-f]{64}", verified_successor["file_envelope_sha256"])
+                ):
+                    raise ValueError("expected a verified_successor with a file version and file_envelope_sha256")
+                request["verified_successor"] = dict(verified_successor)
+            elif not stage_only and not cancel:
+                raise ValueError("publishing a staged file rewrap requires verified_successor")
+        if max_file_bytes is not None:
+            if operation_id is None or cancel or type(max_file_bytes) is not int or not 0 < max_file_bytes < 2**64:
+                raise ValueError("max_file_bytes requires a staged file rewrap and a positive uint64 limit")
+            request["max_file_bytes"] = max_file_bytes
         if cancel:
             request["cancel"] = True
+        if timeout_ms is not None or operation_id is not None:
+            request.update(self._lifecycle_options(timeout_ms))
         (result,) = protected_call(
             self._root,
             "protected_rewrap_key",
@@ -439,7 +543,10 @@ class ProtectedTable:
             encode_json_input(request),
             outputs=1,
         )
-        return decode_protected_response(result)
+        changed = decode_protected_response(result)
+        if (timeout_ms is not None or operation_id is not None) and not isinstance(changed, bool):
+            raise RuntimeError("native library did not report key rewrap status")
+        return changed
 
     def delete(self, proof: str | bytes, key: str | bytes) -> None:
         protected_call(self._root, "protected_delete", self._name, encode_text(proof), encode_text(key))

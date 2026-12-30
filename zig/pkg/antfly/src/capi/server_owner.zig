@@ -5258,11 +5258,24 @@ pub fn managedFileReadVersioned(owner: ?*anyopaque, request: *const kernel_owner
 fn managedFileReadImpl(owner: ?*anyopaque, request: *const kernel_owner_abi.ManagedFileReadRequest, out_row: *kernel_owner_abi.ManagedFileReadResult, out_version: ?*kernel_owner_abi.ManagedFileReadVersion) kernel_owner_abi.Status {
     out_row.* = .{};
     if (request.version != kernel_owner_abi.abi_version) return .invalid_abi;
-    if (request.decrypt > 1 or request.token.ptr == null or request.token.len == 0 or request.key.ptr == null or request.key.len == 0 or request.key.len > 1024)
+    if (request.decrypt > 1 or request.token.ptr == null or request.token.len == 0 or request.key.ptr == null or request.key.len == 0 or request.key.len > 1024 or
+        request.has_execution_deadline > 1 or (request.has_execution_deadline == 0 and request.execution_deadline_ns != 0) or
+        (request.cancellation_ctx == null) != (request.cancellation_fn == null) or (request.checkpoint_fn != null and request.cancellation_fn == null))
         return .invalid_argument;
     const handle: *ManagedFileHandle = @ptrCast(@alignCast(owner orelse return .invalid_argument));
+    var cancellation = ownerCancellation(request);
+    if (request.checkpoint_fn != null) cancellation.check_fn = struct {
+        fn check(raw: *const anyopaque) !void {
+            const control: *const kernel_owner_abi.ManagedFileReadRequest = @ptrCast(@alignCast(raw));
+            try kernel_error_identity.statusToError(control.checkpoint_fn.?(control.cancellation_ctx));
+        }
+    }.check;
+    const context: @import("antfly_local_sources").api_operation.RequestContext = .{
+        .deadline_ns = if (request.has_execution_deadline != 0) request.execution_deadline_ns else null,
+        .cancellation = cancellation,
+    };
     const a = std.heap.c_allocator;
-    const row = (handle.owner.readRow(a, request.token.slice(), request.key.slice(), request.decrypt == 1, out_version != null) catch |err|
+    const row = (handle.owner.readRow(a, request.token.slice(), request.key.slice(), request.decrypt == 1, out_version != null, &context) catch |err|
         return storageOwnerStatusFromError(err)) orelse return .ok;
     if (out_version) |version| if (row.version) |observed| {
         version.* = .{ .present = 1, .value = observed };
@@ -5302,6 +5315,9 @@ pub fn managedFileOpenRange(owner: ?*anyopaque, request: *const kernel_owner_abi
     if (request.token.ptr == null or request.token.len == 0 or request.lower_inclusive > 1 or request.upper_inclusive > 1 or
         !validRangeBytes(request.lower, 1024) or !validRangeBytes(request.upper, 1024) or
         request.private_count > max_fields or (request.private_count != 0 and request.private_columns == null) or
+        request.project_public > 1 or request.public_count > ManagedRangeTable.RangeOptions.max_public_columns or
+        (request.public_count != 0 and (request.project_public == 0 or request.public_columns == null)) or
+        (request.public_count == 0 and request.public_columns != null) or
         !validRangeBytes(request.candidate_column, 256) or request.candidate_descending > 1 or
         (request.candidate_count == 0 and (request.candidate_column.len != 0 or request.candidate_descending != 0)) or
         (request.candidate_count != 0 and (request.candidate_column.len == 0 or
@@ -5314,6 +5330,12 @@ pub fn managedFileOpenRange(owner: ?*anyopaque, request: *const kernel_owner_abi
     var columns: [max_fields][]const u8 = undefined;
     const requested = columns[0..request.private_count];
     if (request.private_columns) |names| for (names[0..requested.len], requested) |name, *out| {
+        if (name.len == 0 or !validRangeBytes(name, 1024)) return .invalid_argument;
+        out.* = name.slice();
+    };
+    var projected: [ManagedRangeTable.RangeOptions.max_public_columns][]const u8 = undefined;
+    const public_columns = projected[0..request.public_count];
+    if (request.public_columns) |input| for (input[0..public_columns.len], public_columns) |name, *out| {
         if (name.len == 0 or !validRangeBytes(name, 1024)) return .invalid_argument;
         out.* = name.slice();
     };
@@ -5352,6 +5374,7 @@ pub fn managedFileOpenRange(owner: ?*anyopaque, request: *const kernel_owner_abi
         .lower = if (request.lower.len != 0) .{ .key = request.lower.slice(), .inclusive = request.lower_inclusive != 0 } else null,
         .upper = if (request.upper.len != 0) .{ .key = request.upper.slice(), .inclusive = request.upper_inclusive != 0 } else null,
         .private_columns = requested,
+        .public_columns = if (request.project_public != 0) public_columns else null,
         .conditions = filters,
         .public_primary_keys = public_keys,
         .public_candidates = if (request.candidate_count == 0) null else .{
@@ -5409,7 +5432,12 @@ pub fn managedFileRangeNext(cursor: ?*anyopaque, request: *const kernel_owner_ab
             out.private_value = .fromSlice(value.bytes);
         }
     }
-    const status = consume(context, if (rows.len == 0) null else rows.ptr, @intCast(rows.len), @intFromBool(page.more));
+    const status = consume(context, if (rows.len == 0) null else rows.ptr, @intCast(rows.len), @intFromBool(page.more), &.{
+        .records_examined = page.work.records_examined,
+        .primary_lookups = page.work.primary_lookups,
+        .public_scores = page.work.public_scores,
+        .projected_bytes = page.work.projected_bytes,
+    });
     if (status != .ok) handle.failed = true;
     return status;
 }

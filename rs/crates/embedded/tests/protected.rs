@@ -23,6 +23,7 @@ use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    fmt::Write,
     fs,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
@@ -84,6 +85,25 @@ fn bytes(value: &Value) -> Vec<u8> {
         Value::String(s) => s.as_bytes().to_vec(),
         _ => serde_json::from_value(value.clone()).unwrap(),
     }
+}
+
+fn policy_hex(value: &Value) -> String {
+    let mut encoded = String::new();
+    for byte in bytes(value) {
+        write!(&mut encoded, "{byte:02x}").unwrap();
+    }
+    encoded
+}
+
+fn finish_request(job: &Value, publish: bool) -> Value {
+    assert_eq!(job["state"], "verified");
+    assert_eq!(job["table"], "reports");
+    json!({
+        "table_id": job["table_id"], "file_id": job["file_id"], "stage_id": job["stage_id"],
+        "operation_id": job["operation_id"], "source_sha256": job["source_sha256"],
+        "file_sha256": job["file_sha256"], "rows": job["rows"],
+        "publish": publish, "timeout_ms": 60_000,
+    })
 }
 
 fn grant(
@@ -319,7 +339,7 @@ fn field_rekey_resumes_and_reclaims_only_the_pinned_predecessor() {
         let before = parse(&table.key_dependencies_json(SECRET).unwrap());
         let id = before["file_id"].as_str().unwrap();
         assert!(!id.is_empty());
-        let rewrap = br#"{"scope":"field","key_id":"next"}"#;
+        let rewrap = br#"{"scope":"field","key_id":"next","timeout_ms":60000}"#;
         for changed in [true, false] {
             assert_eq!(
                 parse(&table.rewrap_key_json(SECRET, rewrap).unwrap()),
@@ -346,6 +366,13 @@ fn field_rekey_resumes_and_reclaims_only_the_pinned_predecessor() {
                 .rekey_field_json(SECRET, request.to_string().as_bytes())
                 .map(|out| parse(&out))
         };
+        request["copy_limits"] = json!({"timeout_ms":60_000, "max_batch_bytes":1});
+        assert_eq!(advance(&db, &request).unwrap_err(), Error::InvalidArgument);
+        assert_eq!(
+            parse(&table.key_dependencies_json(SECRET).unwrap()),
+            predecessor
+        );
+        request["copy_limits"]["max_batch_bytes"] = json!(2_097_152);
         // Discard the reply before learning which rows were durable.
         drop(advance(&db, &request).unwrap());
         let inventory = parse(&table.file_inventory_json(SECRET).unwrap());
@@ -359,6 +386,7 @@ fn field_rekey_resumes_and_reclaims_only_the_pinned_predecessor() {
         db.close().unwrap();
 
         let db = open(root);
+        request["copy_limits"] = json!({"timeout_ms":45_000});
         let mut changed = request.clone();
         changed["max_rows"] = 2.into();
         assert!(advance(&db, &changed).is_err());
@@ -471,10 +499,55 @@ fn retired_dependencies_follow_the_physical_version_across_file_rewraps() {
             .put(&write, "item", br#"{"notes":"protected","n":1}"#, &[])
             .unwrap();
         let original = parse(&table.key_dependencies_json(SECRET).unwrap());
-        table
-            .rewrap_key_json(SECRET, br#"{"scope":"file","key_id":"next"}"#)
-            .unwrap();
+        let rewrap = |db: &Database, request: &Value| {
+            db.protected_table("reports")
+                .rewrap_key_json(SECRET, request.to_string().as_bytes())
+                .map(|out| parse(&out))
+        };
+        let mut request = json!({
+            "scope":"file", "key_id":"next", "operation_id":"b2".repeat(16),
+            "stage_only":true, "max_file_bytes":67_108_864, "timeout_ms":60_000,
+        });
+        assert_eq!(rewrap(&db, &request).unwrap(), true);
+        let enrollment = parse(&table.policy_json().unwrap());
+        let stage = &enrollment["file_rewrap"];
+        assert_eq!(policy_hex(&stage["operation_id"]), "b2".repeat(16));
+        let claim = json!({
+            "version": policy_hex(&stage["successor"]["version"]),
+            "file_envelope_sha256": policy_hex(&stage["verified_envelope_sha256"]),
+        });
+        db.close().unwrap();
+
+        let db = open(root);
+        let table = db.protected_table("reports");
+        request["verified_successor"] = claim.clone();
+        assert_eq!(rewrap(&db, &request).unwrap(), true);
+        assert_eq!(
+            parse(&table.key_dependencies_json(SECRET).unwrap()),
+            original
+        );
+        request["stage_only"] = false.into();
+        let mut wrong = request.clone();
+        wrong["operation_id"] = json!("c3".repeat(16));
+        assert!(rewrap(&db, &wrong).is_err());
+        wrong = request.clone();
+        wrong["verified_successor"]["file_envelope_sha256"] =
+            original["key_dependencies"]["file_envelope_sha256"].clone();
+        assert!(rewrap(&db, &wrong).is_err());
+        wrong = request.clone();
+        wrong["max_file_bytes"] = 1.into();
+        assert!(rewrap(&db, &wrong).is_err());
+        assert_eq!(
+            parse(&table.key_dependencies_json(SECRET).unwrap()),
+            original
+        );
+        assert_eq!(rewrap(&db, &request).unwrap(), true);
+        assert_eq!(rewrap(&db, &request).unwrap(), false);
         let next = parse(&table.key_dependencies_json(SECRET).unwrap());
+        assert_eq!(
+            next["key_dependencies"]["file_envelope_sha256"],
+            claim["file_envelope_sha256"]
+        );
         assert_eq!(original["file_id"], next["file_id"]);
         assert_ne!(
             original["file_wrapping_key_id"],
@@ -488,6 +561,7 @@ fn retired_dependencies_follow_the_physical_version_across_file_rewraps() {
             .find(|row| row["role"] == "active")
             .unwrap();
         let version = active["version"].as_str().unwrap();
+        assert_eq!(claim["version"], version);
         assert!(
             table
                 .retired_key_dependencies_json(SECRET, version)
@@ -513,11 +587,37 @@ fn retired_dependencies_follow_the_physical_version_across_file_rewraps() {
             before["field_envelope_sha256"],
             after["field_envelope_sha256"]
         );
+        let bounded = |request: &Value| {
+            table
+                .retired_file_json(SECRET, request.to_string().as_bytes())
+                .map(|out| parse(&out))
+        };
+        assert_eq!(
+            table.retired_file_json(SECRET, b"").unwrap_err(),
+            Error::InvalidArgument
+        );
+        assert!(bounded(&json!({"action":"verify","version":null,"timeout_ms":0})).is_err());
         for (suffix, expected) in [("", original), (version, next)] {
             assert_eq!(
                 parse(&table.retired_key_dependencies_json(SECRET, suffix).unwrap()),
                 expected
             );
+            let mut action = json!({
+                "action":"verify", "version":(!suffix.is_empty()).then_some(suffix), "timeout_ms":60_000
+            });
+            assert_eq!(bounded(&action).unwrap(), true);
+            action["action"] = "dependencies".into();
+            assert_eq!(bounded(&action).unwrap(), expected);
+            action["envelope_sha256"] =
+                expected["key_dependencies"]["file_envelope_sha256"].clone();
+            assert!(bounded(&action).is_err());
+            action["action"] = "reclaim".into();
+            let mut wrong = action.clone();
+            wrong["envelope_sha256"] = current["key_dependencies"]["file_envelope_sha256"].clone();
+            assert!(bounded(&wrong).is_err());
+            assert_eq!(bounded(&action).unwrap(), true);
+            assert_eq!(bounded(&action).unwrap(), false);
+            assert!(table.retired_key_dependencies_json(SECRET, suffix).is_err());
         }
         assert!(
             table
@@ -545,8 +645,11 @@ fn bounded_plaintext_staging_retries_the_acknowledged_window_after_reopen() {
         input.close().unwrap();
         let pin = format!("{:x}", Sha256::digest(fs::read(&source).unwrap()));
         let operation = "1234567890abcdef1234567890abcdef";
-        let page = |db: &Database, id: &str, after: u64, limit: u32| {
-            let window = json!({"operation_id":id,"after_rows":after,"max_rows":limit});
+        let copy_page = |db: &Database, id: &str, after: u64, limit: u32, budget: u32| {
+            let window = json!({
+                "operation_id":id, "after_rows":after, "max_rows":limit,
+                "copy_limits":{"max_batch_bytes":budget,"timeout_ms":60_000}
+            });
             db.protected_table("reports")
                 .stage_plaintext_page_json(
                     SECRET,
@@ -557,12 +660,19 @@ fn bounded_plaintext_staging_retries_the_acknowledged_window_after_reopen() {
                 )
                 .map(|out| parse(&out))
         };
+        let page = |db: &Database, id: &str, after: u64, limit: u32| {
+            copy_page(db, id, after, limit, 2_097_152)
+        };
         let db = open(root);
         assert!(page(&db, &operation.to_uppercase(), 0, 1).is_err());
         assert!(page(&db, &"0".repeat(32), 0, 1).is_err());
         assert!(page(&db, operation, 0, 0).is_err());
         assert!(page(&db, operation, 0, 257).is_err());
         assert!(page(&db, operation, 1, 1).is_err());
+        assert_eq!(
+            copy_page(&db, operation, 0, 1, 1).unwrap_err(),
+            Error::InvalidArgument
+        );
         let first = page(&db, operation, 0, 1).unwrap();
         let id = first["file_id"].as_str().unwrap();
         assert_eq!(first["source_sha256"], pin);
@@ -595,11 +705,51 @@ fn bounded_plaintext_staging_retries_the_acknowledged_window_after_reopen() {
         assert_eq!(verified["verified"], true);
         fs::remove_file(&source).unwrap();
         assert_eq!(page(&db, operation, 1, 2).unwrap(), verified);
-        let published = parse(
-            &table
-                .migrate_plaintext_json(SECRET, SCHEMA, &source, &pin)
-                .unwrap(),
+        let jobs = parse(&db.pending_protected_migrations_json(SECRET).unwrap());
+        let mut request = finish_request(&jobs[0], false);
+        assert_eq!(request["file_id"], id);
+        assert_eq!(request["operation_id"], operation);
+        let finish = |db: &Database, request: &Value| {
+            db.protected_table("reports")
+                .finish_plaintext_json(SECRET, SCHEMA, request.to_string().as_bytes())
+                .map(|out| parse(&out))
+        };
+        assert_eq!(
+            table
+                .finish_plaintext_json(SECRET, SCHEMA, b"")
+                .unwrap_err(),
+            Error::InvalidArgument
         );
+        let checked = finish(&db, &request).unwrap();
+        assert!(checked.get("verified").is_none());
+        assert!(table.policy_json().is_err());
+        db.close().unwrap();
+
+        let db = open(root);
+        let table = db.protected_table("reports");
+        assert_eq!(finish(&db, &request).unwrap(), checked);
+        request["publish"] = true.into();
+        for (field, value) in [
+            ("table_id", json!(0)),
+            ("stage_id", json!("cc".repeat(16))),
+            ("file_id", json!("dd".repeat(16))),
+            ("operation_id", Value::Null),
+            ("source_sha256", json!("aa".repeat(32))),
+            ("file_sha256", json!("bb".repeat(32))),
+            ("rows", json!(2)),
+            ("timeout_ms", json!(0)),
+        ] {
+            let mut wrong = request.clone();
+            wrong[field] = value;
+            assert!(finish(&db, &wrong).is_err(), "accepted changed {field}");
+        }
+        assert_eq!(
+            parse(&db.pending_protected_migrations_json(SECRET).unwrap()),
+            jobs
+        );
+        let published = finish(&db, &request).unwrap();
+        assert_eq!(published, checked);
+        assert!(!source.exists());
         assert_eq!(published["file_id"], id);
         assert_eq!(published["rows"], 3);
         let doctor = grant(
@@ -673,6 +823,14 @@ fn migrate_released_plaintext_and_restore_a_pinned_hosted_backup() {
         assert_eq!(pending[0]["state"], "verified");
         let table = db.protected_table("reports");
         assert!(table.cancel_plaintext_copy(SECRET, id).is_err());
+        let verification = finish_request(&pending[0], false);
+        assert!(verification["operation_id"].is_null());
+        assert_eq!(
+            table
+                .finish_plaintext_json(SECRET, SCHEMA, verification.to_string().as_bytes())
+                .unwrap(),
+            receipt
+        );
         assert!(
             table
                 .migrate_plaintext_json(SECRET, SCHEMA, &source, &wrong)

@@ -371,6 +371,57 @@ Verify retained files before cleanup. Reclaim an idle predecessor only after
 recovery and retention checks, using its raw 32-byte envelope digest. Local
 reclamation cannot establish whether external backups still depend on a key.
 
+For a per-call timeout, supply `timeout_ms` in the `RewrapKeyJSON` request
+or use `VerifyRetiredFileWithTimeout`, `RetiredKeyDependenciesJSONWithTimeout`
+and `ReclaimRetiredFileJSONWithTimeout`. The final argument is a positive
+`uint32` count of milliseconds. Older libraries return `Unsupported` for
+these bounded operations. Omitting the timeout preserves existing behavior.
+
+```go
+if err := table.VerifyRetiredFileWithTimeout(secret, suffix, 60_000); err != nil {
+    return err
+}
+report, err := table.RetiredKeyDependenciesJSONWithTimeout(secret, suffix, 60_000)
+```
+
+After a timeout, inspect the file inventory before retrying with the same
+key ID or predecessor suffix and envelope digest. A timeout alone does
+not establish whether an update was published.
+
+### Staging a file wrapping key change
+
+For a one-shot `RewrapKeyJSON` request, supply `scope` and `key_id`. For
+staged file rotation, persist a fresh nonzero operation ID of 32 lowercase
+hex digits before calling `RewrapKeyJSON`. The following request prepares
+the file and fences writes to the source until publication or cancellation.
+
+```json
+{
+  "scope": "file",
+  "key_id": "next",
+  "operation_id": "3ea24ca0ecc54d8bb382e67fdce3ff05",
+  "stage_only": true,
+  "timeout_ms": 60000,
+  "max_file_bytes": 1073741824
+}
+```
+
+Read `file_rewrap` from `PolicyJSON` and match `operation_id` and
+`successor.wrapping_key_id` against your request. Persist `successor.version`
+and `verified_envelope_sha256` as `verified_successor.version` and
+`verified_successor.file_envelope_sha256`. Encode their raw bytes as 32 and
+64 lowercase hex digits respectively. Policy JSON represents binary values
+as byte arrays or UTF-8 strings.
+
+Send that object under `verified_successor` with the original request to
+recheck the exact file. Omit `stage_only` to publish it. Keep the same IDs and
+claim on retry. To cancel before publication, send the IDs, file scope and
+`cancel: true` without `verified_successor`, `stage_only` or `max_file_bytes`.
+Staging and verification return JSON true. Completed publication and
+cancellation retries return JSON false. The optional `max_file_bytes` is a
+positive `uint64` bounding successor copy and verification. Older native
+libraries return `Unsupported` for staged calls, even without a timeout.
+
 ## SQL and multiple tables
 
 Importing this package registers the `antfly` driver with `database/sql`:

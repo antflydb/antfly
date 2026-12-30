@@ -23,6 +23,7 @@ const std = h.std;
 const Slice = h.capi.Slice;
 const Buffer = h.capi.Buffer;
 const Code = h.capi.ErrorCode;
+const CopyLimits = @import("../storage/lite/protected_copy.zig").Limits;
 
 fn call(ptr: ?*anyopaque, comptime write: bool, args: anytype, comptime body: anytype) Code {
     h.capi.clearLastError();
@@ -278,7 +279,7 @@ fn inventoryFiles(root: *h.Handle, name: []const u8, secret: []const u8, out: *B
 pub fn antfly_db_protected_verify_retired_file(ptr: ?*anyopaque, name: Slice, operator_secret: Slice, generation_suffix: Slice) callconv(.c) Code {
     if (comptime @import("../storage/engine_selection.zig").enabled)
         return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_verify_retired_file), .{ .name = "antfly_db_protected_verify_retired_file" }), .{ ptr, name, operator_secret, generation_suffix });
-    return call(ptr, false, .{ name.bytes(), operator_secret.bytes(), generation_suffix.bytes(), null }, verifyRetiredFile);
+    return call(ptr, false, .{ name.bytes(), operator_secret.bytes(), generation_suffix.bytes(), null, false, null }, verifyRetiredFile);
 }
 
 pub fn antfly_db_protected_retired_key_dependencies(ptr: ?*anyopaque, name: Slice, operator_secret: Slice, generation_suffix: Slice, out_ptr: ?*Buffer) callconv(.c) Code {
@@ -286,14 +287,15 @@ pub fn antfly_db_protected_retired_key_dependencies(ptr: ?*anyopaque, name: Slic
         return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_retired_key_dependencies), .{ .name = "antfly_db_protected_retired_key_dependencies" }), .{ ptr, name, operator_secret, generation_suffix, out_ptr });
     const out = out_ptr orelse return h.capi.mapError(error.InvalidArgument);
     out.* = .{};
-    return call(ptr, false, .{ name.bytes(), operator_secret.bytes(), generation_suffix.bytes(), out }, verifyRetiredFile);
+    return call(ptr, false, .{ name.bytes(), operator_secret.bytes(), generation_suffix.bytes(), null, true, out }, verifyRetiredFile);
 }
 
-fn verifyRetiredFile(root: *h.Handle, name: []const u8, secret: []const u8, suffix: []const u8, out: ?*Buffer) !void {
+fn verifyRetiredFile(root: *h.Handle, name: []const u8, secret: []const u8, suffix: []const u8, timeout_ms: ?u32, dependencies: bool, out: ?*Buffer) !void {
     if (!h.liteOpenModeCanWrite(root.open_mode)) return error.ReadOnly;
     const authority = root.protected_authority orelse return error.Forbidden;
     try @import("../storage/lite/protected_documents.zig").requireOperator(authority.secret, secret);
     const version = try protected.decodeGenerationVersion(suffix);
+    const work = try (CopyLimits{ .timeout_ms = timeout_ms }).start(authority.io.io());
     try catalog.loadCatalog(root);
     const id = root.embedded_table_records.get(name) orelse return error.UndefinedTable;
     const record = root.protected_records.get(id) orelse return error.InvalidProtectedFieldPolicy;
@@ -301,8 +303,12 @@ fn verifyRetiredFile(root: *h.Handle, name: []const u8, secret: []const u8, suff
     // Hold the result until the reservation fence and final path identity
     // have also been verified. A failed verification cannot publish bytes.
     errdefer if (report.bytes) |bytes| report.allocator.free(bytes);
-    try protected.verifyRetiredGeneration(root, id, record.value, version, secret, if (out != null) &report else null);
+    try protected.verifyRetiredGeneration(root, id, record.value, version, secret, if (dependencies) &report else null, work);
     if (out) |target| {
+        if (!dependencies) {
+            target.* = try api.stringifyJson(true);
+            return;
+        }
         const bytes = report.bytes orelse return error.SourceFileChanged;
         target.* = .{ .ptr = bytes.ptr, .len = bytes.len };
     }
@@ -313,20 +319,51 @@ pub fn antfly_db_protected_reclaim_retired_file(ptr: ?*anyopaque, name: Slice, o
         return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_reclaim_retired_file), .{ .name = "antfly_db_protected_reclaim_retired_file" }), .{ ptr, name, operator_secret, generation_suffix, envelope_sha256, out_ptr });
     const out = out_ptr orelse return h.capi.mapError(error.InvalidArgument);
     out.* = .{};
-    return call(ptr, true, .{ name.bytes(), operator_secret.bytes(), generation_suffix.bytes(), envelope_sha256.bytes(), out }, reclaimRetiredFile);
+    return call(ptr, true, .{ name.bytes(), operator_secret.bytes(), generation_suffix.bytes(), envelope_sha256.bytes(), null, out }, reclaimRetiredFile);
 }
 
-fn reclaimRetiredFile(root: *h.Handle, name: []const u8, secret: []const u8, suffix: []const u8, digest: []const u8, out: *Buffer) !void {
+fn reclaimRetiredFile(root: *h.Handle, name: []const u8, secret: []const u8, suffix: []const u8, digest: []const u8, timeout_ms: ?u32, out: *Buffer) !void {
     if (!h.liteOpenModeCanWrite(root.open_mode)) return error.ReadOnly;
     const authority = root.protected_authority orelse return error.Forbidden;
     try @import("../storage/lite/protected_documents.zig").requireOperator(authority.secret, secret);
     if (digest.len != 0 and digest.len != 32) return error.InvalidArgument;
     const version = try protected.decodeGenerationVersion(suffix);
+    const work = try (CopyLimits{ .timeout_ms = timeout_ms }).start(authority.io.io());
     try catalog.loadCatalog(root);
     const id = root.embedded_table_records.get(name) orelse return error.UndefinedTable;
     const record = root.protected_records.get(id) orelse return error.InvalidProtectedFieldPolicy;
-    const removed = try protected.reclaimRetiredGeneration(root, id, record.value, version, if (digest.len == 0) null else digest[0..32].*, secret);
+    const removed = try protected.reclaimRetiredGeneration(root, id, record.value, version, if (digest.len == 0) null else digest[0..32].*, secret, work);
     out.* = try api.stringifyJson(removed);
+}
+
+/// Bounded operations use the same signed predecessor and removal paths as
+/// the non-timed API. Resolve the intent before acquiring the root guard.
+pub fn antfly_db_protected_retired_file(ptr: ?*anyopaque, name: Slice, operator_secret: Slice, request: Slice, out_ptr: ?*Buffer) callconv(.c) Code {
+    if (comptime @import("../storage/engine_selection.zig").enabled)
+        return @call(.auto, @extern(*const @TypeOf(antfly_db_protected_retired_file), .{ .name = "antfly_db_protected_retired_file" }), .{ ptr, name, operator_secret, request, out_ptr });
+    h.capi.clearLastError();
+    const out = out_ptr orelse return h.capi.mapError(error.InvalidArgument);
+    out.* = .{};
+    const bytes = request.bytes();
+    if (bytes.len > 1024) return h.capi.mapError(error.InvalidArgument);
+    const Request = struct {
+        action: enum { verify, dependencies, reclaim },
+        version: ?[]const u8,
+        envelope_sha256: ?[]const u8 = null,
+        timeout_ms: u32,
+    };
+    const parsed = std.json.parseFromSlice(Request, std.heap.c_allocator, bytes, .{}) catch return h.capi.mapError(error.InvalidArgument);
+    defer parsed.deinit();
+    const op = parsed.value;
+    if (op.timeout_ms == 0 or (op.version != null and op.version.?.len == 0)) return h.capi.mapError(error.InvalidArgument);
+    const suffix = op.version orelse "";
+    if (op.action == .reclaim) {
+        const digest = if (op.envelope_sha256) |hex| operationHex(32, hex) catch return h.capi.mapError(error.InvalidArgument) else null;
+        const raw: []const u8 = if (digest) |*d| d else "";
+        return call(ptr, true, .{ name.bytes(), operator_secret.bytes(), suffix, raw, op.timeout_ms, out }, reclaimRetiredFile);
+    }
+    if (op.envelope_sha256 != null) return h.capi.mapError(error.InvalidArgument);
+    return call(ptr, false, .{ name.bytes(), operator_secret.bytes(), suffix, op.timeout_ms, op.action == .dependencies, out }, verifyRetiredFile);
 }
 
 pub fn antfly_db_protected_rewrap_key(ptr: ?*anyopaque, name: Slice, operator_secret: Slice, request: Slice, out_ptr: ?*Buffer) callconv(.c) Code {
@@ -339,10 +376,31 @@ pub fn antfly_db_protected_rewrap_key(ptr: ?*anyopaque, name: Slice, operator_se
 
 fn rewrap(root: *h.Handle, name: []const u8, secret: []const u8, request: []const u8, out: *Buffer) !void {
     if (request.len > 4096) return error.InvalidArgument;
-    const Request = struct { scope: catalog.RotationScope, key_id: []const u8, cancel: bool = false };
+    const Request = struct {
+        scope: catalog.RotationScope,
+        key_id: []const u8,
+        cancel: bool = false,
+        timeout_ms: ?u32 = null,
+        operation_id: ?[]const u8 = null,
+        stage_only: bool = false,
+        max_file_bytes: ?u64 = null,
+        verified_successor: ?struct { version: []const u8, file_envelope_sha256: []const u8 } = null,
+    };
     const parsed = try std.json.parseFromSlice(Request, root.alloc, request, .{});
     defer parsed.deinit();
-    const changed = try catalog.rewrapProtected(root, name, secret, parsed.value.scope, parsed.value.key_id, parsed.value.cancel);
+    const op = parsed.value;
+    const authority = root.protected_authority orelse return error.Forbidden;
+    const changed = try catalog.rewrapProtected(root, name, secret, op.scope, op.key_id, .{
+        .work = try (CopyLimits{ .timeout_ms = op.timeout_ms }).start(authority.io.io()),
+        .cancel = op.cancel,
+        .operation_id = if (op.operation_id) |id| try operationHex(16, id) else null,
+        .stage_only = op.stage_only,
+        .max_file_bytes = op.max_file_bytes,
+        .verified_successor = if (op.verified_successor) |receipt| .{
+            .version = try operationHex(16, receipt.version),
+            .file_envelope_sha256 = try operationHex(32, receipt.file_envelope_sha256),
+        } else null,
+    });
     out.* = try api.stringifyJson(changed);
 }
 
@@ -447,7 +505,7 @@ pub fn antfly_db_protected_finish_plaintext(ptr: ?*anyopaque, name: Slice, opera
     return call(ptr, true, .{ name.bytes(), operator_secret.bytes(), schema.bytes(), request.bytes(), out }, finishPlaintext);
 }
 
-fn migrationHex(comptime n: usize, input: []const u8) ![n]u8 {
+fn operationHex(comptime n: usize, input: []const u8) ![n]u8 {
     if (input.len != n * 2) return error.InvalidArgument;
     for (input) |digit| if (!std.ascii.isDigit(digit) and (digit < 'a' or digit > 'f')) return error.InvalidArgument;
     var value: [n]u8 = undefined;
@@ -473,12 +531,12 @@ fn finishPlaintext(root: *h.Handle, name: []const u8, secret: []const u8, schema
     const req = parsed.value;
     const limits: @import("../storage/lite/protected_copy.zig").Limits = .{ .timeout_ms = req.timeout_ms };
     const authority = root.protected_authority orelse return error.Forbidden;
-    const result = try catalog.migratePlaintext(root, name, secret, schema, try migrationHex(32, req.source_sha256), !req.publish, .{ .verified = .{
+    const result = try catalog.migratePlaintext(root, name, secret, schema, try operationHex(32, req.source_sha256), !req.publish, .{ .verified = .{
         .table_id = req.table_id,
-        .file_id = try migrationHex(16, req.file_id),
-        .stage_id = try migrationHex(16, req.stage_id),
-        .operation_id = if (req.operation_id) |id| try migrationHex(16, id) else null,
-        .file_sha256 = try migrationHex(32, req.file_sha256),
+        .file_id = try operationHex(16, req.file_id),
+        .stage_id = try operationHex(16, req.stage_id),
+        .operation_id = if (req.operation_id) |id| try operationHex(16, id) else null,
+        .file_sha256 = try operationHex(32, req.file_sha256),
         .rows = req.rows,
         .work = try limits.start(authority.io.io()),
     } });
@@ -500,7 +558,7 @@ fn migratePlaintext(root: *h.Handle, name: []const u8, secret: []const u8, schem
         };
         const parsed = std.json.parseFromSlice(Request, root.alloc, bytes, .{ .duplicate_field_behavior = .@"error" }) catch return error.InvalidArgument;
         defer parsed.deinit();
-        const id = try migrationHex(16, parsed.value.operation_id);
+        const id = try operationHex(16, parsed.value.operation_id);
         const authority = root.protected_authority orelse return error.Forbidden;
         break :blk .{
             .operation_id = id,
@@ -538,7 +596,7 @@ fn rekey(root: *h.Handle, name: []const u8, secret: []const u8, request: []const
 }
 
 comptime {
-    @import("exports.zig").publish(@This(), &.{ "antfly_db_set_protected_table_authority", "antfly_db_set_protected_table_revisions", "antfly_db_protected_table_policy", "antfly_db_protected_put", "antfly_db_protected_document_batch", "antfly_db_protected_document_patch", "antfly_db_protected_document_get_versioned", "antfly_db_protected_get", "antfly_db_protected_delete", "antfly_db_protected_select_json", "antfly_db_protected_select_decrypted_json", "antfly_db_protected_key_dependencies", "antfly_db_protected_inventory_files", "antfly_db_protected_verify_retired_file", "antfly_db_protected_retired_key_dependencies", "antfly_db_protected_reclaim_retired_file", "antfly_db_protected_rewrap_key", "antfly_db_protected_rekey_field", "antfly_db_protected_migrate_plaintext", "antfly_db_protected_stage_plaintext", "antfly_db_protected_stage_plaintext_page", "antfly_db_protected_finish_plaintext", "antfly_db_protected_pending_migrations", "antfly_db_protected_cancel_plaintext_copy" });
+    @import("exports.zig").publish(@This(), &.{ "antfly_db_set_protected_table_authority", "antfly_db_set_protected_table_revisions", "antfly_db_protected_table_policy", "antfly_db_protected_put", "antfly_db_protected_document_batch", "antfly_db_protected_document_patch", "antfly_db_protected_document_get_versioned", "antfly_db_protected_get", "antfly_db_protected_delete", "antfly_db_protected_select_json", "antfly_db_protected_select_decrypted_json", "antfly_db_protected_key_dependencies", "antfly_db_protected_inventory_files", "antfly_db_protected_verify_retired_file", "antfly_db_protected_retired_key_dependencies", "antfly_db_protected_reclaim_retired_file", "antfly_db_protected_retired_file", "antfly_db_protected_rewrap_key", "antfly_db_protected_rekey_field", "antfly_db_protected_migrate_plaintext", "antfly_db_protected_stage_plaintext", "antfly_db_protected_stage_plaintext_page", "antfly_db_protected_finish_plaintext", "antfly_db_protected_pending_migrations", "antfly_db_protected_cancel_plaintext_copy" });
 }
 
 test "capi named protected table enrollment guards ordinary access and database backups across reopen" {

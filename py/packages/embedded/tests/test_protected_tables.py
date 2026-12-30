@@ -107,7 +107,7 @@ def test_finish_plaintext_requires_exact_verified_reservation(monkeypatch, opera
         with pytest.raises(ValueError):
             finish(reservation={k: v for k, v in job.items() if k != key}, publish=True)
     with pytest.raises(TypeError):
-        finish(reservation=job, publish=1)
+        finish(reservation=job, publish=1)  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         finish(reservation=job, publish=True, timeout_ms=0)
     assert len(calls) == 2
@@ -1402,6 +1402,70 @@ def test_document_decryption_redacts_independently_protected_siblings(require_na
         assert table.get(diagnosis, "row", decrypt=True) == ({"patient": {"diagnosis": "condition", "visits": 2}}, None)
 
 
+def test_protected_sql_sparse_and_public_ranking_across_native_batches(require_native, tmp_path):
+    """Compare the embedded physical plans with a statement-independent reference."""
+    from test_file_encryption import write_ring
+
+    secret = secrets.token_bytes(32)
+    options = {
+        "database": "main",
+        "issuer": "hospital",
+        "auth_revision": 7,
+        "catalog_epoch": 4,
+        "file_keyring": str(write_ring(tmp_path / "file.keys")),
+        "field_keyring": str(write_ring(tmp_path / "field.keys")),
+    }
+    reader, writer, decryptor = (digit * 32 for digit in "123")
+    grants = json.dumps({"field": "notes", "read_role": reader, "write_role": writer, "decrypt_role": decryptor})
+    # More than two 64-key batches. Even the first full batch must stop
+    # short of 64 values at the native page byte target.
+    notes = [secrets.token_bytes(4608 + i) for i in range(5)]
+    rows = [(f"r{i:03d}", i % 9, notes[i % len(notes)]) for i in range(139)]
+    with af.open(tmp_path / "source", storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.sql(
+            "CREATE TABLE reports(visits BIGINT NOT NULL, notes BYTEA NOT NULL) "
+            f"WITH (antfly.storage_mode='protected_relational', antfly.managed_encryption='{grants}')"
+        )
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        for i, (key, visits, value) in enumerate(rows):
+            if i % 16 == 0:
+                write = _proof(secret, policy, [writer], "write", relational=True)
+            table.put(write, key, {"visits": visits}, private_bytes=value)
+        read = _proof(secret, policy, [reader, decryptor], "read", relational=True)
+        keys = [key for key, _, _ in rows if key not in {"r002", "r069", "r138"}]
+        alternatives = ", ".join(f"'{k}'" for k in ["absent", *reversed(keys), "r003", "zz"])
+        expected = [[key, str(len(value))] for key, _, value in rows if key in keys][8:136]
+        sparse = f"SELECT r._id, octet_length(r.notes) FROM reports AS r WHERE r._id IN ({alternatives}) ORDER BY r._id LIMIT 128 OFFSET 8"
+        assert table.select(read, sparse, decrypt=True)["rows"] == expected
+
+        query = (
+            "SELECT r._id, octet_length(r.notes) FROM reports AS r "
+            "WHERE r.visits >= $1 ORDER BY r.visits DESC, r._id LIMIT 60 OFFSET 4"
+        )
+        for minimum in (2, 9, 0):
+            permitted = (row for row in rows if row[1] >= minimum)
+            window = sorted(permitted, key=lambda row: (-row[1], row[0]))[4:64]
+            assert table.select(read, query, [minimum], decrypt=True)["rows"] == [
+                [key, str(len(value))] for key, _, value in window
+            ]
+        grouped = "SELECT octet_length(notes), count(*) FROM reports GROUP BY notes"
+        actual = sorted(table.select(read, grouped, decrypt=True)["rows"])
+        assert actual == [[str(len(note)), str(sum(value == note for _, _, value in rows))] for note in notes]
+        joined = (
+            "SELECT a._id, b._id FROM reports AS a JOIN reports AS b ON a.notes = b.notes "
+            "WHERE a._id IN ('r000','r001') AND b._id IN ('r005','r006','r007') ORDER BY a._id"
+        )
+        assert table.select(read, joined, decrypt=True)["rows"] == [["r000", "r005"], ["r001", "r006"]]
+        db.set_protected_table_revisions(8, 4)
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.select(read, query, [9], decrypt=True)
+        public = _proof(secret, policy, [reader], "read", relational=True, auth_revision=8)
+        with pytest.raises(af.errors.InvalidArgumentError):
+            table.select(public, joined, decrypt=True)
+
+
 def test_named_relational_index_roles_survive_archive_and_restore(require_native, tmp_path):
     from test_file_encryption import write_ring
 
@@ -1649,6 +1713,115 @@ def test_named_nested_document_rejects_aliases_and_parent_overwrites(require_nat
         )
 
 
+@pytest.mark.parametrize("relational", [False, True], ids=["document", "relational"])
+def test_staged_file_rewrap_binds_operation_and_verified_successor(require_native, tmp_path, relational):
+    path = tmp_path / "main"
+    secret, options, _ = _migration_config(tmp_path)
+    roles, schema = _signed_table_schema(relational)
+    ring = Path(options["file_keyring"])
+    keys = json.loads(ring.read_text())
+    keys["keys"].append({"id": "next", "key": secrets.token_hex(32)})
+    ring.write_text(json.dumps(keys))
+    cancelled, operation = "a1" * 16, "b2" * 16
+    limit = 64 << 20
+
+    def rewrap(table, operation_id=operation, **kwargs):
+        return table.rewrap_key(
+            "file", "next", operator_secret=secret, operation_id=operation_id, timeout_ms=60_000, **kwargs
+        )
+
+    def successor(table, operation_id):
+        stage = table.policy()["file_rewrap"]
+        assert _policy_hex(stage["operation_id"]) == operation_id
+        return {
+            "version": _policy_hex(stage["successor"]["version"]),
+            "file_envelope_sha256": _policy_hex(stage["verified_envelope_sha256"]),
+        }
+
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        db.create_table("reports", schema)
+        table = db.protected_table("reports")
+        policy = table.policy()["policy"]
+        author = _proof(secret, policy, roles[1:2], "write", relational=relational)
+        public, private = ({"visits": 2}, b"secret\x00") if relational else ({"visits": 2, "notes": "secret"}, None)
+        table.put(author, "one", public, private_bytes=private or b"")
+        assert rewrap(table, cancelled, stage_only=True, max_file_bytes=limit)
+        abandoned = successor(table, cancelled)
+        with pytest.raises(af.errors.AntflyError):
+            rewrap(table, cancel=True)
+        assert rewrap(table, cancelled, cancel=True)
+        assert not rewrap(table, cancelled, cancel=True)
+        (retired,) = table.policy()["retired_generations"]["files"]
+        assert retired["cancelled_rewrap"] and _policy_hex(retired["rewrap_operation_id"]) == cancelled
+        assert _policy_hex(retired["version"]) == abandoned["version"]
+        with pytest.raises(af.errors.AntflyError):
+            rewrap(table, stage_only=True, max_file_bytes=1)
+        assert rewrap(table, stage_only=True, max_file_bytes=limit)
+        claim = successor(table, operation)
+        assert claim["version"] != abandoned["version"]
+
+    source = path / "embedded" / "tables" / f"{policy['table_id']}.aflite"
+
+    def generation(file):
+        stat = file.stat()
+        return (
+            stat.st_dev,
+            stat.st_ino,
+            stat.st_size,
+            stat.st_mtime_ns,
+            stat.st_ctime_ns,
+            hashlib.sha256(file.read_bytes()).digest(),
+        )
+
+    original = generation(source)
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        assert rewrap(table, stage_only=True)
+        assert successor(table, operation) == claim
+        for cancel in (True, False):
+            with pytest.raises(af.errors.AntflyError):
+                table.rewrap_key("file", "next", operator_secret=secret, cancel=cancel)
+        for stage_only in (True, False):
+            with pytest.raises(af.errors.AntflyError):
+                rewrap(table, "c3" * 16, stage_only=stage_only, verified_successor=claim)
+            for key in claim:
+                with pytest.raises(af.errors.AntflyError):
+                    rewrap(table, stage_only=stage_only, verified_successor={**claim, key: "c" * len(claim[key])})
+            with pytest.raises(af.errors.AntflyError):
+                rewrap(table, stage_only=stage_only, verified_successor=claim, max_file_bytes=1)
+        # A verification request must never rebuild a missing candidate.
+        candidate = path / "embedded" / "tables" / f"{policy['table_id']}-{claim['version']}.aflite"
+        moved = candidate.rename(candidate.with_suffix(".held"))
+        try:
+            with pytest.raises(af.errors.AntflyError):
+                rewrap(table, stage_only=True, verified_successor=claim)
+            assert not candidate.exists()
+        finally:
+            moved.rename(candidate)
+        sealed = generation(candidate)
+        assert rewrap(table, stage_only=True, verified_successor=claim, max_file_bytes=limit)
+        assert successor(table, operation) == claim
+        assert generation(source) == original
+        assert generation(candidate) == sealed
+        assert rewrap(table, verified_successor=claim, max_file_bytes=limit)
+    assert generation(source) == original
+
+    with af.open(path, storage=af.Storage.DIRECTORY) as db:
+        db.configure_protected_tables(options, signing_secret=secret)
+        table = db.protected_table("reports")
+        assert not rewrap(table, verified_successor=claim)
+        with pytest.raises(af.errors.AntflyError):
+            rewrap(table, verified_successor=abandoned)
+        with pytest.raises(af.errors.AntflyError):
+            rewrap(table, "c3" * 16, verified_successor=claim)
+        assert _policy_hex(table.policy()["file_rotation"]["version"]) == claim["version"]
+        assert table.key_dependencies(operator_secret=secret)["file_wrapping_key_id"] == "next"
+        read = _proof(secret, policy, [roles[0], roles[2]], "read", relational=relational)
+        assert table.get(read, "one", decrypt=True) == (public, private)
+
+
 @pytest.mark.parametrize("file_cipher", [None, "aes256-gcm"])
 def test_named_protected_key_rotation_retries_from_durable_credentials(require_native, tmp_path, file_cipher):
     path = tmp_path / "main"
@@ -1763,7 +1936,8 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
         db.configure_protected_tables(options, signing_secret=secret)
         table = db.protected_table("reports")
         second_report = table.key_dependencies(operator_secret=secret, include_descriptors=True)
-        assert table.rewrap_key("file", "old", operator_secret=secret)
+        assert table.rewrap_key("file", "old", operator_secret=secret, timeout_ms=60_000)
+        assert not table.rewrap_key("file", "old", operator_secret=secret, timeout_ms=60_000)
         assert table.key_dependencies(operator_secret=secret) == {
             **expected,
             "file_wrapping_key_id": "old",
@@ -1789,6 +1963,7 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
         previous = _policy_hex(second["version"])
         table.verify_retired_file(None, operator_secret=secret)
         assert table.retired_key_dependencies(None, operator_secret=secret) == first_report
+        assert table.retired_key_dependencies(None, operator_secret=secret, timeout_ms=60_000) == first_report
         for version in (previous, active):
             with pytest.raises(af.errors.AntflyError):
                 table.retired_key_dependencies(version, operator_secret=secret)
@@ -1800,9 +1975,13 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
             table.verify_retired_file(active, operator_secret=secret)
         with pytest.raises(af.errors.AntflyError):
             table.verify_retired_file(None, operator_secret=secrets.token_bytes(32))
+        with pytest.raises(af.errors.AntflyError):
+            table.verify_retired_file(previous, operator_secret=secret, timeout_ms=60_000)
         deploy("file", "old", ["old", "new"])
         table.verify_retired_file(previous, operator_secret=secret)
+        table.verify_retired_file(previous, operator_secret=secret, timeout_ms=60_000)
         assert table.retired_key_dependencies(previous, operator_secret=secret) == second_report
+        assert table.retired_key_dependencies(previous, operator_secret=secret, timeout_ms=60_000) == second_report
         deploy("field", "old", ["old"])
         with pytest.raises(af.errors.AntflyError):
             table.retired_key_dependencies(None, operator_secret=secret)
@@ -1855,6 +2034,8 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
             table.reclaim_retired_file(active, envelope_sha256=digest, operator_secret=secret)
         with pytest.raises(af.errors.AntflyError):
             table.reclaim_retired_file(None, envelope_sha256=bytes(32), operator_secret=secret)
+        with pytest.raises(af.errors.AntflyError):
+            table.reclaim_retired_file(None, envelope_sha256=bytes(32), operator_secret=secret, timeout_ms=60_000)
         assert first_path.exists()
         if os.name != "nt":
             import fcntl
@@ -1864,8 +2045,9 @@ def test_named_protected_key_rotation_retries_from_durable_credentials(require_n
                 with pytest.raises(af.errors.AntflyError):
                     table.reclaim_retired_file(None, envelope_sha256=digest, operator_secret=secret)
                 assert first_path.exists()
-        assert table.reclaim_retired_file(None, envelope_sha256=digest, operator_secret=secret)
+        assert table.reclaim_retired_file(None, envelope_sha256=digest, operator_secret=secret, timeout_ms=60_000)
         assert not first_path.exists()
+        assert not table.reclaim_retired_file(None, envelope_sha256=digest, operator_secret=secret, timeout_ms=60_000)
         with pytest.raises(af.errors.AntflyError):
             table.retired_key_dependencies(None, operator_secret=secret)
         assert not table.reclaim_retired_file(None, envelope_sha256=digest, operator_secret=secret)

@@ -103,6 +103,9 @@ pub const Relational = struct {
         return contract.call("normalize_domains", .relational, self.handle, .{ self.handle, alloc, writes, admissions, output });
     }
 
+    pub fn lookupSqlBatch(self: *Relational, alloc: A, keys: []const []const u8, layout: *const ReaderValues.TypedLayout, max_bytes: usize) !ReaderValues.Hydrated {
+        return contract.call("lookup_batch", .relational, self.handle, .{ self.handle, alloc, keys, layout, max_bytes });
+    }
     pub fn nextTypedPage(self: *Relational, alloc: A, io: ?std.Io, budget: Types.values.Budget) !Types.values.Page {
         var retained_io = io;
         const borrow: ?contract.IoBorrow = if (retained_io) |*value| .init(value) else null;

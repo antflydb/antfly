@@ -10249,12 +10249,13 @@ pub const ApiHttpServer = struct {
             return prefix;
         }
 
-        pub fn captureShard(self: *const ManagedSqlRange, shard_index: usize, conditions: []const managed_ranges.Request.Condition, public_keys: []const []const u8, candidates: ?managed_ranges.Request.Candidates, context: api_operation.RequestContext) !managed_ranges.Client.Capture {
+        pub fn captureShard(self: *const ManagedSqlRange, shard_index: usize, conditions: []const managed_ranges.Request.Condition, public_columns: ?[]const []const u8, public_keys: []const []const u8, candidates: ?managed_ranges.Request.Candidates, context: api_operation.RequestContext) !managed_ranges.Client.Capture {
             const a = self.alloc;
             var request = try self.shardRequest(a, shard_index, context);
             defer a.free(request.lookup.key_hex);
             request.retained = .open;
             request.conditions = conditions;
+            request.public_columns = public_columns;
             request.public_primary_keys = public_keys;
             request.public_candidates = candidates;
             return self.client.exchange(a, self.plan(), shard_index, request, managed_ranges.Prefix.complete_wire_len, null, null, context);
@@ -10266,7 +10267,7 @@ pub const ApiHttpServer = struct {
             try self.client.confirm(self.alloc, self.plan(), shard_index, request, proof, context);
         }
 
-        pub fn readPage(self: *const ManagedSqlRange, shard_index: usize, captured: managed_ranges.Client.Capture, sequence: u64, rows: u32, consumer: managed_ranges.Consumer, context: api_operation.RequestContext) !bool {
+        pub fn readPage(self: *const ManagedSqlRange, shard_index: usize, captured: managed_ranges.Client.Capture, sequence: u64, rows: u32, records: u32, consumer: managed_ranges.Consumer, context: api_operation.RequestContext) !managed_ranges.Prefix {
             var scratch = std.heap.ArenaAllocator.init(self.alloc);
             defer scratch.deinit();
             const a = scratch.allocator();
@@ -10277,10 +10278,11 @@ pub const ApiHttpServer = struct {
                 .token = captured.proof.token orelse return error.InvalidManagedReadResult,
                 .sequence = sequence,
                 .rows = rows,
+                .records = records,
             } };
             const page = try self.client.exchange(a, self.plan(), shard_index, request, managed_ranges.max_page_bytes, consumer, captured, context);
             try self.fence.confirm(context);
-            return page.proof.more;
+            return page.proof;
         }
 
         pub fn closeShard(self: *const ManagedSqlRange, shard_index: usize, captured: managed_ranges.Client.Capture, context: api_operation.RequestContext) !void {

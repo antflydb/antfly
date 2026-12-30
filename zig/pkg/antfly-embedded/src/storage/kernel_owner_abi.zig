@@ -120,7 +120,11 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // and exposes the managed WAL directory ID independently of wrapping keys.
 // Version 173 carries bounded public key alternatives on retained managed reads.
 // Version 174 carries an optional bounded public ordering on managed range open.
-pub const abi_version: u32 = 174;
+// Version 175 distinguishes an explicit empty public projection and
+// reports physical work even on an empty or scoring-only page.
+// Version 176 carries the same point-read deadline and cancellation
+// through the synchronous owner call as the caller's read barrier.
+pub const abi_version: u32 = 176;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -609,6 +613,13 @@ pub const ManagedFileReadRequest = extern struct {
     decrypt: u8 = 0,
     token: BorrowedBytes,
     key: BorrowedBytes,
+    /// Absolute platform monotonic time. Borrow callbacks only during this
+    /// synchronous read. The probe must stay separate from fallible checks.
+    execution_deadline_ns: u64 = 0,
+    has_execution_deadline: u8 = 0,
+    cancellation_ctx: ?*anyopaque = null,
+    cancellation_fn: ?CancellationCheckFn = null,
+    checkpoint_fn: ?*const fn (?*anyopaque) callconv(.c) Status = null,
 };
 
 pub const ManagedFileReadResult = extern struct {
@@ -645,6 +656,9 @@ pub const ManagedFileRangeRequest = extern struct {
     candidate_column: BorrowedBytes = .{},
     candidate_count: u16 = 0,
     candidate_descending: u8 = 0,
+    project_public: u8 = 0,
+    public_columns: ?[*]const BorrowedBytes = null,
+    public_count: u32 = 0,
 };
 
 pub const ManagedFileRangePosition = extern struct {
@@ -670,8 +684,15 @@ pub const ManagedFileRangeRow = extern struct {
     has_private_value: u8 = 0,
 };
 
-/// All row bytes are borrowed for the duration of this callback.
-pub const ManagedFileRangeConsumeFn = *const fn (?*anyopaque, ?[*]const ManagedFileRangeRow, u32, u8) callconv(.c) Status;
+pub const ManagedFileRangeWork = extern struct {
+    records_examined: u32,
+    primary_lookups: u32,
+    public_scores: u32,
+    projected_bytes: u32,
+};
+
+/// All row bytes and work statistics are borrowed for the duration of this callback.
+pub const ManagedFileRangeConsumeFn = *const fn (?*anyopaque, ?[*]const ManagedFileRangeRow, u32, u8, *const ManagedFileRangeWork) callconv(.c) Status;
 
 pub const ManagedFileReadVersion = extern struct {
     present: u8 = 0,

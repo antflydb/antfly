@@ -3145,6 +3145,56 @@ pub fn identityProjections(programs: []const ?scalar.Program) bool {
     return true;
 }
 
+/// Output-only license for a managed public top K. The coordinator still
+/// evaluates the projection on hydrated rows. Never use this to propagate
+/// ordering, predicates or column identity through a computed expression.
+pub fn managedCandidateOutputs(bound: *const describe.BoundStatement, columns: []const ast.Projection) bool {
+    const programs = bound.scalars.projections;
+    if (programs.len == 0) {
+        for (columns) |column| if (column.expression != null) return false;
+        return true;
+    }
+    if (programs.len != columns.len) return false;
+    for (columns, programs) |column, maybe| {
+        const program = maybe orelse {
+            if (column.expression != null) return false;
+            continue;
+        };
+        if (JoinPlanning.identity(program) != null) continue;
+        // These builtins share the bytea length kernel. A managed cell is
+        // at most 64 KiB, so even its bit count fits the int32 result.
+        if (program.instructions.len != 2 or program.root != 1) return false;
+        const input = program.instructions[0];
+        const result = program.instructions[1];
+        if (input.operation != .column or input.type.kind != .bytea or input.type.domain_binding != null or
+            result.operation != .call or result.type.kind != .integer or result.type.domain_binding != null) return false;
+        const call = result.operation.call;
+        if (call.routine != null or call.args.len != 1 or call.args[0] != 0) return false;
+        switch (call.function) {
+            .octet_length, .length, .bit_length => {},
+            else => return false,
+        }
+        const ordinal = input.operation.column;
+        if (ordinal >= bound.scalars.columns.len or program.required_columns.len != 1 or
+            program.required_columns[0] != ordinal) return false;
+        var name = bound.scalars.columns[ordinal].name;
+        const table = if (bound.relation) |relation| physical: {
+            if (relation.scans.len != 1 or ordinal >= relation.root.columns.len or
+                !std.mem.eql(u8, relation.root.columns[ordinal].internal, name)) return false;
+            const source = scanColumn(relation.root, ordinal) orelse return false;
+            if (source.scan_index != 0) return false;
+            name = source.name;
+            break :physical &relation.scans[0].table;
+        } else if (bound.table) |*direct| direct else return false;
+        const field = table.column(name) catch return false;
+        if (table.managed_relational == null or field.type != .bytea or field.read_type_guard or field.domain_view != null) return false;
+        for (table.managed_private_projections) |authorized| {
+            if (std.mem.eql(u8, field.path, authorized)) break;
+        } else return false;
+    }
+    return true;
+}
+
 /// Exact row-preserving identity lineage. Selection and every cardinality,
 /// security, effect or invocation boundary decline the finite-prefix proof.
 /// The physical node also retains the demand mask used for build costing.

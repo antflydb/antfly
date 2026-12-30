@@ -117906,7 +117906,11 @@ fn verifyManagedRangeStreamForTest(
 
         fn read(raw: *anyopaque, alloc: std.mem.Allocator, req: range.Request, ctx: @import("antfly_local_sources").api_operation.RequestContext, sink: range.Sink) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            try Runtime.DataServer.streamManagedRange(self.ranges, self.source, alloc, req, ctx, sink);
+            var resources = @import("antfly_local_sources").storage_resource_manager.ResourceManager.init(.{});
+            defer resources.deinit(alloc);
+            // This transport fixture owns no retained cursors between calls.
+            try std.testing.expect(req.retained == null);
+            try Runtime.DataServer.streamManagedRange(self.ranges, &resources, self.source, alloc, req, ctx, sink);
         }
 
         fn observe(raw: *anyopaque, row: range.Row) !void {
@@ -119681,6 +119685,36 @@ fn runManagedHiddenTableRecovery() !void {
     } else return error.TestUnexpectedResult;
 
     try std.testing.expectError(error.ReadUnavailable, mounted_ranges[0].pollRead(a, &barrier, grant, "replicated-row", true));
+    {
+        // This deterministic driver advances ReadIndex without concurrent
+        // readers. Cancel only once the qualified file has a borrower.
+        const mount = mounted_ranges[0].mounts.get(second_group).?;
+        try std.testing.expectEqual(@as(usize, 0), mount.readers);
+        const stop_on_pin: @import("antfly_local_sources").api_operation.RequestContext = .{ .cancellation = .{ .ptr = &mount.readers, .is_cancelled_fn = struct {
+            fn pinned(raw: *const anyopaque) bool {
+                const readers: *const usize = @ptrCast(@alignCast(raw));
+                return readers.* != 0;
+            }
+        }.pinned } };
+        var interrupted = try mounted_ranges[0].beginRead(second_group, native_index.?, "replicated-row");
+        defer mounted_ranges[0].cancelRead(interrupted);
+        for (0..2400) |_| {
+            try tap.tick(&mounted_ranges);
+            const reply = mounted_ranges[0].pollReadControlled(a, &interrupted, grant, "replicated-row", true, &stop_on_pin) catch |err| {
+                try std.testing.expectEqual(@as(anyerror, error.Canceled), err);
+                try std.testing.expect(interrupted.completed);
+                try std.testing.expectEqual(@as(usize, 0), mount.readers);
+                break;
+            };
+            if (reply == .complete) {
+                if (reply.complete) |completed| {
+                    var unexpected = completed;
+                    unexpected.deinit(a);
+                }
+                return error.TestUnexpectedResult;
+            }
+        } else return error.TestUnexpectedResult;
+    }
     {
         var ranged_barrier = try mounted_ranges[0].beginRead(second_group, native_index.?, "replicated-row");
         defer mounted_ranges[0].cancelRead(ranged_barrier);

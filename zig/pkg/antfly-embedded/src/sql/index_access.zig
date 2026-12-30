@@ -101,8 +101,11 @@ fn classify(a: Allocator, program: *const scalar.Program) ![]const bool {
 }
 
 pub const Prepared = struct {
-    /// Every leaf produced a direct, exact public condition.
+    /// Every leaf produced either a direct public condition or an
+    /// exact primary interval. Only the bind that installed both may
+    /// use this result to stop materialization early.
     complete_public_conditions: bool = false,
+    primary_interval: bool = false,
     equalities: []const native.ExpressionEqualityHint = &.{},
     conditions: []const catalog.Condition = &.{},
     primary_key: ?[]const u8 = null,
@@ -156,6 +159,7 @@ const Preparation = struct {
     nullable: []const bool,
     state: State,
     complete_public_conditions: bool = true,
+    primary_intervals: usize = 0,
     hints: std.ArrayList(native.ExpressionEqualityHint) = .empty,
     conditions: std.ArrayList(catalog.Condition) = .empty,
     primary_key: ?[]const u8 = null,
@@ -204,7 +208,7 @@ const Preparation = struct {
         switch (value.operation) {
             .literal, .parameter => return true,
             .cast => |cast| {
-                // Only identity text casts and lossless integer promotion
+                // Only identity text/boolean casts and lossless integer promotion
                 // preserve a public input. Never unwrap computed operands.
                 if (cast.operand >= root or cast.domain_check or cast.domain_source or
                     cast.enum_view != null or cast.numeric_modifier != null or
@@ -215,6 +219,8 @@ const Preparation = struct {
                 if ((source.operation != .parameter and source.operation != .literal) or
                     source.type.domain_binding != null or source.type.enum_view != null or source.type.enum_reference != null) return false;
                 return losslessIntegerCast(source.type, value.type) or
+                    (cast.type == .boolean and canonicalElement(.boolean, cast.element_type) == .boolean and
+                        source.type.kind == .boolean and canonicalElement(.boolean, source.type.element_type) == .boolean) or
                     (cast.type == .string and canonicalElement(.string, cast.element_type) == .text and
                         source.type.kind == .string and canonicalElement(.string, source.type.element_type) == .text);
             },
@@ -308,6 +314,7 @@ const Preparation = struct {
                     owned == .string and validJoinKey(owned.string))
                 {
                     try terms.append(self.output, .{ .column = column.name, .op = joinComparison(op), .key = owned.string });
+                    if (op != .eq and std.mem.eql(u8, column.name, "_id")) self.primary_intervals += 1;
                 }
             }
             if (std.mem.eql(u8, column.name, "_id")) {
@@ -589,6 +596,7 @@ const Preparation = struct {
             return self.walk(instruction.operation.binary.right, depth + 1);
         }
         const before = self.conditions.items.len;
+        const intervals = self.primary_intervals;
         try self.prepareLeaf(root);
         // Only these comparisons can fully discharge a SQL WHERE leaf.
         // Hints from OR, prefix and IN terms may include additional rows.
@@ -604,7 +612,8 @@ const Preparation = struct {
             },
             else => false,
         };
-        if (!exact_form or self.conditions.items.len != before + 1)
+        const added = self.conditions.items.len - before + (self.primary_intervals - intervals);
+        if (!exact_form or added != 1)
             self.complete_public_conditions = false;
     }
 
@@ -713,7 +722,8 @@ pub fn prepareAccess(output: Allocator, temporary: Allocator, table: catalog.Tab
     return .{
         .complete_public_conditions = table.managed_relational != null and
             control.public_operands_only and preparation.complete_public_conditions and
-            preparation.conditions.items.len != 0 and preparation.primary_key == null,
+            (preparation.conditions.items.len != 0 or preparation.primary_intervals != 0) and preparation.primary_key == null,
+        .primary_interval = preparation.primary_intervals != 0,
         .equalities = try preparation.hints.toOwnedSlice(output),
         .conditions = try preparation.conditions.toOwnedSlice(output),
         .primary_key = preparation.primary_key,

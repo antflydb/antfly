@@ -56,6 +56,9 @@ pub const Limits = struct {
     result_rows: usize = 128,
     mutation_rows: usize = 4096,
     scan_rows: usize = 10_000_000,
+    /// Physical work across retained managed inputs, including pages that
+    /// produce no SQL rows. This never widens an owner's per-page budget.
+    managed_read: catalog.ManagedReadBudget = .{},
     retained_bytes: usize = resource_limits.default_memory_bytes,
     page_rows: u32 = 256,
     /// Native execution batches are independent of response/decision pages.
@@ -722,8 +725,11 @@ pub const Context = struct {
                 self.opened = true;
                 if (context.limits.profile) |profile| self.profile_id = try profile.registerScan(table);
                 if (context.backend.vtable.open_scan) |capture|
-                    self.cursor = try capture(context.backend.ptr, context.alloc, table, request);
-                if (context.limits.profile) |profile| if (self.cursor) |cursor| profile.captureAccess(self.profile_id, cursor);
+                    self.cursor = try capture(context.backend.ptr, context.alloc, table, request.withManagedBudget(context.limits.managed_read));
+                if (self.cursor) |cursor| {
+                    if (cursor.managed_meter) |meter| meter.remaining.constrain(context.limits.managed_read);
+                    if (context.limits.profile) |profile| profile.captureAccess(self.profile_id, cursor);
+                }
             }
         }
         pub fn page(self: *ScanState, context: Context, alloc: std.mem.Allocator, table: catalog.Table, request: catalog.Scan) !catalog.Page {
@@ -734,7 +740,10 @@ pub const Context = struct {
                 if (profile) |p| p.record(self.profile_id, started, 0, false, true);
                 return err;
             };
-            if (profile) |p| p.record(self.profile_id, started, result.rows.len, result.after == null, false);
+            if (profile) |p| {
+                if (self.cursor) |cursor| p.captureAccess(self.profile_id, cursor);
+                p.record(self.profile_id, started, result.rows.len, result.after == null, false);
+            }
             return result;
         }
         pub fn count(self: *ScanState, context: Context, table: catalog.Table, request: catalog.Scan) !?u64 {
@@ -1433,16 +1442,33 @@ pub const Context = struct {
 
     fn bindManagedConjuncts(self: Context, table: catalog.Table, output: *BoundPredicates) !void {
         const program = if (self.binding.scalars.predicate) |*predicate| predicate else return;
-        const facts = try @import("index_access.zig").prepareAccess(self.arena, self.alloc, table, program, self.binding.scalars.columns, self.parameters, .{
+        const access = @import("index_access.zig");
+        // Only an interval can benefit from this proof. A point already
+        // has a hard bound and sparse keys must keep their full residual.
+        const bounds = output.managed_primary_bounds;
+        const interval = output.primary_key == null and bounds.alternatives.len == 0 and
+            (bounds.lower != null or bounds.upper != null);
+        var terms: std.ArrayList(access.JoinTerm) = .empty;
+        const facts = try access.prepareAccess(self.arena, self.alloc, table, program, self.binding.scalars.columns, self.parameters, .{
             .include_conditions = true,
             .public_operands_only = true,
+            .join_terms = if (interval) &terms else null,
             .ptr = @constCast(&self),
             .checkpoint = expressionAccessCheckpoint,
             .clock_values = self.backend.clock_values,
         });
-        // Never upgrade completeness or a LIMIT goal. The complete bound
-        // program still runs, including every private operand. Direct AST
-        // terms already emitted for this operator are sufficient hints.
+        // Use exactly the endpoints and conditions proven by the typed
+        // program for this invocation. AST hints may describe a wider span
+        // or omit repeated comparisons. Keep evaluating the SQL residual.
+        const exact = facts.complete_public_conditions and facts.primary_interval;
+        if (exact) {
+            output.managed_primary_bounds = .{};
+            for (terms.items) |term| {
+                if (std.mem.eql(u8, term.column, "_id"))
+                    output.managed_primary_bounds.narrow(term.op, term.key);
+            }
+            output.terms.clearRetainingCapacity();
+        }
         const existing = output.terms.items.len;
         additional: for (facts.conditions) |condition| {
             if (output.terms.items.len >= 256) break;
@@ -1456,6 +1482,9 @@ pub const Context = struct {
             mapped.column = column.path;
             try output.terms.append(self.arena, mapped);
         }
+        if (exact and output.terms.items.len == facts.conditions.len and
+            (output.managed_primary_bounds.lower != null or output.managed_primary_bounds.upper != null))
+            output.complete = true;
     }
 
     fn constantOperand(program: *const @import("scalar.zig").Program, index: u32, depth: usize) bool {
@@ -1739,19 +1768,16 @@ pub const Context = struct {
         defer scan_state.deinit();
         const requested_order = if (!self.binding.primary_order and !statement.count_all) try @import("describe.zig").scanOrder(self.arena, self.binding, statement) else &.{};
         const expression_equalities = try self.expressionEqualities(table_def, !self.binding.primary_order and predicates.primary_key == null and !predicates.empty and limit != 0);
+        var scan_request: catalog.Scan = .{ .row_goal = if (statement.limit != null and predicates.complete and !statement.count_all) offset +| limit else null, .fields = native_fields.items, .primary_order = self.binding.primary_order, .order = requested_order, .primary_key = predicates.primary_key, .managed_primary_bounds = predicates.managed_primary_bounds, .conditions = predicates.terms.items, .expression_equalities = expression_equalities, .limit = @intCast(self.limits.page_rows) };
         // A value-sensitive operation above a scan (including even one
         // private or unlowered predicate) needs the complete input. Issue
         // this narrower proof only after full binding for this invocation.
-        const candidates = if (statement.limit != null and limit != 0 and !statement.count_all and
-            statement.distinct == null and predicates.complete and predicates.primary_key == null and
-            predicates.managed_primary_bounds.alternatives.len == 0 and expression_equalities.len == 0 and
-            for (statement.columns) |column| {
-                if (column.expression != null) break false;
-            } else true)
-            catalog.Scan.ManagedCandidates.plan(table_def, requested_order, offset +| limit)
+        scan_request.managed_candidates = if (statement.limit != null and limit != 0 and !statement.count_all and
+            statement.distinct == null and predicates.complete and table_def.managed_relational != null and
+            @import("relation_binding.zig").managedCandidateOutputs(&self.binding, statement.columns))
+            catalog.Scan.ManagedCandidates.planScan(table_def, &scan_request, requested_order, offset +| limit)
         else
             null;
-        const scan_request: catalog.Scan = .{ .managed_candidates = candidates, .row_goal = if (statement.limit != null and predicates.complete and !statement.count_all) offset +| limit else null, .fields = native_fields.items, .primary_order = self.binding.primary_order, .order = requested_order, .primary_key = predicates.primary_key, .managed_primary_bounds = predicates.managed_primary_bounds, .conditions = predicates.terms.items, .expression_equalities = expression_equalities, .limit = @intCast(self.limits.page_rows) };
         var ordered_source = false;
         if (self.backend.vtable.supports_scan_order and requested_order.len != 0 and limit != 0 and !predicates.empty) {
             try scan_state.open(self, table_def, scan_request);
@@ -7822,6 +7848,14 @@ test "SQL managed public candidates require an exact public order and a bounded 
         .managed_private_projections = &.{"notes"},
     };
     const order = [_]catalog.Scan.Order{ .{ .column = "visits", .descending = true }, .{ .column = "_id" } };
+    var request: catalog.Scan = .{ .fields = &.{"notes"}, .limit = 5 };
+    request.managed_primary_bounds.lower = .{ .key = "b", .inclusive = false };
+    try std.testing.expect(Candidate.planScan(source, &request, &order, 1) != null);
+    request.managed_primary_bounds.upper = .{ .key = "\x00", .inclusive = true };
+    try std.testing.expect(Candidate.planScan(source, &request, &order, 1) == null);
+    request.managed_primary_bounds.upper = null;
+    request.managed_primary_bounds.alternatives = &.{ "c", "e" };
+    try std.testing.expect(Candidate.planScan(source, &request, &order, 1) == null);
     const valid = Candidate.plan(source, &order, 64) orelse return error.TestExpectedEqual;
     try std.testing.expect(valid.count == 64 and valid.descending);
     try std.testing.expectEqualStrings("visits", valid.column);
@@ -7833,6 +7867,90 @@ test "SQL managed public candidates require an exact public order and a bounded 
     }
     source.managed_relational = null;
     try std.testing.expect(Candidate.plan(source, &order, 1) == null);
+}
+
+test "SQL managed direct candidates require an exact public interval for each invocation" {
+    const Access = enum { residual, goal, candidates };
+    const Fixture = struct {
+        lower: []const u8,
+        expected: Access,
+        scanned: bool = false,
+
+        fn resolve(_: *anyopaque, _: std.mem.Allocator, name: ast.Name, _: catalog.Action) !catalog.Table {
+            return .{
+                .id = 1,
+                .physical_name = name.table,
+                .schema_version = 1,
+                .storage_mode = .relational,
+                .managed_relational = .{ .policy_id = @splat(1), .generation = 1, .catalog_epoch = 1 },
+                .managed_private_columns = &.{"notes"},
+                .managed_private_projections = &.{"notes"},
+                .columns = &.{
+                    .{ .name = "visits", .path = "visits", .type = .integer, .nullable = false },
+                    .{ .name = "notes", .path = "notes", .type = .bytea, .nullable = false },
+                },
+            };
+        }
+
+        fn scan(raw: *anyopaque, _: std.mem.Allocator, _: catalog.Table, request: catalog.Scan) !catalog.Page {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.scanned = true;
+            try std.testing.expectEqual(self.expected != .residual, request.row_goal != null);
+            try std.testing.expectEqual(self.expected == .candidates, request.managed_candidates != null);
+            if (request.managed_candidates) |order| {
+                try std.testing.expectEqualStrings("visits", order.column);
+                try std.testing.expect(order.descending and order.count == 2 and request.row_goal == 2);
+                const bounds = request.managed_primary_bounds;
+                const lower = bounds.lower orelse return error.TestExpectedEqual;
+                const upper = bounds.upper orelse return error.TestExpectedEqual;
+                try std.testing.expectEqualStrings(self.lower, lower.key);
+                try std.testing.expectEqualStrings("z", upper.key);
+                try std.testing.expect(!lower.inclusive and upper.inclusive);
+                try std.testing.expectEqual(2, request.conditions.len);
+                for (request.conditions, [_]i64{ 2, 4 }) |condition, value_| {
+                    try std.testing.expectEqualStrings("visits", condition.column);
+                    try std.testing.expectEqual(.gte, condition.op);
+                    try std.testing.expectEqual(value_, condition.value.integer);
+                }
+            }
+            return .{ .rows = &.{} };
+        }
+
+        fn checkpoint(_: *anyopaque) !void {}
+    };
+    const a = std.testing.allocator;
+    const long_key: [1025]u8 = @splat('x');
+    const Case = struct {
+        projection: []const u8 = "notes",
+        predicate: []const u8 = "_id > $1 AND _id <= 'z' AND visits >= 2 AND visits >= 4",
+        order: []const u8 = "visits",
+        expected: Access = .residual,
+    };
+    for ([_]Case{
+        .{ .expected = .candidates },
+        .{ .predicate = "$1 < _id AND 'z' >= _id AND visits >= 2 AND visits >= 4", .expected = .candidates },
+        .{ .projection = "octet_length(notes)", .expected = .candidates },
+        .{ .projection = "visits, length(notes), bit_length(notes)", .expected = .candidates },
+        .{ .projection = "octet_length(notes)", .predicate = "_id > $1 AND _id <= 'z' AND notes IS NOT NULL" },
+        .{ .projection = "octet_length(notes) AS bytes", .order = "bytes", .expected = .goal },
+        .{ .projection = "octet_length(coalesce(notes, notes))", .expected = .goal },
+        .{ .projection = "octet_length(notes), 1 / (visits - 4)", .expected = .goal },
+        .{ .predicate = "_id > $1 AND _id <= 'z' AND notes IS NOT NULL" },
+        .{ .predicate = "_id > $1 AND _id <= 'z' AND _id <> 'y'" },
+        .{ .predicate = "_id > $1 AND _id <= 'z' AND visits + 1 > 2" },
+    }) |case| {
+        const sql = try std.fmt.allocPrint(a, "SELECT {s} FROM reports WHERE {s} ORDER BY {s} DESC LIMIT 1 OFFSET 1", .{ case.projection, case.predicate, case.order });
+        defer a.free(sql);
+        var compiled = try compiler.compile(a, sql, .{});
+        defer compiled.deinit();
+        for ([_][]const u8{ "a", &long_key, "m" }) |key| {
+            var fixture: Fixture = .{ .lower = key, .expected = if (key.len > 1024) .residual else case.expected };
+            const backend: catalog.Backend = .{ .ptr = &fixture, .pinned_statement_snapshot = true, .vtable = &.{ .resolve = Fixture.resolve, .scan = Fixture.scan, .mutate = TestBackend.mutate, .checkpoint = Fixture.checkpoint } };
+            var result = try execute(a, backend, &compiled, &.{.{ .string = key }}, .{});
+            defer result.deinit();
+            try std.testing.expect(fixture.scanned);
+        }
+    }
 }
 
 test "managed SQL primary-key bounds intersect without discarding the residual" {

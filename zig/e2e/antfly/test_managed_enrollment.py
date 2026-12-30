@@ -9336,6 +9336,20 @@ def test_clustered_managed_relational_range_reads(
             assert cursor.description[2].type_code == 17
             return sorted(cursor.fetchall())
 
+        ranked_lengths = (
+            "SELECT octet_length(notes), length(notes), bit_length(notes) "
+            "FROM range_records WHERE visits >= %s ORDER BY visits DESC LIMIT 1"
+        )
+        qualified_length = (
+            "SELECT octet_length(r.notes) FROM range_records r "
+            "WHERE r.visits >= %s ORDER BY r.visits DESC LIMIT 1"
+        )
+
+        def read_length(query, minimum):
+            return reads.execute(
+                query, (minimum,), binary=True, prepare=True
+            ).fetchall()
+
         def private_point(key, minimum):
             return reads.execute(
                 "SELECT notes FROM range_records WHERE _id = %s AND visits >= %s",
@@ -9409,9 +9423,15 @@ def test_clustered_managed_relational_range_reads(
             assert scans[0]["managed_access"] == {
                 "path": "sparse",
                 "public_conditions": 1,
+                # The scalar residual for IN also checks the visits term.
+                "public_columns_per_row": 1,
                 "private_cells_per_row": 1,
                 "candidate_limit_per_shard": 0,
             }
+            work = scans[0]["managed_work"]
+            assert work["records_examined"] == work["primary_lookups"] == 2
+            assert work["decrypted_cells"] == 1 and work["public_scores"] == 0
+            assert work["projected_bytes"] > 0 and work["owner_pages"] >= 2
             return True
 
         def check_private_keys():
@@ -9465,6 +9485,8 @@ def test_clustered_managed_relational_range_reads(
             for query in (
                 lambda: protected_cast_group(100),
                 lambda: explain_sparse(100),
+                lambda: read_length(ranked_lengths, 3),
+                lambda: read_length(qualified_length, 6),
                 lambda: private_in(rows[0][0], rows[-1][0]),
                 lambda: private_or("0-absent", "z-absent"),
                 lambda: mixed_point(split_key, 6),
@@ -9505,8 +9527,55 @@ def test_clustered_managed_relational_range_reads(
         assert protected_cast_group() == grouped
         assert protected_cast_group(5) == [(rows[-1][2].hex(), 1)]
         assert explain_sparse()
+        (raw,) = reads.execute(
+            "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) SELECT notes FROM range_records "
+            "WHERE _id IN (%s, %s, %s)",
+            (rows[0][0], rows[-1][0], rows[-1][0]),
+            prepare=True,
+        ).fetchone()
+        (key_scan,) = [
+            n for n in json.loads(raw)["runtime"]["nodes"] if n.get("managed_access")
+        ]
+        assert key_scan["managed_access"]["public_columns_per_row"] == 0
+        assert key_scan["managed_work"]["decrypted_cells"] == 2
+
+        # An exact key fixes its cut during capture. Hits and misses both
+        # spend one owner request, but only a hit opens a private cell.
+        for key, hits in ((rows[0][0], 1), ("0-absent", 0)):
+            (raw,) = reads.execute(
+                "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) "
+                "SELECT notes FROM range_records WHERE _id = %s",
+                (key,),
+                prepare=True,
+            ).fetchone()
+            runtime = json.loads(raw)["runtime"]
+            assert runtime["result_rows"] == hits
+            (scan,) = [n for n in runtime["nodes"] if n.get("managed_access")]
+            assert scan["managed_access"]["path"] == "point"
+            assert scan["row_upper_bound"] == hits
+            work = scan["managed_work"]
+            assert work["records_examined"] == work["primary_lookups"] == 1
+            assert work["owner_pages"] == 1 and work["public_scores"] == 0
+            assert work["decrypted_cells"] == hits
+            assert (work["projected_bytes"] > 0) == bool(hits)
 
         assert bare_projection() == [("three", rows[0][2])]
+        # The explicit public operand is bound to the native input only.
+        # Its equality class also limits the protected input before any
+        # values are revealed. Reusing the plan must rebind this operand.
+        for visits, hits in ((3, 1), (97, 0), (3, 1)):
+            (raw,) = reads.execute(
+                "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) SELECT r.notes "
+                "FROM range_counts c JOIN range_records r ON c.visits = r.visits "
+                "WHERE c.visits = %s",
+                (visits,),
+                prepare=True,
+            ).fetchone()
+            runtime = json.loads(raw)["runtime"]
+            assert runtime["result_rows"] == hits
+            (managed,) = [n for n in runtime["nodes"] if n.get("managed_access")]
+            assert managed["managed_access"]["public_conditions"] == 1
+            assert managed["managed_work"]["decrypted_cells"] == hits
         assert bare_residual(rows[0][2]) == [("three", "0-lower")]
         assert bare_residual(b"miss") == [("three", None)]
         assert bare_filter() == (1,)
@@ -9657,6 +9726,10 @@ def test_clustered_managed_relational_range_reads(
         def check_public_candidates():
             assert aliased_rank(3) == [(rows[-1][2],)]
             assert aliased_rank(6) == []
+            size = len(rows[-1][2])
+            assert read_length(ranked_lengths, 3) == [(size, size, 8 * size)]
+            assert read_length(qualified_length, 3) == [(size,)]
+            assert read_length(qualified_length, 6) == []
             assert reads.execute(
                 "SELECT r.notes FROM range_records r WHERE r.visits >= %s AND r.notes <> %s "
                 "ORDER BY r.visits DESC LIMIT 1",
@@ -9676,6 +9749,26 @@ def test_clustered_managed_relational_range_reads(
             # An unpushed private condition can remove the winner. Neither
             # a row goal nor a bounded sort is a proof of predicate coverage.
             for query, arguments, cap in (
+                (ranked_lengths, (3,), 1),
+                (qualified_length, (3,), 1),
+                (
+                    "SELECT octet_length(notes) FROM range_records "
+                    "WHERE visits >= %s AND notes <> %s ORDER BY visits DESC LIMIT 1",
+                    (3, rows[-1][2]),
+                    0,
+                ),
+                (
+                    "SELECT octet_length(r.notes) AS n FROM range_records r "
+                    "WHERE r.visits >= %s ORDER BY n DESC LIMIT 1",
+                    (3,),
+                    0,
+                ),
+                (
+                    "SELECT octet_length(coalesce(notes, notes)) FROM range_records "
+                    "WHERE visits >= %s ORDER BY visits DESC LIMIT 1",
+                    (3,),
+                    0,
+                ),
                 (
                     "SELECT _id, notes FROM range_records WHERE visits >= %s "
                     "ORDER BY visits DESC LIMIT 1",
@@ -9693,6 +9786,42 @@ def test_clustered_managed_relational_range_reads(
                     "ORDER BY r.visits DESC LIMIT 1",
                     (3, 5),
                     1,
+                ),
+                (
+                    "SELECT notes FROM range_records WHERE _id >= %s AND _id <= %s "
+                    "ORDER BY visits DESC LIMIT 1",
+                    (rows[0][0], rows[-1][0]),
+                    1,
+                ),
+                (
+                    "SELECT notes FROM range_records WHERE _id >= %s AND _id <= %s "
+                    "AND visits >= %s ORDER BY visits DESC LIMIT 1",
+                    (rows[0][0], rows[-1][0], 3),
+                    1,
+                ),
+                (
+                    "SELECT notes FROM range_records WHERE _id > %s AND _id <= %s "
+                    "AND notes <> %s ORDER BY visits DESC LIMIT 1",
+                    (rows[0][0], rows[-1][0], rows[-1][2]),
+                    0,
+                ),
+                (
+                    "SELECT r.notes FROM range_records r WHERE r._id >= %s AND r._id <= %s "
+                    "ORDER BY r.visits DESC LIMIT 1",
+                    (rows[0][0], rows[-1][0]),
+                    1,
+                ),
+                (
+                    "SELECT r.notes FROM range_records r WHERE r._id >= %s AND r._id <= %s "
+                    "AND r.visits >= %s ORDER BY r.visits DESC LIMIT 1",
+                    (rows[0][0], rows[-1][0], 3),
+                    1,
+                ),
+                (
+                    "SELECT r.notes FROM range_records r WHERE r._id > %s AND r._id <= %s "
+                    "AND r.notes <> %s ORDER BY r.visits DESC LIMIT 1",
+                    (rows[0][0], rows[-1][0], rows[-1][2]),
+                    0,
                 ),
                 (
                     "SELECT r.notes FROM range_records r WHERE r.visits >= %s AND r.notes <> %s "
@@ -9714,10 +9843,21 @@ def test_clustered_managed_relational_range_reads(
                 assert plan["runtime"]["result_rows"] == 1, query
                 scans = [n for n in plan["runtime"]["nodes"] if n.get("managed_access")]
                 assert len(scans) == 1
-                assert scans[0]["managed_access"]["candidate_limit_per_shard"] == cap
+                assert scans[0]["managed_access"]["candidate_limit_per_shard"] == cap, (
+                    query
+                )
+                work = scans[0]["managed_work"]
+                assert work["records_examined"] >= work["decrypted_cells"] >= 1, query
                 if cap:
                     assert scans[0]["row_upper_bound"] == 2
                     assert scans[0]["rows"] <= 2
+                    assert work["decrypted_cells"] == work["primary_lookups"] <= 2, (
+                        query
+                    )
+                    assert work["public_scores"] >= work["decrypted_cells"], query
+                    assert work["owner_pages"] > 1, query
+                else:
+                    assert work["public_scores"] == 0, query
             assert reads.execute(
                 "SELECT _id, notes FROM range_records WHERE visits >= %s "
                 "AND notes <> %s ORDER BY visits DESC LIMIT 1",
@@ -11820,7 +11960,15 @@ def test_clustered_managed_relational_range_reads(
             "grant": cluster.managed_relational_grant(upper_route, "read"),
         }
 
+        # Match the range owner prefix. Each response reports actual work
+        # even when a filter or page boundary produced no output.
+        prefix = struct.Struct("<8s64x16sQIB4I")
+        row_frame = struct.Struct("<IHIIQ")
+        records = 1024
+
         def retained(operation):
+            if "page" in operation:
+                operation = {"page": {**operation["page"], "records": records}}
             return requests.post(
                 range_url,
                 json={**range_request, "retained": operation},
@@ -11828,47 +11976,66 @@ def test_clustered_managed_relational_range_reads(
                 timeout=10,
             )
 
+        def response_parts(response):
+            response.raise_for_status()
+            wire = response.content
+            (
+                magic,
+                incarnation,
+                sequence,
+                slot,
+                more,
+                examined,
+                lookups,
+                scores,
+                size,
+            ) = prefix.unpack_from(wire)
+            assert magic == b"AFRNGE05" and more in (0, 1)
+            assert 0 <= lookups <= examined <= records and scores == 0
+            assert size <= 1024 * 1024 and wire[-4:] == bytes(4)
+            token = {
+                "incarnation": int.from_bytes(incarnation, "little"),
+                "sequence": sequence,
+                "slot": slot,
+            }
+            payload = wire[prefix.size : -4]
+            assert bool(payload) == bool(size)
+            return token, bool(more), examined, payload
+
         def next_wire(sequence, token):
             response = retained(
                 {"page": {"token": token, "sequence": sequence, "rows": 1}}
             )
-            response.raise_for_status()
-            wire = response.content
-            assert wire[:8] == b"AFRNGE04"
-            return wire
+            reply, more, examined, payload = response_parts(response)
+            assert not any(reply.values())
+            if payload:
+                assert examined >= 1
+            return more, payload
 
         def page(sequence, token, key, visits):
             for _ in range(8):
-                wire = next_wire(sequence, token)
+                more, payload = next_wire(sequence, token)
                 sequence += 1
-                if len(wire) > 105:
+                if payload:
                     break
-                assert wire[100:] == b"\x01" + bytes(4)
+                assert more
             else:
                 pytest.fail("retained cursor did not deliver its next row")
-            size, key_len, json_len, private_len, version = struct.unpack_from(
-                "<IHIIQ", wire, 101
+            size, key_len, json_len, private_len, version = row_frame.unpack_from(
+                payload
             )
             assert version and private_len == 0xFFFFFFFF
-            row_start = 101 + struct.calcsize("<IHIIQ")
-            json_start = row_start + key_len
-            assert wire[row_start:json_start] == key.encode()
-            assert json.loads(wire[json_start : json_start + json_len]) == {
-                "visits": visits
-            }
-            assert len(wire) == 101 + 4 + size + 4 and wire[-4:] == bytes(4)
-            return sequence, bool(wire[100])
+            json_start = row_frame.size + key_len
+            assert payload[row_frame.size : json_start] == key.encode()
+            assert json.loads(payload[json_start:]) == {"visits": visits}
+            assert len(payload) == 4 + size == json_start + json_len
+            return sequence, more
 
         def open_lease():
-            opened = retained({"open": {}})
-            opened.raise_for_status()
-            assert opened.content[:8] == b"AFRNGE04"
-            assert opened.content[100:] == bytes(5)
-            return {
-                "incarnation": int.from_bytes(opened.content[72:88], "little"),
-                "sequence": int.from_bytes(opened.content[88:96], "little"),
-                "slot": int.from_bytes(opened.content[96:100], "little"),
-            }
+            token, more, examined, payload = response_parts(retained({"open": {}}))
+            assert token["incarnation"] and token["sequence"]
+            assert not more and not examined and not payload
+            return token
 
         # Revoke between capture and the first page. The direct voter has
         # no SQL principal and must derive the same new revision as pgwire.
@@ -11923,7 +12090,7 @@ def test_clustered_managed_relational_range_reads(
         ).fetchone() == (11,)
         sequence, more = page(sequence, token, "z-upper", 5)
         if more:
-            assert next_wire(sequence, token)[100:] == bytes(5)
+            assert next_wire(sequence, token) == (False, b"")
             sequence += 1
         closed = retained({"page": {"token": token, "sequence": sequence, "rows": 1}})
         assert closed.status_code == 409, closed.text

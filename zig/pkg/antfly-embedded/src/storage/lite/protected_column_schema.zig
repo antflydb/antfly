@@ -26,18 +26,40 @@ pub const max_indexes = 64;
 const Value = std.json.Value;
 const Object = std.json.ObjectMap;
 pub const max_columns = 64;
+pub const PublicMask = std.StaticBitSet(max_columns);
 
 pub const Schema = struct {
     columns: std.array_hash_map.String(Kind),
     indexes: []const Index,
     private_count: usize,
 
+    /// Translate names at the snapshot owner. Ordinals belong to this
+    /// schema only and never cross a process or a catalog revision.
+    pub fn publicProjection(self: Schema, fields: ?[]const []const u8) !?PublicMask {
+        const names = fields orelse return null;
+        if (names.len > max_columns) return error.InvalidArgument;
+        var selected: PublicMask = .empty;
+        for (names) |name| {
+            const index = self.columns.getIndex(name) orelse return error.InvalidArgument;
+            if (self.columns.values()[index] == .blob) return error.Forbidden;
+            if (selected.isSet(index)) return error.InvalidArgument;
+            selected.set(index);
+        }
+        return selected;
+    }
+
     pub fn checkPublic(self: Schema, row: std.json.Value) !void {
+        return self.checkProjection(row, null);
+    }
+
+    pub fn checkProjection(self: Schema, row: std.json.Value, projection: ?PublicMask) !void {
         const columns = self.columns;
-        if (row != .object or row.object.count() != columns.count() - self.private_count) return error.InvalidProtectedRow;
+        const count = if (projection) |mask| mask.count() else columns.count() - self.private_count;
+        if (row != .object or row.object.count() != count) return error.InvalidProtectedRow;
         for (row.object.keys(), row.object.values()) |name, value| {
-            const column = columns.get(name) orelse return error.InvalidProtectedRow;
-            const valid = switch (column) {
+            const index = columns.getIndex(name) orelse return error.InvalidProtectedRow;
+            if (projection) |mask| if (!mask.isSet(index)) return error.InvalidProtectedRow;
+            const valid = switch (columns.values()[index]) {
                 .keyword => value == .string,
                 .integer => value == .integer,
                 .boolean => value == .bool,

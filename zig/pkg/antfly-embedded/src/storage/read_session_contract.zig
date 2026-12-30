@@ -27,7 +27,8 @@ const ReaderValues = @import("read_reader_values.zig");
 const View = @import("relational_read_view.zig").View;
 const Types = @import("db/types.zig");
 const Proof = @import("range_protection.zig").Proof;
-pub const abi_version: u32 = 8;
+// Version 9 adds ordered equality selection and exact primary end detection.
+pub const abi_version: u32 = 9;
 pub const Kind = enum(u32) { statement = 1, relational = 2, document = 3, reader = 4, document_reader = 5, statement_fence = 6, schema_preparation = 7, _ };
 pub const DocumentMetadata = struct { text_filter_digest: ?[32]u8, required_indexes_digest: ?[32]u8 = null };
 pub const Operations = struct {

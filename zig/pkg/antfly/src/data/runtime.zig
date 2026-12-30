@@ -8818,9 +8818,14 @@ pub const ManagedRaftRanges = struct {
     }
 
     pub fn pollRead(self: *ManagedRaftRanges, a: std.mem.Allocator, request: *ReadRequest, grant: []const u8, key: []const u8, decrypt: bool) !ReadResult {
+        return self.pollReadControlled(a, request, grant, key, decrypt, &.{});
+    }
+
+    pub fn pollReadControlled(self: *ManagedRaftRanges, a: std.mem.Allocator, request: *ReadRequest, grant: []const u8, key: []const u8, decrypt: bool, context: *const antfly.public_api.operation.RequestContext) !ReadResult {
+        try context.ensureActive();
         const retained = (try self.acquireQualifiedRead(request, key)) orelse return .pending;
         defer self.releaseQualifiedRead(retained);
-        return .{ .complete = try retained.file.readRow(a, grant, key, decrypt, request.versioned) };
+        return .{ .complete = try retained.file.readRowControlled(a, grant, key, decrypt, request.versioned, context) };
     }
 
     const ManagedRangeFile = @import("managed_replica.zig").ManagedFileOwnerRef;
@@ -9245,42 +9250,50 @@ pub const ManagedRaftRanges = struct {
     }
 
     pub fn readRow(self: *ManagedRaftRanges, a: std.mem.Allocator, group: u64, minimum_index: u64, grant: []const u8, key: []const u8, decrypt: bool, controls: antfly.raft.ReadSafetyBarrier.Controls) !?ReadRow {
-        return self.waitRead(a, try self.beginRead(group, minimum_index, key), grant, key, decrypt, controls);
+        const caller: antfly.public_api.operation.RequestContext = .{ .cancellation = controls.cancellation };
+        const budget = @import("../replication/read_admission.zig").LookupBudget.start(controls.timeout_ms orelse @import("../api/managed_point_operations.zig").read_timeout_ms);
+        const context = try budget.bind(caller);
+        return self.waitRead(a, try self.beginRead(group, minimum_index, key), grant, key, decrypt, &context) catch |err| return budget.failure(caller, err);
     }
 
-    pub fn readPointRow(self: *ManagedRaftRanges, a: std.mem.Allocator, route: PointRoute, minimum_index: u64, grant: []const u8, key: []const u8, decrypt: bool, versioned: bool, controls: antfly.raft.ReadSafetyBarrier.Controls) !?ReadRow {
+    pub fn readPointRow(self: *ManagedRaftRanges, a: std.mem.Allocator, route: PointRoute, minimum_index: u64, grant: []const u8, key: []const u8, decrypt: bool, versioned: bool, context: *const antfly.public_api.operation.RequestContext) !?ReadRow {
+        try context.ensureActive();
         var pending = try self.beginPointRead(route, minimum_index, key);
         pending.versioned = versioned;
-        return self.waitRead(a, pending, grant, key, decrypt, controls);
+        return self.waitRead(a, pending, grant, key, decrypt, context);
     }
 
-    fn waitRead(self: *ManagedRaftRanges, a: std.mem.Allocator, pending: ReadRequest, grant: []const u8, key: []const u8, decrypt: bool, controls: antfly.raft.ReadSafetyBarrier.Controls) !?ReadRow {
-        const retained = try self.waitQualifiedRead(pending, key, controls);
+    fn waitRead(self: *ManagedRaftRanges, a: std.mem.Allocator, pending: ReadRequest, grant: []const u8, key: []const u8, decrypt: bool, context: *const antfly.public_api.operation.RequestContext) !?ReadRow {
+        const retained = try self.waitQualifiedRead(pending, key, context);
         defer self.releaseQualifiedRead(retained);
-        return retained.file.readRow(a, grant, key, decrypt, pending.versioned);
+        return retained.file.readRowControlled(a, grant, key, decrypt, pending.versioned, context);
     }
 
-    fn readPointOperation(self: *ManagedRaftRanges, route: PointRoute, minimum_index: u64, grant: []const u8, key: []const u8, operation: @import("managed_row_log.zig").Operation, controls: antfly.raft.ReadSafetyBarrier.Controls) !@import("antfly_local_sources").storage_managed_operation.QualifiedObservation {
+    fn readPointOperation(self: *ManagedRaftRanges, route: PointRoute, minimum_index: u64, grant: []const u8, key: []const u8, operation: @import("managed_row_log.zig").Operation, context: *const antfly.public_api.operation.RequestContext) !@import("antfly_local_sources").storage_managed_operation.QualifiedObservation {
+        try context.ensureActive();
         const pending = try self.beginPointRead(route, @max(minimum_index, operation.observed_index), key);
-        const retained = try self.waitQualifiedRead(pending, key, controls);
+        const retained = try self.waitQualifiedRead(pending, key, context);
         defer self.releaseQualifiedRead(retained);
+        try context.ensureActive();
+        const observation = try retained.file.readOperation(grant, operation, retained.applied_index);
+        try context.ensureActive();
         return .{
-            .observation = try retained.file.readOperation(grant, operation, retained.applied_index),
+            .observation = observation,
             .applied_index = retained.applied_index,
         };
     }
 
-    fn waitQualifiedRead(self: *ManagedRaftRanges, pending: ReadRequest, key: []const u8, controls: antfly.raft.ReadSafetyBarrier.Controls) !QualifiedRead {
-        const timeout = controls.timeout_ms orelse 1000;
-        const deadline = std.Io.Clock.awake.now(self.io).nanoseconds + @as(i96, timeout) * std.time.ns_per_ms;
+    fn waitQualifiedRead(self: *ManagedRaftRanges, pending: ReadRequest, key: []const u8, context: *const antfly.public_api.operation.RequestContext) !QualifiedRead {
         var request = pending;
         defer self.cancelRead(request);
-        while (std.Io.Clock.awake.now(self.io).nanoseconds < deadline) {
-            if (controls.cancellation.isCancelled()) return error.Cancelled;
+        // Begin, ReadIndex, storage lookup and decryption share one cutoff.
+        // Never restart a relative timeout after acquiring a file reference.
+        if (context.deadline_ns == null) return error.ReadUnavailable;
+        while (true) {
+            try context.ensureActive();
             if (try self.acquireQualifiedRead(&request, key)) |retained| return retained;
             try self.io.sleep(.fromMilliseconds(2), .awake);
         }
-        return error.ReadUnavailable;
     }
 
     fn takeDonorCheckpoint(self: *ManagedRaftRanges) !?Donor {
@@ -19071,34 +19084,37 @@ pub const DataServer = struct {
         const route = selected.value.?;
         try confirmManagedDocument(server, a, route, request, context);
         const fence: ManagedRaftRanges.PointFence = .{ .source = source, .alloc = a, .lookup = request.lookup };
-        try context.ensureActive();
-        const remaining = try context.remainingTimeoutMs();
         const ops = @import("../api/managed_point_operations.zig");
         const read_limit = if (request.operation != null) ops.max_receipt_read_ms else ops.read_timeout_ms;
-        const controls: antfly.raft.ReadSafetyBarrier.Controls = .{
-            .timeout_ms = @min(remaining orelse read_limit, read_limit),
-            .cancellation = context.cancellation,
-        };
+        const budget = @import("../replication/read_admission.zig").LookupBudget.start(read_limit);
+        const bounded = try budget.bind(context);
         if (request.operation) |operation| {
             const Observation = @import("antfly_local_sources").storage_managed_operation.QualifiedObservation;
-            const observation = try ranges.readPointOperation(route, request.minimum_index, request.grant, key, operation, controls);
+            const observation = ranges.readPointOperation(route, request.minimum_index, request.grant, key, operation, &bounded) catch |err| return budget.failure(context, err);
             try fence.check(route, context);
             try confirmManagedDocument(server, a, route, request, context);
             const bytes = try a.alloc(u8, Observation.wire_len);
             observation.encode(bytes[0..Observation.wire_len]);
             return bytes;
         }
-        var result = try ranges.readPointRow(a, route, request.minimum_index, request.grant, key, request.decrypt, request.lookup.require_serving, controls);
+        var result = ranges.readPointRow(a, route, request.minimum_index, request.grant, key, request.decrypt, request.lookup.require_serving, &bounded) catch |err| return budget.failure(context, err);
         defer if (result) |*value| value.deinit(a);
         try fence.check(route, context);
         try confirmManagedDocument(server, a, route, request, context);
+        try context.ensureActive();
         const row = result orelse return null;
         const reply: @import("../api/managed_point_operations.zig").Row = .{
             .json = row.json.bytes,
             .private_value = if (row.private_value) |private| private.bytes else null,
             .version = row.version,
         };
-        return try reply.encode(a);
+        const bytes = try reply.encode(a);
+        errdefer {
+            std.crypto.secureZero(u8, bytes);
+            a.free(bytes);
+        }
+        try context.ensureActive();
+        return bytes;
     }
 
     const managed_range = @import("../api/managed_range_operations.zig");
@@ -19106,7 +19122,7 @@ pub const DataServer = struct {
     fn managedRangeReadOperation(ptr: *anyopaque, a: std.mem.Allocator, request: managed_range.Request, context: antfly.public_api.operation.RequestContext, sink: managed_range.Sink) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const ranges = self.managed_raft_ranges orelse return error.ReadUnavailable;
-        try streamManagedRange(ranges, self.status_source, a, request, context, sink);
+        try streamManagedRange(ranges, &self.provisioned_storage.resource_manager, self.status_source, a, request, context, sink);
     }
 
     const RangeCursorPage = ManagedRaftRanges.ManagedRangeFile.RangeCursor.Page;
@@ -19114,6 +19130,7 @@ pub const DataServer = struct {
 
     const RangeLease = struct {
         alloc: std.mem.Allocator,
+        charge: resource_manager_mod.Reservation,
         cursor: ManagedRaftRanges.RelationalRangeRead,
         proof: managed_range.Prefix,
         next_sequence: u64 = 0,
@@ -19121,6 +19138,7 @@ pub const DataServer = struct {
         fn close(raw: *anyopaque) void {
             const self: *RangeLease = @ptrCast(@alignCast(raw));
             self.cursor.close();
+            self.charge.release();
             self.alloc.destroy(self);
         }
     };
@@ -19195,7 +19213,7 @@ pub const DataServer = struct {
         try output.finish();
     }
 
-    fn streamRetainedManagedRange(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: managed_range.Request, operation: managed_range.Request.Retained, context: antfly.public_api.operation.RequestContext, sink: managed_range.Sink) !void {
+    fn streamRetainedManagedRange(ranges: *ManagedRaftRanges, resources: *resource_manager_mod.ResourceManager, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: managed_range.Request, operation: managed_range.Request.Retained, context: antfly.public_api.operation.RequestContext, sink: managed_range.Sink) !void {
         const registry = try ranges.rangeLeaseRegistry();
         const scope = managedRangeScope(request);
         const time = @import("antfly_platform").time;
@@ -19205,11 +19223,16 @@ pub const DataServer = struct {
         defer std.crypto.secureZero(u8, &output.buffer);
         switch (operation) {
             .open => {
-                const lease = try registry.alloc.create(RangeLease);
+                // Charge before constructing selection buffers. Transfer
+                // the charge together with the cursor to registry ownership.
+                var charge = try resources.reserve(.sql_execution_working_set, @sizeOf(RangeLease) +| request.retainedInputBytes());
                 var registered: ?RangeRegistry.Token = null;
+                errdefer if (registered == null) charge.release();
+                const lease = try registry.alloc.create(RangeLease);
                 errdefer if (registered) |token| registry.close(token, scope) catch {} else registry.alloc.destroy(lease);
                 lease.* = .{
                     .alloc = registry.alloc,
+                    .charge = charge,
                     .cursor = try captureManagedRange(ranges, source, a, request, context, controls),
                     .proof = undefined,
                 };
@@ -19242,11 +19265,16 @@ pub const DataServer = struct {
                 // Allow enough scan time to fill the existing row and byte budgets.
                 var page = try lease.cursor.next(a, request.grant, .{
                     .rows = request_page.rows,
+                    .records = request_page.records,
+                    .output_bytes = managed_range.PageWork.max_projected_bytes,
                     .time_ns = 20 * std.time.ns_per_ms,
                 }, controls);
                 defer page.deinit(a);
                 var proof = try managedRangeProof(&lease.cursor, request.expected.group_id, controls);
                 proof.more = page.more;
+                proof.work = page.work;
+                if (!proof.work.valid(request_page.records, managed_range.PageWork.max_projected_bytes, page.rows.len))
+                    return error.InvalidManagedReadResult;
                 // A failed terminal check cannot retract bytes already sent.
                 // Revalidate after materialization, before starting the response.
                 try checkManagedRangeRoute(source, a, request, context);
@@ -19277,11 +19305,17 @@ pub const DataServer = struct {
         }
     }
 
-    pub fn streamManagedRange(ranges: *ManagedRaftRanges, source: antfly.public_api.http_server.StatusSource, a: std.mem.Allocator, request: managed_range.Request, context: antfly.public_api.operation.RequestContext, sink: managed_range.Sink) !void {
+    pub fn streamManagedRange(ranges: *ManagedRaftRanges, resources: *resource_manager_mod.ResourceManager, source: antfly.public_api.http_server.StatusSource, backing: std.mem.Allocator, request: managed_range.Request, context: antfly.public_api.operation.RequestContext, sink: managed_range.Sink) !void {
         try request.validate();
-        if (request.retained) |op| return streamRetainedManagedRange(ranges, source, a, request, op, context, sink) catch |err| switch (err) {
+        // Request scratch and decrypted response buffers have a shorter
+        // lifetime than the cursor. Do not retain this allocator in a lease.
+        var working = resource_manager_mod.BudgetedAllocator.init(resources, .sql_execution_working_set, backing, 1);
+        defer working.deinit();
+        const a = working.allocator();
+        if (request.retained) |op| return streamRetainedManagedRange(ranges, resources, source, a, request, op, context, sink) catch |err| switch (err) {
             error.RetainedReadNotFound, error.RetainedReadExpired, error.RetainedReadScopeChanged, error.RetainedReadSequenceMismatch => error.RetainedReadRestartRequired,
-            error.RetainedReadAdmissionExceeded, error.RetainedReadBusy => error.ReadUnavailable,
+            error.RetainedReadAdmissionExceeded, error.RetainedReadBusy, error.ResourceBudgetExceeded => error.ReadUnavailable,
+            error.OutOfMemory => if (working.denied()) error.ReadUnavailable else err,
             else => err,
         };
         const controls: antfly.raft.ReadSafetyBarrier.Controls = .{ .cancellation = context.cancellation };

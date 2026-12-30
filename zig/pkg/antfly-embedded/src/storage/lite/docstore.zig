@@ -5748,21 +5748,31 @@ pub const Store = struct {
     }
 
     pub fn copyStableSnapshotWithKeys(self: *Store, dest_path: []const u8, replace: bool, keys: native.SnapshotKeyOptions) !native.StableSnapshotReport {
-        lockStoreExclusive(self);
+        return self.copyStableSnapshotWithLimits(dest_path, replace, keys, std.math.maxInt(u64), null);
+    }
+
+    pub fn copyStableSnapshotWithLimits(self: *Store, dest_path: []const u8, replace: bool, keys: native.SnapshotKeyOptions, limit: u64, cancel: ?*const maintenance.CancelToken) !native.StableSnapshotReport {
+        if (cancel) |token| try self.lockSnapshot(token) else lockStoreExclusive(self);
         defer self.mutex.unlock();
-        return self.file.copyStableSnapshotWithKeys(dest_path, replace, std.math.maxInt(u64), null, keys);
+        if (cancel) |token| try token.check();
+        return self.file.copyStableSnapshotWithKeys(dest_path, replace, limit, cancel, keys);
+    }
+
+    fn lockSnapshot(self: *Store, token: *const maintenance.CancelToken) !void {
+        _ = self.exclusive_waiting.fetchAdd(1, .monotonic);
+        defer _ = self.exclusive_waiting.fetchSub(1, .monotonic);
+        while (!tryLockStoreExclusive(self)) {
+            try token.check();
+            @import("antfly_platform").time.sleepNs(std.time.ns_per_ms);
+        }
     }
 
     pub fn copyStableSnapshotBounded(self: *Store, dest_path: []const u8, replace: bool, limit: u64, token: @import("antfly_cancellation").CancellationToken) !native.StableSnapshotReport {
         // Pin the committed checkpoint and redo frontier under writer admission.
         // The potentially large export runs on its own reader after admission releases.
+        const cancel: maintenance.CancelToken = .{ .parent = token };
         var reader = blk: {
-            _ = self.exclusive_waiting.fetchAdd(1, .monotonic);
-            defer _ = self.exclusive_waiting.fetchSub(1, .monotonic);
-            while (!tryLockStoreExclusive(self)) {
-                try token.check();
-                @import("antfly_platform").time.sleepNs(std.time.ns_per_ms);
-            }
+            try self.lockSnapshot(&cancel);
             defer self.mutex.unlock();
             try token.check();
             if (self.secret_store_uncertain or self.file.redo_frontier_uncertain or self.file.checkpoint_publication_uncertain) return error.OutcomeUnknown;
@@ -5776,7 +5786,6 @@ pub const Store = struct {
             }, null);
         };
         defer reader.close();
-        const cancel: maintenance.CancelToken = .{ .parent = token };
         return reader.copyQuerySnapshot(dest_path, replace, limit, &cancel);
     }
 

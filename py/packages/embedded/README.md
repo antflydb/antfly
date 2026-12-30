@@ -466,7 +466,7 @@ table = db.protected_table("reports")
 inventory = table.file_inventory(operator_secret=secret)
 for generation in inventory["file_generations"]:
     if generation["role"] == "retired" and generation["presence"] == "file":
-        report = table.retired_key_dependencies(generation["version"], operator_secret=secret)
+        report = table.retired_key_dependencies(generation["version"], operator_secret=secret, timeout_ms=60_000)
         descriptors = report["key_dependencies"]
 ```
 
@@ -475,6 +475,51 @@ The report includes authenticated file and field descriptors, just like
 for the active generation. Keep both historical wrapping keys available for
 verification. A missing or unverifiable predecessor cannot establish that a
 key is safe to retire.
+
+`rewrap_key`, `verify_retired_file`, `retired_key_dependencies` and
+`reclaim_retired_file` accept a keyword-only `timeout_ms` from 1 to
+4,294,967,295. The budget applies to one native call. A library without
+deadline support raises `UnsupportedError` when a timeout is requested.
+Omit the keyword to use the existing unbounded API. After a timeout,
+inspect the file inventory and retry with the same key ID or generation
+and envelope digest. A timeout alone does not establish whether a change
+was published.
+
+### Staging a file wrapping key change
+
+For a single call use `table.rewrap_key("file", "next", operator_secret=secret)`.
+To control publication, persist a fresh nonzero operation ID such as
+`secrets.token_hex(16)` before the first attempt. Keep it and the target
+key ID fixed on retries. Staging fences writes to the source until publication
+or cancellation. The staged options apply only to file keys.
+
+```python
+def policy_hex(value):
+    return (value.encode("utf-8") if isinstance(value, str) else bytes(value)).hex()
+
+
+options = dict(operator_secret=secret, operation_id=operation_id, timeout_ms=60_000, max_file_bytes=1 << 30)
+table.rewrap_key("file", "next", stage_only=True, **options)
+stage = table.policy()["file_rewrap"]
+if policy_hex(stage["operation_id"]) != operation_id or stage["successor"]["wrapping_key_id"] != "next":
+    raise RuntimeError("unexpected file rewrap")
+claim = {
+    "version": policy_hex(stage["successor"]["version"]),
+    "file_envelope_sha256": policy_hex(stage["verified_envelope_sha256"]),
+}
+# Save the claim with the operation before verification and publication.
+table.rewrap_key("file", "next", stage_only=True, verified_successor=claim, **options)
+table.rewrap_key("file", "next", verified_successor=claim, **options)
+```
+
+With the saved claim, verification and publication require the exact file.
+Retry publication with that claim after a lost reply. Staging and verification
+return `True`. A completed publication or cancellation retry returns `False`.
+To cancel before publication, pass the same key ID, `operator_secret`,
+`operation_id` and `cancel=True`. Omit the claim, `stage_only` and
+`max_file_bytes`. The optional file limit is a positive 64-bit unsigned
+byte count for copying and verifying the successor. Older native libraries
+raise `UnsupportedError` for staged calls, even without a timeout.
 
 ### Recovering a plaintext migration
 

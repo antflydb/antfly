@@ -200,16 +200,25 @@ metadata or decoder advertisements from earlier PR builds. The thresholds
 below refer to the merged protocol. Historical test results refer to the
 binaries used in those runs.
 
-QuePaxa split cutovers, successor readiness and native Raft return
-receipts require both Ed25519 and ML-DSA-87. Upgrade metadata voters to
-decoder 387 and QuePaxa data voters to decoder 123. Enroll the physical
-and post-quantum keys of participating store roots before starting these
-transitions. A key included in a receipt
-cannot establish its own authority. Catalog apply checks the enrolled key,
+QuePaxa split cutovers and successor readiness receipts require both
+Ed25519 and ML-DSA-87. Their minimum decoders are 387 for metadata and
+123 for QuePaxa data. Enroll both keys of each participating store root
+before starting a split. A key included in a receipt cannot establish
+its own authority. Catalog apply checks the enrolled key,
 and snapshot recovery checks the historical enrollment for the recorded
 root incarnation. A split checks that a majority on each side can load
 its enrolled signing keys before finalizing the source. Regenerate
 classical-only development receipts before attempting a cutover.
+
+[Statement proofs](../docs/design/statement-visibility.md#bounded-statement-proofs)
+require metadata decoder 402 and a separate data decoder vote of 138.
+Raft and QuePaxa each persist barrier 137. Neither the decoder vote nor
+versions 126 through 136 are valid barriers. For more than 64 ranges,
+replicate the hybrid witnesses in pages of up to 64 before proposing the
+compact decision. At 4,096 ranges the largest page is 462,073 bytes.
+A recovered partial upload grants no read or publication rights. Activation
+still checks the complete cover against enrolled signers. A retry may
+skip writing identical pages after checking the complete page digest.
 
 New durable proof formats require an ML-DSA-87 signature, including
 the post-quantum component of every hybrid proof. Encrypted native
@@ -805,9 +814,52 @@ Root enrollment and Raft checkpoint traffic share the
 [pinned verifier check](pkg/antfly-embedded/src/storage/db/root_signing_identity.zig).
 An enrollment retry must match the already selected verifier. Raft keeps
 its route domains and verifies the classical transcript separately.
+
+During a rolling upgrade from released plaintext Raft stores, retain
+the historical enrollment while the voter set is mixed. After all
+voters advertise the new decoders, use the current CLI and the original
+data volumes to obtain the paired store-root proofs. Check each node,
+root, public key and catalog incarnation against the original enrollment.
+Submit each proof to the current metadata leader and verify the new
+fingerprint before publishing a restored document table. A completed
+archive import alone does not enable a statement read. A missing
+ML-DSA verifier leaves installation pending. Never generate a new
+physical root to make an enrollment check pass.
+
 The [candidate CLI checks](../scripts/test_key_dependency.py) exercise
 the reporting contract. These checks cover specific integrations.
 Broader backend and operator coverage remains open.
+
+### Statement visibility and storage lifetime
+
+A [statement frontier](../docs/design/statement-visibility.md) identifies
+the committed state a replica may serve. The retained handle binds that
+cut to the table, caller, policy revision, schema and topology. Raft,
+QuePaxa and hot standby establish readiness independently. Replica-local
+file identities and key versions stay out of the frontier and its RPCs.
+
+After admission, [storage](pkg/antfly-embedded/src/storage/docstore.zig)
+opens a snapshot of the primary and the index readers the plan needs.
+The physical reader retains its own data and the mounted key while it
+can access those bytes. Aliases and delayed scans fork the same immutable
+root. A vector-only plan retains its index reader even if it never opens
+a primary cursor. Operators use the statement handle and release their
+cursors. They need no separate key lease.
+
+For example, two readers can observe the same logical frontier before
+and after a compaction. They can use different files. Compaction and
+envelope rewrap can proceed while the first reader runs. Closing the old
+mount waits for its last storage reference. A retained version or archive
+can still require the old key after that reader closes, so retirement
+also checks the independent retained-copy inventory.
+
+The [registry](pkg/antfly/src/storage/retained_read_registry.zig) revokes
+a handle on observed expiry and signals active work. Destruction waits
+for the last borrow. A delayed scan uses the current execution's controls
+and checks the captured table identity. Regranting a permission cannot
+authorize delivery under an earlier revision. The [architecture tests](../scripts/ci/test_zig_scratch_policy.py)
+check that operators do not own encryption pins and that storage releases
+its reference after closing the physical reader.
 
 ### Document lookup authorization
 
@@ -4800,7 +4852,8 @@ Track post-quantum-only enforcement for each family independently.
 
 | Proof | Signer and location to qualify |
 | --- | --- |
-| QuePaxa split, successor readiness and native Raft return | Decoder 387 requires paired signatures from enrolled roots. Verify quorum publication, destination identity and historical enrollment after snapshot recovery. Local stripped Debug tests recovered the encrypted relational index after both three-voter and five-voter splits. The local native return drill rejected altered receipts, recovered rows and replay receipts after cold majority restarts and committed a new write. |
+| QuePaxa split and successor readiness | Decoder 387 requires paired signatures from enrolled roots. Verify quorum publication, destination identity and historical enrollment after snapshot recovery. Local stripped Debug tests recovered the encrypted relational index after three-voter and five-voter splits. Account for [retained experimental transfer artifacts](#inventory-of-retained-experimental-transfer-artifacts) during key retirement. |
+| Statement activation and successor publication | Require both signatures for every range, including both parents of a merge. Install a checkpoint with a partial witness vector and verify that missing or altered pages keep the operation pending. The [4,096-range exercise](../docs/plans/encryption-follow-up.md#december-30-utc-statement-proofs-and-retained-recovery) uses three enrolled signers. |
 | Initial foreign-key retirement discovery and acknowledgments | Decoder 369 and an enrolled ML-DSA-87 verifier are required before discovery. The worker loads the ML-DSA-87 key and checks any existing pin before requesting a page. The signer checks both keys against the same root incarnation and returns both signatures together. Each request binds the metadata group, root, reporter, cursor and page limit. The worker checks the returned key fingerprint before unlinking or replaying a journal, then countersigns the acknowledgment with the same key. Metadata checks enrollment again at apply. Classical receipts can only confirm work already acknowledged in both indexes. [Verifier](pkg/antfly/src/metadata/fk_initial_retirement_ack.zig) · [Worker](pkg/antfly/src/data/fk_retirement_worker.zig) |
 | Schema validation and logical capture evidence | The enrolled storage owner signs evidence that metadata accepts. Restore a catalog that still references the old root generation. [Store-root attestation](pkg/antfly/src/metadata/store_root_attestation.zig) · [Schema validation](pkg/antfly/src/metadata/schema_validation/attestation.zig) · [Logical capture](pkg/antfly/src/api/logical_replication_publisher_attestation.zig) |
 | Replication initialization and child-root receipts | Subscription bootstrap and routed snapshot-page proofs require ML-DSA-87 with metadata decoder 340. Hosted foreign-key child provisioning and release require hybrid root receipts and decoder 355 or later. Each proof family sets its own durable group minimum on acceptance of the first hybrid receipt. [Replication initialization](pkg/antfly/src/metadata/replication_initialization_attestation.zig) · [Child-root receipts](pkg/antfly/src/metadata/initial_child_root_attestation.zig) |
@@ -8399,10 +8452,20 @@ sql, parameters)`. Supply a live read and decrypt grant. Only authorized
 binary columns enter the SQL catalog, including for filters. A narrower
 signed projection limits the grant further. The owner decrypts requested
 cells in the pinned read session and erases page buffers on release.
-The session applies managed primary key bounds before decryption.
-The Lite grant test checks that a swapped envelope fails authentication
-when selected and stays unread outside a requested prefix interval.
-The existing `queryPublic` entry point remains public-only.
+Each alias reads the same captured statement snapshot with its own
+projection and index permissions. The owner applies supported public
+conditions and primary key bounds before opening a cell. Sparse requests
+use batches of up to 64 keys. A public top-K can score on an authorized
+index, then fetch selected keys and compare their versions on that same
+snapshot. The SQL executor applies the final order and offset. For a
+private residual it must evaluate every eligible row.
+
+Both Lite entry points run with disk spill disabled. They share a work
+budget across aliases, keep the keys and scores in bounded memory and
+release the storage page with its final SQL consumer. A result exceeding
+the memory limit fails. The Lite grant test checks that a swapped
+envelope fails authentication when selected and stays unopened outside
+a requested prefix interval. `queryPublic` remains public-only.
 
 Lite document and relational point reads, relational range cursors and
 protected SQL recheck the live grant after resolving the field key and
@@ -8916,10 +8979,21 @@ public fields.
 
 The CLI accepts the same projection on both default and namespaced
 lookups. Quote wildcard patterns to keep the shell from expanding them.
+Use `--filter-query` with a public predicate to qualify the row before
+decrypting its authorized fields. Pass JSON directly. The client URL
+encodes it once.
 
 ```sh
 antfly lookup --table records --key row-1 --decrypt --fields 'patient.*,-patient.notes'
+antfly lookup --database clinic --namespace care --table records --key row-1 \
+  --filter-query '{"term":{"patient.ward":14}}' --decrypt --fields patient.diagnosis
 ```
+
+The [shared parser](pkg/antfly-embedded/src/api/managed_document.zig)
+checks wire syntax in the CLI, at HTTP admission and at the storage
+owner. The owner also checks every referenced path against the table
+policy before looking up the key. Filter values are visible in the URL
+and command line. Keep secrets out of them.
 
 The [Go](../go/pkg/sdk/README.md#managed-document-lookups),
 [Python](../py/packages/sdk/README.md) and [TypeScript](../ts/packages/sdk/README.md)
@@ -8941,6 +9015,134 @@ when a role is revoked and regranted before release. The SQL cases inspect
 the owner's reply for each signed column mask and repeat prepared point and
 range reads after leader replacement and a cold restart. These five cases
 passed with the stripped Debug binary built from `5524259cb9`.
+
+#### How managed queries select and decrypt values
+
+Use a public predicate whenever it is sufficient. For example, given a
+public `status` column and a protected `email` byte string, this query can
+discard inactive rows before decrypting any email.
+
+```sql
+SELECT a.email FROM accounts AS a WHERE a.status = 'active';
+```
+
+The [binder](pkg/antfly/src/api/sql/execution/managed_relation.zig) authorizes
+all referenced protected inputs, including hidden join keys, sort keys,
+aggregate arguments and filters. Aliases share the authorization check.
+After binding, each scan requests the subset its expressions actually need.
+A filter that happens to match no rows cannot substitute for a grant.
+
+- [Access planning](pkg/antfly-embedded/src/sql/relation_access.zig) maps
+  public comparisons to the owning scan through transparent aliases. A row
+  filter or a security-barrier view stops that propagation. Managed reads
+  can use primary point, sparse, interval and sequential access. Up to 256
+  public primary-key alternatives can be narrowed and split across shards.
+  A private value cannot become a remote index probe or runtime join filter.
+  For example, if a native input has `WHERE n.status = $1` and joins
+  `n.status = a.status`, a managed scan of `a` can test the same public
+  parameter before opening `a.email`. Direct equalities on compatible
+  integer, boolean and text columns can pass a literal or parameter
+  through an inner join. A one-sided outer join can pass it only from
+  the preserved input to a nullable leaf. SQL still checks the join and
+  its residuals. No value from a build row is forwarded by this rule.
+- A retained owner can use an explicitly permitted public equality index
+  when it is ready in the captured schema. All tuple keys must be fixed
+  before the posting list has primary-key order. The owner bounds both
+  sampling and scanning by the intersection of the statement interval
+  and the shard. For indexed public scoring, each posting loads the primary
+  score on the retained transaction. After scoring finishes, winner lookups
+  reuse its original primary bounds and recheck the full predicate, TTL and
+  stored version. A singleton uses its primary lookup. A reader without
+  index access can run an authorized public comparison by scanning the
+  primary. Each retained page rechecks the permissions used at open.
+- The owner evaluates supported public conditions before opening protected
+  fields. A public column used only at storage need not be returned.
+  Retained projections distinguish all public columns from an empty set.
+  They include hidden sort and residual inputs needed by SQL. A private
+  projection still requires its own grant even when no public value is
+  returned. SQL evaluates residual predicates on the authorized values.
+  A partially supported disjunction cannot prove an exact candidate set.
+  An ordinary index on another table remains subject to that table's own
+  permissions and access rules.
+- For an exact public filter and a non-null public integer or boolean sort
+  key, the [planner](pkg/antfly-embedded/src/sql/catalog.zig) can select
+  up to 64 candidates per shard, including the offset. The optional second
+  sort key is ascending `_id`. Storage reads public scores, keeps a bounded
+  list of keys and versions and hydrates winners on the same retained
+  snapshot. SQL applies final order and offset across shards. Both a
+  qualified alias and a direct scan can carry an exact public interval.
+  Both paths admit `length`, `octet_length` and `bit_length` directly on an
+  authorized managed binary column in the output. The coordinator computes
+  lengths after hydration. Private filters, `DISTINCT`, unsupported orders
+  and expressions that can change the number of rows or raise an error
+  keep the full evaluation path.
+- A mixed join captures its native statement snapshot while all managed
+  readers are retained. Each participating shard confirms the cut before
+  consumption. [Join costs](pkg/antfly-embedded/src/sql/cost_model.zig)
+  include private cells per alias, authenticated framing, transient input
+  and the cost of writing and rereading protected spill. Only proved bounds
+  can limit results. Estimates affect plan choices.
+- The [plan cache](pkg/antfly/src/sql/plan_cache.zig) can reuse parameterized
+  syntax. It skips retention for managed literal queries. Execution binds
+  schema, policy, role grants and access bounds again. A retained cursor
+  rechecks its grant when serving the next page.
+
+Use `EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF)` to inspect `managed_access`
+on each captured scan. It reports the requested path, public conditions,
+projected public columns, private cells per row and candidate limit per
+shard. A zero candidate limit means ordinary execution. The runtime
+`row_upper_bound` constrains rows delivered by the cursor.
+
+Managed scans also report `managed_work` for the current statement.
+[Retained readers](pkg/antfly-embedded/src/storage/lite/protected_documents.zig)
+measure every page, including pages yielding no rows. A direct SQL point
+read establishes its snapshot during capture, so it checks the budget
+before dispatch. It charges one owner request and one primary probe on
+either a hit or a miss. A mutation preimage follows the write protocol.
+
+| Counter | Meaning |
+| --- | --- |
+| `owner_pages` | Completed page requests, including public scoring and hydration. |
+| `records_examined` | Records visited or sparse keys probed before filtering. |
+| `primary_lookups` | Primary lookups reported by the storage reader, including candidate hydration. |
+| `public_scores` | Public values considered for a bounded order. |
+| `projected_bytes` | Native page output before private field decryption, or the returned JSON and private payload for a direct point. Excludes storage I/O and transport framing. |
+| `decrypted_cells` | Projected private cells opened for SQL, including rows later removed by a residual. |
+
+A statement shares a physical work budget across its managed scans.
+The defaults are 65,536 owner pages and 20,000,000 examined records.
+An executor can lower these through `Limits.managed_read`. Each request
+takes the smaller of the remaining record allowance and 1,024. Exhaustion
+fails the statement. No partial top-K result is accepted. When the
+final primary page exactly fills its budget, the reader checks for the
+next document family without opening another value. A filtered-out
+record still counts as a visit. The data server
+charges retained candidate keys, scores and sparse keys to its SQL memory
+budget before opening the cursor. A revoked borrow holds that charge until
+its final release. Response scratch has a separate request lifetime.
+
+For a managed document key lookup, pass an exact public term such as
+`{"term":{"status":"active"}}` in `filter_query`. The owner accepts a single
+term or a flat `conjuncts` array of up to 16 distinct public paths, within
+2,048 bytes. The CLI accepts the same JSON once per lookup.
+
+```sh
+antfly lookup --table accounts --key account-7 --fields email --decrypt \
+  --filter-query '{"term":{"status":"active"}}'
+```
+
+Values are strings, integers or booleans. Protected paths,
+parents and children are unavailable as filter operands. The signed grant
+binds the filter separately from the requested projection. The owner
+evaluates the filter on the primary before projection. For up to 64
+explicit positive paths it selects those branches and the required
+envelopes on the same snapshot. Narrowing the source never expands
+decrypt authority. Wildcards and exclusions keep the full source and
+use the same final mask. Point lookups check the request deadline
+at the primary read, after field key lookup and before each decryption.
+They check the grant and cancellation on a miss too. See the
+[Python example](../py/packages/sdk/README.md) and
+[owner checks](pkg/antfly-embedded/src/storage/lite/protected_document_filter.zig).
 
 Embedded proof issuers can use the same claims for a named table with
 `policy.proof_binding`. Use one of these optional claims on a read grant
@@ -10872,8 +11074,22 @@ catalog update switches the named table to it. The operation then releases
 the successor's fence. Rotation preserves the table identity, grants and
 data keys.
 
-After an interruption, reopen the directory and retry with the same key
-ID. The operator can inspect the reserved suffix through `file_inventory`.
+The [shared lifecycle controller](../docs/operations/encryption-lifecycle.md)
+separates file rewrap into three durable turns. Execution reserves a fresh
+generation under the operation ID and copies the encrypted image. The
+catalog records the verified envelope digest while the original generation
+remains active. Verification cold-opens the sealed image read-only, checks
+its fence, keys and page integrity and compares its generation and digest
+to the signed reservation. Publication checks that receipt again before
+switching the catalog. A missing sealed image blocks publication. Losing
+a reply requires retrying with the same operation and receipt. Reusing a
+wrapping key ID alone cannot authorize a cutover. The retired predecessor
+or cancelled candidate retains the operation ID for reconciliation.
+See the [native requests](CAPI.md) and the [Python SDK](../py/packages/embedded/README.md).
+
+For a one-shot rewrap, reopen the directory after an interruption and
+retry with the same key ID. The operator can inspect the reserved suffix
+through `file_inventory`.
 A completed staged copy is authenticated and reused. If the catalog already
 selected the successor, a retry finishes releasing its fence. A completed
 operation returns `true`. A subsequent request for the same active key
@@ -15497,6 +15713,61 @@ Three subsequent runs of the same unprofiled benchmark measured
 before the writer change. Throughput ranged from 147.15 to 169.71 MB/s
 and peak resident memory ranged from 27.7 to 34.3 MiB. The allocation
 reduction does not establish a throughput gain or a hard memory bound.
+
+### Coordinating encryption operations
+
+Start with the [operator runbook](../docs/operations/encryption-lifecycle.md)
+and the installed capability list from
+`python3 scripts/encryption_operation.py capabilities`. The
+[controller](../scripts/recovery/operations.py) runs migration, rotation,
+rewrap, restore, recovery and retirement through a shared journal. Each
+operation selects one backend and scope for its entire lifetime. A local
+archive transform changes the wrapping or data key of a retained portable
+backup. It leaves the replication configuration alone.
+
+Each turn claims its input and durably saves the next phase or batch.
+The controller authenticates the checkpoint against the exact plan,
+operator authority and state directory. Retry a claimed turn after a lost
+reply. A replicated operation must obtain fresh admission from its own
+backend. A restart or leadership change cannot reuse an earlier observer
+response. The controller checks cancellation and deadlines at safe
+boundaries. A submitted database job can continue independently.
+
+For a local cohort the controller serializes mutations and publication.
+It can verify up to eight independent members in parallel when the
+parent memory budget covers their combined reservations. A failure drains
+the group and leaves verification due. The preview reports effective
+parallelism and group count. Replicated operations use one writer and
+one verifier. Each voter or standby uses its own admission rules.
+
+Managed copy batches bound the sum of keys and ciphertext to one quarter
+of the member's memory allowance, up to 2 MiB. A single larger record
+fails before the batch is written. After sealing a migration the controller
+only reopens the exact verified reservation. A retry can publish after
+the plaintext source is unmounted. Losing the sealed artifact stops
+progress. The controller never silently recovers it by importing again.
+
+File rewrap reserves source and successor capacity. The owner bounds the
+new image and checks the remaining turn time during export and integrity
+verification. Historical verification reserves the active file and its
+predecessor before opening the latter. A dependency report authenticates
+key envelopes. Removal also requires verification of the committed image
+and a final identity check. Deadline expiry can prevent publication or
+unlink until the commit starts. A commit already in progress finishes as
+one unit and the next turn reconciles its outcome.
+
+Verification precedes publication. Publish intent closes cancellation
+even if the response is lost. A cold rejoin or an explicit retirement
+approval can stop automatic advancement. The final phase records what the
+adapter verified or reclaimed. Only a managed predecessor retirement
+can reclaim its verified local predecessor. A retained-resource audit,
+detached-copy check or [archive handoff](../docs/operations/encryption-archive.md)
+never destroys a wrapping key. Colony must still account for every kept
+copy and verify access through the intended recovery identity.
+
+The original single-store tools below expose individual operations for
+offline maintenance. Use one controller and one checkpoint lineage per
+operation. Keep legacy and shared-controller journals separate.
 
 ### Offline managed lifecycle and fleet evidence
 

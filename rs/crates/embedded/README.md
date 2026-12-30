@@ -46,16 +46,29 @@ Erase any plaintext copies you retain.
 
 The trusted host can stage and publish verified plaintext copies, rewrap
 keys, resume field rekeying and reclaim verified retired files.
+
+### Plaintext migration
+
 For bounded copies, use `stage_plaintext_page_json` with a final JSON argument
 such as `{"operation_id":"1234567890abcdef1234567890abcdef","after_rows":0,"max_rows":128}`.
 Generate a fresh nonzero 16-byte ID per import and encode it as lowercase hex.
 Use the same ID for every page, with `max_rows` from 1 to 256. Advance
 `after_rows` to the last acknowledged `rows`. Retry the same window after a
-lost reply. Keep the source mounted until `verified` is true and then publish
-with `migrate_plaintext_json` using the original schema, path and digest.
-`pending_protected_migrations_json` returns the private directory identifier
-`stage_id` and the candidate `file_id`. Use `file_id` with `cancel_plaintext_copy`
-for a copying or cancelling job.
+lost reply. Keep the source mounted until `verified` is true. To abandon an
+incomplete copy, pass its `file_id` to `cancel_plaintext_copy`.
+
+For an existing verified reservation, use `finish_plaintext_json` with the
+original schema. Check the matching `pending_protected_migrations_json` entry
+against the approved operation. Pass its exact `table_id`, `stage_id`, `file_id`,
+`operation_id`, `source_sha256`, `file_sha256` and `rows`. Include an explicit
+JSON `null` operation ID for an unpaged import. Add `"publish":false` to
+verify the sealed copy, then `"publish":true` to publish the same reservation.
+Neither step opens a plaintext source or starts a new copy. An optional
+positive `u32` `timeout_ms` bounds checks before atomic publication.
+`migrate_plaintext_json` remains available for a direct import with the
+original schema, path and trusted source digest.
+
+### Key replacement and per-call budgets
 
 For retryable `rekey_field_json` staging, keep the operation and source file
 IDs stable. Set `stage_only` to true and start with `after_rows` at zero.
@@ -66,12 +79,56 @@ Pass that ID as `verified_successor.file_id` and the same receipt's
 `rows_copied` as `verified_successor.rows_copied`. Keep `stage_only` true
 to recheck the candidate or omit it to publish.
 
+Both `stage_plaintext_page_json` and `rekey_field_json` accept an optional
+`copy_limits` object such as `{"timeout_ms":60000,"max_batch_bytes":1048576}`.
+Supply either or both fields. A timeout is 1–4,294,967,295 milliseconds,
+checked at safe boundaries. The byte limit is 1–2,097,152 pending key and
+ciphertext bytes per batch. If the next row does not fit, repeat the same
+window with a larger budget. Omit `copy_limits` when cancelling a rekey.
+
+Use `rewrap_key_json` to replace a file or field wrapping key. For a staged
+file rewrap, generate a fresh operation ID and retain it through all steps.
+An example preparation request follows.
+
+```json
+{
+  "scope": "file",
+  "key_id": "next",
+  "operation_id": "5d365d9d64984059a793027bda20df67",
+  "stage_only": true,
+  "max_file_bytes": 67108864,
+  "timeout_ms": 60000
+}
+```
+
+Decode the response from `policy_json` and match `file_rewrap.operation_id`
+to the requested ID. Encode `file_rewrap.successor.version` and
+`file_rewrap.verified_envelope_sha256` as lowercase hex in
+`verified_successor.version` and
+`verified_successor.file_envelope_sha256`. Add that object to the same
+request to verify the staged file. Keep the object and omit `stage_only`
+to publish. A completed publication retry returns JSON `false`. The
+optional positive `u64` `max_file_bytes` bounds the whole file during
+staging, verification and publication. To cancel before publication, pass
+`"cancel":true` with the same scope and IDs, omitting `stage_only`,
+`verified_successor` and `max_file_bytes`.
+
+### Retained generations
+
 Use `key_dependencies_json` for the active generation. For each retained file
 listed by `file_inventory_json`, pass its version to
 `retired_key_dependencies_json` with the operator secret. Use an empty
 string for the original file's null version. The report authenticates
-the historical file and field keys before returning their descriptors. See
-[the integration tests](tests/protected.rs) for the request formats.
+the historical file and field keys before returning their descriptors.
+
+For a bounded operation use `retired_file_json`, for example with
+`{"action":"dependencies","version":null,"timeout_ms":60000}`. Use
+the inventory version (32 lowercase hex digits) for a suffixed file.
+`verify` returns JSON `true` on successful authentication. Only `reclaim`
+accepts the approved 64-digit lowercase hex `envelope_sha256`. Omit it
+only for a cancelled rewrap. Reclaim returns whether the file was removed.
+Confirm recovery and retention requirements separately before retiring keys.
+See [the integration tests](tests/protected.rs) for complete examples.
 
 ## Example
 

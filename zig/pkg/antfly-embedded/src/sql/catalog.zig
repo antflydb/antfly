@@ -889,6 +889,12 @@ test "SQL document root null provenance marks only explicit declared JSON member
 }
 
 pub const Scan = struct {
+    pub fn withManagedBudget(self: Scan, limits: ManagedReadBudget) Scan {
+        var request = self;
+        request.managed_budget.constrain(limits);
+        return request;
+    }
+
     pub const max_managed_primary_keys = 256;
     pub const max_managed_key_bytes = 64 * 1024;
 
@@ -906,6 +912,34 @@ pub const Scan = struct {
             return self.count != 0 and self.count <= max_rows and self.column.len != 0 and
                 self.column.len <= 256 and std.mem.indexOfScalar(u8, self.column, 0) == null and
                 std.unicode.utf8ValidateSlice(self.column);
+        }
+
+        /// Hydration must return the public score for the global merge,
+        /// including when it was introduced as a hidden ORDER BY input.
+        pub fn validProjection(self: ManagedCandidates, projection: ?[]const []const u8) bool {
+            const fields = projection orelse return true;
+            for (fields) |field| if (std.mem.eql(u8, field, self.column)) return true;
+            return false;
+        }
+
+        /// Shape check shared by direct SQL, relation plans and the
+        /// retained owner adapter. The caller must first prove that every
+        /// predicate is enforced by these public conditions and endpoints.
+        pub fn planScan(table: Table, request: *const Scan, orders: []const Order, window: u64) ?ManagedCandidates {
+            if (table.external_base_source != null or table.graph != null or
+                request.primary_key != null or request.managed_primary_bounds.alternatives.len != 0 or
+                request.expression_equalities.len != 0 or request.index_equality != null or request.index_range != null or
+                request.search != null or request.graph != null or request.text_predicate != null or request.include_primary_digest or request.include_document or
+                request.after != null or request.before != null or request.physical_selection != null or request.row_refs != null or
+                request.primary_order or request.ordered_window != null) return null;
+            const bounds = request.managed_primary_bounds;
+            for ([_]?ManagedPrimaryBounds.Bound{ bounds.lower, bounds.upper }) |maybe| {
+                const endpoint = maybe orelse continue;
+                const key = endpoint.key;
+                if (key.len == 0 or key.len > 1024 or std.mem.indexOfScalar(u8, key, 0) != null or
+                    !std.unicode.utf8ValidateSlice(key)) return null;
+            }
+            return plan(table, orders, window);
         }
 
         pub fn plan(table: Table, orders: []const Order, window: u64) ?ManagedCandidates {
@@ -1079,6 +1113,10 @@ pub const Scan = struct {
     /// Independent of the advisory row goal. Only the single-table executor
     /// can certify that every residual has already been applied by storage.
     managed_candidates: ?ManagedCandidates = null,
+    /// A point owner may have to read at open to fix the statement cut.
+    /// Carry admission limits into capture, before any such owner I/O.
+    /// The cursor owns counters and any shared remaining budget.
+    managed_budget: ManagedReadBudget = .{},
     search: ?*const Search = null,
     graph: ?*const ast.Graph = null,
     text_predicate: ?*const TextPredicate = null,
@@ -1726,8 +1764,84 @@ pub const DistributedJoin = struct {
 pub const ManagedAccess = struct {
     path: enum { point, sparse, range, scan, empty },
     public_conditions: u32,
+    public_columns_per_row: u32 = 0,
     private_cells_per_row: u32,
     candidate_limit_per_shard: u16 = 0,
+};
+
+/// The data owner measures work before filtering and late materialization.
+/// Values are per page. No operand, identity or private value crosses here.
+pub const ManagedPageWork = struct {
+    records_examined: u32 = 0,
+    primary_lookups: u32 = 0,
+    public_scores: u32 = 0,
+    projected_bytes: u32 = 0,
+
+    pub const max_records = 1024;
+    pub const max_projected_bytes = 1024 * 1024;
+
+    pub fn valid(self: ManagedPageWork, records: usize, bytes: usize, rows: usize) bool {
+        return self.records_examined <= records and self.primary_lookups <= self.records_examined and
+            self.public_scores <= self.records_examined and self.projected_bytes <= bytes and
+            rows <= self.records_examined and (self.public_scores == 0 or rows == 0);
+    }
+};
+
+/// One physical budget per captured statement, shared by joined scans and
+/// their shards. The SQL result and logical scan caps are independent.
+pub const ManagedReadBudget = struct {
+    owner_pages: u64 = 65_536,
+    records: u64 = 20_000_000,
+
+    pub fn constrain(self: *ManagedReadBudget, requested: ManagedReadBudget) void {
+        self.owner_pages = @min(self.owner_pages, requested.owner_pages);
+        self.records = @min(self.records, requested.records);
+    }
+
+    pub fn nextRecords(self: ManagedReadBudget) !u32 {
+        if (self.owner_pages == 0 or self.records == 0) return error.SqlProgramLimitExceeded;
+        return @intCast(@min(self.records, ManagedPageWork.max_records));
+    }
+};
+
+pub const ManagedWork = struct {
+    owner_pages: u64 = 0,
+    records_examined: u64 = 0,
+    primary_lookups: u64 = 0,
+    public_scores: u64 = 0,
+    projected_bytes: u64 = 0,
+    decrypted_cells: u64 = 0,
+};
+
+pub const ManagedMeter = struct {
+    remaining: *ManagedReadBudget,
+    work: ManagedWork = .{},
+
+    pub fn account(self: *ManagedMeter, page: ManagedPageWork, rows: usize, private_cells: u32) !void {
+        try self.accountBounded(page, rows, private_cells, ManagedPageWork.max_projected_bytes);
+    }
+
+    /// Local native pages have a larger single-row limit than remote frames.
+    /// Batch lookup may exceed the soft target by its last legal row.
+    pub const native_row_limit = 16 * 1024 * 1024;
+    pub const native_page_target = 256 * 1024;
+
+    pub fn accountNative(self: *ManagedMeter, page: ManagedPageWork, rows: usize, private_cells: u32) !void {
+        try self.accountBounded(page, rows, private_cells, native_row_limit + native_page_target);
+    }
+
+    fn accountBounded(self: *ManagedMeter, page: ManagedPageWork, rows: usize, private_cells: u32, max_bytes: usize) !void {
+        const records = try self.remaining.nextRecords();
+        if (!page.valid(records, max_bytes, rows)) return error.InvalidSqlBackendResponse;
+        self.remaining.owner_pages -= 1;
+        self.remaining.records -= page.records_examined;
+        self.work.owner_pages += 1;
+        self.work.records_examined +|= page.records_examined;
+        self.work.primary_lookups +|= page.primary_lookups;
+        self.work.public_scores +|= page.public_scores;
+        self.work.projected_bytes +|= page.projected_bytes;
+        self.work.decrypted_cells +|= @as(u64, rows) *| private_cells;
+    }
 };
 
 pub const Cursor = struct {
@@ -1737,6 +1851,7 @@ pub const Cursor = struct {
     pub fn wrappedBy(self: Cursor, guarded: Cursor) Cursor {
         var result = guarded;
         result.managed_access = self.managed_access;
+        result.managed_meter = self.managed_meter;
         result.row_upper_bound = self.row_upper_bound;
         result.column_statistics = self.column_statistics;
         result.estimated_filtered_rows = self.estimated_filtered_rows;
@@ -1748,6 +1863,8 @@ pub const Cursor = struct {
     }
 
     managed_access: ?ManagedAccess = null,
+    /// Borrowed from the live statement, never a plan or cache entry.
+    managed_meter: ?*ManagedMeter = null,
     export_snapshot: ?struct { ptr: *anyopaque, export_cut: *const fn (*anyopaque, std.mem.Allocator) anyerror!?ReadCapability } = null,
     /// True only when this cursor preserves every requested Scan.order key.
     order_satisfied: bool = false,
@@ -1812,7 +1929,25 @@ pub const ScanEstimate = struct {
     estimated_filtered_rows: ?u64 = null,
     estimated_bytes: ?u64 = null,
 };
-pub const StatementScan = struct { table: Table, request: Scan };
+pub const StatementScan = struct {
+    table: Table,
+    request: Scan,
+
+    /// Keep cached plans immutable. Default limits need no new allocation.
+    pub fn withManagedBudget(alloc: std.mem.Allocator, scans: []const StatementScan, limits: ManagedReadBudget) ![]const StatementScan {
+        const defaults: ManagedReadBudget = .{};
+        if (limits.owner_pages >= defaults.owner_pages and limits.records >= defaults.records) return scans;
+        for (scans) |scan| {
+            if (scan.table.managed_relational == null) continue;
+            const bounded = try alloc.dupe(StatementScan, scans);
+            for (bounded) |*entry| if (entry.table.managed_relational != null) {
+                entry.request.managed_budget.constrain(limits);
+            };
+            return bounded;
+        }
+        return scans;
+    }
+};
 /// Every physical scan instance is pinned to one coordinated visibility cut.
 /// Cursor handles and their storage belong to this owner; callers invoke only
 /// next(), never cursor.close(). close() releases every cursor exactly once.

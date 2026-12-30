@@ -227,11 +227,12 @@ pub fn prepareScans(output: A, temporary: A, backend: catalog.Backend, bound: *c
 /// can transfer this property to a different set of conditions.
 pub const PreparedPlan = struct {
     scans: []const catalog.StatementScan,
-    exact_conditions: []const catalog.Condition = &.{},
+    exact_filter: bool = false,
 
-    pub fn covers(self: PreparedPlan, conditions: []const catalog.Condition) bool {
-        return conditions.len != 0 and conditions.len == self.exact_conditions.len and
-            self.exact_conditions.ptr == conditions.ptr;
+    /// Only the immutable, prepared input has this proof. A later rewrite
+    /// may change conditions or interval endpoints independently.
+    pub fn covers(self: PreparedPlan, scans: []const catalog.StatementScan) bool {
+        return self.exact_filter and scans.len == 1 and self.scans.len == 1 and self.scans.ptr == scans.ptr;
     }
 };
 
@@ -249,11 +250,7 @@ pub fn preparePlan(output: A, temporary: A, backend: catalog.Backend, bound: *co
     };
     return .{
         .scans = scans,
-        .exact_conditions = if (scans.len == 1 and state.exact_leaf_count != 0 and
-            state.exact_leaf_count == scans[0].request.conditions.len)
-            scans[0].request.conditions
-        else
-            &.{},
+        .exact_filter = scans.len == 1 and state.exactFilter(scans[0].request),
     };
 }
 
@@ -265,14 +262,14 @@ const State = struct {
     parameters: []const std.json.Value,
     graph: *const Graph,
     publishing: bool = false,
-    exact_leaf_count: usize = 0,
+    exact_predicate: ?struct { conditions: usize, interval: bool } = null,
     conditions: [64]std.ArrayList(catalog.Condition) = @splat(.empty),
     hints: [64]std.ArrayList(@import("../storage/relational_index.zig").ExpressionEqualityHint) = @splat(.empty),
     primary_keys: [64]?[]const u8 = @splat(null),
     join_inputs: []JoinInput = &.{},
     public_key_count: usize = 0,
 
-    // One node per (scan, public text column), in statement scratch. Only
+    // One node per (scan, public scalar column), in statement scratch. Only
     // direct INNER equalities join classes. A skipped edge leaves a broader
     // scan, with the original SQL still deciding every match.
     const max_public_keys = 256;
@@ -282,6 +279,8 @@ const State = struct {
         managed_ids: u64 = 0,
         // Nullable leaves receive bounds but never join the equality class.
         nullable_targets: u64 = 0,
+        preserved: ?*PublicKey = null,
+        facts: PublicFacts = .{},
 
         fn root(self: *PublicKey) *PublicKey {
             // Joining smaller classes to larger ones doubles the class on
@@ -303,6 +302,77 @@ const State = struct {
         }
     };
 
+    // Operands originate in public_operands_only access preparation. Keep
+    // one exact fact or up to two directional bounds per equality class.
+    // The original filters and joins remain in SQL, including contradictions.
+    const PublicFacts = struct {
+        const Comparison = struct { op: catalog.Condition.Op, value: std.json.Value };
+        lower: ?Comparison = null,
+        upper: ?Comparison = null,
+
+        fn observe(self: *PublicFacts, condition: catalog.Condition) void {
+            if (self.lower != null and self.lower.?.op == .eq) return;
+            if (condition.operand != null) return;
+            switch (condition.value) {
+                .integer, .bool => {},
+                .string => |text| if (text.len > 1024) return,
+                else => return,
+            }
+            const fact: Comparison = .{ .op = condition.op, .value = condition.value };
+            switch (condition.op) {
+                .eq => self.* = .{ .lower = fact },
+                .gt, .gte => self.lower = fact,
+                .lt, .lte => self.upper = fact,
+                .neq, .is_null, .is_not_null => {},
+            }
+        }
+
+        fn apply(self: PublicFacts, state: *State, index: usize, column: []const u8, remaining: *usize) !void {
+            const scan = state.relation.scans[index];
+            if (scan.table.managed_relational == null or column.len == 0 or column[0] == '_') return;
+            const conditions = &state.conditions[index];
+            for ([_]?Comparison{ self.lower, self.upper }) |maybe| {
+                const fact = maybe orelse continue;
+                if (scan.request.conditions.len + conditions.items.len >= 256) return;
+                // Do not duplicate existing predicates or send a second
+                // bound in the same direction. Keep publishing bounded
+                // across the entire join, independently of alias count.
+                for (conditions.items) |prior| {
+                    if (std.mem.eql(u8, prior.column, column) and (prior.op == .eq or prior.op == fact.op)) break;
+                } else {
+                    const bytes = @sizeOf(catalog.Condition) +| column.len +| if (fact.value == .string) fact.value.string.len else @as(usize, 0);
+                    if (bytes > remaining.*) return;
+                    remaining.* -= bytes;
+                    try conditions.append(state.a, .{ .column = column, .op = fact.op, .value = fact.value });
+                }
+            }
+        }
+    };
+
+    fn propagatePublicConditions(self: *State) !void {
+        // Collect before publishing, so a condition inferred for a nullable
+        // leaf can never seed an edge back to the preserved input.
+        for (self.join_inputs, 0..) |*input, i| {
+            if (input.public_keys.count() == 0) continue;
+            try checkpoint(self);
+            for (self.conditions[i].items) |condition| {
+                const key = input.public_keys.get(condition.column) orelse continue;
+                key.root().facts.observe(condition);
+            }
+        }
+        var remaining: usize = catalog.Scan.max_managed_key_bytes;
+        for (self.join_inputs, 0..) |*input, i| {
+            if (self.relation.scans[i].table.managed_relational == null or input.public_keys.count() == 0) continue;
+            try checkpoint(self);
+            var it = input.public_keys.iterator();
+            while (it.next()) |entry| {
+                const key = entry.value_ptr.*;
+                const source = if (key.preserved) |preserved| preserved.root() else key.root();
+                try source.facts.apply(self, i, entry.key_ptr.*, &remaining);
+            }
+        }
+    }
+
     const JoinInput = struct {
         terms: std.ArrayList(access.JoinTerm) = .empty,
         // Only explicit public terms admitted by index_access can seed an
@@ -321,6 +391,14 @@ const State = struct {
         }
     };
 
+    fn exactFilter(self: *const @This(), request: catalog.Scan) bool {
+        const proof = self.exact_predicate orelse return false;
+        const bounds = request.managed_primary_bounds;
+        return request.primary_key == null and bounds.alternatives.len == 0 and
+            proof.conditions == request.conditions.len and
+            proof.interval == (bounds.lower != null or bounds.upper != null);
+    }
+
     fn changed(self: *const @This(), index: usize) bool {
         if (self.conditions[index].items.len != 0 or self.hints[index].items.len != 0 or self.primary_keys[index] != null) return true;
         if (self.join_inputs.len == 0) return false;
@@ -335,13 +413,15 @@ const State = struct {
     fn run(self: *@This(), output: A, bound: *const @import("describe.zig").BoundStatement) ![]const catalog.StatementScan {
         const control: access.Control = .{ .ptr = self, .checkpoint = checkpoint, .clock_values = self.backend.clock_values };
         self.graph = self.relation.access_graph orelse try Graph.createLeaky(self.a, self.relation.root, control);
-        if (self.relation.scans.len > 1) for (self.relation.scans) |scan| {
+        // A single aliased source needs the same public primary-key
+        // interval analysis as a join. Only joins propagate terms.
+        for (self.relation.scans) |scan| {
             if (scan.table.managed_relational != null) {
                 self.join_inputs = try self.a.alloc(JoinInput, self.relation.scans.len);
                 @memset(self.join_inputs, .{});
                 break;
             }
-        };
+        }
         if (bound.scalars.predicate) |*program| try self.prepareProgram(self.relation.root, null, null, program, bound.scalars.columns);
         for (self.graph.entries, 0..) |entry, index| {
             try checkpoint(self);
@@ -356,8 +436,8 @@ const State = struct {
                 else => {},
             }
         }
-        for (self.join_inputs) |input| {
-            if (input.terms.items.len != 0) {
+        for (self.join_inputs, 0..) |input, i| {
+            if (input.terms.items.len != 0 or self.conditions[i].items.len != 0) {
                 try self.prepareJoinBounds();
                 break;
             }
@@ -432,6 +512,7 @@ const State = struct {
             const own: Graph.Lineage = .{ .scan = index, .column = "_id" };
             self.bindJoinBounds(own, own);
         }
+        if (self.relation.scans.len == 1) return;
         for (self.graph.entries, 0..) |entry, owner| {
             if (entry.node.operation != .join or entry.node.restrictsPushdown()) continue;
             const join = entry.node.operation.join;
@@ -448,6 +529,9 @@ const State = struct {
                 const left = self.joinColumn(@intCast(owner), join.left, left_key) orelse continue;
                 const right = self.joinColumn(@intCast(owner), join.right, right_key) orelse continue;
                 if (left.scan == right.scan) continue;
+                const left_column = try self.relation.scans[left.scan].table.column(left.column);
+                const right_column = try self.relation.scans[right.scan].table.column(right.column);
+                if (!sameDomain(left_column, right_column)) continue;
                 // No ON restriction on the nullable input can discard rows
                 // from the preserved input. Leave the full residual in SQL.
                 if (join.kind != .right) self.bindJoinBounds(left, right);
@@ -458,24 +542,24 @@ const State = struct {
                     // subtree. Export that class in one direction only.
                     const from = if (join.kind == .left) left else right;
                     const to = if (join.kind == .left) right else left;
-                    if (!self.canNarrowId(to)) continue;
-                    const key = self.join_inputs[from.scan].public_keys.get(from.column) orelse continue;
-                    key.root().nullable_targets |= @as(u64, 1) << @intCast(to.scan);
+                    const key = (try self.publicKey(from)) orelse continue;
+                    if (self.canNarrowId(to)) {
+                        key.root().nullable_targets |= @as(u64, 1) << @intCast(to.scan);
+                    } else if (self.relation.scans[to.scan].table.managed_relational != null) {
+                        const leaf = (try self.publicKey(to)) orelse continue;
+                        leaf.preserved = key;
+                    }
                     continue;
                 }
-                // Two scans can still form a chain across several equalities,
-                // e.g. m.public_ref = s.item AND m._id = s.item. A single
-                // pair on two scans needs only the direct binding above.
-                if (self.join_inputs.len > 2 or join.left_keys.len > 1) {
-                    // Direct primary-key edges already use the scan bitmap.
-                    if (self.canNarrowId(left) and self.canNarrowId(right)) continue;
-                    const first = (try self.publicKey(left)) orelse continue;
-                    const second = (try self.publicKey(right)) orelse continue;
-                    first.connect(second);
-                }
+                // Direct primary-key edges already use the scan bitmap.
+                if (self.canNarrowId(left) and self.canNarrowId(right)) continue;
+                const first = (try self.publicKey(left)) orelse continue;
+                const second = (try self.publicKey(right)) orelse continue;
+                first.connect(second);
             }
         }
         if (self.join_inputs.len > 2 or self.public_key_count != 0) try self.propagateIdBounds();
+        if (self.public_key_count != 0) try self.propagatePublicConditions();
         for (self.join_inputs, 0..) |input, i| {
             if (self.primary_keys[i] == null) self.primary_keys[i] = input.point;
         }
@@ -578,8 +662,14 @@ const State = struct {
         const entry = self.relation.scans[scan.index];
         if (!eligibleScan(entry) or entry.table.virtual_columns_override != null) return null;
         const column = entry.table.column(scan.source_columns[ordinal]) catch return null;
-        if (column.type != .string or column.domain_view != null or access.canonicalElement(column.type, column.element_type) != .text or
+        if (column.domain_view != null or column.enum_view != null or
             !sameDomain(source.columns[ordinal], column) or entry.table.isManagedPrivateColumn(column)) return null;
+        if (std.mem.startsWith(u8, column.name, "_") and !std.mem.eql(u8, column.name, "_id")) return null;
+        switch (column.type) {
+            .string => if (access.canonicalElement(column.type, column.element_type) != .text) return null,
+            .integer, .boolean => {},
+            else => return null,
+        }
         return .{ .scan = scan.index, .column = column.name };
     }
 
@@ -649,9 +739,9 @@ const State = struct {
             });
             if (owner == null and on == null and self.relation.scans.len == 1 and
                 facts.complete_public_conditions and scan.request.conditions.len == 0 and
-                self.conditions[index].items.len == 0)
+                self.conditions[index].items.len == 0 and self.canNarrowId(.{ .scan = index, .column = "_id" }))
             {
-                self.exact_leaf_count = facts.conditions.len;
+                self.exact_predicate = .{ .conditions = facts.conditions.len, .interval = facts.primary_interval };
             }
             if (self.primary_keys[index] == null) self.primary_keys[index] = facts.primary_key;
             for (facts.conditions) |condition| if (self.conditions[index].items.len < 256) try self.conditions[index].append(self.a, condition);
@@ -825,6 +915,8 @@ fn managedJoinBackend(context: *anyopaque) catalog.Backend {
                 .columns = &.{
                     .{ .name = "item", .path = "item", .type = .string },
                     .{ .name = "other_item", .path = "other_item", .type = .string },
+                    .{ .name = "score", .path = "score", .type = .integer, .nullable = false },
+                    .{ .name = "enabled", .path = "enabled", .type = .boolean, .nullable = false },
                 },
             };
             return .{
@@ -844,6 +936,7 @@ fn managedJoinBackend(context: *anyopaque) catalog.Backend {
                     .{ .name = "private_tag", .path = "private_tag", .type = .string, .nullable = false },
                     .{ .name = "notes", .path = "notes", .type = .bytea, .nullable = false },
                     .{ .name = "public_ref", .path = "public_ref", .type = .string, .nullable = false },
+                    .{ .name = "active", .path = "active", .type = .boolean, .nullable = false },
                 },
             };
         }
@@ -1424,7 +1517,7 @@ test "SQL relation access narrows a nullable managed leaf from a preserved mixed
     }
 }
 
-test "SQL relation access relays preserved public mapping bounds only to nullable IDs" {
+test "SQL relation access relays public mapping filters and bounds the nullable ID" {
     var fixture: u8 = 0;
     const backend = managedJoinBackend(&fixture);
     const a = std.testing.allocator;
@@ -1456,11 +1549,89 @@ test "SQL relation access relays preserved public mapping bounds only to nullabl
             try std.testing.expect(!lower.inclusive and upper.inclusive);
         }
         if (index == 0) continue;
-        try std.testing.expectEqual(0, scan.request.conditions.len);
+        if (index == 1) {
+            try std.testing.expectEqual(2, scan.request.conditions.len);
+            try std.testing.expectEqual(.gt, scan.request.conditions[0].op);
+            try std.testing.expectEqual(.lte, scan.request.conditions[1].op);
+            try std.testing.expectEqualStrings("a", scan.request.conditions[0].value.string);
+            try std.testing.expectEqualStrings("g", scan.request.conditions[1].value.string);
+            for (scan.request.conditions) |condition| try std.testing.expectEqualStrings("public_ref", condition.column);
+        } else try std.testing.expectEqual(0, scan.request.conditions.len);
         try std.testing.expectEqualStrings("notes", scan.table.managed_private_projections[0]);
         for (scan.request.fields) |field| {
             if (std.mem.eql(u8, field, "notes")) break;
         } else return error.MissingManagedJoinInput;
+    }
+}
+
+test "SQL relation access pushes only explicit public comparisons through compatible managed join keys" {
+    var fixture: u8 = 0;
+    const backend = managedJoinBackend(&fixture);
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    const compiler = @import("compiler.zig");
+    const describe = @import("describe.zig");
+    // Both managed aliases share the integer class. The boolean class
+    // reaches the first only. Each call must bind its own operands.
+    var prepared = try compiler.compile(a,
+        \\SELECT l.notes,r.notes FROM scores s
+        \\JOIN records l ON l.visits=s.score AND s.enabled=l.active
+        \\JOIN records r ON r.visits=l.visits
+        \\WHERE s.score=$1 AND s.enabled=$2
+    , .{});
+    defer prepared.deinit();
+    for ([_]i64{ 2, 15 }, [_]bool{ true, false }) |minimum, enabled| {
+        const bound = try describe.bind(owned, backend, &prepared, &.{ .integer, .boolean });
+        const invocation = bound.parameter_invocation.?;
+        const args = [_]std.json.Value{ .{ .integer = minimum }, .{ .bool = enabled } };
+        const scans = block: {
+            try invocation.prepareJson(a, &args, .{});
+            defer invocation.deinitFrame();
+            break :block try prepareScans(owned, a, backend, &bound, try invocation.compatibilityValues(owned));
+        };
+        errdefer {
+            for (scans, 0..) |source, ordinal| {
+                std.debug.print("scan {d} ({s})", .{ ordinal, source.table.physical_name });
+                for (source.request.conditions) |term| std.debug.print(" {s} {s}", .{ term.column, @tagName(term.op) });
+                std.debug.print("\n", .{});
+            }
+        }
+        try std.testing.expectEqual(3, scans.len);
+        for (scans[1..], 1..) |scan, index| {
+            try std.testing.expectEqual(@as(usize, if (index == 1) 2 else 1), scan.request.conditions.len);
+            try std.testing.expectEqual(0, bound.relation.?.scans[index].request.conditions.len);
+            try std.testing.expect(scan.request.primary_key == null);
+            for (scan.request.conditions) |condition| {
+                try std.testing.expectEqual(.eq, condition.op);
+                if (std.mem.eql(u8, condition.column, "visits")) {
+                    try std.testing.expectEqual(minimum, condition.value.integer);
+                } else {
+                    try std.testing.expectEqualStrings("active", condition.column);
+                    try std.testing.expectEqual(enabled, condition.value.bool);
+                }
+            }
+        }
+    }
+    const Case = struct { sql: []const u8, target: usize, predicates: usize = 0 };
+    for ([_]Case{
+        .{ .sql = "SELECT r.notes FROM scores s LEFT JOIN records r ON s.score=r.visits WHERE s.score=8", .target = 1, .predicates = 1 },
+        .{ .sql = "SELECT r.notes FROM records r RIGHT JOIN scores s ON s.score=r.visits WHERE s.score=8", .target = 0, .predicates = 1 },
+        .{ .sql = "SELECT r.notes FROM records r LEFT JOIN scores s ON s.score=r.visits AND s.score=8", .target = 0 },
+        .{ .sql = "SELECT r.notes FROM scores s JOIN records r ON s.score=r.balance WHERE s.score=8", .target = 1 },
+        .{ .sql = "SELECT r.notes FROM scores s JOIN records r ON s.score=r.visits WHERE s.score=4+4", .target = 1 },
+        .{ .sql = "SELECT r.notes FROM scores s JOIN records r ON s.score+1=r.visits WHERE s.score=8", .target = 1 },
+        .{ .sql = "SELECT r.notes FROM scores s JOIN records r ON s.score=r.visits OR s.item=r.public_ref WHERE s.score=8", .target = 1 },
+        .{ .sql = "SELECT r.notes FROM scores s JOIN records r ON s.score=r.visits WHERE s.score IS NULL", .target = 1 },
+        .{ .sql = "SELECT r.notes FROM scores s JOIN records r ON s.score=r.visits WHERE r.visits=8", .target = 0 },
+    }) |case| {
+        errdefer std.debug.print("public condition propagation failed for {s}\n", .{case.sql});
+        var query = try compiler.compile(a, case.sql, .{});
+        defer query.deinit();
+        const plan = try describe.bind(owned, backend, &query, &.{});
+        const scans = try prepareScans(owned, a, backend, &plan, &.{});
+        try std.testing.expectEqual(case.predicates, scans[case.target].request.conditions.len);
     }
 }
 
@@ -1547,7 +1718,14 @@ test "SQL relation access narrows managed joins across public mapping columns on
         const plan = try describe.bind(owned, backend, &query, &.{});
         const scans = try prepareScans(owned, a, backend, &plan, &.{});
         try std.testing.expectEqualDeep(case.point, scans[2].request.primary_key);
-        try std.testing.expect(scans[1].request.primary_key == null and scans[1].request.conditions.len == 0);
+        try std.testing.expect(scans[1].request.primary_key == null);
+        if (case.point) |key| {
+            try std.testing.expectEqual(1, scans[1].request.conditions.len);
+            const condition = scans[1].request.conditions[0];
+            try std.testing.expectEqualStrings("public_ref", condition.column);
+            try std.testing.expectEqual(.eq, condition.op);
+            try std.testing.expectEqualStrings(key, condition.value.string);
+        } else try std.testing.expectEqual(0, scans[1].request.conditions.len);
     }
 }
 

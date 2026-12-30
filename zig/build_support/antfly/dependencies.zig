@@ -549,6 +549,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
             "SQL managed nested build",
             "SQL managed join bounds",
             "SQL managed public candidates",
+            "SQL managed direct candidates",
             "SQL managed qualified top K",
             "SQL managed transparent",
             "transparent graph relations forward order",

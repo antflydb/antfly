@@ -25,6 +25,7 @@ pub const Node = struct {
     relation: ?[]const u8 = null,
     metadata_rows: ?u64 = null,
     managed_access: ?catalog.ManagedAccess = null,
+    managed_work: ?catalog.ManagedWork = null,
     row_upper_bound: ?u64 = null,
     hash_build: ?enum { left, right } = null,
     hash_budget_bytes: ?u64 = null,
@@ -76,6 +77,9 @@ pub const Profile = struct {
         const id = index orelse return;
         const access = cursor.managed_access orelse return;
         self.nodes.items[id].managed_access = access;
+        // Copy the current values. The cursor and its meter can close
+        // before the plan is formatted, or on a concurrent cancellation.
+        if (cursor.managed_meter) |meter| self.nodes.items[id].managed_work = meter.work;
         self.nodes.items[id].row_upper_bound = cursor.row_upper_bound;
     }
 

@@ -407,6 +407,7 @@ _FUNCTIONS: list[tuple[str, list[object], object]] = [
     ),
     ("antfly_db_protected_key_dependencies", [_VOID_P, AntflySlice, AntflySlice, _BUF_P], _ERR),
     ("antfly_db_protected_retired_key_dependencies", [_VOID_P, AntflySlice, AntflySlice, AntflySlice, _BUF_P], _ERR),
+    ("antfly_db_protected_retired_file", [_VOID_P, AntflySlice, AntflySlice, AntflySlice, _BUF_P], _ERR),
     ("antfly_db_protected_inventory_files", [_VOID_P, AntflySlice, AntflySlice, _BUF_P], _ERR),
     ("antfly_db_protected_verify_retired_file", [_VOID_P, AntflySlice, AntflySlice, AntflySlice], _ERR),
     (
@@ -523,6 +524,7 @@ _OPTIONAL_FUNCTIONS = frozenset(
         "antfly_db_protected_get",
         "antfly_db_protected_key_dependencies",
         "antfly_db_protected_retired_key_dependencies",
+        "antfly_db_protected_retired_file",
         "antfly_db_protected_inventory_files",
         "antfly_db_protected_verify_retired_file",
         "antfly_db_protected_reclaim_retired_file",
