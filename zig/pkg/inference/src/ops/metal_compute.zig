@@ -413,15 +413,6 @@ pub fn residentExpertsFeatureEnabled(self: *const MetalCompute, comptime propert
     return resident_experts.featureFor(self.residentExperts(), property);
 }
 
-fn donatedSlotAttentionOnFrameEnabled() bool {
-    return getenvBool("ANTFLY_METAL_ENABLE_DONATED_SLOT_ATTENTION_ON_FRAME") and
-        !getenvBool("ANTFLY_METAL_DISABLE_DONATED_SLOT_ATTENTION_ON_FRAME");
-}
-
-test "metal donated-slot on-frame attention defaults off" {
-    try std.testing.expect(!donatedSlotAttentionOnFrameEnabled());
-}
-
 fn activePagedSlotAttentionDeferredPolicy(
     by_default: bool,
     enable_requested: bool,
@@ -484,42 +475,6 @@ pub fn metalPrefillTraceRequested() bool {
     return getenvBool("ANTFLY_METAL_PREFILL_TRACE");
 }
 
-pub fn glinerDebertaSuppressPlannedComputeBarriers() bool {
-    return !getenvBool("ANTFLY_METAL_GLINER_KEEP_PLANNED_COMPUTE_BARRIERS");
-}
-
-fn nomicBertSuppressPlannedComputeBarriers() bool {
-    return !getenvBool("ANTFLY_METAL_NOMIC_BERT_KEEP_PLANNED_COMPUTE_BARRIERS");
-}
-
-fn nomicBertRopePairEnabled(batch: usize, seq_len: usize) bool {
-    _ = batch;
-    _ = seq_len;
-    return getenvBool("ANTFLY_METAL_ENABLE_NOMIC_BERT_ROPE_PAIR") and
-        !getenvBool("ANTFLY_METAL_DISABLE_NOMIC_BERT_ROPE_PAIR");
-}
-
-fn nomicBertFfnFusionEnabled() bool {
-    // Clean adjacent A/B measurements did not meet the production retention
-    // contract: the fused path improved some shapes but regressed others and
-    // was below the required 5% win at b1/s16. Keep it available for kernel
-    // development without exposing that variance in the default route.
-    return getenvBool("ANTFLY_METAL_ENABLE_NOMIC_BERT_FFN_FUSION") and
-        !getenvBool("ANTFLY_METAL_DISABLE_NOMIC_BERT_FFN_FUSION");
-}
-
-fn nomicBertScratchPlanEnabled() bool {
-    return !getenvBool("ANTFLY_METAL_DISABLE_NOMIC_BERT_SCRATCH_PLAN");
-}
-
-fn maskedMeanNormalizeEnabled() bool {
-    return !getenvBool("ANTFLY_METAL_DISABLE_MASKED_MEAN_NORMALIZE") and !getenvBool("ANTFLY_METAL_DISABLE_NOMIC_BERT_POOL_NORMALIZE");
-}
-
-fn nomicBertQ8SdpaEnabled() bool {
-    return !getenvBool("ANTFLY_METAL_DISABLE_NOMIC_BERT_Q8_SDPA");
-}
-
 fn traceMetalPrefillFramePlan(comptime fmt: []const u8, args: anytype) void {
     if (!metalPrefillTraceRequested()) return;
     std.debug.print("prefill-trace: metal-prefill-frame-plan " ++ fmt ++ "\n", args);
@@ -545,46 +500,6 @@ fn enableDenseDeviceDotGeneral() bool {
     return getenvBool("ANTFLY_ENABLE_TRAINING_GRAPH_EXECUTOR") and !getenvBool("ANTFLY_DISABLE_TRAINING_GRAPH_EXECUTOR");
 }
 
-fn disableRuntimeEmbeddingLookup() bool {
-    return getenvBool("ANTFLY_METAL_DISABLE_RUNTIME_EMBEDDING_LOOKUP");
-}
-
-fn disableRuntimeAttentionF32() bool {
-    return getenvBool("ANTFLY_METAL_DISABLE_RUNTIME_ATTENTION_F32");
-}
-
-pub fn disableRuntimeElementwise() bool {
-    return getenvBool("ANTFLY_METAL_DISABLE_RUNTIME_ELEMENTWISE");
-}
-
-pub fn enableGlinerResidentHead() bool {
-    if (getenvBool("ANTFLY_METAL_DISABLE_GLINER_RESIDENT_HEAD")) return false;
-    return true;
-}
-
-fn enableDenseMpsLinear() bool {
-    return false;
-}
-
-fn enableDebertaFfnFusion() bool {
-    if (getenvBool("ANTFLY_METAL_DISABLE_DEBERTA_FFN_FUSION")) return false;
-    return true;
-}
-
-fn enableGlinerDebertaDirectFfn() bool {
-    if (getenvBool("ANTFLY_METAL_DISABLE_GLINER_DEBERTA_DIRECT_FFN")) return false;
-    return true;
-}
-
-fn enableGlinerHeadCustomMlp2() bool {
-    if (getenvBool("ANTFLY_METAL_DISABLE_GLINER_HEAD_CUSTOM_MLP2")) return false;
-    return getenvBool("ANTFLY_METAL_GLINER_HEAD_CUSTOM_MLP2");
-}
-
-fn enableNomicBorrowedF32EmbeddingWeights() bool {
-    return !getenvBool("ANTFLY_METAL_DISABLE_NOMIC_BERT_F32_WEIGHT_BORROW");
-}
-
 fn isNomicEmbeddingWeight(name: []const u8) bool {
     return std.mem.eql(u8, name, "embeddings.word_embeddings.weight") or
         std.mem.eql(u8, name, "embeddings.token_type_embeddings.weight") or
@@ -606,10 +521,6 @@ fn traceGatherHostFallbackEnabled() bool {
 
 pub fn nsToMs(ns: u128) f64 {
     return @as(f64, @floatFromInt(ns)) / 1.0e6;
-}
-
-fn preferHostLoadedWeightsDebug() bool {
-    return getenvBool("ANTFLY_METAL_PREFER_HOST_LOADED_WEIGHTS");
 }
 
 fn traceMissingWeightDebug() bool {
@@ -634,18 +545,6 @@ fn traceCloneTensorShape() bool {
 
 fn traceHostMaterializeLimit() usize {
     return getenvUsize("ANTFLY_METAL_TRACE_HOST_MATERIALIZE_LIMIT") orelse 0;
-}
-
-fn debugDecoderRuntimeFinite() bool {
-    return getenvBool("ANTFLY_METAL_DEBUG_DECODER_RUNTIME_FINITE");
-}
-
-fn disableDeviceKvWriteHookDebug() bool {
-    return getenvBool("ANTFLY_METAL_DISABLE_DEVICE_KV_WRITE_HOOK");
-}
-
-fn enableActiveDecodeFrame() bool {
-    return !getenvBool("ANTFLY_METAL_DISABLE_ACTIVE_DECODE_FRAME");
 }
 
 /// How many layers of a pipelined decode step are committed before the step
@@ -675,31 +574,6 @@ test "sampled nucleus frame carries its contract only while encoding" {
     try std.testing.expect(!sampledNucleusFramePhaseSupported(.await_only));
 }
 
-fn enableActiveCompressedQuantBlock() bool {
-    return !getenvBool("ANTFLY_METAL_DISABLE_ACTIVE_COMPRESSED_QUANT_BLOCK") and
-        !getenvBool("ANTFLY_METAL_DISABLE_ACTIVE_COMPRESSED_Q80_BLOCK");
-}
-
-fn disableActivePagedGatedBlockDebug() bool {
-    return getenvBool("ANTFLY_METAL_DISABLE_ACTIVE_PAGED_GATED_BLOCK");
-}
-
-fn disableActivePagedGatedBlockForAttention(attention: ops.AttentionContext) bool {
-    return disableActivePagedGatedBlockDebug() or
-        (attention.mode == .paged_decode and getenvBool("ANTFLY_METAL_DISABLE_ACTIVE_PAGED_GATED_BLOCK_DECODE"));
-}
-
-fn compareMonolithicQuantBlock() bool {
-    return getenvBool("ANTFLY_METAL_COMPARE_MONOLITHIC_QUANT_BLOCK") or
-        getenvBool("ANTFLY_METAL_COMPARE_MONOLITHIC_Q80_BLOCK");
-}
-
-fn comparePagedDirectBlock(layer_index: usize) bool {
-    if (!getenvBool("ANTFLY_METAL_COMPARE_PAGED_DIRECT_BLOCK")) return false;
-    if (dumpDecodeKvLayerTarget()) |target| return target == layer_index;
-    return true;
-}
-
 fn traceQuantBlockRequested() bool {
     return getenvBool("ANTFLY_METAL_TRACE_QUANT_BLOCK") or
         getenvBool("ANTFLY_METAL_TRACE_Q80_BLOCK");
@@ -709,24 +583,11 @@ fn traceQuantRuntimeSlotsRequested() bool {
     return getenvBool("ANTFLY_METAL_TRACE_QUANT_RUNTIME_SLOTS");
 }
 
-fn referenceQuantLinearDebug() bool {
-    return getenvBool("ANTFLY_METAL_REFERENCE_QUANT_LINEAR");
-}
-
-fn uploadFloat32InputsToDevice() bool {
-    return getenvBool("ANTFLY_METAL_UPLOAD_FLOAT32_INPUTS");
-}
-
-fn sharedUploadMaxBytes() usize {
-    return getenvUsize("ANTFLY_METAL_SHARED_UPLOAD_MAX_BYTES") orelse 64 * 1024;
-}
+/// Uploads up to this size stay in shared memory; larger ones go private.
+const shared_upload_max_bytes: usize = 64 * 1024;
 
 fn uploadStorageMode(byte_len: usize) metal_tensor_mod.StorageMode {
-    return if (byte_len <= sharedUploadMaxBytes()) .shared else .private;
-}
-
-fn dumpDecodeKvLayerTarget() ?usize {
-    return getenvUsize("ANTFLY_METAL_DUMP_DECODE_KV_LAYER");
+    return if (byte_len <= shared_upload_max_bytes) .shared else .private;
 }
 
 fn traceAttentionResidualNullRequested() bool {
@@ -743,10 +604,6 @@ fn strictFlorence2ResidentMetal() bool {
 
 fn traceFlorence2ResidentMetal() bool {
     return getenvBool("ANTFLY_FLORENCE2_METAL_TRACE_RESIDENT");
-}
-
-fn enableContiguousSliceDeviceView() bool {
-    return !getenvBool("ANTFLY_METAL_DISABLE_CONTIGUOUS_SLICE_DEVICE_VIEW");
 }
 
 fn decoderRuntimeLayerRopeTheta(layer: *const ops.DecoderRuntimeLayerSpec) f32 {
@@ -4040,11 +3897,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     /// Actual selected text tail, composed from the SAME geometry helpers as
     /// its allocating producers. No declaration covers a generic fallback.
+    /// Row normalization always runs inside the workspace frame. Kept for
+    /// callers outside the Metal backend until they drop the check.
     pub fn workspaceFrameNormalizeDisabled() bool {
-        const value = platform.env.getenvSlice("ANTFLY_METAL_DISABLE_QWEN3_FRAME_NORMALIZE") orelse return false;
-        return value.len > 0 and !std.mem.eql(u8, value, "0") and
-            !std.ascii.eqlIgnoreCase(value, "false") and !std.ascii.eqlIgnoreCase(value, "off") and
-            !std.ascii.eqlIgnoreCase(value, "no");
+        return false;
     }
     pub const WorkspaceTailRequest = struct {
         batch: usize,
@@ -4061,7 +3917,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         allocations: role_types.Plan,
         staging: role_types.Plan,
         shared_upload_limit: usize,
-        frame_normalize_disabled: bool,
         capabilities: u32,
         frame_index: c_uint,
         mask_span: usize,
@@ -4130,10 +3985,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         }
         pub fn capture(provider: *const ProviderImpl, request: WorkspaceTailRequest) !WorkspaceTailDeclaration {
             const runtime = provider.raw_decode_runtime orelse return error.RuntimeUnavailable;
-            if (disableRuntimeEmbeddingLookup() or
-                (request.normalize_rows and disableRuntimeElementwise()) or
-                (request.pool_sequence != null and !maskedMeanNormalizeEnabled())) return error.UnsupportedWorkspaceTail;
-            const limit = sharedUploadMaxBytes();
+            const limit = shared_upload_max_bytes;
             const logical = try describe(request, limit);
             const capabilities = antfly_metal_workspace_tail_capabilities(@ptrCast(runtime));
             if (capabilities & logical.capabilities != logical.capabilities) return error.UnsupportedWorkspaceTail;
@@ -4148,13 +4000,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 return error.WorkspaceRoleCaptureUnavailable;
             var requirements: role_types.Requirements = .{};
             requirements.bytes[0] = required;
-            return .{ .request = request, .allocations = allocations, .staging = try role_types.Plan.capture(requirements, stage_capture), .shared_upload_limit = limit, .frame_normalize_disabled = workspaceFrameNormalizeDisabled(), .capabilities = capabilities, .frame_index = initial_index, .mask_span = logical.mask, .host_cpu_bytes = logical.host };
+            return .{ .request = request, .allocations = allocations, .staging = try role_types.Plan.capture(requirements, stage_capture), .shared_upload_limit = limit, .capabilities = capabilities, .frame_index = initial_index, .mask_span = logical.mask, .host_cpu_bytes = logical.host };
         }
         pub fn validate(self: *const WorkspaceTailDeclaration, receiver: *const MetalCompute) !void {
-            if (receiver.audio_capture != null or disableRuntimeEmbeddingLookup() or sharedUploadMaxBytes() != self.shared_upload_limit or
-                workspaceFrameNormalizeDisabled() != self.frame_normalize_disabled or
-                (self.request.normalize_rows and disableRuntimeElementwise()) or
-                (self.request.pool_sequence != null and !maskedMeanNormalizeEnabled())) return error.WorkspaceTailChanged;
+            if (receiver.audio_capture != null) return error.WorkspaceTailChanged;
             const runtime = receiver.provider_impl.raw_decode_runtime orelse return error.RuntimeUnavailable;
             if (antfly_metal_workspace_tail_capabilities(@ptrCast(runtime)) != self.capabilities) return error.WorkspaceTailChanged;
             const logical = try describe(self.request, self.shared_upload_limit);
@@ -4236,7 +4085,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         }
         pub fn capture(provider: *const ProviderImpl, request: *const ops.DecoderRuntimePrefillFramePlanRequest, layers: []const metal_command_planner.GatedFrameCommandLowerer.Layer) !@This() {
             const policy = metal_runtime.referenceQuantizedRuntimeLinearDebug();
-            var result: @This() = .{ .reference_policy = policy, .program = referenceWorkspaceProgram(policy, layers), .shared_upload_limit = sharedUploadMaxBytes() };
+            var result: @This() = .{ .reference_policy = policy, .program = referenceWorkspaceProgram(policy, layers), .shared_upload_limit = shared_upload_max_bytes };
             if (result.program == .mixed_unavailable) return error.UnsupportedReferenceWorkspaceGeometry;
             if (result.program == .device) return result;
             const runtime = provider.raw_decode_runtime orelse return error.RuntimeUnavailable;
@@ -5721,72 +5570,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return buf.data;
     }
 
-    fn compareMetalTensors(
-        label: []const u8,
-        layer_index: usize,
-        row_dim: usize,
-        lhs: *MetalTensor,
-        rhs: *MetalTensor,
-    ) !void {
-        const lhs_host = try lhs.toHostSlice();
-        const rhs_host = try rhs.toHostSlice();
-        if (lhs_host.len != rhs_host.len or lhs_host.len == 0) {
-            std.debug.print(
-                "{s} layer={d} shape_mismatch lhs={d} rhs={d}\n",
-                .{ label, layer_index, lhs_host.len, rhs_host.len },
-            );
-            return;
-        }
-        var max_abs: f32 = 0.0;
-        var max_idx: usize = 0;
-        var sum_abs: f64 = 0.0;
-        for (lhs_host, rhs_host, 0..) |l, r, idx| {
-            const diff = @abs(l - r);
-            sum_abs += diff;
-            if (diff > max_abs) {
-                max_abs = diff;
-                max_idx = idx;
-            }
-        }
-        const rows = if (row_dim == 0) 0 else lhs_host.len / row_dim;
-        std.debug.print(
-            "{s} layer={d} rows={d} row_dim={d} max_abs={d:.6}@{d} mean_abs={d:.6}\n",
-            .{ label, layer_index, rows, row_dim, max_abs, max_idx, sum_abs / @as(f64, @floatFromInt(lhs_host.len)) },
-        );
-    }
-
-    fn debugDecodeFiniteCt(self: *MetalCompute, comptime label: []const u8, layer_index: usize, tensor: CT) void {
-        if (!debugDecoderRuntimeFinite()) return;
-        if (metal_runtime.hasActiveFrame(self.provider_impl.raw_decode_runtime)) return;
-        const buf = toBuf(tensor);
-        const data = hostSliceForBuf(buf) catch |err| {
-            std.debug.print("decode-finite label={s} layer={d} error={s}\n", .{ label, layer_index, @errorName(err) });
-            return;
-        };
-        var nonfinite: usize = 0;
-        var nan_count: usize = 0;
-        var inf_count: usize = 0;
-        var first_bad: usize = data.len;
-        var min_value: f32 = std.math.inf(f32);
-        var max_value: f32 = -std.math.inf(f32);
-        var max_abs: f32 = 0;
-        for (data, 0..) |value, i| {
-            if (!std.math.isFinite(value)) {
-                nonfinite += 1;
-                if (first_bad == data.len) first_bad = i;
-                if (std.math.isNan(value)) nan_count += 1 else if (std.math.isInf(value)) inf_count += 1;
-                continue;
-            }
-            min_value = @min(min_value, value);
-            max_value = @max(max_value, value);
-            max_abs = @max(max_abs, @abs(value));
-        }
-        std.debug.print(
-            "decode-finite label={s} layer={d} elems={d} nonfinite={d} nan={d} inf={d} first_bad={d} min={e} max={e} max_abs={e}\n",
-            .{ label, layer_index, data.len, nonfinite, nan_count, inf_count, first_bad, min_value, max_value, max_abs },
-        );
-    }
-
     fn bufElemCount(buf: *const Buf) usize {
         if (hasHostView(buf) or (buf.native_dense_bytes != null and buf.native_dense_dtype != null)) {
             if (buf.logical_shape) |shape| {
@@ -6868,7 +6651,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         ctx: *anyopaque,
         storage: *runtime_root.kv.storage_runtime.KvStorageRuntime,
     ) anyerror!void {
-        if (disableDeviceKvWriteHookDebug()) return;
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         if (!self.provider_impl.hasDecoderRuntime()) return;
         const runtime = self.provider_impl.raw_decode_runtime orelse return;
@@ -7121,12 +6903,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn flushPendingPrefillKvDeviceSeeds(self: *MetalCompute) !void {
         defer self.clearPendingPrefillKvDeviceSeeds();
-        if (dumpDecodeKvLayerTarget()) |target_layer| {
-            std.debug.print(
-                "metal-prefill-kv-seed-flush: pending={d} target_layer={d}\n",
-                .{ self.pending_prefill_kv_device_seeds.items.len, target_layer },
-            );
-        }
         for (self.pending_prefill_kv_device_seeds.items) |*seed| {
             _ = try writePagedKvSuffixDeviceFromTensors(
                 seed.attention,
@@ -7149,18 +6925,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (attention.skip_kv_write or attention.kv_storage == null) return false;
         if (attention.kv_storage.?.device_write_hook == null) return false;
         if (!k.isDevice() or !v.isDevice()) return false;
-        if (dumpDecodeKvLayerTarget()) |target_layer| {
-            if (target_layer == attention.layer_index) std.debug.print(
-                "metal-prefill-kv-seed-publish: layer={d} mode={s} q={d} kv={d} active={}\n",
-                .{
-                    attention.layer_index,
-                    @tagName(attention.mode),
-                    attention.query_sequence_len,
-                    attention.kv_sequence_len,
-                    metal_runtime.hasActiveFrame(self.provider_impl.raw_decode_runtime),
-                },
-            );
-        }
         if (metal_runtime.hasActiveFrame(self.provider_impl.raw_decode_runtime)) {
             try self.queuePrefillKvDeviceSeed(attention, k, v, num_kv_heads, head_dim);
             return true;
@@ -10779,7 +10543,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn fromFloat32ShapeOp(ctx: *anyopaque, data: []const f32, shape: []const i32) anyerror!CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if ((self.upload_f32_inputs or uploadFloat32InputsToDevice()) and shouldUploadFloat32ShapeToMetal(data.len, shape))
+        if ((self.upload_f32_inputs) and shouldUploadFloat32ShapeToMetal(data.len, shape))
             if (try self.uploadFloat32(data, shape)) |ct| return ct;
         const owned = try self.allocator.alloc(f32, data.len);
         @memcpy(owned, data);
@@ -11914,7 +11678,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             },
             .load_matrix => |r| {
                 _ = try r.precision.byteLen(r.rows, r.columns);
-                if (r.precision == .f32 or preferHostLoadedWeightsDebug()) return error.UnsupportedGlinerBoundaryPrecision;
+                if (r.precision == .f32) return error.UnsupportedGlinerBoundaryPrecision;
                 const output = try getWeightOp(ctx, r.name);
                 errdefer freeOp(ctx, output);
                 try boundaryValidateMatrix(output, r.rows, r.columns, r.precision);
@@ -12740,20 +12504,17 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 metal_runtime.antfly_metal_typed_gather_ready(self.provider_impl.raw_decode_runtime) != 0,
             .dot => |dot| (dot.m < 8 or dot.n < 128 or dot.k < 128) and
                 metal_runtime.antfly_metal_decode_runtime_dot_general_2d_f32_ready(self.provider_impl.raw_decode_runtime) != 0,
-            .norm => |norm| !disableRuntimeElementwise() and
-                descriptor.input_shapes[0].eq(descriptor.output_shape) and switch (norm.kind) {
+            .norm => |norm| descriptor.input_shapes[0].eq(descriptor.output_shape) and switch (norm.kind) {
                 .layer => metal_runtime.antfly_metal_layer_norm_buffers_ready(self.provider_impl.raw_decode_runtime) != 0,
                 .rms => !(self.require_f32_linears and norm.dim % 4 == 0 and !audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_UNFUSED_LINEAR")) or
                     metal_runtime.antfly_metal_norm_clamp_ready(self.provider_impl.raw_decode_runtime) != 0,
             },
             .dense_attention_prefix => |attention| blk: {
-                if (disableRuntimeAttentionF32()) break :blk false;
                 const runtime = self.provider_impl.raw_decode_runtime orelse break :blk false;
                 _ = metal_runtime.denseAttentionPrefixWorkspaceBytes(runtime, attention, descriptor.input_shapes[1].dtype == .f16) catch break :blk false;
                 break :blk true;
             },
             .dense_attention_rows => |attention| blk: {
-                if (disableRuntimeAttentionF32()) break :blk false;
                 const runtime = self.provider_impl.raw_decode_runtime orelse break :blk false;
                 if (attention.kind == .cross) {
                     _ = metal_runtime.denseAttentionWorkspaceBytes(runtime, attention, descriptor.input_shapes[1].dtype == .f16) catch break :blk false;
@@ -15364,7 +15125,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         var mutable_layer_norm = false;
         var rms_clamped = false;
         if (descriptor.operation == .norm) {
-            if (request.auxiliaries.len != 0 or disableRuntimeElementwise()) return false;
+            if (request.auxiliaries.len != 0) return false;
             const norm = descriptor.operation.norm;
             if (norm.kind == .layer) {
                 mutable_layer_norm = toBuf(request.inputs[1]).mutable_state or toBuf(request.inputs[2]).mutable_state;
@@ -16697,7 +16458,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         secondary_len: usize,
         comptime op_kind: HostBinaryOp,
     ) !?CT {
-        if (disableRuntimeElementwise()) return null;
         if (primary_len == 0 or primary_len != secondary_len) return null;
         const primary_buf = toBuf(primary);
         const secondary_buf = toBuf(secondary);
@@ -16841,7 +16601,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         secondary_len: usize,
         comptime op_kind: HostBinaryOp,
     ) !?CT {
-        if (disableRuntimeElementwise()) return null;
         const primary_buf = toBuf(primary);
         // A view-carrying primary's raw metal bytes are not its logical
         // contents (host reads go through the view metadata); every branch
@@ -17036,7 +16795,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn tryFlatDeviceBinaryRuntimeOp(self: *MetalCompute, a: CT, b: CT, comptime op_kind: HostBinaryOp) !?CT {
         if (toBuf(a).integer_storage or toBuf(b).integer_storage) return error.UnsupportedTensorType;
-        if (disableRuntimeElementwise()) return null;
         const a_buf = toBuf(a);
         const b_buf = toBuf(b);
         if (a_buf.quantized_storage != null or b_buf.quantized_storage != null) return null;
@@ -17206,7 +16964,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn tryFlatDeviceUnaryRuntimeOp(self: *MetalCompute, a: CT, comptime op_kind: HostUnaryOp) !?CT {
         if (toBuf(a).integer_storage) return error.UnsupportedTensorType;
-        if (disableRuntimeElementwise()) return null;
         const input_buf = toBuf(a);
         if (input_buf.quantized_storage != null) return null;
         var input = if (input_buf.lazy_multiply != null)
@@ -19835,21 +19592,19 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         }
 
         const out_numel = try shapeNumel(out_shape[0..input_shape.len]);
-        if (enableContiguousSliceDeviceView()) {
-            if (input_buf.metal_tensor) |*metal_tensor| {
-                if (contiguousSliceRange(
-                    in_shape,
-                    out_shape[0..input_shape.len],
-                    normalized_starts[0..input_shape.len],
-                    normalized_strides[0..input_shape.len],
-                )) |range| {
-                    const shape_i32 = try self.i32ShapeFromI64(out_shape[0..input_shape.len]);
-                    defer self.allocator.free(shape_i32);
-                    const byte_offset = std.math.mul(usize, range.offset_elems, @sizeOf(f32)) catch return error.UnsupportedShape;
-                    const byte_len = std.math.mul(usize, range.len_elems, @sizeOf(f32)) catch return error.UnsupportedShape;
-                    const view = try metal_tensor.retainedView(byte_offset, byte_len, shape_i32);
-                    return self.metalTensorBufWithHostMaterialization(view, false);
-                }
+        if (input_buf.metal_tensor) |*metal_tensor| {
+            if (contiguousSliceRange(
+                in_shape,
+                out_shape[0..input_shape.len],
+                normalized_starts[0..input_shape.len],
+                normalized_strides[0..input_shape.len],
+            )) |range| {
+                const shape_i32 = try self.i32ShapeFromI64(out_shape[0..input_shape.len]);
+                defer self.allocator.free(shape_i32);
+                const byte_offset = std.math.mul(usize, range.offset_elems, @sizeOf(f32)) catch return error.UnsupportedShape;
+                const byte_len = std.math.mul(usize, range.len_elems, @sizeOf(f32)) catch return error.UnsupportedShape;
+                const view = try metal_tensor.retainedView(byte_offset, byte_len, shape_i32);
+                return self.metalTensorBufWithHostMaterialization(view, false);
             }
         }
 
@@ -20076,7 +19831,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const a_len = bufElemCount(toBuf(a));
         const b_len = bufElemCount(toBuf(b));
         if (try self.tryDevicePrimaryConsumeRuntimeOp(a, b, a_len, b_len, .less_than)) |device_result| return device_result;
-        if (!disableRuntimeElementwise() and a_len == 1) scalar_left_blk: {
+        if (a_len == 1) scalar_left_blk: {
             const b_metal = toBuf(b).metal_tensor orelse break :scalar_left_blk;
             if (!b_metal.isDevice()) break :scalar_left_blk;
             const scalar = tryDirectDenseHostValue(toBuf(a), 0) orelse break :scalar_left_blk;
@@ -22376,7 +22131,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             break :blk try embeddingTableRows(shape, dim);
         };
 
-        if (quantized_storage == null and weight_buf.native_dense_bytes == null and !disableRuntimeEmbeddingLookup()) {
+        if (quantized_storage == null and weight_buf.native_dense_bytes == null) {
             // Position tables have multiple leading axes. Flatten a local
             // retained view; model-owned handles and pins stay unchanged.
             var source = try self.ownedMetalTensorFromCt(weight);
@@ -22400,19 +22155,17 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             }
         }
         if (quantized_storage) |storage| {
-            if (!disableRuntimeEmbeddingLookup() and packed_dtype == .bf16) {
+            if (packed_dtype == .bf16) {
                 if (try self.modelNative16Embedding(true, weight_buf, storage.raw_bytes, if (storage.raw_mmap_backed) storage.raw_mmap_source_bytes else null, ids, total, dim, rows)) |tensor| return self.takeTensor(tensor);
             }
-            if (!disableRuntimeEmbeddingLookup() and packed_dtype == .f16) {
+            if (packed_dtype == .f16) {
                 if (try self.modelNative16Embedding(false, weight_buf, storage.raw_bytes, if (storage.raw_mmap_backed) storage.raw_mmap_source_bytes else null, ids, total, dim, rows)) |tensor| return self.takeTensor(tensor);
             }
-            if (!disableRuntimeEmbeddingLookup()) {
-                if (try metal_runtime.decoderRuntimeQuantEmbeddingLookup(self.provider_impl, storage, ids, total, dim, 1.0)) |tensor| {
-                    return self.takeTensor(tensor);
-                }
+            if (try metal_runtime.decoderRuntimeQuantEmbeddingLookup(self.provider_impl, storage, ids, total, dim, 1.0)) |tensor| {
+                return self.takeTensor(tensor);
             }
         }
-        if (quantized_storage == null and !disableRuntimeEmbeddingLookup()) {
+        if (quantized_storage == null) {
             if (weight_buf.native_dense_bytes) |bytes| {
                 if (weight_buf.native_dense_dtype != null and weight_buf.native_dense_dtype.? == .bf16) {
                     if (self.shared_bf16_matrices) {
@@ -22642,7 +22395,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
     fn rmsNormBareImpl(ctx: *anyopaque, input: CT, dim: usize, eps: f32) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (self.audio_capture != null or disableRuntimeElementwise() or dim == 0 or dim > std.math.maxInt(i32)) return null;
+        if (self.audio_capture != null or dim == 0 or dim > std.math.maxInt(i32)) return null;
         const source = denseDeviceF32(input) orelse return null;
         if (source.ndim() != 2 or source.dim(1) <= 0 or @as(usize, @intCast(source.dim(1))) != dim) return null;
         var device_weight = (try self.unitRmsWeightDeviceTensor(dim)) orelse return null;
@@ -22666,37 +22419,35 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 }
             }
         }
-        if (!disableRuntimeElementwise()) {
-            if (input_buf.metal_tensor) |*input_metal| {
-                if (traceGatedDeviceRequested()) {
-                    std.debug.print(
-                        "metal-rms-device-attempt input_device={} input_rank={d} input_dim={d} requested_dim={d} weight_elems={d}\n",
-                        .{
-                            input_metal.isDevice(),
-                            input_metal.ndim(),
-                            if (input_metal.ndim() > 1) @as(usize, @intCast(input_metal.dim(1))) else 0,
-                            dim,
-                            bufElemCount(weight_buf),
-                        },
-                    );
-                }
-                if (input_metal.isDevice() and bufElemCount(weight_buf) == dim) {
-                    var input_mt = try input_metal.retainedCopy();
-                    defer self.retireTemporaryWorkspaceValue(&input_mt);
-                    var weight_mt = try self.normWeightDeviceTensor(weight);
-                    defer self.retireTemporaryWorkspaceValue(&weight_mt);
-                    if (try metal_runtime.decoderRuntimeApplyRmsNormWeightDevice(
-                        self.provider_impl,
-                        input_mt,
-                        weight_mt,
+        if (input_buf.metal_tensor) |*input_metal| {
+            if (traceGatedDeviceRequested()) {
+                std.debug.print(
+                    "metal-rms-device-attempt input_device={} input_rank={d} input_dim={d} requested_dim={d} weight_elems={d}\n",
+                    .{
+                        input_metal.isDevice(),
+                        input_metal.ndim(),
+                        if (input_metal.ndim() > 1) @as(usize, @intCast(input_metal.dim(1))) else 0,
                         dim,
-                        eps,
-                    )) |tensor| {
-                        if (traceGatedDeviceRequested()) std.debug.print("metal-rms-device-success rows={d} dim={d}\n", .{ input_mt.dim(0), dim });
-                        return self.takeTensor(tensor);
-                    }
-                    if (traceGatedDeviceRequested()) std.debug.print("metal-rms-device-null rows={d} dim={d}\n", .{ input_mt.dim(0), dim });
+                        bufElemCount(weight_buf),
+                    },
+                );
+            }
+            if (input_metal.isDevice() and bufElemCount(weight_buf) == dim) {
+                var input_mt = try input_metal.retainedCopy();
+                defer self.retireTemporaryWorkspaceValue(&input_mt);
+                var weight_mt = try self.normWeightDeviceTensor(weight);
+                defer self.retireTemporaryWorkspaceValue(&weight_mt);
+                if (try metal_runtime.decoderRuntimeApplyRmsNormWeightDevice(
+                    self.provider_impl,
+                    input_mt,
+                    weight_mt,
+                    dim,
+                    eps,
+                )) |tensor| {
+                    if (traceGatedDeviceRequested()) std.debug.print("metal-rms-device-success rows={d} dim={d}\n", .{ input_mt.dim(0), dim });
+                    return self.takeTensor(tensor);
                 }
+                if (traceGatedDeviceRequested()) std.debug.print("metal-rms-device-null rows={d} dim={d}\n", .{ input_mt.dim(0), dim });
             }
         }
         if (self.hasDeclaredWorkspace()) return error.PreparedWorkspaceKernelUnavailable;
@@ -22834,7 +22585,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
     fn multiplyScalarImpl(ctx: *anyopaque, input: CT, scale: f32) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (disableRuntimeElementwise()) return null;
         const input_buf = toBuf(input);
         if (bufHasAnyQuantizedStorage(input_buf)) return null;
         const input_metal = input_buf.metal_tensor orelse return null;
@@ -22849,7 +22599,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn clampScalarOp(ctx: *anyopaque, input: CT, min_value: ?f32, max_value: ?f32) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (disableRuntimeElementwise()) return null;
         var input_mt = (try self.gemma4AudioDeviceOperand(input)) orelse return null;
         defer self.retireTemporaryWorkspaceValue(&input_mt);
         if (try metal_runtime.decoderRuntimeGemma4AudioClamp(self.provider_impl, input_mt, min_value, max_value)) |tensor| {
@@ -22860,7 +22609,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn gluRowsOp(ctx: *anyopaque, input: CT, rows: usize, dim: usize) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (disableRuntimeElementwise()) return null;
         var input_mt = (try self.gemma4AudioDeviceOperand(input)) orelse return null;
         defer self.retireTemporaryWorkspaceValue(&input_mt);
         if (try metal_runtime.decoderRuntimeGemma4AudioGlu(self.provider_impl, input_mt, rows, dim)) |tensor| {
@@ -22871,7 +22619,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn depthwiseCausalConv1dOp(ctx: *anyopaque, input: CT, weight: CT, rows: usize, dim: usize, kernel_size: usize) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (disableRuntimeElementwise()) return null;
         var input_mt = (try self.gemma4AudioDeviceOperand(input)) orelse return null;
         defer self.retireTemporaryWorkspaceValue(&input_mt);
         var weight_mt = (try self.gemma4AudioDeviceOperand(weight)) orelse return null;
@@ -22884,7 +22631,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn depthwiseCausalConv1dSegmentedOp(ctx: *anyopaque, input: CT, weight: CT, starts: CT, rows: usize, dim: usize, kernel_size: usize) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (disableRuntimeElementwise()) return null;
         var im = (try self.gemma4AudioDeviceOperand(input)) orelse return null;
         defer self.retireTemporaryWorkspaceValue(&im);
         var wm = (try self.gemma4AudioDeviceOperand(weight)) orelse return null;
@@ -22897,7 +22643,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn flattenChannelsTimeFreqOp(ctx: *anyopaque, input: CT, time_steps: usize, freq_bins: usize, channels: usize) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (disableRuntimeElementwise()) return null;
         var input_mt = (try self.gemma4AudioDeviceOperand(input)) orelse return null;
         defer self.retireTemporaryWorkspaceValue(&input_mt);
         if (try metal_runtime.decoderRuntimeGemma4AudioFlatten(self.provider_impl, input_mt, time_steps, freq_bins, channels)) |tensor| {
@@ -22908,7 +22653,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn channelLayerNormReluOp(ctx: *anyopaque, input: CT, weight: CT, channels: usize, positions: usize, eps: f32) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (disableRuntimeElementwise()) return null;
         var input_mt = (try self.gemma4AudioDeviceOperand(input)) orelse return null;
         defer self.retireTemporaryWorkspaceValue(&input_mt);
         var weight_mt = (try self.gemma4AudioDeviceOperand(weight)) orelse return null;
@@ -22980,11 +22724,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return audioFrontendOp(ctx, input, null, .{ .mode = 4, .batch = std.math.cast(u32, batch) orelse return error.InvalidTensorShape, .rows = std.math.cast(u32, time) orelse return error.InvalidTensorShape, .width = std.math.cast(u32, freq) orelse return error.InvalidTensorShape, .hop = std.math.cast(u32, channels) orelse return error.InvalidTensorShape });
     }
     fn audioBatchLayoutsEnabledOp(_: *anyopaque) bool {
-        return !disableRuntimeElementwise();
+        return true;
     }
     fn audioLogMelOp(ctx: *anyopaque, pcm: CT, plan: CT, mask: CT, frames: usize, hop: usize, floor: f32) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (disableRuntimeElementwise()) return null;
         var x = (try self.gemma4AudioDeviceOperand(pcm)) orelse return null;
         defer self.retireTemporaryWorkspaceValue(&x);
         var p = (try self.gemma4AudioDeviceOperand(plan)) orelse return null;
@@ -23006,7 +22749,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
     fn audioFrontendOp(ctx: *anyopaque, input: CT, auxiliary: ?CT, params: ops.AudioFrontendParams) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (disableRuntimeElementwise()) return null;
         const n = try params.counts();
         var x = (try self.gemma4AudioDeviceOperand(input)) orelse return null;
         defer self.retireTemporaryWorkspaceValue(&x);
@@ -23019,7 +22761,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     fn spatialPoolPrepareOp(ctx: *anyopaque, input: CT, bias: ?CT, scale: ?CT, params: ops.SpatialPoolParams) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         if (params.physical_rows != 0 or params.batched_source_gemm) return null;
-        if (disableRuntimeElementwise()) return null;
         try params.validate();
         const x = denseDeviceF32(input) orelse return null;
         if (x.elemCount() != @as(usize, params.batch) * params.grid_x * params.grid_y * params.dim) return error.InvalidTensorShape;
@@ -23509,7 +23250,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         self.embedding_vision_workspace = null;
         const spec = requested orelse return false;
-        if (!self.require_f32_linears or self.shared_provider_lease_io == null or disableRuntimeElementwise() or audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_DISABLE_VISION_WORKSPACE") or audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_DISABLE_VISION_FOLLOWUP")) return false;
+        if (!self.require_f32_linears or self.shared_provider_lease_io == null or audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_DISABLE_VISION_WORKSPACE") or audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_DISABLE_VISION_FOLLOWUP")) return false;
         if (spec.rows == 0 or spec.rows > 8192 or spec.hidden != 768 or spec.intermediate != 3072) return false;
         if (self.decoderWorkspaceBusy()) return false;
         const p = self.provider_impl;
@@ -23829,7 +23570,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     fn embeddingWorkspacePrepareOp(ctx: *anyopaque, spec: ops.EmbeddingWorkspaceSpec) anyerror!void {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         self.embedding_workspace = null;
-        if (!self.embedding_bindings_enabled or disableRuntimeElementwise() or audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_UNFUSED_LINEAR") or (audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_DISABLE_FOLLOWUP") or audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_DISABLE_WORKSPACE"))) return;
+        if (!self.embedding_bindings_enabled or audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_UNFUSED_LINEAR") or (audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_DISABLE_FOLLOWUP") or audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_DISABLE_WORKSPACE"))) return;
         const state = self.provider_impl.embedding_bindings orelse return;
         const clock = self.provider_impl.embedding_binding_clock;
         var victim: usize = 0;
@@ -25137,7 +24878,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                     toBuf(scratch).metal_tensor.?.invalidateHostMirror();
                     break :blk target;
                 } else blk: {
-                    if (disableRuntimeElementwise()) return error.AudioScheduleRouteChanged;
                     owned_scratch = try self.borrowAudioClampBank(binding);
                     reused = owned_scratch != null;
                     if (!reused) {
@@ -25165,7 +24905,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return result;
     }
     fn audioExecutionSelection(self: *const MetalCompute, key: u64, inputs: []const CT) ?struct { key: u64, policy: u8 } {
-        if (!self.require_f32_linears or disableRuntimeElementwise() or self.shared_provider_lease_io == null or self.audio_capture != null or self.audio_eager_plan != null or inputs.len == 0 or inputs.len > 20 or audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_DISABLE_AUDIO_PLAN")) return null;
+        if (!self.require_f32_linears or self.shared_provider_lease_io == null or self.audio_capture != null or self.audio_eager_plan != null or inputs.len == 0 or inputs.len > 20 or audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_DISABLE_AUDIO_PLAN")) return null;
         const policy: u8 = @as(u8, @intFromBool(audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_FORCE_FUSED_LINEAR"))) |
             (@as(u8, @intFromBool(audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_UNFUSED_LINEAR"))) << 1) |
             (@as(u8, @intFromBool(audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_SERIAL_ATTENTION"))) << 2) |
@@ -25614,7 +25354,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
     fn rmsNormClampedOp(ctx: *anyopaque, input: CT, weight: CT, p: ops.NormClampParams) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (!self.require_f32_linears or p.dim % 4 != 0 or disableRuntimeElementwise() or audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_UNFUSED_LINEAR")) return null;
+        if (!self.require_f32_linears or p.dim % 4 != 0 or audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_UNFUSED_LINEAR")) return null;
         var x = (try self.gemma4AudioDeviceOperand(input)) orelse return null;
         defer self.retireTemporaryWorkspaceValue(&x);
         var w = try self.ownedDeviceMetalTensorFromCt(weight);
@@ -25624,7 +25364,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
     fn clippedLinearOp(ctx: *anyopaque, input: CT, weight: CT, p: ops.ClippedLinearParams) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (!self.require_f32_linears or disableRuntimeElementwise() or audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_UNFUSED_LINEAR")) return null;
+        if (!self.require_f32_linears or audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_UNFUSED_LINEAR")) return null;
         const runtime = self.provider_impl.raw_decode_runtime;
         var choice = metal_runtime.antfly_metal_clipped_linear_choice(runtime, &p);
         if (audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_FORCE_FUSED_LINEAR")) choice = 1;
@@ -25683,7 +25423,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
     fn clampSiluOp(ctx: *anyopaque, input: CT, min_value: ?f32, max_value: ?f32) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (disableRuntimeElementwise()) return null;
         var x = (try self.gemma4AudioDeviceOperand(input)) orelse return null;
         defer self.retireTemporaryWorkspaceValue(&x);
         const result = (try metal_runtime.decoderRuntimeClampSilu(self.provider_impl, x, min_value, max_value)) orelse return null;
@@ -25692,7 +25431,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn rmsNormResidualOp(ctx: *anyopaque, input: CT, weight: CT, residual: CT, dim: usize, eps: f32, norm_scale: f32, output_scale: f32) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (!self.require_f32_linears or disableRuntimeElementwise()) return null;
+        if (!self.require_f32_linears) return null;
         const x = denseDeviceF32(input) orelse return null;
         const res = denseDeviceF32(residual) orelse return null;
         if (dim == 0 or x.elemCount() == 0 or x.elemCount() % dim != 0 or x.elemCount() != res.elemCount() or bufElemCount(toBuf(weight)) != dim) return error.InvalidTensorShape;
@@ -25761,7 +25500,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     fn rmsNormAddRmsNormTensorOp(ctx: *anyopaque, input: CT, post_weight: CT, residual: CT, pre_weight: CT, dim: usize, eps: f32) anyerror!?ops.LinearNoBiasPairResult {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         if (!self.frame_parallel_row_kernels and !residentExpertsFeatureEnabled(self, "rms_norm_add_fusion")) return null;
-        if (dim == 0 or disableRuntimeElementwise()) return null;
+        if (dim == 0) return null;
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
         for ([_]CT{ post_weight, pre_weight }) |weight| {
             if (bufHasAnyQuantizedStorage(toBuf(weight)) or bufElemCount(toBuf(weight)) != dim) return null;
@@ -25804,7 +25543,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     fn rmsNormAddDeviceScaledTensor(ctx: *anyopaque, input: CT, weight: CT, residual: CT, scalar: CT, scale: MetalTensor, dim: usize, eps: f32) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         if (!self.frame_parallel_row_kernels and !residentExpertsFeatureEnabled(self, "rms_norm_add_fusion")) return null;
-        if (dim == 0 or disableRuntimeElementwise()) return null;
+        if (dim == 0) return null;
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
         if (bufHasAnyQuantizedStorage(toBuf(weight)) or bufElemCount(toBuf(weight)) != dim) return null;
         const x = denseDeviceF32(input) orelse return null;
@@ -25860,7 +25599,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             self,
             "rms_norm_add_fusion",
         )) return null;
-        if (dim == 0 or disableRuntimeElementwise()) return null;
+        if (dim == 0) return null;
         const input_buf = toBuf(input);
         const weight_buf = toBuf(weight);
         const residual_buf = toBuf(residual);
@@ -25909,7 +25648,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const has_quantized = bufHasAnyQuantizedStorage(input_buf) or
             bufHasAnyQuantizedStorage(gamma_buf) or
             bufHasAnyQuantizedStorage(beta_buf);
-        const device_fast_path_enabled = !has_quantized and !disableRuntimeElementwise();
+        const device_fast_path_enabled = !has_quantized;
         // Training parameters change every step, and a freed buffer's address
         // can be reused, so an identity-keyed slot could serve stale weights.
         // Read them directly instead.
@@ -26162,7 +25901,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         {
             return null;
         }
-        if (disableRuntimeElementwise()) return null;
         const a_metal = if (a_buf.metal_tensor) |*tensor| tensor else return null;
         const b_metal = if (b_buf.metal_tensor) |*tensor| tensor else return null;
         if (!a_metal.isDevice() or !b_metal.isDevice()) return null;
@@ -26203,7 +25941,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         {
             return null;
         }
-        if (disableRuntimeElementwise()) return null;
         const a_metal = if (a_buf.metal_tensor) |*tensor| tensor else return null;
         const b_metal = if (b_buf.metal_tensor) |*tensor| tensor else return null;
         if (!a_metal.isDevice() or !b_metal.isDevice()) return null;
@@ -26341,7 +26078,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     fn embeddingDeviceTokenTableOp(ctx: *anyopaque, weight: CT, dim: usize) bool {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const weight_buf = toBuf(weight);
-        if (!self.provider_impl.hasDecoderRuntime() or disableRuntimeEmbeddingLookup()) return false;
+        if (!self.provider_impl.hasDecoderRuntime()) return false;
         // A quantized table's rows are dequantized by the lookup.
         if (weight_buf.quantized_storage orelse weight_buf.runtime_quantized_storage) |storage| return metal_runtime.quantizedEmbeddingFormat(storage, dim) != null;
         if (bufHasAnyQuantizedStorage(weight_buf)) return false;
@@ -26354,7 +26091,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     fn embeddingLookupDeviceTokenOp(ctx: *anyopaque, weight: CT, token_slot: usize, dim: usize) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const weight_buf = toBuf(weight);
-        if (disableRuntimeEmbeddingLookup()) return null;
         if (weight_buf.quantized_storage orelse weight_buf.runtime_quantized_storage) |storage| {
             const tensor = (try metal_runtime.decoderRuntimeQuantEmbeddingLookupTokenSlot(self.provider_impl, storage, token_slot, dim)) orelse return null;
             return try self.takeTensor(tensor);
@@ -26632,23 +26368,16 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         errdefer self.allocator.free(output);
 
         if (weight_buf.quantized_storage orelse weight_buf.runtime_quantized_storage) |storage| {
-            if (referenceQuantLinearDebug()) {
-                const weight_host = try self.allocator.alloc(f32, out_dim * in_dim);
-                defer self.allocator.free(weight_host);
-                try quant_codec.dequantizeToFloat32(storage.tensor_type, storage.raw_bytes, weight_host);
-                try self.dispatchSgemmTransB(rows, out_dim, in_dim, 1.0, input_data, weight_host, 0.0, output);
-            } else {
-                if (!(try metal_runtime.tryRawProviderQuantizedLinearHostWithDispatch(
-                    self.provider_impl,
-                    storage,
-                    input_data.ptr,
-                    rows,
-                    in_dim,
-                    out_dim,
-                    output.ptr,
-                    planned_dispatch,
-                ))) return error.UnsupportedTensorType;
-            }
+            if (!(try metal_runtime.tryRawProviderQuantizedLinearHostWithDispatch(
+                self.provider_impl,
+                storage,
+                input_data.ptr,
+                rows,
+                in_dim,
+                out_dim,
+                output.ptr,
+                planned_dispatch,
+            ))) return error.UnsupportedTensorType;
         } else if (weight_buf.native_dense_bytes != null and weight_buf.native_dense_dtype != null) {
             const shape = weight_buf.logical_shape orelse return error.InvalidTensorShape;
             if (shape.len != 2 or shape[0] != out_dim or shape[1] != in_dim) return error.InvalidTensorShape;
@@ -26992,7 +26721,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const b_device = isDeviceResidentCt(b);
         const gliner_span_concat = self.eager_quant_mirrors_preferred and dim_a == dim_b;
         const warn_on_fallback = gliner_span_concat or (a_device and b_device);
-        if (enableGlinerResidentHead() and a_buf.metal_tensor != null and b_buf.metal_tensor != null and
+        if (a_buf.metal_tensor != null and b_buf.metal_tensor != null and
             a_buf.metal_tensor.?.isDevice() and b_buf.metal_tensor.?.isDevice())
         {
             var a_mt = try a_buf.metal_tensor.?.retainedCopy();
@@ -27069,20 +26798,18 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     ) anyerror!ops.SplitLastDim3Result {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const input_buf = toBuf(input);
-        if (enableGlinerResidentHead()) {
-            if (input_buf.metal_tensor) |*metal_tensor| {
-                if (metal_tensor.isDevice()) {
-                    const first = try sliceLastDimOp(ctx, input, 0, dim);
-                    errdefer freeTemporaryWorkspaceCtOp(ctx, first);
-                    const second = try sliceLastDimOp(ctx, input, dim, dim * 2);
-                    errdefer freeTemporaryWorkspaceCtOp(ctx, second);
-                    const third = try sliceLastDimOp(ctx, input, dim * 2, dim * 3);
-                    return .{
-                        .first = first,
-                        .second = second,
-                        .third = third,
-                    };
-                }
+        if (input_buf.metal_tensor) |*metal_tensor| {
+            if (metal_tensor.isDevice()) {
+                const first = try sliceLastDimOp(ctx, input, 0, dim);
+                errdefer freeTemporaryWorkspaceCtOp(ctx, first);
+                const second = try sliceLastDimOp(ctx, input, dim, dim * 2);
+                errdefer freeTemporaryWorkspaceCtOp(ctx, second);
+                const third = try sliceLastDimOp(ctx, input, dim * 2, dim * 3);
+                return .{
+                    .first = first,
+                    .second = second,
+                    .third = third,
+                };
             }
         }
         const data = try hostSliceForBuf(input_buf);
@@ -27168,8 +26895,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             const self: *MetalCompute = @ptrCast(@alignCast(ctx));
             if (try self.denseMlp2F16Tiles(request)) |tensor| return tensor;
         }
-        if (!enableGlinerResidentHead()) return null;
-        if (enableDenseMpsLinear() and !enableGlinerHeadCustomMlp2()) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         if (request.rows == 0 or request.in_dim == 0 or request.hidden_dim == 0 or request.out_dim == 0) return null;
         const input_buf = toBuf(request.input);
@@ -27180,7 +26905,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         // MPS. The architecture's linear/ReLU/linear composition does, while
         // remaining in the caller's existing frame. Keep the custom path for
         // single rows, unsupported geometry, and its explicit diagnostic opt-in.
-        if (request.rows > 1 and !enableGlinerHeadCustomMlp2() and
+        if (request.rows > 1 and
             self.preferImmutableGlinerF32Mps(request.first_weight, request.first_bias, request.in_dim, request.hidden_dim) and
             self.preferImmutableGlinerF32Mps(request.second_weight, request.second_bias, request.hidden_dim, request.out_dim)) return null;
         const first_weight_buf = toBuf(request.first_weight);
@@ -27252,8 +26977,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     fn denseFfnLayerNormOp(ctx: *anyopaque, request: *const ops.DenseFfnLayerNormRequest) anyerror!?CT {
-        if (!enableDebertaFfnFusion()) return null;
-        if (!enableGlinerDebertaDirectFfn()) return null;
         if (request.activation != .gelu and request.activation != .gelu_new and request.activation != .gelu_exact) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         if (request.rows == 0 or request.hidden_size == 0 or request.intermediate_size == 0) return null;
@@ -28248,154 +27971,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return MetalTensor.ownedCloneFrom(rows, &shape);
     }
 
-    fn maybeDumpDecodeKvTensor(
-        _: *MetalCompute,
-        comptime label: []const u8,
-        layer_index: usize,
-        tensor: *MetalTensor,
-        token_count: usize,
-        row_width: usize,
-    ) !void {
-        const target = dumpDecodeKvLayerTarget() orelse return;
-        if (target != layer_index) return;
-        const host = try tensor.toHostSlice();
-        if (host.len < token_count * row_width or token_count == 0 or row_width == 0) return;
-        const all = host[0 .. token_count * row_width];
-        const first_row = host[0..row_width];
-        const row = host[(token_count - 1) * row_width ..][0..row_width];
-        var first_min: f32 = first_row[0];
-        var first_max: f32 = first_row[0];
-        var first_sum_abs: f64 = 0;
-        var min_value: f32 = row[0];
-        var max_value: f32 = row[0];
-        var sum: f64 = 0;
-        var sum_abs: f64 = 0;
-        var zeroish_count: usize = 0;
-        for (all) |value| {
-            if (@abs(value) < 0.000001) zeroish_count += 1;
-        }
-        for (first_row) |value| {
-            first_min = @min(first_min, value);
-            first_max = @max(first_max, value);
-            first_sum_abs += @abs(value);
-        }
-        for (row) |value| {
-            min_value = @min(min_value, value);
-            max_value = @max(max_value, value);
-            sum += value;
-            sum_abs += @abs(value);
-        }
-        const first_hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(first_row));
-        const row_hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(row));
-        const full_hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(all));
-        std.debug.print(
-            "metal-decode-kv layer-{d}-{s}: row_dim={d} tokens={d} full_hash=0x{x} first_hash=0x{x} row_hash=0x{x} zeroish={d}/{d} first_min={d:.6} first_max={d:.6} first_mean_abs={d:.6} min={d:.6} max={d:.6} mean={d:.6} mean_abs={d:.6}\n",
-            .{
-                layer_index,
-                label,
-                row_width,
-                token_count,
-                full_hash,
-                first_hash,
-                row_hash,
-                zeroish_count,
-                all.len,
-                first_min,
-                first_max,
-                first_sum_abs / @as(f64, @floatFromInt(row_width)),
-                min_value,
-                max_value,
-                sum / @as(f64, @floatFromInt(row_width)),
-                sum_abs / @as(f64, @floatFromInt(row_width)),
-            },
-        );
-    }
-
-    pub fn maybeDumpDecodeStageCt(
-        _: *MetalCompute,
-        comptime label: []const u8,
-        layer_index: usize,
-        tensor: CT,
-        row_width: usize,
-    ) !void {
-        const target = dumpDecodeKvLayerTarget() orelse return;
-        if (target != layer_index) return;
-        const buf = toBuf(tensor);
-        const values = try hostSliceForBuf(buf);
-        if (values.len < row_width or row_width == 0) return;
-        const row_count = values.len / row_width;
-        if (row_count == 0) return;
-        const row = values[(row_count - 1) * row_width ..][0..row_width];
-        var min_value: f32 = row[0];
-        var max_value: f32 = row[0];
-        var sum: f64 = 0;
-        var sum_abs: f64 = 0;
-        for (row) |value| {
-            min_value = @min(min_value, value);
-            max_value = @max(max_value, value);
-            sum += value;
-            sum_abs += @abs(value);
-        }
-        const row_hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(row));
-        std.debug.print(
-            "metal-decode-stage layer-{d}-{s}: row_dim={d} rows={d} row_hash=0x{x} min={d:.6} max={d:.6} mean={d:.6} mean_abs={d:.6}\n",
-            .{
-                layer_index,
-                label,
-                row_width,
-                row_count,
-                row_hash,
-                min_value,
-                max_value,
-                sum / @as(f64, @floatFromInt(row_width)),
-                sum_abs / @as(f64, @floatFromInt(row_width)),
-            },
-        );
-    }
-
-    pub fn maybeDumpDecodeStageTensor(
-        _: *MetalCompute,
-        comptime label: []const u8,
-        layer_index: usize,
-        tensor: MetalTensor,
-        row_width: usize,
-    ) !void {
-        const target = dumpDecodeKvLayerTarget() orelse return;
-        if (target != layer_index) return;
-        var tensor_copy = try tensor.readView();
-        defer tensor_copy.deinit();
-        const values = try tensor_copy.toHostSlice();
-        if (values.len < row_width or row_width == 0) return;
-        const row_count = values.len / row_width;
-        if (row_count == 0) return;
-        const row = values[(row_count - 1) * row_width ..][0..row_width];
-        var min_value: f32 = row[0];
-        var max_value: f32 = row[0];
-        var sum: f64 = 0;
-        var sum_abs: f64 = 0;
-        for (row) |value| {
-            min_value = @min(min_value, value);
-            max_value = @max(max_value, value);
-            sum += value;
-            sum_abs += @abs(value);
-        }
-        const row_hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(row));
-        std.debug.print(
-            "metal-decode-stage layer-{d}-{s}: row_dim={d} rows={d} row_hash=0x{x} min={d:.6} max={d:.6} mean={d:.6} mean_abs={d:.6}\n",
-            .{
-                layer_index,
-                label,
-                row_width,
-                row_count,
-                row_hash,
-                min_value,
-                max_value,
-                sum / @as(f64, @floatFromInt(row_width)),
-                sum_abs / @as(f64, @floatFromInt(row_width)),
-            },
-        );
-    }
-
     fn cloneBackendKvEntry(
         self: *MetalCompute,
         k_rows: []const f32,
@@ -29206,17 +28781,15 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const input_buf = toBuf(input);
         if (input_buf.integer_storage) return error.UnsupportedTensorType;
         if (input_buf.quantized_storage != null) return error.UnsupportedTensorType;
-        if (!disableRuntimeElementwise()) {
-            if (runtime_kind) |kind| {
-                if (input_buf.logical_shape) |shape_i64| {
-                    if (shape_i64.len == 2 and shape_i64[1] > 0) {
-                        const maybe_runtime = try decoderRuntimeApplyActivationOp(ctx, &.{
-                            .input = input,
-                            .kind = kind,
-                            .dim = @intCast(shape_i64[1]),
-                        });
-                        if (maybe_runtime) |runtime_tensor| return runtime_tensor;
-                    }
+        if (runtime_kind) |kind| {
+            if (input_buf.logical_shape) |shape_i64| {
+                if (shape_i64.len == 2 and shape_i64[1] > 0) {
+                    const maybe_runtime = try decoderRuntimeApplyActivationOp(ctx, &.{
+                        .input = input,
+                        .kind = kind,
+                        .dim = @intCast(shape_i64[1]),
+                    });
+                    if (maybe_runtime) |runtime_tensor| return runtime_tensor;
                 }
             }
         }
@@ -30046,7 +29619,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// Format2 never selects split-GQA (the original selector requires format3)
     /// and <=1024 pages uses original setBytes rather than new SDK table roots.
     fn tryPreparedPagedDecode(self: *MetalCompute, q: MetalTensor, attention: ops.AttentionContext, num_heads: usize, num_kv_heads: usize, head_dim: usize, destination: ?MetalTensor) !?CT {
-        if (disableRuntimeAttentionF32() or getenvBool("ANTFLY_METAL_DISABLE_PAGED_SLOT_ATTENTION") or !q.isDevice() or q.dtype != .f32 or q.ndim() != 2) return null;
+        if (getenvBool("ANTFLY_METAL_DISABLE_PAGED_SLOT_ATTENTION") or !q.isDevice() or q.dtype != .f32 or q.ndim() != 2) return null;
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
         // This ordinary callback borrows its ORIGINAL execution/KV owner.
         // No new roots, capability, capture or complete-Frame credit is granted.
@@ -30072,7 +29645,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// of the decoder's state. All capability declines precede the K/V write.
     pub fn tryPagedAttentionOutput(cb: *const ops.ComputeBackend, q: CT, k: CT, v: CT, bias: ?CT, attention: ops.AttentionContext, batch: usize, heads: usize, kv_heads: usize, dim: usize, output: CT) !?CT {
         if (!owns(cb) or batch != 1 or bias != null or attention.attn_or_mask != null or attention.kv_batch != null or
-            attention.skip_kv_write or attention.attention_sink.hasMetadata() or disableRuntimeAttentionF32()) return null;
+            attention.skip_kv_write or attention.attention_sink.hasMetadata()) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
         const target = denseDeviceF32(output) orelse return null;
@@ -30131,24 +29704,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 attention.skip_kv_write, attention.sliding_window, num_heads,                    num_kv_heads,                 head_dim,
                 frame,                   on_frame,
             });
-        }
-        if (dumpDecodeKvLayerTarget()) |target_layer| {
-            if (target_layer == attention.layer_index) {
-                std.debug.print(
-                    "metal-gqa-paged-attn layer={d} mode={s} q={d} kv={d} pos={d} skip={} has_cache={} has_storage={} has_manager={}\n",
-                    .{
-                        attention.layer_index,
-                        @tagName(attention.mode),
-                        attention.query_sequence_len,
-                        attention.kv_sequence_len,
-                        attention.kv_position_offset,
-                        attention.skip_kv_write,
-                        attention.kv_cache != null,
-                        attention.kv_storage != null,
-                        attention.kv_manager != null,
-                    },
-                );
-            }
         }
 
         const q_buf = toBuf(Q);
@@ -30211,7 +29766,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 return error.MetalAttentionBatchFailed;
             defer if (collect_attention) metal_runtime.antfly_metal_decode_runtime_lighton_attention_batch_abort(self.provider_impl.raw_decode_runtime);
 
-            const grouped_write = if (collect_attention and self.grouped_kv_append and batch <= metal_runtime.paged_attention_packet_rows and !disableRuntimeAttentionF32()) write: {
+            const grouped_write = if (collect_attention and self.grouped_kv_append and batch <= metal_runtime.paged_attention_packet_rows) write: {
                 const k = k_buf.metal_tensor.?;
                 const v = v_buf.metal_tensor.?;
                 const runtime = self.provider_impl.raw_decode_runtime.?;
@@ -30306,7 +29861,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const bias_buf = if (attn_bias) |tensor| toBuf(tensor) else null;
         const query_position_offset = attention.total_sequence_len - attention.query_sequence_len;
         if (metal_runtime.hasActiveFrame(self.provider_impl.raw_decode_runtime) and !has_attention_sink) {
-            if (attn_bias != null or disableRuntimeAttentionF32()) return error.UnsupportedTensorType;
+            if (attn_bias != null) return error.UnsupportedTensorType;
             var q_mt = try self.ownedDeviceMetalTensorFromCt(Q);
             defer self.retireTemporaryWorkspaceValue(&q_mt);
             if (attention.kv_cache == null or (attention.kv_manager == null and attention.kv_storage == null)) {
@@ -30430,30 +29985,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                                 defer if (block_offsets_opt) |block_offsets| block_offsets.deinit(self.allocator);
                                 if (block_offsets_opt) |block_offsets_result| {
                                     const block_offsets = block_offsets_result.values();
-                                    if (donatedSlotAttentionOnFrameEnabled()) {
-                                        if (try metal_runtime.decoderRuntimeApplyPagedKvAttentionSlotOnFrame(
-                                            layer_runtime,
-                                            self.provider_impl,
-                                            .{
-                                                .destination = destination,
-                                                .q = q_mt,
-                                                .slot = paged_layer.slot,
-                                                .format = paged_layer.format,
-                                                .block_token_offsets = block_offsets,
-                                                .page_size = @as(usize, @intCast(paged_layer.page_size_tokens)),
-                                                .kv_tokens = paged_layer.token_count,
-                                                .key_positions = paged_layer.key_positions,
-                                                .num_heads = num_heads,
-                                                .num_kv_heads = num_kv_heads,
-                                                .head_dim = head_dim,
-                                                .key_row_bytes = paged_layer.key_row_bytes,
-                                                .base_key_row_bytes = paged_layer.base_key_row_bytes,
-                                                .query_position_offset = query_position_offset,
-                                                .kv_position_offset = attention.kv_position_offset,
-                                                .sliding_window = attention.sliding_window,
-                                            },
-                                        )) |tensor| return self.takeTensor(tensor);
-                                    }
                                     if (metal_runtime.antfly_metal_decode_runtime_flush_active_frame(self.provider_impl.raw_decode_runtime) != 0) {
                                         return error.MetalFrameSyncFailed;
                                     }
@@ -30534,7 +30065,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             return error.UnsupportedTensorType;
         }
 
-        if (!disableRuntimeAttentionF32() and attn_bias == null and !has_attention_sink) device_attention: {
+        if (attn_bias == null and !has_attention_sink) device_attention: {
             var q_mt = try self.ownedDeviceMetalTensorFromCt(Q);
             defer self.retireTemporaryWorkspaceValue(&q_mt);
             const prefer_device_kv_suffix = attention.kv_storage != null;
@@ -30607,38 +30138,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                                         try metal_runtime.waitFrame(frame_runtime);
                                         if (framed_result) |tensor| return self.takeTensor(tensor);
                                     };
-                                    // When opted in, encode the KV owner's slot attention
-                                    // directly onto our active frame — no draft-frame
-                                    // flush and no KV-owner drain (the MTP draft pays
-                                    // ~2 syncs per donated layer on the fallback path).
-                                    if (metal_runtime.hasActiveFrame(self.provider_impl.raw_decode_runtime) and
-                                        donatedSlotAttentionOnFrameEnabled())
-                                    {
-                                        if (try metal_runtime.decoderRuntimeApplyPagedKvAttentionSlotOnFrame(
-                                            @as(*metal_runtime.RawMetalDecodeRuntime, @ptrCast(@alignCast(layer_runtime_ptr))),
-                                            self.provider_impl,
-                                            .{
-                                                .destination = destination,
-                                                .q = q_mt,
-                                                .slot = paged_layer.slot,
-                                                .format = paged_layer.format,
-                                                .block_token_offsets = block_offsets,
-                                                .page_size = @as(usize, @intCast(paged_layer.page_size_tokens)),
-                                                .kv_tokens = paged_layer.token_count,
-                                                .key_positions = paged_layer.key_positions,
-                                                .num_heads = num_heads,
-                                                .num_kv_heads = num_kv_heads,
-                                                .head_dim = head_dim,
-                                                .key_row_bytes = paged_layer.key_row_bytes,
-                                                .base_key_row_bytes = paged_layer.base_key_row_bytes,
-                                                .query_position_offset = query_position_offset,
-                                                .kv_position_offset = attention.kv_position_offset,
-                                                .sliding_window = attention.sliding_window,
-                                            },
-                                        )) |tensor| {
-                                            return self.takeTensor(tensor);
-                                        }
-                                    }
                                     // Q may still be pending in this backend's active
                                     // frame while the slot attention runs inline on the
                                     // KV owner's runtime — drain our frame first.
@@ -30688,24 +30187,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                     @intCast(num_kv_heads),
                     @intCast(head_dim),
                 );
-                if (dumpDecodeKvLayerTarget()) |target_layer| {
-                    if (target_layer == attention.layer_index) {
-                        var k_debug = try self.ownedMetalTensorFromCt(K);
-                        defer self.retireTemporaryWorkspaceValue(&k_debug);
-                        var v_debug = try self.ownedMetalTensorFromCt(V);
-                        defer self.retireTemporaryWorkspaceValue(&v_debug);
-                        try self.maybeDumpDecodeKvTensor("prefill-source-k", attention.layer_index, &k_debug, attention.query_sequence_len, h_kv);
-                        try self.maybeDumpDecodeKvTensor("prefill-source-v", attention.layer_index, &v_debug, attention.query_sequence_len, h_kv);
-                        if (device_written) {
-                            if (try gatherFullKvFromDeviceHook(attention, num_kv_heads, head_dim)) |gathered| {
-                                var gathered_mut = gathered;
-                                defer self.retireTemporaryWorkspaceValue(&gathered_mut);
-                                try self.maybeDumpDecodeKvTensor("prefill-device-k", attention.layer_index, &gathered_mut.k, attention.kv_sequence_len, h_kv);
-                                try self.maybeDumpDecodeKvTensor("prefill-device-v", attention.layer_index, &gathered_mut.v, attention.kv_sequence_len, h_kv);
-                            }
-                        }
-                    }
-                }
                 const shadow_device_prefill_for_rebuild = device_written and
                     attention.mode == .paged_prefill and
                     attention.kv_sequence_len == attention.query_sequence_len and
@@ -30899,26 +30380,24 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             var bias_mt: ?MetalTensor = null;
             defer if (bias_mt) |*tensor| tensor.deinit();
             if (attn_bias) |bias_tensor| bias_mt = try self.ownedMetalTensorFromCt(bias_tensor);
-            if (!disableRuntimeAttentionF32()) {
-                if (try metal_runtime.decoderRuntimeApplyAttentionF32(self.provider_impl, .{
-                    .destination = destination,
-                    .q = q_mt,
-                    .k = k_mt,
-                    .v = v_mt,
-                    .bias = bias_mt,
-                    .attn_or_mask = attention.attn_or_mask,
-                    .q_len = attention.query_sequence_len,
-                    .kv_len = attention.kv_sequence_len,
-                    .num_heads = num_heads,
-                    .num_kv_heads = num_kv_heads,
-                    .head_dim = head_dim,
-                    .query_position_offset = query_position_offset,
-                    .kv_position_offset = attention.kv_position_offset,
-                    .sliding_window = attention.sliding_window,
-                    .total_sequence_len = attention.total_sequence_len,
-                })) |tensor| {
-                    return self.takeTensor(tensor);
-                }
+            if (try metal_runtime.decoderRuntimeApplyAttentionF32(self.provider_impl, .{
+                .destination = destination,
+                .q = q_mt,
+                .k = k_mt,
+                .v = v_mt,
+                .bias = bias_mt,
+                .attn_or_mask = attention.attn_or_mask,
+                .q_len = attention.query_sequence_len,
+                .kv_len = attention.kv_sequence_len,
+                .num_heads = num_heads,
+                .num_kv_heads = num_kv_heads,
+                .head_dim = head_dim,
+                .query_position_offset = query_position_offset,
+                .kv_position_offset = attention.kv_position_offset,
+                .sliding_window = attention.sliding_window,
+                .total_sequence_len = attention.total_sequence_len,
+            })) |tensor| {
+                return self.takeTensor(tensor);
             }
             const output = try self.gqaAttentionHostFallback(
                 q_host,
@@ -31028,15 +30507,13 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 (try self.gatherFullKvFromBackendCache(attention, num_kv_heads, head_dim, true)) orelse
                     return error.KvBytesUnavailable;
             defer self.retireTemporaryWorkspaceValue(&gathered_full);
-            try self.maybeDumpDecodeKvTensor("k", attention.layer_index, &gathered_full.k, attention.kv_sequence_len, h_kv);
-            try self.maybeDumpDecodeKvTensor("v", attention.layer_index, &gathered_full.v, attention.kv_sequence_len, h_kv);
 
             var q_mt = try self.ownedMetalTensorFromCt(Q);
             defer self.retireTemporaryWorkspaceValue(&q_mt);
             var bias_mt: ?MetalTensor = null;
             defer if (bias_mt) |*tensor| tensor.deinit();
             if (attn_bias) |bias_tensor| bias_mt = try self.ownedMetalTensorFromCt(bias_tensor);
-            if (!disableRuntimeAttentionF32() and !has_attention_sink) {
+            if (!has_attention_sink) {
                 if (try metal_runtime.decoderRuntimeApplyAttentionF32(self.provider_impl, .{
                     .destination = destination,
                     .q = q_mt,
@@ -31424,30 +30901,26 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 };
             };
             defer self.retireTemporaryWorkspaceValue(&gathered_full);
-            try self.maybeDumpDecodeKvTensor("decode-k", attention.layer_index, &gathered_full.k, attention.kv_sequence_len, request.num_kv_heads * request.head_dim);
-            try self.maybeDumpDecodeKvTensor("decode-v", attention.layer_index, &gathered_full.v, attention.kv_sequence_len, request.num_kv_heads * request.head_dim);
 
             const query_position_offset = attention.total_sequence_len - attention.query_sequence_len;
             const attention_input_size = request.num_heads * request.head_dim;
             const attention_output = attention_output_blk: {
-                if (!disableRuntimeAttentionF32()) {
-                    if (try metal_runtime.decoderRuntimeApplyAttentionF32(self.provider_impl, .{
-                        .q = q_mt,
-                        .k = gathered_full.k,
-                        .v = gathered_full.v,
-                        .bias = @as(?metal_runtime.MetalTensor, null),
-                        .attn_or_mask = attention.attn_or_mask,
-                        .q_len = attention.query_sequence_len,
-                        .kv_len = attention.kv_sequence_len,
-                        .num_heads = request.num_heads,
-                        .num_kv_heads = request.num_kv_heads,
-                        .head_dim = request.head_dim,
-                        .query_position_offset = query_position_offset,
-                        .kv_position_offset = attention.kv_position_offset,
-                        .sliding_window = attention.sliding_window,
-                        .total_sequence_len = attention.total_sequence_len,
-                    })) |tensor| break :attention_output_blk tensor;
-                }
+                if (try metal_runtime.decoderRuntimeApplyAttentionF32(self.provider_impl, .{
+                    .q = q_mt,
+                    .k = gathered_full.k,
+                    .v = gathered_full.v,
+                    .bias = @as(?metal_runtime.MetalTensor, null),
+                    .attn_or_mask = attention.attn_or_mask,
+                    .q_len = attention.query_sequence_len,
+                    .kv_len = attention.kv_sequence_len,
+                    .num_heads = request.num_heads,
+                    .num_kv_heads = request.num_kv_heads,
+                    .head_dim = request.head_dim,
+                    .query_position_offset = query_position_offset,
+                    .kv_position_offset = attention.kv_position_offset,
+                    .sliding_window = attention.sliding_window,
+                    .total_sequence_len = attention.total_sequence_len,
+                })) |tensor| break :attention_output_blk tensor;
 
                 const q_host = try q_mt.toHostSlice();
                 const k_host = try gathered_full.k.toHostSlice();
@@ -31473,7 +30946,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 const out_shape = [_]i32{ @intCast(attention.query_sequence_len), @intCast(attention_input_size) };
                 break :attention_output_blk MetalTensor.owned(host_output, &out_shape);
             };
-            try self.maybeDumpDecodeStageTensor("attn-out", attention.layer_index, attention_output, attention_input_size);
 
             var current = attention_output;
             var current_live = true;
@@ -31503,7 +30975,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             };
             current.deinit();
             current = projected;
-            try self.maybeDumpDecodeStageTensor("attn-proj", attention.layer_index, current, request.hidden_size);
 
             if (request.post_linear_rms_norm_slot) |slot| {
                 const normed = (try metal_runtime.decoderRuntimeApplyRmsNorm(self.provider_impl, .{
@@ -31517,7 +30988,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 };
                 current.deinit();
                 current = normed;
-                try self.maybeDumpDecodeStageTensor("attn-post", attention.layer_index, current, request.hidden_size);
             }
 
             var result_tensor = (try metal_runtime.decoderRuntimeApplyAdd(self.provider_impl, .{
@@ -31529,7 +30999,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 return null;
             };
             errdefer self.retireTemporaryWorkspaceValue(&result_tensor);
-            try self.maybeDumpDecodeStageTensor("attn-residual", attention.layer_index, result_tensor, request.hidden_size);
             current.deinit();
             current_live = false;
             return self.ctFromOwnedMetalTensor(result_tensor);
@@ -31661,8 +31130,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer self.retireTemporaryWorkspaceValue(&k_mt);
         var v_mt = try self.ownedMetalTensorFromCt(request.v);
         defer self.retireTemporaryWorkspaceValue(&v_mt);
-        try self.maybeDumpDecodeKvTensor("prefill-k", attention.layer_index, &k_mt, attention.kv_sequence_len, row_width);
-        try self.maybeDumpDecodeKvTensor("prefill-v", attention.layer_index, &v_mt, attention.kv_sequence_len, row_width);
         const seeded = (try metal_runtime.updateGatheredSpan(
             self.provider_impl,
             .{
@@ -31790,10 +31257,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 attentionBlockSignature(attention),
             );
         }
-        var dump_k = k_mt;
-        var dump_v = v_mt;
-        try self.maybeDumpDecodeKvTensor("prefill-k", attention.layer_index, &dump_k, attention.kv_sequence_len, row_width);
-        try self.maybeDumpDecodeKvTensor("prefill-v", attention.layer_index, &dump_v, attention.kv_sequence_len, row_width);
         var cache_k = try k_mt.copiedView(0, k_mt.deviceByteLen(), k_mt.shape());
         defer self.retireTemporaryWorkspaceValue(&cache_k);
         var cache_v = try v_mt.copiedView(0, v_mt.deviceByteLen(), v_mt.shape());
@@ -31977,7 +31440,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             return null;
         };
         defer self.retireTemporaryWorkspaceValue(&q_rope_mt);
-        try self.maybeDumpDecodeStageTensor("prefill-q-rope", attention.layer_index, q_rope_mt, attention_input_size);
 
         var k_rope_mt: ?MetalTensor = null;
         defer if (k_rope_mt) |*tensor| tensor.deinit();
@@ -32003,7 +31465,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 );
                 return null;
             };
-            if (k_rope_mt) |k| try self.maybeDumpDecodeStageTensor("prefill-k-rope", attention.layer_index, k, kv_dim);
 
             if (request.global_head_dim != 0) {
                 v_for_attn_mt = (try self.applyPrefillValueNormDeviceMt(
@@ -32023,7 +31484,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             } else {
                 v_for_attn_mt = try v_projected.?.retainedCopy();
             }
-            if (v_for_attn_mt) |v| try self.maybeDumpDecodeStageTensor("prefill-v", attention.layer_index, v, kv_dim);
         }
         self.endActivePlannedComputeScope(setup_scope);
         setup_scope = false;
@@ -32151,12 +31611,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             }
             break :blk ple_mt;
         } else null;
-        if (ple_mt_for_block) |ple_mt| try self.maybeDumpDecodeStageTensor("prefill-ple-input", attention.layer_index, ple_mt, request.ple_hidden_size);
 
         if (attention.attn_or_mask == null and
             attention.kv_cache != null and
-            attention.kv_storage != null and
-            !disableActivePagedGatedBlockForAttention(attention))
+            attention.kv_storage != null)
         direct_frame_layer: {
             if (!attention.skip_kv_write) {
                 const kv = attention.kv_cache.?;
@@ -32350,11 +31808,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (setup) |*prefill_setup| {
             defer self.retireTemporaryWorkspaceValue(&prefill_setup);
             errdefer self.endActivePlannedComputeScopeIfAny();
-            try self.maybeDumpDecodeStageTensor("prefill-q-rope", attention.layer_index, prefill_setup.q, attention_input_size);
-            if (!attention.skip_kv_write) {
-                try self.maybeDumpDecodeStageTensor("prefill-k-rope", attention.layer_index, prefill_setup.k.?, kv_dim);
-                try self.maybeDumpDecodeStageTensor("prefill-v", attention.layer_index, prefill_setup.v.?, kv_dim);
-            }
+            if (!attention.skip_kv_write) {}
 
             var block_request = request.*;
             block_request.q = null;
@@ -32755,18 +32209,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (attention.skip_kv_write) return true;
         const kv = attention.kv_cache orelse return error.InvalidPagedKvState;
         const storage = attention.kv_storage orelse return false;
-        if (dumpDecodeKvLayerTarget()) |target_layer| {
-            if (target_layer == attention.layer_index) std.debug.print(
-                "metal-paged-kv-write-device: layer={d} mode={s} total={d} suffix={d} pos={d}\n",
-                .{
-                    attention.layer_index,
-                    @tagName(attention.mode),
-                    attention.kv_sequence_len,
-                    attention.query_sequence_len,
-                    attention.kv_position_offset,
-                },
-            );
-        }
         if (!k_tensor.isDevice() or !v_tensor.isDevice()) return false;
         const k_handle = k_tensor.deviceHandle() orelse return false;
         const v_handle = v_tensor.deviceHandle() orelse return false;
@@ -33075,7 +32517,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         attention_layer_index: usize,
         attn_out: MetalTensor,
         residual_mt: MetalTensor,
-        compare_tensor: ?*MetalTensor,
     ) !?MetalTensor {
         const current = self.densePrefillOutputCleanup();
         var prepared_outputs: ?metal_runtime.DensePrefillOutputs = if (request.attention.mode == .dense_causal and self.hasOwnedDensePrefillOutputs())
@@ -33115,7 +32556,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 return null;
             };
             attention_linear_input = attention_linear_input_owned.?;
-            try self.maybeDumpDecodeStageTensor("attn-pre", attention_layer_index, attention_linear_input, attention_input_size);
         }
         var attention_output_ct: ?CT = null;
         defer if (attention_output_ct) |ct| freeOp(self, ct);
@@ -33170,7 +32610,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 };
         }
         defer self.retireTemporaryWorkspaceValue(&projected);
-        if (canonical_attention_residual == null) try self.maybeDumpDecodeStageTensor("attn-proj", attention_layer_index, projected, request.hidden_size);
 
         var attn_post = MetalTensor.empty;
         defer self.retireTemporaryWorkspaceValue(&attn_post);
@@ -33199,7 +32638,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 }
             else
                 try projected.retainedCopy();
-            if (canonical_attention_residual == null) try self.maybeDumpDecodeStageTensor("attn-post", attention_layer_index, attn_post, request.hidden_size);
             self.activePlannedComputeBarrier(residual_scope or block_scope);
             attn_res = if (canonical_attention_residual) |tensor|
                 try tensor.retainedCopy()
@@ -33216,7 +32654,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                     );
                     return null;
                 };
-            try self.maybeDumpDecodeStageTensor("attn-residual", attention_layer_index, attn_res, request.hidden_size);
             self.activePlannedComputeBarrier(residual_scope or block_scope);
             if (request.attention.mode == .dense_causal)
                 ffn_region = metal_runtime.pushComputeRegion(self.provider_impl.raw_decode_runtime, .ffn);
@@ -33235,7 +32672,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 );
                 return null;
             };
-            try self.maybeDumpDecodeStageTensor("ffn-norm", attention_layer_index, ffn_normed, request.hidden_size);
         }
 
         if (try metal_runtime.tryDeviceQuantizedGatedFfnResidual(self.provider_impl, .{
@@ -33252,11 +32688,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .post_gate_rms_norm_slot = request.ffn_post_gate_rms_norm_slot,
             .post_down_rms_norm_slot = request.ffn_post_down_rms_norm_slot,
         }, ffn_normed, attn_res, &self.timing_stats)) |tensor| {
-            if (compare_tensor) |mono| {
-                var staged = tensor;
-                try compareMetalTensors("metal-quant-monolithic-vs-direct-ffn", attention_layer_index, request.hidden_size, mono, &staged);
-            }
-            try self.maybeDumpDecodeStageTensor("ffn-result", attention_layer_index, tensor, request.hidden_size);
             return tensor;
         }
 
@@ -33330,10 +32761,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         }
         defer self.retireTemporaryWorkspaceValue(&down_post);
         errdefer self.retireTemporaryWorkspaceValue(&staged_result);
-        if (compare_tensor) |mono| {
-            try compareMetalTensors("metal-quant-monolithic-vs-staged", attention_layer_index, request.hidden_size, mono, &staged_result);
-        }
-        try self.maybeDumpDecodeStageTensor("ffn-result", attention_layer_index, staged_result, request.hidden_size);
         return staged_result;
     }
 
@@ -33349,7 +32776,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     pub fn finishGatedLayerTailMt(
         self: *MetalCompute,
         request: *const ops.RunGatedDecoderBlockRequest,
-        layer_index: usize,
+        _: usize,
         block: MetalTensor,
         ple_mt_override: ?MetalTensor,
     ) !?MetalTensor {
@@ -33379,7 +32806,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 current.deinit();
                 return null;
             }
-            try self.maybeDumpDecodeStageTensor("ple-input", layer_index, ple, request.ple_hidden_size);
             const ple_result = (try metal_runtime.decoderRuntimeApplyPleResidualDevice(self.provider_impl, .{
                 .hidden = current,
                 .ple = ple,
@@ -33396,7 +32822,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             };
             current.deinit();
             current = ple_result;
-            try self.maybeDumpDecodeStageTensor("ple", layer_index, current, request.hidden_size);
         }
 
         if (request.output_scale_value) |scale| {
@@ -33444,65 +32869,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             current = scaled_mt;
         }
 
-        try self.maybeDumpDecodeStageTensor("output-scale", layer_index, current, request.hidden_size);
         return current;
-    }
-
-    fn comparePagedDirectBlockWithStagedMt(
-        self: *MetalCompute,
-        request: *const ops.RunGatedDecoderBlockRequest,
-        attention: ops.AttentionContext,
-        q_mt: MetalTensor,
-        residual_mt: MetalTensor,
-        ple_mt_override: ?MetalTensor,
-        paged_layer: anytype,
-        block_offsets: []const u32,
-        direct_output: MetalTensor,
-    ) !void {
-        if (!comparePagedDirectBlock(attention.layer_index)) return;
-        if (!pagedSlotAttentionSupported(paged_layer)) return;
-
-        const query_position_offset = attention.total_sequence_len - attention.query_sequence_len;
-        var direct = try direct_output.retainedCopy();
-        defer self.retireTemporaryWorkspaceValue(&direct);
-
-        var attn_out = (try metal_runtime.decoderRuntimeApplyPagedKvAttentionSlot(self.provider_impl, .{
-            .q = q_mt,
-            .slot = paged_layer.slot,
-            .format = paged_layer.format,
-            .block_token_offsets = block_offsets,
-            .page_size = @as(usize, @intCast(paged_layer.page_size_tokens)),
-            .kv_tokens = attention.kv_sequence_len,
-            .key_positions = null,
-            .num_heads = request.num_heads,
-            .num_kv_heads = request.num_kv_heads,
-            .head_dim = request.head_dim,
-            .key_row_bytes = paged_layer.key_row_bytes,
-            .base_key_row_bytes = paged_layer.base_key_row_bytes,
-            .query_position = attention.total_sequence_len - 1,
-            .query_position_offset = query_position_offset,
-            .kv_position_offset = attention.kv_position_offset,
-            .sliding_window = attention.sliding_window,
-        })) orelse return;
-        defer self.retireTemporaryWorkspaceValue(&attn_out);
-
-        const block = (try self.finishGatedDecoderBlockFromAttentionOutputMt(
-            request,
-            attention.layer_index,
-            attn_out,
-            residual_mt,
-            null,
-        )) orelse return;
-        const staged = (try self.finishGatedLayerTailMt(
-            request,
-            attention.layer_index,
-            block,
-            ple_mt_override,
-        )) orelse return;
-        var staged_mut = staged;
-        defer self.retireTemporaryWorkspaceValue(&staged_mut);
-
-        try compareMetalTensors("metal-paged-direct-vs-staged", attention.layer_index, request.hidden_size, &direct, &staged_mut);
     }
 
     fn runGatedDecoderBlockF32KvDeviceMt(
@@ -33518,15 +32885,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         kv_suffix_device_written: ?*bool,
     ) !?GatedDeviceBlockResult {
         const attention = request.attention;
-        if (disableRuntimeAttentionF32()) return null;
         if (!q_mt.isDevice() or !residual_mt.isDevice()) return null;
 
         const query_position_offset = attention.total_sequence_len - attention.query_sequence_len;
         if (attention.attn_or_mask == null and attention.kv_cache != null and attention.kv_storage != null) paged_attention: {
             const trace_quant = traceQuantBlockRequested();
-            const use_active_paged_block = metal_runtime.hasActiveFrame(self.provider_impl.raw_decode_runtime) and
-                !disableActivePagedGatedBlockForAttention(attention) and
-                (attention.mode == .paged_prefill or enableActiveCompressedQuantBlock());
+            const use_active_paged_block = metal_runtime.hasActiveFrame(self.provider_impl.raw_decode_runtime);
             const direct_paged_request = .{
                 .layer_index = attention.layer_index,
                 .num_heads = request.num_heads,
@@ -33650,16 +33014,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                         &self.timing_stats,
                     )) {
                         try commitPagedKvLayerDeviceWrite(attention);
-                        try self.comparePagedDirectBlockWithStagedMt(
-                            request,
-                            attention,
-                            q_mt,
-                            residual_mt,
-                            ple_mt_override,
-                            paged_layer,
-                            block_offsets,
-                            out,
-                        );
                         if (!attention.skip_kv_write) {
                             if (kv_suffix_device_written) |written| written.* = true;
                         }
@@ -33716,16 +33070,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                     &self.timing_stats,
                 )) |tensor| {
                     try commitPagedKvLayerDeviceWrite(attention);
-                    try self.comparePagedDirectBlockWithStagedMt(
-                        request,
-                        attention,
-                        q_mt,
-                        residual_mt,
-                        ple_mt_override,
-                        paged_layer,
-                        block_offsets,
-                        tensor,
-                    );
                     if (!attention.skip_kv_write) {
                         if (kv_suffix_device_written) |written| written.* = true;
                     }
@@ -33809,16 +33153,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 break :paged_attention;
             };
             const block_offsets = block_offsets_result.values();
-            if (dumpDecodeKvLayerTarget()) |target_layer| {
-                if (target_layer == attention.layer_index) {
-                    if (try gatherFullKvFromDeviceHook(attention, request.num_kv_heads, request.head_dim)) |gathered| {
-                        var gathered_full = gathered;
-                        defer self.retireTemporaryWorkspaceValue(&gathered_full);
-                        try self.maybeDumpDecodeKvTensor("paged-k", attention.layer_index, &gathered_full.k, attention.kv_sequence_len, request.num_kv_heads * request.head_dim);
-                        try self.maybeDumpDecodeKvTensor("paged-v", attention.layer_index, &gathered_full.v, attention.kv_sequence_len, request.num_kv_heads * request.head_dim);
-                    }
-                }
-            }
             if (metal_runtime.hasActiveFrame(self.provider_impl.raw_decode_runtime)) {
                 try q_mt.retainForActiveFrame();
                 try residual_mt.retainForActiveFrame();
@@ -33849,42 +33183,11 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                     break :paged_attention;
                 };
                 defer self.retireTemporaryWorkspaceValue(&attn_out);
-                try self.maybeDumpDecodeStageTensor("attn-out", attention.layer_index, attn_out, request.num_heads * request.head_dim);
-                if (getenvBool("ANTFLY_METAL_COMPARE_PAGED_SLOT_DENSE")) {
-                    const should_compare = if (dumpDecodeKvLayerTarget()) |target_layer| target_layer == attention.layer_index else true;
-                    if (should_compare) {
-                        if (try gatherFullKvFromDeviceHook(attention, request.num_kv_heads, request.head_dim)) |gathered| {
-                            var gathered_full = gathered;
-                            defer self.retireTemporaryWorkspaceValue(&gathered_full);
-                            if (try metal_runtime.decoderRuntimeApplyAttentionF32(self.provider_impl, .{
-                                .q = q_mt,
-                                .k = gathered_full.k,
-                                .v = gathered_full.v,
-                                .bias = @as(?metal_runtime.MetalTensor, null),
-                                .attn_or_mask = attention.attn_or_mask,
-                                .q_len = attention.query_sequence_len,
-                                .kv_len = attention.kv_sequence_len,
-                                .num_heads = request.num_heads,
-                                .num_kv_heads = request.num_kv_heads,
-                                .head_dim = request.head_dim,
-                                .query_position_offset = query_position_offset,
-                                .kv_position_offset = attention.kv_position_offset,
-                                .sliding_window = attention.sliding_window,
-                                .total_sequence_len = attention.total_sequence_len,
-                            })) |dense_attn| {
-                                var dense_attn_mut = dense_attn;
-                                defer self.retireTemporaryWorkspaceValue(&dense_attn_mut);
-                                try compareMetalTensors("metal-paged-slot-vs-gathered-attn", attention.layer_index, request.num_heads * request.head_dim, &dense_attn_mut, &attn_out);
-                            }
-                        }
-                    }
-                }
                 if (try self.finishGatedDecoderBlockFromAttentionOutputMt(
                     request,
                     attention.layer_index,
                     attn_out,
                     residual_mt,
-                    null,
                 )) |tensor| return .{
                     .tensor = tensor,
                     .includes_layer_tail = false,
@@ -34030,10 +33333,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const planned_contract_active = request.planned_layer_contract.ops.len != 0 or
             request.planned_layer_contract.command_ops.len != 0;
         const allow_gathered_direct_block = attention.query_sequence_len == 1;
-        const compare_monolithic = allow_gathered_direct_block and !active_frame and !planned_contract_active and compareMonolithicQuantBlock();
-        var monolithic_compare: ?MetalTensor = null;
-        defer if (monolithic_compare) |*tensor| tensor.deinit();
-        if (allow_gathered_direct_block and !compare_monolithic) if (output_mt) |out| {
+        if (allow_gathered_direct_block) if (output_mt) |out| {
             if (try metal_runtime.runAttentionF32GatedDecoderBlockDeviceInto(
                 self.provider_impl,
                 block_request,
@@ -34053,27 +33353,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         };
         if (allow_gathered_direct_block) {
             if (try metal_runtime.runAttentionF32GatedDecoderBlockDevice(self.provider_impl, block_request, q_mt, gathered_k, gathered_v, residual_mt, &self.timing_stats)) |tensor| {
-                if (compare_monolithic) {
-                    monolithic_compare = tensor;
-                } else {
-                    return .{
-                        .tensor = tensor,
-                        .includes_layer_tail = true,
-                    };
-                }
-            } else if (!compare_monolithic) {
-                return null;
+                return .{
+                    .tensor = tensor,
+                    .includes_layer_tail = true,
+                };
             }
-        }
-        if (compare_monolithic and monolithic_compare == null) {
-            std.debug.print(
-                "metal-quant-monolithic-vs-staged layer={d} monolithic_unavailable mode={s} q_len={d}\n",
-                .{ attention.layer_index, @tagName(attention.mode), attention.query_sequence_len },
-            );
-        }
-
-        if (compare_monolithic) {
-            try metal_runtime.flushActiveFrame(self.provider_impl.raw_decode_runtime);
+            return null;
         }
 
         if (!active_frame or planned_contract_active) return null;
@@ -34100,7 +33385,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .total_sequence_len = attention.total_sequence_len,
         })) orelse return null;
         defer self.retireTemporaryWorkspaceValue(&attn_out);
-        try self.maybeDumpDecodeStageTensor("attn-out", attention.layer_index, attn_out, request.num_heads * request.head_dim);
 
         const attention_input_size = request.num_heads * request.head_dim;
         var attention_linear_input = attn_out;
@@ -34163,10 +33447,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .post_gate_rms_norm_slot = request.ffn_post_gate_rms_norm_slot,
             .post_down_rms_norm_slot = request.ffn_post_down_rms_norm_slot,
         }, ffn_normed, attn_res, &self.timing_stats)) |tensor| {
-            if (monolithic_compare) |*mono| {
-                var staged = tensor;
-                try compareMetalTensors("metal-quant-monolithic-vs-direct-ffn", attention.layer_index, request.hidden_size, mono, &staged);
-            }
             return .{
                 .tensor = tensor,
                 .includes_layer_tail = false,
@@ -34208,9 +33488,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .dim = request.hidden_size,
         }, &self.timing_stats)) orelse return null;
         errdefer self.retireTemporaryWorkspaceValue(&staged_result);
-        if (monolithic_compare) |*mono| {
-            try compareMetalTensors("metal-quant-monolithic-vs-staged", attention.layer_index, request.hidden_size, mono, &staged_result);
-        }
         return .{
             .tensor = staged_result,
             .includes_layer_tail = false,
@@ -34455,7 +33732,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             request.attention.layer_index,
             attention_output_mt,
             residual_mt,
-            null,
         )) orelse {
             if (trace) std.debug.print("prefill-trace: dense-qwen3-block-null layer={d} reason=finish-block\n", .{request.attention.layer_index});
             return null;
@@ -34526,16 +33802,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             return self.takeTensor(tensor);
         }
         const format_opt = directAttentionSpanFormat(&source.kv_storage, request.num_kv_heads, request.head_dim);
-        if (frame_active and format_opt != null and !enableActiveCompressedQuantBlock()) {
-            self.timing_stats.f32_kv_gated_block_calls += 1;
-            self.timing_stats.compressed_block_active_frame_f32_reroutes += 1;
-            const tensor = (try self.runGatedDecoderBlockF32KvDevice(request, source)) orelse {
-                self.timing_stats.f32_kv_gated_block_nulls += 1;
-                return null;
-            };
-            self.timing_stats.f32_kv_gated_block_successes += 1;
-            return self.takeTensor(tensor);
-        }
         const format = format_opt orelse {
             self.timing_stats.f32_kv_gated_block_calls += 1;
             const tensor = (try self.runGatedDecoderBlockF32KvDevice(request, source)) orelse {
@@ -35430,80 +34696,78 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const a_buf = toBuf(a);
         const b_buf = toBuf(b);
         if (bufHasAnyQuantizedStorage(a_buf) or bufHasAnyQuantizedStorage(b_buf)) return error.UnsupportedTensorType;
-        if (!disableRuntimeElementwise()) {
-            const a_len = bufElemCount(a_buf);
-            const b_len = bufElemCount(b_buf);
-            if (try self.tryAnyDeviceEqualSizeBinaryRuntimeOp(a, b, a_len, b_len, .add)) |device_result| return device_result;
-            if (try self.tryDevicePrimaryConsumeRuntimeOp(a, b, a_len, b_len, .add)) |device_result| return device_result;
-            if (try self.tryDevicePrimaryConsumeRuntimeOp(b, a, b_len, a_len, .add)) |device_result| return device_result;
-            if (try self.tryDeviceRowBroadcastAdd(b, a_buf, b_buf)) |device_result| return device_result;
-            if (try self.tryDeviceRowBroadcastAdd(a, b_buf, a_buf)) |device_result| return device_result;
-            if (a_buf.metal_tensor) |*a_metal| {
-                if (b_buf.metal_tensor) |*b_metal| {
-                    if (a_metal.isDevice() and b_metal.isDevice() and a_metal.elemCount() == b_metal.elemCount() and
-                        !hasHostView(a_buf) and !hasHostView(b_buf))
-                    {
-                        var lhs = try a_metal.retainedCopy();
-                        defer self.retireTemporaryWorkspaceValue(&lhs);
-                        var rhs = try b_metal.retainedCopy();
-                        defer self.retireTemporaryWorkspaceValue(&rhs);
-                        if (try metal_runtime.decoderRuntimeApplyAdd(self.provider_impl, .{
-                            .lhs = lhs,
-                            .rhs = rhs,
-                            .dim = lhs.elemCount(),
-                        }, &self.timing_stats)) |tensor| {
-                            return self.takeTensor(tensor);
-                        }
-                    }
-                }
-                if (a_metal.isDevice() and bufElemCount(b_buf) == 1 and !hasHostView(a_buf)) {
-                    if (tryDirectDenseHostValue(b_buf, 0)) |scalar| {
-                        var lhs = try a_metal.retainedCopy();
-                        defer self.retireTemporaryWorkspaceValue(&lhs);
-                        var rhs = (try self.deviceScalarTensorLike(a_metal, scalar)) orelse return error.UnsupportedTensorType;
-                        defer self.retireTemporaryWorkspaceValue(&rhs);
-                        if (try metal_runtime.decoderRuntimeApplyAdd(self.provider_impl, .{
-                            .lhs = lhs,
-                            .rhs = rhs,
-                            .dim = lhs.elemCount(),
-                        }, &self.timing_stats)) |tensor| {
-                            return self.takeTensor(tensor);
-                        }
-                    }
-                }
-            }
+        const a_len = bufElemCount(a_buf);
+        const b_len = bufElemCount(b_buf);
+        if (try self.tryAnyDeviceEqualSizeBinaryRuntimeOp(a, b, a_len, b_len, .add)) |device_result| return device_result;
+        if (try self.tryDevicePrimaryConsumeRuntimeOp(a, b, a_len, b_len, .add)) |device_result| return device_result;
+        if (try self.tryDevicePrimaryConsumeRuntimeOp(b, a, b_len, a_len, .add)) |device_result| return device_result;
+        if (try self.tryDeviceRowBroadcastAdd(b, a_buf, b_buf)) |device_result| return device_result;
+        if (try self.tryDeviceRowBroadcastAdd(a, b_buf, a_buf)) |device_result| return device_result;
+        if (a_buf.metal_tensor) |*a_metal| {
             if (b_buf.metal_tensor) |*b_metal| {
-                if (b_metal.isDevice() and bufElemCount(a_buf) == 1) {
-                    if (tryDirectDenseHostValue(a_buf, 0)) |scalar| {
-                        var lhs = (try self.deviceScalarTensorLike(b_metal, scalar)) orelse return error.UnsupportedTensorType;
-                        defer self.retireTemporaryWorkspaceValue(&lhs);
-                        var rhs = try b_metal.retainedCopy();
-                        defer self.retireTemporaryWorkspaceValue(&rhs);
-                        if (try metal_runtime.decoderRuntimeApplyAdd(self.provider_impl, .{
-                            .lhs = lhs,
-                            .rhs = rhs,
-                            .dim = rhs.elemCount(),
-                        }, &self.timing_stats)) |tensor| {
-                            return self.takeTensor(tensor);
-                        }
+                if (a_metal.isDevice() and b_metal.isDevice() and a_metal.elemCount() == b_metal.elemCount() and
+                    !hasHostView(a_buf) and !hasHostView(b_buf))
+                {
+                    var lhs = try a_metal.retainedCopy();
+                    defer self.retireTemporaryWorkspaceValue(&lhs);
+                    var rhs = try b_metal.retainedCopy();
+                    defer self.retireTemporaryWorkspaceValue(&rhs);
+                    if (try metal_runtime.decoderRuntimeApplyAdd(self.provider_impl, .{
+                        .lhs = lhs,
+                        .rhs = rhs,
+                        .dim = lhs.elemCount(),
+                    }, &self.timing_stats)) |tensor| {
+                        return self.takeTensor(tensor);
                     }
                 }
             }
-            if (a_buf.logical_shape) |shape_i64| {
-                if (shape_i64.len == 2) {
-                    if (b_buf.logical_shape) |b_shape_i64| {
-                        if (b_shape_i64.len == 2 and
-                            shape_i64[0] == b_shape_i64[0] and
-                            shape_i64[1] == b_shape_i64[1] and
-                            shape_i64[1] > 0)
-                        {
-                            const maybe_runtime = try decoderRuntimeApplyAddOp(ctx, &.{
-                                .lhs = a,
-                                .rhs = b,
-                                .dim = @intCast(shape_i64[1]),
-                            });
-                            if (maybe_runtime) |runtime_tensor| return runtime_tensor;
-                        }
+            if (a_metal.isDevice() and bufElemCount(b_buf) == 1 and !hasHostView(a_buf)) {
+                if (tryDirectDenseHostValue(b_buf, 0)) |scalar| {
+                    var lhs = try a_metal.retainedCopy();
+                    defer self.retireTemporaryWorkspaceValue(&lhs);
+                    var rhs = (try self.deviceScalarTensorLike(a_metal, scalar)) orelse return error.UnsupportedTensorType;
+                    defer self.retireTemporaryWorkspaceValue(&rhs);
+                    if (try metal_runtime.decoderRuntimeApplyAdd(self.provider_impl, .{
+                        .lhs = lhs,
+                        .rhs = rhs,
+                        .dim = lhs.elemCount(),
+                    }, &self.timing_stats)) |tensor| {
+                        return self.takeTensor(tensor);
+                    }
+                }
+            }
+        }
+        if (b_buf.metal_tensor) |*b_metal| {
+            if (b_metal.isDevice() and bufElemCount(a_buf) == 1) {
+                if (tryDirectDenseHostValue(a_buf, 0)) |scalar| {
+                    var lhs = (try self.deviceScalarTensorLike(b_metal, scalar)) orelse return error.UnsupportedTensorType;
+                    defer self.retireTemporaryWorkspaceValue(&lhs);
+                    var rhs = try b_metal.retainedCopy();
+                    defer self.retireTemporaryWorkspaceValue(&rhs);
+                    if (try metal_runtime.decoderRuntimeApplyAdd(self.provider_impl, .{
+                        .lhs = lhs,
+                        .rhs = rhs,
+                        .dim = rhs.elemCount(),
+                    }, &self.timing_stats)) |tensor| {
+                        return self.takeTensor(tensor);
+                    }
+                }
+            }
+        }
+        if (a_buf.logical_shape) |shape_i64| {
+            if (shape_i64.len == 2) {
+                if (b_buf.logical_shape) |b_shape_i64| {
+                    if (b_shape_i64.len == 2 and
+                        shape_i64[0] == b_shape_i64[0] and
+                        shape_i64[1] == b_shape_i64[1] and
+                        shape_i64[1] > 0)
+                    {
+                        const maybe_runtime = try decoderRuntimeApplyAddOp(ctx, &.{
+                            .lhs = a,
+                            .rhs = b,
+                            .dim = @intCast(shape_i64[1]),
+                        });
+                        if (maybe_runtime) |runtime_tensor| return runtime_tensor;
                     }
                 }
             }
@@ -35564,79 +34828,77 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             defer if (materialized_b) |value| freeTemporaryWorkspaceCtOp(self, value);
             return multiplyOp(ctx, materialized_a orelse a, materialized_b orelse b);
         }
-        if (!disableRuntimeElementwise()) {
-            const a_len = bufElemCount(a_buf);
-            const b_len = bufElemCount(b_buf);
-            if (getenvBool("ANTFLY_DUAL_READ_MUL") and @max(a_len, b_len) == dualReadMulNumel()) {
-                self.dualReadMulOperand("multiplyOp", "a", a);
-                self.dualReadMulOperand("multiplyOp", "b", b);
+        const a_len = bufElemCount(a_buf);
+        const b_len = bufElemCount(b_buf);
+        if (getenvBool("ANTFLY_DUAL_READ_MUL") and @max(a_len, b_len) == dualReadMulNumel()) {
+            self.dualReadMulOperand("multiplyOp", "a", a);
+            self.dualReadMulOperand("multiplyOp", "b", b);
+        }
+        if (try self.tryLazyDeviceMultiply(a, b, a_len, b_len)) |lazy_result| return lazy_result;
+        if (try self.tryDevicePrimaryConsumeRuntimeOp(a, b, a_len, b_len, .multiply)) |device_result| return device_result;
+        if (try self.tryDevicePrimaryConsumeRuntimeOp(b, a, b_len, a_len, .multiply)) |device_result| return device_result;
+        if (try self.tryAnyDeviceEqualSizeBinaryRuntimeOp(a, b, a_len, b_len, .multiply)) |device_result| return device_result;
+        if (a_buf.metal_tensor) |*a_metal| {
+            if (b_buf.metal_tensor) |*b_metal| {
+                if (a_metal.isDevice() and b_metal.isDevice() and a_metal.elemCount() == b_metal.elemCount() and
+                    !hasHostView(a_buf) and !hasHostView(b_buf))
+                {
+                    var lhs = try a_metal.retainedCopy();
+                    defer self.retireTemporaryWorkspaceValue(&lhs);
+                    var rhs = try b_metal.retainedCopy();
+                    defer self.retireTemporaryWorkspaceValue(&rhs);
+                    if (try metal_runtime.decoderRuntimeApplyMultiply(
+                        self.provider_impl,
+                        lhs,
+                        rhs,
+                        lhs.elemCount(),
+                    )) |tensor| {
+                        return self.takeTensor(tensor);
+                    }
+                }
             }
-            if (try self.tryLazyDeviceMultiply(a, b, a_len, b_len)) |lazy_result| return lazy_result;
-            if (try self.tryDevicePrimaryConsumeRuntimeOp(a, b, a_len, b_len, .multiply)) |device_result| return device_result;
-            if (try self.tryDevicePrimaryConsumeRuntimeOp(b, a, b_len, a_len, .multiply)) |device_result| return device_result;
-            if (try self.tryAnyDeviceEqualSizeBinaryRuntimeOp(a, b, a_len, b_len, .multiply)) |device_result| return device_result;
-            if (a_buf.metal_tensor) |*a_metal| {
-                if (b_buf.metal_tensor) |*b_metal| {
-                    if (a_metal.isDevice() and b_metal.isDevice() and a_metal.elemCount() == b_metal.elemCount() and
-                        !hasHostView(a_buf) and !hasHostView(b_buf))
+        }
+        if (a_buf.metal_tensor) |*a_metal| {
+            if (a_metal.isDevice() and bufElemCount(b_buf) == 1 and !hasHostView(a_buf)) {
+                if (tryDirectDenseHostValue(b_buf, 0)) |scale| {
+                    var input_mt = try a_metal.retainedCopy();
+                    defer self.retireTemporaryWorkspaceValue(&input_mt);
+                    if (try metal_runtime.decoderRuntimeApplyScale(self.provider_impl, input_mt, scale)) |tensor| {
+                        return self.takeTensor(tensor);
+                    }
+                }
+            }
+        }
+        if (b_buf.metal_tensor) |*b_metal| {
+            if (b_metal.isDevice() and bufElemCount(a_buf) == 1 and !hasHostView(b_buf)) {
+                if (tryDirectDenseHostValue(a_buf, 0)) |scale| {
+                    var input_mt = try b_metal.retainedCopy();
+                    defer self.retireTemporaryWorkspaceValue(&input_mt);
+                    if (try metal_runtime.decoderRuntimeApplyScale(self.provider_impl, input_mt, scale)) |tensor| {
+                        return self.takeTensor(tensor);
+                    }
+                }
+            }
+        }
+        if (a_buf.logical_shape) |shape_i64| {
+            if (shape_i64.len == 2) {
+                if (b_buf.logical_shape) |b_shape_i64| {
+                    if (b_shape_i64.len == 2 and
+                        shape_i64[0] == b_shape_i64[0] and
+                        shape_i64[1] == b_shape_i64[1] and
+                        shape_i64[1] > 0)
                     {
-                        var lhs = try a_metal.retainedCopy();
+                        var lhs = try self.ownedMetalTensorFromCt(a);
                         defer self.retireTemporaryWorkspaceValue(&lhs);
-                        var rhs = try b_metal.retainedCopy();
+                        var rhs = try self.ownedMetalTensorFromCt(b);
                         defer self.retireTemporaryWorkspaceValue(&rhs);
                         if (try metal_runtime.decoderRuntimeApplyMultiply(
                             self.provider_impl,
                             lhs,
                             rhs,
-                            lhs.elemCount(),
+                            @intCast(shape_i64[1]),
                         )) |tensor| {
                             return self.takeTensor(tensor);
-                        }
-                    }
-                }
-            }
-            if (a_buf.metal_tensor) |*a_metal| {
-                if (a_metal.isDevice() and bufElemCount(b_buf) == 1 and !hasHostView(a_buf)) {
-                    if (tryDirectDenseHostValue(b_buf, 0)) |scale| {
-                        var input_mt = try a_metal.retainedCopy();
-                        defer self.retireTemporaryWorkspaceValue(&input_mt);
-                        if (try metal_runtime.decoderRuntimeApplyScale(self.provider_impl, input_mt, scale)) |tensor| {
-                            return self.takeTensor(tensor);
-                        }
-                    }
-                }
-            }
-            if (b_buf.metal_tensor) |*b_metal| {
-                if (b_metal.isDevice() and bufElemCount(a_buf) == 1 and !hasHostView(b_buf)) {
-                    if (tryDirectDenseHostValue(a_buf, 0)) |scale| {
-                        var input_mt = try b_metal.retainedCopy();
-                        defer self.retireTemporaryWorkspaceValue(&input_mt);
-                        if (try metal_runtime.decoderRuntimeApplyScale(self.provider_impl, input_mt, scale)) |tensor| {
-                            return self.takeTensor(tensor);
-                        }
-                    }
-                }
-            }
-            if (a_buf.logical_shape) |shape_i64| {
-                if (shape_i64.len == 2) {
-                    if (b_buf.logical_shape) |b_shape_i64| {
-                        if (b_shape_i64.len == 2 and
-                            shape_i64[0] == b_shape_i64[0] and
-                            shape_i64[1] == b_shape_i64[1] and
-                            shape_i64[1] > 0)
-                        {
-                            var lhs = try self.ownedMetalTensorFromCt(a);
-                            defer self.retireTemporaryWorkspaceValue(&lhs);
-                            var rhs = try self.ownedMetalTensorFromCt(b);
-                            defer self.retireTemporaryWorkspaceValue(&rhs);
-                            if (try metal_runtime.decoderRuntimeApplyMultiply(
-                                self.provider_impl,
-                                lhs,
-                                rhs,
-                                @intCast(shape_i64[1]),
-                            )) |tensor| {
-                                return self.takeTensor(tensor);
-                            }
                         }
                     }
                 }
@@ -36145,7 +35407,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             // Metal slots already own their device data, and do not need a
             // fresh full-weight host copy on every request. Generic/training
             // stores retain the existing narrow embedding policy.
-            const borrowed_embedding = enableNomicBorrowedF32EmbeddingWeights() and isNomicEmbeddingWeight(name);
+            const borrowed_embedding = isNomicEmbeddingWeight(name);
             if (self.data.f32_weight_borrow == .immutable_model_values or try self.data.currentMappedF32Borrow(entry) or borrowed_embedding) {
                 if (entry.host_loaded) |*loaded| {
                     if (loaded.tensor.dtype == .f32) {
@@ -36161,25 +35423,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                             return borrowed;
                         }
                     }
-                }
-            }
-
-            if (!self.shared_bf16_matrices and preferHostLoadedWeightsDebug()) {
-                if (entry.host_loaded) |*loaded| {
-                    const cached = blk: {
-                        const host = try convertTensorToOwnedF32(self.allocator, &loaded.tensor);
-                        errdefer self.allocator.free(host);
-                        const shape = try self.logicalShapeFromTensor(&loaded.tensor);
-                        errdefer self.allocator.free(shape);
-                        const runtime_storage = if (entry.quantized_storage) |*storage| storage else null;
-                        const native_dense = try self.nativeDenseLinearBytesForRuntime(full_name, &loaded.tensor);
-                        errdefer if (native_dense) |native_info| {
-                            if (native_info.owned) self.allocator.free(native_info.bytes);
-                        };
-                        const native_dense_dtype = if (native_dense) |native_info| native_info.dtype else null;
-                        break :blk try self.getOrInsertCachedDenseWeight(full_name, host, shape, entry, runtime_storage, native_dense, native_dense_dtype);
-                    };
-                    return self.cachedDenseWeightBuf(cached);
                 }
             }
 
@@ -36364,7 +35607,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             const shape = weight_buf.logical_shape orelse return error.InvalidTensorShape;
             if (shape.len != 2 or @as(usize, @intCast(shape[1])) != dim) return error.InvalidTensorShape;
             const rows: usize = @intCast(shape[0]);
-            if (!disableRuntimeEmbeddingLookup() and weight_buf.native_dense_dtype.? == .bf16) {
+            if (weight_buf.native_dense_dtype.? == .bf16) {
                 if (try self.modelNative16Embedding(
                     true,
                     weight_buf,
@@ -36949,7 +36192,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         self: *MetalCompute,
         request: *const ops.DecoderRuntimeDecodeRequest,
         layer: *const ops.DecoderRuntimeLayerSpec,
-        layer_index: usize,
+        _: usize,
         q: CT,
         k: CT,
         v: CT,
@@ -36970,8 +36213,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .hidden_size = request.hidden_size,
             .eps = request.norm_eps,
         })) orelse return null;
-        self.debugDecodeFiniteCt("split-attn", layer_index, attn_res);
-        try self.maybeDumpDecodeStageCt("attn-residual", layer_index, attn_res, request.hidden_size);
         errdefer freeOp(ctx, attn_res);
 
         const ffn_normed = (try decoderRuntimeApplyRmsNormOp(ctx, &.{
@@ -36983,8 +36224,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             freeOp(ctx, attn_res);
             return null;
         };
-        self.debugDecodeFiniteCt("split-ffn-norm", layer_index, ffn_normed);
-        try self.maybeDumpDecodeStageCt("ffn-norm", layer_index, ffn_normed, request.hidden_size);
         defer freeOp(ctx, ffn_normed);
 
         var ffn_normed_mt = try self.ownedDeviceMetalTensorFromCt(ffn_normed);
@@ -37004,8 +36243,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .post_down_rms_norm_slot = @as(?usize, layer.ffn_post_norm_slot),
         }, ffn_normed_mt, attn_res_mt, &self.timing_stats)) |tensor| {
             const result = try self.ctFromOwnedMetalTensor(tensor);
-            self.debugDecodeFiniteCt("split-gated-ffn-device", layer_index, result);
-            try self.maybeDumpDecodeStageCt("ffn-residual", layer_index, result, request.hidden_size);
             freeOp(ctx, attn_res);
             return result;
         }
@@ -37020,8 +36257,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             freeOp(ctx, attn_res);
             return null;
         };
-        self.debugDecodeFiniteCt("split-gate", layer_index, gate_up.first);
-        self.debugDecodeFiniteCt("split-up", layer_index, gate_up.second);
         defer freeOp(ctx, gate_up.first);
         defer freeOp(ctx, gate_up.second);
         const activated = (try decoderRuntimeApplyActivationOp(ctx, &.{
@@ -37032,10 +36267,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             freeOp(ctx, attn_res);
             return null;
         };
-        self.debugDecodeFiniteCt("split-activated", layer_index, activated);
         defer freeOp(ctx, activated);
         const gated = try multiplyOp(ctx, activated, gate_up.second);
-        self.debugDecodeFiniteCt("split-gated", layer_index, gated);
         defer freeOp(ctx, gated);
         const down = (try decoderRuntimeApplyLinearOp(ctx, &.{
             .slot = layer.down_ffn_linear_slot,
@@ -37046,7 +36279,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             freeOp(ctx, attn_res);
             return null;
         };
-        self.debugDecodeFiniteCt("split-down", layer_index, down);
         defer freeOp(ctx, down);
         const down_post = (try decoderRuntimeApplyRmsNormOp(ctx, &.{
             .slot = layer.ffn_post_norm_slot,
@@ -37057,10 +36289,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             freeOp(ctx, attn_res);
             return null;
         };
-        self.debugDecodeFiniteCt("split-down-post", layer_index, down_post);
         defer freeOp(ctx, down_post);
         const result = try addOp(ctx, down_post, attn_res);
-        self.debugDecodeFiniteCt("split-result", layer_index, result);
         freeOp(ctx, attn_res);
         return result;
     }
@@ -37635,9 +36865,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             }
             self.timing_stats.active_decode_qkv_ops += 1;
         }
-        try self.maybeDumpDecodeStageTensor("q-projected", layer_index, q_projected, attention_input_size);
-        if (k_projected) |k| try self.maybeDumpDecodeStageTensor("k-projected", layer_index, k, kv_dim);
-        if (v_projected) |v| try self.maybeDumpDecodeStageTensor("v-projected", layer_index, v, kv_dim);
 
         const q_norm_slot = layer.q_head_norm_slot orelse return null;
         const query_value_scale: f32 = @sqrt(@as(f32, @floatFromInt(head_dim)));
@@ -37860,9 +37087,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 }
             }
         }
-        try self.maybeDumpDecodeStageTensor("q-rope", layer_index, q_for_block, attention_input_size);
-        if (k_for_block) |k| try self.maybeDumpDecodeStageTensor("k-rope", layer_index, k, kv_dim);
-        if (v_for_block) |v| try self.maybeDumpDecodeStageTensor("v", layer_index, v, kv_dim);
 
         var planned_layer_op_storage = @as([16]u16, @splat(0));
         var planned_layer_barrier_storage = @as([16]u8, @splat(0));
@@ -37874,7 +37098,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             &planned_layer_quant_dispatch_storage,
             &planned_layer_command_op_storage,
         );
-        if (ple_input_for_block) |ple_mt| try self.maybeDumpDecodeStageTensor("ple-input", layer_index, ple_mt, request.ple_hidden_size);
         if (layer.moe != null) {
             return self.runActiveA4bMoeLayerDeviceMt(
                 request,
@@ -38144,7 +37367,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             defer self.retireTemporaryWorkspaceValue(&h);
             var a = try attention.retainedView(row * a_width * @sizeOf(f32), a_width * @sizeOf(f32), &a_shape);
             defer self.retireTemporaryWorkspaceValue(&a);
-            var result = (try self.finishGatedDecoderBlockFromAttentionOutputMt(request, layer_index, a, h, null)) orelse return error.NativeBatchedDecodeUnavailable;
+            var result = (try self.finishGatedDecoderBlockFromAttentionOutputMt(request, layer_index, a, h)) orelse return error.NativeBatchedDecodeUnavailable;
             defer self.retireTemporaryWorkspaceValue(&result);
             const ct = try self.ctFromRetainedDeviceTensor(&result);
             defer freeOp(ctx, ct);
@@ -38312,7 +37535,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             const head_dim = layer.head_dim;
             const kv_dim = layer.kv_heads * head_dim;
             const attention_input_size = request.num_attention_heads * head_dim;
-            try self.maybeDumpDecodeStageCt("hidden", layer_index, hidden, request.hidden_size);
 
             var attention = item.attention;
             attention.layer_index = layer.kv_layer_index;
@@ -38375,8 +37597,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                             block_mt.deinit();
                             block_mt_owned = false;
                             const next_hidden = reserved_output_ct.?;
-                            self.debugDecodeFiniteCt("layer-out", layer_index, next_hidden);
-                            try self.maybeDumpDecodeStageCt("output-scale", layer_index, next_hidden, request.hidden_size);
                             if (owns_hidden and !reservedHiddenContains(reserved_hidden, hidden)) freeOp(ctx, hidden);
                             hidden = next_hidden;
                             owns_hidden = false;
@@ -38385,10 +37605,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                         }
                         const block_hidden = try self.ctFromOwnedMetalTensor(block_mt);
                         block_mt_owned = false;
-                        self.debugDecodeFiniteCt("block", layer_index, block_hidden);
                         const next_hidden = block_hidden;
-                        self.debugDecodeFiniteCt("layer-out", layer_index, next_hidden);
-                        try self.maybeDumpDecodeStageCt("output-scale", layer_index, next_hidden, request.hidden_size);
                         if (owns_hidden and !reservedHiddenContains(reserved_hidden, hidden)) freeOp(ctx, hidden);
                         hidden = next_hidden;
                         owns_hidden = true;
@@ -38437,10 +37654,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 )) |block_hidden| {
                     self.timing_stats.active_decode_layer_input_direct_hits += 1;
                     self.timing_stats.active_decode_layers += 1;
-                    self.debugDecodeFiniteCt("block", layer_index, block_hidden);
                     const next_hidden = block_hidden;
-                    self.debugDecodeFiniteCt("layer-out", layer_index, next_hidden);
-                    try self.maybeDumpDecodeStageCt("output-scale", layer_index, next_hidden, request.hidden_size);
                     if (owns_hidden and !reservedHiddenContains(reserved_hidden, hidden)) freeOp(ctx, hidden);
                     hidden = next_hidden;
                     owns_hidden = true;
@@ -38604,16 +37818,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             else
                 null;
             defer if (v_for_attn) |ct| if (ct != v_value.?) freeOp(ctx, ct);
-            self.debugDecodeFiniteCt("block-input", layer_index, hidden);
-            self.debugDecodeFiniteCt("q", layer_index, q_rope);
             if (k_rope) |ct| self.debugDecodeFiniteCt("k", layer_index, ct);
             if (v_for_attn) |ct| self.debugDecodeFiniteCt("v", layer_index, ct);
-            try self.maybeDumpDecodeStageCt("hidden", layer_index, hidden, request.hidden_size);
-            try self.maybeDumpDecodeStageCt("q", layer_index, q_for_attn, attention_input_size);
-            try self.maybeDumpDecodeStageCt("q-rope", layer_index, q_rope, attention_input_size);
-            if (k_attn) |ct| try self.maybeDumpDecodeStageCt("k", layer_index, ct, kv_dim);
-            if (k_rope) |ct| try self.maybeDumpDecodeStageCt("k-rope", layer_index, ct, kv_dim);
-            if (v_for_attn) |ct| try self.maybeDumpDecodeStageCt("v", layer_index, ct, kv_dim);
 
             const direct_block_hidden = try runGatedDecoderBlockOp(ctx, &.{
                 .q = q_rope,
@@ -38670,7 +37876,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 };
             };
             self.timing_stats.active_decode_layers += 1;
-            self.debugDecodeFiniteCt("block", layer_index, block_hidden);
             var layer_result = block_hidden;
             if (!block_includes_ple) {
                 if (ple_vectors_mt) |ple| {
@@ -38690,16 +37895,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                         };
                     };
                     self.timing_stats.active_decode_ple_ops += 1;
-                    self.debugDecodeFiniteCt("ple", layer_index, ple_result);
-                    try self.maybeDumpDecodeStageCt("ple", layer_index, ple_result, request.hidden_size);
                     freeOp(ctx, block_hidden);
                     layer_result = ple_result;
                 }
             }
 
             const next_hidden = try applyDecodeLayerOutputScaleValueCt(ctx, self, layer_result, layer.output_scale_value);
-            self.debugDecodeFiniteCt("layer-out", layer_index, next_hidden);
-            try self.maybeDumpDecodeStageCt("output-scale", layer_index, next_hidden, request.hidden_size);
             if (owns_hidden and !reservedHiddenContains(reserved_hidden, hidden)) freeOp(ctx, hidden);
             hidden = next_hidden;
             owns_hidden = true;
@@ -39111,7 +38312,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .gliner_deberta_encoder => return false,
             .qwen3_dense_text_prefill => return false,
         }
-        const active_decode_frame_requested = enableActiveDecodeFrame();
+        const active_decode_frame_requested = true;
         if (resident_sampling_request != null and !active_decode_frame_requested) return false;
         if (active_decode_frame_requested and !self.activeDecodeFrameDirectBlocksSupported(request)) {
             self.timing_stats.active_decode_frame_disabled += 1;
@@ -39521,7 +38722,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
         const hidden = request.hidden_size;
         const qkv_width = try std.math.mul(usize, 3, hidden);
-        const fused = nomicBertFfnFusionEnabled();
+        const fused = false;
         const wide = if (fused) @max(qkv_width, request.intermediate_size) else qkv_width;
         var bank = try metal_runtime.projectionPlanes(runtime, rows, [3]usize{ wide, hidden, hidden });
         defer for (&bank) |*plane| self.retireTemporaryWorkspaceValue(plane);
@@ -39550,7 +38751,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const v = try sliceLastDimOp(self, qkv, request.hidden_size * 2, request.hidden_size * 3);
         defer freeOp(self, v);
 
-        const rope_pair_enabled = nomicBertRopePairEnabled(request.batch, request.seq_len);
+        const rope_pair_enabled = false;
         const rope_pair = if (rope_pair_enabled)
             try self.nomicBertRopePairOp(q, k, request.seq_len, request.head_dim, request.head_dim, request.rope_theta)
         else
@@ -39591,7 +38792,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             request.head_dim,
             attention_mt,
         )) return error.NomicBertLayerExecutionFailed;
-        if (nomicBertQ8SdpaEnabled() and request.head_dim == 64 and
+        if (request.head_dim == 64 and
             (request.seq_len == 128 or (request.seq_len == 16 and request.batch >= 4)))
         {
             self.timing_stats.metal_runtime_nomic_bert_sdpa_q8_calls += 1;
@@ -39750,7 +38951,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         // duplicate partial layer to it.
         if (!metal_runtime.hasActiveFrame(runtime)) return null;
         var suppress_planned_barriers = false;
-        if (nomicBertSuppressPlannedComputeBarriers() and metal_runtime.hasActiveFrame(runtime)) {
+        if (metal_runtime.hasActiveFrame(runtime)) {
             metal_runtime.pushPlannedComputeBarrierSuppression(runtime) catch return null;
             suppress_planned_barriers = true;
         }
@@ -39761,11 +38962,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const layer_scope = self.beginActivePlannedComputeScopeIfPossible(.layer, .layer);
         defer self.endActivePlannedComputeScope(layer_scope);
 
-        if (nomicBertScratchPlanEnabled()) {
-            if (try self.nomicBertEncoderLayerScratchPlanOp(request, rows)) |output| {
-                success = true;
-                return output;
-            }
+        if (try self.nomicBertEncoderLayerScratchPlanOp(request, rows)) |output| {
+            success = true;
+            return output;
         }
 
         const qkv = (try decoderRuntimeApplyLinearOp(ctx, &.{
@@ -39781,7 +38980,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer freeOp(ctx, k);
         const v = try sliceLastDimOp(ctx, qkv, request.hidden_size * 2, request.hidden_size * 3);
         defer freeOp(ctx, v);
-        const rope_pair_enabled = nomicBertRopePairEnabled(request.batch, request.seq_len);
+        const rope_pair_enabled = false;
         const rope_pair = if (rope_pair_enabled)
             try self.nomicBertRopePairOp(q, k, request.seq_len, request.head_dim, request.head_dim, request.rope_theta)
         else
@@ -39827,36 +39026,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         })) orelse return error.NomicBertLayerExecutionFailed;
         defer freeOp(ctx, after_attn);
         self.timing_stats.metal_runtime_nomic_bert_attention_post_calls += 1;
-
-        if (nomicBertFfnFusionEnabled()) {
-            var ffn_input_mt = try self.ownedDeviceMetalTensorFromCt(after_attn);
-            defer self.retireTemporaryWorkspaceValue(&ffn_input_mt);
-            var residual_mt = try self.ownedDeviceMetalTensorFromCt(after_attn);
-            defer self.retireTemporaryWorkspaceValue(&residual_mt);
-            const output_mt = (try metal_runtime.decoderRuntimeApplyDenseGatedFfnLayerNorm(self.provider_impl, .{
-                .fc11_slot = request.layer.fc11_linear_slot,
-                .fc12_slot = request.layer.fc12_linear_slot,
-                .fc2_slot = request.layer.fc2_linear_slot,
-                .layer_norm_slot = request.layer.ffn_layer_norm_slot,
-                .input = ffn_input_mt,
-                .residual = residual_mt,
-                .rows = rows,
-                .hidden_size = request.hidden_size,
-                .intermediate_size = request.intermediate_size,
-                .eps = request.norm_eps,
-            }, &self.timing_stats)) orelse {
-                // The FFN helper may already have encoded one or more device
-                // operations. Do not append a generic partial layer to this
-                // active frame; the enclosing model executor cancels it.
-                self.timing_stats.metal_runtime_nomic_bert_ffn_fused_failures += 1;
-                return error.NomicBertLayerExecutionFailed;
-            };
-            const output = try self.ctFromOwnedMetalTensor(output_mt);
-            self.timing_stats.metal_runtime_nomic_bert_ffn_fused_calls += 1;
-            self.timing_stats.metal_runtime_nomic_bert_ffn_output_norm_calls += 1;
-            success = true;
-            return output;
-        }
 
         const pair = (try decoderRuntimeApplyLinearPairOp(ctx, &.{
             .slot_a = request.layer.fc11_linear_slot,
@@ -39910,7 +39079,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer {
             if (!success) self.timing_stats.metal_runtime_nomic_bert_pool_normalize_failures += 1;
         }
-        if (!maskedMeanNormalizeEnabled() or self.audio_capture != null) return null;
+        if (self.audio_capture != null) return null;
         if (request.batch == 0 or request.seq_len == 0 or request.hidden_size == 0 or request.batch > std.math.maxInt(i32) or request.hidden_size > std.math.maxInt(i32)) return null;
         const rows = try std.math.mul(usize, request.batch, request.seq_len);
         const elements = try std.math.mul(usize, rows, request.hidden_size);
@@ -40279,7 +39448,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             }) orelse return error.PrefillFramePlanChangedAfterCommit;
             const layer_dispatch = self.activePrefillFrameLayerDispatch(layer_window, full_frame_contract) orelse return error.PrefillFramePlanChangedAfterCommit;
 
-            try self.maybeDumpDecodeStageCt("prefill-hidden", layer_index, hidden, request.hidden_size);
             const attn_normed = (try decoderRuntimeApplyRmsNormOp(ctx, &.{
                 .slot = layer.attn_pre_norm_slot,
                 .input = hidden,
@@ -40287,7 +39455,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 .eps = request.norm_eps,
             })) orelse return error.UnsupportedOperation;
             defer freeTemporaryWorkspaceCtOp(ctx, attn_normed);
-            try self.maybeDumpDecodeStageCt("prefill-attn-norm", layer_index, attn_normed, request.hidden_size);
 
             const ple_offset = layer_index * request.ple_hidden_size;
             const block_ple_input = try sliceLastDimOp(
@@ -40375,7 +39542,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                     owns_hidden = true;
                 }
             }
-            try self.maybeDumpDecodeStageCt("prefill-output-scale", layer_index, hidden, request.hidden_size);
         }
 
         if (tail_contract != null) _ = frame_cursor.nextTailLogits() orelse return error.PrefillFramePlanChangedAfterCommit;
@@ -54696,7 +53862,7 @@ test "Metal OCR rowwise block preserves distinct rows and canonical arithmetic o
         defer av.deinit();
         var rv = try r.retainedView(row * width * @sizeOf(f32), width * @sizeOf(f32), &.{ 1, width });
         defer rv.deinit();
-        var output = (try compute.finishGatedDecoderBlockFromAttentionOutputMt(&request, 0, av, rv, null)) orelse return error.TestUnexpectedResult;
+        var output = (try compute.finishGatedDecoderBlockFromAttentionOutputMt(&request, 0, av, rv)) orelse return error.TestUnexpectedResult;
         defer output.deinit();
         try cb.decoderRuntimeSubmitAndWaitFrame();
         @memcpy(expected[row * width ..][0..width], try output.toHostSlice());

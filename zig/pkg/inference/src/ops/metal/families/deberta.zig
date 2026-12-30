@@ -31,7 +31,6 @@ const MetalTensor = metal_compute_mod.MetalTensor;
 const expectMetalRepeatsStable = metal_compute_mod.expectMetalRepeatsStable;
 const fillSignedUnit = metal_compute_mod.fillSignedUnit;
 const getenvBool = metal_compute_mod.getenvBool;
-const glinerDebertaSuppressPlannedComputeBarriers = metal_compute_mod.glinerDebertaSuppressPlannedComputeBarriers;
 const multi_simdgroup_head_dim = metal_compute_mod.multi_simdgroup_head_dim;
 const multi_simdgroup_num_heads = metal_compute_mod.multi_simdgroup_num_heads;
 const multi_simdgroup_repeats = metal_compute_mod.multi_simdgroup_repeats;
@@ -483,7 +482,7 @@ pub fn debertaEncoderLayerOp(
     const rows = try std.math.mul(usize, request.batch, request.seq_len);
     const runtime = self.provider_impl.raw_decode_runtime;
     var suppress_planned_barriers = false;
-    if (glinerDebertaSuppressPlannedComputeBarriers() and metal_runtime.hasActiveFrame(runtime)) {
+    if (metal_runtime.hasActiveFrame(runtime)) {
         metal_runtime.pushPlannedComputeBarrierSuppression(runtime) catch return null;
         suppress_planned_barriers = true;
     }
