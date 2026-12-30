@@ -69644,7 +69644,8 @@ pub const DB = struct {
         retain_lists: bool = false,
         vector_only: bool = false,
         sparse_pin: ?SparsePin = null,
-        unprotected_primary: bool = false,
+        check_primary_policy: bool = false,
+        primary_privacy: ?[64]u8 = null,
         owner_range: types.ByteRange,
         reader: TextStatement,
         arena: std.heap.ArenaAllocator,
@@ -70578,7 +70579,10 @@ pub const DB = struct {
 
         fn checkPrimaryAuthority(statement: *const @This(), arena: Allocator) !void {
             try statement.validateCurrent();
-            try @import("privacy_read.zig").requireUnprotectedPrimary(statement.reader.db, arena);
+            const privacy = @import("privacy_read.zig");
+            if (statement.primary_privacy) |version| {
+                try privacy.requireExpected(arena, version, try privacy.capture(statement.reader.db, arena));
+            } else try privacy.requireUnprotectedPrimary(statement.reader.db, arena);
             try statement.validateCurrent();
         }
 
@@ -70592,7 +70596,7 @@ pub const DB = struct {
                 try statement.validateCurrent();
                 try statement.reader.db.requireRecordedContextAudience(audience);
             }
-            if (!statement.unprotected_primary) return statement.validateCurrent();
+            if (!statement.check_primary_policy) return statement.validateCurrent();
             var scratch = std.heap.ArenaAllocator.init(a);
             defer scratch.deinit();
             try statement.checkPrimaryAuthority(scratch.allocator());
@@ -70638,6 +70642,7 @@ pub const DB = struct {
                 .scope_bound = statement.scope_bound,
                 .policy = if (statement.policy) |*lease| lease else null,
                 .temporal_planned = statement.temporal_planned,
+                .primary_privacy = statement.primary_privacy,
             };
             return collectPinnedRows(&input, a, histograms, trace);
         }
@@ -70657,6 +70662,7 @@ pub const DB = struct {
             scope_bound: bool = false,
             policy: ?*const row_policy_gate_mod.Gate.Lease = null,
             temporal_planned: bool = false,
+            primary_privacy: ?[64]u8 = null,
             parent_scope: ?doc_set.ResolvedDocFilter = null,
             ordinal_sink: ?*@import("../../encoding/roaring.zig").RoaringBitmap = null,
 
@@ -70815,22 +70821,30 @@ pub const DB = struct {
                     for (mapped, 0..) |entry, i| {
                         const ordinal = entry orelse return error.IdentityReadGenerationChanged;
                         if (!collector.filter.include.containsOrdinal(ordinal) or collector.filter.exclude.containsOrdinal(ordinal)) continue;
-                        if (collector.membership and collector.predicates.positive == null and collector.predicates.negative == null and !collector.page.include_stored) {
+                        if (view.primary_privacy == null and collector.membership and collector.predicates.positive == null and collector.predicates.negative == null and !collector.page.include_stored) {
                             try collector.accept(collector.keys[i], ordinal, null);
                             continue;
                         }
                         collector.keys[included] = collector.keys[i];
-                        if (collector.canonical) collector.bodies[included] = collector.bodies[i];
+                        if (collector.canonical and view.primary_privacy == null) collector.bodies[included] = collector.bodies[i];
                         collector.ordinals[included] = ordinal;
                         included += 1;
                     }
                     const keys = collector.keys[0..included];
-                    const docs: []const ?[]u8 = if (included == 0) &.{} else if (collector.canonical) blk: {
+                    // A protected query must validate the source and its
+                    // published projection on the same pinned transaction.
+                    // Even an ID-only result must exclude pending projections.
+                    const docs: []const ?[]u8 = if (included == 0) &.{} else if (collector.canonical and view.primary_privacy == null) blk: {
                         // Preserve the delivery-time policy check from the
                         // pinned loader even when no point reads are needed.
                         try @import("privacy_read.zig").requireUnprotectedPrimary(view.db, page_alloc);
                         break :blk collector.bodies[0..included];
-                    } else try loadStoredSearchDocumentsManyAt(view.db, page_alloc, keys, collector.page, null, .{ .txn = view.txn, .schema = view.schema });
+                    } else try loadStoredSearchDocumentsManyAt(view.db, page_alloc, keys, collector.page, null, .{
+                        .txn = view.txn,
+                        .schema = view.schema,
+                        .primary_filter = view.primary_privacy != null,
+                        .expected_privacy = view.primary_privacy,
+                    });
                     const loaded_at = if (timed) collector.phases.mark() else undefined;
                     for (keys, docs, collector.ordinals[0..included]) |id, value, ordinal| {
                         try collector.pin.validateCurrent();
@@ -70838,7 +70852,10 @@ pub const DB = struct {
                         defer {
                             if (!collector.scratch.reset(.{ .retain_with_limit = 256 * 1024 })) _ = collector.scratch.reset(.free_all);
                         }
-                        const doc = value orelse return error.CatalogGenerationChanged;
+                        const doc = value orelse {
+                            if (view.primary_privacy != null) continue;
+                            return error.CatalogGenerationChanged;
+                        };
                         // The page is visible and authorized. A repeat can
                         // reuse typed values only after this row's checks.
                         if (collector.batch) |*projected| {
@@ -70871,7 +70888,7 @@ pub const DB = struct {
                     const id = try row.idAlloc(collector.pending.allocator());
                     const view = collector.pin;
                     const needs_body = !collector.membership or collector.page.include_stored or collector.predicates.positive != null or collector.predicates.negative != null;
-                    if (needs_body and collector.canonical) {
+                    if (needs_body and collector.canonical and view.primary_privacy == null) {
                         // DocStore has resolved heap locations. Only an exact
                         // primary key represents the logical document itself.
                         // Artifact references and typed rows require the loader.
@@ -71889,6 +71906,13 @@ pub const DB = struct {
         // placeholder. Keep the real predicate on the owner request. Only
         // normalize the capability probe, never the executing reader.
         if (fence != null and constraints == null) shape.authorization_filter_query_json = "";
+        // Only an exact primary membership page can use the per-row
+        // projection path below. Keep indexed predicates and reductions
+        // behind their existing publication gates.
+        const can_project_privacy = membership and req.filter_text == null and req.exclusion_text == null and
+            req.filter_query_json.len == 0 and req.exclusion_query_json.len == 0 and
+            req.authorization_filter_query_json.len == 0 and req.resolved_doc_filter == null;
+        if (can_project_privacy) shape.privacy_policy_version = null;
         if (snapshotDenseRequestBlocker(shape)) |field| {
             if (benchQueryProfileEnabled()) std.log.info("antfly_bench_ranked blocking_field={s}", .{field});
             return error.UnsupportedQueryRequest;
@@ -71942,12 +71966,13 @@ pub const DB = struct {
             errdefer for (input.pins) |*pin| pin.deinit();
             try self.bindStatementFence(&input.reader, fence.?);
             input.reader.admitted_window = try self.statementWindowLocked(&input.reader.txn, input.reader.revision, input.reader.target, input.reader.generation);
-            return .{ .vector_only = true, .unprotected_primary = true, .owner_range = input.owner_range, .reader = input.reader, .arena = arena, .aggregates = aggregates, .vectors = input.pins, .term = term, .direct = false, .project = false };
+            return .{ .vector_only = true, .check_primary_policy = true, .owner_range = input.owner_range, .reader = input.reader, .arena = arena, .aggregates = aggregates, .vectors = input.pins, .term = term, .direct = false, .project = false };
         }
         var sparse_pin: ?SparsePin = null;
         errdefer if (sparse_pin) |*pin| pin.deinit();
         var projection: ?@import("../query.zig").TemporalProjection = null;
         var decline: @import("../../api/query_execution_contract.zig").TemporalDecline = .scan_missing_temporal_index;
+        var primary_privacy: ?[64]u8 = null;
         var reader = if (primary) blk: {
             // Zero scoring components. Use the same native primary, schema,
             // identity and policy ownership as a ranked statement.
@@ -71959,8 +71984,15 @@ pub const DB = struct {
                 req.highlight != null or req.primary_text_index_name != null or
                 (req.return_mode != .parent and req.return_mode != .member) or req.hierarchy_grouped_matches or req.hierarchy_group_level == .unit or
                 (sparse == null and (req.index_alias_fences.len != 0 or req.offset != 0)) or
-                ttlDurationNs(self) != 0 or try @import("privacy_read.zig").capture(self, arena.allocator()) != null)
-                return error.UnsupportedQueryRequest;
+                ttlDurationNs(self) != 0) return error.UnsupportedQueryRequest;
+            const privacy = @import("privacy_read.zig");
+            const policy = try privacy.capture(self, arena.allocator());
+            try privacy.requireExpected(arena.allocator(), req.privacy_policy_version, policy);
+            if (policy) |current| {
+                if (!can_project_privacy) return error.UnsupportedQueryRequest;
+                if (current.prepared.policy.mode == .redact_for_search_and_ai)
+                    primary_privacy = current.prepared.version;
+            }
             var schema = self.core.acquireSchemaView();
             errdefer if (schema) |*view| view.release();
             if (schema) |view| if (view.storageMode() != .document or view.tableSchema().external_base_source != null)
@@ -72117,7 +72149,7 @@ pub const DB = struct {
         if (builtin.is_test) if (statement_trace) |trace| {
             trace.captured = platform_time.monotonicNs();
         };
-        return .{ .sparse_pin = sparse_pin, .reserved_vectors = reserved_vectors, .unprotected_primary = primary, .temporal_planned = constraints != null, .temporal = projection, .temporal_decline = decline, .constraints = constraints orelse &.{}, .owner_range = owner_range, .reader = reader, .arena = arena, .aggregates = aggregates, .vectors = vectors, .term = term, .direct = direct != null, .project = project };
+        return .{ .sparse_pin = sparse_pin, .reserved_vectors = reserved_vectors, .check_primary_policy = primary, .primary_privacy = primary_privacy, .temporal_planned = constraints != null, .temporal = projection, .temporal_decline = decline, .constraints = constraints orelse &.{}, .owner_range = owner_range, .reader = reader, .arena = arena, .aggregates = aggregates, .vectors = vectors, .term = term, .direct = direct != null, .project = project };
     }
 
     const RankedExecution = enum { one_shot, retained, defer_matches };
@@ -77360,6 +77392,7 @@ const PinnedSearchRead = struct {
     // A count already holds a primary read. It can apply the ordinary
     // privacy projection below without redirecting to a different view.
     primary_filter: bool = false,
+    expected_privacy: ?[64]u8 = null,
 };
 
 fn loadStoredSearchDocumentsMany(
@@ -77605,6 +77638,7 @@ fn loadStoredSearchDocumentsManyAt(
     defer privacy_arena.deinit();
     const privacy = @import("privacy_read.zig");
     const policy = try privacy.capture(self, privacy_arena.allocator());
+    if (pinned_read) |pin| try privacy.requireExpected(privacy_arena.allocator(), pin.expected_privacy, policy);
     if (pinned_read != null and !pinned_read.?.primary_filter and policy != null and policy.?.prepared.policy.mode != .monitor)
         return error.DenseSnapshotNeedsPrimary;
     const protected = policy != null and policy.?.prepared.policy.mode != .monitor;
@@ -158462,6 +158496,53 @@ const StatementTemporalCoverageTest = struct {
         }
     }
 };
+
+test "statement repair projects protected primary rows from the pin and rechecks policy at delivery" {
+    const T = StatementTemporalCoverageTest;
+    var tmp = try TestDirectory.init("statement-privacy-page");
+    defer tmp.cleanup();
+    var producer: PrivacyAbsentFieldProducer = .{};
+    var db = try DB.open(T.a, tmp.path(), .{
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+        .enrichment = .{ .asset_producer = producer.interface() },
+        .ttl_cleanup = .{ .enabled = false },
+    });
+    defer db.close();
+    try addPrivacyAbsentFieldProducer(T.a, &db, "pinned membership");
+    var arena = std.heap.ArenaAllocator.init(T.a);
+    defer arena.deinit();
+    const policy = (try @import("privacy_read.zig").capture(&db, arena.allocator())).?;
+    const req = types.SearchRequest{
+        .query = .match_all,
+        .include_stored = true,
+        .privacy_policy_version = policy.prepared.version,
+        .limit = 10,
+    };
+    var stale = req;
+    stale.privacy_policy_version.?[0] ^= 1;
+    try std.testing.expectError(error.IndexRebuilding, T.capture(&db, stale));
+    try db.batch(.{ .writes = &.{.{ .key = "one", .value = T.early }}, .sync_level = .write });
+    var pending = try T.capture(&db, req);
+    defer pending.deinit();
+    try db.runEnrichmentUntil(db.core.nextEnrichmentSequence());
+    // The raw document is visible to both snapshots. Only the second
+    // snapshot has the projection and publication witness.
+    var before = try pending.searchShard(T.a, &.{});
+    defer before.result.deinit();
+    try std.testing.expectEqual(0, before.result.hits.len);
+    try std.testing.expectEqual(0, before.result.total_hits);
+    var current = try T.capture(&db, req);
+    defer current.deinit();
+    var page = try current.searchShard(T.a, &.{});
+    defer page.result.deinit();
+    try std.testing.expectEqual(1, page.result.hits.len);
+    try std.testing.expectEqualStrings("one", page.result.hits[0].id);
+    try std.testing.expectEqualStrings(T.early, page.result.hits[0].stored_data.?);
+    try current.validateDelivery(T.a);
+    try std.testing.expect(try db.deleteEnrichment(.asset, policy.artifact_name));
+    try std.testing.expectError(error.IndexRebuilding, current.validateDelivery(T.a));
+}
 
 test "statement repair rechecks privacy before delivering exact and materialized histograms" {
     const T = StatementTemporalCoverageTest;
