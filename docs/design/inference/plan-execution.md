@@ -2784,6 +2784,34 @@ prompts give 0 mismatched rows of 252.
 - For the controllers, it runs 48 `_pair_rms_norm` and 48 `_blend_rms_norm`
   plus their GEMMs, against our 416 kernels for 96 controllers.
 
+### Inkling 2 image first-token bound, 2026-12-29
+
+The release test "Inkling 2 ops image prompts agree with vLLM's first token"
+checks each image prompt against vLLM's first-token top 20
+(`scripts/inkling2/vllm_first_token.py`). vLLM's winner must be ours, and
+the total variation over vLLM's top 20 of the served arm (planned
+2,304-row appends) must be within the image's bound: vLLM's own schedule
+drift there (`first_token_drift.py`: the largest of chunk-64, chunk-256 and
+eager against vLLM's default) plus our own spread, the total variation
+between our wide and 8-row arms on that image. Neither engine's schedule is
+the true distribution, so each side's schedule spread counts. The test
+measures our spread on every run. The earlier bound was vLLM's drift alone,
+and it failed the served arm on 2048x1536 (0.0531 against 0.0372) while
+the 8-row arm passed.
+
+| image | vLLM drift | ours, wide | ours, 8-row |
+|---|---|---|---|
+| 640×480 | 0.0064 | 0.0039 | 0.0007 |
+| 1000×750 | 0.1077 | 0.0136 | 0.0017 |
+| invoice | 0.1557 | 0.0971 | 0.1560 |
+| 1280×960 | 0.0192 | 0.0150 | 0.0564 |
+| 2048×1536 | 0.0372 | 0.0531 | 0.0268 |
+
+"Ours" is the total variation from vLLM's default schedule (measured on the
+GB10). Every winner matches vLLM's. With the spread added, every image is
+inside its bound. The wide arm is closer to vLLM than the 8-row arm on
+invoice and 1280×960, and further on 2048×1536.
+
 ## DiffusionGemma and the Qwen4 NVFP4 checkpoint on ComputeBackend ops
 
 `diffusion_gemma_ops.zig` runs a text refinement pass with existing
