@@ -149,12 +149,6 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             i += 2;
             continue;
         }
-        if (std.mem.eql(u8, args[i], "--fused-residual")) {
-            // The off arm of the staged depth mixes and controller pairs.
-            if (comptime build_options.enable_cuda) @import("ops/cuda/residual_block_mix_bf16.zig").Module.staged_enabled = false;
-            i += 1;
-            continue;
-        }
         if (std.mem.eql(u8, args[i], "--attention-format")) {
             if (i + 1 >= args.len) return error.InvalidArguments;
             attention_format = std.meta.stringToEnum(ops.DenseWeightFormat, args[i + 1]) orelse return error.InvalidArguments;

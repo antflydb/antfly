@@ -31367,14 +31367,7 @@ fn residualDepthMixOp(ctx: *anyopaque, request: *const ops.ResidualDepthMixReque
     const addend: buffer_mod.DeviceBuffer = if (request.addend) |t| tensorFromCt(t).buffer else .{};
     var output = try bf16Output(self, request.rows, request.width, request.gamma == null);
     defer output.deinit();
-    // A decode step's or a verifier's rows mix in stages, the same bits as
-    // the fused kernels (`mixStaged`); a prompt's rows fill the device one
-    // block a row.
-    if (mix.Module.staged_enabled and request.rows <= mix.Module.staged_rows and self.residual_mix.training_schedule == null) {
-        var lease = try takeOpScratch(self, .depth_mix, try mix.Module.stagedScratchBytes(shape, request.gamma != null), 0);
-        defer lease.release(self);
-        try self.residual_mix.mixStaged(&self.ctx, shape, blocks, tensorFromCt(request.last).buffer, addend, request.sources, tensorFromCt(request.query).buffer, if (request.gamma) |g| tensorFromCt(g).buffer else null, request.norm_epsilon, lease.buffer, output.buffer);
-    } else if (request.gamma) |gamma| {
+    if (request.gamma) |gamma| {
         try self.residual_mix.mixAndNorm(&self.ctx, shape, blocks, tensorFromCt(request.last).buffer, addend, request.sources, tensorFromCt(request.query).buffer, tensorFromCt(gamma).buffer, request.norm_epsilon, output.buffer);
     } else {
         try self.residual_mix.mix(&self.ctx, shape, blocks, tensorFromCt(request.last).buffer, addend, request.sources, tensorFromCt(request.query).buffer, output.buffer);
@@ -31738,7 +31731,7 @@ pub fn fixedLayout(self: *const CudaCompute) bool {
     return plan_arena.active(self) or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active;
 }
 
-pub const OpScratch = enum { gated_residual, routed_experts, relative_attention, depth_mix };
+pub const OpScratch = enum { gated_residual, routed_experts, relative_attention };
 
 /// Scratch an op needs only during its own call (`takeOpScratch`).
 pub const OpScratchLease = struct {
@@ -31991,9 +31984,7 @@ fn gatedResidualOp(ctx: *anyopaque, request: *const ops.GatedResidualRequest) an
     const shape: residual_mix.Shape = .{ .rows = request.rows, .width = request.width };
     const plane = std.mem.alignForward(usize, rows * width * 4, 256);
     const rank_bytes = std.mem.alignForward(usize, rows * rank * 2, 256);
-    const staged = residual_mix.Module.staged_enabled and rows <= residual_mix.Module.staged_rows and self.residual_mix.training_schedule == null;
-    const stats_bytes: usize = if (staged) residual_mix.Module.pairStagedScratchBytes(shape) else 0;
-    var lease = try takeOpScratch(self, .gated_residual, 4 * plane + rank_bytes + stats_bytes, 0);
+    var lease = try takeOpScratch(self, .gated_residual, 4 * plane + rank_bytes, 0);
     defer lease.release(self);
     const scratch = lease.buffer;
     const message = try scratch.borrowRange(0, plane);
@@ -32003,11 +31994,7 @@ fn gatedResidualOp(ctx: *anyopaque, request: *const ops.GatedResidualRequest) an
     var output = try bf16Output(self, rows, width, false);
     defer output.deinit();
     const destination = tensorFromCt(request.destination).buffer;
-    // A decode step's or verifier's pair mixes in stages with the fused
-    // kernel's bits (`mixPairStaged`).
-    if (staged) {
-        try self.residual_mix.mixPairStaged(&self.ctx, shape, tensorFromCt(request.bank_first).buffer, tensorFromCt(request.bank_second).buffer, tensorFromCt(request.query).buffer, destination, message, pair, try scratch.borrowRange(4 * plane + rank_bytes, stats_bytes));
-    } else try self.residual_mix.mixPair(&self.ctx, shape, tensorFromCt(request.bank_first).buffer, tensorFromCt(request.bank_second).buffer, tensorFromCt(request.query).buffer, destination, message, pair);
+    try self.residual_mix.mixPair(&self.ctx, shape, tensorFromCt(request.bank_first).buffer, tensorFromCt(request.bank_second).buffer, tensorFromCt(request.query).buffer, destination, message, pair);
     const workspace = cublasLtWorkspace(self);
     try rowConsistentBf16Matmul(self, blas, rank_rows, pair, tensorFromCt(request.down).buffer, workspace, rows, 2 * width, rank, false, rank);
     const gates = tensorFromCt(request.gates).buffer;
