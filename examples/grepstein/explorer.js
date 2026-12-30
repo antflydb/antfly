@@ -289,6 +289,26 @@ function reviewControls(side, original, page, version, pipeline) {
       text.style.whiteSpace = "pre-wrap";
       text.textContent = data.text;
       verification.append(info, text);
+      if (data.ai_decision) {
+        const decision = data.ai_decision;
+        const status = document.createElement("p");
+        status.textContent = data.ai_verified ?
+          "AI review by " + decision.reviewer + " · Human verification pending. Qualification requires explicit trust in this reviewer." :
+          decision.action === "revoke_ai" ? "AI review revoked by " + decision.reviewer : "Previous AI review no longer applies.";
+        verification.append(status);
+        if (data.ai_verified) button(verification, "Revoke AI review", async () => {
+          if (id !== loadID) return;
+          if (changed()) throw Error("Publish or discard your edits before revoking the AI decision.");
+          if (!confirm("Revoke the AI decision for this publication? A human can still verify it.")) return;
+          const result = await request(suffix, {action:"revoke_ai", version, row_version:data.row_version,
+            previous:head.event, previous_ai:decision.event, verification:receipt});
+          if (id !== loadID) return;
+          verification.replaceChildren();
+          token.value = "";
+          message.textContent = result.repair ? "Contact the operator for repair." : result.pending ?
+            "Revocation committed. Visibility pending." : "AI review revoked. Reload to continue.";
+        });
+      }
       if (failure) {
         const notice = document.createElement("p");
         notice.textContent = (failure.rejected_refresh ? "The refresh failed. You are reviewing the last published generation. " : "") +

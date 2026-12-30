@@ -2030,6 +2030,40 @@ new generation. If it differs from either reading, explicitly confirm the
 differences. Human verification can resolve an incorrect historical
 reading. It never edits the frozen producer.
 
+**Optional AI verification for preserved v3.** Human review remains the
+default. Keep the private advisor’s suggestions separate from verification.
+A delegated reviewer must compare the entire visible original with the
+current transcript and both frozen readings. Leave incomplete, ambiguous
+and conflicting readings pending. Never reconstruct a covered field.
+
+On a private reviewer endpoint, set `GREPSTEIN_AI_REVIEWERS` to a JSON map
+of reviewer names to SHA-256 token digests. Use unique names and tokens
+of at least 32 random bytes, separate from human credentials. The reviewer
+name is an operator-assigned identity. It does not prove model lineage.
+Keep bearer credentials off public and IAP services. An AI token can
+record a decision and retract its own decision. It cannot change text,
+publish fragments, call an advisor or issue human verification.
+
+Use the same page GET and POST for `v3_preserved`. Send `verify_ai` with
+the unchanged `verification`, `version`, `row_version`, `previous` from
+`decision.event`, and `previous_ai` from `ai_decision.event` (empty when
+absent). Set `acknowledge_difference` only when `verification.change` is
+present. Read back `ai_verified` and the reviewer in `ai_decision`.
+A human can use **Revoke AI review** or submit `revoke_ai` with the same
+guards and no acknowledgment. Revocation blocks another AI decision on
+that binding. A human can still review the transcript.
+
+The journal uses a separate AI head and immutable events. Previous
+versions ignore these heads. Human decisions take precedence. Changes to
+the source, generation, correction, fragments or comparison evidence
+invalidate the AI decision. It can never clear a failed extraction.
+For an operator-approved qualification run, set
+`GREPSTEIN_TRUSTED_AI_REVIEWERS='["review-bot"]'` only on the process
+running qualification. Use the same list for validation and promotion
+if authorized. Omitting it ignores AI decisions. The queue footer counts
+`ai_verified_literal_pages` separately from `verified_literal_pages`.
+Neither AI decisions nor the trust list set a human verification flag.
+
 An `unverified_text_layer` flag means the visible scan may disagree with
 its invisible text. Check dates, identifiers and addresses even if both
 frozen readings agree. Qualification checks older publications using their
