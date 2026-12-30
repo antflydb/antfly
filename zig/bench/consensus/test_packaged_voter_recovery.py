@@ -250,6 +250,40 @@ def test_rotation_collector_agrees_on_members_and_envelopes():
             bind_collected(copies, invalid)
 
 
+def test_rotation_pins_successor_package_without_selector(tmp_path, monkeypatch):
+    import hashlib
+
+    from recovery.quepaxa_journals import SNAPSHOT_NAME
+    from rotation_evidence import bind_collected, pin_active_wal
+
+    root = tmp_path.resolve()
+    wal = root / "wal"
+    wal.mkdir()
+    envelope = wal / "directory.key"
+    envelope.write_bytes(b"owner")
+    scope = "cd" * 16
+    monkeypatch.setenv("ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE", scope)
+    copy = dict(
+        path=str(envelope),
+        ref="successor",
+        owner=f"quepaxa-wal/{'ab' * 32}/7/11/2/105",
+        recovery_profile="WAL",
+    )
+    pin_active_wal(copy)
+    assert "quepaxa_generation" not in copy
+    # Only the outer header is parsed here. Native replay authenticates it.
+    package = b"AFQASNP4" + bytes(16) + (42).to_bytes(8, "big") + bytes([3]) * 57
+    (root / SNAPSHOT_NAME).write_bytes(package)
+    pin_active_wal(copy)
+    pin = copy["quepaxa_generation"]
+    assert pin["id"] is None and pin["selector_sha256"] is None
+    assert pin["group"] == 11 and pin["transfer_scope"] == scope
+    assert pin["snapshot_index"] == 42 and pin["snapshot_hash"] == "03" * 32
+    assert copy["quepaxa_package_sha256"] == hashlib.sha256(package).hexdigest()
+    with pytest.raises(AssertionError, match="quepaxa_package_sha256"):
+        bind_collected([copy], [dict(copy, quepaxa_package_sha256="00" * 32)])
+
+
 def test_rotation_pins_live_and_retired_voter_wal_controls(tmp_path, monkeypatch):
     from rotation_evidence import audit_rotation
 
@@ -482,6 +516,30 @@ def test_summary_requires_stable_live_voters_and_rewrapped_histories():
             runner.rotation_summary(before, after)
         for manifest in (before, after):
             manifest["scopes"][0]["resources"].pop()
+    # The successor's base and its independent WAL controls must both
+    # survive rotation. A control cannot substitute a nested transfer key.
+    for row in (live, voter):
+        row["components"][0]["envelope"]["member"] = "quepaxa-wal/fixture"
+        row["components"].extend(deepcopy(journal["components"][1:]))
+    control = dict(
+        resource=dict(
+            ref="current/wal.protection", format="directory_manifest_artifact"
+        ),
+        components=[deepcopy(live["components"][0])],
+        sha256="control",
+    )
+    for manifest in (before, after):
+        manifest["scopes"][0]["resources"].append(deepcopy(control))
+    assert runner.rotation_summary(before, after)["live_artifacts_after"] == 1
+    after["scopes"][0]["resources"][-1]["components"][0]["key_reference"] = "transfer"
+    with pytest.raises(ValueError, match="rotation artifact differs"):
+        runner.rotation_summary(before, after)
+    for manifest in (before, after):
+        manifest["scopes"][0]["resources"].pop()
+    missing = voter["components"].pop()
+    with pytest.raises(ValueError, match="voter snapshot"):
+        runner.rotation_summary(before, after)
+    voter["components"].append(missing)
     voter["voter_recovery"]["store_id"] = "substituted"
     with pytest.raises(ValueError, match="live store changed"):
         runner.rotation_summary(before, after)
