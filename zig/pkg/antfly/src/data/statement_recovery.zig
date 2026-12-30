@@ -203,8 +203,20 @@ pub fn retryStatementObservation(err: anyerror) bool {
 
 /// Classify only descriptor, prefix and admission reads. An identical
 /// storage error after proposal is ambiguous and must never enter here.
-pub fn beforeMountedProposal(err: anyerror) anyerror {
+fn replicaStorageFailure(err: anyerror) bool {
     return switch (err) {
+        error.RecoveryRequired, error.ApplicationRecoveryRequired, error.NoSpaceLeft, error.DiskQuota, error.ApplyStorageFull => true,
+        else => false,
+    };
+}
+
+/// Normalize storage failures only during read or pre-dispatch admission.
+pub fn replicaStorageAvailabilityError(err: anyerror) anyerror {
+    return if (replicaStorageFailure(err)) error.StorageReadTemporarilyUnavailable else err;
+}
+
+pub fn beforeMountedProposal(err: anyerror) anyerror {
+    return switch (replicaStorageAvailabilityError(err)) {
         error.QuorumUnavailable,
         error.ReadUnavailable,
         error.StorageReadTemporarilyUnavailable,
@@ -247,7 +259,9 @@ pub fn mountedDelivery(result: anyerror!void) !void {
         error.ProposalBudgetExhausted,
         error.ReadApplyBudgetExhausted,
         => error.StorageReadTemporarilyUnavailable,
-        else => err,
+        // A raw storage failure escaping the proposal path has no proof of
+        // rejection. Preserve ambiguity, including across the storage ABI.
+        else => if (replicaStorageFailure(err)) error.RaftBatchWriteOutcomeUnknown else err,
     };
 }
 
@@ -261,6 +275,11 @@ test "retained read client search cohort preserves uncertainty at the mounted de
         error.DeadlineExceeded,             error.Canceled,         error.PreDispatchDecisionAdmissionUnavailable,
     }) |failure| try std.testing.expectError(failure, mountedDelivery(failure));
     try std.testing.expectError(error.TopologyChanged, mountedDelivery(error.ConfigurationSealed));
+    for ([_]anyerror{ error.RecoveryRequired, error.ApplicationRecoveryRequired, error.NoSpaceLeft, error.DiskQuota, error.ApplyStorageFull }) |failure| {
+        try std.testing.expectEqual(error.StorageReadTemporarilyUnavailable, replicaStorageAvailabilityError(failure));
+        try std.testing.expectEqual(error.MountedOwnerPending, beforeMountedProposal(failure));
+        try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, mountedDelivery(failure));
+    }
     try mountedDelivery({});
 }
 

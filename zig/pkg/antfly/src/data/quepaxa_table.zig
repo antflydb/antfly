@@ -1668,14 +1668,7 @@ pub const TableHost = struct {
     }
 };
 
-/// Normalize replica storage failures before the read or admission callback
-/// crosses a runtime boundary. Dispatched proposals use unknownWriteOutcome.
-fn replicaStorageAvailabilityError(err: anyerror) anyerror {
-    return switch (err) {
-        error.RecoveryRequired, error.ApplicationRecoveryRequired, error.NoSpaceLeft, error.DiskQuota, error.ApplyStorageFull => error.StorageReadTemporarilyUnavailable,
-        else => err,
-    };
-}
+const replicaStorageAvailabilityError = @import("statement_recovery.zig").replicaStorageAvailabilityError;
 
 // A certified prefix can end in slots with no application payload.
 // Never infer that a gap is harmless from the index difference. The raw
@@ -3148,7 +3141,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         // An ordinary request or a different reservation won
                         // this identity. Resolve it at a fresh applied prefix.
                         if (err == error.RequestConflict and client != null) return error.PrefixChanged;
-                        if (!dispatched) return err;
+                        if (!dispatched) return replicaStorageAvailabilityError(err);
                         if (read.batch_effects) |effects| effects.* = true;
                         // The caller must be able to find the attempted slot
                         // even if delivery or the response was interrupted.
@@ -3309,7 +3302,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             // Compare the full ordered prefix before reopening any document
             // reader. The original descriptor may no longer be installed.
             var current: WorkObservation = .{ .mount = self, .prefix_only = true };
-            _ = try quorum.run(.admission, observeWork, .{ self, &current, random });
+            _ = quorum.run(.admission, observeWork, .{ self, &current, random }) catch |err|
+                return replicaStorageAvailabilityError(err);
             if (!self.publicServing() or !std.meta.eql(expected, current.prefix)) return error.PrefixChanged;
         }
 
@@ -3388,7 +3382,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         try self.peer.io.sleep(.fromMilliseconds(1), .awake);
                         continue;
                     },
-                    else => return err,
+                    else => return replicaStorageAvailabilityError(err),
                 };
                 break;
             }
