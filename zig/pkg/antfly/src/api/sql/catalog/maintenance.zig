@@ -58,15 +58,13 @@ fn wait(root: *execution.Adapter) !void {
 }
 
 fn tableForIndex(root: *execution.Adapter, a: A, name: ast.Name) !catalog.Table {
-    const path = root.ddl_search_path;
-    const use_path = name.namespace == null and name.database == null and path != null;
-    const count = if (use_path) path.?.len else 1;
-    const targets = try a.alloc(domain.RelationTarget, count);
-    for (targets, 0..) |*target, i| target.* = .{ .database = name.database orelse root.database, .namespace = if (use_path) path.?.entries[i].slice() else name.namespace orelse root.namespace, .name = name.table };
+    const targets = try @import("catalog.zig").maintenanceIndexTargets(a, root.context, root.database, root.namespace, name, root.ddl_search_path);
+    if (targets.len == 0) return error.SqlIndexNotFound;
     const request: domain.ResolveMany = .{ .relations = targets, .include_query_definitions = true, .expected_revision = root.revision };
     const bytes = try root.server.source.systemCatalog(a, root.context, .{ .resolve_many = request });
     const cut = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
     try cut.validateRelations(request);
+    try root.context.checkCatalogIncarnation(cut.relation_epoch);
     for (cut.relations, targets) |found, target| if (found) |owner| {
         root.revision = cut.revision;
         const backend = root.backend();
@@ -81,6 +79,7 @@ fn tableForIndex(root: *execution.Adapter, a: A, name: ast.Name) !catalog.Table 
 fn validateCut(table: catalog.Table, cut: metadata.AdminSnapshot) !void {
     const record = @import("../../tables.zig").findTableByName(&cut, table.physical_name) orelse return error.TableNotFound;
     if (record.table_id != table.id or !std.mem.eql(u8, record.schema_json, table.schema_json)) return error.PreparedGenerationChanged;
+    if (!std.meta.eql(record.sql_persistence, table.sql_persistence)) return error.SqlRelationOwnerChanged;
     if (record.restore_backup_id.len != 0 or record.relational_retirement_json.len != 0) return error.TableTransitionActive;
     var count: usize = 0;
     for (cut.ranges) |range| if (range.table_id == table.id) {
@@ -363,11 +362,13 @@ pub fn attachStatistics(root: *execution.Adapter, backing: A, table: catalog.Tab
 
 fn observeIndexes(root: *execution.Adapter, a: A, table: catalog.Table) !@import("../../relational_index/status.zig").Collection {
     const reader = root.server.table_reads orelse return error.UnsupportedSqlExecution;
+    var context = root.context;
+    context.sql_relation_owner_minter = try @import("relation_lifetimes.zig").ownerMinterForRelation(root.server, context, table.sql_persistence);
     while (true) {
-        try root.context.ensureActive();
+        try context.ensureActive();
         // Status performs a before/after catalog check. Retry an unstable
         // observation without changing or readmitting the repair owner ticket.
-        return @import("../../relational_index/status.zig").collectAll(a, root.server.source, reader, table.physical_name, table.schema_json, root.context) catch |err| switch (err) {
+        return @import("../../relational_index/status.zig").collectAll(a, root.server.source, reader, table.physical_name, table.schema_json, context) catch |err| switch (err) {
             error.TopologyChanged, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.Unavailable => {
                 try wait(root);
                 continue;
@@ -399,6 +400,9 @@ fn readyIndexes(root: *execution.Adapter, a: A, table: catalog.Table, selected: 
 }
 
 fn reindex(root: *execution.Adapter, a: A, scratch_backing: A, table: catalog.Table, selected: ?[]const u8) !void {
+    // The replicated repair ticket has no native participant descriptor or
+    // owner-bound ACK. A successful status read cannot authorize a repair.
+    if (table.sql_persistence != null) return error.UnsupportedSqlExecution;
     // Reuse the /indexes replicated ticket protocol and wait on every exact
     // owner. UNIQUE/FK support keeps its ordinary write-side enforcement.
     const reader = root.server.table_reads orelse return error.UnsupportedSqlExecution;
@@ -480,4 +484,40 @@ test "SQL relation lifetime maintenance captures exact native image route and re
     changed.data_generation += 1;
     try std.testing.expectError(error.SqlRelationOwnerChanged, nativeMaintenanceFence(std.testing.allocator, cut, 11, "maintenance_owner", changed, 13, null));
     try std.testing.expectError(error.TableNotFound, nativeMaintenanceFence(std.testing.allocator, cut, 11, "maintenance_owner", p, 29, null));
+}
+
+test "SQL relation lifetime maintenance rejects native REINDEX before issuing repair tickets" {
+    const a = std.testing.allocator;
+    var root: execution.Adapter = .{ .server = undefined, .identity = undefined, .context = .{} };
+    var table: catalog.Table = .{
+        .id = 11,
+        .physical_name = "maintenance_owner",
+        .schema_version = 1,
+        .columns = &.{},
+        .storage_mode = .relational,
+        .sql_persistence = .{ .kind = .temporary, .owner_node_id = 7, .owner_store_id = 9, .generation_instance = @splat(3), .data_generation = 1, .owner = .{
+            .connection_id = @splat(2),
+            .wire_epoch = @splat(3),
+            .execution_instance = @splat(4),
+            .connection_generation = 1,
+            .principal_digest = @splat(5),
+        } },
+    };
+    root.context.sql_relation_owner = table.sql_persistence.?.owner;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const targets = @import("catalog.zig").maintenanceIndexTargets;
+    var buffer: [72]u8 = undefined;
+    const private = try root.context.sql_relation_owner.?.namespace(&buffer);
+    const implicit = try targets(arena.allocator(), root.context, "default", "public", .{ .table = "by_id" }, null);
+    try std.testing.expectEqual(@as(usize, 2), implicit.len);
+    try std.testing.expectEqualStrings(private, implicit[0].namespace);
+    try std.testing.expectEqualStrings("public", implicit[1].namespace);
+    const explicit = try targets(arena.allocator(), root.context, "default", "public", .{ .namespace = "pg_temp", .table = "by_id" }, null);
+    try std.testing.expectEqual(@as(usize, 1), explicit.len);
+    try std.testing.expectEqualStrings(private, explicit[0].namespace);
+    try std.testing.expectError(error.UnsupportedSqlExecution, reindex(&root, a, a, table, "by_id"));
+    table.sql_persistence.?.kind = .unlogged;
+    table.sql_persistence.?.owner = null;
+    try std.testing.expectError(error.UnsupportedSqlExecution, reindex(&root, a, a, table, null));
 }

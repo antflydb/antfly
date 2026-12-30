@@ -339,6 +339,7 @@ fn publishedTargets(source: *const checkpoint.Checkpoint) !void {
 }
 
 test "CUDA Inkling 2 vocabulary loss seeds the five residual sources and captures loop attention" {
+    try built_architectures.skipUnless(.inkling2);
     const a = std.testing.allocator;
     const path = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.Inkling2FixtureRequired;
     var source = try checkpoint.Checkpoint.open(a, path);
@@ -455,6 +456,7 @@ test "CUDA Inkling 2 vocabulary loss seeds the five residual sources and capture
 }
 
 test "CUDA Inkling 2 vocabulary loss updates every stored attention adapter" {
+    try built_architectures.skipUnless(.inkling2);
     const a = std.testing.allocator;
     const path = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.Inkling2FixtureRequired;
     var source = try checkpoint.Checkpoint.open(a, path);
@@ -688,6 +690,7 @@ test "CUDA Inkling 2 vocabulary loss updates every stored attention adapter" {
 }
 
 test "CUDA Inkling 2 vocabulary loss static adjoint publishes BF16" {
+    try built_architectures.skipUnless(.inkling2);
     @setFloatMode(.strict);
     const convolution = @import("ops/cuda/causal_depthwise4_bf16.zig");
     const row_count: u32 = 5;
@@ -730,3 +733,5 @@ test "CUDA Inkling 2 vocabulary loss static adjoint publishes BF16" {
         try std.testing.expectEqual(value, bits);
     }
 }
+
+const built_architectures = @import("architectures/built.zig");

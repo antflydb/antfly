@@ -39,7 +39,7 @@ fn pairedProjectionUse(index: usize, entry: []const u8) r.ProgramUse {
 }
 
 pub const regions = r.regions(&.{
-    r.shared(r.nativeFamily("src/graph/templates/cuda_attention_scalar_phases.cuh", "", "attention.scalar_phases", struct {
+    r.shared(r.nativeFamily("../../lib/tile/src/templates/cuda_attention_scalar_phases.cuh", "", "attention.scalar_phases", struct {
         pub const source_0 = @import("antfly_tile").native_attention.CausalWindow.cudaSource() ++ @import("antfly_tile").native_attention.DecodeReplay.cudaSource();
     }), &.{.{ .operation = "attention.window_replay", .source = "../../lib/tile/src/native_attention.zig", .scope = .phase, .precision = "native wrapping U32 bounds and ordered device scalar acquisition", .schedule = "caller-owned guards; scalar and first/last-query tile bounds" }}),
     r.shared(r.metalFamily("training.adamw", metal_phases.adamw), &.{.{ .operation = "training.adamw", .source = "../../lib/tile/src/native_math.zig", .scope = .phase, .precision = "F32 ordered moments and decay", .schedule = "pointwise; preserve aliasing, gradient clear and optional flag" }}),
@@ -51,6 +51,12 @@ pub const regions = r.regions(&.{
     r.shared(r.cudaFamily("attention.relative_helpers", @import("native/attention_programs.zig").cuda_relative), &.{.{ .operation = "projection.ordered_products", .source = "../../lib/tile/src/native_projection.zig", .scope = .phase, .precision = "F32 combined relative products and probability VJP dot", .schedule = "ordered scalar coordinates; forward and backward share the identical score helper" }}),
     r.shared(r.nativeFamily("src/ops/cuda/kernels/relative_attention_tensor_tiles.cuh", "", "attention.relative_online.schedule0", @import("native/attention_programs.zig").cuda_tensor_online), &.{.{ .operation = "attention.online", .source = "../../lib/tile/src/native_attention.zig", .scope = .phase, .precision = "F32 finite-sentinel guards and expf; preserve F16/BF16 publication", .schedule = "native MMA/warp schedule retains maximum, probability reduction and rescale barriers" }}),
     r.shared(r.nativeFamily("src/ops/cuda/kernels/relative_attention_tensor_tiles.cuh", "", "attention.relative_online.schedule1", @import("native/attention_programs.zig").cuda_tensor_online), &.{.{ .operation = "attention.online", .source = "../../lib/tile/src/native_attention.zig", .scope = .phase, .precision = "F32 finite-sentinel guards and expf; preserve F16/BF16 publication", .schedule = "native MMA/warp schedule retains maximum, probability reduction and rescale barriers" }}),
+    r.nativeFamily("src/ops/cuda/kernels/bf16_mirror_epilogues.cuh", "", "normalization.layer_norm_bf16_mirror", struct {
+        pub const sources = @import("../native_sources.zig").sources(@import("antfly_tile").bf16_mirror_epilogues.layer_norm_cuda_source, .cuda);
+    }),
+    r.nativeFamily("src/ops/cuda/kernels/bf16_mirror_epilogues.cuh", "", "elementwise.gelu_erf_bf16_mirror", struct {
+        pub const sources = @import("../native_sources.zig").sources(@import("antfly_tile").bf16_mirror_epilogues.gelu_cuda_source, .cuda);
+    }),
     r.nativeFamily("src/ops/cuda/kernels/gliner25_attention_fp32.cuh", "", "attention.disentangled_rows_f32", struct {
         pub const sources = @import("../native_sources.zig").sources(@import("antfly_tile").disentangled_attention_rows.cuda_source, .cuda);
     }),
@@ -149,6 +155,14 @@ pub const regions = r.regions(&.{
     r.metalFamily("quant_metal.dense_f16_multi_row", @import("native/metal_quant_metal_dense_f16_multi_row.zig")),
     r.metalFamily("quant_metal.dense_bf16_multi_row", @import("native/metal_quant_metal_dense_bf16_multi_row.zig")),
     r.metalFamily("quant_metal.q4_0_mm_sg", @import("native/metal_quant_metal_q4_0_mm_sg.zig")),
+    // The launch shape of every production Metal small-batch route (formerly the quant-kernel-codegen launch-shape table).
+    // The Q4_0 small-batch kernel with its helpers and the native projection schedules (formerly in the quant-kernel-codegen Metal region).
+    r.metalFamily("quant_metal.q4_0_small_batch", struct {
+        pub const source_0 = encodedRuntimeMetal(@import("antfly_tile").quant_metal_small_batch.q4_0_region);
+    }),
+    r.nativeFamily(r.metal_kernels_m, "", "quant_metal.small_batch_launch", struct {
+        pub const source_0 = @import("antfly_tile").quant_metal_small_batch.launch_table;
+    }),
     r.metalFamily("quant_metal.q8_0_mm_sg", @import("native/metal_quant_metal_q8_0_mm_sg.zig")),
     r.metalFamily("projection.quant_matmul", @import("native/metal_projection_quant_matmul.zig")),
     r.metalFamily("attention.prefill_sg8", @import("native/metal_attention_prefill_sg8.zig")),
@@ -160,6 +174,17 @@ pub const regions = r.regions(&.{
     r.cudaFamily("quant_cuda.q4_q8", @import("native/cuda_quant_cuda_q4_q8.zig")),
     r.cudaFamily("quant_cuda.q6_q8_head", @import("native/cuda_quant_cuda_q6_q8_head.zig")),
     r.cudaFamily("quant_cuda.q4_0_tile", @import("native/cuda_quant_cuda_q4_0_tile.zig")),
+    r.cudaFamily("quant_cuda.q4_0_q8_1_pair_dot", struct {
+        pub const source_0 = @import("antfly_tile").q4_0_q8_1_dot.packed_pair_helper;
+    }),
+    // The promoted Q4_0 projections (formerly the quant-kernel-codegen "promoted matmul" region).
+    r.cudaFamily("quant_cuda.q4_0_projection_rows", struct {
+        pub const source_0 = @import("antfly_tile").q4_0_projection_rows.promoted_region;
+    }),
+    // The runtime-wired opt-in Q4_0 candidates and the q8_1 row quantizer (formerly in the quant-kernel-codegen dev matmul region).
+    r.cudaFamily("quant_cuda.q4_0_q8_1_candidates", struct {
+        pub const source_0 = @import("antfly_tile").q4_0_projection_rows.candidate_region;
+    }),
     r.cudaFamily("quant_cuda.tc_hmma", @import("native/cuda_quant_cuda_tc_hmma.zig")),
     r.cudaFamily("quant_cuda.k_quant", @import("native/cuda_quant_cuda_k_quant.zig")),
     r.cudaFamily("quant_cuda.row_gemv", @import("native/cuda_quant_cuda_row_gemv.zig")),
@@ -177,7 +202,6 @@ pub const regions = r.regions(&.{
     r.nativeFamily("src/ops/cuda/kernels/encoder_multimodal_programs.cuh", "", "statistics.score_bf16_warp256", row_statistics.bf16_narrow_exports),
     r.shared(r.nativeFamily("src/ops/cuda/kernels/encoder_multimodal_programs.cuh", "", "audio.frontend", @import("native/audio_bindings.zig").cuda_frontend), &.{.{ .operation = "audio.frontend", .source = "../../lib/tile/src/native_audio.zig", .scope = .body, .precision = "F32 explicit RN arithmetic and fmaxf(zero, value); wide batch bases", .schedule = "serial strided channels and per-element window/magnitude/log/permutation" }}),
     r.shared(r.nativeFamily("src/ops/cuda/kernels/encoder_multimodal_programs.cuh", "", "audio.fixed512", @import("native/audio_bindings.zig")), &.{ .{ .operation = "audio.fft", .source = "../../lib/tile/src/native_audio.zig", .scope = .phase, .precision = "F32 explicit __fadd_rn/__fsub_rn/__fmul_rn", .schedule = "512-point radix2; 256 threads; retain split or float2 temporaries" }, .{ .operation = "audio.mel_projection", .source = "../../lib/tile/src/native_audio.zig", .scope = .phase, .source_index = 1, .precision = "F32 sparse filter sum with explicit product/add rounding and nonfinite full-spectrum traversal", .schedule = "128 filters; fixed plan; block-wide nonfinite vote" } }),
-    r.nativeFamily("src/ops/cuda/kernels/encoder_multimodal_programs.cuh", "", "quant_cuda.bshd", @import("native/cuda_quant_cuda_bshd.zig")),
     r.nativeFamily("src/ops/cuda/kernels/local_relative_attention_program.cuh", "", "attention.local_relative_source", @import("native/cuda_local_relative_source.zig")),
     r.metalFamily("attention.kv_seed", @import("native/metal_attention_kv_seed.zig")),
     r.metalFamily("attention.qkv_split", @import("native/metal_attention_qkv_split.zig")),
@@ -242,8 +266,6 @@ pub const regions = r.regions(&.{
     r.shared(r.cudaSourceFamily("tensor.layout.direct", program.render(@embedFile("native/cuda/tensor_layout.cu"), .{ .window_pack = layout_bindings.cuda.window_pack, .window_unpack = layout_bindings.cuda.window_unpack, .transpose = layout_bindings.cuda.transpose, .take_rows = layout_bindings.cuda.take_rows, .slice_rows = layout_bindings.cuda.slice_rows, .repeat_rows = layout_bindings.cuda.repeat_rows, .concat_rows = layout_bindings.cuda.concat_rows, .sum_weighted_rank_pairs8 = @import("antfly_tile").native_projection.cuda_sum_weighted_rank_pairs8, .channel_coordinates = (@import("antfly_tile").layout.DenseIndex4{ .axes = .{ "c", "x", "y", "b" }, .extents = .{ "channels", "width", "height" } }).native("unsigned int"), .interleaved_three_stores = (@import("antfly_tile").layout.InterleavedRows{ .parts = 3 }).nativeStores(&.{ "first", "second", "third" }, "input", "idx", "src", "dim") })), &.{ .{ .operation = "layout.rows", .source = "../../lib/tile/src/native_layout.zig", .scope = .phase, .precision = "F32 bit-preserving; U32 indices", .schedule = "existing coordinate schedule", .source_index = 8, .export_name = "antfly_take_rows_f32" }, .{ .operation = "layout.rows", .source = "../../lib/tile/src/native_layout.zig", .scope = .phase, .precision = "F32 bit-preserving; U32 indices", .schedule = "existing coordinate schedule", .source_index = 9, .export_name = "antfly_slice_last_dim_f32" }, .{ .operation = "layout.rows", .source = "../../lib/tile/src/native_layout.zig", .scope = .phase, .precision = "F32 bit-preserving; U32 indices", .schedule = "existing coordinate schedule", .source_index = 10, .export_name = "antfly_repeat_first_row_f32" }, .{ .operation = "layout.rows", .source = "../../lib/tile/src/native_layout.zig", .scope = .phase, .precision = "F32 bit-preserving; U32 indices", .schedule = "existing coordinate schedule", .source_index = 11, .export_name = "antfly_concat_lastdim_f32" }, .{ .operation = "layout.transpose", .source = "../../lib/tile/src/native_layout.zig", .scope = .phase, .precision = "F32 bit-preserving; U32 indices", .schedule = "existing coordinate schedule", .source_index = 29, .export_name = "antfly_primitive_transpose_2d_f32" }, .{ .operation = "layout.rows", .source = "../../lib/tile/src/native_layout.zig", .scope = .phase, .precision = "F32 bit-preserving; U32 indices", .schedule = "existing coordinate schedule", .source_index = 14, .export_name = "antfly_pack_windows_f32" }, .{ .operation = "layout.rows", .source = "../../lib/tile/src/native_layout.zig", .scope = .phase, .precision = "F32 bit-preserving; U32 indices", .schedule = "existing coordinate schedule", .source_index = 15, .export_name = "antfly_unpad_windows_f32" } }),
     r.shared(r.shared(r.cudaSourceFamily("training.direct", program.render(@embedFile("native/cuda/training.cu"), cuda_phases.training)), &.{ .{ .operation = "training.adamw", .source = "../../lib/tile/src/native_math.zig", .scope = .phase, .source_index = 1, .export_name = "antfly_training_adamw_f32", .precision = "F32 left-associated second moment and original decay", .schedule = "pointwise in-place publication" }, .{ .operation = "statistics.tree", .source = "../../lib/tile/src/native_statistics.zig", .scope = .phase, .source_index = 2, .export_name = "antfly_training_sum_squares_f32", .precision = "F32 existing tree association and nonfinite policy", .schedule = "native scratch publication and exact halving stages" }, .{ .operation = "statistics.tree", .source = "../../lib/tile/src/native_statistics.zig", .scope = .phase, .source_index = 7, .export_name = "antfly_deberta_attention_backward_scores_f32", .precision = "F32 existing tree association and nonfinite policy", .schedule = "native scratch publication and exact halving stages" } }), &.{.{ .operation = "statistics.tree", .source = "../../lib/tile/src/native_statistics.zig", .scope = .phase, .source_index = 7, .export_name = "antfly_deberta_attention_backward_scores_f32", .precision = "F32 fmaxf/sum with original mask and zero-denominator policy", .schedule = "block-shared halving trees; retain scratch-reuse barriers" }}),
     r.encodedMetalSourceFamily("recurrence.packed_hd128", @embedFile("native/metal/packed_recurrence_hd128.m")),
-    r.encodedMetalSourceFamily("projection.f16_tiled", @embedFile("native/metal/projection_f16_tiled.m")),
-    r.encodedMetalSourceFamily("attention.segmented_hd64", @embedFile("native/metal/attention_segmented_hd64.m")),
     r.shared(r.shared(r.encodedMetalSourceFamily("attention.direct", program.render(@embedFile("native/metal/attention_direct.m"), metal_phases.boundary)), &.{ .{ .operation = "statistics.tree", .source = "../../lib/tile/src/native_statistics.zig", .scope = .phase, .source_index = 8, .export_name = "antfly_sdpa_f32_segments", .precision = "F32 existing tree association and nonfinite policy", .schedule = "native scratch publication and exact halving stages" }, .{ .operation = "statistics.tree", .source = "../../lib/tile/src/native_statistics.zig", .scope = .phase, .source_index = 11, .export_name = "antfly_sdpa_grouped_softmax", .precision = "F32 existing tree association and nonfinite policy", .schedule = "native scratch publication and exact halving stages" }, .{ .operation = "statistics.tree", .source = "../../lib/tile/src/native_statistics.zig", .scope = .phase, .source_index = 19, .export_name = "antfly_deberta_relative_score_softmax_pv_f32", .precision = "F32 existing tree association and nonfinite policy", .schedule = "native scratch publication and exact halving stages" } }), &.{ .{ .operation = "projection.ordered_products", .source = "../../lib/tile/src/native_projection.zig", .scope = .phase, .source_index = 18, .export_name = "antfly_disentangled_relative_attention_f32", .precision = "F32 combined three-product expression before accumulator addition", .schedule = "ordered scalar relative scores; no reassociation with CUDA termwise schedule" }, .{ .operation = "projection.dot", .source = "../../lib/tile/src/native_projection.zig", .scope = .phase, .precision = "F32 ordered score dot", .schedule = "native scalar score traversal", .source_index = 7, .export_name = "antfly_sdpa_f32" }, .{ .operation = "statistics.maximum", .source = "../../lib/tile/src/native_statistics.zig", .scope = .phase, .precision = "F32 native max", .schedule = "shared halving tree", .source_index = 12, .export_name = "antfly_sdpa_f32_tg" }, .{ .operation = "attention.visibility", .source = "../../lib/tile/src/native_attention.zig", .scope = .phase, .precision = "U32 positions/window", .schedule = "causal window", .source_index = 20, .export_name = "antfly_attention_f32" } }),
     r.shared(r.encodedMetalSourceFamily("audio.direct", program.render(@embedFile("native/metal/audio.m"), @import("native/audio_bindings.zig").metal)), &.{ .{ .operation = "audio.frontend", .source = "../../lib/tile/src/native_audio.zig", .scope = .body, .source_index = 1, .export_name = "antfly_audio_frontend", .precision = "F32 native arithmetic; U32 indexing", .schedule = "per-element window/magnitude/log/permutation and serial strided channel normalization" }, .{ .operation = "convolution.stencil3_tiled", .source = "../../lib/tile/src/native_convolution.zig", .scope = .body, .source_index = 5, .export_name = "antfly_audio_conv_tiled", .precision = "F32 native contraction; optional bias before reduction; valid K-tail traversal", .schedule = "16x16 output and K16 staging; 16x16 threads", .threads = @import("antfly_tile").native_convolution.Stencil3x3Stride2Tile16.threads, .static_scratch_bytes = @import("antfly_tile").native_convolution.Stencil3x3Stride2Tile16.scratch_bytes }, .{ .operation = "convolution.stencil3_indexing", .source = "../../lib/tile/src/native_convolution.zig", .scope = .phase, .source_index = 6, .export_name = "antfly_audio_conv_matrix", .precision = "U32 coordinates with original signed cast and padding", .schedule = "MMA 16x16 output; K32 staging; existing 8x8 fragment ownership" }, .{ .operation = "audio.fft", .source = "../../lib/tile/src/native_audio.zig", .scope = .phase, .precision = "F32 ordinary products", .schedule = "512-point radix2, 256 threads", .source_index = 2, .export_name = "antfly_audio_fft512" }, .{ .operation = "audio.fft", .source = "../../lib/tile/src/native_audio.zig", .scope = .phase, .precision = "F32 separate ADD/SUB/MUL rounding", .schedule = "512-point radix2, 256 threads", .source_index = 4, .export_name = "antfly_audio_logmel" } }),
     // Preserve existing source keys after retiring the unused F32 conversion.
@@ -316,3 +338,17 @@ pub const regions = r.regions(&.{
     r.nativeFamily("src/ops/cuda/prototypes/bidirectional_delta_training.cu", "", "recurrence.delta_chunk", @import("native/cuda_gated_delta_step.zig").chunk),
     r.nativeFamily("src/ops/cuda/prototypes/bidirectional_delta_training.cu", "", "reduce.rotary.grouped_bf16", @import("native/cuda_reduce_rope.zig").grouped_training),
 });
+
+/// Metal runtime-region encoding: one string literal a line, blank lines skipped.
+fn encodedRuntimeMetal(comptime text: []const u8) []const u8 {
+    comptime {
+        @setEvalBranchQuota(100_000_000);
+        const encoding = @import("../source_boundary.zig");
+        const policy = encoding.MetalLines{ .skip_empty = true, .terminated_only = false };
+        const size = encoding.metalEncodedSize(text, r.metal_indent, policy);
+        var buffer: [size]u8 = undefined;
+        encoding.encodeMetal(&buffer, text, r.metal_indent, policy);
+        const result = buffer;
+        return &result;
+    }
+}

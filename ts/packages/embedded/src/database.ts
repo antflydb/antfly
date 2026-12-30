@@ -13,6 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import { randomUUID } from "node:crypto";
 import * as fsp from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { validateAbi } from "./abi.js";
@@ -140,6 +141,33 @@ export interface ArtifactOriginCounts {
 
 function keySlice(key: string | Uint8Array): SliceArg {
   return typeof key === "string" ? stringSlice(key) : sliceOf(toRawBytes(key));
+}
+
+function archivePin(digest: unknown): SliceArg {
+  if (typeof digest !== "string" || !/^[0-9a-fA-F]{64}$/.test(digest))
+    throw new InvalidArgumentError("Expected a 64-character hexadecimal sourceSha256");
+  return stringSlice(digest);
+}
+
+function validateArchivePath(path: string, suffix: ".afb" | ".afe", keyring?: string): void {
+  if (typeof path !== "string" || path.includes("\0") || !path.endsWith(suffix))
+    throw new InvalidArgumentError("Invalid archive path");
+  if (suffix === ".afe" && (typeof keyring !== "string" || !keyring || keyring.includes("\0")))
+    throw new InvalidArgumentError("Invalid archive keyring path");
+}
+
+function backupTables(options: { tables?: string[] }): string[] | undefined {
+  if (
+    !options ||
+    typeof options !== "object" ||
+    Array.isArray(options) ||
+    Object.keys(options).some((key) => key !== "tables")
+  )
+    throw new InvalidArgumentError("Expected backup options");
+  const { tables } = options;
+  if (tables !== undefined && (!Array.isArray(tables) || tables.some((t) => typeof t !== "string")))
+    throw new InvalidArgumentError("Expected a table list");
+  return tables;
 }
 
 function writeIntentValueBytes(w: WriteIntent): Buffer {
@@ -472,9 +500,7 @@ export class Database implements AsyncDisposable {
     options: { tables?: string[] },
     consume: (bytes: Uint8Array) => T | Promise<T>
   ): Promise<T> {
-    const { tables } = options;
-    if (tables !== undefined && !Array.isArray(tables))
-      throw new InvalidArgumentError("Expected a table list");
+    const tables = backupTables(options);
     const scope = tables === undefined ? undefined : jsonSlice({ tables });
     return this.#run(async (handle) => {
       const out = newBufferOut();
@@ -494,17 +520,30 @@ export class Database implements AsyncDisposable {
     return this.#invokeCode(this.#native.dbImportBackup, sliceOf(toRawBytes(backup)));
   }
 
+  /**
+   * Stream a plaintext .afb into this empty, writable database under its storage policy.
+   * Pin the whole file, including its checksum, with 64 hexadecimal digits.
+   * Inspect the handle after OutcomeUnknownError before retrying.
+   */
+  async importBackupFile(path: string, options?: { sourceSha256: string }): Promise<void> {
+    validateArchivePath(path, ".afb");
+    const pin = options === undefined ? stringSlice("") : archivePin(options?.sourceSha256);
+    const fn = this.#native.dbImportBackupFile;
+    if (!fn) throw new UnsupportedError("Loaded libantfly lacks streaming .afb import");
+    await this.#invokeCode(fn, path, pin);
+  }
+
   /** Stream a database backup to a new .afe file using an independent keyring. */
   async backupEncryptedFile(
     path: string,
     keyring: string,
     options: { tables?: string[] } = {}
   ): Promise<void> {
+    validateArchivePath(path, ".afe", keyring);
+    const tables = backupTables(options);
     const fn = this.#native.dbBackupEncryptedFile;
     if (!fn) throw new UnsupportedError("Loaded libantfly lacks encrypted database archives");
-    if ([path, keyring].some((value) => value.includes("\0")))
-      throw new InvalidArgumentError("Invalid archive or keyring path");
-    await this.#invokeCode(fn, path, keyring, jsonSlice(options));
+    await this.#invokeCode(fn, path, keyring, jsonSlice({ tables }));
   }
 
   /** Stream a .afe archive into an unpublished generation. Pin the entire ciphertext with sourceSha256. */
@@ -514,30 +553,30 @@ export class Database implements AsyncDisposable {
     options: string | { sourceSha256: string; stagingDir?: string } = ""
   ): Promise<void> {
     // Older callers pass a staging directory as the third argument.
+    validateArchivePath(path, ".afe", keyring);
     const stagingDir = typeof options === "string" ? options : (options?.stagingDir ?? "");
-    if ([path, keyring, stagingDir].some((value) => value.includes("\0")))
-      throw new InvalidArgumentError("Invalid archive, keyring or staging path");
+    if (typeof stagingDir !== "string" || stagingDir.includes("\0"))
+      throw new InvalidArgumentError("Invalid archive staging path");
     if (typeof options !== "string") {
-      const digest = options?.sourceSha256;
-      if (typeof digest !== "string" || !/^[0-9a-fA-F]{64}$/.test(digest))
-        throw new InvalidArgumentError("Expected a 64-character hexadecimal sourceSha256");
+      const digest = archivePin(options?.sourceSha256);
       const pinned = this.#native.dbImportEncryptedFilePinned;
       if (!pinned) throw new UnsupportedError("Loaded libantfly lacks pinned archive import");
-      return this.#invokeCode(pinned, path, keyring, stagingDir, stringSlice(digest));
+      return this.#invokeCode(pinned, path, keyring, stagingDir, digest);
     }
     const fn = this.#native.dbImportEncryptedFile;
     if (!fn) throw new UnsupportedError("Loaded libantfly lacks encrypted database archives");
     await this.#invokeCode(fn, path, keyring, stagingDir);
   }
 
+  /**
+   * Stream a plaintext .afb and atomically replace an earlier backup.
+   * Older libraries without antfly_db_backup_file require a new destination.
+   */
   async backupToFile(path: string, options: { tables?: string[] } = {}): Promise<void> {
-    if (path.includes("\0") || !path.endsWith(".afb"))
-      throw new InvalidArgumentError("Invalid .afb path");
+    validateArchivePath(path, ".afb");
     const fn = this.#native.dbBackupFile;
-    if (!fn) return this.#withBackup(options, (bytes) => writeFileAtomically(path, bytes));
-    const { tables } = options;
-    if (tables !== undefined && !Array.isArray(tables))
-      throw new InvalidArgumentError("Expected a table list");
+    if (!fn) return this.#withBackup(options, (bytes) => writeNewArchive(path, bytes));
+    const tables = backupTables(options);
     await this.#invokeCode(fn, path, jsonSlice({ tables }));
   }
 
@@ -1018,13 +1057,9 @@ const finalizationRegistry = new FinalizationRegistry<{ native: NativeLibrary; h
   }
 );
 
-async function writeFileAtomically(path: string, data: Uint8Array, mode = 0o600): Promise<void> {
-  const dir = dirname(path);
-  const tmpPath = join(
-    dir,
-    `.${basename(path)}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
-  );
-  const handle = await fsp.open(tmpPath, "wx", mode);
+async function writeNewArchive(path: string, data: Uint8Array): Promise<void> {
+  const tmpPath = join(dirname(path), `.${basename(path)}.${randomUUID()}.tmp`);
+  const handle = await fsp.open(tmpPath, "wx", 0o600);
   try {
     try {
       await handle.writeFile(data);
@@ -1032,10 +1067,16 @@ async function writeFileAtomically(path: string, data: Uint8Array, mode = 0o600)
     } finally {
       await handle.close();
     }
-    await fsp.rename(tmpPath, path);
-  } catch (error) {
+    // Only the native file writer can rule out mounted databases and peer keyrings.
+    try {
+      await fsp.link(tmpPath, path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST")
+        throw new UnsupportedError("Replacing an existing .afb requires antfly_db_backup_file");
+      throw error;
+    }
+  } finally {
     await fsp.rm(tmpPath, { force: true });
-    throw error;
   }
 }
 

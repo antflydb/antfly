@@ -150,6 +150,10 @@ pub const Rewrite = struct {
 pub const PatternNode = struct {
     op: Op,
     inputs: []const PatternEdge = &.{},
+    /// An intermediate node whose result is also read outside the pattern
+    /// (or still held by the caller), after the output node in segment
+    /// order. The rewrite's apply supplies it (`Match.exportResult`).
+    exported: bool = false,
 };
 
 /// Tensor operand `operand` (counting only tensor operands, in parameter
@@ -173,6 +177,13 @@ pub const Match = struct {
     /// The wrapped backend, which runs the rewrite.
     pub fn backend(self: *const Match) ops.ComputeBackend {
         return self.plan.inner;
+    }
+
+    /// The result of exported pattern node `index`, which the rewrite
+    /// computed alongside its output. Every exported node needs one when
+    /// apply returns a result.
+    pub fn exportResult(self: *const Match, index: usize, value: CT) void {
+        self.nodes[index].out.inner = value;
     }
 
     /// The operands of pattern node `index` (which runs `op`) as the
@@ -590,6 +601,12 @@ pub const Error = error{
     PlanInterfaceChanged,
 };
 
+/// Values one forward can stage into token slots (`PlanCompute.stageToken`):
+/// a speculative round's choices and drafts.
+pub const max_token_stages = 2 * 17;
+
+const TokenStage = struct { handle: *Handle, slot: usize, staged: bool = false };
+
 pub const PlanCompute = struct {
     allocator: std.mem.Allocator,
     inner: ComputeBackend,
@@ -701,6 +718,10 @@ pub const PlanCompute = struct {
     segment_submission: bool = false,
     /// The open command frame holds a compute scope for its whole length.
     frame_scope: bool = false,
+    /// The forward's own calls take the parallel row kernels its frames
+    /// take (`Options.parallel_row_kernels` with `Options.frames`), so a
+    /// forward still being recorded runs the kernels its replays run.
+    forward_parallel_rows: bool = false,
     /// A command frame left open across a borrowed call (`carry_frames`):
     /// the next segment continues it.
     carried_frame: bool = false,
@@ -716,13 +737,13 @@ pub const PlanCompute = struct {
     /// Frames submit without waiting; each waits for its predecessor first
     /// (`setPipelined`). One frame runs while the host encodes the next.
     pipelined: bool = false,
-    /// Hand a pipelined frame's commands over before its predecessor has
-    /// been waited for. Null takes `ANTFLY_INFERENCE_PLAN_STREAM_AHEAD`.
-    stream_ahead: ?bool = null,
     /// The one-value result the frame that computes it copies into a mapped
     /// token slot (`stageToken`).
-    token_stage: ?struct { handle: *Handle, slot: usize } = null,
-    token_staged: bool = false,
+    /// One-value results the frames that compute them copy into mapped token
+    /// slots (`stageToken`): a greedy step's token, or a speculative round's
+    /// choices and drafts.
+    token_stages: [max_token_stages]TokenStage = undefined,
+    token_stage_len: usize = 0,
     /// What optional entries answered, by operator and plain operands, so
     /// an unguided forward need not end a segment to ask again.
     outcomes: std.AutoHashMapUnmanaged(u64, Outcome) = .empty,
@@ -834,8 +855,7 @@ pub const PlanCompute = struct {
         while (foreign_it.next()) |handle| self.destroyHandle(handle.*);
         self.foreign.clearRetainingCapacity();
         self.readback = null;
-        self.token_stage = null;
-        self.token_staged = false;
+        self.token_stage_len = 0;
     }
 
     /// Bind an unbound plan to the backend of a new request. `inner` must
@@ -1139,6 +1159,17 @@ pub const PlanCompute = struct {
         // A backend that plans device allocations frames only forwards that
         // replay them: an unguided forward allocates cold.
         self.frames_ready = self.inner.vtable.regions.plan_segment.begin_forward == null;
+        // A recorded forward's frames run the parallel row kernels; its
+        // first, unrecorded forward runs its calls outside frames. Give
+        // those calls the same kernels: without them a Metal decode past
+        // 4,096 keys took the one-thread-per-head attention (3.5 s for one
+        // Gemma 4 assistant read over 18,285 rows) and other rows took the
+        // eager GEMV and norm kernels, so a first forward computed
+        // different bits from its replays.
+        if (self.options.parallel_row_kernels and self.options.frames and !self.forward_parallel_rows) {
+            self.forward_parallel_rows = true;
+            self.inner.decoderRuntimeSetParallelRowKernels(true);
+        }
         self.stats.forwards += 1;
         if (!self.temporaries_open) if (self.inner.vtable.regions.plan_segment.begin_temporaries) |begin_temporaries| {
             self.temporaries_open = begin_temporaries(self.inner.ptr);
@@ -1151,10 +1182,17 @@ pub const PlanCompute = struct {
     }
 
     /// Finish a forward: run what is pending and keep its call sequence.
+    fn endForwardParallelRows(self: *PlanCompute) void {
+        if (!self.forward_parallel_rows) return;
+        self.forward_parallel_rows = false;
+        self.inner.decoderRuntimeSetParallelRowKernels(false);
+    }
+
     pub fn end(self: *PlanCompute) !void {
         defer if (self.options.profile) {
             self.stats.forward_ns += monotonicNs() -| self.forward_start;
         };
+        defer self.endForwardParallelRows();
         self.flush_cause = "end";
         self.flush() catch |err| {
             self.endArenas(false);
@@ -1181,6 +1219,7 @@ pub const PlanCompute = struct {
 
     /// Drop a failed forward: pending nodes are discarded without running.
     pub fn abandon(self: *PlanCompute) void {
+        defer self.endForwardParallelRows();
         if (self.carried_frame) self.cancelFrame();
         for (self.nodes.items) |node| self.discard(node);
         self.nodes.clearRetainingCapacity();
@@ -1893,13 +1932,6 @@ pub const PlanCompute = struct {
         return interval;
     }
 
-    /// `ANTFLY_INFERENCE_PLAN_STREAM_AHEAD=1` hands a pipelined frame's
-    /// commands over before its predecessor has been waited for. Off until
-    /// a planned decode step has been timed with it.
-    fn streamAheadEnabled() bool {
-        return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PLAN_STREAM_AHEAD", false);
-    }
-
     /// `ANTFLY_INFERENCE_PLAN_TRACE_SEGMENTS=<n>` logs each segment of the
     /// plan's `n`th forward: its size, its first and last call, and what
     /// ended it.
@@ -2112,15 +2144,15 @@ pub const PlanCompute = struct {
     /// A backend that launches a segment without waiting for it (a CUDA
     /// graph) stages the token behind the launch, on the same stream.
     fn stageSubmittedToken(self: *PlanCompute) void {
-        if (self.token_stage) |stage| if (!self.token_staged) if (stage.handle.inner) |tensor| {
-            self.token_staged = self.inner.decoderRuntimeStageToken(tensor, stage.slot);
+        for (self.token_stages[0..self.token_stage_len]) |*stage| if (!stage.staged) if (stage.handle.inner) |tensor| {
+            stage.staged = self.inner.decoderRuntimeStageToken(tensor, stage.slot);
         };
     }
 
     fn endFrameScope(self: *PlanCompute) void {
         if (!self.frame_scope) return;
         self.frame_scope = false;
-        if (self.options.parallel_row_kernels) self.inner.decoderRuntimeSetParallelRowKernels(false);
+        if (self.options.parallel_row_kernels and !self.forward_parallel_rows) self.inner.decoderRuntimeSetParallelRowKernels(false);
         self.inner.decoderRuntimeEndPlannedComputeScope();
     }
 
@@ -2132,18 +2164,19 @@ pub const PlanCompute = struct {
             return;
         }
         self.endFrameScope();
-        if (self.token_stage) |stage| if (!self.token_staged) if (stage.handle.inner) |tensor| {
-            self.token_staged = self.inner.decoderRuntimeStageToken(tensor, stage.slot);
+        for (self.token_stages[0..self.token_stage_len]) |*stage| if (!stage.staged) if (stage.handle.inner) |tensor| {
+            stage.staged = self.inner.decoderRuntimeStageToken(tensor, stage.slot);
         };
         if (self.pipelined) {
-            // The host encoded this frame while its predecessor ran. With
-            // `stream_ahead` its commands go to the device now, behind the
-            // predecessor's: held until the host has seen that one finish,
-            // they leave the device idle between every two steps (0.3 to
-            // 0.4 ms a token for the executor's steps on an M4 Max, most of
-            // it the time a fresh submission takes to start). The frame
-            // itself is still submitted after the wait.
-            if (self.stream_ahead orelse streamAheadEnabled()) self.inner.decoderRuntimeStreamFrameAhead();
+            // The host encoded this frame while its predecessor ran. Its
+            // commands go to the device now, behind the predecessor's: held
+            // until the host has seen that one finish, they left the device
+            // idle between every two steps (Metal, M4 Max, same token ids:
+            // Gemma 4 E2B 127.0 -> 133.3 tok/s at 4k, Qwen3-0.6B 225.8 ->
+            // 243.8, SmolLM2-135M 365.2 -> 426.0). The frame itself is still
+            // submitted after the wait. A backend without command streaming
+            // (CUDA plans submit segments above) has no such entry.
+            self.inner.decoderRuntimeStreamFrameAhead();
             try self.inner.decoderRuntimeWaitSubmittedFrame();
             return self.inner.decoderRuntimeSubmitFrame();
         }
@@ -2164,25 +2197,28 @@ pub const PlanCompute = struct {
     }
 
     /// Have the frame that computes `tensor` copy its first value into token
-    /// slot `slot` (`decoderRuntimeStageToken`). `tokenStaged` says whether
-    /// it did; the value is read once that frame has finished.
+    /// slot `slot` (`decoderRuntimeStageToken`). `takeTokenStaged` says
+    /// whether every frame did; the values are read once that frame has
+    /// finished. Several values can be staged in one forward.
     pub fn stageToken(self: *PlanCompute, tensor: CT, slot: usize) !void {
+        if (self.token_stage_len == max_token_stages) return error.UnsupportedOperation;
         const handle = try handleOf(tensor);
-        self.token_stage = .{ .handle = handle, .slot = slot };
-        self.token_staged = false;
+        var stage: TokenStage = .{ .handle = handle, .slot = slot };
         // Computed already (an unguided forward runs an optional entry at
         // once): a backend that stages outside a frame stages it now.
         if (!handle.pending) if (handle.inner) |inner| {
-            self.token_staged = self.inner.decoderRuntimeStageToken(inner, slot);
+            stage.staged = self.inner.decoderRuntimeStageToken(inner, slot);
         };
+        self.token_stages[self.token_stage_len] = stage;
+        self.token_stage_len += 1;
     }
 
-    /// Whether the frame took the token staged with `stageToken`, and forget
-    /// the request.
+    /// Whether the frames took every value staged with `stageToken`, and
+    /// forget the requests.
     pub fn takeTokenStaged(self: *PlanCompute) bool {
-        const staged = self.token_staged;
-        self.token_stage = null;
-        self.token_staged = false;
+        var staged = self.token_stage_len > 0;
+        for (self.token_stages[0..self.token_stage_len]) |stage| staged = staged and stage.staged;
+        self.token_stage_len = 0;
         return staged;
     }
 
@@ -2517,9 +2553,24 @@ pub const PlanCompute = struct {
                 reads[edge.from] += 1;
             }
         }
-        // Every result but the output's is read only inside the pattern.
-        for (matched[0 .. pattern.len - 1], reads[0 .. pattern.len - 1]) |node, count| {
+        // Every result but the output's and the exported ones' is read only
+        // inside the pattern. An exported result has no reader outside the
+        // pattern before the output node, where it becomes available.
+        for (pattern[0 .. pattern.len - 1], matched[0 .. pattern.len - 1], reads[0 .. pattern.len - 1]) |spec, node, count| {
             const n = node orelse return false;
+            if (spec.exported) {
+                if (n.out.pending_uses < count) return false;
+                var at = n.position + 1;
+                while (at < root.position) : (at += 1) {
+                    const other = nodes[at];
+                    const inside = for (matched) |m| {
+                        if (m == other) break true;
+                    } else false;
+                    if (inside) continue;
+                    for (other.inputs) |input| if (input == n.out) return false;
+                }
+                continue;
+            }
             if (!n.out.freed or n.out.pending_uses != count) return false;
         }
         return true;
@@ -2566,19 +2617,26 @@ pub const PlanCompute = struct {
         self.stats.rewritten_nodes += chain.nodes.len;
         root.out.inner = value;
         const intermediates = chain.nodes[0 .. chain.nodes.len - 1];
+        const pattern = chain.rule.pattern;
+        for (intermediates, pattern[0 .. pattern.len - 1]) |node, spec| {
+            if (spec.exported and node.out.inner == null) return error.PlanRewriteMismatch;
+        }
         for (chain.nodes) |node| {
             node.done = true;
             for (node.inputs) |input| {
-                const internal = for (intermediates) |other| {
-                    if (other.out == input) break true;
+                const internal = for (intermediates, pattern[0 .. pattern.len - 1]) |other, spec| {
+                    if (other.out == input) break !spec.exported;
                 } else false;
                 if (internal) continue;
                 input.pending_uses -= 1;
-                if (input.freed and input.pending_uses == 0 and !input.pending) self.release(input, more);
+                if (input.pending) continue;
+                if (input.freed and input.pending_uses == 0) self.release(input, more);
             }
         }
-        // Never materialized.
-        for (intermediates) |node| self.destroyHandle(node.out);
+        // Never materialized, but for the exported results.
+        for (intermediates, pattern[0 .. pattern.len - 1]) |node, spec| {
+            if (spec.exported) self.produced(node.out, more) else self.destroyHandle(node.out);
+        }
         self.produced(root.out, more);
         // A rewrite of a multi-output root (e.g. `linearTriple`) fills in
         // `root.extra` itself, alongside the primary result it returns.

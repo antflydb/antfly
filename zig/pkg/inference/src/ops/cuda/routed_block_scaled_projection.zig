@@ -40,6 +40,8 @@ const min_grouped_bf16_ffn_rows = 8;
 const routes_per_group = 8;
 const routes_per_wide_group = 32;
 const routes_per_large_group = 64;
+/// Columns of the wide NVFP4 expert tile (`project_nvfp4_wide_expert_tile`).
+const wide_tile_columns = 128;
 const route_group_threads = 256;
 const wide_route_group_threads = 128;
 
@@ -409,6 +411,9 @@ pub const Module = struct {
     program: Program = .{},
     matvec: Matvec = .{},
     use_single_route: bool = false,
+    /// Keep the 64-column NVFP4 expert tiles: the frozen originals the wide
+    /// tile is qualified against bit for bit.
+    use_narrow_expert_tiles: bool = false,
 
     pub fn deinit(self: *Module, ctx: *Context) void {
         self.matvec.deinit(ctx);
@@ -552,8 +557,12 @@ pub const Module = struct {
                 const pipelined = r.use_pipelined_projection and fp4 and grouped.width == routes_per_large_group and
                     r.rows >= 8192 and r.out_dim % 64 == 0 and (r.activation.ptr | r.weight.ptr | r.output.ptr) % 16 == 0;
                 const banded = pipelined and ctx.info.compute_minor == 1 and r.in_dim == 1152 and r.out_dim == 2304;
+                // The wide tile: the same products over 128 columns, so each
+                // expert's weights and each route's activation are read by
+                // half as many blocks.
+                const wide = banded and r.out_dim % wide_tile_columns == 0 and !self.use_narrow_expert_tiles;
                 const more_columns = grouped.width == routes_per_large_group and r.out_dim % 32 == 0;
-                const entry: Matvec.Entry = if (banded) .nvfp4_routes64_cols64_band16 else if (pipelined) .nvfp4_routes64_cols64_pipelined else switch (grouped.width) {
+                const entry: Matvec.Entry = if (wide) .nvfp4_routes64_cols128_band16 else if (banded) .nvfp4_routes64_cols64_band16 else if (pipelined) .nvfp4_routes64_cols64_pipelined else switch (grouped.width) {
                     routes_per_group => if (fp4) .nvfp4_routes8 else .mxfp8_routes8,
                     routes_per_wide_group => if (fp4) .nvfp4_routes32 else .mxfp8_routes32,
                     routes_per_large_group => if (more_columns)
@@ -564,7 +573,7 @@ pub const Module = struct {
                 };
                 var count = grouped.count.ptr;
                 var grouped_args = args ++ [_]?*anyopaque{&count};
-                const columns: u32 = if (pipelined) 64 else if (more_columns) 32 else 16;
+                const columns: u32 = if (wide) wide_tile_columns else if (pipelined) 64 else if (more_columns) 32 else 16;
                 const block_threads: u32 = if (pipelined) 256 else threads;
                 const groups = grouped.table.len / groupBytes(grouped.width);
                 const grid_y = if (banded) std.mem.alignForward(usize, groups, 16) else groups;
@@ -732,8 +741,9 @@ pub const Module = struct {
         const group_band: usize = if (fp4) 8 else 16;
         const groups = grouped.table.len / groupBytes(grouped.width);
         const grid_y = std.mem.alignForward(usize, groups, group_band);
-        const entry: Matvec.Entry = if (fp4) .nvfp4_routes64_cols64_compact8_swiglu else .mxfp8_routes64_cols48_compact8_swiglu;
-        const columns: u32 = if (fp4) 64 else 48;
+        const wide = fp4 and r.out_dim % wide_tile_columns == 0 and !self.use_narrow_expert_tiles;
+        const entry: Matvec.Entry = if (wide) .nvfp4_routes64_cols128_compact8_swiglu else if (fp4) .nvfp4_routes64_cols64_compact8_swiglu else .mxfp8_routes64_cols48_compact8_swiglu;
+        const columns: u32 = if (wide) wide_tile_columns else if (fp4) 64 else 48;
         const block_threads: u32 = if (fp4) 256 else threads;
         try self.matvec.launch(ctx, entry, r.out_dim / columns, @intCast(grid_y), block_threads, &args);
     }

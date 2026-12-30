@@ -83,6 +83,7 @@ pub fn toStore(buf: []u8, model_name: []const u8) ?[]const u8 {
 }
 
 test "parakeet NeMo export names round-trip to transformers names" {
+    try built_architectures.skipUnless(.parakeet);
     const cases = [_][2][]const u8{
         .{ "encoder.pre_encode.conv.0.weight", "encoder.subsampling.layers.0.weight" },
         .{ "encoder.pre_encode.out.bias", "encoder.subsampling.linear.bias" },
@@ -103,3 +104,5 @@ test "parakeet NeMo export names round-trip to transformers names" {
     try std.testing.expect(toStore(&b, "encoder.layers.0.norm_out.weight") == null);
     try std.testing.expect(unused("encoder.pos_enc.pe"));
 }
+
+const built_architectures = @import("../architectures/built.zig");

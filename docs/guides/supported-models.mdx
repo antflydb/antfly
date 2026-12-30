@@ -44,7 +44,6 @@ Each role names a small model that runs well on a laptop and, where one is verif
 | Chunking | `fixed_bert` (built in) | | `fixed_bpe` (built in) |
 | Entity, relation, and structured extraction | `fastino/gliner2.5-base-v1:safetensors@54785d51df8d86a0d8f2eb212fec15871aad2c4d` (qualified FP32 native/Metal/CUDA profiles) | | `antflydb/gliner2-base-v1` |
 | Classification | `fastino/gliner2.5-base-v1` | `fastino/GLiNER2.5-Decide` | |
-| Typed decisions (choice, score, predicate) | [`perplexity-ai/pplx-decider-flash-v1.2`](/docs/guides/models/glide) | `perplexity-ai/pplx-decider-v1.2` (27B) | `fastino/GLiDE-0.4B` for CPU, existing GLiDE deployments |
 | Document reading and OCR | [`lightonai/LightOnOCR-3-0.8B`](/docs/guides/models/lightonocr3) | `lightonai/LightOnOCR-3-4B` | `antflydb/Florence-2-base` or `monkt/paddleocr-onnx` for small CPU footprints; [Apple Vision](/docs/guides/providers/apple) on macOS; any vision-capable generator |
 | Transcription | `openai/whisper-tiny` | `antflydb/whisper-large-v3-turbo:gguf:Q8_0` | |
 | Local multimodal generation | `ggml-org/gemma-4-E4B-it-GGUF` | `google/gemma-4-E4B-it-qat-q4_0-gguf` | Gemma 3, Llama 3.x, Qwen3 dense GGUFs |
@@ -76,12 +75,6 @@ antfly inference pull hf:BAAI/bge-small-en-v1.5 --tasks embed
 antfly inference pull hf:nomic-ai/nomic-embed-text-v1.5 --tasks embed
 antfly inference pull hf:BAAI/bge-m3 --tasks embed
 antfly inference pull antflydb/gliner2-base-v1 --tasks extract
-```
-
-Perplexity Decider supports text on CUDA and Metal and still images on CUDA. See the [Decider and GLiDE guide](/docs/guides/models/glide) for checkpoint requirements and migration steps.
-
-```bash
-hf download perplexity-ai/pplx-decider-flash-v1.2 --revision 281b36bf3a1107754a1c9ad5ae30851ac83579c3 --local-dir ./models/pplx-decider-flash-v1.2
 ```
 
 Gemma 4's automatically selected unified projector enables text, image, and audio generation inputs. Pass `--projector none` when only text generation is needed.
@@ -212,23 +205,6 @@ Rejected with HTTP 400 before any load. Some of these do not merely fail; they w
 **Mixed-variant model directories.** Pulling a second variant into a directory that already holds another leaves both in place, and different parts of a model can then resolve to different variants. Keep one variant per directory; if in doubt, delete and re-pull.
 
 **Chunk overlap.** `/chunk` returns `InvalidChunkOverlap` when `target_tokens` is not larger than `overlap_tokens`; equal values fail too. Set both together when using small chunks.
-
-## Checking a Model Before Running It
-
-`smoke --inspect-only` reports what Antfly makes of a bundle without loading weights:
-
-```bash
-antfly inference smoke ~/.antfly/inference/models/unsloth/Qwen3-1.7B-GGUF "hi" --inspect-only
-```
-
-```
-gguf path=.../Qwen3-1.7B-UD-Q4_K_XL.gguf architecture=qwen3 tensors=310 metadata=32
-  gpt family=qwen3 layers=28 heads=16 kv_heads=8 hidden=2048 head_dim=128 ...
-  unsupported_tensor_types=none
-  missing_required_tensors=none
-```
-
-A non-zero `missing_required_tensors` count means the architecture was recognized but its tensor names could not be mapped: the signature of an unsupported or fused layout.
 
 ## Next Steps
 

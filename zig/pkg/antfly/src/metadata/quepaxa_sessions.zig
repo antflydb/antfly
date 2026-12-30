@@ -19,11 +19,13 @@
 const std = @import("std");
 const local = @import("antfly_local_sources");
 const Context = local.api_operation.RequestContext;
-const Read = local.storage_backend_erased.ReadTxn;
 const Host = @import("transaction_session_store.zig").Host;
-const runCatalogRequest = @import("quepaxa_catalog_http.zig").runCatalogRequest;
+const catalog_http = @import("quepaxa_catalog_http.zig");
+const runCatalogRequest = catalog_http.runCatalogRequest;
 const WorkToken = @import("job_state.zig").WorkToken;
 const records = @import("transaction_session_record.zig");
+
+const sessionOwner = catalog_http.readWorkOwner;
 
 pub fn host(group: anytype) Host {
     const Group = @TypeOf(group.*);
@@ -32,50 +34,38 @@ pub fn host(group: anytype) Host {
             return @ptrCast(@alignCast(raw));
         }
 
-        fn read(raw: *anyopaque, a: std.mem.Allocator) !Read {
-            return readControlled(raw, a, .{});
-        }
-
-        fn readControlled(raw: *anyopaque, a: std.mem.Allocator, context: Context) !Read {
+        fn open(raw: *anyopaque, a: std.mem.Allocator, context: Context) !Host.OwnedSnapshot {
             const catalog = cast(raw);
             try context.ensureActive();
             // Only the token crosses the cancellation boundary. A read
             // transaction must always have an owner to release its snapshot.
-            const owner = try runCatalogRequest(WorkToken, catalog, context, Group.acquireWork, .{catalog});
-            try context.ensureActive();
+            const owner = try sessionOwner(catalog, context);
             var txn = try catalog.store.openSessionRead(a, owner.group);
             errdefer txn.abort();
             // A new assignment may have applied between the quorum read and
             // opening the projection. Do not expose a successor's snapshot.
-            if (!catalog.locallyHoldsWork(owner.generation)) return error.NotLeader;
+            if (!std.meta.eql(owner, catalog.localWork() orelse return error.NotLeader)) return error.NotLeader;
             try context.ensureActive();
-            return txn;
+            return .{ .txn = txn, .owner = owner };
         }
 
-        fn term(raw: *anyopaque, context: Context) !?u64 {
-            try context.ensureActive();
-            const catalog = cast(raw);
-            const owner = runCatalogRequest(WorkToken, catalog, context, Group.acquireWork, .{catalog}) catch |err| switch (err) {
-                error.NotLeader => return null,
-                else => return err,
-            };
-            try context.ensureActive();
-            return owner.generation;
+        fn current(raw: *anyopaque, expected: WorkToken, context: Context) !bool {
+            return std.meta.eql(expected, try sessionOwner(cast(raw), context));
         }
 
-        fn propose(raw: *anyopaque, bytes: []const u8, generation: u64, submitted: *bool, context: Context) !bool {
+        fn compare(raw: *anyopaque, bytes: []const u8, owner: WorkToken, submitted: *bool, context: Context) !bool {
             const catalog = cast(raw);
             // Join the task before the caller inspects submitted or releases
             // bytes. A timeout after dispatch must retain its unknown outcome.
-            return runCatalogRequest(bool, catalog, context, publishAndObserve, .{ catalog, bytes, generation, submitted, context });
+            return runCatalogRequest(bool, catalog, context, publishAndObserve, .{ catalog, bytes, owner, submitted, context });
         }
 
-        fn publishAndObserve(catalog: *Group, bytes: []const u8, generation: u64, submitted: *bool, context: Context) !bool {
+        fn publishAndObserve(catalog: *Group, bytes: []const u8, owner: WorkToken, submitted: *bool, context: Context) !bool {
             const a = catalog.peer.alloc;
             const entropy: std.Random.IoSource = .{ .io = catalog.peer.io };
             const id = entropy.interface().int(u128) | 1;
             for (0..4) |_| {
-                const receipt = catalog.publishSession(generation, id, bytes, submitted, context) catch |err| switch (err) {
+                const receipt = catalog.publishSession(owner, id, bytes, submitted, context) catch |err| switch (err) {
                     error.PrefixChanged => if (!submitted.*) continue else return err,
                     else => return err,
                 };
@@ -84,12 +74,58 @@ pub fn host(group: anytype) Host {
                 try context.ensureActive();
                 var txn = try catalog.store.openSessionRead(a, receipt.group);
                 defer txn.abort();
-                // A later mutation can replace the single result slot. In
-                // that case the caller must resolve an unknown outcome.
+                // Only the exact decision in the retained window proves the
+                // result. Eviction leaves the submission outcome unknown.
                 return records.readApplyResult(&txn, a, receipt.group, catalog.peer.log.config.epoch, receipt.index);
             }
             return error.PrefixChanged;
         }
     };
-    return .{ .ptr = group, .read = Adapter.read, .controlled_read = Adapter.readControlled, .term = Adapter.term, .propose = Adapter.propose };
+    return .{ .ptr = group, .owned = .{ .open = Adapter.open, .current = Adapter.current, .compare = Adapter.compare } };
+}
+
+test "QuePaxa session authority reports a transient quorum repair before submission" {
+    const Group = struct {
+        peer: struct { io: std.Io } = .{ .io = std.testing.io },
+        failure: anyerror,
+        reads: u32 = 0,
+        recover_after: ?u32 = null,
+
+        pub fn acquireWork(self: *@This()) !WorkToken {
+            self.reads += 1;
+            if (self.recover_after) |limit| if (self.reads > limit)
+                return .{ .engine = .quepaxa, .node = 2, .generation = 1, .group = 7, .incarnation = @splat(9) };
+            return self.failure;
+        }
+
+        pub fn locallyHoldsWork(_: *@This(), generation: u64) bool {
+            return generation == 1;
+        }
+    };
+    var group: Group = .{ .failure = error.ReadSlotUnavailable };
+    const restore = @import("quepaxa_restore_jobs.zig").Store(Group).executionGuard(&group);
+    try std.testing.expectError(error.DeadlineExceeded, sessionOwner(&group, .{ .deadline_ns = 0 }));
+    try std.testing.expectError(error.DeadlineExceeded, restore.acquireControlled(1, .{ .deadline_ns = 0 }));
+    try std.testing.expectEqual(@as(u32, 0), group.reads);
+    for ([_]anyerror{ error.ReadSlotUnavailable, error.QuorumUnavailable, error.PayloadUnavailable, error.ReadApplyBudgetExhausted, error.ProposalBudgetExhausted }) |err| {
+        group.failure = err;
+        try std.testing.expectError(error.MetadataSnapshotUnavailable, sessionOwner(&group, .{}));
+        try std.testing.expectError(error.MetadataSnapshotUnavailable, restore.acquire(1));
+    }
+    for ([_]anyerror{ error.NotLeader, error.DeadlineExceeded, error.Canceled, error.MetadataMutationOutcomeUnknown, error.InvalidData }) |err| {
+        group.failure = err;
+        const before = group.reads;
+        try std.testing.expectError(err, sessionOwner(&group, .{}));
+        try std.testing.expectEqual(before + 1, group.reads);
+        try std.testing.expectError(err, restore.acquire(1));
+    }
+    group.reads = 0;
+    group.failure = error.ReadSlotUnavailable;
+    group.recover_after = 2;
+    try std.testing.expectEqual(@as(u64, 2), (try sessionOwner(&group, .{})).node);
+    try std.testing.expectEqual(@as(u32, 3), group.reads);
+    group.reads = 0;
+    group.recover_after = 3;
+    try std.testing.expectError(error.MetadataSnapshotUnavailable, sessionOwner(&group, .{}));
+    try std.testing.expectEqual(@as(u32, 3), group.reads);
 }

@@ -210,6 +210,7 @@ fn expectDeviceWork(before: metal_tensor.MemoryStats, after: metal_tensor.Memory
 }
 
 test "gliner boundary socket Metal profile accounts for unchanged device and host scratch" {
+    try built_architectures.skipUnless(.gliner);
     const device_bytes = try executor.deviceScratchUpperBound(.{});
     try std.testing.expectEqual(@as(usize, 2304 * MiB), device_bytes);
     var small = memory.RunBudget.init(limits(128 * MiB));
@@ -224,6 +225,7 @@ test "gliner boundary socket Metal profile accounts for unchanged device and hos
 }
 
 test "gliner boundary socket pinned small Metal managed HTTP success atomic recovery and residency" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !build_options.enable_metal or builtin.os.tag != .macos) return error.SkipZigTest;
     const requested = platform.env.getenv("ANTFLY_GLINER25_SMALL_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -387,6 +389,7 @@ const ConcurrentPost = struct {
 };
 
 test "gliner boundary socket pinned small Metal admits concurrent extracts and serializes execution" {
+    try built_architectures.skipUnless(.gliner);
     // Regression for an externally reported crash class: "two concurrent
     // /ai/v1/extract requests abort the engine outright with a Metal
     // command-buffer assertion". The per-model execution mutex
@@ -519,3 +522,5 @@ fn z17RepeatString(comptime bytes: []const u8, comptime repetitions: usize) *con
     };
     return &result;
 }
+
+const built_architectures = @import("../architectures/built.zig");

@@ -585,7 +585,7 @@ pub const Frame = struct {
         const out = try f.alloc(n / width, width);
         // The BF16 vision tower uses affine LayerNorm with float statistics.
         // Match the publisher's vectorized Welford reduction before rounding.
-        if (f.d.compute.glide.vision_byte_welford and f.narrow() != 0 and b != null and offset == 0 and !gated and width % 4 == 0) {
+        if (f.d.compute.decider.vision_byte_welford and f.narrow() != 0 and b != null and offset == 0 and !gated and width % 4 == 0) {
             if (f.d.bf16_vision and dy == null) {
                 try f.launch(.affine_vec4, n / width, 128, .{ ptr(out), ptr(x), ptr(w), ptr(b), try size(width), eps });
                 return out;

@@ -30,6 +30,7 @@ import tempfile
 
 ARTIFACTS = Path(__file__).resolve().parents[1] / "src/ops/cuda/artifacts"
 DIRECTIONS = ("forward", "backward")
+NATIVE_RELEASE = "V13.5.79"
 ARCHITECTURES = {"sm_89": "cubin", "sm_80": "sm80.cubin", "sm_120": "sm120.cubin"}
 OPTIONS = ("-std=c++17", "-O3", "-DNDEBUG", "--fmad=false")
 
@@ -68,7 +69,7 @@ def main():
     parser.add_argument(
         "--cuda",
         type=Path,
-        default=Path(os.environ.get("CUDA_HOME", "/usr/local/cuda")),
+        default=Path(os.environ.get("CUDA_HOME", "/usr/local/cuda-13.5")),
     )
     parser.add_argument(
         "--architectures",
@@ -79,6 +80,10 @@ def main():
     args = parser.parse_args()
     nvcc = args.cuda / "bin/nvcc"
     version = subprocess.check_output([nvcc, "--version"], text=True)
+    # Toolkit policy (docs/design/inference/kernel-authoring.md): native
+    # images take the newest toolkit.
+    if args.write and NATIVE_RELEASE not in version:
+        raise RuntimeError(f"native images require NVCC {NATIVE_RELEASE}")
     # Partial regeneration preserves legacy images and their trainer identities.
     # A closed manifest still verifies every shipped byte and source hash.
     prior_path = args.output_dir / "gliner25_boundary_attention.json"

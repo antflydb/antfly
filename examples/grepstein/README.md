@@ -956,13 +956,25 @@ disable the feature. Review data handling for that destination before enabling
 it. A model change applies to the next explicit comparison after rollout.
 Refresh an open review if its model or page has changed.
 
-The comparison sends the candidate and both reference transcripts to the
-configured service on request. It sends no page images, keys for reading the
-corpus, or human decisions. The server verifies the current page and review
+The default comparison sends only the candidate and both reference
+transcripts. An optional, separately confirmed action also sends the page
+image to the configured model. Neither action sends corpus credentials or
+human decisions. The server verifies the current page and review
 version and bounds input, response size, concurrency and duration. The
 result is an unverified checklist displayed as plain text. It never fills
 a correction, changes the review journal or queues OCR. Check the original
 and use the normal authenticated controls for a decision.
+
+For image comparison, use a vision-capable model and mount a private,
+read-only directory on Admin at `GREPSTEIN_ADVISOR_PAGE_DIR`. Only a trusted
+renderer should write this directory. Verify the processing PDF's SHA-256
+against its pinned locator and render the visible, redacted page into
+`<pdf-sha256>/<one-based-page-within-this-pdf>.png`. Use the actual processing
+window, so original page 26 in a window starting at 26 uses `1.png`. Limit
+each PNG to 3 MiB, 4 megapixels and 4096 pixels per side. Admin checks the
+page binding and image digest again before sending a freshly encoded PNG.
+Unavailable images leave the text comparison available. No reviewer can
+submit an arbitrary URL or upload an image to the advisor.
 
 ### Investigating incomplete OCR
 
@@ -1626,8 +1638,8 @@ corpus qualification. Neither reference is a verified transcript.
 
 Only add `--preserve-from v1` if v1 is authorized to supply fallback
 text to the candidate. V2 can never supply fallback text. Existing
-stages keep their recipes. During qualification, additions as well as
-losses require review. Inspect both readings against the original PDF.
+stages keep their recipes. With the default `complete` policy, additions
+and losses both require review. Inspect both readings against the original PDF.
 The private preview highlights changed terms, identifiers and cells
 and flags partial comparisons. Locations are approximate when OCR
 changes tokenization. A suggestion cannot verify a page. Correct errors,
@@ -1655,7 +1667,14 @@ failures before reviewing the window. The queue still checks the other
 pages against both baselines. Inconsistent manifests, retryable failures
 or changed sources invalidate the entire window. Investigate
 `unverified_record` against the source and both manifests. Only an ending
-summary with the publication hash means traversal finished. Outstanding
+summary with the publication hash means traversal finished. The summary
+counts distinct pages per record in `review.pages`. A page with multiple
+reasons contributes once. `review.failed_ocr_pages` counts failures to repair
+first. `review.waiting_for_sibling_repair_pages` counts flagged pages
+that must wait for another page to be repaired. It excludes readable
+pages marked `verification_only` in windows with unchanged inherited
+failures. Open each page to check its current binding and review state. `unverified_records` counts records without a reliable
+page inventory and stays separate from the page totals. Outstanding
 issues return a nonzero exit code. This mode cannot write a qualification
 receipt or promote an alias.
 
@@ -1704,6 +1723,34 @@ The result reports `qualified: false`. Keep queries on the serving alias
 while comparing the candidate directly. Check page coverage, literal
 identifiers, citations, relevance and latency before promotion.
 
+Before cutting a runtime candidate, use isolated copies of the sealed
+inputs to check both supported branches.
+
+1. Replay failed pages, their successful siblings and all differences
+   against both frozen readings. Bind comparisons to the source bytes,
+   page and publication. Check headings, ordered labels, table cells
+   and identifiers explicitly. Repeated publication and a restart must
+   preserve evidence, decisions and terminal failure classifications.
+2. Run fresh extraction on representative misses with pinned readers.
+   Record separately what is indexed, what is a private suggestion and
+   what is generated. A capture replay tests publication logic only.
+   Missing or unfamiliar review reasons block unattended qualification.
+   A visual-only geometry warning can pass the literal check only when
+   the OCR task itself is complete or inapplicable.
+3. Probe the physical indexes during build, at convergence and after
+   restart. Check grouped matches, page citations and source digests.
+   Traverse the first two pages of members on a pinned snapshot and
+   repeat with a filter. Compare identifiers and rare body terms against
+   the serving version. Inspect losses even if the aggregate improves.
+4. Record cold and warm query times separately. Compare Antfly's query
+   time with time to response headers, body transfer and total wall time.
+   Log the request ID for outliers. For a plain full-text search, Explorer
+   discards a stalled HTTP 200 response and retries once after five seconds
+   without body progress, within the original deadline. This timer starts
+   after headers. It excludes semantic search, graph queries, snapshot
+   operations and writes. Keep the serving alias unchanged
+   until coverage, review and end-to-end search checks pass.
+
 For a completed legacy PDF with a verified manifest digest and missing
 page digests, save its manifest and page baseline first. POST
 `{"selection":"page_digests","exact_key":"<source key>"}` to
@@ -1740,12 +1787,31 @@ chunk and unit producers. The report includes `compared_pages`,
 
 Even with `--coverage available`, a new failed page, missing stamp, lost or
 reordered words, changed table cells or a moving generation blocks the
-switch. On pages with attempted OCR, the candidate must also show a
-completed OCR task, an eligible whole-page verification, or an explicitly
-retained terminal failure. A completed caption cannot resolve a partial transcript. Older
-readers may report complete OCR alongside a footer-only, garbled or
-fragmentary transcript. These warnings require verification. A
-historical baseline can still supply literal text for comparison.
+switch. Under `complete`, an attempted read needs a completed OCR task
+or an eligible whole-page verification. Footer-only, garbled or fragmentary
+transcripts can require verification even when the reader reports completion.
+A completed caption cannot resolve partial OCR.
+
+For `v3_preserved` against v1, `available` separates searchable evidence
+from machine quality. A known warning, a partial quality task, additional
+words or a difference from unqualified v2 can remain in the review queue
+when the ordered v1 text, table cells and page identifier survive.
+`advisory_literal_pages` counts these pages without granting verification.
+`verified_literal_pages` remains reserved for authenticated decisions.
+`complete` in the migration report describes extraction coverage. A warning
+alone never authorizes switching to a partially built index.
+
+The candidate and both reference generations must stay bound to the same
+source. A new OCR failure relative to v1 blocks the switch, even when the
+text is unchanged. A terminal failure inherited from v1 may retain native
+text when its full evidence checks pass. Missing or unrecognized task
+evidence, unsupported comparisons, lost text and changed review decisions
+remain blockers. Keep the existing private journal readable during
+qualification. The runner scans current fragment and whole-page decision
+keys before and after the walk and checks individual decisions against the
+published source and transcript. Run the strict review queue separately
+to see outstanding work. No review is written by a migration.
+
 The comparison treats repeated words separately and can flag valid
 corrections. Inspect the original, verified transcript and citations before
 resolving a difference. A generated description or a pending reviewer
@@ -1923,6 +1989,20 @@ A pending commit requires observation before any retry.
 
 #### Verify the complete indexed page
 
+For a footer-only candidate, the private comparison shows possible text above
+the bottom tenth of the image when the saved page includes pinned detector
+evidence. It lists up to eight locations in image pixels and counts all
+matching boxes. Inspect the entire original even when every detection falls
+in the bottom margin. Missing evidence, empty detections and malformed boxes
+provide no hint. Opening the comparison runs no inference and grants no
+verification. The reviewer decision remains bound to the published page.
+For a failed page or a completed page flagged for review, **Use full-page
+suggestion as draft** loads an attributable whole-page alternative into
+the editor. It never submits the draft. Crops, figure markup and readings
+missing the required page stamp remain evidence for comparison only. When a
+suggestion differs from either earlier transcript, confirm before loading it.
+Remove generated commentary and check every visible word before publishing.
+
 Use **Review full v2 transcript** or **Review full v3 transcript** on a
 flagged page. Compare every line, identifier and table cell with the
 original. If the entire published transcript is accurate, choose **I
@@ -1964,21 +2044,34 @@ Keep visual descriptions in the separate caption.
 For a failed page, open **Review full v3_preserved transcript** on the
 listed original page. Compare the retained text, both frozen readings and
 any recovery suggestions against the whole original. When words are missing,
-publish the complete corrected transcript. If the text is already exact and
-the remainder is visibly redacted or obscured, choose the matching **Keep
-visible text** action. Leave ambiguous pages open. Never reconstruct hidden
+publish the complete corrected transcript. For an exact transcript of a
+fully legible page, choose **Keep visible text · complete**. If the remainder
+is visibly redacted or obscured, choose the matching **Keep visible text**
+action. These actions retain the exact bytes, including whitespace. Leave ambiguous pages open. Never reconstruct hidden
 content. A solid panel hint only helps locate candidates.
 
 Each action records a private decision and republishes one transcript without
 inference. Reload after indexing. Other failed pages in that window still
-need their own repair, and successful siblings remain read-only until the
-window is complete. Then verify the republished generation separately.
+need their own repair. Verify the republished generation separately.
+While the window is incomplete, you can verify a readable page only if
+every failed page also failed in v1 and retains the same literal bytes
+without a conflicting review. You cannot edit the readable page until
+the failed pages are repaired. Verification applies only to the page
+and generation you inspected.
 
 The private queue preserves `failed_ocr` and adds `solid_panel: true` for
 candidates. Compare `failed_solid_panel_candidates` with
 `pending_literal_verification_pages` and the verified disposition counts
-`reviewer_redacted_pages`, `reviewer_obscured_pages` and
+`reviewer_confirmed_pages`, `reviewer_redacted_pages`, `reviewer_obscured_pages` and
 `reviewer_transcribed_failures`. A page may have multiple queue entries.
+
+For `v3_preserved`, use `v1_issue` to triage differences from the serving
+baseline. `new_ocr_failures` excludes inherited failures.
+`v1_evidence_issues` counts literal regressions and comparisons that
+could not establish preservation. These can overlap. Use
+`v1_affected_pages` for the distinct total across both groups.
+A quality warning alone does not add to this total. The queue reports
+evidence to investigate and cannot authorize promotion.
 
 For **Review full v3_preserved transcript**, compare the candidate, v1
 and v2 against the original page. The two frozen readings are visible only
@@ -2009,8 +2102,12 @@ initiate inference or grant human verification. An old publication
 without proof still needs review or explicit fresh processing.
 
 `literal_comparison_unsupported` means the comparator could not safely
-interpret a transcript. This requires manual comparison even when all
-three strings match. A confirmed loss against the other reference retains
+interpret a transcript. Strict review keeps this warning even when all
+three strings match. For `v3_preserved` against v1, `available` also accepts
+identical native PDF text without structural markup, or numbered prose
+such as `<No. 14A>` with identical ordered tokens and only spacing changes.
+These checks never verify a page or clear a failed read. An unresolved
+table comparison still blocks the switch. A loss against the other reference retains
 its own regression flag. Only standalone synthetic image markers from
 completed legacy OCR are omitted when building the comparison text.
 
@@ -2038,7 +2135,9 @@ on admin and the dedicated `grepstein-v3-preserved-<action>` Cloud Run
 jobs. Each job needs its matching `GREPSTEIN_JOB` action, sealed state
 and a credential with read access to the private journal. Configure
 `GREPSTEIN_REVIEW_TABLE` on the job too. A mismatched job identity fails
-closed. Promotion expects the v1 index. Restore expects the preserved
+closed. The dedicated v3 jobs run attach, validate and promote with
+`--coverage available` against v1. The CLI defaults to `complete`.
+Promotion expects the v1 index. Restore expects the preserved
 index and returns to v1. Keep v1 indexes available throughout.
 
 Fragment publication uses the same revision-specific `ocr_reviews` field as the
@@ -2094,6 +2193,8 @@ migration helper above and inspect the returned counts.
 migrate_pdf v2 attach --coverage available
 # After both candidate indexes catch up
 migrate_pdf v2 validate --coverage available --expected-index document_text
+# Check the preserved candidate against serving v1 with the same private journal.
+migrate_pdf v3_preserved validate --coverage available --expected-index document_text
 ~~~
 
 Only repeat the flag on promotion after reviewing the gaps and comparing

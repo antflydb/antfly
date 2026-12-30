@@ -172,7 +172,7 @@ The separate GPU logit cache defaults to 256 MiB. During the initial training-se
 
 The cache stays within half the free device memory at allocation time. Jobs that cannot fit the full table, single-update jobs, distributed runs and quantization jobs use direct projection. Pass `--logit-cache-mib 0` to disable it. The cache is rebuilt on resume. Check `logit_cache_bytes` and `logit_cache_hits` in `result.json` for actual GPU table bytes and the number of updates served entirely from cached logits during this invocation.
 
-See [GB10 head training and PyTorch replay](training.md) for performance, limitations and reproduction commands.
+See [GB10 head training and PyTorch replay](training.md) for performance and limitations.
 
 Merging adds `B @ A` to the original vocabulary head and rounds it to BF16. It creates a private copy of the shard containing the head and hard-links the other shards when the filesystem supports it, falling back to copies across filesystems. Before publishing, the merger validates the SafeTensors layout of every staged shard and checks that each indexed tensor exists in its assigned shard. The resulting model directory can be loaded by the native CUDA chat or HTTP runtime.
 

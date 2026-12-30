@@ -19,12 +19,13 @@
 //! but does not cancel an execution that already loaded the resource.
 const std = @import("std");
 const transactions = @import("../../transactions.zig");
+const RequestContext = @import("antfly_local_sources").api_operation.RequestContext;
 const catalog = @import("antfly_local_sources").sql_catalog;
 const ast = @import("antfly_local_sources").sql_ast;
 const Budget = @import("antfly_local_sources").sql_memory_budget;
 const connection_record = @import("connection_record.zig");
 
-const key = "\x00sql-prepared-v1";
+pub const key = "\x00sql-prepared-v1";
 pub const max_resources = 128;
 pub const max_statement_bytes = 64 << 10;
 pub const max_record_bytes = 4 << 20;
@@ -232,9 +233,13 @@ fn validateParameters(resource: Resource) !void {
 }
 
 pub fn create(store: *transactions.DurableSessionStore, resource: Resource, now_ms: u64) !void {
+    return createControlled(store, resource, now_ms, .{});
+}
+
+pub fn createControlled(store: *transactions.DurableSessionStore, resource: Resource, now_ms: u64, context: RequestContext) !void {
     try validateParameters(resource);
     if (resource.statement.len == 0 or resource.statement.len > max_statement_bytes or resource.bindings.len > 64 or resource.parameter_types.len > 1024 or resource.expires_at_ms <= now_ms or resource.expires_at_ms - now_ms > ttl_ms) return error.SqlProgramLimitExceeded;
-    try access(store, store.alloc, .{ .create = resource }, resource.principal, resource.owner_node_id, now_ms, resource.connection_id);
+    try access(store, store.alloc, .{ .create = resource }, resource.principal, resource.owner_node_id, now_ms, resource.connection_id, context);
 }
 
 pub fn load(store: *transactions.DurableSessionStore, alloc: std.mem.Allocator, id: []const u8, principal: []const u8, owner_node_id: u64, now_ms: u64) !Owned {
@@ -242,6 +247,11 @@ pub fn load(store: *transactions.DurableSessionStore, alloc: std.mem.Allocator, 
 }
 
 pub fn loadForConnection(store: *transactions.DurableSessionStore, alloc: std.mem.Allocator, id: []const u8, principal: []const u8, owner_node_id: u64, now_ms: u64, connection_id: ?[32]u8) !Owned {
+    return loadControlled(store, alloc, id, principal, owner_node_id, now_ms, connection_id, .{});
+}
+
+pub fn loadControlled(store: *transactions.DurableSessionStore, alloc: std.mem.Allocator, id: []const u8, principal: []const u8, owner_node_id: u64, now_ms: u64, connection_id: ?[32]u8, context: RequestContext) !Owned {
+    try context.ensureActive();
     return switch (store.backend) {
         .docstore => |backend| blk: {
             var txn = try backend.beginReadTxn();
@@ -249,9 +259,17 @@ pub fn loadForConnection(store: *transactions.DurableSessionStore, alloc: std.me
             break :blk try loadTxn(&txn, alloc, id, principal, owner_node_id, now_ms, connection_id);
         },
         .runtime => |backend| blk: {
-            var txn = try backend.beginRead();
-            defer txn.abort();
-            break :blk try loadTxn(&txn, alloc, id, principal, owner_node_id, now_ms, connection_id);
+            // The resource issuer need not own the replicated journal. Reopen
+            // the whole read so the resource and connection share one cut.
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                var txn = try store.beginRoutingRead(backend, context);
+                defer txn.abort();
+                break :blk loadTxn(&txn, alloc, id, principal, owner_node_id, now_ms, connection_id) catch |err| {
+                    if (transactions.DurableSessionStore.retrySessionCompare(err, attempt)) continue;
+                    return err;
+                };
+            }
         },
     };
 }
@@ -293,17 +311,25 @@ fn loadTxn(txn: anytype, alloc: std.mem.Allocator, id: []const u8, principal: []
 }
 
 pub fn close(store: *transactions.DurableSessionStore, id: []const u8, principal: []const u8, owner_node_id: u64, now_ms: u64) !void {
-    try access(store, store.alloc, .{ .close = id }, principal, owner_node_id, now_ms, null);
+    return closeControlled(store, id, principal, owner_node_id, now_ms, null, .{});
 }
 
 pub fn closeForConnection(store: *transactions.DurableSessionStore, id: []const u8, principal: []const u8, owner_node_id: u64, now_ms: u64, connection_id: [32]u8) !void {
-    try access(store, store.alloc, .{ .close = id }, principal, owner_node_id, now_ms, connection_id);
+    return closeControlled(store, id, principal, owner_node_id, now_ms, connection_id, .{});
 }
 
-fn access(store: *transactions.DurableSessionStore, alloc: std.mem.Allocator, action: Action, principal: []const u8, owner_node_id: u64, now_ms: u64, connection_id: ?[32]u8) !void {
+pub fn closeControlled(store: *transactions.DurableSessionStore, id: []const u8, principal: []const u8, owner_node_id: u64, now_ms: u64, connection_id: ?[32]u8, context: RequestContext) !void {
+    try access(store, store.alloc, .{ .close = id }, principal, owner_node_id, now_ms, connection_id, context);
+}
+
+fn access(store: *transactions.DurableSessionStore, alloc: std.mem.Allocator, action: Action, principal: []const u8, owner_node_id: u64, now_ms: u64, connection_id: ?[32]u8, context: RequestContext) !void {
     const mutation = store.mutationMutex();
-    @import("antfly_platform").sync.lockYielding(mutation);
+    while (!mutation.tryLock()) {
+        try context.ensureActive();
+        @import("antfly_platform").time.yieldBriefly();
+    }
     defer mutation.unlock();
+    try context.ensureActive();
     if (store.fail_writes_for_test) return error.InjectedSessionStoreFailure;
     return switch (store.backend) {
         .docstore => |backend| blk: {
@@ -312,9 +338,18 @@ fn access(store: *transactions.DurableSessionStore, alloc: std.mem.Allocator, ac
             break :blk try accessTxn(&txn, alloc, action, principal, owner_node_id, now_ms, connection_id);
         },
         .runtime => |backend| blk: {
-            var txn = try backend.beginWrite();
-            errdefer txn.abort();
-            break :blk try accessTxn(&txn, alloc, action, principal, owner_node_id, now_ms, connection_id);
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                var txn = try store.beginRoutingWrite(backend, context);
+                errdefer txn.abort();
+                // Rebuild only a proven rejected compare, rechecking the
+                // original ID, issuer, principal and connection generation.
+                accessTxn(&txn, alloc, action, principal, owner_node_id, now_ms, connection_id) catch |err| {
+                    if (transactions.DurableSessionStore.retryRejectedSessionEdit(&txn, true, attempt, err)) continue;
+                    return err;
+                };
+                break :blk;
+            }
         },
     };
 }
@@ -441,6 +476,56 @@ pub fn discardConnectionTxn(txn: anytype, alloc: std.mem.Allocator, connection_i
     defer alloc.free(encoded);
     try txn.put(key, encoded);
     return removed;
+}
+
+test "SQL prepared resources follow journal ownership without transferring issuer authority" {
+    const local = @import("antfly_local_sources");
+    const Erased = local.storage_backend_erased;
+    const Route = struct {
+        journal: *Erased.Store,
+        reads: usize = 0,
+        writes: usize = 0,
+
+        fn read(raw: *anyopaque, _: std.mem.Allocator, ctx: RequestContext, _: []const []const u8) !Erased.ReadTxn {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), ctx.deadline_ns);
+            self.reads += 1;
+            return self.journal.beginRead();
+        }
+
+        fn write(raw: *anyopaque, _: std.mem.Allocator, ctx: RequestContext, _: []const []const u8) !Erased.WriteTxn {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), ctx.deadline_ns);
+            self.writes += 1;
+            return self.journal.beginWrite();
+        }
+    };
+    const a = std.testing.allocator;
+    var backend = local.storage_mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var former = try backend.runtimeStore(a, .{ .name = "prepared-former" });
+    defer former.deinit();
+    var successor = try backend.runtimeStore(a, .{ .name = "prepared-successor" });
+    defer successor.deinit();
+    var route: Route = .{ .journal = &successor };
+    var store = transactions.DurableSessionStore.initRuntime(a, &former);
+    defer store.deinitVolatilePayloads();
+    store.routing_access = .{ .ptr = &route, .vtable = &.{ .read = Route.read, .write = Route.write } };
+    const ctx: RequestContext = .{ .deadline_ns = std.math.maxInt(u64) };
+    const resource: Resource = .{ .id = @splat('b'), .principal = "alice", .owner_node_id = 7, .expires_at_ms = 100, .database = "app", .namespace = "public", .statement = "SELECT 1", .parameter_types = &.{}, .bindings = &.{} };
+    try createControlled(&store, resource, 1, ctx);
+    try std.testing.expectError(error.SqlPreparedWrongOwner, loadControlled(&store, a, &resource.id, "alice", 8, 2, null, ctx));
+    try std.testing.expectError(error.SqlPreparedNotFound, loadControlled(&store, a, &resource.id, "bob", 7, 2, null, ctx));
+    var loaded = try loadControlled(&store, a, &resource.id, "alice", 7, 2, null, ctx);
+    defer loaded.deinit();
+    try std.testing.expectEqualStrings(resource.statement, loaded.value.statement);
+    const expired: RequestContext = .{ .deadline_ns = 0 };
+    try std.testing.expectError(error.DeadlineExceeded, loadControlled(&store, a, &resource.id, "alice", 7, 2, null, expired));
+    try std.testing.expectError(error.DeadlineExceeded, closeControlled(&store, &resource.id, "alice", 7, 2, null, expired));
+    try closeControlled(&store, &resource.id, "alice", 7, 2, null, ctx);
+    try std.testing.expectError(error.SqlPreparedNotFound, loadControlled(&store, a, &resource.id, "alice", 7, 3, null, ctx));
+    try std.testing.expectEqual(@as(usize, 4), route.reads);
+    try std.testing.expectEqual(@as(usize, 2), route.writes);
 }
 
 test "SQL prepared durable directory preserves ownership expiry admission and loaded execution" {

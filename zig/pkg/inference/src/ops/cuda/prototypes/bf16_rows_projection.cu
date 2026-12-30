@@ -16,7 +16,10 @@
 #include <cuda_bf16.h>
 #include <stdint.h>
 
-namespace {
+// A named namespace, not an anonymous one: NVCC names internal-linkage
+// symbols after the source path, which would make the PTX depend on the
+// checkout location.
+namespace antfly_bf16_rows {
 constexpr unsigned kTile = 16;
 
 __device__ __forceinline__ void antfly_bf16_rows_mma(float acc[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
@@ -35,7 +38,7 @@ __device__ __forceinline__ void antfly_bf16_rows_mma(float acc[4], uint32_t a0, 
 // ..., and add their partial tiles in warp order. Rows past `rows` are
 // zero columns of the product, so a row's sums never depend on the others;
 // `tiles` only changes how many outputs share an activation load.
-template <bool f32_out, unsigned split, unsigned tiles>
+template <bool f32_out, unsigned split, unsigned tiles, unsigned groups>
 __device__ __forceinline__ void antfly_bf16_rows_projection(
     void* out, const __nv_bfloat16* x, const __nv_bfloat16* w, const __nv_bfloat16* bias,
     unsigned rows, unsigned k, unsigned n, unsigned has_bias
@@ -43,8 +46,13 @@ __device__ __forceinline__ void antfly_bf16_rows_projection(
     const unsigned lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const unsigned g = lane / 4, t = lane % 4;
     const unsigned n0 = blockIdx.x * kTile * tiles;
-    const bool live_x = g < rows;
-    const uint4* xg = reinterpret_cast<const uint4*>(x + (size_t)(live_x ? g : 0) * k);
+    bool live_x[groups];
+    const uint4* xg[groups];
+    #pragma unroll
+    for (unsigned j = 0; j < groups; ++j) {
+        live_x[j] = 8 * j + g < rows;
+        xg[j] = reinterpret_cast<const uint4*>(x + (size_t)(live_x[j] ? 8 * j + g : 0) * k);
+    }
     const uint4* wa[tiles];
     const uint4* wb[tiles];
     bool row_a[tiles], row_b[tiles];
@@ -56,15 +64,51 @@ __device__ __forceinline__ void antfly_bf16_rows_projection(
         wb[i] = reinterpret_cast<const uint4*>(w + (size_t)(row_b[i] ? n0 + kTile * i + g + 8 : 0) * k);
     }
     const uint4 zero = make_uint4(0, 0, 0, 0);
-    float acc[tiles][4];
+    float acc[tiles][groups][4];
     #pragma unroll
-    for (unsigned i = 0; i < tiles; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.0f;
-    if (n0 < n) {
-        const unsigned chunks = k / 32;
+    for (unsigned i = 0; i < tiles; ++i)
+        #pragma unroll
+        for (unsigned j = 0; j < groups; ++j) acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.0f;
+    const unsigned chunks = k / 32;
+    if (n0 < n && groups == 1) {
+        // One column group: a warp loads two of its chunks before either
+        // multiplies, then multiplies them in chunk order (the same
+        // products and sums as the loop below).
+        for (unsigned base = warp; base < chunks; base += 2 * split) {
+            uint4 v[2][groups], a[2][tiles], b[2][tiles];
+            #pragma unroll
+            for (unsigned d = 0; d < 2; ++d) {
+                const unsigned chunk = base + d * split;
+                const bool ok = chunk < chunks;
+                const unsigned at = chunk * 4 + t;
+                #pragma unroll
+                for (unsigned j = 0; j < groups; ++j) v[d][j] = ok && live_x[j] ? __ldg(xg[j] + at) : zero;
+                #pragma unroll
+                for (unsigned i = 0; i < tiles; ++i) {
+                    a[d][i] = ok && row_a[i] ? __ldg(wa[i] + at) : zero;
+                    b[d][i] = ok && row_b[i] ? __ldg(wb[i] + at) : zero;
+                }
+            }
+            #pragma unroll
+            for (unsigned d = 0; d < 2; ++d) {
+                if (base + d * split >= chunks) break;
+                #pragma unroll
+                for (unsigned i = 0; i < tiles; ++i) {
+                    #pragma unroll
+                    for (unsigned j = 0; j < groups; ++j) {
+                        antfly_bf16_rows_mma(acc[i][j], a[d][i].x, b[d][i].x, a[d][i].y, b[d][i].y, v[d][j].x, v[d][j].y);
+                        antfly_bf16_rows_mma(acc[i][j], a[d][i].z, b[d][i].z, a[d][i].w, b[d][i].w, v[d][j].z, v[d][j].w);
+                    }
+                }
+            }
+        }
+    } else if (n0 < n) {
         #pragma unroll 2
         for (unsigned chunk = warp; chunk < chunks; chunk += split) {
             const unsigned at = chunk * 4 + t;
-            const uint4 v = live_x ? __ldg(xg + at) : zero;
+            uint4 v[groups];
+            #pragma unroll
+            for (unsigned j = 0; j < groups; ++j) v[j] = live_x[j] ? __ldg(xg[j] + at) : zero;
             uint4 a[tiles], b[tiles];
             #pragma unroll
             for (unsigned i = 0; i < tiles; ++i) {
@@ -73,41 +117,46 @@ __device__ __forceinline__ void antfly_bf16_rows_projection(
             }
             #pragma unroll
             for (unsigned i = 0; i < tiles; ++i) {
-                antfly_bf16_rows_mma(acc[i], a[i].x, b[i].x, a[i].y, b[i].y, v.x, v.y);
-                antfly_bf16_rows_mma(acc[i], a[i].z, b[i].z, a[i].w, b[i].w, v.z, v.w);
+                #pragma unroll
+                for (unsigned j = 0; j < groups; ++j) {
+                    antfly_bf16_rows_mma(acc[i][j], a[i].x, b[i].x, a[i].y, b[i].y, v[j].x, v[j].y);
+                    antfly_bf16_rows_mma(acc[i][j], a[i].z, b[i].z, a[i].w, b[i].w, v[j].z, v[j].w);
+                }
             }
         }
     }
-    // acc[i][0..1]: output n0 + 16 i + g, rows 2t and 2t + 1; acc[i][2..3]: + 8.
-    __shared__ float partial[split][kTile * tiles][8];
+    // acc[i][j][0..1]: output n0 + 16 i + g, rows 8 j + 2t and + 1; [2..3]: output + 8.
+    __shared__ float partial[split][kTile * tiles][8 * groups];
     #pragma unroll
     for (unsigned i = 0; i < tiles; ++i)
         #pragma unroll
-        for (unsigned e = 0; e < 4; ++e) partial[warp][kTile * i + g + (e >= 2 ? 8 : 0)][2 * t + e % 2] = acc[i][e];
+        for (unsigned j = 0; j < groups; ++j)
+            #pragma unroll
+            for (unsigned e = 0; e < 4; ++e) partial[warp][kTile * i + g + (e >= 2 ? 8 : 0)][8 * j + 2 * t + e % 2] = acc[i][j][e];
     __syncthreads();
-    for (unsigned item = threadIdx.x; item < kTile * tiles * 8; item += split * 32) {
-        const unsigned column = n0 + item / 8, r = item % 8;
+    for (unsigned item = threadIdx.x; item < kTile * tiles * 8 * groups; item += split * 32) {
+        const unsigned column = n0 + item / (8 * groups), r = item % (8 * groups);
         if (column >= n || r >= rows) continue;
-        float total = partial[0][item / 8][r];
+        float total = partial[0][item / (8 * groups)][r];
         #pragma unroll
-        for (unsigned v = 1; v < split; ++v) total += partial[v][item / 8][r];
+        for (unsigned v = 1; v < split; ++v) total += partial[v][item / (8 * groups)][r];
         const float value = has_bias ? total + __bfloat162float(bias[column]) : total;
         const size_t index = (size_t)r * n + column;
         if (f32_out) reinterpret_cast<float*>(out)[index] = value;
         else reinterpret_cast<__nv_bfloat16*>(out)[index] = __float2bfloat16_rn(value);
     }
 }
-}  // namespace
+}  // namespace antfly_bf16_rows
 
-#define ANTFLY_BF16_ROWS_ENTRY(name, f32, split, tiles, out_type) \
+#define ANTFLY_BF16_ROWS_ENTRY(name, f32, split, tiles, groups, out_type) \
 extern "C" __global__ void __launch_bounds__(split * 32) name( \
     out_type* out, const __nv_bfloat16* x, const __nv_bfloat16* w, const __nv_bfloat16* bias, \
     unsigned rows, unsigned k, unsigned n, unsigned has_bias \
-) { antfly_bf16_rows_projection<f32, split, tiles>(out, x, w, bias, rows, k, n, has_bias); }
+) { antfly_bf16_rows::antfly_bf16_rows_projection<f32, split, tiles, groups>(out, x, w, bias, rows, k, n, has_bias); }
 
-ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split8, true, 8, 1, float)
-ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split8_tiles4, true, 8, 4, float)
-ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split32, true, 32, 1, float)
-ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split8, false, 8, 1, __nv_bfloat16)
-ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split8_tiles4, false, 8, 4, __nv_bfloat16)
-ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split32, false, 32, 1, __nv_bfloat16)
+ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split32, true, 32, 1, 1, float)
+ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split32_rows16, true, 32, 1, 2, float)
+ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split32_rows24, true, 32, 1, 3, float)
+ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split32, false, 32, 1, 1, __nv_bfloat16)
+ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split32_rows16, false, 32, 1, 2, __nv_bfloat16)
+ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split32_rows24, false, 32, 1, 3, __nv_bfloat16)

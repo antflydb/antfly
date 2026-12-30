@@ -30,7 +30,8 @@ object of extra request fields keyed by arm name, e.g.
 '{"v":{"chat_template_kwargs":{"reasoning_effort":0}},"o":{"reasoning_effort":0}}'
 for a model whose template takes an effort. DEPTH_NONCE sets the first
 nonce, so servers measured in separate runs answer the same prompts and
-their texts in out.json compare. Arms
+their texts in out.json compare; the arms of one repetition share its nonce,
+so their texts compare too. Arms
 run in the order given every repetition (pass ours, llama, ours as three arms
 to interleave). With a server pid (server.sh's pid file) the device MiB
 nvidia-smi attributes to the server's session and the session's resident set
@@ -254,6 +255,9 @@ nonce = int(os.environ.get("DEPTH_NONCE") or int(time.time()) % 100000)
 for depth in depths:
     body = prompts.deep(int(depth))
     for rep in range(reps):
+        # Every arm of a repetition answers the same prompt; the next
+        # repetition gets a fresh nonce, so no server answers it from a
+        # cached prefix.
         for name, kind, url, model, pid in arms:
             sampler = Sampler(session(pid)) if pid else None
             if sampler:
@@ -266,7 +270,6 @@ for depth in depths:
                 tokens,
                 extra_body.get(name),
             )
-            nonce += 1
             if sampler:
                 sampler.done.set()
                 sampler.join()
@@ -288,6 +291,7 @@ for depth in depths:
                 flush=True,
             )
             json.dump(res, open(out, "w"), indent=1)
+        nonce += 1
     for name in res[depth]:
         ok = [r for r in res[depth][name] if "decode_ms_per_token" in r]
         if ok:

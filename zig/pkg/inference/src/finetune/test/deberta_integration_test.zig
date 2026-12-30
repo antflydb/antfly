@@ -305,10 +305,12 @@ fn populateDebertaWeights(allocator: std.mem.Allocator, store: *WeightStore, rng
 // ── The test ───────────────────────────────────────────────────────────
 
 test "DeBERTa integration: loss decreases over training steps" {
+    try built_architectures.skipUnless(.deberta);
     try trainFixture(false);
 }
 
 test "QAT DeBERTa native graph LoRA updates" {
+    try built_architectures.skipUnless(.deberta);
     try trainFixture(true);
 }
 
@@ -418,3 +420,5 @@ fn trainFixture(simulate: bool) !void {
         return error.LossDidNotDecrease;
     }
 }
+
+const built_architectures = @import("../../architectures/built.zig");

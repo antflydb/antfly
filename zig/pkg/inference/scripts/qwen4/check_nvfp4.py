@@ -26,7 +26,7 @@ import torch
 from safetensors import safe_open
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from benchmark_cuda_gqa_decode_fused_prototype import Cuda
+from cuda_driver import Cuda
 
 FP4 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=torch.float32)
 CUDA = Path(__file__).resolve().parents[2] / "src/ops/cuda"

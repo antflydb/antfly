@@ -270,6 +270,7 @@ pub fn executeQwen3DensePrefillFrame(
 }
 
 test "Qwen cold frame metadata all OOM and move preserve allocator custody without SDK work" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     const Case = struct {
         fn run(a: std.mem.Allocator) !void {
@@ -349,3 +350,5 @@ test "Qwen cold frame metadata all OOM and move preserve allocator custody witho
     };
     try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
+
+const built_architectures = @import("../../../architectures/built.zig");

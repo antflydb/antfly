@@ -43,10 +43,59 @@ const NormRopeParityCase = struct {
     scale: f32,
 };
 
-pub fn main(allocator: std.mem.Allocator, _: std.Io, args: []const []const u8) !void {
+/// Which flags a caller may pass: the shipped `antfly inference cuda-info`
+/// takes only the install checks; the kernel and Gemma 4 weight checks are
+/// `antfly-inference-dev cuda-check`.
+const Mode = enum { install, check };
+
+/// `antfly inference cuda-info`: device probe, `--smoke`, `--artifact-identity`.
+pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
+    return run(allocator, io, args, .install);
+}
+
+/// `antfly-inference-dev cuda-check`: kernel smoke checks and Gemma 4
+/// GGUF/HF weight parity for kernel and conversion work.
+pub fn checkMain(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
+    return run(allocator, io, args, .check);
+}
+
+fn isCheckFlag(arg: []const u8) bool {
+    const flags = [_][]const u8{ "--gguf-meta", "--gemma4-parity", "--gemma4-hf-parity", "--gemma4-cross-parity", "--gemma4-cross-rmse", "--gemma4-cross-layer0" };
+    for (flags) |flag| if (std.mem.eql(u8, arg, flag)) return true;
+    return false;
+}
+
+fn isInstallFlag(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "--smoke") or std.mem.eql(u8, arg, "--artifact-identity");
+}
+
+fn run(allocator: std.mem.Allocator, _: std.Io, args: []const []const u8, mode: Mode) !void {
+    const printUsage = switch (mode) {
+        .install => &printInstallUsage,
+        .check => &printCheckUsage,
+    };
+    var requested_check = false;
+    for (args) |arg| {
+        if (mode == .install and isCheckFlag(arg)) {
+            print("{s} is a development check: run antfly-inference-dev cuda-check {s}\n", .{ arg, arg });
+            std.process.exit(1);
+        }
+        if (mode == .check and isInstallFlag(arg)) {
+            print("{s} belongs to antfly inference cuda-info (antfly-inference-dev cuda-info {s})\n", .{ arg, arg });
+            std.process.exit(1);
+        }
+        if (isCheckFlag(arg)) requested_check = true;
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            printUsage();
+            return;
+        }
+    }
+    if (mode == .check and !requested_check) {
+        printUsage();
+        std.process.exit(1);
+    }
     var smoke = false;
     var artifact_identity = false;
-    var e4b_q8_prefill_smoke = false;
     var gemma4_parity_path: ?[]const u8 = null;
     var gemma4_hf_parity_path: ?[]const u8 = null;
     var gemma4_cross_gguf_path: ?[]const u8 = null;
@@ -63,8 +112,6 @@ pub fn main(allocator: std.mem.Allocator, _: std.Io, args: []const []const u8) !
             smoke = true;
         } else if (std.mem.eql(u8, arg, "--artifact-identity")) {
             artifact_identity = true;
-        } else if (std.mem.eql(u8, arg, "--e4b-q8-prefill-smoke")) {
-            e4b_q8_prefill_smoke = true;
         } else if (std.mem.eql(u8, arg, "--gguf-meta")) {
             i += 1;
             if (i >= args.len) {
@@ -138,7 +185,7 @@ pub fn main(allocator: std.mem.Allocator, _: std.Io, args: []const []const u8) !
             printUsage();
             return;
         } else {
-            print("unknown cuda-info option: {s}\n", .{arg});
+            print("unknown {s} option: {s}\n", .{ if (mode == .install) "cuda-info" else "cuda-check", arg });
             printUsage();
             std.process.exit(1);
         }
@@ -262,14 +309,6 @@ pub fn main(allocator: std.mem.Allocator, _: std.Io, args: []const []const u8) !
             }
         }
 
-        if (e4b_q8_prefill_smoke) {
-            cuda_kernels.smokeQ4_0E4BPairActivationQ8_1Rows(allocator) catch |err| {
-                print("smoke: e4b_q8_prefill_rows failed\nreason: {s}\n", .{@errorName(err)});
-                std.process.exit(1);
-            };
-            print("smoke: e4b_q8_prefill_rows ok\n", .{});
-        }
-
         if (gemma4_parity_path) |path| {
             runGemma4Parity(allocator, path) catch |err| {
                 print("gemma4_parity: failed\nreason: {s}\n", .{@errorName(err)});
@@ -359,16 +398,25 @@ fn bf16Bits(value: f32) u16 {
     return @intCast(@as(u32, @bitCast(value)) >> 16);
 }
 
-fn printUsage() void {
+fn printInstallUsage() void {
     print(
-        \\usage: antfly inference cuda-info [--artifact-identity] [--smoke] [--gemma4-parity <gguf>] [--gemma4-hf-parity <model-dir>]
-        \\                                      [--gguf-meta <gguf>]
+        \\usage: antfly inference cuda-info [--artifact-identity] [--smoke]
         \\
+        \\  Probes the CUDA driver and device and prints the compiled artifact's profile capabilities.
         \\  --smoke   Run CUDA smoke checks for fill, graph capture, dense/quant kernels, Gemma4 primitives, decoder-runtime slots, and cuBLASLt.
         \\  --artifact-identity
         \\            Print the format, target, byte count, and SHA-256 of the CUDA image embedded in this binary without initializing a GPU.
-        \\  --e4b-q8-prefill-smoke
-        \\            Run the Gemma 4 E4B row-aware Q4_0 gate/up Q8_1 prefill kernel smoke check.
+        \\
+        \\  Kernel and Gemma 4 weight checks are development commands: antfly-inference-dev cuda-check --help
+        \\
+    , .{});
+}
+
+fn printCheckUsage() void {
+    print(
+        \\usage: antfly-inference-dev cuda-check <check>...
+        \\
+        \\  Probes the CUDA device as cuda-info does, then runs each requested check.
         \\  --gguf-meta <gguf>
         \\            Dump raw GGUF header metadata and reconstructed GPT config.
         \\  --gemma4-parity <gguf>

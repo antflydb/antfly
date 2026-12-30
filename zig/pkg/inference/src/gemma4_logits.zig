@@ -218,6 +218,7 @@ fn usage() !void {
 }
 
 test "Gemma 4 logits file header round-trips and counts the scored rows" {
+    try built_architectures.skipUnless(.gpt);
     const header: Header = .{ .context = 512, .vocab = 262144, .chunks = 40, .first_row = 256 };
     const bytes = header.encode();
     try std.testing.expectEqualStrings(magic, bytes[0..8]);
@@ -232,3 +233,5 @@ test "Gemma 4 logits file header round-trips and counts the scored rows" {
     std.mem.writeInt(u32, corrupt[24..28], 511, .little);
     try std.testing.expectError(error.InvalidLogitsFile, Header.decode(&corrupt));
 }
+
+const built_architectures = @import("architectures/built.zig");

@@ -221,10 +221,12 @@ fn testLayout(a: Allocator, dora: bool) !void {
 }
 
 test "boundary synthetic adapter fixture exact target shapes initial slots and all allocation cleanup" {
+    try built_architectures.skipUnless(.gliner);
     for ([_]bool{ false, true }) |dora| try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, testLayout, .{dora});
 }
 
 test "boundary synthetic adapter fixture rejects missing reordered nonfinite and substituted initial descriptors" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const config = @import("boundary_train_step_test.zig").config();
     const original = [_]run.Parameter{.{ .name = "classifier.0.weight", .canonical_name = "classifier.0.weight", .dimensions = &.{ 2, 2 }, .values = &.{ 1, 1, 1, 1 }, .kind = .original }};
@@ -268,3 +270,5 @@ test "boundary synthetic adapter fixture rejects missing reordered nonfinite and
     defer changed.deinit();
     try std.testing.expect(!std.mem.eql(u8, &baseline.fingerprint, &changed.fingerprint));
 }
+
+const built_architectures = @import("../../architectures/built.zig");

@@ -16,8 +16,8 @@
 //! Canonical failure contract shared by every internal compiled runtime ABI.
 //! Keep this module free of storage, inference, and control-runtime imports.
 
-// Snapshot rejection identities require matching provider and consumer decoders.
-pub const abi_version: u32 = 96;
+// Managed checkpoint rejection identities require matching provider and consumer decoders.
+pub const abi_version: u32 = 97;
 
 /// Stable semantic identities used for control flow across compiled runtime
 /// boundaries. Values are append-only. Distinct expected domain failures must
@@ -1164,6 +1164,9 @@ pub const Status = enum(u32) {
     invalid_dependency_state = 1209,
     unknown_context_source_table = 1210,
     unsupported_context_predicate = 1211,
+    invalid_protected_field_policy = 1212,
+    invalid_replica_state = 1213,
+    invalid_encrypted_backup = 1214,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.

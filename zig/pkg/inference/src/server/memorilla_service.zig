@@ -35,10 +35,9 @@ const PhysicalBudgetScope = if (@import("build_options").enable_cuda) @import(".
     fn deinit(_: *@This()) void {}
 };
 const A = std.mem.Allocator;
-pub const Profile = struct {
+pub const ResolvedModule = struct {
     pub const ReaderKind = enum { released, encoder_lora_research, hybrid_research };
 
-    name: []const u8,
     encoder: []const u8,
     decoder: []const u8,
     memory_module_path: []const u8,
@@ -47,12 +46,12 @@ pub const Profile = struct {
     reader_kind: ReaderKind = .released,
     released_memory_module_path: ?[]const u8 = null,
 
-    pub fn validate(self: Profile) !void {
-        if (self.name.len > 128 or self.max_documents == 0 or self.max_documents > qualified.max_documents or
+    pub fn validate(self: ResolvedModule) !void {
+        if (self.max_documents == 0 or self.max_documents > qualified.max_documents or
             self.max_new_tokens == 0 or self.max_new_tokens > 128) return error.InvalidMemorillaConfig;
         if ((self.reader_kind == .hybrid_research) != (self.released_memory_module_path != null))
             return error.InvalidMemorillaConfig;
-        for ([_]?[]const u8{ self.name, self.encoder, self.decoder, self.memory_module_path, self.released_memory_module_path }) |item| {
+        for ([_]?[]const u8{ self.encoder, self.decoder, self.memory_module_path, self.released_memory_module_path }) |item| {
             const value = item orelse continue;
             if (value.len == 0 or value.len > 4096 or !std.unicode.utf8ValidateSlice(value) or std.mem.indexOfScalar(u8, value, 0) != null)
                 return error.InvalidMemorillaConfig;
@@ -173,6 +172,8 @@ pub fn acquireResidentModel(manager: *manager_mod.ModelManager, directory: []con
 }
 
 pub const Options = struct {
+    /// Local runner only. Ordinary generation leaves this null.
+    trace: ?*@import("memorilla_hybrid_service.zig").Trace = null,
     request_limits: platform.resource_policy.InferenceRequestLimits = .{},
     /// Hybrid span-window bundles only: overrides the bundle protocol's gate
     /// policy (`always` keeps the evidence window in every prompt, `learned`
@@ -248,7 +249,7 @@ pub const OwnedResult = struct {
     }
 };
 
-pub fn validateInputs(profile: Profile, question: []const u8, documents: []const []const f32, identity: []const u8, max_new_tokens: usize) !void {
+pub fn validateInputs(profile: ResolvedModule, question: []const u8, documents: []const []const f32, identity: []const u8, max_new_tokens: usize) !void {
     try profile.validate();
     if (question.len > 8192) return error.MemorillaTextLimitExceeded;
     _ = try qualified.canonicalQuestion(question);
@@ -285,15 +286,15 @@ pub fn requestBudgetLimits(operator: memory.Limits, held: memory.AdmissionAmount
     return .{ .host_limit_bytes = @max(host, 1), .backend_limit_bytes = @max(backend, 1), .combined_limit_bytes = @max(combined, 1), .kv_limit_bytes = @max(held.kvTotalBytes(), 1), .scratch_limit_bytes = @max(held.scratchTotalBytes(), 1) };
 }
 
-pub fn generate(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: Profile, paths: Paths, question: []const u8, documents: []const []const f32, identity: []const u8, max_new_tokens: usize, limits: memory.Limits, control: Control) !OwnedResult {
+pub fn generate(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: ResolvedModule, paths: Paths, question: []const u8, documents: []const []const f32, identity: []const u8, max_new_tokens: usize, limits: memory.Limits, control: Control) !OwnedResult {
     return generateWithOptions(a, io, manager, profile, paths, question, documents, identity, max_new_tokens, limits, control, .{});
 }
 
-pub fn generateWithRequestLimits(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: Profile, paths: Paths, question: []const u8, documents: []const []const f32, identity: []const u8, max_new_tokens: usize, limits: memory.Limits, request_limits: platform.resource_policy.InferenceRequestLimits, control: Control) !OwnedResult {
+pub fn generateWithRequestLimits(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: ResolvedModule, paths: Paths, question: []const u8, documents: []const []const f32, identity: []const u8, max_new_tokens: usize, limits: memory.Limits, request_limits: platform.resource_policy.InferenceRequestLimits, control: Control) !OwnedResult {
     return generateWithOptions(a, io, manager, profile, paths, question, documents, identity, max_new_tokens, limits, control, .{ .request_limits = request_limits });
 }
 
-pub fn generateWithOptions(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: Profile, paths: Paths, question: []const u8, documents: []const []const f32, identity: []const u8, max_new_tokens: usize, limits: memory.Limits, control: Control, options: Options) !OwnedResult {
+pub fn generateWithOptions(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: ResolvedModule, paths: Paths, question: []const u8, documents: []const []const f32, identity: []const u8, max_new_tokens: usize, limits: memory.Limits, control: Control, options: Options) !OwnedResult {
     var result = try generateImpl(a, io, manager, profile, paths, question, documents, identity, max_new_tokens, limits, control, options);
     errdefer result.deinit();
     // All model/request GPU retirement in generateImpl has completed before
@@ -302,7 +303,7 @@ pub fn generateWithOptions(a: A, io: std.Io, manager: *manager_mod.ModelManager,
     return result;
 }
 
-fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: Profile, paths: Paths, question: []const u8, documents: []const []const f32, identity: []const u8, max_new_tokens: usize, limits: memory.Limits, control: Control, options: Options) !OwnedResult {
+fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: ResolvedModule, paths: Paths, question: []const u8, documents: []const []const f32, identity: []const u8, max_new_tokens: usize, limits: memory.Limits, control: Control, options: Options) !OwnedResult {
     try control.check();
     try validateInputs(profile, question, documents, identity, max_new_tokens);
     try validateRequestLimits(options.request_limits, documents.len, max_new_tokens);
@@ -419,7 +420,7 @@ fn generateImpl(a: A, io: std.Io, manager: *manager_mod.ModelManager, profile: P
         try encoder_model.verifyMemorillaIdentityWithControl(encoder_control);
         try decoder_model.verifyMemorillaIdentityWithControl(decoder_control);
         try factory.requireMemorillaCudaExecution(&reader_backend);
-        const memories = try memory_pipeline.forward(&reader_backend, backing, reader.bundle.config, .{ .documents = docs, .question = query, .padding_mask = mask, .batch = 1, .num_documents = documents.len, .max_document_rows = profile.max_documents }, null);
+        const memories = try memory_pipeline.read(&reader.plan_cache, &reader_backend, backing, reader.bundle.config, .{ .documents = docs, .question = query, .padding_mask = mask, .batch = 1, .num_documents = documents.len, .max_document_rows = profile.max_documents });
         defer reader_backend.free(memories);
         try factory.requireMemorillaCudaExecution(&reader_backend);
         try control.check();
@@ -467,7 +468,7 @@ fn preflightQuestion(a: A, io: std.Io, manager: *manager_mod.ModelManager, selec
 }
 
 test "Memorilla supplied feature validation rejects invalid identity geometry norm and bounds before models" {
-    const p = Profile{ .name = "stage3", .encoder = "encoder", .decoder = "decoder", .memory_module_path = "reader" };
+    const p = ResolvedModule{ .encoder = "encoder", .decoder = "decoder", .memory_module_path = "reader" };
     var values: [qualified.width]f32 = @splat(0);
     values[0] = 1;
     const rows = [_][]const f32{&values};

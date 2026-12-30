@@ -2,11 +2,71 @@
 """Sample only the data and catalog processes in a hosted workload."""
 
 import json
+import os
+import re
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from threading import Event
 from time import monotonic_ns
+
+APPEND_SYNC_TRACE = "ANTFLY_BENCH_APPEND_SYNC_TRACE"
+_SYNC_SAMPLE = re.compile(rb"antfly_append_sync ns=(\d+) ok=([01])\b")
+
+
+def append_sync_windows(groups, logs):
+    """Pin the original voters' log identities even if one process is removed."""
+    windows = {}
+    for role, voters in groups.items():
+        for voter in voters:
+            path = logs[role][voter]
+            initial = path.stat()
+            identity = initial.st_dev, initial.st_ino
+            if identity in windows:
+                raise ValueError("Append sync trace requires one log per voter")
+            windows[identity] = role, path, initial.st_size
+    return windows
+
+
+def append_sync_totals(windows):
+    """Read only complete sync events emitted between the two samples."""
+    # Take every endpoint before parsing any logs. Otherwise a slow parse of
+    # one file would extend the measurement on another voter.
+    ends = {key: path.stat() for key, (_, path, _) in windows.items()}
+    result = {}
+    for key, (role, path, start) in windows.items():
+        end = ends[key]
+        if (end.st_dev, end.st_ino) != key or end.st_size < start:
+            raise ValueError("Append sync trace log replaced or truncated")
+        count = elapsed = 0
+        with path.open("rb") as log:
+            current = os.fstat(log.fileno())
+            if (current.st_dev, current.st_ino) != key or current.st_size < end.st_size:
+                raise ValueError("Append sync trace log changed during sampling")
+            if start:
+                log.seek(start - 1)
+                if log.read(1) != b"\n":
+                    log.readline(end.st_size - start)
+            while log.tell() < end.st_size:
+                line = log.readline(end.st_size - log.tell())
+                if not line:
+                    raise ValueError("Short read of append sync trace")
+                if not line.endswith(b"\n") or b"antfly_append_sync " not in line:
+                    continue
+                sample = _SYNC_SAMPLE.search(line)
+                if not sample:
+                    raise ValueError("Invalid append sync trace record")
+                if sample[2] != b"1":
+                    raise ValueError(f"Failed append sync on {role} voter")
+                count += 1
+                elapsed += int(sample[1])
+        for name in (role, "cluster"):
+            stats = result.setdefault(
+                name, {"append_sync_calls": 0, "append_sync_ns": 0}
+            )
+            stats["append_sync_calls"] += count
+            stats["append_sync_ns"] += elapsed
+    return result
 
 
 def disk_reader(psutil):
@@ -129,7 +189,7 @@ class VoterSamples:
 
 
 @contextmanager
-def sample_voters(groups):
+def sample_voters(groups, *, sync_logs=None):
     if not groups:
         yield {}
         return
@@ -179,6 +239,7 @@ def sample_voters(groups):
     sample()
     if len(samples.initial) != sum(map(len, handles.values())):
         raise RuntimeError("Expected every voter to be live before measurement")
+    windows = append_sync_windows(groups, sync_logs) if sync_logs else None
     failed = True
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
@@ -194,6 +255,9 @@ def sample_voters(groups):
         summary = samples.summary(monotonic_ns() - begin)
         summary["host_busy_percent"] = psutil.cpu_percent()
         summary["host_logical_cpus"] = psutil.cpu_count()
+        if windows and not failed:
+            for role, stats in append_sync_totals(windows).items():
+                summary[role].update(stats)
         result["voter_resources"] = summary
         if failed:
             print("Interrupted workload:", json.dumps(summary), file=sys.stderr)

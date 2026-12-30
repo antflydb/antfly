@@ -24,7 +24,7 @@
 
 using namespace nvcuda;
 
-// quant-kernel-codegen:begin shared CUDA helpers (do not edit; run: zig build quant-kernel-codegen -- --write)
+// tile-codegen:begin quant_cuda.shared_helpers family (do not edit; run: zig build tile-kernel-codegen -- --write)
 #ifndef ANTFLY_CAUSAL_KEY_WINDOW_PHASES
 #define ANTFLY_CAUSAL_KEY_WINDOW_PHASES
 #define ANTFLY_CAUSAL_KEY_END(TempType, Query, Count, Offset, End) \
@@ -447,7 +447,7 @@ __device__ __forceinline__ float antfly_q6_k_sub_scale_f32(const unsigned char *
     return v7;
 }
 
-// quant-kernel-codegen:end shared CUDA helpers
+// tile-codegen:end quant_cuda.shared_helpers family
 
 __device__ __forceinline__ void antfly_store_half_bytes(unsigned char* dst, float value);
 __device__ __forceinline__ float antfly_device_warp_reduce_max_f32(float v);
@@ -553,7 +553,9 @@ extern "C" __global__ void antfly_add_weighted_scalars_f32(
     unsigned int n
 ) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = a[i] * scale_a + b[i] * scale_b;
+    // The gathers that fold this sum into one kernel round as this does:
+    // `a`'s product fused, `b`'s rounded.
+    if (i < n) dst[i] = fmaf(a[i], scale_a, b[i] * scale_b);
 }
 // tile-codegen:end elementwise.direct.5 family
 
@@ -3861,320 +3863,7 @@ extern "C" __global__ void antfly_gqa_attention_decode_scalars_wide_f32(
 }
 // tile-codegen:end attention.gqa_decode_wide.0 family
 
-// quant-kernel-codegen:begin generated CUDA attention kernels (do not edit; run: zig build quant-kernel-codegen -- --write)
-// Copyright 2026 Antfly, Inc.
-// SPDX-License-Identifier: Apache-2.0
-
-// Runtime source supplies these phases before embedding the template.
-
-// Native split-K GQA schedules: geometry fixes registers and shared extents.
-// Scalar replay, reduction trees, masks and accumulation order stay explicit.
-#ifndef ANTFLY_GQA_SPLIT_F32
-#define ANTFLY_GQA_SPLIT_F32
-
-#define ANTFLY_GQA_SPLIT_STAGE_PARAMS \
-    float* partial_values, \
-    float* partial_max, \
-    float* partial_denom, \
-    const float* q, \
-    const float* k, \
-    const float* v, \
-    const unsigned char* attn_or_mask, \
-    const float* bias, \
-    unsigned int batch, \
-    unsigned int q_seq_len, \
-    unsigned int kv_seq_len, \
-    unsigned int num_heads, \
-    unsigned int num_kv_heads, \
-    unsigned int head_dim, \
-    unsigned int query_position_offset, \
-    unsigned int kv_position_offset, \
-    unsigned int sliding_window, \
-    unsigned int total_sequence_len, \
-    unsigned int mask_len, \
-    unsigned int bias_mode, \
-    unsigned int split_kv_min_tokens, \
-    const unsigned int* decode_scalars
-
-#define ANTFLY_GQA_SPLIT_STAGE_ARGS partial_values, partial_max, partial_denom, q, k, v, attn_or_mask, bias, batch, q_seq_len, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, total_sequence_len, mask_len, bias_mode, split_kv_min_tokens, decode_scalars
-
-template<unsigned HeadDim, unsigned Threads, unsigned HeadsPerKv, unsigned Splits, unsigned MaxHeads>
-__device__ __forceinline__ void antfly_gqa_split_stage(ANTFLY_GQA_SPLIT_STAGE_PARAMS) {
-    if (decode_scalars != 0) {
-        ANTFLY_DECODE_REPLAY_TOTAL(decode_scalars)
-    }
-    if (kv_seq_len < split_kv_min_tokens) return;
-    if (batch != 1u || q_seq_len != 1u || mask_len != 0u || bias_mode != 0u ||
-        head_dim != HeadDim || blockDim.x != Threads ||
-        num_kv_heads == 0u || num_heads == 0u || (num_heads % num_kv_heads) != 0u ||
-        (num_heads / num_kv_heads) > HeadsPerKv || num_heads > MaxHeads) return;
-    const unsigned int splits = Splits;
-    const unsigned int split = blockIdx.x % splits;
-    const unsigned int head_block = blockIdx.x / splits;
-    const unsigned int head = head_block % num_heads;
-    const unsigned int b = head_block / num_heads;
-    if (b >= batch) return;
-    const unsigned int heads_per_kv = num_heads / num_kv_heads;
-    const unsigned int kv_head = head / heads_per_kv;
-    const unsigned int query_pos = query_position_offset;
-    unsigned int key_start = 0u;
-    unsigned int key_end = 0u;
-    if (kv_seq_len != 0u && query_pos >= kv_position_offset) {
-        ANTFLY_CAUSAL_KEY_WINDOW(const unsigned int, query_pos, kv_seq_len, kv_position_offset, sliding_window, key_start, key_end)
-    }
-    unsigned int split_begin = (kv_seq_len * split) / splits;
-    unsigned int split_end = (kv_seq_len * (split + 1u)) / splits;
-    if (split_begin < key_start) split_begin = key_start;
-    if (split_end > key_end) split_end = key_end;
-    if (split_begin > split_end) split_begin = split_end;
-    const unsigned int tid = threadIdx.x;
-    const unsigned int lane = tid & 31u;
-    const unsigned int warp = tid >> 5u;
-    const unsigned int q_hidden = num_heads * head_dim;
-    const unsigned int kv_hidden = num_kv_heads * head_dim;
-    const unsigned int q_base = (b * q_seq_len) * q_hidden + head * head_dim;
-    const float scale_input = (float)head_dim;
-    float scale;
-    asm volatile ("rsqrt.approx.f32 %0, %1;" : "=f"(scale) : "f"(scale_input));
-
-    __shared__ float warp_sums[Threads / 32];
-    __shared__ float head_max;
-    __shared__ float head_denom;
-    __shared__ float head_alpha;
-    __shared__ float head_beta;
-    float q_values[HeadDim / Threads];
-    float acc[HeadDim / Threads];
-#pragma unroll
-    for (unsigned int item = 0u; item < HeadDim / Threads; ++item) {
-        const unsigned int d = tid + item * blockDim.x;
-        q_values[item] = q[q_base + d];
-        acc[item] = 0.0f;
-    }
-    if (tid == 0u) {
-        head_max = -3.402823466e+38f;
-        head_denom = 0.0f;
-        head_alpha = 0.0f;
-        head_beta = 0.0f;
-    }
-    __syncthreads();
-
-    for (unsigned int ki = split_begin; ki < split_end; ++ki) {
-        const unsigned int key_pos = kv_position_offset + ki;
-        const unsigned int mask_idx = query_pos * total_sequence_len + key_pos;
-        const bool future_allowed = attn_or_mask != 0 && mask_idx < mask_len && attn_or_mask[mask_idx] != 0u;
-        const bool future_blocked = key_pos > query_pos && !future_allowed;
-        const bool past_blocked = key_pos > query_pos || (sliding_window != 0u && (query_pos - key_pos) >= sliding_window);
-        const bool valid = !(future_blocked || past_blocked);
-        const unsigned int kv_base = (b * kv_seq_len + ki) * kv_hidden + kv_head * head_dim;
-
-        float dot = 0.0f;
-#pragma unroll
-        for (unsigned int item = 0u; item < HeadDim / Threads; ++item) {
-            const unsigned int d = tid + item * blockDim.x;
-            const float key_value = valid ? k[kv_base + d] : 0.0f;
-            dot += q_values[item] * key_value;
-        }
-        for (unsigned int offset = 16u; offset > 0u; offset >>= 1u) {
-            dot += __shfl_down_sync(0xffffffffu, dot, offset);
-        }
-        if (lane == 0u) warp_sums[warp] = dot;
-        __syncthreads();
-
-        float block_dot = (warp == 0u && lane < Threads / 32) ? warp_sums[lane] : 0.0f;
-        if (warp == 0u) {
-            for (unsigned int offset = 16u; offset > 0u; offset >>= 1u) {
-                block_dot += __shfl_down_sync(0xffffffffu, block_dot, offset);
-            }
-            if (lane == 0u) {
-                float score = valid ? block_dot * scale : -3.402823466e+38f;
-                if (valid && bias_mode == 1u) score += bias[head * kv_seq_len + ki];
-                if (valid && bias_mode == 2u) score += bias[(b * num_heads + head) * kv_seq_len + ki];
-                const float next_max = fmaxf(head_max, score);
-                const float alpha = head_denom > 0.0f ? expf(head_max - next_max) : 0.0f;
-                const float beta = valid ? expf(score - next_max) : 0.0f;
-                head_denom = head_denom * alpha + beta;
-                head_max = next_max;
-                head_alpha = alpha;
-                head_beta = beta;
-            }
-        }
-        __syncthreads();
-
-#pragma unroll
-        for (unsigned int item = 0u; item < HeadDim / Threads; ++item) {
-            const unsigned int d = tid + item * blockDim.x;
-            const float value = valid ? v[kv_base + d] : 0.0f;
-            acc[item] = acc[item] * head_alpha + head_beta * value;
-        }
-    }
-
-    const unsigned int partial = (b * num_heads + head) * splits + split;
-#pragma unroll
-    for (unsigned int item = 0u; item < HeadDim / Threads; ++item) {
-        const unsigned int d = tid + item * blockDim.x;
-        partial_values[(size_t)partial * head_dim + d] = acc[item];
-    }
-    if (tid == 0u) {
-        partial_max[partial] = head_max;
-        partial_denom[partial] = head_denom;
-    }
-}
-
-#define ANTFLY_GQA_SPLIT_REDUCE_PARAMS \
-    float* dst, \
-    const float* partial_values, \
-    const float* partial_max, \
-    const float* partial_denom, \
-    unsigned int batch, \
-    unsigned int num_heads, \
-    unsigned int head_dim, \
-    unsigned int kv_seq_len, \
-    unsigned int split_kv_min_tokens, \
-    const unsigned int* decode_scalars
-
-#define ANTFLY_GQA_SPLIT_REDUCE_ARGS dst, partial_values, partial_max, partial_denom, batch, num_heads, head_dim, kv_seq_len, split_kv_min_tokens, decode_scalars
-
-template<unsigned HeadDim, unsigned Threads, unsigned Splits, unsigned MaxHeads>
-__device__ __forceinline__ void antfly_gqa_split_reduce(ANTFLY_GQA_SPLIT_REDUCE_PARAMS) {
-    if (decode_scalars != 0) kv_seq_len = decode_scalars[2];
-    if (kv_seq_len < split_kv_min_tokens) return;
-    if (batch != 1u || head_dim != HeadDim || blockDim.x != Threads || num_heads > MaxHeads) return;
-    const unsigned int head_block = blockIdx.x;
-    if (head_block >= batch * num_heads) return;
-    const unsigned int splits = Splits;
-    __shared__ float merged_denom;
-    __shared__ float merge_alpha[Splits];
-    __shared__ float merge_beta[Splits];
-    if (threadIdx.x == 0u) {
-        float merged_max = -3.402823466e+38f;
-        float denom = 0.0f;
-        for (unsigned int split = 0u; split < splits; ++split) {
-            const unsigned int partial = head_block * splits + split;
-            const float local_denom = partial_denom[partial];
-            if (local_denom > 0.0f) {
-                const float next_max = fmaxf(merged_max, partial_max[partial]);
-                const float alpha = denom > 0.0f ? expf(merged_max - next_max) : 0.0f;
-                const float beta = expf(partial_max[partial] - next_max);
-                denom = denom * alpha + local_denom * beta;
-                merged_max = next_max;
-                merge_alpha[split] = alpha;
-                merge_beta[split] = beta;
-            } else {
-                merge_alpha[split] = 1.0f;
-                merge_beta[split] = 0.0f;
-            }
-        }
-        merged_denom = denom;
-    }
-    __syncthreads();
-#pragma unroll
-    for (unsigned int item = 0u; item < HeadDim / Threads; ++item) {
-        const unsigned int d = threadIdx.x + item * blockDim.x;
-        float numerator = 0.0f;
-#pragma unroll
-        for (unsigned int split = 0u; split < splits; ++split) {
-            const unsigned int partial = head_block * splits + split;
-            numerator = numerator * merge_alpha[split] + partial_values[(size_t)partial * head_dim + d] * merge_beta[split];
-        }
-        dst[(size_t)head_block * head_dim + d] = merged_denom > 0.0f ? numerator / merged_denom : 0.0f;
-    }
-}
-
-#define ANTFLY_GQA_SERIAL_PARAMS \
-    float* dst, \
-    const float* q, \
-    const float* k, \
-    const float* v, \
-    const unsigned char* attn_or_mask, \
-    const float* bias, \
-    unsigned int batch, \
-    unsigned int q_seq_len, \
-    unsigned int kv_seq_len, \
-    unsigned int num_heads, \
-    unsigned int num_kv_heads, \
-    unsigned int head_dim, \
-    unsigned int query_position_offset, \
-    unsigned int kv_position_offset, \
-    unsigned int sliding_window, \
-    unsigned int total_sequence_len, \
-    unsigned int mask_len, \
-    unsigned int bias_mode, \
-    unsigned int split_kv_min_tokens, \
-    const unsigned int* decode_scalars
-#define ANTFLY_GQA_SERIAL_ARGS dst, q, k, v, attn_or_mask, bias, batch, q_seq_len, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, total_sequence_len, mask_len, bias_mode, split_kv_min_tokens, decode_scalars
-
-template<unsigned HeadDim, unsigned Threads, unsigned HeadsPerKv, unsigned MaxHeads>
-__device__ __forceinline__ void antfly_gqa_serial(ANTFLY_GQA_SERIAL_PARAMS) {
-    if (decode_scalars != 0) {
-        ANTFLY_DECODE_REPLAY_KV(decode_scalars)
-    }
-    if (kv_seq_len >= split_kv_min_tokens) return;
-    const unsigned int block = blockIdx.x;
-    if (batch != 1u || q_seq_len != 1u || mask_len != 0u || bias_mode != 0u ||
-        block >= num_heads || head_dim != HeadDim || blockDim.x != Threads ||
-        num_kv_heads == 0u || num_heads == 0u || (num_heads % num_kv_heads) != 0u ||
-        (num_heads / num_kv_heads) > HeadsPerKv || num_heads > MaxHeads) return;
-    __shared__ float warp_sums[16];
-    __shared__ float shared_max_score;
-    __shared__ float shared_denom;
-    __shared__ float shared_alpha;
-    __shared__ float shared_beta;
-    const unsigned int lane = threadIdx.x;
-    const unsigned int head = block;
-    const unsigned int query_pos = query_position_offset;
-    unsigned int key_start = 0u;
-    unsigned int key_end = 0u;
-    if (kv_seq_len != 0u && query_pos >= kv_position_offset) {
-        ANTFLY_CAUSAL_KEY_WINDOW(const unsigned int, query_pos, kv_seq_len, kv_position_offset, sliding_window, key_start, key_end)
-    }
-    const unsigned int heads_per_group = num_heads / num_kv_heads;
-    const unsigned int kv_head = head / heads_per_group;
-    const unsigned int kv_hidden = num_kv_heads * head_dim;
-    const unsigned int q_base = head * head_dim;
-    const float scale_input = (float)head_dim;
-    float scale;
-    asm volatile ("rsqrt.approx.f32 %0, %1;" : "=f"(scale) : "f"(scale_input));
-    if (lane == 0u) {
-        shared_max_score = -3.402823466e+38f;
-        shared_denom = 0.0f;
-    }
-    __syncthreads();
-
-    float acc = 0.0f;
-    for (unsigned int ki = key_start; ki < key_end; ++ki) {
-        float partial = 0.0f;
-        if (lane < head_dim) {
-            const unsigned int k_base = ki * kv_hidden + kv_head * head_dim;
-            partial = q[q_base + lane] * k[k_base + lane];
-        }
-        const float dot = antfly_block_reduce_sum_f32(partial, warp_sums);
-        if (lane == 0u) {
-            const float score = dot * scale;
-            const float next_max = fmaxf(shared_max_score, score);
-            shared_alpha = expf(shared_max_score - next_max);
-            shared_beta = expf(score - next_max);
-            shared_denom = shared_denom * shared_alpha + shared_beta;
-            shared_max_score = next_max;
-        }
-        __syncthreads();
-        if (lane < head_dim) {
-            const unsigned int v_idx = ki * kv_hidden + kv_head * head_dim + lane;
-            acc = acc * shared_alpha + shared_beta * v[v_idx];
-        }
-        __syncthreads();
-    }
-
-    if (lane < head_dim) {
-        const unsigned int out_idx = head * head_dim + lane;
-        dst[out_idx] = shared_denom > 0.0f ? acc / shared_denom : 0.0f;
-    }
-
-    (void)attn_or_mask;
-    (void)bias;
-    (void)total_sequence_len;
-}
-
-#endif
+// tile-codegen:begin quant_cuda.attention_runtime family (do not edit; run: zig build tile-kernel-codegen -- --write)
 // Copyright 2026 Antfly, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
@@ -4460,90 +4149,6 @@ __device__ __forceinline__ void antfly_gqa_score_consumer(ANTFLY_GQA_SCORE_CONSU
 }
 
 #endif
-// Opt-in generated attention candidate from graph/quant_kernel_compiler.zig.
-// kernel_id=antfly_gqa_attention_decode_split_kv_hd256_f32_stage1_v1 plan_id=cuda/attention/decode_1x/hd256/gqa16/split8/min512/f32/device_scalars
-extern "C" __global__ void antfly_gqa_attention_decode_scalars_hd256_f32_v1(ANTFLY_GQA_SERIAL_PARAMS) {
-    antfly_gqa_serial<256u, 256u, 16u, 32u>(ANTFLY_GQA_SERIAL_ARGS);
-}
-
-
-extern "C" __global__ void antfly_gqa_attention_decode_split_kv_hd256_f32_stage1_v1(ANTFLY_GQA_SPLIT_STAGE_PARAMS) {
-    antfly_gqa_split_stage<256u, 256u, 16u, 8u, 32u>(ANTFLY_GQA_SPLIT_STAGE_ARGS);
-}
-extern "C" __global__ void antfly_gqa_attention_decode_split_kv_hd256_f32_stage2_v1(ANTFLY_GQA_SPLIT_REDUCE_PARAMS) {
-    antfly_gqa_split_reduce<256u, 256u, 8u, 32u>(ANTFLY_GQA_SPLIT_REDUCE_ARGS);
-}
-
-// Opt-in generated attention candidate from graph/quant_kernel_compiler.zig.
-// kernel_id=antfly_gqa_attention_decode_split_kv_hd512_f32_stage1_v1 plan_id=cuda/attention/decode_1x/hd512/gqa16/split8/min512/f32/device_scalars
-extern "C" __global__ void antfly_gqa_attention_decode_scalars_hd512_f32_v1(ANTFLY_GQA_SERIAL_PARAMS) {
-    antfly_gqa_serial<512u, 512u, 16u, 32u>(ANTFLY_GQA_SERIAL_ARGS);
-}
-
-
-extern "C" __global__ void antfly_gqa_attention_decode_split_kv_hd512_f32_stage1_v1(ANTFLY_GQA_SPLIT_STAGE_PARAMS) {
-    antfly_gqa_split_stage<512u, 512u, 16u, 8u, 32u>(ANTFLY_GQA_SPLIT_STAGE_ARGS);
-}
-extern "C" __global__ void antfly_gqa_attention_decode_split_kv_hd512_f32_stage2_v1(ANTFLY_GQA_SPLIT_REDUCE_PARAMS) {
-    antfly_gqa_split_reduce<512u, 512u, 8u, 32u>(ANTFLY_GQA_SPLIT_REDUCE_ARGS);
-}
-
-// Opt-in generated attention candidate from graph/quant_kernel_compiler.zig.
-// kernel_id=antfly_gqa_attention_decode_split2_kv_hd256_f32_stage1_v1 plan_id=cuda/attention/decode_1x/hd256/gqa16/split2/min512/f32/device_scalars
-extern "C" __global__ void antfly_gqa_attention_decode_scalars_split2_hd256_f32_v1(ANTFLY_GQA_SERIAL_PARAMS) {
-    antfly_gqa_serial<256u, 256u, 16u, 32u>(ANTFLY_GQA_SERIAL_ARGS);
-}
-
-
-extern "C" __global__ void antfly_gqa_attention_decode_split2_kv_hd256_f32_stage1_v1(ANTFLY_GQA_SPLIT_STAGE_PARAMS) {
-    antfly_gqa_split_stage<256u, 256u, 16u, 2u, 32u>(ANTFLY_GQA_SPLIT_STAGE_ARGS);
-}
-extern "C" __global__ void antfly_gqa_attention_decode_split2_kv_hd256_f32_stage2_v1(ANTFLY_GQA_SPLIT_REDUCE_PARAMS) {
-    antfly_gqa_split_reduce<256u, 256u, 2u, 32u>(ANTFLY_GQA_SPLIT_REDUCE_ARGS);
-}
-
-// Opt-in generated attention candidate from graph/quant_kernel_compiler.zig.
-// kernel_id=antfly_gqa_attention_decode_split2_kv_hd512_f32_stage1_v1 plan_id=cuda/attention/decode_1x/hd512/gqa16/split2/min512/f32/device_scalars
-extern "C" __global__ void antfly_gqa_attention_decode_scalars_split2_hd512_f32_v1(ANTFLY_GQA_SERIAL_PARAMS) {
-    antfly_gqa_serial<512u, 512u, 16u, 32u>(ANTFLY_GQA_SERIAL_ARGS);
-}
-
-
-extern "C" __global__ void antfly_gqa_attention_decode_split2_kv_hd512_f32_stage1_v1(ANTFLY_GQA_SPLIT_STAGE_PARAMS) {
-    antfly_gqa_split_stage<512u, 512u, 16u, 2u, 32u>(ANTFLY_GQA_SPLIT_STAGE_ARGS);
-}
-extern "C" __global__ void antfly_gqa_attention_decode_split2_kv_hd512_f32_stage2_v1(ANTFLY_GQA_SPLIT_REDUCE_PARAMS) {
-    antfly_gqa_split_reduce<512u, 512u, 2u, 32u>(ANTFLY_GQA_SPLIT_REDUCE_ARGS);
-}
-
-// Opt-in generated attention candidate from graph/quant_kernel_compiler.zig.
-// kernel_id=antfly_gqa_attention_decode_split4_kv_hd256_f32_stage1_v1 plan_id=cuda/attention/decode_1x/hd256/gqa16/split4/min512/f32/device_scalars
-extern "C" __global__ void antfly_gqa_attention_decode_scalars_split4_hd256_f32_v1(ANTFLY_GQA_SERIAL_PARAMS) {
-    antfly_gqa_serial<256u, 256u, 16u, 32u>(ANTFLY_GQA_SERIAL_ARGS);
-}
-
-
-extern "C" __global__ void antfly_gqa_attention_decode_split4_kv_hd256_f32_stage1_v1(ANTFLY_GQA_SPLIT_STAGE_PARAMS) {
-    antfly_gqa_split_stage<256u, 256u, 16u, 4u, 32u>(ANTFLY_GQA_SPLIT_STAGE_ARGS);
-}
-extern "C" __global__ void antfly_gqa_attention_decode_split4_kv_hd256_f32_stage2_v1(ANTFLY_GQA_SPLIT_REDUCE_PARAMS) {
-    antfly_gqa_split_reduce<256u, 256u, 4u, 32u>(ANTFLY_GQA_SPLIT_REDUCE_ARGS);
-}
-
-// Opt-in generated attention candidate from graph/quant_kernel_compiler.zig.
-// kernel_id=antfly_gqa_attention_decode_split4_kv_hd512_f32_stage1_v1 plan_id=cuda/attention/decode_1x/hd512/gqa16/split4/min512/f32/device_scalars
-extern "C" __global__ void antfly_gqa_attention_decode_scalars_split4_hd512_f32_v1(ANTFLY_GQA_SERIAL_PARAMS) {
-    antfly_gqa_serial<512u, 512u, 16u, 32u>(ANTFLY_GQA_SERIAL_ARGS);
-}
-
-
-extern "C" __global__ void antfly_gqa_attention_decode_split4_kv_hd512_f32_stage1_v1(ANTFLY_GQA_SPLIT_STAGE_PARAMS) {
-    antfly_gqa_split_stage<512u, 512u, 16u, 4u, 32u>(ANTFLY_GQA_SPLIT_STAGE_ARGS);
-}
-extern "C" __global__ void antfly_gqa_attention_decode_split4_kv_hd512_f32_stage2_v1(ANTFLY_GQA_SPLIT_REDUCE_PARAMS) {
-    antfly_gqa_split_reduce<512u, 512u, 4u, 32u>(ANTFLY_GQA_SPLIT_REDUCE_ARGS);
-}
-
 // Production generated attention route from graph/quant_kernel_compiler.zig.
 // kernel_id=antfly_gqa_attention_decode_turboquant_score_prework_hd256_f32_v1 plan_id=cuda/attention/decode_1x/hd256/gqa16/score-prework/max4096/consumers-serial+tiled64-max512/f32/device_scalars
 extern "C" __global__ void antfly_gqa_attention_decode_turboquant_score_prework_hd256_f32_v1(ANTFLY_GQA_SCORE_PARAMS) {
@@ -5047,555 +4652,6 @@ extern "C" __global__ void antfly_paged_value_serial_hd512_cap5120(ANTFLY_GQA_SC
     antfly_gqa_score_consumer<512u, 512u, 16u, 32u, 5120u, false>(ANTFLY_GQA_SCORE_CONSUMER_ARGS);
 }
 #endif
-
-// Opt-in generated attention candidate from graph/quant_kernel_compiler.zig.
-// antfly-splitk:begin common
-#include <cuda_fp16.h>
-#ifndef __CUDACC_RTC__
-#include <stddef.h>
-#endif
-#ifndef ANTFLY_SPLITK_COMMON_DEFINED
-#define ANTFLY_SPLITK_COMMON_DEFINED
-namespace antfly_splitk_common {
-
-constexpr float kFiniteMax = 0x1.fffffep127f;
-constexpr unsigned kHeads = 8u;
-constexpr unsigned kKvHeads = 1u;
-constexpr unsigned kSplits = 64u;
-constexpr unsigned kThreads = 128u;
-constexpr unsigned kPageTokens = 16u;
-constexpr unsigned kF16Format = 2u;
-constexpr unsigned kInvalidToken = 0xffffffffu;
-
-__device__ __forceinline__ float warp_reduce_sum_f32(float value) {
-    value += __shfl_down_sync(0xffffffffu, value, 16);
-    value += __shfl_down_sync(0xffffffffu, value, 8);
-    value += __shfl_down_sync(0xffffffffu, value, 4);
-    value += __shfl_down_sync(0xffffffffu, value, 2);
-    value += __shfl_down_sync(0xffffffffu, value, 1);
-    return value;
-}
-
-__device__ __forceinline__ float block_reduce_sum_f32(
-    float value,
-    float* warp_sums
-) {
-    const unsigned lane = threadIdx.x & 31u;
-    const unsigned warp = threadIdx.x >> 5u;
-    value = warp_reduce_sum_f32(value);
-    if (lane == 0u) warp_sums[warp] = value;
-    __syncthreads();
-    value = (warp == 0u && lane < kThreads / 32u)
-        ? warp_sums[lane]
-        : 0.0f;
-    if (warp == 0u) value = warp_reduce_sum_f32(value);
-    return value;
-}
-
-__device__ __forceinline__ unsigned physical_token(
-    unsigned logical_token,
-    const unsigned* block_table,
-    unsigned block_count,
-    unsigned physical_token_capacity
-) {
-    if (block_table == nullptr) {
-        return logical_token < physical_token_capacity
-            ? logical_token
-            : kInvalidToken;
-    }
-    const unsigned block_index = logical_token / kPageTokens;
-    if (block_index >= block_count) return kInvalidToken;
-    const unsigned token_offset = logical_token - block_index * kPageTokens;
-    const unsigned long long physical =
-        (unsigned long long)block_table[block_index] * kPageTokens +
-        token_offset;
-    if (physical >= (unsigned long long)physical_token_capacity) {
-        return kInvalidToken;
-    }
-    return (unsigned)physical;
-}
-
-__device__ __forceinline__ float f16_value(
-    const unsigned char* row,
-    unsigned index
-) {
-    return __half2float(reinterpret_cast<const __half*>(row)[index]);
-}
-
-
-template<unsigned kHeadDim, unsigned kSlidingWindow, unsigned kMaxVisibleTokens>
-__device__ __forceinline__ void splitk_online_body(
-    float* dst,
-    unsigned* completion_counters,
-    // Volatile is part of the cross-CTA publication contract: after each
-    // producer's __threadfence and atomic counter increment, the last CTA must
-    // reload globally visible partials rather than satisfy reads from stale L1.
-    volatile float* partial_values,
-    volatile float* partial_max,
-    volatile float* partial_denom,
-    const float* q,
-    const unsigned char* k,
-    const unsigned char* v,
-    const unsigned* block_table,
-    unsigned batch,
-    unsigned q_seq_len,
-    unsigned kv_seq_len,
-    unsigned num_heads,
-    unsigned num_kv_heads,
-    unsigned head_dim,
-    unsigned query_position_offset,
-    unsigned kv_position_offset,
-    unsigned sliding_window,
-    unsigned total_sequence_len,
-    unsigned key_row_bytes,
-    unsigned base_key_row_bytes,
-    unsigned value_row_bytes,
-    unsigned block_count,
-    unsigned page_size_tokens,
-    unsigned key_format,
-    unsigned value_format,
-    unsigned physical_token_capacity,
-    unsigned score_capacity,
-    const unsigned* decode_scalars
-) {
-    constexpr unsigned kMaxItems = kHeadDim / kThreads;
-    if (decode_scalars != nullptr) {
-        ANTFLY_DECODE_REPLAY_TOTAL(decode_scalars)
-    }
-    constexpr unsigned kRowBytes = kHeadDim * sizeof(__half);
-    if (dst == nullptr || completion_counters == nullptr ||
-        partial_values == nullptr || partial_max == nullptr ||
-        partial_denom == nullptr || q == nullptr || k == nullptr ||
-        v == nullptr || batch != 1u ||
-        q_seq_len != 1u || num_heads != kHeads ||
-        num_kv_heads != kKvHeads || head_dim != kHeadDim ||
-        blockDim.x != kThreads || sliding_window != kSlidingWindow ||
-        key_row_bytes != kRowBytes || base_key_row_bytes != kRowBytes ||
-        value_row_bytes != kRowBytes ||
-        ((block_table == nullptr) != (block_count == 0u)) ||
-        page_size_tokens != kPageTokens || key_format != kF16Format ||
-        value_format != kF16Format || physical_token_capacity == 0u ||
-        physical_token_capacity % kPageTokens != 0u ||
-        score_capacity != kMaxVisibleTokens) {
-        return;
-    }
-
-    const unsigned block = blockIdx.x;
-    const unsigned head = block / kSplits;
-    const unsigned split = block - head * kSplits;
-    if (head >= kHeads) return;
-
-    unsigned key_start = 0u;
-    unsigned key_end = 0u;
-    if (kv_seq_len != 0u && query_position_offset >= kv_position_offset) {
-        ANTFLY_CAUSAL_KEY_WINDOW(const unsigned, query_position_offset, kv_seq_len, kv_position_offset, kSlidingWindow, key_start, key_end)
-    }
-    const unsigned visible_count = key_end - key_start;
-    // Host admission rejects dynamic replay scalars outside the qualified
-    // range before graph launch. Still let every CTA publish an empty partial
-    // if an invariant is ever violated: the last-CTA protocol then writes a
-    // deterministic zero row and re-arms the counter instead of leaving stale
-    // output or a partially advanced completion counter.
-    const bool scalar_contract_valid =
-        kv_seq_len != 0u && kv_seq_len <= 4096u &&
-        total_sequence_len != 0u &&
-        total_sequence_len <= 4096u &&
-        query_position_offset != 0xffffffffu &&
-        query_position_offset + 1u == total_sequence_len &&
-        kv_position_offset <= total_sequence_len &&
-        kv_seq_len == total_sequence_len - kv_position_offset &&
-        (block_table != nullptr || kv_seq_len <= physical_token_capacity) &&
-        (block_table == nullptr ||
-            block_count >= (kv_seq_len + kPageTokens - 1u) / kPageTokens);
-    const bool visible_valid = scalar_contract_valid &&
-        visible_count != 0u && visible_count <= kMaxVisibleTokens;
-    const unsigned split_begin = visible_valid
-        ? key_start +
-            (unsigned)(((unsigned long long)visible_count * split) / kSplits)
-        : 0u;
-    const unsigned split_end = visible_valid
-        ? key_start +
-            (unsigned)(((unsigned long long)visible_count * (split + 1u)) / kSplits)
-        : 0u;
-    const unsigned tid = threadIdx.x;
-
-    float q_items[kMaxItems];
-    float acc[kMaxItems];
-#pragma unroll
-    for (unsigned item = 0u; item < kMaxItems; ++item) {
-        const unsigned dimension = tid + item * kThreads;
-        q_items[item] = q[head * kHeadDim + dimension];
-        acc[item] = 0.0f;
-    }
-
-    __shared__ float warp_sums[kThreads / 32u];
-    __shared__ float running_max;
-    __shared__ float running_denom;
-    __shared__ float alpha;
-    __shared__ float beta;
-    __shared__ float scale_input;
-    if (tid == 0u) {
-        running_max = -kFiniteMax;
-        running_denom = 0.0f;
-        scale_input = (float)kHeadDim;
-    }
-    __syncthreads();
-    float scale;
-    asm volatile("rsqrt.approx.f32 %0, %1;" : "=f"(scale) : "f"(scale_input));
-
-    for (unsigned logical_token = split_begin;
-         logical_token < split_end;
-         ++logical_token) {
-        const unsigned token = physical_token(
-            logical_token, block_table, block_count, physical_token_capacity);
-        const bool valid = token != kInvalidToken;
-        const unsigned char* k_row = valid
-            ? k + (size_t)token * key_row_bytes
-            : k;
-        float dot_item = 0.0f;
-#pragma unroll
-        for (unsigned item = 0u; item < kMaxItems; ++item) {
-            const unsigned dimension = tid + item * kThreads;
-            if (valid) {
-                dot_item += q_items[item] * f16_value(k_row, dimension);
-            }
-        }
-        const float dot = block_reduce_sum_f32(dot_item, warp_sums);
-        if (tid == 0u) {
-            if (valid) {
-                const float score = dot * scale;
-                const float next_max = fmaxf(running_max, score);
-                alpha = running_denom > 0.0f
-                    ? expf(running_max - next_max)
-                    : 0.0f;
-                beta = expf(score - next_max);
-                running_denom = running_denom * alpha + beta;
-                running_max = next_max;
-            } else {
-                alpha = 1.0f;
-                beta = 0.0f;
-            }
-        }
-        __syncthreads();
-        const unsigned char* v_row = valid
-            ? v + (size_t)token * value_row_bytes
-            : v;
-#pragma unroll
-        for (unsigned item = 0u; item < kMaxItems; ++item) {
-            const unsigned dimension = tid + item * kThreads;
-            const float value = valid ? f16_value(v_row, dimension) : 0.0f;
-            acc[item] = acc[item] * alpha + beta * value;
-        }
-    }
-
-    const size_t partial = (size_t)head * kSplits + split;
-#pragma unroll
-    for (unsigned item = 0u; item < kMaxItems; ++item) {
-        const unsigned dimension = tid + item * kThreads;
-        partial_values[partial * kHeadDim + dimension] = acc[item];
-    }
-    if (tid == 0u) {
-        partial_max[partial] = running_max;
-        partial_denom[partial] = running_denom;
-    }
-    __threadfence();
-    __syncthreads();
-
-    __shared__ unsigned is_last_split;
-    if (tid == 0u) {
-        is_last_split = atomicAdd(&completion_counters[head], 1u) == kSplits - 1u;
-    }
-    __syncthreads();
-    if (!is_last_split) return;
-
-    __shared__ float merge_alpha[kSplits];
-    __shared__ float merge_beta[kSplits];
-    __shared__ float final_denom;
-    if (tid == 0u) {
-        float merge_max = -kFiniteMax;
-        float merge_denom = 0.0f;
-        for (unsigned merge_split = 0u;
-             merge_split < kSplits;
-             ++merge_split) {
-            const size_t merge_partial = (size_t)head * kSplits + merge_split;
-            const float split_denom = partial_denom[merge_partial];
-            if (split_denom > 0.0f) {
-                const float split_max = partial_max[merge_partial];
-                const float next_max = fmaxf(merge_max, split_max);
-                const float merge_a = merge_denom > 0.0f
-                    ? expf(merge_max - next_max)
-                    : 0.0f;
-                const float merge_b = expf(split_max - next_max);
-                merge_alpha[merge_split] = merge_a;
-                merge_beta[merge_split] = merge_b;
-                merge_denom = merge_denom * merge_a + split_denom * merge_b;
-                merge_max = next_max;
-            } else {
-                merge_alpha[merge_split] = 1.0f;
-                merge_beta[merge_split] = 0.0f;
-            }
-        }
-        final_denom = merge_denom;
-    }
-    __syncthreads();
-
-    float merge_acc[kMaxItems];
-#pragma unroll
-    for (unsigned item = 0u; item < kMaxItems; ++item) merge_acc[item] = 0.0f;
-    for (unsigned merge_split = 0u;
-         merge_split < kSplits;
-         ++merge_split) {
-        const size_t merge_partial = (size_t)head * kSplits + merge_split;
-#pragma unroll
-        for (unsigned item = 0u; item < kMaxItems; ++item) {
-            const unsigned dimension = tid + item * kThreads;
-            merge_acc[item] = merge_acc[item] * merge_alpha[merge_split] +
-                merge_beta[merge_split] *
-                    partial_values[merge_partial * kHeadDim + dimension];
-        }
-    }
-#pragma unroll
-    for (unsigned item = 0u; item < kMaxItems; ++item) {
-        const unsigned dimension = tid + item * kThreads;
-        dst[head * kHeadDim + dimension] = final_denom > 0.0f
-            ? merge_acc[item] / final_denom
-            : 0.0f;
-    }
-    if (tid == 0u) atomicExch(&completion_counters[head], 0u);
-    asm volatile("" : : "r"(total_sequence_len));
-}
-
-} // namespace antfly_splitk_common
-#endif
-// antfly-splitk:end common
-// kernel_id=antfly_gqa_attention_decode_splitk_online_sm89_hd256_swa512_f16_f32_v1 plan_id=cuda/attention/decode_1x/splitk-online/sm89/hd256/gqa8/split64/t128/page16/swa512/f32q-f16kv-f32o
-#define ANTFLY_SPLITK_ONLINE_NAMESPACE antfly_splitk_online_decode_sm89_hd256_swa512_f16_f32_v1
-#define ANTFLY_SPLITK_ONLINE_KERNEL antfly_gqa_attention_decode_splitk_online_sm89_hd256_swa512_f16_f32_v1
-#define ANTFLY_SPLITK_ONLINE_HEAD_DIM 256
-#define ANTFLY_SPLITK_ONLINE_SLIDING_WINDOW 512
-#define ANTFLY_SPLITK_ONLINE_MAX_VISIBLE_TOKENS 512
-// Copyright 2026 Antfly, Inc.
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-
-
-// Runtime source supplies these phases before embedding the template.
-// Typed, default-off SM89 q=1 paged-GQA split-K online-softmax template.
-//
-// One CTA owns one (query head, chronological KV split). It publishes a stable
-// online-softmax partial into a persistent, route-exclusive workspace. The
-// last arriving CTA for each head observes all partials after `__threadfence`,
-// merges them in fixed chronological split order, writes F32 output, and
-// re-arms the head-local completion counter. The same stream-ordering contract
-// works for ordinary launches and CUDA graph replay without host-side memset.
-
-#include <cuda_fp16.h>
-#ifndef __CUDACC_RTC__
-#include <stddef.h>
-#endif
-
-#ifndef ANTFLY_SPLITK_ONLINE_NAMESPACE
-#error "ANTFLY_SPLITK_ONLINE_NAMESPACE must name a unique renderer-owned namespace"
-#endif
-#ifndef ANTFLY_SPLITK_ONLINE_KERNEL
-#error "ANTFLY_SPLITK_ONLINE_KERNEL must name the exported production entry point"
-#endif
-#ifndef ANTFLY_SPLITK_ONLINE_HEAD_DIM
-#error "ANTFLY_SPLITK_ONLINE_HEAD_DIM must be 256 or 512"
-#endif
-#ifndef ANTFLY_SPLITK_ONLINE_SLIDING_WINDOW
-#error "ANTFLY_SPLITK_ONLINE_SLIDING_WINDOW must be 512 for HD256 or 0 for HD512"
-#endif
-#ifndef ANTFLY_SPLITK_ONLINE_MAX_VISIBLE_TOKENS
-#error "ANTFLY_SPLITK_ONLINE_MAX_VISIBLE_TOKENS must match the qualified policy"
-#endif
-
-
-namespace ANTFLY_SPLITK_ONLINE_NAMESPACE {
-using namespace antfly_splitk_common;
-constexpr unsigned kHeadDim = ANTFLY_SPLITK_ONLINE_HEAD_DIM;
-constexpr unsigned kSlidingWindow = ANTFLY_SPLITK_ONLINE_SLIDING_WINDOW;
-constexpr unsigned kMaxVisibleTokens = ANTFLY_SPLITK_ONLINE_MAX_VISIBLE_TOKENS;
-constexpr unsigned kMaxItems = kHeadDim / kThreads;
-}
-
-extern "C" __global__ void ANTFLY_SPLITK_ONLINE_KERNEL(
-    float* dst,
-    unsigned* completion_counters,
-    // Volatile is part of the cross-CTA publication contract: after each
-    // producer's __threadfence and atomic counter increment, the last CTA must
-    // reload globally visible partials rather than satisfy reads from stale L1.
-    volatile float* partial_values,
-    volatile float* partial_max,
-    volatile float* partial_denom,
-    const float* q,
-    const unsigned char* k,
-    const unsigned char* v,
-    const unsigned* block_table,
-    unsigned batch,
-    unsigned q_seq_len,
-    unsigned kv_seq_len,
-    unsigned num_heads,
-    unsigned num_kv_heads,
-    unsigned head_dim,
-    unsigned query_position_offset,
-    unsigned kv_position_offset,
-    unsigned sliding_window,
-    unsigned total_sequence_len,
-    unsigned key_row_bytes,
-    unsigned base_key_row_bytes,
-    unsigned value_row_bytes,
-    unsigned block_count,
-    unsigned page_size_tokens,
-    unsigned key_format,
-    unsigned value_format,
-    unsigned physical_token_capacity,
-    unsigned score_capacity,
-    const unsigned* decode_scalars
-) {
-    antfly_splitk_common::splitk_online_body<
-        ANTFLY_SPLITK_ONLINE_HEAD_DIM,
-        ANTFLY_SPLITK_ONLINE_SLIDING_WINDOW,
-        ANTFLY_SPLITK_ONLINE_MAX_VISIBLE_TOKENS>(
-        dst, completion_counters, partial_values, partial_max,
-        partial_denom, q, k, v,
-        block_table, batch, q_seq_len, kv_seq_len,
-        num_heads, num_kv_heads, head_dim, query_position_offset,
-        kv_position_offset, sliding_window, total_sequence_len, key_row_bytes,
-        base_key_row_bytes, value_row_bytes, block_count, page_size_tokens,
-        key_format, value_format, physical_token_capacity, score_capacity,
-        decode_scalars);
-}
-#undef ANTFLY_SPLITK_ONLINE_MAX_VISIBLE_TOKENS
-#undef ANTFLY_SPLITK_ONLINE_SLIDING_WINDOW
-#undef ANTFLY_SPLITK_ONLINE_HEAD_DIM
-#undef ANTFLY_SPLITK_ONLINE_KERNEL
-#undef ANTFLY_SPLITK_ONLINE_NAMESPACE
-
-// Opt-in generated attention candidate from graph/quant_kernel_compiler.zig.
-// kernel_id=antfly_gqa_attention_decode_splitk_online_sm89_hd512_global_f16_f32_v1 plan_id=cuda/attention/decode_1x/splitk-online/sm89/hd512/gqa8/split64/t128/page16/swa0/f32q-f16kv-f32o
-#define ANTFLY_SPLITK_ONLINE_NAMESPACE antfly_splitk_online_decode_sm89_hd512_global_f16_f32_v1
-#define ANTFLY_SPLITK_ONLINE_KERNEL antfly_gqa_attention_decode_splitk_online_sm89_hd512_global_f16_f32_v1
-#define ANTFLY_SPLITK_ONLINE_HEAD_DIM 512
-#define ANTFLY_SPLITK_ONLINE_SLIDING_WINDOW 0
-#define ANTFLY_SPLITK_ONLINE_MAX_VISIBLE_TOKENS 4096
-// Copyright 2026 Antfly, Inc.
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
-
-
-// Runtime source supplies these phases before embedding the template.
-// Typed, default-off SM89 q=1 paged-GQA split-K online-softmax template.
-//
-// One CTA owns one (query head, chronological KV split). It publishes a stable
-// online-softmax partial into a persistent, route-exclusive workspace. The
-// last arriving CTA for each head observes all partials after `__threadfence`,
-// merges them in fixed chronological split order, writes F32 output, and
-// re-arms the head-local completion counter. The same stream-ordering contract
-// works for ordinary launches and CUDA graph replay without host-side memset.
-
-#include <cuda_fp16.h>
-#ifndef __CUDACC_RTC__
-#include <stddef.h>
-#endif
-
-#ifndef ANTFLY_SPLITK_ONLINE_NAMESPACE
-#error "ANTFLY_SPLITK_ONLINE_NAMESPACE must name a unique renderer-owned namespace"
-#endif
-#ifndef ANTFLY_SPLITK_ONLINE_KERNEL
-#error "ANTFLY_SPLITK_ONLINE_KERNEL must name the exported production entry point"
-#endif
-#ifndef ANTFLY_SPLITK_ONLINE_HEAD_DIM
-#error "ANTFLY_SPLITK_ONLINE_HEAD_DIM must be 256 or 512"
-#endif
-#ifndef ANTFLY_SPLITK_ONLINE_SLIDING_WINDOW
-#error "ANTFLY_SPLITK_ONLINE_SLIDING_WINDOW must be 512 for HD256 or 0 for HD512"
-#endif
-#ifndef ANTFLY_SPLITK_ONLINE_MAX_VISIBLE_TOKENS
-#error "ANTFLY_SPLITK_ONLINE_MAX_VISIBLE_TOKENS must match the qualified policy"
-#endif
-
-
-namespace ANTFLY_SPLITK_ONLINE_NAMESPACE {
-using namespace antfly_splitk_common;
-constexpr unsigned kHeadDim = ANTFLY_SPLITK_ONLINE_HEAD_DIM;
-constexpr unsigned kSlidingWindow = ANTFLY_SPLITK_ONLINE_SLIDING_WINDOW;
-constexpr unsigned kMaxVisibleTokens = ANTFLY_SPLITK_ONLINE_MAX_VISIBLE_TOKENS;
-constexpr unsigned kMaxItems = kHeadDim / kThreads;
-}
-
-extern "C" __global__ void ANTFLY_SPLITK_ONLINE_KERNEL(
-    float* dst,
-    unsigned* completion_counters,
-    // Volatile is part of the cross-CTA publication contract: after each
-    // producer's __threadfence and atomic counter increment, the last CTA must
-    // reload globally visible partials rather than satisfy reads from stale L1.
-    volatile float* partial_values,
-    volatile float* partial_max,
-    volatile float* partial_denom,
-    const float* q,
-    const unsigned char* k,
-    const unsigned char* v,
-    const unsigned* block_table,
-    unsigned batch,
-    unsigned q_seq_len,
-    unsigned kv_seq_len,
-    unsigned num_heads,
-    unsigned num_kv_heads,
-    unsigned head_dim,
-    unsigned query_position_offset,
-    unsigned kv_position_offset,
-    unsigned sliding_window,
-    unsigned total_sequence_len,
-    unsigned key_row_bytes,
-    unsigned base_key_row_bytes,
-    unsigned value_row_bytes,
-    unsigned block_count,
-    unsigned page_size_tokens,
-    unsigned key_format,
-    unsigned value_format,
-    unsigned physical_token_capacity,
-    unsigned score_capacity,
-    const unsigned* decode_scalars
-) {
-    antfly_splitk_common::splitk_online_body<
-        ANTFLY_SPLITK_ONLINE_HEAD_DIM,
-        ANTFLY_SPLITK_ONLINE_SLIDING_WINDOW,
-        ANTFLY_SPLITK_ONLINE_MAX_VISIBLE_TOKENS>(
-        dst, completion_counters, partial_values, partial_max,
-        partial_denom, q, k, v,
-        block_table, batch, q_seq_len, kv_seq_len,
-        num_heads, num_kv_heads, head_dim, query_position_offset,
-        kv_position_offset, sliding_window, total_sequence_len, key_row_bytes,
-        base_key_row_bytes, value_row_bytes, block_count, page_size_tokens,
-        key_format, value_format, physical_token_capacity, score_capacity,
-        decode_scalars);
-}
-#undef ANTFLY_SPLITK_ONLINE_MAX_VISIBLE_TOKENS
-#undef ANTFLY_SPLITK_ONLINE_SLIDING_WINDOW
-#undef ANTFLY_SPLITK_ONLINE_HEAD_DIM
-#undef ANTFLY_SPLITK_ONLINE_KERNEL
-#undef ANTFLY_SPLITK_ONLINE_NAMESPACE
 
 // Production generated attention route from graph/quant_kernel_compiler.zig.
 // antfly-flash:begin common
@@ -7566,7 +6622,7 @@ ANTFLY_FLASH_REFERENCE_KERNEL(
 #undef ANTFLY_FLASH_KERNEL
 #undef ANTFLY_FLASH_NAMESPACE
 #endif
-// quant-kernel-codegen:end generated CUDA attention kernels
+// tile-codegen:end quant_cuda.attention_runtime family
 
 // Read the device count during execution, including each graph replay.
 __device__ __forceinline__ bool antfly_kv_suffix_start(const unsigned int* decode_scalars,
@@ -8175,6 +7231,7 @@ extern "C" __global__ void __launch_bounds__(256) antfly_decode_attention_f16_pa
     const unsigned int begin = max(chunk * 128u, lo);
     const unsigned int end = min((chunk + 1u) * 128u, kv_len);
     const unsigned int n = end > begin ? end - begin : 0u;
+    if (n == 0u) return;
     for (unsigned int e = tid; e < hg * hd; e += 256u) { sq[e] = q[h0 * hd + e]; }
     __syncthreads();
     { const unsigned int lane = tid & 31u; const unsigned int warp = tid >> 5;
@@ -8312,24 +7369,27 @@ extern "C" __global__ void __launch_bounds__(256) antfly_decode_attention_f16_pa
 }
 // tile-codegen:end attention.decode_shared_cuda.0 family
 // tile-codegen:begin attention.decode_shared_cuda.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void __launch_bounds__(256) antfly_decode_attention_f16_combine(const float *__restrict__ scratch, float *out, AntflyDecodeParams p) {
+extern "C" __global__ void __launch_bounds__(256) antfly_decode_attention_f16_combine(const float *__restrict__ scratch, float *out, const unsigned int *__restrict__ steps, AntflyDecodeParams p) {
     __shared__ float cm[1024];
     __shared__ float cs[1024];
     const unsigned int h = blockIdx.y, tid = threadIdx.x;
     const unsigned int hd = p.head_dim;
     const unsigned int base = h * p.chunks * (p.head_dim + 2u);
-    for (unsigned int c = tid; c < p.chunks; c += 256u) { cm[c] = scratch[base + c * (hd + 2u) + hd]; cs[c] = scratch[base + c * (hd + 2u) + hd + 1u]; }
+    const unsigned int kv_len = p.device_len != 0u ? steps[2] : p.kv_len;
+    const unsigned int lo = (p.window != 0u && kv_len > p.window) ? kv_len - p.window : 0u;
+    const unsigned int first = lo / 128u, last = min(p.chunks, (kv_len + 128u - 1u) / 128u);
+    for (unsigned int c = first + tid; c < last; c += 256u) { cm[c] = scratch[base + c * (hd + 2u) + hd]; cs[c] = scratch[base + c * (hd + 2u) + hd + 1u]; }
     __syncthreads();
     float big = (-0x1.fffffep+127f);
-    for (unsigned int c = 0u; c < p.chunks; ++c) { big = fmaxf(big, cm[c]); }
+    for (unsigned int c = first; c < last; ++c) { big = fmaxf(big, cm[c]); }
     __syncthreads();
-    for (unsigned int c = tid; c < p.chunks; c += 256u) { cm[c] = antfly_dw_exp(__fsub_rn(cm[c], big)); }
+    for (unsigned int c = first + tid; c < last; c += 256u) { cm[c] = antfly_dw_exp(__fsub_rn(cm[c], big)); }
     __syncthreads();
     float total = 0.0f;
-    for (unsigned int c = 0u; c < p.chunks; ++c) { total = __fmaf_rn(cs[c], cm[c], total); }
+    for (unsigned int c = first; c < last; ++c) { total = __fmaf_rn(cs[c], cm[c], total); }
     for (unsigned int e = tid; e < hd; e += 256u) {
         float value = 0.0f;
-        for (unsigned int c = 0u; c < p.chunks; ++c) { value = __fmaf_rn(scratch[base + c * (hd + 2u) + e], cm[c], value); }
+        for (unsigned int c = first; c < last; ++c) { value = __fmaf_rn(scratch[base + c * (hd + 2u) + e], cm[c], value); }
         out[h * hd + e] = __fdiv_rn(value, total);
     }
 }
@@ -10124,7 +9184,7 @@ __device__ __forceinline__ antfly_q4_0_centered_i8x4_pair antfly_pack_q4_0_low_h
     return packed;
 }
 
-// quant-kernel-codegen:begin Q4 Q8 packed-pair dot (do not edit; run: zig build quant-kernel-codegen -- --write)
+// tile-codegen:begin quant_cuda.q4_0_q8_1_pair_dot family (do not edit; run: zig build tile-kernel-codegen -- --write)
 __device__ __forceinline__ float antfly_q4_0_q8_1_partial_mmvq2(
     const unsigned char* bp,
     float q8_d,
@@ -10146,7 +9206,7 @@ __device__ __forceinline__ float antfly_q4_0_q8_1_partial_mmvq2(
     sumi = __dp4a(packed1.high, q8_high1, sumi);
     return q4_d * q8_d * (float)sumi;
 }
-// quant-kernel-codegen:end Q4 Q8 packed-pair dot
+// tile-codegen:end quant_cuda.q4_0_q8_1_pair_dot family
 
 // tile-codegen:begin quant_cuda.quantize_q8_1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 __device__ __forceinline__ void antfly_q8_1_store_block(unsigned char* bp, unsigned int lane, float x) {
@@ -10499,40 +9559,6 @@ extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile4(ANTFLY_CUDA_Q8_INPU
     bool full_tile = col_tile + 3u < out_dim;
     antfly_q4_0_q8_1_cols_partial<4u>(acc, q8_input, weight, row, row_blocks, out_dim, col_tile, full_tile, tid);
     antfly_store_q4_0_cols_warp_sum_warps<4u, 4u>(dst, row, out_dim, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
-}
-
-extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile4_e4b_attn_2048(
-    float* dst,
-    const unsigned char* q8_input,
-    const unsigned char* weight
-) {
-    const unsigned int cols = 4u;
-    const unsigned int row_blocks = 64u;
-    unsigned int col_tile = blockIdx.x * cols;
-    unsigned int tid = threadIdx.x;
-    unsigned int lane = tid & 31u;
-    unsigned int warp = tid >> 5;
-    __shared__ float warp_partial[4][4];
-    float acc[4];
-    antfly_q4_0_q8_1_cols_partial<4u>(acc, q8_input, weight, 0u, row_blocks, 0u, col_tile, true, tid);
-    antfly_store_q4_0_cols_warp_sum_warps<4u, 4u, true, true>(dst, 0u, 0u, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
-}
-
-extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile4_e4b_attn_4096(
-    float* dst,
-    const unsigned char* q8_input,
-    const unsigned char* weight
-) {
-    const unsigned int cols = 4u;
-    const unsigned int row_blocks = 128u;
-    unsigned int col_tile = blockIdx.x * cols;
-    unsigned int tid = threadIdx.x;
-    unsigned int lane = tid & 31u;
-    unsigned int warp = tid >> 5;
-    __shared__ float warp_partial[4][4];
-    float acc[4];
-    antfly_q4_0_q8_1_cols_partial<4u>(acc, q8_input, weight, 0u, row_blocks, 0u, col_tile, true, tid);
-    antfly_store_q4_0_cols_warp_sum_warps<4u, 4u, true, true>(dst, 0u, 0u, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
 }
 
 extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile4_w8(ANTFLY_CUDA_Q8_INPUT_LINEAR_PARAMS) {
@@ -10924,23 +9950,6 @@ extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile4_w8_rows4(ANTFLY_CUD
 extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile4_w8_rows8_c4(ANTFLY_CUDA_Q8_INPUT_LINEAR_PARAMS) {
     antfly_q4_0_q8_1_rows_impl<8u>(dst, q8_input, weight, rows, in_dim, out_dim);
 }
-
-extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down(
-    float* dst,
-    const unsigned char* q8_input,
-    const unsigned char* weight
-) {
-    const unsigned int cols = 4u;
-    const unsigned int row_blocks = 320u;
-    unsigned int col_tile = blockIdx.x * cols;
-    unsigned int tid = threadIdx.x;
-    unsigned int lane = tid & 31u;
-    unsigned int warp = tid >> 5;
-    __shared__ float warp_partial[4][8];
-    float acc[4];
-    antfly_q4_0_q8_1_cols_partial<4u>(acc, q8_input, weight, 0u, row_blocks, 0u, col_tile, true, tid);
-    antfly_store_q4_0_cols_warp_sum_warps<4u, 8u, true, true>(dst, 0u, 0u, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
-}
 // tile-codegen:end quant_cuda.q4_0_tile.2 family
 
 // tile-codegen:begin projection.direct.6 family (do not edit; run: zig build tile-kernel-codegen -- --write)
@@ -10964,25 +9973,6 @@ extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down_rows(
 }
 // tile-codegen:end projection.direct.6 family
 
-// tile-codegen:begin quant_cuda.q4_0_tile.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile4_w10_e4b_down(
-    float* dst,
-    const unsigned char* q8_input,
-    const unsigned char* weight
-) {
-    const unsigned int cols = 4u;
-    const unsigned int row_blocks = 320u;
-    unsigned int col_tile = blockIdx.x * cols;
-    unsigned int tid = threadIdx.x;
-    unsigned int lane = tid & 31u;
-    unsigned int warp = tid >> 5;
-    __shared__ float warp_partial[4][10];
-    float acc[4];
-    antfly_q4_0_q8_1_cols_partial<4u>(acc, q8_input, weight, 0u, row_blocks, 0u, col_tile, true, tid);
-    antfly_store_q4_0_cols_warp_sum_warps<4u, 10u, true, true>(dst, 0u, 0u, col_tile, acc, &warp_partial[0][0], tid, lane, warp);
-}
-// tile-codegen:end quant_cuda.q4_0_tile.3 family
-
 // tile-codegen:begin projection.direct.7 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile8(ANTFLY_CUDA_Q8_INPUT_LINEAR_PARAMS) {
     const unsigned int cols = 8u;
@@ -11001,11 +9991,11 @@ extern "C" __global__ void antfly_linear_q4_0_q8_1_f32_tile8(ANTFLY_CUDA_Q8_INPU
 }
 // tile-codegen:end projection.direct.7 family
 
-// tile-codegen:begin quant_cuda.q4_0_tile.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin quant_cuda.q4_0_tile.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_linear_q4_0_f32_tile8(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
     antfly_q4_0_tile_cols<8u>(dst, input, weight, rows, in_dim, out_dim);
 }
-// tile-codegen:end quant_cuda.q4_0_tile.4 family
+// tile-codegen:end quant_cuda.q4_0_tile.3 family
 
 // Keep activation in the exported epilogue: factoring it into the shared
 // dot helper changes NVCC libdevice inlining and raises SM89/SM90 register use.
@@ -11046,7 +10036,7 @@ __device__ __forceinline__ void antfly_q4_0_activation_slice_partials(
     }
 }
 
-// tile-codegen:begin quant_cuda.q4_0_tile.5 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin quant_cuda.q4_0_tile.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_linear_q4_0_activation_slice_last_dim_f32_tile4(ANTFLY_CUDA_LINEAR_Q4_0_ACTIVATION_SLICE_LAST_DIM_F32_TILE4_PARAMS) {
     unsigned int col_tile = blockIdx.x * 4u;
     unsigned int row = blockIdx.y;
@@ -11098,7 +10088,7 @@ extern "C" __global__ void antfly_linear_q4_0_activation_slice_last_dim_f32_tile
         }
     }
 }
-// tile-codegen:end quant_cuda.q4_0_tile.5 family
+// tile-codegen:end quant_cuda.q4_0_tile.4 family
 
 // tile-codegen:begin projection.direct.8 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_linear_q4_0_activation_slice_last_dim_q8_1_f32_tile4(
@@ -11147,7 +10137,7 @@ extern "C" __global__ void antfly_linear_q4_0_activation_slice_last_dim_q8_1_f32
 }
 // tile-codegen:end projection.direct.8 family
 
-// tile-codegen:begin quant_cuda.q4_0_tile.6 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// tile-codegen:begin quant_cuda.q4_0_tile.5 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_linear_q4_0_gated_down_f32_tile4(ANTFLY_CUDA_QUANT_GATED_DOWN_PARAMS) {
     antfly_q4_0_tile_cols<4u, 8u, true>(dst, gate, weight, rows, in_dim, out_dim, up, activation);
 }
@@ -11163,7 +10153,7 @@ extern "C" __global__ void antfly_linear_q4_0_gated_down_f32_tile8(ANTFLY_CUDA_Q
 extern "C" __global__ void antfly_linear_q4_0_gated_down_f32_tile16(ANTFLY_CUDA_QUANT_GATED_DOWN_PARAMS) {
     antfly_q4_0_tile_cols<16u, 8u, true>(dst, gate, weight, rows, in_dim, out_dim, up, activation);
 }
-// tile-codegen:end quant_cuda.q4_0_tile.6 family
+// tile-codegen:end quant_cuda.q4_0_tile.5 family
 
 
 // Q6_K blocks have an even 210-byte stride. Two aligned 16-bit loads
@@ -12339,16 +11329,40 @@ static __device__ __forceinline__ void antfly_route_best(thread_float &score, th
         if (other > score || (other == score && other_id < id)) { score = other; id = other_id; }
     }
 }
-template<bool BiasedSigmoid> static __device__ __forceinline__ void antfly_route_select_row(const float *logits, const float *bias, const float *expert_scale, unsigned int *ids, float *weights, unsigned int row, unsigned int experts, unsigned int top_k, float logit_scale, float route_scale, unsigned int lane) {
+// Round to the nearest BF16 value, ties to even (finite inputs).
+static __device__ __forceinline__ float antfly_route_bf16_value(float x) {
+    unsigned int u = __float_as_uint(x); u += 0x7fffu + ((u >> 16) & 1u); u &= 0xffff0000u;
+    return __uint_as_float(u);
+}
+template<bool BiasedSigmoid, bool Bf16Logits> static __device__ __forceinline__ void antfly_route_select_row(const float *logits, const float *bias, const float *expert_scale, unsigned int *ids, float *weights, unsigned int row, unsigned int experts, unsigned int top_k, float logit_scale, float route_scale, unsigned int lane) {
     const float *l = logits + (unsigned long long)row * experts;
     unsigned int chosen[8]; float chosen_score[8];
-    for (unsigned int slot = 0u; slot < top_k; ++slot) {
+    if (experts <= 256u) {
+        // Each lane scores its experts (lane, lane + 32, ...) once and drops
+        // each chosen one; the same scores and comparisons as the loop below.
+        float s[8]; bool live[8];
+        for (unsigned int j = 0u; j < 8u; ++j) {
+            const unsigned int e = lane + 32u * j;
+            live[j] = e < experts;
+            s[j] = live[j] ? (BiasedSigmoid ? 1.0f / (1.0f + exp(-l[e])) + bias[e] : (Bf16Logits ? antfly_route_bf16_value(l[e]) : l[e]) * logit_scale) : 0.0f;
+        }
+        for (unsigned int slot = 0u; slot < top_k; ++slot) {
+            float best = -3.402823466e+38f; unsigned int best_id = 0xffffffffu;
+            for (unsigned int j = 0u; j < 8u; ++j) {
+                const unsigned int e = lane + 32u * j;
+                if (live[j] && (s[j] > best || (s[j] == best && e < best_id))) { best = s[j]; best_id = e; }
+            }
+            antfly_route_best(best, best_id);
+            chosen[slot] = best_id; chosen_score[slot] = best;
+            for (unsigned int j = 0u; j < 8u; ++j) if (lane + 32u * j == best_id) live[j] = false;
+        }
+    } else for (unsigned int slot = 0u; slot < top_k; ++slot) {
         float best = -3.402823466e+38f; unsigned int best_id = 0xffffffffu;
         for (unsigned int e = lane; e < experts; e += 32u) {
             bool taken = false;
             for (unsigned int p = 0u; p < slot; ++p) taken = taken || chosen[p] == e;
             if (taken) continue;
-            const float s = BiasedSigmoid ? 1.0f / (1.0f + exp(-l[e])) + bias[e] : l[e] * logit_scale;
+            const float s = BiasedSigmoid ? 1.0f / (1.0f + exp(-l[e])) + bias[e] : (Bf16Logits ? antfly_route_bf16_value(l[e]) : l[e]) * logit_scale;
             if (s > best || (s == best && e < best_id)) { best = s; best_id = e; }
         }
         antfly_route_best(best, best_id);
@@ -12384,11 +11398,15 @@ static __device__ __forceinline__ void antfly_route_reduce_value(const float *ro
 #undef thread_uint
 extern "C" __global__ void antfly_route_select_softmax(const float *logits, const float *bias, const float *expert_scale, unsigned int *ids, float *weights, unsigned int rows, unsigned int experts, unsigned int top_k, float logit_scale, float route_scale) {
     if (blockIdx.x >= rows || top_k == 0u || top_k > 8u || top_k > experts) return;
-    antfly_route_select_row<false>(logits, bias, expert_scale, ids, weights, blockIdx.x, experts, top_k, logit_scale, route_scale, threadIdx.x & 31u);
+    antfly_route_select_row<false, false>(logits, bias, expert_scale, ids, weights, blockIdx.x, experts, top_k, logit_scale, route_scale, threadIdx.x & 31u);
 }
 extern "C" __global__ void antfly_route_select_biased_sigmoid(const float *logits, const float *bias, const float *expert_scale, unsigned int *ids, float *weights, unsigned int rows, unsigned int experts, unsigned int top_k, float logit_scale, float route_scale) {
     if (blockIdx.x >= rows || top_k == 0u || top_k > 8u || top_k > experts) return;
-    antfly_route_select_row<true>(logits, bias, expert_scale, ids, weights, blockIdx.x, experts, top_k, logit_scale, route_scale, threadIdx.x & 31u);
+    antfly_route_select_row<true, false>(logits, bias, expert_scale, ids, weights, blockIdx.x, experts, top_k, logit_scale, route_scale, threadIdx.x & 31u);
+}
+extern "C" __global__ void antfly_route_select_softmax_bf16_logits(const float *logits, const float *bias, const float *expert_scale, unsigned int *ids, float *weights, unsigned int rows, unsigned int experts, unsigned int top_k, float logit_scale, float route_scale) {
+    if (blockIdx.x >= rows || top_k == 0u || top_k > 8u || top_k > experts) return;
+    antfly_route_select_row<false, true>(logits, bias, expert_scale, ids, weights, blockIdx.x, experts, top_k, logit_scale, route_scale, threadIdx.x & 31u);
 }
 extern "C" __global__ void antfly_route_reduce(const float *route_output, const float *weights, float *output, unsigned int rows, unsigned int top_k, unsigned int dim) {
     antfly_route_reduce_value(route_output, weights, nullptr, nullptr, output, rows, top_k, dim, blockIdx.x * blockDim.x + threadIdx.x);
@@ -14006,582 +13024,6 @@ extern "C" __global__ void antfly_wide_tiled_row_matmul_f32(ANTFLY_CUDA_SHORT_RO
 }
 // tile-codegen:end projection.direct.29 family
 
-extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn(
-    unsigned char* dst_q8,
-    const unsigned char* q8_input,
-    const unsigned char* weight_gate,
-    const unsigned char* weight_up,
-    unsigned int activation
-) {
-// quant-kernel-codegen:begin cuda e4b ffn single (do not edit; run: zig build quant-kernel-codegen -- --write)
-const unsigned int group_cols = 4u;
-const unsigned int groups_per_wave = 4u;
-const unsigned int waves = 2u;
-const unsigned int row_blocks = 80u;
-const unsigned int q8_block_cols = 32u;
-const unsigned int out_row_blocks = 320u;
-unsigned int global_q8_out_block = blockIdx.x;
-unsigned int row = global_q8_out_block / out_row_blocks;
-unsigned int q8_out_block = global_q8_out_block - row * out_row_blocks;
-unsigned int col_block = q8_out_block * q8_block_cols;
-unsigned int tid = threadIdx.x;
-unsigned int lane = tid & 31u;
-unsigned int warp = tid >> 5;
-unsigned int group = warp / 5u;
-unsigned int group_warp = warp - group * 5u;
-__shared__ float gate_partial[4][4][5];
-__shared__ float up_partial[4][4][5];
-__shared__ float activated[32];
-#pragma unroll
-for (unsigned int wave = 0u; wave < waves; ++wave) {
-if (group < groups_per_wave) {
-unsigned int local_tid = group_warp * 32u + lane;
-unsigned int col_tile = col_block + (wave * groups_per_wave + group) * group_cols;
-float gate_acc[4];
-float up_acc[4];
-#pragma unroll
-for (unsigned int c = 0u; c < group_cols; ++c) {
-gate_acc[c] = 0.0f;
-up_acc[c] = 0.0f;
-}
-unsigned int iqs = (local_tid & 1u) * 2u;
-for (unsigned int block = local_tid >> 1u; block < row_blocks; block += 80u) {
-const unsigned char* q8_bp = q8_input + (row * row_blocks + block) * 36u;
-unsigned short q8_d_h = (unsigned short)q8_bp[0] | ((unsigned short)q8_bp[1] << 8);
-float q8_d = antfly_half_to_float(q8_d_h);
-const signed char* q8_values = (const signed char*)(q8_bp + 4u);
-unsigned int q8_base0 = iqs * 4u;
-unsigned int q8_base1 = q8_base0 + 4u;
-int q8_low0 = antfly_load_i8x4_aligned(q8_values + q8_base0);
-int q8_high0 = antfly_load_i8x4_aligned(q8_values + q8_base0 + 16u);
-int q8_low1 = antfly_load_i8x4_aligned(q8_values + q8_base1);
-int q8_high1 = antfly_load_i8x4_aligned(q8_values + q8_base1 + 16u);
-#pragma unroll
-for (unsigned int c = 0u; c < group_cols; ++c) {
-unsigned int col = col_tile + c;
-const unsigned char* gate_bp = weight_gate + (col * row_blocks + block) * 18u;
-const unsigned char* up_bp = weight_up + (col * row_blocks + block) * 18u;
-gate_acc[c] += antfly_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
-up_acc[c] += antfly_q4_0_q8_1_partial_mmvq2(up_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
-}
-}
-#pragma unroll
-for (unsigned int c = 0u; c < group_cols; ++c) {
-float gate_sum = antfly_device_warp_reduce_sum(gate_acc[c]);
-float up_sum = antfly_device_warp_reduce_sum(up_acc[c]);
-if (lane == 0u) {
-gate_partial[group][c][group_warp] = gate_sum;
-up_partial[group][c][group_warp] = up_sum;
-}
-}
-}
-__syncthreads();
-if (tid < 16u) {
-unsigned int out_group = tid >> 2u;
-unsigned int c = tid & 3u;
-float gate_y = 0.0f;
-float up_y = 0.0f;
-#pragma unroll
-for (unsigned int w = 0u; w < 5u; ++w) {
-gate_y += gate_partial[out_group][c][w];
-up_y += up_partial[out_group][c][w];
-}
-activated[wave * 16u + out_group * group_cols + c] = antfly_decoder_activation_precise_f32(gate_y, activation) * up_y;
-}
-__syncthreads();
-}
-if (warp == 0u) {
-float x = activated[lane];
-antfly_q8_1_store_block(dst_q8 + global_q8_out_block * 36u, lane, x);
-}
-// quant-kernel-codegen:end cuda e4b ffn single
-}
-
-extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows2(
-    unsigned char* dst_q8,
-    const unsigned char* q8_input,
-    const unsigned char* weight_gate,
-    const unsigned char* weight_up,
-    unsigned int rows,
-    unsigned int activation
-) {
-// quant-kernel-codegen:begin cuda e4b ffn pair (do not edit; run: zig build quant-kernel-codegen -- --write)
-const unsigned int group_cols = 4u;
-const unsigned int groups_per_wave = 4u;
-const unsigned int waves = 2u;
-const unsigned int rows_per_block = 2u;
-const unsigned int row_blocks = 80u;
-const unsigned int q8_block_cols = 32u;
-const unsigned int out_row_blocks = 320u;
-unsigned int global_pair_block = blockIdx.x;
-unsigned int row_pair = global_pair_block / out_row_blocks;
-unsigned int row0 = row_pair * rows_per_block;
-if (row0 >= rows) return;
-unsigned int row1 = row0 + 1u;
-bool has_row1 = row1 < rows;
-unsigned int q8_out_block = global_pair_block - row_pair * out_row_blocks;
-unsigned int col_block = q8_out_block * q8_block_cols;
-unsigned int tid = threadIdx.x;
-unsigned int lane = tid & 31u;
-unsigned int warp = tid >> 5;
-unsigned int group = warp / 5u;
-unsigned int group_warp = warp - group * 5u;
-__shared__ float gate_partial[2][4][4][5];
-__shared__ float up_partial[2][4][4][5];
-__shared__ float activated[2][32];
-#pragma unroll
-for (unsigned int wave = 0u; wave < waves; ++wave) {
-if (group < groups_per_wave) {
-unsigned int local_tid = group_warp * 32u + lane;
-unsigned int col_tile = col_block + (wave * groups_per_wave + group) * group_cols;
-float gate_acc0[4];
-float up_acc0[4];
-float gate_acc1[4];
-float up_acc1[4];
-#pragma unroll
-for (unsigned int c = 0u; c < group_cols; ++c) {
-gate_acc0[c] = 0.0f;
-up_acc0[c] = 0.0f;
-gate_acc1[c] = 0.0f;
-up_acc1[c] = 0.0f;
-}
-unsigned int iqs = (local_tid & 1u) * 2u;
-for (unsigned int block = local_tid >> 1u; block < row_blocks; block += 80u) {
-const unsigned char* q8_bp0 = q8_input + (row0 * row_blocks + block) * 36u;
-unsigned short q8_d0_h = (unsigned short)q8_bp0[0] | ((unsigned short)q8_bp0[1] << 8);
-float q8_d0 = antfly_half_to_float(q8_d0_h);
-const signed char* q8_values0 = (const signed char*)(q8_bp0 + 4u);
-unsigned int q8_base0 = iqs * 4u;
-unsigned int q8_base1 = q8_base0 + 4u;
-int q8_low0_0 = antfly_load_i8x4_aligned(q8_values0 + q8_base0);
-int q8_high0_0 = antfly_load_i8x4_aligned(q8_values0 + q8_base0 + 16u);
-int q8_low1_0 = antfly_load_i8x4_aligned(q8_values0 + q8_base1);
-int q8_high1_0 = antfly_load_i8x4_aligned(q8_values0 + q8_base1 + 16u);
-float q8_d1 = 0.0f;
-int q8_low0_1 = 0;
-int q8_high0_1 = 0;
-int q8_low1_1 = 0;
-int q8_high1_1 = 0;
-if (has_row1) {
-const unsigned char* q8_bp1 = q8_input + (row1 * row_blocks + block) * 36u;
-unsigned short q8_d1_h = (unsigned short)q8_bp1[0] | ((unsigned short)q8_bp1[1] << 8);
-q8_d1 = antfly_half_to_float(q8_d1_h);
-const signed char* q8_values1 = (const signed char*)(q8_bp1 + 4u);
-q8_low0_1 = antfly_load_i8x4_aligned(q8_values1 + q8_base0);
-q8_high0_1 = antfly_load_i8x4_aligned(q8_values1 + q8_base0 + 16u);
-q8_low1_1 = antfly_load_i8x4_aligned(q8_values1 + q8_base1);
-q8_high1_1 = antfly_load_i8x4_aligned(q8_values1 + q8_base1 + 16u);
-}
-#pragma unroll
-for (unsigned int c = 0u; c < group_cols; ++c) {
-unsigned int col = col_tile + c;
-const unsigned char* gate_bp = weight_gate + (col * row_blocks + block) * 18u;
-const unsigned char* up_bp = weight_up + (col * row_blocks + block) * 18u;
-gate_acc0[c] += antfly_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d0, iqs, q8_low0_0, q8_high0_0, q8_low1_0, q8_high1_0);
-up_acc0[c] += antfly_q4_0_q8_1_partial_mmvq2(up_bp, q8_d0, iqs, q8_low0_0, q8_high0_0, q8_low1_0, q8_high1_0);
-if (has_row1) {
-gate_acc1[c] += antfly_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d1, iqs, q8_low0_1, q8_high0_1, q8_low1_1, q8_high1_1);
-up_acc1[c] += antfly_q4_0_q8_1_partial_mmvq2(up_bp, q8_d1, iqs, q8_low0_1, q8_high0_1, q8_low1_1, q8_high1_1);
-}
-}
-}
-#pragma unroll
-for (unsigned int c = 0u; c < group_cols; ++c) {
-float gate_sum0 = antfly_device_warp_reduce_sum(gate_acc0[c]);
-float up_sum0 = antfly_device_warp_reduce_sum(up_acc0[c]);
-float gate_sum1 = antfly_device_warp_reduce_sum(gate_acc1[c]);
-float up_sum1 = antfly_device_warp_reduce_sum(up_acc1[c]);
-if (lane == 0u) {
-gate_partial[0][group][c][group_warp] = gate_sum0;
-up_partial[0][group][c][group_warp] = up_sum0;
-gate_partial[1][group][c][group_warp] = gate_sum1;
-up_partial[1][group][c][group_warp] = up_sum1;
-}
-}
-}
-__syncthreads();
-if (tid < 32u) {
-unsigned int out_row = tid >> 4u;
-unsigned int local = tid & 15u;
-if (out_row == 0u || has_row1) {
-unsigned int out_group = local >> 2u;
-unsigned int c = local & 3u;
-float gate_y = 0.0f;
-float up_y = 0.0f;
-#pragma unroll
-for (unsigned int w = 0u; w < 5u; ++w) {
-gate_y += gate_partial[out_row][out_group][c][w];
-up_y += up_partial[out_row][out_group][c][w];
-}
-activated[out_row][wave * 16u + out_group * group_cols + c] = antfly_decoder_activation_precise_f32(gate_y, activation) * up_y;
-}
-}
-__syncthreads();
-}
-if (warp < rows_per_block && (warp == 0u || has_row1)) {
-unsigned int row = row0 + warp;
-float x = activated[warp][lane];
-antfly_q8_1_store_block(dst_q8 + (row * out_row_blocks + q8_out_block) * 36u, lane, x);
-}
-// quant-kernel-codegen:end cuda e4b ffn pair
-}
-
-extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows4(
-    unsigned char* dst_q8,
-    const unsigned char* q8_input,
-    const unsigned char* weight_gate,
-    const unsigned char* weight_up,
-    unsigned int rows,
-    unsigned int activation
-) {
-// quant-kernel-codegen:begin cuda e4b ffn columns_first (do not edit; run: zig build quant-kernel-codegen -- --write)
-const unsigned int group_cols = 4u;
-const unsigned int groups_per_wave = 4u;
-const unsigned int waves = 2u;
-const unsigned int rows_per_block = 4u;
-const unsigned int row_blocks = 80u;
-const unsigned int q8_block_cols = 32u;
-const unsigned int out_row_blocks = 320u;
-unsigned int global_group_block = blockIdx.x;
-unsigned int row_group = global_group_block / out_row_blocks;
-unsigned int row_base = row_group * rows_per_block;
-if (row_base >= rows) return;
-unsigned int q8_out_block = global_group_block - row_group * out_row_blocks;
-unsigned int col_block = q8_out_block * q8_block_cols;
-unsigned int tid = threadIdx.x;
-unsigned int lane = tid & 31u;
-unsigned int warp = tid >> 5;
-unsigned int group = warp / 5u;
-unsigned int group_warp = warp - group * 5u;
-__shared__ float gate_partial[4][4][4][5];
-__shared__ float up_partial[4][4][4][5];
-__shared__ float activated[4][32];
-#pragma unroll
-for (unsigned int wave = 0u; wave < waves; ++wave) {
-if (group < groups_per_wave) {
-unsigned int local_tid = group_warp * 32u + lane;
-unsigned int col_tile = col_block + (wave * groups_per_wave + group) * group_cols;
-float gate_acc[4][4];
-float up_acc[4][4];
-#pragma unroll
-for (unsigned int r = 0u; r < rows_per_block; ++r) {
-#pragma unroll
-for (unsigned int c = 0u; c < group_cols; ++c) {
-gate_acc[r][c] = 0.0f;
-up_acc[r][c] = 0.0f;
-}
-}
-unsigned int iqs = (local_tid & 1u) * 2u;
-for (unsigned int block = local_tid >> 1u; block < row_blocks; block += 80u) {
-float q8_d[4];
-int q8_low0[4];
-int q8_high0[4];
-int q8_low1[4];
-int q8_high1[4];
-unsigned int q8_base0 = iqs * 4u;
-unsigned int q8_base1 = q8_base0 + 4u;
-#pragma unroll
-for (unsigned int r = 0u; r < rows_per_block; ++r) {
-unsigned int row = row_base + r;
-if (row < rows) {
-const unsigned char* q8_bp = q8_input + (row * row_blocks + block) * 36u;
-unsigned short q8_d_h = (unsigned short)q8_bp[0] | ((unsigned short)q8_bp[1] << 8);
-q8_d[r] = antfly_half_to_float(q8_d_h);
-const signed char* q8_values = (const signed char*)(q8_bp + 4u);
-q8_low0[r] = antfly_load_i8x4_aligned(q8_values + q8_base0);
-q8_high0[r] = antfly_load_i8x4_aligned(q8_values + q8_base0 + 16u);
-q8_low1[r] = antfly_load_i8x4_aligned(q8_values + q8_base1);
-q8_high1[r] = antfly_load_i8x4_aligned(q8_values + q8_base1 + 16u);
-} else {
-q8_d[r] = 0.0f;
-q8_low0[r] = 0;
-q8_high0[r] = 0;
-q8_low1[r] = 0;
-q8_high1[r] = 0;
-}
-}
-#pragma unroll
-for (unsigned int c = 0u; c < group_cols; ++c) {
-unsigned int col = col_tile + c;
-const unsigned char* gate_bp = weight_gate + (col * row_blocks + block) * 18u;
-const unsigned char* up_bp = weight_up + (col * row_blocks + block) * 18u;
-#pragma unroll
-for (unsigned int r = 0u; r < rows_per_block; ++r) {
-if (row_base + r < rows) {
-gate_acc[r][c] += antfly_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d[r], iqs, q8_low0[r], q8_high0[r], q8_low1[r], q8_high1[r]);
-up_acc[r][c] += antfly_q4_0_q8_1_partial_mmvq2(up_bp, q8_d[r], iqs, q8_low0[r], q8_high0[r], q8_low1[r], q8_high1[r]);
-}
-}
-}
-}
-#pragma unroll
-for (unsigned int r = 0u; r < rows_per_block; ++r) {
-#pragma unroll
-for (unsigned int c = 0u; c < group_cols; ++c) {
-float gate_sum = antfly_device_warp_reduce_sum(gate_acc[r][c]);
-float up_sum = antfly_device_warp_reduce_sum(up_acc[r][c]);
-if (lane == 0u) {
-gate_partial[r][group][c][group_warp] = gate_sum;
-up_partial[r][group][c][group_warp] = up_sum;
-}
-}
-}
-}
-__syncthreads();
-if (tid < 64u) {
-unsigned int out_row = tid >> 4u;
-unsigned int local = tid & 15u;
-if (row_base + out_row < rows) {
-unsigned int out_group = local >> 2u;
-unsigned int c = local & 3u;
-float gate_y = 0.0f;
-float up_y = 0.0f;
-#pragma unroll
-for (unsigned int w = 0u; w < 5u; ++w) {
-gate_y += gate_partial[out_row][out_group][c][w];
-up_y += up_partial[out_row][out_group][c][w];
-}
-activated[out_row][wave * 16u + out_group * group_cols + c] = antfly_decoder_activation_precise_f32(gate_y, activation) * up_y;
-}
-}
-__syncthreads();
-}
-if (warp < rows_per_block && row_base + warp < rows) {
-unsigned int row = row_base + warp;
-float x = activated[warp][lane];
-antfly_store_q8_1_zero_sum_warp(dst_q8, row, out_row_blocks, q8_out_block, lane, x);
-}
-// quant-kernel-codegen:end cuda e4b ffn columns_first
-}
-
-extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows8_c2(
-    unsigned char* dst_q8,
-    const unsigned char* q8_input,
-    const unsigned char* weight_gate,
-    const unsigned char* weight_up,
-    unsigned int rows,
-    unsigned int activation
-) {
-// quant-kernel-codegen:begin cuda e4b ffn rows_first (do not edit; run: zig build quant-kernel-codegen -- --write)
-const unsigned int group_cols = 2u;
-const unsigned int groups_per_wave = 4u;
-const unsigned int waves = 4u;
-const unsigned int rows_per_block = 8u;
-const unsigned int row_blocks = 80u;
-const unsigned int q8_block_cols = 32u;
-const unsigned int out_row_blocks = 320u;
-unsigned int global_group_block = blockIdx.x;
-unsigned int row_group = global_group_block / out_row_blocks;
-unsigned int row_base = row_group * rows_per_block;
-if (row_base >= rows) return;
-unsigned int q8_out_block = global_group_block - row_group * out_row_blocks;
-unsigned int col_block = q8_out_block * q8_block_cols;
-unsigned int tid = threadIdx.x;
-unsigned int lane = tid & 31u;
-unsigned int warp = tid >> 5;
-unsigned int group = warp / 5u;
-unsigned int group_warp = warp - group * 5u;
-__shared__ float gate_partial[8][4][2][5];
-__shared__ float up_partial[8][4][2][5];
-__shared__ float activated[8][32];
-#pragma unroll
-for (unsigned int wave = 0u; wave < waves; ++wave) {
-if (group < groups_per_wave) {
-unsigned int local_tid = group_warp * 32u + lane;
-unsigned int col_tile = col_block + (wave * groups_per_wave + group) * group_cols;
-float gate_acc[8][2];
-float up_acc[8][2];
-#pragma unroll
-for (unsigned int r = 0u; r < rows_per_block; ++r) {
-#pragma unroll
-for (unsigned int c = 0u; c < group_cols; ++c) {
-gate_acc[r][c] = 0.0f;
-up_acc[r][c] = 0.0f;
-}
-}
-unsigned int iqs = (local_tid & 1u) * 2u;
-unsigned int q8_base0 = iqs * 4u;
-unsigned int q8_base1 = q8_base0 + 4u;
-for (unsigned int block = local_tid >> 1u; block < row_blocks; block += 80u) {
-#pragma unroll
-for (unsigned int r = 0u; r < rows_per_block; ++r) {
-unsigned int row = row_base + r;
-if (row < rows) {
-const unsigned char* q8_bp = q8_input + (row * row_blocks + block) * 36u;
-unsigned short q8_d_h = (unsigned short)q8_bp[0] | ((unsigned short)q8_bp[1] << 8);
-float q8_d = antfly_half_to_float(q8_d_h);
-const signed char* q8_values = (const signed char*)(q8_bp + 4u);
-int q8_low0 = antfly_load_i8x4_aligned(q8_values + q8_base0);
-int q8_high0 = antfly_load_i8x4_aligned(q8_values + q8_base0 + 16u);
-int q8_low1 = antfly_load_i8x4_aligned(q8_values + q8_base1);
-int q8_high1 = antfly_load_i8x4_aligned(q8_values + q8_base1 + 16u);
-#pragma unroll
-for (unsigned int c = 0u; c < group_cols; ++c) {
-unsigned int col = col_tile + c;
-const unsigned char* gate_bp = weight_gate + (col * row_blocks + block) * 18u;
-const unsigned char* up_bp = weight_up + (col * row_blocks + block) * 18u;
-gate_acc[r][c] += antfly_q4_0_q8_1_partial_mmvq2(gate_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
-up_acc[r][c] += antfly_q4_0_q8_1_partial_mmvq2(up_bp, q8_d, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
-}
-}
-}
-}
-#pragma unroll
-for (unsigned int r = 0u; r < rows_per_block; ++r) {
-#pragma unroll
-for (unsigned int c = 0u; c < group_cols; ++c) {
-float gate_sum = antfly_device_warp_reduce_sum(gate_acc[r][c]);
-float up_sum = antfly_device_warp_reduce_sum(up_acc[r][c]);
-if (lane == 0u) {
-gate_partial[r][group][c][group_warp] = gate_sum;
-up_partial[r][group][c][group_warp] = up_sum;
-}
-}
-}
-}
-__syncthreads();
-if (tid < 64u) {
-unsigned int out_row = tid >> 3u;
-unsigned int local = tid & 7u;
-if (row_base + out_row < rows) {
-unsigned int out_group = local >> 1u;
-unsigned int c = local & 1u;
-float gate_y = 0.0f;
-float up_y = 0.0f;
-#pragma unroll
-for (unsigned int w = 0u; w < 5u; ++w) {
-gate_y += gate_partial[out_row][out_group][c][w];
-up_y += up_partial[out_row][out_group][c][w];
-}
-activated[out_row][wave * 8u + out_group * group_cols + c] = antfly_decoder_activation_precise_f32(gate_y, activation) * up_y;
-}
-}
-__syncthreads();
-}
-if (warp < rows_per_block && row_base + warp < rows) {
-unsigned int row = row_base + warp;
-float x = activated[warp][lane];
-antfly_store_q8_1_zero_sum_warp(dst_q8, row, out_row_blocks, q8_out_block, lane, x);
-}
-// quant-kernel-codegen:end cuda e4b ffn rows_first
-}
-
-extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows16_c1(
-    unsigned char* dst_q8,
-    const unsigned char* q8_input,
-    const unsigned char* weight_gate,
-    const unsigned char* weight_up,
-    unsigned int rows,
-    unsigned int activation
-) {
-// quant-kernel-codegen:begin cuda e4b ffn packed_weights_first (do not edit; run: zig build quant-kernel-codegen -- --write)
-const unsigned int groups_per_wave = 4u;
-const unsigned int warps_per_group = 4u;
-const unsigned int waves = 8u;
-const unsigned int rows_per_block = 16u;
-const unsigned int row_blocks = 80u;
-const unsigned int q8_block_cols = 32u;
-const unsigned int out_row_blocks = 320u;
-unsigned int global_group_block = blockIdx.x;
-unsigned int row_group = global_group_block / out_row_blocks;
-unsigned int row_base = row_group * rows_per_block;
-if (row_base >= rows) return;
-unsigned int q8_out_block = global_group_block - row_group * out_row_blocks;
-unsigned int col_block = q8_out_block * q8_block_cols;
-unsigned int tid = threadIdx.x;
-unsigned int lane = tid & 31u;
-unsigned int warp = tid >> 5;
-unsigned int group = warp / warps_per_group;
-unsigned int group_warp = warp - group * warps_per_group;
-__shared__ float gate_partial[16][4][4];
-__shared__ float up_partial[16][4][4];
-__shared__ float activated[16][32];
-#pragma unroll
-for (unsigned int wave = 0u; wave < waves; ++wave) {
-if (group < groups_per_wave) {
-unsigned int local_tid = group_warp * 32u + lane;
-unsigned int col = col_block + wave * groups_per_wave + group;
-float gate_acc[16];
-float up_acc[16];
-#pragma unroll
-for (unsigned int r = 0u; r < rows_per_block; ++r) {
-gate_acc[r] = 0.0f;
-up_acc[r] = 0.0f;
-}
-unsigned int iqs = (local_tid & 1u) * 2u;
-unsigned int q8_base0 = iqs * 4u;
-unsigned int q8_base1 = q8_base0 + 4u;
-for (unsigned int block = local_tid >> 1u; block < row_blocks; block += 64u) {
-const unsigned char* gate_bp = weight_gate + (col * row_blocks + block) * 18u;
-const unsigned char* up_bp = weight_up + (col * row_blocks + block) * 18u;
-unsigned short gate_d_h = (unsigned short)gate_bp[0] | ((unsigned short)gate_bp[1] << 8);
-unsigned short up_d_h = (unsigned short)up_bp[0] | ((unsigned short)up_bp[1] << 8);
-float gate_d = antfly_half_to_float(gate_d_h);
-float up_d = antfly_half_to_float(up_d_h);
-antfly_q4_0_centered_i8x4_pair gate_packed0 = antfly_pack_q4_0_low_high_centered_i8x4(gate_bp, q8_base0);
-antfly_q4_0_centered_i8x4_pair gate_packed1 = antfly_pack_q4_0_low_high_centered_i8x4(gate_bp, q8_base1);
-antfly_q4_0_centered_i8x4_pair up_packed0 = antfly_pack_q4_0_low_high_centered_i8x4(up_bp, q8_base0);
-antfly_q4_0_centered_i8x4_pair up_packed1 = antfly_pack_q4_0_low_high_centered_i8x4(up_bp, q8_base1);
-#pragma unroll
-for (unsigned int r = 0u; r < rows_per_block; ++r) {
-unsigned int row = row_base + r;
-if (row < rows) {
-const unsigned char* q8_bp = q8_input + (row * row_blocks + block) * 36u;
-unsigned short q8_d_h = (unsigned short)q8_bp[0] | ((unsigned short)q8_bp[1] << 8);
-float q8_d = antfly_half_to_float(q8_d_h);
-const signed char* q8_values = (const signed char*)(q8_bp + 4u);
-int q8_low0 = antfly_load_i8x4_aligned(q8_values + q8_base0);
-int q8_high0 = antfly_load_i8x4_aligned(q8_values + q8_base0 + 16u);
-int q8_low1 = antfly_load_i8x4_aligned(q8_values + q8_base1);
-int q8_high1 = antfly_load_i8x4_aligned(q8_values + q8_base1 + 16u);
-int gate_sumi = __dp4a(gate_packed0.low, q8_low0, 0);
-gate_sumi = __dp4a(gate_packed0.high, q8_high0, gate_sumi);
-gate_sumi = __dp4a(gate_packed1.low, q8_low1, gate_sumi);
-gate_sumi = __dp4a(gate_packed1.high, q8_high1, gate_sumi);
-int up_sumi = __dp4a(up_packed0.low, q8_low0, 0);
-up_sumi = __dp4a(up_packed0.high, q8_high0, up_sumi);
-up_sumi = __dp4a(up_packed1.low, q8_low1, up_sumi);
-up_sumi = __dp4a(up_packed1.high, q8_high1, up_sumi);
-gate_acc[r] += gate_d * q8_d * (float)gate_sumi;
-up_acc[r] += up_d * q8_d * (float)up_sumi;
-}
-}
-}
-#pragma unroll
-for (unsigned int r = 0u; r < rows_per_block; ++r) {
-float gate_sum = antfly_device_warp_reduce_sum(gate_acc[r]);
-float up_sum = antfly_device_warp_reduce_sum(up_acc[r]);
-if (lane == 0u) {
-gate_partial[r][group][group_warp] = gate_sum;
-up_partial[r][group][group_warp] = up_sum;
-}
-}
-}
-__syncthreads();
-if (tid < 64u) {
-unsigned int out_row = tid >> 2u;
-unsigned int out_group = tid & 3u;
-if (row_base + out_row < rows) {
-float gate_y = 0.0f;
-float up_y = 0.0f;
-#pragma unroll
-for (unsigned int w = 0u; w < warps_per_group; ++w) {
-gate_y += gate_partial[out_row][out_group][w];
-up_y += up_partial[out_row][out_group][w];
-}
-activated[out_row][wave * 4u + out_group] = antfly_decoder_activation_precise_f32(gate_y, activation) * up_y;
-}
-}
-__syncthreads();
-}
-if (warp < rows_per_block && row_base + warp < rows) {
-unsigned int row = row_base + warp;
-float x = activated[warp][lane];
-antfly_q8_1_store_block(dst_q8 + (row * out_row_blocks + q8_out_block) * 36u, lane, x);
-}
-// quant-kernel-codegen:end cuda e4b ffn packed_weights_first
-}
-
 // tile-codegen:begin projection.direct.12 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_f32_tile8(ANTFLY_CUDA_Q8_INPUT_PAIR_ACTIVATION_PARAMS) {
     const unsigned int cols = 8u;
@@ -15202,6 +13644,85 @@ extern "C" __global__ void antfly_linear_q6_k_q8_1_argmax_rows_stage1_staged_rb6
 
 extern "C" __global__ void antfly_linear_q6_k_q8_1_argmax_rows_stage1_staged_rb10(ANTFLY_CUDA_Q8_QUANT_ARGMAX_PARAMS) {
     antfly_q6_k_q8_1_argmax_staged_impl<5u, 4u, 10u>(partial_values, partial_indices, input_q8_1, weight, suppress_token_ids, rows, in_dim, out_dim, suppress_count);
+}
+template<unsigned int Warps, unsigned int Groups, unsigned int MaxRowBlocks>
+__device__ __forceinline__ void antfly_q6_k_q8_1_f32_staged_impl(float* dst, const unsigned char* input_q8_1, const unsigned char* weight, unsigned int rows, unsigned int in_dim, unsigned int out_dim) {
+    const unsigned int cols = 8u;
+    const unsigned int group_threads = Warps * 32u;
+    unsigned int col_tiles = (out_dim + cols - 1u) / cols;
+    unsigned int global_tile = blockIdx.x;
+    unsigned int row = col_tiles == 0u ? 0u : global_tile / col_tiles;
+    unsigned int col_tile = (global_tile - row * col_tiles) * cols;
+    unsigned int tid = threadIdx.x;
+    unsigned int group = tid / group_threads;
+    unsigned int task = tid - group * group_threads;
+    unsigned int lane = task & 31u;
+    unsigned int warp = task >> 5;
+    unsigned int row_blocks = in_dim / 256u;
+    unsigned int q8_row_blocks = in_dim / 32u;
+    unsigned int task_count = row_blocks * 16u;
+    __shared__ float warp_partial[8][Warps];
+    __shared__ __align__(16) unsigned char tile[8u * MaxRowBlocks * 210u];
+    const unsigned int column_bytes = row_blocks * 210u;
+    const unsigned int tile_bytes = cols * column_bytes;
+    const unsigned char* tile_weight = weight + (size_t)col_tile * column_bytes;
+    if (col_tile + 7u < out_dim) {
+        const uint4* src = (const uint4*)tile_weight;
+        uint4* dst = (uint4*)tile;
+        for (unsigned int i = tid; i < tile_bytes / 16u; i += blockDim.x) dst[i] = src[i];
+    } else {
+        for (unsigned int i = tid; i < tile_bytes; i += blockDim.x) {
+            tile[i] = col_tile + i / column_bytes < out_dim ? tile_weight[i] : (unsigned char)0;
+        }
+    }
+    __syncthreads();
+    float acc[8u / Groups];
+    #pragma unroll
+    for (unsigned int i = 0u; i < 8u / Groups; ++i) acc[i] = 0.0f;
+    if (row < rows && task < task_count) {
+        unsigned int block = task / 16u;
+        unsigned int sub = task - block * 16u;
+        unsigned int q8_sub_block = sub >> 1u;
+        unsigned int q8_lane_base = (sub & 1u) * 16u;
+        const unsigned char* q8_bp = input_q8_1 + (row * q8_row_blocks + block * 8u + q8_sub_block) * 36u;
+        unsigned short q8_d_h = (unsigned short)q8_bp[0] | ((unsigned short)q8_bp[1] << 8);
+        float q8_d = antfly_half_to_float(q8_d_h);
+        const signed char* q8_values = (const signed char*)(q8_bp + 4u);
+        int q8_pack0 = antfly_load_i8x4_aligned(q8_values + q8_lane_base + 0u);
+        int q8_pack1 = antfly_load_i8x4_aligned(q8_values + q8_lane_base + 4u);
+        int q8_pack2 = antfly_load_i8x4_aligned(q8_values + q8_lane_base + 8u);
+        int q8_pack3 = antfly_load_i8x4_aligned(q8_values + q8_lane_base + 12u);
+        #pragma unroll
+        for (unsigned int i = 0u; i < 8u / Groups; ++i) {
+            unsigned int c = group + i * Groups;
+            if (col_tile + c < out_dim) {
+                const unsigned char* bp = tile + (c * row_blocks + block) * 210u;
+                int sumi = 0;
+                sumi = __dp4a(antfly_pack_q6k_i8x4_sub(bp, sub, 0u), q8_pack0, sumi);
+                sumi = __dp4a(antfly_pack_q6k_i8x4_sub(bp, sub, 4u), q8_pack1, sumi);
+                sumi = __dp4a(antfly_pack_q6k_i8x4_sub(bp, sub, 8u), q8_pack2, sumi);
+                sumi = __dp4a(antfly_pack_q6k_i8x4_sub(bp, sub, 12u), q8_pack3, sumi);
+                acc[i] = (q8_d * antfly_q6k_sub_scale_f32(bp, sub)) * (float)sumi;
+            }
+        }
+    }
+    #pragma unroll
+    for (unsigned int i = 0u; i < 8u / Groups; ++i) {
+        float sum = antfly_device_warp_reduce_sum(acc[i]);
+        if (lane == 0u) warp_partial[group + i * Groups][warp] = sum;
+    }
+    __syncthreads();
+    // Fold from the first warp partial, the direct F32 head's order (no 0.0f seed).
+    if (row < rows && tid < cols && col_tile + tid < out_dim) {
+        float value = warp_partial[tid][0];
+        #pragma unroll
+        for (unsigned int w = 1u; w < Warps; ++w) value += warp_partial[tid][w];
+        dst[(size_t)row * out_dim + col_tile + tid] = value;
+    }
+}
+
+extern "C" __global__ void antfly_linear_q6_k_q8_1_f32_rows_staged_rb10(float* dst, const unsigned char* input_q8_1, const unsigned char* weight, unsigned int rows, unsigned int in_dim, unsigned int out_dim) {
+    antfly_q6_k_q8_1_f32_staged_impl<5u, 4u, 10u>(dst, input_q8_1, weight, rows, in_dim, out_dim);
 }
 // tile-codegen:end quant_cuda.q6_q8_head family
 
@@ -16138,7 +14659,9 @@ extern "C" __global__ void antfly_embedding_add_weighted_i32_q6_k_f32(
     unsigned int block = col / 256u;
     unsigned int value_index = col - block * 256u;
     const unsigned char* bp = weight + (src_row * row_blocks + block) * 210ull;
-    dst[idx] = antfly_q6k_value(bp, value_index) * lhs_scale + rhs[idx] * rhs_scale;
+    // The rounding of the gather then `antfly_add_weighted_scalars_f32`:
+    // the embedding's product fused, the other rounded.
+    dst[idx] = fmaf(antfly_q6k_value(bp, value_index), lhs_scale, rhs[idx] * rhs_scale);
 }
 // tile-codegen:end quant_cuda.embedding.0 family
 
@@ -16164,7 +14687,8 @@ extern "C" __global__ void antfly_rms_norm_add_weighted_embedding_i32_q6_k_f32(A
         unsigned int idx = base + i;
         float token_value = antfly_q6k_value(bp, value_index);
         float normed_value = input[idx] * norm_scale * norm_weight[i];
-        dst[idx] = token_value * lhs_scale + normed_value * rhs_scale;
+        // The rounding of the gather then `antfly_add_weighted_scalars_f32`.
+        dst[idx] = fmaf(token_value, lhs_scale, normed_value * rhs_scale);
     }
 }
 // tile-codegen:end normalization.direct.0 family
@@ -17590,51 +16114,17 @@ extern "C" __global__ void antfly_bf16_to_f16_in_place(unsigned short* data, uns
 }
 // tile-codegen:end tensor.layout.direct.44 family
 
-// quant-kernel-codegen:begin generated CUDA promoted matmul kernels (do not edit; run: zig build quant-kernel-codegen -- --write)
-// One of two 16-value contributions for a Q4_0/Q8_1 block. Keeping Q4
-// nibbles unsigned removes four packed-byte centering instructions; each
-// contribution applies half of the block-wide -8*sum correction.
-static __device__ __forceinline__ float antfly_q4_0_ggml_q8_1_dot16(
-    const unsigned char* q4_bp,
-    float q8_d,
-    float q8_sum,
-    unsigned int iqs,
-    int q8_low0,
-    int q8_high0,
-    int q8_low1,
-    int q8_high1
-) {
-    const float q4_d = antfly_half_bits_to_float(((const unsigned short *)q4_bp)[0]);
-    const unsigned int base0 = iqs * 4u;
-    const unsigned int word0 = antfly_q4_0_word_u16(q4_bp + 2u + base0);
-    const unsigned int word1 = antfly_q4_0_word_u16(q4_bp + 2u + base0 + 4u);
-    const unsigned int low0 = word0 & 0x0f0f0f0fu;
-    const unsigned int high0 = (word0 >> 4) & 0x0f0f0f0fu;
-    const unsigned int low1 = word1 & 0x0f0f0f0fu;
-    const unsigned int high1 = (word1 >> 4) & 0x0f0f0f0fu;
-    int sumi = __dp4a((int)low0, q8_low0, 0);
-    sumi = __dp4a((int)high0, q8_high0, sumi);
-    sumi = __dp4a((int)low1, q8_low1, sumi);
-    sumi = __dp4a((int)high1, q8_high1, sumi);
-    return q4_d * (q8_d * (float)sumi - 4.0f * q8_sum);
-}
+// tile-codegen:begin quant_cuda.q4_0_projection_rows family (do not edit; run: zig build tile-kernel-codegen -- --write)
 struct antfly_q8_legacy {
     static __device__ __forceinline__ float input_sum(const unsigned char* bp) { return 0.0f; }
     static __device__ __forceinline__ float output_sum(float x) { return 0.0f; }
     static __device__ __forceinline__ float dot(const unsigned char* bp, float d, float sum, unsigned iqs, int lo0, int hi0, int lo1, int hi1) { return antfly_q4_0_q8_dot16(bp, d, iqs, lo0, hi0, lo1, hi1); }
     static __device__ __forceinline__ void store_sum(unsigned char* bp, float sum) { bp[2] = 0u; bp[3] = 0u; }
 };
-struct antfly_q8_ggml {
-    static __device__ __forceinline__ float input_sum(const unsigned char* bp) { return antfly_half_bits_to_float(((const unsigned short*)bp)[1]); }
-    static __device__ __forceinline__ float output_sum(float x) { return antfly_warp_reduce_sum_f32(x); }
-    static __device__ __forceinline__ float dot(const unsigned char* bp, float d, float sum, unsigned iqs, int lo0, int hi0, int lo1, int hi1) { return antfly_q4_0_ggml_q8_1_dot16(bp, d, sum, iqs, lo0, hi0, lo1, hi1); }
-    static __device__ __forceinline__ void store_sum(unsigned char* bp, float sum) { const unsigned short bits = __half_as_ushort(__float2half(sum)); bp[2] = (unsigned char)(bits & 0xffu); bp[3] = (unsigned char)(bits >> 8); }
-};
 // Copyright 2026 Antfly, Inc.
 // SPDX-License-Identifier: Apache-2.0
-// Native compile-time Q4_0/Q8_1 FFN schedules. Keep packed-sum precision,
-// reduction order and output rounding distinct through the Ggml policy.
-// Preserve each caller's address width and Decode input-sum precision.
+// Native compile-time Q4_0/Q8_1 gated down schedule. Preserve the
+// caller's address width and Decode input-sum precision.
 #ifndef ANTFLY_Q8_1_NATIVE_INPUT
 #define ANTFLY_Q8_1_NATIVE_INPUT(Address) \
     const unsigned char *q8_bp = Address; \
@@ -17649,106 +16139,8 @@ struct antfly_q8_ggml {
     const int q8_high1 = *(const int *)(q8_values + q8_base1 + 16u)
 #endif
 
-#define ANTFLY_Q4_Q8_PAIR_PARAMS unsigned char* dst_q8, const unsigned char* q8_input, const unsigned char* weight_gate, const unsigned char* weight_up, unsigned int activation, unsigned int rows, unsigned int in_dim, unsigned int out_dim
-#define ANTFLY_Q4_Q8_PAIR_ARGS dst_q8, q8_input, weight_gate, weight_up, activation, rows, in_dim, out_dim
 #define ANTFLY_Q4_Q8_DOWN_PARAMS float* dst, const unsigned char* q8_input, const unsigned char* weight, unsigned int rows, unsigned int in_dim, unsigned int out_dim
 #define ANTFLY_Q4_Q8_DOWN_ARGS dst, q8_input, weight, rows, in_dim, out_dim
-template<unsigned Warps, typename Decode>
-__device__ __forceinline__ void antfly_q4_q8_pair(ANTFLY_Q4_Q8_PAIR_PARAMS) {
-    if (rows == 0u || (in_dim & 31u) != 0u || (out_dim & 31u) != 0u) return;
-    const unsigned int row_blocks = in_dim >> 5;
-    const unsigned int out_row_blocks = out_dim >> 5;
-    const unsigned int group_cols = 4u;
-    const unsigned int groups_per_wave = 4u;
-    const unsigned int waves = 2u;
-
-    const unsigned int out_block = blockIdx.x % out_row_blocks;
-    const unsigned int row = blockIdx.x / out_row_blocks;
-    const unsigned int col_block = out_block * 32u;
-    const unsigned int tid = threadIdx.x;
-    const unsigned int lane = tid & 31u;
-    const unsigned int warp = tid >> 5u;
-    const unsigned int group = warp / Warps;
-    const unsigned int group_warp = warp - group * Warps;
-    if (blockDim.x != Warps * 128u || row >= rows) return;
-
-    __shared__ float gate_partial[4][4][Warps];
-    __shared__ float up_partial[4][4][Warps];
-    __shared__ float activated[32];
-
-    #pragma unroll
-    for (unsigned int wave = 0u; wave < waves; ++wave) {
-        if (group < groups_per_wave) {
-            const unsigned int local_tid = group_warp * 32u + lane;
-            const unsigned int col_tile = col_block + (wave * groups_per_wave + group) * group_cols;
-            float gate_acc[4];
-            float up_acc[4];
-            #pragma unroll
-            for (unsigned int c = 0u; c < group_cols; ++c) {
-                gate_acc[c] = 0.0f;
-                up_acc[c] = 0.0f;
-            }
-
-            const unsigned int iqs = (local_tid & 1u) * 2u;
-            for (unsigned int block = local_tid >> 1u; block < row_blocks; block += Warps * 16u) {
-                ANTFLY_Q8_1_NATIVE_INPUT(q8_input + (row * row_blocks + block) * 36u);
-
-                #pragma unroll
-                for (unsigned int c = 0u; c < group_cols; ++c) {
-                    const unsigned int col = col_tile + c;
-                    const unsigned char *gate_bp = weight_gate + ((size_t)col * row_blocks + block) * 18u;
-                    const unsigned char *up_bp = weight_up + ((size_t)col * row_blocks + block) * 18u;
-                    gate_acc[c] += Decode::dot(gate_bp, q8_d, q8_sum, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
-                    up_acc[c] += Decode::dot(up_bp, q8_d, q8_sum, iqs, q8_low0, q8_high0, q8_low1, q8_high1);
-                }
-            }
-
-            #pragma unroll
-            for (unsigned int c = 0u; c < group_cols; ++c) {
-                const float gate_sum = antfly_warp_reduce_sum_f32(gate_acc[c]);
-                const float up_sum = antfly_warp_reduce_sum_f32(up_acc[c]);
-                if (lane == 0u) {
-                    gate_partial[group][c][group_warp] = gate_sum;
-                    up_partial[group][c][group_warp] = up_sum;
-                }
-            }
-        }
-        __syncthreads();
-        if (tid < 16u) {
-            const unsigned int out_group = tid >> 2u;
-            const unsigned int c = tid & 3u;
-            float gate_y = 0.0f;
-            float up_y = 0.0f;
-            #pragma unroll
-            for (unsigned int w = 0u; w < Warps; ++w) {
-                gate_y += gate_partial[out_group][c][w];
-                up_y += up_partial[out_group][c][w];
-            }
-            activated[wave * 16u + out_group * group_cols + c] = antfly_decoder_activation_f32(gate_y, activation) * up_y;
-        }
-        __syncthreads();
-    }
-
-    if (warp == 0u) {
-        const float x = activated[lane];
-        const float sum = Decode::output_sum(x);
-        const float amax = antfly_warp_reduce_max_f32(fabsf(x));
-        const float d = amax > 0.0f ? amax / 127.0f : 0.0f;
-        int q = 0;
-        if (d > 0.0f) {
-            q = __float2int_rn(x / d);
-            q = max(-127, min(127, q));
-        }
-        unsigned char *bp = dst_q8 + ((size_t)row * out_row_blocks + out_block) * 36u;
-        bp[4u + lane] = (unsigned char)(signed char)q;
-        if (lane == 0u) {
-            const unsigned short d_bits = __half_as_ushort(__float2half(d));
-            bp[0] = (unsigned char)(d_bits & 0xffu);
-            bp[1] = (unsigned char)(d_bits >> 8);
-            Decode::store_sum(bp, sum);
-        }
-    }
-}
 template<unsigned Threads, unsigned Cols, typename Decode>
 __device__ __forceinline__ void antfly_q4_q8_down(ANTFLY_Q4_Q8_DOWN_PARAMS) {
     const unsigned int cols = Cols;
@@ -17796,481 +16188,14 @@ __device__ __forceinline__ void antfly_q4_q8_down(ANTFLY_Q4_Q8_DOWN_PARAMS) {
     }
 }
 // Production generated CUDA matmul route from graph/quant_kernel_compiler.zig.
-// kernel_id=antfly_q4_0_mmv_f32_v1 plan_id=cuda/q4_0/rows_1/none/mmv
-extern "C" __global__ void antfly_q4_0_mmv_f32_v1(
-    const float *input,
-    const unsigned char *weight_q4_0,
-    float *output,
-    int rows,
-    int in_dim,
-    int out_dim
-) {
-    const int col0 = blockIdx.x << 2;
-    if (rows != 1 || col0 >= out_dim) return;
-    if (blockDim.x != 256) return;
-    if ((in_dim & 31) != 0) return;
-
-    const int row_blocks = in_dim >> 5;
-    const int half_bytes = in_dim >> 1;
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int byte_idx = threadIdx.x; byte_idx < half_bytes; byte_idx += 256) {
-        const int block_idx = byte_idx >> 4;
-        const int offset = byte_idx & 15;
-        const int base = block_idx << 5;
-        const float x_lo = input[base + offset];
-        const float x_hi = input[base + offset + 16];
-#pragma unroll
-        for (int c = 0; c < 4; ++c) {
-            if (col0 + c >= out_dim) continue;
-            const unsigned char *block = weight_q4_0 + ((size_t)(col0 + c) * row_blocks + block_idx) * 18;
-            const float d = antfly_half_le_to_float(block);
-            const int packed = (int)block[2 + offset];
-            acc[c] += d * (x_lo * (float)((packed & 15) - 8) + x_hi * (float)((packed >> 4) - 8));
-        }
-    }
-
-    __shared__ float partial[4][8];
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-#pragma unroll
-    for (int c = 0; c < 4; ++c) {
-        const float total = antfly_warp_reduce_sum(acc[c]);
-        if (lane == 0) partial[c][warp] = total;
-    }
-    __syncthreads();
-    if (threadIdx.x < 4) {
-        float total = 0.0f;
-#pragma unroll
-        for (int w = 0; w < 8; ++w) total += partial[threadIdx.x][w];
-        if (col0 + threadIdx.x < out_dim) output[col0 + threadIdx.x] = total;
-    }
-}
-
-// Production generated CUDA matmul route from graph/quant_kernel_compiler.zig.
-// kernel_id=antfly_q4_0_mm_f32_v1 plan_id=cuda/q4_0/rows_9_64/none/mm
-extern "C" __global__ void antfly_q4_0_mm_f32_v1(
-    const float *input,
-    const unsigned char *weight_q4_0,
-    float *output,
-    int rows,
-    int in_dim,
-    int out_dim
-) {
-    const int col0 = blockIdx.x << 2;
-    const int row0 = blockIdx.y << 3;
-    if (rows < 9 || rows > 64) return;
-    if (col0 >= out_dim || row0 >= rows) return;
-    if (blockDim.x != 256) return;
-    if ((in_dim & 31) != 0) return;
-
-    const int row_blocks = in_dim >> 5;
-    const int half_bytes = in_dim >> 1;
-    float acc[4][8];
-#pragma unroll
-    for (int c = 0; c < 4; ++c) {
-#pragma unroll
-        for (int r = 0; r < 8; ++r) acc[c][r] = 0.0f;
-    }
-
-    for (int byte_idx = threadIdx.x; byte_idx < half_bytes; byte_idx += 256) {
-        const int block_idx = byte_idx >> 4;
-        const int offset = byte_idx & 15;
-        const int base = block_idx << 5;
-        float x_lo[8];
-        float x_hi[8];
-#pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            const int row = row0 + r;
-            x_lo[r] = row < rows ? input[(size_t)row * in_dim + base + offset] : 0.0f;
-            x_hi[r] = row < rows ? input[(size_t)row * in_dim + base + offset + 16] : 0.0f;
-        }
-#pragma unroll
-        for (int c = 0; c < 4; ++c) {
-            if (col0 + c >= out_dim) continue;
-            const unsigned char *block = weight_q4_0 + ((size_t)(col0 + c) * row_blocks + block_idx) * 18;
-            const float d = antfly_half_le_to_float(block);
-            const int packed = (int)block[2 + offset];
-            const float w_lo = d * (float)((packed & 15) - 8);
-            const float w_hi = d * (float)((packed >> 4) - 8);
-#pragma unroll
-            for (int r = 0; r < 8; ++r) acc[c][r] += w_lo * x_lo[r] + w_hi * x_hi[r];
-        }
-    }
-
-    __shared__ float partial[4][8][8];
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-#pragma unroll
-    for (int c = 0; c < 4; ++c) {
-#pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            const float total = antfly_warp_reduce_sum(acc[c][r]);
-            if (lane == 0) partial[c][r][warp] = total;
-        }
-    }
-    __syncthreads();
-    if (threadIdx.x < 32) {
-        const int c = threadIdx.x >> 3;
-        const int r = threadIdx.x & 7;
-        float total = 0.0f;
-#pragma unroll
-        for (int w = 0; w < 8; ++w) total += partial[c][r][w];
-        const int col = col0 + c;
-        const int row = row0 + r;
-        if (col < out_dim && row < rows) output[(size_t)row * out_dim + col] = total;
-    }
-}
-
-// Production generated CUDA matmul route from graph/quant_kernel_compiler.zig.
-// kernel_id=antfly_q4_0_pair_mmv_f32_v1 plan_id=cuda/q4_0/rows_1/pair/mmv
-extern "C" __global__ void antfly_q4_0_pair_mmv_f32_v1(
-    const float *input,
-    const unsigned char *weight_a_q4_0,
-    const unsigned char *weight_b_q4_0,
-    float *output_a,
-    float *output_b,
-    int rows,
-    int in_dim,
-    int out_dim
-) {
-    const int col0 = blockIdx.x << 2;
-    if (rows != 1 || col0 >= out_dim) return;
-    if (blockDim.x != 256) return;
-    if ((in_dim & 31) != 0) return;
-
-    const int row_blocks = in_dim >> 5;
-    const int half_bytes = in_dim >> 1;
-    float acc[2][4];
-#pragma unroll
-    for (int w = 0; w < 2; ++w) {
-#pragma unroll
-        for (int c = 0; c < 4; ++c) acc[w][c] = 0.0f;
-    }
-
-    for (int byte_idx = threadIdx.x; byte_idx < half_bytes; byte_idx += 256) {
-        const int block_idx = byte_idx >> 4;
-        const int offset = byte_idx & 15;
-        const int base = block_idx << 5;
-        const float x_lo = input[base + offset];
-        const float x_hi = input[base + offset + 16];
-#pragma unroll
-        for (int w = 0; w < 2; ++w) {
-            const unsigned char *weight = w == 0 ? weight_a_q4_0 : weight_b_q4_0;
-#pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                if (col0 + c >= out_dim) continue;
-                const unsigned char *block = weight + ((size_t)(col0 + c) * row_blocks + block_idx) * 18;
-                const float d = antfly_half_le_to_float(block);
-                const int packed = (int)block[2 + offset];
-                acc[w][c] += d * (x_lo * (float)((packed & 15) - 8) + x_hi * (float)((packed >> 4) - 8));
-            }
-        }
-    }
-
-    __shared__ float partial[2][4][8];
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-#pragma unroll
-    for (int w = 0; w < 2; ++w) {
-#pragma unroll
-        for (int c = 0; c < 4; ++c) {
-            const float total = antfly_warp_reduce_sum(acc[w][c]);
-            if (lane == 0) partial[w][c][warp] = total;
-        }
-    }
-    __syncthreads();
-    if (threadIdx.x < 8) {
-        const int w = threadIdx.x >> 2;
-        const int c = threadIdx.x & 3;
-        float total = 0.0f;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) total += partial[w][c][i];
-        if (col0 + c < out_dim) {
-            float *output = w == 0 ? output_a : output_b;
-            output[col0 + c] = total;
-        }
-    }
-}
-
-// Production generated CUDA matmul route from graph/quant_kernel_compiler.zig.
-// kernel_id=antfly_q4_0_pair_activation_q8_1_mmv_v1 plan_id=cuda/q4_0/rows_1/pair_activation/mmv
-extern "C" __global__ void antfly_q4_0_pair_activation_q8_1_mmv_v1(ANTFLY_Q4_Q8_PAIR_PARAMS) {
-    antfly_q4_q8_pair<5u, antfly_q8_legacy>(ANTFLY_Q4_Q8_PAIR_ARGS);
-}
-
-// Production generated CUDA matmul route from graph/quant_kernel_compiler.zig.
 // kernel_id=antfly_q4_0_down_q8_1_mmv_v1 plan_id=cuda/q4_0/rows_1/gated_down/mmv
 extern "C" __global__ void antfly_q4_0_down_q8_1_mmv_v1(ANTFLY_Q4_Q8_DOWN_PARAMS) {
     antfly_q4_q8_down<256u, 4u, antfly_q8_legacy>(ANTFLY_Q4_Q8_DOWN_ARGS);
 }
 
-// quant-kernel-codegen:end generated CUDA promoted matmul kernels
+// tile-codegen:end quant_cuda.q4_0_projection_rows family
 
-// quant-kernel-codegen:begin generated CUDA runtime-wired dev matmul candidates (do not edit; run: zig build quant-kernel-codegen -- --write)
-// Runtime-owned llama.cpp CUDA block_q8_1 support; generated, never hand-edited.
-
-extern "C" __global__ void antfly_quantize_f32_ggml_q8_1_rows_v1(
-    unsigned char *dst_q8,
-    const float *input,
-    unsigned int rows,
-    unsigned int dim
-) {
-    if (blockDim.x != 32u || rows == 0u || dim == 0u || (dim & 31u) != 0u) return;
-    const unsigned int blocks_per_row = dim >> 5;
-    const unsigned int block = blockIdx.x;
-    const unsigned int row = block / blocks_per_row;
-    const unsigned int value_block = block - row * blocks_per_row;
-    if (row >= rows) return;
-    const unsigned int lane = threadIdx.x;
-    const float x = input[(size_t)row * dim + value_block * 32u + lane];
-    const float amax = antfly_warp_reduce_max_f32(fabsf(x));
-    const float sum = antfly_warp_reduce_sum_f32(x);
-    const float d = amax > 0.0f ? amax / 127.0f : 0.0f;
-    int q = d > 0.0f ? __float2int_rn(x / d) : 0;
-    q = max(-127, min(127, q));
-    unsigned char *bp = dst_q8 + (size_t)block * 36u;
-    bp[4u + lane] = (unsigned char)(signed char)q;
-    if (lane == 0u) {
-        const unsigned short d_bits = __half_as_ushort(__float2half(d));
-        const unsigned short sum_bits = __half_as_ushort(__float2half(sum));
-        bp[0] = (unsigned char)(d_bits & 0xffu);
-        bp[1] = (unsigned char)(d_bits >> 8);
-        bp[2] = (unsigned char)(sum_bits & 0xffu);
-        bp[3] = (unsigned char)(sum_bits >> 8);
-    }
-}
-// Opt-in runtime-wired generated CUDA matmul candidate from graph/quant_kernel_compiler.zig.
-// kernel_id=antfly_q4_0_pair_activation_q8_1_e2b_6144_mmv_v1 plan_id=cuda/q4_0/rows_1/pair_activation/mmv
-extern "C" __global__ void antfly_q4_0_pair_activation_q8_1_e2b_6144_mmv_v1(ANTFLY_Q4_Q8_PAIR_PARAMS) {
-    antfly_q4_q8_pair<3u, antfly_q8_legacy>(ANTFLY_Q4_Q8_PAIR_ARGS);
-}
-
-// Opt-in runtime-wired generated CUDA matmul candidate from graph/quant_kernel_compiler.zig.
-// kernel_id=antfly_q4_0_pair_activation_q8_1_e2b_12288_mmv_v1 plan_id=cuda/q4_0/rows_1/pair_activation/mmv
-extern "C" __global__ void antfly_q4_0_pair_activation_q8_1_e2b_12288_mmv_v1(ANTFLY_Q4_Q8_PAIR_PARAMS) {
-    antfly_q4_q8_pair<3u, antfly_q8_legacy>(ANTFLY_Q4_Q8_PAIR_ARGS);
-}
-
-// Opt-in runtime-wired generated CUDA matmul candidate from graph/quant_kernel_compiler.zig.
-// kernel_id=antfly_q4_0_down_q8_1_e2b_6144_mmv_v1 plan_id=cuda/q4_0/rows_1/gated_down/mmv
-extern "C" __global__ void antfly_q4_0_down_q8_1_e2b_6144_mmv_v1(ANTFLY_Q4_Q8_DOWN_PARAMS) {
-    antfly_q4_q8_down<128u, 4u, antfly_q8_legacy>(ANTFLY_Q4_Q8_DOWN_ARGS);
-}
-
-// Opt-in runtime-wired generated CUDA matmul candidate from graph/quant_kernel_compiler.zig.
-// kernel_id=antfly_q4_0_down_q8_1_e2b_12288_mmv_v1 plan_id=cuda/q4_0/rows_1/gated_down/mmv
-extern "C" __global__ void antfly_q4_0_down_q8_1_e2b_12288_mmv_v1(ANTFLY_Q4_Q8_DOWN_PARAMS) {
-    antfly_q4_q8_down<256u, 4u, antfly_q8_legacy>(ANTFLY_Q4_Q8_DOWN_ARGS);
-}
-
-// Opt-in runtime-wired generated CUDA matmul candidate from graph/quant_kernel_compiler.zig.
-// kernel_id=antfly_q4_0_pair_activation_ggml_q8_1_e2b_6144_mmv_v1 plan_id=cuda/q4_0/rows_1/pair_activation/mmv
-extern "C" __global__ void antfly_q4_0_pair_activation_ggml_q8_1_e2b_6144_mmv_v1(ANTFLY_Q4_Q8_PAIR_PARAMS) {
-    antfly_q4_q8_pair<3u, antfly_q8_ggml>(ANTFLY_Q4_Q8_PAIR_ARGS);
-}
-
-// Opt-in runtime-wired generated CUDA matmul candidate from graph/quant_kernel_compiler.zig.
-// kernel_id=antfly_q4_0_pair_activation_ggml_q8_1_e2b_12288_mmv_v1 plan_id=cuda/q4_0/rows_1/pair_activation/mmv
-extern "C" __global__ void antfly_q4_0_pair_activation_ggml_q8_1_e2b_12288_mmv_v1(ANTFLY_Q4_Q8_PAIR_PARAMS) {
-    antfly_q4_q8_pair<3u, antfly_q8_ggml>(ANTFLY_Q4_Q8_PAIR_ARGS);
-}
-
-// Opt-in runtime-wired generated CUDA matmul candidate from graph/quant_kernel_compiler.zig.
-// kernel_id=antfly_q4_0_down_ggml_q8_1_e2b_6144_mmv_v1 plan_id=cuda/q4_0/rows_1/gated_down/mmv
-extern "C" __global__ void antfly_q4_0_down_ggml_q8_1_e2b_6144_mmv_v1(ANTFLY_Q4_Q8_DOWN_PARAMS) {
-    antfly_q4_q8_down<128u, 1u, antfly_q8_ggml>(ANTFLY_Q4_Q8_DOWN_ARGS);
-}
-
-// Opt-in runtime-wired generated CUDA matmul candidate from graph/quant_kernel_compiler.zig.
-// kernel_id=antfly_q4_0_down_ggml_q8_1_e2b_12288_mmv_v1 plan_id=cuda/q4_0/rows_1/gated_down/mmv
-extern "C" __global__ void antfly_q4_0_down_ggml_q8_1_e2b_12288_mmv_v1(ANTFLY_Q4_Q8_DOWN_PARAMS) {
-    antfly_q4_q8_down<128u, 1u, antfly_q8_ggml>(ANTFLY_Q4_Q8_DOWN_ARGS);
-}
-
-// Opt-in runtime-wired generated CUDA matmul candidate from graph/quant_kernel_compiler.zig.
-// kernel_id=antfly_q4_0_pair_activation_f32_e2b_6144_exact_v1 plan_id=cuda/q4_0/rows_1/pair_activation/mmv
-// cuda-kernel-fold: shared body, instantiated by the wrappers below
-template <unsigned int N0>
-__device__ __forceinline__ void antfly_q4_0_pair_activation_f32_e2b_exact_v1_impl(
-    float* dst,
-    const float* input,
-    const unsigned char* weight_gate,
-    const unsigned char* weight_up,
-    unsigned int rows,
-    unsigned int in_dim,
-    unsigned int out_dim,
-    unsigned int activation
-) {
-    const unsigned int cols = 4u;
-    const unsigned int tiles = (out_dim + cols - 1u) / cols;
-    const unsigned int row = blockIdx.x / tiles;
-    const unsigned int col_tile = (blockIdx.x - row * tiles) * cols;
-    const unsigned int tid = threadIdx.x;
-    const unsigned int lane = tid & 31u;
-    const unsigned int warp = tid >> 5u;
-    const unsigned int row_blocks = in_dim / 32u;
-    if (rows != 1u || in_dim != 1536u || out_dim != N0 || blockDim.x != 128u || row >= rows) return;
-
-    __shared__ float gate_partial[4][4];
-    __shared__ float up_partial[4][4];
-    float gate_acc[4];
-    float up_acc[4];
-    #pragma unroll
-    for (unsigned int c = 0u; c < 4u; ++c) {
-        gate_acc[c] = 0.0f;
-        up_acc[c] = 0.0f;
-    }
-
-    for (unsigned int i = tid; i < in_dim; i += blockDim.x) {
-        const float x = input[row * in_dim + i];
-        const unsigned int block = i / 32u;
-        const unsigned int value_lane = i - block * 32u;
-        const unsigned int q_offset = 2u + (value_lane & 15u);
-        const unsigned int high_nibble = value_lane >> 4u;
-        #pragma unroll
-        for (unsigned int c = 0u; c < 4u; ++c) {
-            const unsigned int col = col_tile + c;
-            if (col < out_dim) {
-                const unsigned char* gate_bp = weight_gate + (col * row_blocks + block) * 18u;
-                const unsigned char* up_bp = weight_up + (col * row_blocks + block) * 18u;
-                gate_acc[c] += x * antfly_q4_0_value_nibble(gate_bp, q_offset, high_nibble);
-                up_acc[c] += x * antfly_q4_0_value_nibble(up_bp, q_offset, high_nibble);
-            }
-        }
-    }
-
-    #pragma unroll
-    for (unsigned int c = 0u; c < 4u; ++c) {
-        const float gate_sum = antfly_device_warp_reduce_sum(gate_acc[c]);
-        const float up_sum = antfly_device_warp_reduce_sum(up_acc[c]);
-        if (lane == 0u && warp < 4u) {
-            gate_partial[c][warp] = gate_sum;
-            up_partial[c][warp] = up_sum;
-        }
-    }
-    __syncthreads();
-    if (tid == 0u) {
-        #pragma unroll
-        for (unsigned int c = 0u; c < 4u; ++c) {
-            const unsigned int col = col_tile + c;
-            if (col < out_dim) {
-                float gate_y = 0.0f;
-                float up_y = 0.0f;
-                #pragma unroll
-                for (unsigned int w = 0u; w < 4u; ++w) {
-                    gate_y += gate_partial[c][w];
-                    up_y += up_partial[c][w];
-                }
-                dst[row * out_dim + col] = antfly_decoder_activation_precise_f32(gate_y, activation) * up_y;
-            }
-        }
-    }
-}
-extern "C" __global__ void antfly_q4_0_pair_activation_f32_e2b_6144_exact_v1(
-    float* dst,
-    const float* input,
-    const unsigned char* weight_gate,
-    const unsigned char* weight_up,
-    unsigned int rows,
-    unsigned int in_dim,
-    unsigned int out_dim,
-    unsigned int activation
-) { antfly_q4_0_pair_activation_f32_e2b_exact_v1_impl<6144u>(dst, input, weight_gate, weight_up, rows, in_dim, out_dim, activation); }
-
-// Opt-in runtime-wired generated CUDA matmul candidate from graph/quant_kernel_compiler.zig.
-// kernel_id=antfly_q4_0_pair_activation_f32_e2b_12288_exact_v1 plan_id=cuda/q4_0/rows_1/pair_activation/mmv
-extern "C" __global__ void antfly_q4_0_pair_activation_f32_e2b_12288_exact_v1(
-    float* dst,
-    const float* input,
-    const unsigned char* weight_gate,
-    const unsigned char* weight_up,
-    unsigned int rows,
-    unsigned int in_dim,
-    unsigned int out_dim,
-    unsigned int activation
-) { antfly_q4_0_pair_activation_f32_e2b_exact_v1_impl<12288u>(dst, input, weight_gate, weight_up, rows, in_dim, out_dim, activation); }
-
-// Opt-in runtime-wired generated CUDA matmul candidate from graph/quant_kernel_compiler.zig.
-// kernel_id=antfly_q4_0_down_f32_e2b_6144_exact_v1 plan_id=cuda/q4_0/rows_1/gated_down/mmv
-// cuda-kernel-fold: shared body, instantiated by the wrappers below
-template <unsigned int N0>
-__device__ __forceinline__ void antfly_q4_0_down_f32_e2b_exact_v1_impl(
-    float* dst,
-    const float* input,
-    const unsigned char* weight,
-    unsigned int rows,
-    unsigned int in_dim,
-    unsigned int out_dim
-) {
-    const unsigned int cols = 4u;
-    const unsigned int col_tile = blockIdx.x * cols;
-    const unsigned int row = 0u;
-    const unsigned int tid = threadIdx.x;
-    const unsigned int lane = tid & 31u;
-    const unsigned int warp = tid >> 5u;
-    const unsigned int row_blocks = in_dim / 32u;
-    if (rows != 1u || in_dim != N0 || out_dim != 1536u || blockDim.x != 256u) return;
-
-    __shared__ float warp_partial[4][8];
-    float acc[4];
-    #pragma unroll
-    for (unsigned int c = 0u; c < 4u; ++c) acc[c] = 0.0f;
-
-    for (unsigned int i = tid; i < in_dim; i += blockDim.x) {
-        const float x = input[row * in_dim + i];
-        const unsigned int block = i / 32u;
-        const unsigned int value_lane = i - block * 32u;
-        const unsigned int q_offset = 2u + (value_lane & 15u);
-        const unsigned int high_nibble = value_lane >> 4u;
-        #pragma unroll
-        for (unsigned int c = 0u; c < 4u; ++c) {
-            const unsigned int col = col_tile + c;
-            if (col < out_dim) {
-                const unsigned char* bp = weight + (col * row_blocks + block) * 18u;
-                acc[c] += x * antfly_q4_0_value_nibble(bp, q_offset, high_nibble);
-            }
-        }
-    }
-
-    #pragma unroll
-    for (unsigned int c = 0u; c < 4u; ++c) {
-        const float sum = antfly_device_warp_reduce_sum(acc[c]);
-        if (lane == 0u && warp < 8u) warp_partial[c][warp] = sum;
-    }
-    __syncthreads();
-    if (tid == 0u) {
-        #pragma unroll
-        for (unsigned int c = 0u; c < 4u; ++c) {
-            const unsigned int col = col_tile + c;
-            if (col < out_dim) {
-                float y = 0.0f;
-                #pragma unroll
-                for (unsigned int w = 0u; w < 8u; ++w) y += warp_partial[c][w];
-                dst[row * out_dim + col] = y;
-            }
-        }
-    }
-}
-extern "C" __global__ void antfly_q4_0_down_f32_e2b_6144_exact_v1(
-    float* dst,
-    const float* input,
-    const unsigned char* weight,
-    unsigned int rows,
-    unsigned int in_dim,
-    unsigned int out_dim
-) { antfly_q4_0_down_f32_e2b_exact_v1_impl<6144u>(dst, input, weight, rows, in_dim, out_dim); }
-
-// Opt-in runtime-wired generated CUDA matmul candidate from graph/quant_kernel_compiler.zig.
-// kernel_id=antfly_q4_0_down_f32_e2b_12288_exact_v1 plan_id=cuda/q4_0/rows_1/gated_down/mmv
-extern "C" __global__ void antfly_q4_0_down_f32_e2b_12288_exact_v1(
-    float* dst,
-    const float* input,
-    const unsigned char* weight,
-    unsigned int rows,
-    unsigned int in_dim,
-    unsigned int out_dim
-) { antfly_q4_0_down_f32_e2b_exact_v1_impl<12288u>(dst, input, weight, rows, in_dim, out_dim); }
-
+// tile-codegen:begin quant_cuda.q4_0_q8_1_candidates family (do not edit; run: zig build tile-kernel-codegen -- --write)
 // Opt-in runtime-wired generated CUDA matmul candidate from graph/quant_kernel_compiler.zig.
 // kernel_id=antfly_q4_0_q8_1_argmax_rows_stage1_tile8_v1 plan_id=cuda/q4_0/rows_1/argmax/mmv
 extern "C" __global__ void antfly_q4_0_q8_1_argmax_rows_stage1_tile8_v1(
@@ -18350,239 +16275,7 @@ extern "C" __global__ void antfly_q4_0_q8_1_argmax_rows_stage1_tile8_v1(
     partial_values[global_tile] = best_value;
     partial_indices[global_tile] = best_index;
 }
-
-// Opt-in runtime-wired generated CUDA matmul candidate from graph/quant_kernel_compiler.zig.
-// kernel_id=antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1 plan_id=cuda/q6_k/rows_1/argmax/mmv
-static __device__ __forceinline__ int antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1_q6_k_pack4(
-    const unsigned char* ql,
-    const unsigned char* qh,
-    unsigned int nibble_shift,
-    unsigned int qh_shift,
-    unsigned int offset
-) {
-    const unsigned int q0 = ((unsigned int)(ql[offset + 0u] >> nibble_shift) & 0x0fu) | (((unsigned int)(qh[offset + 0u] >> qh_shift) & 0x03u) << 4u);
-    const unsigned int q1 = ((unsigned int)(ql[offset + 1u] >> nibble_shift) & 0x0fu) | (((unsigned int)(qh[offset + 1u] >> qh_shift) & 0x03u) << 4u);
-    const unsigned int q2 = ((unsigned int)(ql[offset + 2u] >> nibble_shift) & 0x0fu) | (((unsigned int)(qh[offset + 2u] >> qh_shift) & 0x03u) << 4u);
-    const unsigned int q3 = ((unsigned int)(ql[offset + 3u] >> nibble_shift) & 0x0fu) | (((unsigned int)(qh[offset + 3u] >> qh_shift) & 0x03u) << 4u);
-    const unsigned int p0 = (q0 - 32u) & 0xffu;
-    const unsigned int p1 = (q1 - 32u) & 0xffu;
-    const unsigned int p2 = (q2 - 32u) & 0xffu;
-    const unsigned int p3 = (q3 - 32u) & 0xffu;
-    return (int)(p0 | (p1 << 8u) | (p2 << 16u) | (p3 << 24u));
-}
-
-static __device__ __forceinline__ int antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1_q6_k_q8_1_dot16_sub(
-    const unsigned char* block,
-    unsigned int sub,
-    int q8_pack0,
-    int q8_pack1,
-    int q8_pack2,
-    int q8_pack3
-) {
-    const unsigned int half = sub >> 3u;
-    const unsigned int group = (sub & 7u) >> 1u;
-    const unsigned int l_base = (sub & 1u) * 16u;
-    const unsigned int ql_off = half * 64u + (group & 1u) * 32u;
-    const unsigned int qh_off = half * 32u;
-    const unsigned int qh_shift = group << 1u;
-    const unsigned int nibble_shift = (group >> 1u) << 2u;
-    const unsigned char* ql = block + ql_off + l_base;
-    const unsigned char* qh = block + 128u + qh_off + l_base;
-    int sumi = 0;
-    sumi = __dp4a(antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1_q6_k_pack4(ql, qh, nibble_shift, qh_shift, 0u), q8_pack0, sumi);
-    sumi = __dp4a(antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1_q6_k_pack4(ql, qh, nibble_shift, qh_shift, 4u), q8_pack1, sumi);
-    sumi = __dp4a(antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1_q6_k_pack4(ql, qh, nibble_shift, qh_shift, 8u), q8_pack2, sumi);
-    sumi = __dp4a(antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1_q6_k_pack4(ql, qh, nibble_shift, qh_shift, 12u), q8_pack3, sumi);
-    return sumi;
-}
-extern "C" __global__ void antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1(
-    float* partial_values,
-    unsigned int* partial_indices,
-    const unsigned char* q8_input,
-    const unsigned char* weight,
-    const int* suppress_token_ids,
-    unsigned int rows,
-    unsigned int in_dim,
-    unsigned int out_dim,
-    unsigned int suppress_count
-) {
-    (void)suppress_token_ids;
-    const unsigned int cols = 8u;
-    const unsigned int row_blocks = 10u;
-    const unsigned int task_threads = 160u;
-    if (rows != 1u || in_dim != 2560u || out_dim != 262144u || suppress_count != 0u || blockDim.x != 160u) return;
-
-    const unsigned int global_tile = blockIdx.x;
-    const unsigned int col_tile = global_tile * cols;
-    const unsigned int tid = threadIdx.x;
-    const unsigned int lane = tid & 31u;
-    const unsigned int warp = tid >> 5u;
-    __shared__ float warp_partial[8][5];
-    float acc[8];
-#pragma unroll
-    for (unsigned int c = 0u; c < cols; ++c) acc[c] = 0.0f;
-
-    if (tid < task_threads) {
-        const unsigned int block = tid >> 4u;
-        const unsigned int sub = tid & 15u;
-        const unsigned int q8_sub_block = sub >> 1u;
-        const unsigned int q8_lane_base = (sub & 1u) * 16u;
-        const unsigned char* q8_bp = q8_input + (block * 8u + q8_sub_block) * 36u;
-        const float q8_d = antfly_half_bits_to_float(((const unsigned short*)q8_bp)[0]);
-        const signed char* q8_values = (const signed char*)(q8_bp + 4u);
-        const int q8_pack0 = *(const int*)(q8_values + q8_lane_base + 0u);
-        const int q8_pack1 = *(const int*)(q8_values + q8_lane_base + 4u);
-        const int q8_pack2 = *(const int*)(q8_values + q8_lane_base + 8u);
-        const int q8_pack3 = *(const int*)(q8_values + q8_lane_base + 12u);
-#pragma unroll
-        for (unsigned int c = 0u; c < cols; ++c) {
-            const unsigned char* bp = weight + ((col_tile + c) * row_blocks + block) * 210u;
-            const int sumi = antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1_q6_k_q8_1_dot16_sub(bp, sub, q8_pack0, q8_pack1, q8_pack2, q8_pack3);
-            acc[c] = (q8_d * antfly_q6_k_sub_scale_f32(bp, sub)) * (float)sumi;
-        }
-    }
-
-#pragma unroll
-    for (unsigned int c = 0u; c < cols; ++c) {
-        const float sum = antfly_warp_reduce_sum_f32(acc[c]);
-        if (lane == 0u) warp_partial[c][warp] = sum;
-    }
-    __syncthreads();
-    if (tid != 0u) return;
-
-    float best_value = -3.402823466e+38f;
-    unsigned int best_index = 0xffffffffu;
-#pragma unroll
-    for (unsigned int c = 0u; c < cols; ++c) {
-        float value = 0.0f;
-#pragma unroll
-        for (unsigned int w = 0u; w < 5u; ++w) value += warp_partial[c][w];
-        const unsigned int col = col_tile + c;
-        if (value > best_value || (value == best_value && col < best_index)) {
-            best_value = value;
-            best_index = col;
-        }
-    }
-    partial_values[global_tile] = best_value;
-    partial_indices[global_tile] = best_index;
-}
-
-// Opt-in runtime-wired generated CUDA matmul candidate from graph/quant_kernel_compiler.zig.
-// kernel_id=antfly_q6_k_q8_1_argmax_rows1_k3840_tile8_v1 plan_id=cuda/q6_k/rows_1/argmax/mmv
-static __device__ __forceinline__ int antfly_q6_k_q8_1_argmax_rows1_k3840_tile8_v1_q6_k_pack4(
-    const unsigned char* ql,
-    const unsigned char* qh,
-    unsigned int nibble_shift,
-    unsigned int qh_shift,
-    unsigned int offset
-) {
-    const unsigned int q0 = ((unsigned int)(ql[offset + 0u] >> nibble_shift) & 0x0fu) | (((unsigned int)(qh[offset + 0u] >> qh_shift) & 0x03u) << 4u);
-    const unsigned int q1 = ((unsigned int)(ql[offset + 1u] >> nibble_shift) & 0x0fu) | (((unsigned int)(qh[offset + 1u] >> qh_shift) & 0x03u) << 4u);
-    const unsigned int q2 = ((unsigned int)(ql[offset + 2u] >> nibble_shift) & 0x0fu) | (((unsigned int)(qh[offset + 2u] >> qh_shift) & 0x03u) << 4u);
-    const unsigned int q3 = ((unsigned int)(ql[offset + 3u] >> nibble_shift) & 0x0fu) | (((unsigned int)(qh[offset + 3u] >> qh_shift) & 0x03u) << 4u);
-    const unsigned int p0 = (q0 - 32u) & 0xffu;
-    const unsigned int p1 = (q1 - 32u) & 0xffu;
-    const unsigned int p2 = (q2 - 32u) & 0xffu;
-    const unsigned int p3 = (q3 - 32u) & 0xffu;
-    return (int)(p0 | (p1 << 8u) | (p2 << 16u) | (p3 << 24u));
-}
-
-static __device__ __forceinline__ int antfly_q6_k_q8_1_argmax_rows1_k3840_tile8_v1_q6_k_q8_1_dot16_sub(
-    const unsigned char* block,
-    unsigned int sub,
-    int q8_pack0,
-    int q8_pack1,
-    int q8_pack2,
-    int q8_pack3
-) {
-    const unsigned int half = sub >> 3u;
-    const unsigned int group = (sub & 7u) >> 1u;
-    const unsigned int l_base = (sub & 1u) * 16u;
-    const unsigned int ql_off = half * 64u + (group & 1u) * 32u;
-    const unsigned int qh_off = half * 32u;
-    const unsigned int qh_shift = group << 1u;
-    const unsigned int nibble_shift = (group >> 1u) << 2u;
-    const unsigned char* ql = block + ql_off + l_base;
-    const unsigned char* qh = block + 128u + qh_off + l_base;
-    int sumi = 0;
-    sumi = __dp4a(antfly_q6_k_q8_1_argmax_rows1_k3840_tile8_v1_q6_k_pack4(ql, qh, nibble_shift, qh_shift, 0u), q8_pack0, sumi);
-    sumi = __dp4a(antfly_q6_k_q8_1_argmax_rows1_k3840_tile8_v1_q6_k_pack4(ql, qh, nibble_shift, qh_shift, 4u), q8_pack1, sumi);
-    sumi = __dp4a(antfly_q6_k_q8_1_argmax_rows1_k3840_tile8_v1_q6_k_pack4(ql, qh, nibble_shift, qh_shift, 8u), q8_pack2, sumi);
-    sumi = __dp4a(antfly_q6_k_q8_1_argmax_rows1_k3840_tile8_v1_q6_k_pack4(ql, qh, nibble_shift, qh_shift, 12u), q8_pack3, sumi);
-    return sumi;
-}
-extern "C" __global__ void antfly_q6_k_q8_1_argmax_rows1_k3840_tile8_v1(
-    float* partial_values,
-    unsigned int* partial_indices,
-    const unsigned char* q8_input,
-    const unsigned char* weight,
-    const int* suppress_token_ids,
-    unsigned int rows,
-    unsigned int in_dim,
-    unsigned int out_dim,
-    unsigned int suppress_count
-) {
-    (void)suppress_token_ids;
-    const unsigned int cols = 8u;
-    const unsigned int row_blocks = 15u;
-    const unsigned int task_threads = 240u;
-    if (rows != 1u || in_dim != 3840u || out_dim != 262144u || suppress_count != 0u || blockDim.x != 256u) return;
-
-    const unsigned int global_tile = blockIdx.x;
-    const unsigned int col_tile = global_tile * cols;
-    const unsigned int tid = threadIdx.x;
-    const unsigned int lane = tid & 31u;
-    const unsigned int warp = tid >> 5u;
-    __shared__ float warp_partial[8][8];
-    float acc[8];
-#pragma unroll
-    for (unsigned int c = 0u; c < cols; ++c) acc[c] = 0.0f;
-
-    if (tid < task_threads) {
-        const unsigned int block = tid >> 4u;
-        const unsigned int sub = tid & 15u;
-        const unsigned int q8_sub_block = sub >> 1u;
-        const unsigned int q8_lane_base = (sub & 1u) * 16u;
-        const unsigned char* q8_bp = q8_input + (block * 8u + q8_sub_block) * 36u;
-        const float q8_d = antfly_half_bits_to_float(((const unsigned short*)q8_bp)[0]);
-        const signed char* q8_values = (const signed char*)(q8_bp + 4u);
-        const int q8_pack0 = *(const int*)(q8_values + q8_lane_base + 0u);
-        const int q8_pack1 = *(const int*)(q8_values + q8_lane_base + 4u);
-        const int q8_pack2 = *(const int*)(q8_values + q8_lane_base + 8u);
-        const int q8_pack3 = *(const int*)(q8_values + q8_lane_base + 12u);
-#pragma unroll
-        for (unsigned int c = 0u; c < cols; ++c) {
-            const unsigned char* bp = weight + ((col_tile + c) * row_blocks + block) * 210u;
-            const int sumi = antfly_q6_k_q8_1_argmax_rows1_k3840_tile8_v1_q6_k_q8_1_dot16_sub(bp, sub, q8_pack0, q8_pack1, q8_pack2, q8_pack3);
-            acc[c] = (q8_d * antfly_q6_k_sub_scale_f32(bp, sub)) * (float)sumi;
-        }
-    }
-
-#pragma unroll
-    for (unsigned int c = 0u; c < cols; ++c) {
-        const float sum = antfly_warp_reduce_sum_f32(acc[c]);
-        if (lane == 0u) warp_partial[c][warp] = sum;
-    }
-    __syncthreads();
-    if (tid != 0u) return;
-
-    float best_value = -3.402823466e+38f;
-    unsigned int best_index = 0xffffffffu;
-#pragma unroll
-    for (unsigned int c = 0u; c < cols; ++c) {
-        float value = 0.0f;
-#pragma unroll
-        for (unsigned int w = 0u; w < 8u; ++w) value += warp_partial[c][w];
-        const unsigned int col = col_tile + c;
-        if (value > best_value || (value == best_value && col < best_index)) {
-            best_value = value;
-            best_index = col;
-        }
-    }
-    partial_values[global_tile] = best_value;
-    partial_indices[global_tile] = best_index;
-}
-// quant-kernel-codegen:end generated CUDA runtime-wired dev matmul candidates
+// tile-codegen:end quant_cuda.q4_0_q8_1_candidates family
 
 #include "../kernels/ragged_boundary_programs.cuh"
 #include "../kernels/training_validation.cuh"
@@ -18608,6 +16301,7 @@ extern "C" __global__ void antfly_row_softmax_f32_vec4_block1024(
 // tile-codegen:end normalization.direct.2 family
 #include "../kernels/relative_attention_training.cuh"
 #include "../kernels/gliner25_attention_fp32.cuh"
+#include "../kernels/bf16_mirror_epilogues.cuh"
 
 // Laya inference kernels. Keep outside compiler-owned generated regions.
 // tile-codegen:begin attention.block.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
@@ -20049,7 +17743,30 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_f16_d12
 #define ANTFLY_TILE_ATTENTION_EX_PARAMS
 struct antfly_tile_attention_ex_params { unsigned int batch; unsigned int tq; unsigned int tk; unsigned int heads; unsigned int ld_q; unsigned int ld_k; unsigned int ld_v; unsigned int ld_o; unsigned int causal; unsigned int q_offset; unsigned int window; unsigned int relative_max; unsigned int bias_batch; unsigned int bias_head; unsigned int bias_query; unsigned int bias_key; unsigned int splits; unsigned int head_dim; unsigned int bias_present; float scale; };
 #endif
-extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_bf16_d64_token_major(const __nv_bfloat16 *__restrict__ q,
+#ifndef ANTFLY_TILE_VECTOR4
+#define ANTFLY_TILE_VECTOR4
+static __device__ __forceinline__ float4 antfly_tile_half4_to_float4(uint2 w) {
+    const float2 a = __half22float2(*reinterpret_cast<const __half2 *>(&w.x)), b = __half22float2(*reinterpret_cast<const __half2 *>(&w.y));
+    return make_float4(a.x, a.y, b.x, b.y);
+}
+static __device__ __forceinline__ float4 antfly_tile_bfloat4_to_float4(uint2 w) {
+    const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&w.x)), b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&w.y));
+    return make_float4(a.x, a.y, b.x, b.y);
+}
+#endif
+#ifndef ANTFLY_TILE_HALF4
+#define ANTFLY_TILE_HALF4
+static __device__ __forceinline__ uint2 antfly_tile_float4_to_half4(float4 x) {
+    __half2 a = __floats2half2_rn(x.x, x.y), b = __floats2half2_rn(x.z, x.w);
+    return make_uint2(*reinterpret_cast<unsigned int *>(&a), *reinterpret_cast<unsigned int *>(&b));
+}
+static __device__ __forceinline__ uint2 antfly_tile_bfloat4_to_half4(uint2 w) {
+    const float2 x = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&w.x)), y = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&w.y));
+    __half2 a = __floats2half2_rn(x.x, x.y), b = __floats2half2_rn(y.x, y.y);
+    return make_uint2(*reinterpret_cast<unsigned int *>(&a), *reinterpret_cast<unsigned int *>(&b));
+}
+#endif
+extern "C" __global__ void __launch_bounds__(256) antfly_attention_tiles_bf16_d64_token_major(const __nv_bfloat16 *__restrict__ q,
     const __nv_bfloat16 *__restrict__ k,
     const __nv_bfloat16 *__restrict__ v,
     __nv_bfloat16 *__restrict__ out,
@@ -20066,126 +17783,252 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_bf16_d6
     const unsigned int q_len = p.tq;
     const unsigned int k_len = p.tk;
     (void)g; (void)k_len;
-    const unsigned int start = tg.x * 64u;
+    const unsigned int start = tg.x * 256u;
     if (start >= q_len) return;
-    __shared__ __align__(128) unsigned char antfly_attention_smem[18432];
-    half *ks = (half *)(antfly_attention_smem + 0);
-    half *vt = (half *)(antfly_attention_smem + 9216);
-    const unsigned int r0 = start + sg * 16u + lane / 4u, r1 = r0 + 8u, c = (lane % 4u) * 2u;
-    unsigned int qa[4][4];
+    __shared__ __align__(128) unsigned char antfly_attention_smem[36864];
+    const unsigned int c = (lane % 4u) * 2u;
+    unsigned int qa[2][4][4];
     {
         __half2 pair;
-        pair = __floats2half2_rn((r0 < q_len ? (__bfloat162float(q[(b * p.tq + r0) * p.ld_q + h * 64u + (0u + c)]) * p.scale) : 0.0f), (r0 < q_len ? (__bfloat162float(q[(b * p.tq + r0) * p.ld_q + h * 64u + (0u + c + 1u)]) * p.scale) : 0.0f)); qa[0][0] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (__bfloat162float(q[(b * p.tq + r1) * p.ld_q + h * 64u + (0u + c)]) * p.scale) : 0.0f), (r1 < q_len ? (__bfloat162float(q[(b * p.tq + r1) * p.ld_q + h * 64u + (0u + c + 1u)]) * p.scale) : 0.0f)); qa[0][1] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r0 < q_len ? (__bfloat162float(q[(b * p.tq + r0) * p.ld_q + h * 64u + (0u + c + 8u)]) * p.scale) : 0.0f), (r0 < q_len ? (__bfloat162float(q[(b * p.tq + r0) * p.ld_q + h * 64u + (0u + c + 9u)]) * p.scale) : 0.0f)); qa[0][2] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (__bfloat162float(q[(b * p.tq + r1) * p.ld_q + h * 64u + (0u + c + 8u)]) * p.scale) : 0.0f), (r1 < q_len ? (__bfloat162float(q[(b * p.tq + r1) * p.ld_q + h * 64u + (0u + c + 9u)]) * p.scale) : 0.0f)); qa[0][3] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r0 < q_len ? (__bfloat162float(q[(b * p.tq + r0) * p.ld_q + h * 64u + (16u + c)]) * p.scale) : 0.0f), (r0 < q_len ? (__bfloat162float(q[(b * p.tq + r0) * p.ld_q + h * 64u + (16u + c + 1u)]) * p.scale) : 0.0f)); qa[1][0] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (__bfloat162float(q[(b * p.tq + r1) * p.ld_q + h * 64u + (16u + c)]) * p.scale) : 0.0f), (r1 < q_len ? (__bfloat162float(q[(b * p.tq + r1) * p.ld_q + h * 64u + (16u + c + 1u)]) * p.scale) : 0.0f)); qa[1][1] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r0 < q_len ? (__bfloat162float(q[(b * p.tq + r0) * p.ld_q + h * 64u + (16u + c + 8u)]) * p.scale) : 0.0f), (r0 < q_len ? (__bfloat162float(q[(b * p.tq + r0) * p.ld_q + h * 64u + (16u + c + 9u)]) * p.scale) : 0.0f)); qa[1][2] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (__bfloat162float(q[(b * p.tq + r1) * p.ld_q + h * 64u + (16u + c + 8u)]) * p.scale) : 0.0f), (r1 < q_len ? (__bfloat162float(q[(b * p.tq + r1) * p.ld_q + h * 64u + (16u + c + 9u)]) * p.scale) : 0.0f)); qa[1][3] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r0 < q_len ? (__bfloat162float(q[(b * p.tq + r0) * p.ld_q + h * 64u + (32u + c)]) * p.scale) : 0.0f), (r0 < q_len ? (__bfloat162float(q[(b * p.tq + r0) * p.ld_q + h * 64u + (32u + c + 1u)]) * p.scale) : 0.0f)); qa[2][0] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (__bfloat162float(q[(b * p.tq + r1) * p.ld_q + h * 64u + (32u + c)]) * p.scale) : 0.0f), (r1 < q_len ? (__bfloat162float(q[(b * p.tq + r1) * p.ld_q + h * 64u + (32u + c + 1u)]) * p.scale) : 0.0f)); qa[2][1] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r0 < q_len ? (__bfloat162float(q[(b * p.tq + r0) * p.ld_q + h * 64u + (32u + c + 8u)]) * p.scale) : 0.0f), (r0 < q_len ? (__bfloat162float(q[(b * p.tq + r0) * p.ld_q + h * 64u + (32u + c + 9u)]) * p.scale) : 0.0f)); qa[2][2] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (__bfloat162float(q[(b * p.tq + r1) * p.ld_q + h * 64u + (32u + c + 8u)]) * p.scale) : 0.0f), (r1 < q_len ? (__bfloat162float(q[(b * p.tq + r1) * p.ld_q + h * 64u + (32u + c + 9u)]) * p.scale) : 0.0f)); qa[2][3] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r0 < q_len ? (__bfloat162float(q[(b * p.tq + r0) * p.ld_q + h * 64u + (48u + c)]) * p.scale) : 0.0f), (r0 < q_len ? (__bfloat162float(q[(b * p.tq + r0) * p.ld_q + h * 64u + (48u + c + 1u)]) * p.scale) : 0.0f)); qa[3][0] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (__bfloat162float(q[(b * p.tq + r1) * p.ld_q + h * 64u + (48u + c)]) * p.scale) : 0.0f), (r1 < q_len ? (__bfloat162float(q[(b * p.tq + r1) * p.ld_q + h * 64u + (48u + c + 1u)]) * p.scale) : 0.0f)); qa[3][1] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r0 < q_len ? (__bfloat162float(q[(b * p.tq + r0) * p.ld_q + h * 64u + (48u + c + 8u)]) * p.scale) : 0.0f), (r0 < q_len ? (__bfloat162float(q[(b * p.tq + r0) * p.ld_q + h * 64u + (48u + c + 9u)]) * p.scale) : 0.0f)); qa[3][2] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (__bfloat162float(q[(b * p.tq + r1) * p.ld_q + h * 64u + (48u + c + 8u)]) * p.scale) : 0.0f), (r1 < q_len ? (__bfloat162float(q[(b * p.tq + r1) * p.ld_q + h * 64u + (48u + c + 9u)]) * p.scale) : 0.0f)); qa[3][3] = *reinterpret_cast<unsigned int *>(&pair);
-    }
-    float o[8][4];
-    #pragma unroll
-    for (unsigned int i = 0u; i < 8u; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
-    float m0 = (-INFINITY), m1 = (-INFINITY), l0 = 0.0f, l1 = 0.0f;
-    unsigned int tile_begin = 0u;
-    unsigned int tile_end = k_len;
-    for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
-        __syncthreads();
-        for (unsigned int i = tid; i < 4096u; i += 128u) {
-            const unsigned int row = i / 64u, col = i % 64u, key = key0 + row;
-            const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
-            const unsigned int k_at = (b * p.tk + key) * p.ld_k + g * 64u + col, v_at = (b * p.tk + key) * p.ld_v + g * 64u + col;
-            ks[row * 72u + col] = __float2half_rn(ok ? __bfloat162float(k[k_at]) : 0.0f);
-            vt[col * 72u + row] = __float2half_rn(ok ? __bfloat162float(v[v_at]) : 0.0f);
+        {
+        const unsigned int r0 = start + (sg * 2u + 0u) * 16u + lane / 4u, r1 = r0 + 8u;
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (0u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][0][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (0u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][0][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (8u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][0][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (8u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][0][3] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (16u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][1][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (16u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][1][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (24u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][1][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (24u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][1][3] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (32u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][2][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (32u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][2][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (40u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][2][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (40u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][2][3] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (48u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][3][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (48u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][3][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (56u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][3][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (56u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][3][3] = *reinterpret_cast<unsigned int *>(&pair); }
         }
-        __syncthreads();
-        float sc[8][4];
+        {
+        const unsigned int r0 = start + (sg * 2u + 1u) * 16u + lane / 4u, r1 = r0 + 8u;
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (0u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][0][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (0u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][0][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (8u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][0][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (8u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][0][3] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (16u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][1][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (16u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][1][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (24u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][1][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (24u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][1][3] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (32u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][2][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (32u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][2][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (40u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][2][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (40u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][2][3] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (48u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][3][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (48u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][3][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r0) * p.ld_q + h * 64u + (56u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][3][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + (b * p.tq + r1) * p.ld_q + h * 64u + (56u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][3][3] = *reinterpret_cast<unsigned int *>(&pair); }
+        }
+    }
+    float o[2][8][4];
+    float m[2][2], l[2][2];
+    #pragma unroll
+    #pragma unroll
+    for (unsigned int w = 0u; w < 2u; ++w) {
+        m[w][0] = m[w][1] = (-INFINITY);
+        l[w][0] = l[w][1] = 0.0f;
+        #pragma unroll
+        #pragma unroll
+        for (unsigned int i = 0u; i < 8u; ++i) o[w][i][0] = o[w][i][1] = o[w][i][2] = o[w][i][3] = 0.0f;
+    }
+    uint2 rk[4];
+    uint2 rv[4];
+    {
+        const unsigned int key0 = 0u;
+        #pragma unroll
+        #pragma unroll
+        for (unsigned int j = 0u; j < 4u; ++j) {
+            const unsigned int i = tid + j * 256u, row = i / 16u, col = (i % 16u) * 4u, key = key0 + row;
+            const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
+            rk[j] = ok ? *reinterpret_cast<const uint2 *>(k + (b * p.tk + key) * p.ld_k + g * 64u + col) : make_uint2(0u, 0u);
+            rv[j] = ok ? *reinterpret_cast<const uint2 *>(v + (b * p.tk + key) * p.ld_v + g * 64u + col) : make_uint2(0u, 0u);
+        }
+        #pragma unroll
+        #pragma unroll
+        for (unsigned int j = 0u; j < 4u; ++j) {
+            const unsigned int i = tid + j * 256u, row = i / 16u, col = (i % 16u) * 4u;
+            *reinterpret_cast<uint2 *>((half *)(antfly_attention_smem + 0u) + row * 72u + col) = antfly_tile_bfloat4_to_half4(rk[j]);
+            *reinterpret_cast<uint2 *>((half *)(antfly_attention_smem + 0u + 9216u) + row * 72u + col) = antfly_tile_bfloat4_to_half4(rv[j]);
+        }
+    }
+    __syncthreads();
+    unsigned int buf = 0u;
+    for (unsigned int key0 = 0u; key0 < k_len; key0 += 64u) {
+        const bool more = key0 + 64u < k_len;
+        if (more) {
+        #pragma unroll
+        #pragma unroll
+        for (unsigned int j = 0u; j < 4u; ++j) {
+            const unsigned int i = tid + j * 256u, row = i / 16u, col = (i % 16u) * 4u, key = (key0 + 64u) + row;
+            const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
+            rk[j] = ok ? *reinterpret_cast<const uint2 *>(k + (b * p.tk + key) * p.ld_k + g * 64u + col) : make_uint2(0u, 0u);
+            rv[j] = ok ? *reinterpret_cast<const uint2 *>(v + (b * p.tk + key) * p.ld_v + g * 64u + col) : make_uint2(0u, 0u);
+        }
+        }
+        const half *ks = (const half *)(antfly_attention_smem + buf * 18432u);
+        const half *vt = (const half *)(antfly_attention_smem + buf * 18432u + 9216u);
+        float sc[2][8][4];
+        #pragma unroll
         #pragma unroll
         for (unsigned int n = 0u; n < 8u; ++n) {
-            sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f;
             #pragma unroll
-            for (unsigned int step = 0u; step < 4u; ++step) {
-                unsigned int frag[2];
-                const half *kp = ks + (n * 8u + lane / 4u) * 72u + step * 16u + c;
-                frag[0] = *reinterpret_cast<const unsigned int *>(kp);
-                frag[1] = *reinterpret_cast<const unsigned int *>(kp + 8);
-                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(sc[n][0]), "+f"(sc[n][1]), "+f"(sc[n][2]), "+f"(sc[n][3]) : "r"(qa[step][0]), "r"(qa[step][1]), "r"(qa[step][2]), "r"(qa[step][3]), "r"(frag[0]), "r"(frag[1]));
+            #pragma unroll
+            for (unsigned int w = 0u; w < 2u; ++w) sc[w][n][0] = sc[w][n][1] = sc[w][n][2] = sc[w][n][3] = 0.0f;
+            const half *kp = ks + (n * 8u + (lane & 7u)) * 72u + (lane >> 3u) * 8u;
+            #pragma unroll
+            for (unsigned int step = 0u; step + 1u < 4u; step += 2u) {
+                unsigned int b0, b1, b2, b3;
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"((unsigned int)__cvta_generic_to_shared(kp + step * 16u)));
+                #pragma unroll
+                #pragma unroll
+                for (unsigned int w = 0u; w < 2u; ++w) {
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(sc[w][n][0]), "+f"(sc[w][n][1]), "+f"(sc[w][n][2]), "+f"(sc[w][n][3]) : "r"(qa[w][step][0]), "r"(qa[w][step][1]), "r"(qa[w][step][2]), "r"(qa[w][step][3]), "r"(b0), "r"(b1));
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(sc[w][n][0]), "+f"(sc[w][n][1]), "+f"(sc[w][n][2]), "+f"(sc[w][n][3]) : "r"(qa[w][step + 1u][0]), "r"(qa[w][step + 1u][1]), "r"(qa[w][step + 1u][2]), "r"(qa[w][step + 1u][3]), "r"(b2), "r"(b3));
+                }
+            }
+        }
+        if (!more || mask) {
+            #pragma unroll
+            #pragma unroll
+            for (unsigned int n = 0u; n < 8u; ++n) {
+                const unsigned int key = key0 + n * 8u + c;
+                const bool v0 = key < k_len && (!mask || mask[(b * p.tk + key)] != 0), v1 = (key + 1u) < k_len && (!mask || mask[(b * p.tk + (key + 1u))] != 0);
+                #pragma unroll
+                #pragma unroll
+                for (unsigned int w = 0u; w < 2u; ++w) {
+                    if (!v0) sc[w][n][0] = sc[w][n][2] = (-INFINITY);
+                    if (!v1) sc[w][n][1] = sc[w][n][3] = (-INFINITY);
+                }
+            }
+        }
+        unsigned int pa[2][4][4];
+        #pragma unroll
+        #pragma unroll
+        for (unsigned int w = 0u; w < 2u; ++w) {
+            float m0 = m[w][0], m1 = m[w][1], l0 = l[w][0], l1 = l[w][1];
+            float next0 = m0, next1 = m1;
+            #pragma unroll
+            #pragma unroll
+            for (unsigned int n = 0u; n < 8u; ++n) {
+                next0 = fmaxf(next0, fmaxf(sc[w][n][0], sc[w][n][1]));
+                next1 = fmaxf(next1, fmaxf(sc[w][n][2], sc[w][n][3]));
+            }
+            next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 1));
+            next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 2));
+            next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 1));
+            next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 2));
+            const float base0 = isfinite(next0) ? next0 : 0.0f, base1 = isfinite(next1) ? next1 : 0.0f;
+            const float a0 = expf(m0 - base0), a1 = expf(m1 - base1);
+            m[w][0] = next0;
+            m[w][1] = next1;
+            float sum0 = 0.0f, sum1 = 0.0f;
+            #pragma unroll
+            #pragma unroll
+            for (unsigned int n = 0u; n < 8u; ++n) {
+                const float p0 = expf(sc[w][n][0] - base0), p1 = expf(sc[w][n][1] - base0);
+                const float p2 = expf(sc[w][n][2] - base1), p3 = expf(sc[w][n][3] - base1);
+                sum0 += p0 + p1;
+                sum1 += p2 + p3;
+                __half2 lo = __floats2half2_rn(p0, p1), hi = __floats2half2_rn(p2, p3);
+                pa[w][n / 2u][(n & 1u) * 2u + 0u] = *reinterpret_cast<unsigned int *>(&lo);
+                pa[w][n / 2u][(n & 1u) * 2u + 1u] = *reinterpret_cast<unsigned int *>(&hi);
+            }
+            l[w][0] = l0 * a0 + sum0;
+            l[w][1] = l1 * a1 + sum1;
+            #pragma unroll
+            #pragma unroll
+            for (unsigned int i = 0u; i < 8u; ++i) {
+                o[w][i][0] *= a0; o[w][i][1] *= a0;
+                o[w][i][2] *= a1; o[w][i][3] *= a1;
             }
         }
         #pragma unroll
-        for (unsigned int n = 0u; n < 8u; ++n) {
-            const unsigned int key = key0 + n * 8u + c;
-            sc[n][0] = (r0 < q_len && key < k_len && (true && (!mask || mask[(b * p.tk + key)] != 0))) ? sc[n][0] : (-INFINITY);
-            sc[n][1] = (r0 < q_len && (key + 1u) < k_len && (true && (!mask || mask[(b * p.tk + (key + 1u))] != 0))) ? sc[n][1] : (-INFINITY);
-            sc[n][2] = (r1 < q_len && key < k_len && (true && (!mask || mask[(b * p.tk + key)] != 0))) ? sc[n][2] : (-INFINITY);
-            sc[n][3] = (r1 < q_len && (key + 1u) < k_len && (true && (!mask || mask[(b * p.tk + (key + 1u))] != 0))) ? sc[n][3] : (-INFINITY);
-        }
-        float next0 = m0, next1 = m1;
-        #pragma unroll
-        for (unsigned int n = 0u; n < 8u; ++n) {
-            next0 = fmaxf(next0, fmaxf(sc[n][0], sc[n][1]));
-            next1 = fmaxf(next1, fmaxf(sc[n][2], sc[n][3]));
-        }
-        next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 1));
-        next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 2));
-        next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 1));
-        next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 2));
-        const float base0 = isfinite(next0) ? next0 : 0.0f, base1 = isfinite(next1) ? next1 : 0.0f;
-        const float a0 = expf(m0 - base0), a1 = expf(m1 - base1);
-        m0 = next0;
-        m1 = next1;
-        float sum0 = 0.0f, sum1 = 0.0f;
-        unsigned int pa[4][4];
-        #pragma unroll
-        for (unsigned int n = 0u; n < 8u; ++n) {
-            const float p0 = expf(sc[n][0] - base0), p1 = expf(sc[n][1] - base0);
-            const float p2 = expf(sc[n][2] - base1), p3 = expf(sc[n][3] - base1);
-            sum0 += p0 + p1;
-            sum1 += p2 + p3;
-            __half2 lo = __floats2half2_rn(p0, p1), hi = __floats2half2_rn(p2, p3);
-            pa[n / 2u][(n & 1u) * 2u + 0u] = *reinterpret_cast<unsigned int *>(&lo);
-            pa[n / 2u][(n & 1u) * 2u + 1u] = *reinterpret_cast<unsigned int *>(&hi);
-        }
-        l0 = l0 * a0 + sum0;
-        l1 = l1 * a1 + sum1;
-        #pragma unroll
-        for (unsigned int i = 0u; i < 8u; ++i) {
-            o[i][0] *= a0; o[i][1] *= a0;
-            o[i][2] *= a1; o[i][3] *= a1;
-        }
         #pragma unroll
         for (unsigned int step = 0u; step < 4u; ++step) {
             #pragma unroll
-            for (unsigned int n = 0u; n < 8u; ++n) {
-                unsigned int frag[2];
-                const half *vp = vt + (n * 8u + lane / 4u) * 72u + step * 16u + c;
-                frag[0] = *reinterpret_cast<const unsigned int *>(vp);
-                frag[1] = *reinterpret_cast<const unsigned int *>(vp + 8);
-                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(o[n][0]), "+f"(o[n][1]), "+f"(o[n][2]), "+f"(o[n][3]) : "r"(pa[step][0]), "r"(pa[step][1]), "r"(pa[step][2]), "r"(pa[step][3]), "r"(frag[0]), "r"(frag[1]));
+            #pragma unroll
+            for (unsigned int n = 0u; n < 8u; n += 2u) {
+                unsigned int b0, b1, b2, b3;
+                const half *vp = vt + (step * 16u + (lane & 7u) + ((lane >> 3u) & 1u) * 8u) * 72u + n * 8u + (lane >> 4u) * 8u;
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"((unsigned int)__cvta_generic_to_shared(vp)));
+                #pragma unroll
+                #pragma unroll
+                for (unsigned int w = 0u; w < 2u; ++w) {
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(o[w][n][0]), "+f"(o[w][n][1]), "+f"(o[w][n][2]), "+f"(o[w][n][3]) : "r"(pa[w][step][0]), "r"(pa[w][step][1]), "r"(pa[w][step][2]), "r"(pa[w][step][3]), "r"(b0), "r"(b1));
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(o[w][n + 1u][0]), "+f"(o[w][n + 1u][1]), "+f"(o[w][n + 1u][2]), "+f"(o[w][n + 1u][3]) : "r"(pa[w][step][0]), "r"(pa[w][step][1]), "r"(pa[w][step][2]), "r"(pa[w][step][3]), "r"(b2), "r"(b3));
+                }
             }
         }
+        if (more) {
+        #pragma unroll
+        #pragma unroll
+        for (unsigned int j = 0u; j < 4u; ++j) {
+            const unsigned int i = tid + j * 256u, row = i / 16u, col = (i % 16u) * 4u;
+            *reinterpret_cast<uint2 *>((half *)(antfly_attention_smem + (buf ^ 1u) * 18432u) + row * 72u + col) = antfly_tile_bfloat4_to_half4(rk[j]);
+            *reinterpret_cast<uint2 *>((half *)(antfly_attention_smem + (buf ^ 1u) * 18432u + 9216u) + row * 72u + col) = antfly_tile_bfloat4_to_half4(rv[j]);
+        }
+            buf ^= 1u;
+            __syncthreads();
+        }
     }
-    l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
-    l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
-    l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
-    l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
-    const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
     #pragma unroll
-    for (unsigned int n = 0u; n < 8u; ++n) {
-        const unsigned int col = n * 8u + c;
-        if (r0 < q_len) out[(b * p.tq + r0) * p.ld_o + h * 64u + col] = __float2bfloat16_rn(o[n][0] * i0);
-        if (r0 < q_len) out[(b * p.tq + r0) * p.ld_o + h * 64u + col + 1u] = __float2bfloat16_rn(o[n][1] * i0);
-        if (r1 < q_len) out[(b * p.tq + r1) * p.ld_o + h * 64u + col] = __float2bfloat16_rn(o[n][2] * i1);
-        if (r1 < q_len) out[(b * p.tq + r1) * p.ld_o + h * 64u + col + 1u] = __float2bfloat16_rn(o[n][3] * i1);
+    #pragma unroll
+    for (unsigned int w = 0u; w < 2u; ++w) {
+        const unsigned int r0 = start + (sg * 2u + w) * 16u + lane / 4u, r1 = r0 + 8u;
+        float l0 = l[w][0], l1 = l[w][1];
+        l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
+        l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+        l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
+        l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+        const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+        #pragma unroll
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            const unsigned int col = n * 8u + c;
+            if (r0 < q_len) *reinterpret_cast<__nv_bfloat162 *>(out + (b * p.tq + r0) * p.ld_o + h * 64u + col) = __floats2bfloat162_rn(o[w][n][0] * i0, o[w][n][1] * i0);
+            if (r1 < q_len) *reinterpret_cast<__nv_bfloat162 *>(out + (b * p.tq + r1) * p.ld_o + h * 64u + col) = __floats2bfloat162_rn(o[w][n][2] * i1, o[w][n][3] * i1);
+        }
     }
 #endif
 }
@@ -20198,7 +18041,30 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_bf16_d6
 #define ANTFLY_TILE_ATTENTION_EX_PARAMS
 struct antfly_tile_attention_ex_params { unsigned int batch; unsigned int tq; unsigned int tk; unsigned int heads; unsigned int ld_q; unsigned int ld_k; unsigned int ld_v; unsigned int ld_o; unsigned int causal; unsigned int q_offset; unsigned int window; unsigned int relative_max; unsigned int bias_batch; unsigned int bias_head; unsigned int bias_query; unsigned int bias_key; unsigned int splits; unsigned int head_dim; unsigned int bias_present; float scale; };
 #endif
-extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_bf16_d64_head_major(const __nv_bfloat16 *__restrict__ q,
+#ifndef ANTFLY_TILE_VECTOR4
+#define ANTFLY_TILE_VECTOR4
+static __device__ __forceinline__ float4 antfly_tile_half4_to_float4(uint2 w) {
+    const float2 a = __half22float2(*reinterpret_cast<const __half2 *>(&w.x)), b = __half22float2(*reinterpret_cast<const __half2 *>(&w.y));
+    return make_float4(a.x, a.y, b.x, b.y);
+}
+static __device__ __forceinline__ float4 antfly_tile_bfloat4_to_float4(uint2 w) {
+    const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&w.x)), b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&w.y));
+    return make_float4(a.x, a.y, b.x, b.y);
+}
+#endif
+#ifndef ANTFLY_TILE_HALF4
+#define ANTFLY_TILE_HALF4
+static __device__ __forceinline__ uint2 antfly_tile_float4_to_half4(float4 x) {
+    __half2 a = __floats2half2_rn(x.x, x.y), b = __floats2half2_rn(x.z, x.w);
+    return make_uint2(*reinterpret_cast<unsigned int *>(&a), *reinterpret_cast<unsigned int *>(&b));
+}
+static __device__ __forceinline__ uint2 antfly_tile_bfloat4_to_half4(uint2 w) {
+    const float2 x = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&w.x)), y = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&w.y));
+    __half2 a = __floats2half2_rn(x.x, x.y), b = __floats2half2_rn(y.x, y.y);
+    return make_uint2(*reinterpret_cast<unsigned int *>(&a), *reinterpret_cast<unsigned int *>(&b));
+}
+#endif
+extern "C" __global__ void __launch_bounds__(256) antfly_attention_tiles_bf16_d64_head_major(const __nv_bfloat16 *__restrict__ q,
     const __nv_bfloat16 *__restrict__ k,
     const __nv_bfloat16 *__restrict__ v,
     __nv_bfloat16 *__restrict__ out,
@@ -20215,126 +18081,252 @@ extern "C" __global__ void __launch_bounds__(128) antfly_attention_tiles_bf16_d6
     const unsigned int q_len = p.tq;
     const unsigned int k_len = p.tk;
     (void)g; (void)k_len;
-    const unsigned int start = tg.x * 64u;
+    const unsigned int start = tg.x * 256u;
     if (start >= q_len) return;
-    __shared__ __align__(128) unsigned char antfly_attention_smem[18432];
-    half *ks = (half *)(antfly_attention_smem + 0);
-    half *vt = (half *)(antfly_attention_smem + 9216);
-    const unsigned int r0 = start + sg * 16u + lane / 4u, r1 = r0 + 8u, c = (lane % 4u) * 2u;
-    unsigned int qa[4][4];
+    __shared__ __align__(128) unsigned char antfly_attention_smem[36864];
+    const unsigned int c = (lane % 4u) * 2u;
+    unsigned int qa[2][4][4];
     {
         __half2 pair;
-        pair = __floats2half2_rn((r0 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r0) * 64u + (0u + c)]) * p.scale) : 0.0f), (r0 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r0) * 64u + (0u + c + 1u)]) * p.scale) : 0.0f)); qa[0][0] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r1) * 64u + (0u + c)]) * p.scale) : 0.0f), (r1 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r1) * 64u + (0u + c + 1u)]) * p.scale) : 0.0f)); qa[0][1] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r0 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r0) * 64u + (0u + c + 8u)]) * p.scale) : 0.0f), (r0 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r0) * 64u + (0u + c + 9u)]) * p.scale) : 0.0f)); qa[0][2] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r1) * 64u + (0u + c + 8u)]) * p.scale) : 0.0f), (r1 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r1) * 64u + (0u + c + 9u)]) * p.scale) : 0.0f)); qa[0][3] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r0 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r0) * 64u + (16u + c)]) * p.scale) : 0.0f), (r0 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r0) * 64u + (16u + c + 1u)]) * p.scale) : 0.0f)); qa[1][0] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r1) * 64u + (16u + c)]) * p.scale) : 0.0f), (r1 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r1) * 64u + (16u + c + 1u)]) * p.scale) : 0.0f)); qa[1][1] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r0 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r0) * 64u + (16u + c + 8u)]) * p.scale) : 0.0f), (r0 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r0) * 64u + (16u + c + 9u)]) * p.scale) : 0.0f)); qa[1][2] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r1) * 64u + (16u + c + 8u)]) * p.scale) : 0.0f), (r1 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r1) * 64u + (16u + c + 9u)]) * p.scale) : 0.0f)); qa[1][3] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r0 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r0) * 64u + (32u + c)]) * p.scale) : 0.0f), (r0 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r0) * 64u + (32u + c + 1u)]) * p.scale) : 0.0f)); qa[2][0] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r1) * 64u + (32u + c)]) * p.scale) : 0.0f), (r1 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r1) * 64u + (32u + c + 1u)]) * p.scale) : 0.0f)); qa[2][1] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r0 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r0) * 64u + (32u + c + 8u)]) * p.scale) : 0.0f), (r0 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r0) * 64u + (32u + c + 9u)]) * p.scale) : 0.0f)); qa[2][2] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r1) * 64u + (32u + c + 8u)]) * p.scale) : 0.0f), (r1 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r1) * 64u + (32u + c + 9u)]) * p.scale) : 0.0f)); qa[2][3] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r0 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r0) * 64u + (48u + c)]) * p.scale) : 0.0f), (r0 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r0) * 64u + (48u + c + 1u)]) * p.scale) : 0.0f)); qa[3][0] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r1) * 64u + (48u + c)]) * p.scale) : 0.0f), (r1 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r1) * 64u + (48u + c + 1u)]) * p.scale) : 0.0f)); qa[3][1] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r0 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r0) * 64u + (48u + c + 8u)]) * p.scale) : 0.0f), (r0 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r0) * 64u + (48u + c + 9u)]) * p.scale) : 0.0f)); qa[3][2] = *reinterpret_cast<unsigned int *>(&pair);
-        pair = __floats2half2_rn((r1 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r1) * 64u + (48u + c + 8u)]) * p.scale) : 0.0f), (r1 < q_len ? (__bfloat162float(q[((b * p.heads + h) * p.tq + r1) * 64u + (48u + c + 9u)]) * p.scale) : 0.0f)); qa[3][3] = *reinterpret_cast<unsigned int *>(&pair);
-    }
-    float o[8][4];
-    #pragma unroll
-    for (unsigned int i = 0u; i < 8u; ++i) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.0f;
-    float m0 = (-INFINITY), m1 = (-INFINITY), l0 = 0.0f, l1 = 0.0f;
-    unsigned int tile_begin = 0u;
-    unsigned int tile_end = k_len;
-    for (unsigned int key0 = tile_begin; key0 < tile_end; key0 += 64u) {
-        __syncthreads();
-        for (unsigned int i = tid; i < 4096u; i += 128u) {
-            const unsigned int row = i / 64u, col = i % 64u, key = key0 + row;
-            const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
-            const unsigned int k_at = ((b * p.heads + g) * p.tk + key) * 64u + col, v_at = ((b * p.heads + g) * p.tk + key) * 64u + col;
-            ks[row * 72u + col] = __float2half_rn(ok ? __bfloat162float(k[k_at]) : 0.0f);
-            vt[col * 72u + row] = __float2half_rn(ok ? __bfloat162float(v[v_at]) : 0.0f);
+        {
+        const unsigned int r0 = start + (sg * 2u + 0u) * 16u + lane / 4u, r1 = r0 + 8u;
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r0) * 64u + (0u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][0][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r1) * 64u + (0u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][0][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r0) * 64u + (8u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][0][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r1) * 64u + (8u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][0][3] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r0) * 64u + (16u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][1][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r1) * 64u + (16u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][1][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r0) * 64u + (24u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][1][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r1) * 64u + (24u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][1][3] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r0) * 64u + (32u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][2][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r1) * 64u + (32u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][2][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r0) * 64u + (40u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][2][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r1) * 64u + (40u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][2][3] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r0) * 64u + (48u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][3][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r1) * 64u + (48u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][3][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r0) * 64u + (56u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][3][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r1) * 64u + (56u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[0][3][3] = *reinterpret_cast<unsigned int *>(&pair); }
         }
-        __syncthreads();
-        float sc[8][4];
+        {
+        const unsigned int r0 = start + (sg * 2u + 1u) * 16u + lane / 4u, r1 = r0 + 8u;
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r0) * 64u + (0u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][0][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r1) * 64u + (0u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][0][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r0) * 64u + (8u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][0][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r1) * 64u + (8u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][0][3] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r0) * 64u + (16u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][1][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r1) * 64u + (16u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][1][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r0) * 64u + (24u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][1][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r1) * 64u + (24u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][1][3] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r0) * 64u + (32u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][2][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r1) * 64u + (32u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][2][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r0) * 64u + (40u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][2][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r1) * 64u + (40u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][2][3] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r0) * 64u + (48u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][3][0] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r1) * 64u + (48u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][3][1] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r0 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r0) * 64u + (56u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][3][2] = *reinterpret_cast<unsigned int *>(&pair); }
+        { const float2 x = r1 < q_len ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(q + ((b * p.heads + h) * p.tq + r1) * 64u + (56u + c))) : make_float2(0.0f, 0.0f);
+          pair = __floats2half2_rn(x.x * p.scale, x.y * p.scale); qa[1][3][3] = *reinterpret_cast<unsigned int *>(&pair); }
+        }
+    }
+    float o[2][8][4];
+    float m[2][2], l[2][2];
+    #pragma unroll
+    #pragma unroll
+    for (unsigned int w = 0u; w < 2u; ++w) {
+        m[w][0] = m[w][1] = (-INFINITY);
+        l[w][0] = l[w][1] = 0.0f;
+        #pragma unroll
+        #pragma unroll
+        for (unsigned int i = 0u; i < 8u; ++i) o[w][i][0] = o[w][i][1] = o[w][i][2] = o[w][i][3] = 0.0f;
+    }
+    uint2 rk[4];
+    uint2 rv[4];
+    {
+        const unsigned int key0 = 0u;
+        #pragma unroll
+        #pragma unroll
+        for (unsigned int j = 0u; j < 4u; ++j) {
+            const unsigned int i = tid + j * 256u, row = i / 16u, col = (i % 16u) * 4u, key = key0 + row;
+            const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
+            rk[j] = ok ? *reinterpret_cast<const uint2 *>(k + ((b * p.heads + g) * p.tk + key) * 64u + col) : make_uint2(0u, 0u);
+            rv[j] = ok ? *reinterpret_cast<const uint2 *>(v + ((b * p.heads + g) * p.tk + key) * 64u + col) : make_uint2(0u, 0u);
+        }
+        #pragma unroll
+        #pragma unroll
+        for (unsigned int j = 0u; j < 4u; ++j) {
+            const unsigned int i = tid + j * 256u, row = i / 16u, col = (i % 16u) * 4u;
+            *reinterpret_cast<uint2 *>((half *)(antfly_attention_smem + 0u) + row * 72u + col) = antfly_tile_bfloat4_to_half4(rk[j]);
+            *reinterpret_cast<uint2 *>((half *)(antfly_attention_smem + 0u + 9216u) + row * 72u + col) = antfly_tile_bfloat4_to_half4(rv[j]);
+        }
+    }
+    __syncthreads();
+    unsigned int buf = 0u;
+    for (unsigned int key0 = 0u; key0 < k_len; key0 += 64u) {
+        const bool more = key0 + 64u < k_len;
+        if (more) {
+        #pragma unroll
+        #pragma unroll
+        for (unsigned int j = 0u; j < 4u; ++j) {
+            const unsigned int i = tid + j * 256u, row = i / 16u, col = (i % 16u) * 4u, key = (key0 + 64u) + row;
+            const bool ok = key < k_len && (!mask || mask[(b * p.tk + key)] != 0);
+            rk[j] = ok ? *reinterpret_cast<const uint2 *>(k + ((b * p.heads + g) * p.tk + key) * 64u + col) : make_uint2(0u, 0u);
+            rv[j] = ok ? *reinterpret_cast<const uint2 *>(v + ((b * p.heads + g) * p.tk + key) * 64u + col) : make_uint2(0u, 0u);
+        }
+        }
+        const half *ks = (const half *)(antfly_attention_smem + buf * 18432u);
+        const half *vt = (const half *)(antfly_attention_smem + buf * 18432u + 9216u);
+        float sc[2][8][4];
+        #pragma unroll
         #pragma unroll
         for (unsigned int n = 0u; n < 8u; ++n) {
-            sc[n][0] = sc[n][1] = sc[n][2] = sc[n][3] = 0.0f;
             #pragma unroll
-            for (unsigned int step = 0u; step < 4u; ++step) {
-                unsigned int frag[2];
-                const half *kp = ks + (n * 8u + lane / 4u) * 72u + step * 16u + c;
-                frag[0] = *reinterpret_cast<const unsigned int *>(kp);
-                frag[1] = *reinterpret_cast<const unsigned int *>(kp + 8);
-                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(sc[n][0]), "+f"(sc[n][1]), "+f"(sc[n][2]), "+f"(sc[n][3]) : "r"(qa[step][0]), "r"(qa[step][1]), "r"(qa[step][2]), "r"(qa[step][3]), "r"(frag[0]), "r"(frag[1]));
+            #pragma unroll
+            for (unsigned int w = 0u; w < 2u; ++w) sc[w][n][0] = sc[w][n][1] = sc[w][n][2] = sc[w][n][3] = 0.0f;
+            const half *kp = ks + (n * 8u + (lane & 7u)) * 72u + (lane >> 3u) * 8u;
+            #pragma unroll
+            for (unsigned int step = 0u; step + 1u < 4u; step += 2u) {
+                unsigned int b0, b1, b2, b3;
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"((unsigned int)__cvta_generic_to_shared(kp + step * 16u)));
+                #pragma unroll
+                #pragma unroll
+                for (unsigned int w = 0u; w < 2u; ++w) {
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(sc[w][n][0]), "+f"(sc[w][n][1]), "+f"(sc[w][n][2]), "+f"(sc[w][n][3]) : "r"(qa[w][step][0]), "r"(qa[w][step][1]), "r"(qa[w][step][2]), "r"(qa[w][step][3]), "r"(b0), "r"(b1));
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(sc[w][n][0]), "+f"(sc[w][n][1]), "+f"(sc[w][n][2]), "+f"(sc[w][n][3]) : "r"(qa[w][step + 1u][0]), "r"(qa[w][step + 1u][1]), "r"(qa[w][step + 1u][2]), "r"(qa[w][step + 1u][3]), "r"(b2), "r"(b3));
+                }
+            }
+        }
+        if (!more || mask) {
+            #pragma unroll
+            #pragma unroll
+            for (unsigned int n = 0u; n < 8u; ++n) {
+                const unsigned int key = key0 + n * 8u + c;
+                const bool v0 = key < k_len && (!mask || mask[(b * p.tk + key)] != 0), v1 = (key + 1u) < k_len && (!mask || mask[(b * p.tk + (key + 1u))] != 0);
+                #pragma unroll
+                #pragma unroll
+                for (unsigned int w = 0u; w < 2u; ++w) {
+                    if (!v0) sc[w][n][0] = sc[w][n][2] = (-INFINITY);
+                    if (!v1) sc[w][n][1] = sc[w][n][3] = (-INFINITY);
+                }
+            }
+        }
+        unsigned int pa[2][4][4];
+        #pragma unroll
+        #pragma unroll
+        for (unsigned int w = 0u; w < 2u; ++w) {
+            float m0 = m[w][0], m1 = m[w][1], l0 = l[w][0], l1 = l[w][1];
+            float next0 = m0, next1 = m1;
+            #pragma unroll
+            #pragma unroll
+            for (unsigned int n = 0u; n < 8u; ++n) {
+                next0 = fmaxf(next0, fmaxf(sc[w][n][0], sc[w][n][1]));
+                next1 = fmaxf(next1, fmaxf(sc[w][n][2], sc[w][n][3]));
+            }
+            next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 1));
+            next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 2));
+            next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 1));
+            next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 2));
+            const float base0 = isfinite(next0) ? next0 : 0.0f, base1 = isfinite(next1) ? next1 : 0.0f;
+            const float a0 = expf(m0 - base0), a1 = expf(m1 - base1);
+            m[w][0] = next0;
+            m[w][1] = next1;
+            float sum0 = 0.0f, sum1 = 0.0f;
+            #pragma unroll
+            #pragma unroll
+            for (unsigned int n = 0u; n < 8u; ++n) {
+                const float p0 = expf(sc[w][n][0] - base0), p1 = expf(sc[w][n][1] - base0);
+                const float p2 = expf(sc[w][n][2] - base1), p3 = expf(sc[w][n][3] - base1);
+                sum0 += p0 + p1;
+                sum1 += p2 + p3;
+                __half2 lo = __floats2half2_rn(p0, p1), hi = __floats2half2_rn(p2, p3);
+                pa[w][n / 2u][(n & 1u) * 2u + 0u] = *reinterpret_cast<unsigned int *>(&lo);
+                pa[w][n / 2u][(n & 1u) * 2u + 1u] = *reinterpret_cast<unsigned int *>(&hi);
+            }
+            l[w][0] = l0 * a0 + sum0;
+            l[w][1] = l1 * a1 + sum1;
+            #pragma unroll
+            #pragma unroll
+            for (unsigned int i = 0u; i < 8u; ++i) {
+                o[w][i][0] *= a0; o[w][i][1] *= a0;
+                o[w][i][2] *= a1; o[w][i][3] *= a1;
             }
         }
         #pragma unroll
-        for (unsigned int n = 0u; n < 8u; ++n) {
-            const unsigned int key = key0 + n * 8u + c;
-            sc[n][0] = (r0 < q_len && key < k_len && (true && (!mask || mask[(b * p.tk + key)] != 0))) ? sc[n][0] : (-INFINITY);
-            sc[n][1] = (r0 < q_len && (key + 1u) < k_len && (true && (!mask || mask[(b * p.tk + (key + 1u))] != 0))) ? sc[n][1] : (-INFINITY);
-            sc[n][2] = (r1 < q_len && key < k_len && (true && (!mask || mask[(b * p.tk + key)] != 0))) ? sc[n][2] : (-INFINITY);
-            sc[n][3] = (r1 < q_len && (key + 1u) < k_len && (true && (!mask || mask[(b * p.tk + (key + 1u))] != 0))) ? sc[n][3] : (-INFINITY);
-        }
-        float next0 = m0, next1 = m1;
-        #pragma unroll
-        for (unsigned int n = 0u; n < 8u; ++n) {
-            next0 = fmaxf(next0, fmaxf(sc[n][0], sc[n][1]));
-            next1 = fmaxf(next1, fmaxf(sc[n][2], sc[n][3]));
-        }
-        next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 1));
-        next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 2));
-        next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 1));
-        next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 2));
-        const float base0 = isfinite(next0) ? next0 : 0.0f, base1 = isfinite(next1) ? next1 : 0.0f;
-        const float a0 = expf(m0 - base0), a1 = expf(m1 - base1);
-        m0 = next0;
-        m1 = next1;
-        float sum0 = 0.0f, sum1 = 0.0f;
-        unsigned int pa[4][4];
-        #pragma unroll
-        for (unsigned int n = 0u; n < 8u; ++n) {
-            const float p0 = expf(sc[n][0] - base0), p1 = expf(sc[n][1] - base0);
-            const float p2 = expf(sc[n][2] - base1), p3 = expf(sc[n][3] - base1);
-            sum0 += p0 + p1;
-            sum1 += p2 + p3;
-            __half2 lo = __floats2half2_rn(p0, p1), hi = __floats2half2_rn(p2, p3);
-            pa[n / 2u][(n & 1u) * 2u + 0u] = *reinterpret_cast<unsigned int *>(&lo);
-            pa[n / 2u][(n & 1u) * 2u + 1u] = *reinterpret_cast<unsigned int *>(&hi);
-        }
-        l0 = l0 * a0 + sum0;
-        l1 = l1 * a1 + sum1;
-        #pragma unroll
-        for (unsigned int i = 0u; i < 8u; ++i) {
-            o[i][0] *= a0; o[i][1] *= a0;
-            o[i][2] *= a1; o[i][3] *= a1;
-        }
         #pragma unroll
         for (unsigned int step = 0u; step < 4u; ++step) {
             #pragma unroll
-            for (unsigned int n = 0u; n < 8u; ++n) {
-                unsigned int frag[2];
-                const half *vp = vt + (n * 8u + lane / 4u) * 72u + step * 16u + c;
-                frag[0] = *reinterpret_cast<const unsigned int *>(vp);
-                frag[1] = *reinterpret_cast<const unsigned int *>(vp + 8);
-                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(o[n][0]), "+f"(o[n][1]), "+f"(o[n][2]), "+f"(o[n][3]) : "r"(pa[step][0]), "r"(pa[step][1]), "r"(pa[step][2]), "r"(pa[step][3]), "r"(frag[0]), "r"(frag[1]));
+            #pragma unroll
+            for (unsigned int n = 0u; n < 8u; n += 2u) {
+                unsigned int b0, b1, b2, b3;
+                const half *vp = vt + (step * 16u + (lane & 7u) + ((lane >> 3u) & 1u) * 8u) * 72u + n * 8u + (lane >> 4u) * 8u;
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"((unsigned int)__cvta_generic_to_shared(vp)));
+                #pragma unroll
+                #pragma unroll
+                for (unsigned int w = 0u; w < 2u; ++w) {
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(o[w][n][0]), "+f"(o[w][n][1]), "+f"(o[w][n][2]), "+f"(o[w][n][3]) : "r"(pa[w][step][0]), "r"(pa[w][step][1]), "r"(pa[w][step][2]), "r"(pa[w][step][3]), "r"(b0), "r"(b1));
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n" : "+f"(o[w][n + 1u][0]), "+f"(o[w][n + 1u][1]), "+f"(o[w][n + 1u][2]), "+f"(o[w][n + 1u][3]) : "r"(pa[w][step][0]), "r"(pa[w][step][1]), "r"(pa[w][step][2]), "r"(pa[w][step][3]), "r"(b2), "r"(b3));
+                }
             }
         }
+        if (more) {
+        #pragma unroll
+        #pragma unroll
+        for (unsigned int j = 0u; j < 4u; ++j) {
+            const unsigned int i = tid + j * 256u, row = i / 16u, col = (i % 16u) * 4u;
+            *reinterpret_cast<uint2 *>((half *)(antfly_attention_smem + (buf ^ 1u) * 18432u) + row * 72u + col) = antfly_tile_bfloat4_to_half4(rk[j]);
+            *reinterpret_cast<uint2 *>((half *)(antfly_attention_smem + (buf ^ 1u) * 18432u + 9216u) + row * 72u + col) = antfly_tile_bfloat4_to_half4(rv[j]);
+        }
+            buf ^= 1u;
+            __syncthreads();
+        }
     }
-    l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
-    l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
-    l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
-    l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
-    const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
     #pragma unroll
-    for (unsigned int n = 0u; n < 8u; ++n) {
-        const unsigned int col = n * 8u + c;
-        if (r0 < q_len) out[((b * p.heads + h) * p.tq + r0) * 64u + col] = __float2bfloat16_rn(o[n][0] * i0);
-        if (r0 < q_len) out[((b * p.heads + h) * p.tq + r0) * 64u + col + 1u] = __float2bfloat16_rn(o[n][1] * i0);
-        if (r1 < q_len) out[((b * p.heads + h) * p.tq + r1) * 64u + col] = __float2bfloat16_rn(o[n][2] * i1);
-        if (r1 < q_len) out[((b * p.heads + h) * p.tq + r1) * 64u + col + 1u] = __float2bfloat16_rn(o[n][3] * i1);
+    #pragma unroll
+    for (unsigned int w = 0u; w < 2u; ++w) {
+        const unsigned int r0 = start + (sg * 2u + w) * 16u + lane / 4u, r1 = r0 + 8u;
+        float l0 = l[w][0], l1 = l[w][1];
+        l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
+        l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+        l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
+        l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+        const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+        #pragma unroll
+        #pragma unroll
+        for (unsigned int n = 0u; n < 8u; ++n) {
+            const unsigned int col = n * 8u + c;
+            if (r0 < q_len) *reinterpret_cast<__nv_bfloat162 *>(out + ((b * p.heads + h) * p.tq + r0) * 64u + col) = __floats2bfloat162_rn(o[w][n][0] * i0, o[w][n][1] * i0);
+            if (r1 < q_len) *reinterpret_cast<__nv_bfloat162 *>(out + ((b * p.heads + h) * p.tq + r1) * 64u + col) = __floats2bfloat162_rn(o[w][n][2] * i1, o[w][n][3] * i1);
+        }
     }
 #endif
 }
@@ -23193,8 +21185,8 @@ extern "C" __global__ void antfly_spatial_pool_gemm_f32_bf16_phases(
 }
 // tile-codegen:end pool.spatial.gemm.f32_bf16 family
 
-#include "../kernels/gemma4_q4_prefill.cuh"
-#include "../kernels/gemma4_vision_norm_rope.cuh"
+#include "../kernels/q4_0_raw_bf16_prefill.cuh"
+#include "../kernels/head_rms_rope_two_axis.cuh"
 
 // tile-codegen:begin tensor.layout.direct.45 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 #include "../kernels/source_scalar_programs.cuh"

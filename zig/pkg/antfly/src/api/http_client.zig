@@ -2083,11 +2083,7 @@ pub const ApiHttpClient = struct {
             400 => return remotePreflightError(resp.body),
             408, 504 => return error.Timeout,
             409 => return remoteGroupConflictError(resp.body),
-            422 => {
-                if (std.mem.eql(u8, resp.body, "ValueSearchLimitExceeded")) return error.ValueSearchLimitExceeded;
-                if (std.mem.eql(u8, resp.body, "ValueSearchRequiresScan")) return error.ValueSearchRequiresScan;
-                return error.UnexpectedHttpStatus;
-            },
+            422 => return remoteGroupQueryRejection(resp.body),
             503 => return remoteStorageReadUnavailableError(resp.body),
             else => return error.UnexpectedHttpStatus,
         }
@@ -2135,7 +2131,7 @@ pub const ApiHttpClient = struct {
         const preflight_body = if (max_work == 0)
             try self.alloc.dupe(u8, body)
         else blk: {
-            var parsed_query_request = try std.json.parseFromSlice(std.json.Value, self.alloc, body, .{ .allocate = .alloc_always });
+            var parsed_query_request = try ant_json.parseFromSlice(ant_json.Value, self.alloc, body, .{ .allocate = .alloc_always });
             defer parsed_query_request.deinit();
             break :blk try std.json.Stringify.valueAlloc(self.alloc, QueryPreflightRequestWire{
                 .query_request = parsed_query_request.value,
@@ -2994,6 +2990,7 @@ pub const ApiHttpClient = struct {
             408 => return error.Timeout,
             404 => return error.UnknownGroup,
             409 => return remoteGroupConflictError(resp.body),
+            422 => return remoteGroupQueryRejection(resp.body),
             503 => return remoteStorageReadUnavailableError(resp.body),
             else => return error.UnexpectedHttpStatus,
         }
@@ -4665,10 +4662,13 @@ pub const ApiHttpClient = struct {
                     }
                 }
             }
-            if (resp.status == 400 and std.mem.eql(u8, resp.body, internal_batch_forwarding.invalid_batch_body)) {
-                if (outcome == null or std.mem.eql(u8, outcome.?, internal_batch_forwarding.outcome_not_proposed_v1))
-                    return error.InvalidBatchRequest;
-                return error.RaftBatchWriteOutcomeUnknown;
+            if (resp.status == 400) {
+                const invalid = std.mem.eql(u8, resp.body, internal_batch_forwarding.invalid_batch_body);
+                if (invalid or std.mem.eql(u8, resp.body, @errorName(error.UnsupportedCommitRequirement))) {
+                    if (outcome != null and !std.mem.eql(u8, outcome.?, internal_batch_forwarding.outcome_not_proposed_v1))
+                        return error.RaftBatchWriteOutcomeUnknown;
+                    return if (invalid) error.InvalidBatchRequest else error.UnsupportedCommitRequirement;
+                }
             }
             // Only a matching typed rejection proves a terminal validation
             // result. An unknown-outcome header above always takes precedence;
@@ -6476,6 +6476,15 @@ fn isDocIdentityNamespaceMismatchConflictMessage(body: []const u8) bool {
         std.mem.eql(u8, body, "DocIdentityNamespaceMismatch");
 }
 
+// Both group query encodings reach the same owner operation. Preserve
+// only its explicit public capability errors across the private HTTP hop.
+fn remoteGroupQueryRejection(body: []const u8) anyerror {
+    inline for (.{ error.UnsupportedHierarchyGrouping, error.ValueSearchLimitExceeded, error.ValueSearchRequiresScan }) |reason| {
+        if (std.mem.eql(u8, body, @errorName(reason))) return reason;
+    }
+    return error.UnexpectedHttpStatus;
+}
+
 fn remoteGroupConflictError(body: []const u8) anyerror {
     if (@import("dag_errors.zig").decode(body)) |reason| return reason;
     inline for (.{ error.SqlRelationOwnerChanged, error.SqlTemporaryRelationNotOwned, error.SqlRelationRecoveryIncomplete, error.InvalidSqlRelationPersistence }) |native_error| {
@@ -6589,8 +6598,13 @@ fn remotePublicBatchError(alloc: std.mem.Allocator, status: u16, body: []const u
             // Preserve terminal constraint identity across a public HTTP hop;
             // these failures must never become generic retryable conflicts.
             if (message.len != 0 and message[0] == '{') {
-                if (std.json.parseFromSlice(struct { @"error": ?[]const u8 = null }, alloc, message, .{ .ignore_unknown_fields = true })) |parsed| {
+                const Problem = struct { @"error": ?[]const u8 = null, code: ?[]const u8 = null };
+                if (std.json.parseFromSlice(Problem, alloc, message, .{ .ignore_unknown_fields = true })) |parsed| {
                     defer parsed.deinit();
+                    // Only the original key holder can reconcile this result.
+                    // A retryable flag never licenses a fresh transaction here.
+                    if (std.mem.eql(u8, parsed.value.code orelse "", "transaction_outcome_unknown"))
+                        return error.CommitDecisionUnknown;
                     if (parsed.value.@"error") |name| {
                         inline for (.{ error.UniqueConstraintViolation, error.ForeignKeyParentMissing, error.ForeignKeyReferenced }) |constraint| {
                             if (std.mem.eql(u8, name, @errorName(constraint))) return constraint;
@@ -6658,7 +6672,7 @@ pub fn contextAudienceDigest(a: std.mem.Allocator, audience: db_mod.types.Record
 pub fn contextAudienceDigestFromBody(a: std.mem.Allocator, body: []const u8) !?[64]u8 {
     const field = db_mod.types.RecordedContextAudience.wire_field;
     if (std.mem.indexOf(u8, body, field) == null and std.mem.indexOfScalar(u8, body, '\\') == null) return null;
-    var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, a, body, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     const query = parsed.value.object.get("query_request") orelse parsed.value;
@@ -6680,7 +6694,7 @@ fn requireQueryScopeAcks(a: std.mem.Allocator, resp: http_common.HttpResponse, b
 pub fn privacyVersionFromBody(a: std.mem.Allocator, body: ?[]const u8) !?[64]u8 {
     const bytes = body orelse return null;
     if (bytes.len == 0) return null;
-    var parsed = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, a, bytes, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     const envelope = parsed.value.object.get("query_request") orelse parsed.value;
@@ -7135,7 +7149,9 @@ fn consumerTests() type {
                 try std.testing.expectEqual(constraint, remotePublicBatchError(alloc, 409, body));
                 try std.testing.expectEqual(error.UnexpectedHttpStatus, remotePublicBatchError(alloc, 503, body));
             }
-            try std.testing.expectEqual(error.UnexpectedHttpStatus, remotePublicBatchError(alloc, 409, "{\"code\":\"transaction_outcome_unknown\",\"retryable\":false}"));
+            try std.testing.expectEqual(error.CommitDecisionUnknown, remotePublicBatchError(alloc, 409, "{\"code\":\"transaction_outcome_unknown\",\"retryable\":false}"));
+            try std.testing.expectEqual(error.CommitDecisionUnknown, remotePublicBatchError(alloc, 409, "{\"code\":\"transaction_outcome_unknown\",\"retryable\":true}"));
+            try std.testing.expectEqual(error.UnexpectedHttpStatus, remotePublicBatchError(alloc, 409, "{\"code\":\"other\",\"retryable\":true}"));
             try std.testing.expectEqual(error.Conflict, remotePublicBatchError(alloc, 409, "batch transaction conflicted"));
             try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, remotePublicBatchError(alloc, 409, "write outcome unknown"));
             try std.testing.expectEqual(error.CommitDecisionUnknown, remotePublicBatchError(
@@ -8108,6 +8124,17 @@ fn consumerTests() type {
                 null,
             ));
             executor.status = 400;
+            executor.body = @errorName(error.UnsupportedCommitRequirement);
+            try std.testing.expectError(error.UnsupportedCommitRequirement, client.fetchGroupBatchWithForwarding(
+                "http://127.0.0.1:1",
+                7,
+                "docs",
+                "{}",
+                500,
+                forwarding,
+                null,
+                null,
+            ));
             executor.body = internal_batch_forwarding.invalid_batch_body;
             try std.testing.expectError(error.InvalidBatchRequest, client.fetchGroupBatchWithForwarding(
                 "http://127.0.0.1:1",
@@ -9460,6 +9487,11 @@ test "api http client preserves group query capability errors" {
     executor.body = "unknown private failure";
     try std.testing.expectError(error.UnexpectedHttpStatus, client.fetchGroupQueryWithControl("http://owner", 7, "docs", "{}", null, null));
     executor.status = 422;
+    try std.testing.expectError(error.UnexpectedHttpStatus, client.fetchGroupQueryWithControl("http://owner", 7, "docs", "{}", null, null));
+    try std.testing.expectError(error.UnexpectedHttpStatus, client.fetchGroupVectorWorkerWithControl("http://owner", 7, "docs", "{}", null, null));
+    executor.body = "UnsupportedHierarchyGrouping";
+    try std.testing.expectError(error.UnsupportedHierarchyGrouping, client.fetchGroupQueryWithControl("http://owner", 7, "docs", "{}", null, null));
+    try std.testing.expectError(error.UnsupportedHierarchyGrouping, client.fetchGroupVectorWorkerWithControl("http://owner", 7, "docs", "{}", null, null));
     executor.body = "ValueSearchLimitExceeded";
     try std.testing.expectError(error.ValueSearchLimitExceeded, client.fetchGroupQueryWithControl("http://owner", 7, "docs", "{}", null, null));
     executor.body = "ValueSearchRequiresScan";

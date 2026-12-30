@@ -16,7 +16,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const quant_kernel_compiler = @import("graph/quant_kernel_compiler.zig");
-const quant_kernel_metal_renderer = @import("graph/quant_kernel_metal_renderer.zig");
+const quant_kernel_metal_renderer = @import("antfly_tile").quant_metal_renderer;
 const quant_matmul = @import("graph/quant_matmul.zig");
 const quant_codec = @import("gguf/quant_codec.zig");
 const compat = @import("io/compat.zig");
@@ -711,24 +711,6 @@ extern fn antfly_metal_run_generated_quant_kernel_check(
     measure_iters: u32,
     elapsed_nanos: *u64,
 ) c_int;
-extern fn antfly_metal_run_generated_microkernel_check(
-    source: [*]const u8,
-    source_len: usize,
-    kernel_name: [*:0]const u8,
-    input: [*]const f32,
-    input_count: usize,
-    weight: [*]const f32,
-    weight_count: usize,
-    output: [*]f32,
-    output_count: usize,
-    rows: c_int,
-    hidden_size: c_int,
-    eps: f32,
-    threads_per_threadgroup: u32,
-    warmup_iters: u32,
-    measure_iters: u32,
-    elapsed_nanos: *u64,
-) c_int;
 // Sister runner for generated `op_kind = .attention` kernels. Binds the paged
 // attention buffer layout (q f32, encoded_key f16, v f16, block_table, output),
 // constructs the params struct for the "simplest case" (f16 KV / format==3, no
@@ -816,13 +798,9 @@ const CheckCase = struct {
     threads_per_threadgroup: u32,
     cols_per_threadgroup: u32,
     tolerance: f32,
-    // Op-kind routing. Defaults keep every matmul CheckCase construction (and the
-    // whole route/evidence/production machinery) byte-identical; the microkernel
-    // fields below are only read when `op_kind == .microkernel`.
+    // Op-kind routing; defaults keep every matmul CheckCase construction (and
+    // the whole route/evidence/production machinery) byte-identical.
     op_kind: quant_kernel_compiler.OpKind = .small_batch_matmul,
-    // Microkernel params (RMSNorm): rows=n rows, in_dim=out_dim=d hidden size,
-    // eps epsilon. `eps` is meaningless for matmul routes.
-    eps: f32 = 0,
     warmup_iters: u32 = default_warmup_iters,
     measure_iters: u32 = default_measure_iters,
 };
@@ -837,166 +815,9 @@ const RuntimeCheckDims = quant_kernel_compiler.MetalBenchmarkDims;
 const metal_runtime_check_count = metalRuntimeCheckCount();
 const metal_runtime_checks = buildMetalRuntimeChecks();
 
-// ---- Microkernel (non-matmul) conformance --------------------------------
-// Microkernel checks live in their own array + their own correctness pass so
-// the matmul `metal_runtime_checks`, its coverage test, the evidence writer,
-// and every route/production filter stay byte-identical. Each generated
-// microkernel artifact is exercised across a representative shape set; the
-// CPU oracle is the same `activations.rmsNorm` used by native inference.
-
-const RmsNormShape = struct { n: usize, d: usize };
-
-/// Representative (n, d) shapes: n small (decode-ish batch) x d spanning the
-/// tiny-to-large hidden sizes real models use. d values need not be powers of
-/// two — the kernel's strided lane loop handles any d.
-const rms_norm_shapes = [_]RmsNormShape{
-    .{ .n = 1, .d = 64 },
-    .{ .n = 2, .d = 128 },
-    .{ .n = 4, .d = 512 },
-    .{ .n = 3, .d = 2048 },
-    .{ .n = 2, .d = 4096 },
-};
-
-const microkernel_runtime_check_count = microkernelRuntimeCheckCount();
-const microkernel_runtime_checks = buildMicrokernelRuntimeChecks();
-
-fn microkernelRuntimeCheckCount() comptime_int {
-    var count: comptime_int = 0;
-    for (quant_kernel_compiler.first_generated_microkernel_artifacts) |artifact| {
-        if (artifact.backend == .metal) count += rms_norm_shapes.len;
-    }
-    return count;
-}
-
-fn buildMicrokernelRuntimeChecks() [microkernel_runtime_check_count]CheckCase {
-    var checks: [microkernel_runtime_check_count]CheckCase = undefined;
-    var index: usize = 0;
-    inline for (quant_kernel_compiler.first_generated_microkernel_artifacts) |artifact| {
-        if (artifact.backend != .metal) continue;
-        inline for (rms_norm_shapes) |shape| {
-            checks[index] = microkernelRuntimeCheck(artifact, shape);
-            index += 1;
-        }
-    }
-    return checks;
-}
-
-fn microkernelRuntimeCheck(comptime artifact: quant_kernel_compiler.GeneratedArtifact, comptime shape: RmsNormShape) CheckCase {
-    const op = artifact.microkernelOp() orelse @compileError("expected a generated microkernel artifact");
-    return .{
-        .name = std.fmt.comptimePrint("{s}_n{d}_d{d}", .{ artifact.kernel_id, shape.n, shape.d }),
-        .source = quant_kernel_compiler.generatedSourceForArtifact(artifact) orelse @compileError("missing generated microkernel source"),
-        .kernel_name = artifact.kernel_id,
-        .format = .f32,
-        .epilogue = .none,
-        .op_kind = artifact.opKind(),
-        // rows=n, in_dim=out_dim=d so input/output are both n*d and the weight is d.
-        .rows = shape.n,
-        .in_dim = shape.d,
-        .out_dim = shape.d,
-        .threads_per_threadgroup = @intCast(op.schedule.threads_per_threadgroup),
-        .cols_per_threadgroup = 1,
-        // f32 RMSNorm: near bit-exact vs the CPU oracle; the only divergence is
-        // GPU tree-reduction vs CPU sequential summation order. Measured on-device
-        // max_abs_error grows with d: ~0 at d=64 up to ~3.3e-6 at d=4096. 1e-4 abs
-        // keeps a ~30x safety margin (outputs are O(1)) without being flaky.
-        .eps = 1e-6,
-        .tolerance = 1e-4,
-    };
-}
-
-/// CPU oracle for the RMSNorm microkernel. Self-contained (the runtime-check exe
-/// does not link the `inference_linalg` module `backends/activations.zig` needs)
-/// but computes exactly what `activations.rmsNorm` does — the reference native
-/// inference uses: `out[i] = in[i] * (1/sqrt(mean(in^2)+eps)) * weight[i]`, sum
-/// of squares accumulated in f32, no mean subtraction, plain (non-Gemma) weight.
-fn referenceRmsNorm(allocator: std.mem.Allocator, input: []const f32, weight: []const f32, n: usize, d: usize, eps: f32, out: []f32) !void {
-    _ = allocator;
-    if (input.len != n * d or out.len != n * d or weight.len != d) return error.InvalidArgument;
-    for (0..n) |row| {
-        const base = row * d;
-        var sum_sq: f32 = 0;
-        for (0..d) |i| {
-            const x = input[base + i];
-            sum_sq += x * x;
-        }
-        const rms = @sqrt(sum_sq / @as(f32, @floatFromInt(d)) + eps);
-        const inv_rms: f32 = 1.0 / rms;
-        for (0..d) |i| {
-            out[base + i] = input[base + i] * inv_rms * weight[i];
-        }
-    }
-}
-
-fn runMicrokernelCheck(allocator: std.mem.Allocator, check: CheckCase) !CheckResult {
-    const n = check.rows;
-    const d = check.in_dim;
-
-    const input = try allocator.alloc(f32, n * d);
-    defer allocator.free(input);
-    for (input, 0..) |*value, i| {
-        value.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 5) % 19)) - 9)) / 48.0;
-    }
-
-    const weight = try allocator.alloc(f32, d);
-    defer allocator.free(weight);
-    for (weight, 0..) |*value, i| {
-        value.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 7 + 3) % 23)) - 11)) / 16.0;
-    }
-
-    const expected = try allocator.alloc(f32, n * d);
-    defer allocator.free(expected);
-    try referenceRmsNorm(allocator, input, weight, n, d, check.eps, expected);
-
-    const actual = try allocator.alloc(f32, n * d);
-    defer allocator.free(actual);
-    @memset(actual, 0);
-
-    const kernel_name_z = try allocator.dupeSentinel(u8, check.kernel_name, 0);
-    defer allocator.free(kernel_name_z);
-    var elapsed_nanos: u64 = 0;
-    const rc = antfly_metal_run_generated_microkernel_check(
-        check.source.ptr,
-        check.source.len,
-        kernel_name_z.ptr,
-        input.ptr,
-        input.len,
-        weight.ptr,
-        weight.len,
-        actual.ptr,
-        actual.len,
-        @intCast(n),
-        @intCast(d),
-        check.eps,
-        check.threads_per_threadgroup,
-        check.warmup_iters,
-        check.measure_iters,
-        &elapsed_nanos,
-    );
-    if (rc != 0) {
-        std.debug.print("generated Metal microkernel {s} failed rc={d}\n", .{ check.name, rc });
-        return error.GeneratedMetalKernelFailed;
-    }
-
-    var max_error: f32 = 0.0;
-    for (actual, expected, 0..) |got, want, index| {
-        if (!std.math.isFinite(got)) {
-            std.debug.print("generated Metal microkernel {s} nonfinite at {d}: got={d} want={d}\n", .{ check.name, index, got, want });
-            return error.GeneratedMetalKernelMismatch;
-        }
-        const diff = @abs(got - want);
-        max_error = @max(max_error, diff);
-        if (diff > check.tolerance) {
-            std.debug.print("generated Metal microkernel {s} mismatch at {d}: got={d} want={d} diff={d}\n", .{ check.name, index, got, want, diff });
-            return error.GeneratedMetalKernelMismatch;
-        }
-    }
-    return .{ .max_error = max_error, .measure_iters = check.measure_iters, .elapsed_nanos = elapsed_nanos };
-}
-
 // ---- Attention (paged decode) conformance --------------------------------
-// Like the microkernel checks, attention checks live in their own array + pass
-// so the matmul machinery is untouched. This isolated float compare is a fast
+// Attention checks live in their own array + pass so the matmul machinery is
+// untouched. This isolated float compare is a fast
 // pre-check for compile/dispatch/gross-logic errors ONLY — softmax is too
 // summation-sensitive for a tight isolated gate, so the real acceptance gate is
 // bit-identical *model tokens* (scripts/gemma4/compare_metal_gemma4_e4b_qat.sh with the
@@ -1008,7 +829,7 @@ const compatibility_decode_check_source = blk: {
     @setEvalBranchQuota(50_000_000);
     var buffer: [1 << 17]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&buffer);
-    const rendered = @import("graph/quant_kernel_metal_renderer.zig").renderCompatibilityAttention(fixed.allocator(), "antfly_compat_decode_1x_check", .decode_1x) catch @compileError("compatibility decode source");
+    const rendered = @import("antfly_tile").quant_metal_renderer.renderCompatibilityAttention(fixed.allocator(), "antfly_compat_decode_1x_check", .decode_1x) catch @compileError("compatibility decode source");
     const bytes: [rendered.len]u8 = rendered[0..rendered.len].*;
     break :blk "#include <metal_stdlib>\nusing namespace metal;\n" ++ bytes;
 };
@@ -1840,11 +1661,18 @@ fn runSplitGqaPolicyProbeChecks() !void {
                         &split_count,
                         &scratch_bytes,
                     );
-                    const qualified_min_kv: usize = if (q_len == 2) 512 else 32;
+                    // 16-query-head groups split only from 1024 keys (above
+                    // the 512 q_len=2 floor) since 5f317c7138; shorter
+                    // windows go to the shared decode attention.
+                    const qualified_min_kv: usize = 1024;
                     if (kv_tokens < qualified_min_kv) {
                         if (rc != 0 or resolved != @backingInt(SplitGqaVariant.auto) or
                             split_count != 0 or scratch_bytes != 0)
                         {
+                            std.debug.print(
+                                "split GQA A4B policy unsupported mismatch variant={s} q={d} kv={d} hd={d} kv_heads={d} rc={d} resolved={d} splits={d} scratch={d}\n",
+                                .{ @tagName(requested), q_len, kv_tokens, shape.head_dim, shape.num_kv_heads, rc, resolved, split_count, scratch_bytes },
+                            );
                             return error.GeneratedMetalKernelMismatch;
                         }
                     } else {
@@ -2583,61 +2411,6 @@ test "quant kernel metal runtime checks cover generated Metal artifacts" {
     }
 }
 
-test "quant kernel metal runtime microkernel checks cover generated microkernel artifacts" {
-    // The matmul array stays microkernel-free; microkernel checks are their own
-    // set (one per shape) and never leak into `metal_runtime_checks`.
-    for (metal_runtime_checks) |check| {
-        try std.testing.expectEqual(quant_kernel_compiler.OpKind.small_batch_matmul, check.op_kind);
-    }
-    try std.testing.expect(microkernel_runtime_checks.len > 0);
-    try std.testing.expectEqual(
-        quant_kernel_compiler.first_generated_microkernel_artifacts.len * rms_norm_shapes.len,
-        microkernel_runtime_checks.len,
-    );
-    for (quant_kernel_compiler.first_generated_microkernel_artifacts) |artifact| {
-        if (artifact.backend != .metal) continue;
-        var match_count: usize = 0;
-        for (microkernel_runtime_checks) |check| {
-            if (!std.mem.eql(u8, artifact.kernel_id, check.kernel_name)) continue;
-            match_count += 1;
-            try std.testing.expectEqual(quant_kernel_compiler.OpKind.microkernel, check.op_kind);
-            // rows=n, in_dim=out_dim=d so input/output are both n*d and weight is d.
-            try std.testing.expectEqual(check.in_dim, check.out_dim);
-            try std.testing.expect(check.threads_per_threadgroup >= 2);
-            try std.testing.expectEqual(@as(u32, 1), check.cols_per_threadgroup);
-            try std.testing.expect(check.eps > 0.0);
-            try std.testing.expectEqualStrings(
-                quant_kernel_compiler.generatedSourceForArtifact(artifact) orelse return error.MissingGeneratedSource,
-                check.source,
-            );
-        }
-        try std.testing.expectEqual(rms_norm_shapes.len, match_count);
-    }
-}
-
-test "quant kernel metal runtime RMSNorm CPU oracle matches activations.rmsNorm" {
-    const allocator = std.testing.allocator;
-    const n: usize = 2;
-    const d: usize = 8;
-    var input = [_]f32{ 0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8, 1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3 };
-    const weight = [_]f32{ 1.0, 0.5, 2.0, 1.5, 0.25, 1.25, 0.75, 1.75 };
-    const eps: f32 = 1e-6;
-
-    var out = @as([(n * d)]f32, @splat(0));
-    try referenceRmsNorm(allocator, &input, &weight, n, d, eps, &out);
-
-    // Independent scalar reference: out[r,i] = in[r,i] * rsqrt(mean(in^2)+eps) * w[i].
-    for (0..n) |r| {
-        var sum_sq: f32 = 0;
-        for (0..d) |i| sum_sq += input[r * d + i] * input[r * d + i];
-        const inv = 1.0 / @sqrt(sum_sq / @as(f32, @floatFromInt(d)) + eps);
-        for (0..d) |i| {
-            const want = input[r * d + i] * inv * weight[i];
-            try std.testing.expectApproxEqAbs(want, out[r * d + i], 1e-6);
-        }
-    }
-}
-
 test "quant kernel metal runtime attention checks cover generated decode attention artifacts" {
     try std.testing.expect(attention_runtime_checks.len > 0);
     const decode_artifacts = comptime blk: {
@@ -3045,6 +2818,70 @@ test "quant kernel metal runtime enables qualified opt-in production routes" {
     try std.testing.expect(qualified_count > 0);
 }
 
+/// Compiles every generated Metal artifact and every production schedule's
+/// descriptor render with the offline toolchain (`xcrun metal`), from sources
+/// rendered in memory. No device is needed.
+fn offlineCompileArtifacts(allocator: std.mem.Allocator, io: std.Io) !void {
+    const cwd = std.Io.Dir.cwd();
+    const temp_dir = try std.fmt.allocPrint(allocator, "/tmp/antfly-metal-offline-compile-{d}", .{std.posix.system.getpid()});
+    defer allocator.free(temp_dir);
+    const module_cache_arg = try std.fmt.allocPrint(allocator, "-fmodules-cache-path={s}", .{temp_dir});
+    defer allocator.free(module_cache_arg);
+    cwd.deleteTree(io, temp_dir) catch {};
+    try cwd.createDirPath(io, temp_dir);
+    defer cwd.deleteTree(io, temp_dir) catch {};
+
+    var artifacts: usize = 0;
+    for (quant_kernel_compiler.first_generated_artifacts) |artifact| {
+        if (artifact.backend != .metal) continue;
+        const source = try quant_kernel_compiler.renderArtifactSource(allocator, artifact);
+        defer allocator.free(source);
+        try offlineCompile(allocator, io, temp_dir, module_cache_arg, artifact.kernel_id, source);
+        artifacts += 1;
+    }
+    var schedules: usize = 0;
+    for (quant_kernel_compiler.metal_production_schedules) |entry| {
+        const decoder = quant_kernel_metal_renderer.decoderFor(entry.format) orelse return error.MissingV2Decoder;
+        const suffix = switch (entry.epilogue) {
+            .none => "",
+            .bias => "_bias",
+            .bias_gelu => "_bias_gelu",
+            .relu => "_relu",
+            else => return error.UnsupportedV2Epilogue,
+        };
+        const kernel_id = try std.fmt.allocPrint(allocator, "antfly_{s}_small_batch{s}_msl_v2", .{ @tagName(entry.format), suffix });
+        defer allocator.free(kernel_id);
+        const body = try quant_kernel_metal_renderer.renderKernel(allocator, kernel_id, decoder, entry.schedule, entry.epilogue);
+        defer allocator.free(body);
+        const full = try std.fmt.allocPrint(allocator, "#include <metal_stdlib>\nusing namespace metal;\n{s}", .{body});
+        defer allocator.free(full);
+        try offlineCompile(allocator, io, temp_dir, module_cache_arg, kernel_id, full);
+        schedules += 1;
+    }
+    std.debug.print("Metal offline compile: {d} artifacts + {d} schedule renders\n", .{ artifacts, schedules });
+}
+
+fn offlineCompile(allocator: std.mem.Allocator, io: std.Io, temp_dir: []const u8, module_cache_arg: []const u8, kernel_id: []const u8, source: []const u8) !void {
+    const src_path = try std.fmt.allocPrint(allocator, "{s}/{s}.metal", .{ temp_dir, kernel_id });
+    defer allocator.free(src_path);
+    const air_path = try std.fmt.allocPrint(allocator, "{s}/{s}.air", .{ temp_dir, kernel_id });
+    defer allocator.free(air_path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = src_path, .data = source });
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "xcrun", "--toolchain", "Metal", "metal", module_cache_arg, "-c", src_path, "-o", air_path },
+        .stdin = .ignore,
+        .stdout = .inherit,
+        .stderr = .inherit,
+    });
+    switch (try child.wait(io)) {
+        .exited => |code| if (code != 0) {
+            std.debug.print("Metal offline compile failed: {s}\n", .{kernel_id});
+            return error.MetalOfflineCompileFailed;
+        },
+        else => return error.MetalOfflineCompileFailed,
+    }
+}
+
 const Config = struct {
     evidence_out_path: ?[]const u8 = null,
     check_evidence_path: ?[]const u8 = null,
@@ -3063,6 +2900,7 @@ const Config = struct {
     runtime_route_all: bool = false,
     production_regression_check: bool = false,
     split_gqa_only: bool = false,
+    offline_compile: bool = false,
     v2_conformance: bool = false,
     sweep: bool = false,
     sweep_route: ?[]const u8 = null,
@@ -3207,6 +3045,11 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
+    if (cfg.offline_compile) {
+        try offlineCompileArtifacts(allocator, init.io);
+        return;
+    }
+
     if (antfly_metal_device_available() == 0) return error.MetalDeviceUnavailable;
 
     if (cfg.split_gqa_only) {
@@ -3284,26 +3127,9 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    // Microkernel (non-matmul) conformance runs in the plain correctness mode
-    // only — it is a distinct concern from the matmul route/evidence/production
-    // machinery, so it is skipped whenever a matmul route/promotion/evidence
-    // selection is active (those flags never target a microkernel).
-    if (cfg.evidence_out_path == null and !cfg.runtime_route_all and !cfg.production_regression_check and selected_kernel == null) {
-        for (microkernel_runtime_checks) |check| {
-            var micro_check = check;
-            if (cfg.measure_iters) |measure_iters| micro_check.measure_iters = measure_iters;
-            const result = try runMicrokernelCheck(allocator, micro_check);
-            const avg_us = @as(f64, @floatFromInt(result.elapsed_nanos)) / @as(f64, @floatFromInt(result.measure_iters)) / 1000.0;
-            std.debug.print(
-                "quant-kernel-metal-runtime-check {s} ok max_abs_error={d:.7} measure_iters={d} generated_avg_us={d:.3} op_kind=microkernel\n",
-                .{ micro_check.name, result.max_error, result.measure_iters, avg_us },
-            );
-        }
-    }
-
-    // Attention (non-matmul) conformance — same isolation as the microkernel
-    // pass. This is the fast compile/dispatch/gross-logic pre-check only; the
-    // real gate is bit-identical model tokens with the generated route enabled.
+    // Attention (non-matmul) conformance, isolated from the matmul passes. This
+    // is the fast compile/dispatch/gross-logic pre-check only; the real gate is
+    // bit-identical model tokens with the generated route enabled.
     if (cfg.evidence_out_path == null and !cfg.runtime_route_all and !cfg.production_regression_check and selected_kernel == null) {
         for (attention_runtime_checks) |check| {
             var attn_check = check;
@@ -3469,6 +3295,9 @@ fn parseArgs(args: []const [:0]const u8) !Config {
         } else if (std.mem.eql(u8, arg, "--split-gqa-only")) {
             if (cfg.split_gqa_only) return error.DuplicateSplitGqaOnly;
             cfg.split_gqa_only = true;
+        } else if (std.mem.eql(u8, arg, "--offline-compile")) {
+            if (cfg.offline_compile) return error.DuplicateOfflineCompile;
+            cfg.offline_compile = true;
         } else if (std.mem.eql(u8, arg, "--v2-conformance")) {
             if (cfg.v2_conformance) return error.DuplicateV2Conformance;
             cfg.v2_conformance = true;

@@ -191,10 +191,12 @@ fn populateLayoutLMv3Weights(allocator: std.mem.Allocator, store: *WeightStore, 
 // ── The test ──────────────────────────────────────────────────────────
 
 test "LayoutLMv3 integration: loss decreases over training steps" {
+    try built_architectures.skipUnless(.layoutlmv3);
     try trainFixture(false);
 }
 
 test "QAT LayoutLMv3 native graph LoRA updates" {
+    try built_architectures.skipUnless(.layoutlmv3);
     try trainFixture(true);
 }
 
@@ -346,3 +348,5 @@ fn trainFixture(simulate: bool) !void {
         return error.LoraWeightsNotUpdated;
     }
 }
+
+const built_architectures = @import("../../architectures/built.zig");

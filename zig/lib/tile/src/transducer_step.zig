@@ -96,7 +96,60 @@ pub const State = struct {
     pub const emitted = 4;
     /// Joint rows decided, the step loop's step count.
     pub const steps = 5;
+    /// What `checkpointRows` does after a biased advance: `Checkpoint.save`,
+    /// `Checkpoint.restore` or 0.
+    pub const checkpoint = 6;
+    /// 1 while a dictionary edit waits for its phrase to complete.
+    pub const pending = 7;
     pub const len = 8;
+};
+
+/// `State.checkpoint` values.
+pub const Checkpoint = struct {
+    pub const save = 1;
+    pub const restore = 2;
+};
+
+/// Dictionary biasing (`biasedAdvance`): a phrase table of token sequences
+/// the walk may prefer over the plain argmax. A changed token is tentative:
+/// the walk saves its decode state and match set (and `checkpointRows` the
+/// prediction network's rows), and the phrase must complete within
+/// `max_span_frames` frames and `max_speculative_tokens` tokens. If it does
+/// not, the walk restores the saved state and takes the plain token.
+/// Rejected steps past `max_rejected_steps` stop the biasing for the window.
+///
+/// The phrase table holds `stride` floats per phrase: its length (2 to
+/// `max_tokens`), then its tokens. A window's block holds the `Dictionary`
+/// header, then the live match set and the saved one, each two floats per
+/// table slot (active flag, debt): a match waiting for token `t` of phrase
+/// `q` is slot `q * stride + 1 + t`. Matches run in order of tokens matched
+/// (most first), then phrase.
+pub const Dictionary = struct {
+    pub const max_phrases = 1024;
+    pub const max_tokens = 32;
+    pub const stride = 1 + max_tokens;
+    pub const continuation_allowance: f32 = 8;
+    pub const blank_allowance: f32 = 2;
+    pub const phrase_allowance: f32 = 14;
+    pub const max_span_frames = 18;
+    pub const max_speculative_tokens = 32;
+    pub const max_rejected_steps = 12;
+
+    /// Header fields of a window's block.
+    pub const phrases = 0;
+    pub const rejected = 1;
+    pub const saved_frame = 2;
+    pub const saved_symbols = 3;
+    pub const saved_count = 4;
+    pub const saved_plain = 5;
+    pub const saved_duration = 6;
+    pub const saved_step = 7;
+    pub const header = 8;
+
+    /// Floats of a window's block for `phrase_capacity` phrases.
+    pub fn blockLen(phrase_capacity: usize) usize {
+        return header + 4 * phrase_capacity * stride;
+    }
 };
 
 /// Each logged label: id, frame, duration, unused.
@@ -119,6 +172,13 @@ pub const AdvanceParams = extern struct {
 
 pub const StepParams = extern struct { width: u32, input_width: u32, projected_input: u32, batch: u32 };
 
+/// The greedy walk's parameters and the phrase capacity of each window's
+/// table and block.
+pub const BiasedAdvanceParams = extern struct { advance: AdvanceParams, phrase_capacity: u32 };
+
+/// `checkpointRows`: `rows` hidden then cell floats per sequence.
+pub const CheckpointParams = extern struct { width: u32, batch: u32 };
+
 /// Sequences one program decodes at most.
 pub const max_batch = 8;
 
@@ -132,6 +192,12 @@ pub const joint_kernel_f16 = "antfly_transducer_joint_input_f16w";
 pub const advance_kernel_f16 = "antfly_transducer_greedy_advance_f16t";
 pub const step_kernel_f16 = "antfly_lstm_step_masked_f16w";
 pub const head_kernel_f16 = "antfly_transducer_joint_head_f16w";
+
+/// The greedy walk with dictionary biasing, over an F32 or F16 label
+/// table, and the prediction network's checkpoint copy.
+pub const biased_kernel = "antfly_transducer_biased_advance_f32";
+pub const biased_kernel_f16 = "antfly_transducer_biased_advance_f16t";
+pub const checkpoint_kernel = "antfly_transducer_checkpoint_rows_f32";
 
 /// `HeadParams` is `{ rows, width, outputs }`: `logits[r, o] = bias[o] +
 /// weight[o] . joint[r]` for `rows` joint rows.
@@ -298,6 +364,239 @@ pub fn lstmStep(comptime W: type, input: []const f32, input_weight: []const W, s
     }
 }
 
+/// Whether the match at slot `a` with candidate `ca` goes before the one at
+/// `b` with `cb`: the larger candidate, then a match of the plain token,
+/// then the earlier match (more tokens matched, then the lower phrase). A
+/// step loop scanning the matches in order and keeping a candidate over the
+/// best so far (or equal to it for the plain token) picks the same token.
+pub fn dictionaryBefore(phrases: []const f32, plain: u32, ca: f32, a: u32, cb: f32, b: u32) bool {
+    if (ca != cb) return ca > cb;
+    const plain_a = @as(u32, @intFromFloat(phrases[a])) == plain;
+    const plain_b = @as(u32, @intFromFloat(phrases[b])) == plain;
+    if (plain_a != plain_b) return plain_a;
+    const ta = a % Dictionary.stride;
+    const tb = b % Dictionary.stride;
+    if (ta != tb) return ta > tb;
+    return a < b;
+}
+
+/// The token the dictionary picks for one joint row whose argmax is
+/// `plain`: an active match's next token when the phrase's remaining budget
+/// covers its logit shortfall, else `plain`. Only an active prefix may
+/// challenge blank, with a stricter margin than another winner.
+pub fn dictionaryChoose(phrases: []const f32, live: []const f32, count: u32, row: []const f32, plain: u32, blank: u32) u32 {
+    const D = Dictionary;
+    const limit = if (plain == blank) D.blank_allowance else D.continuation_allowance;
+    const best = row[plain];
+    var pick: ?u32 = null;
+    var score: f32 = 0;
+    for (0..count) |q| {
+        const base = q * D.stride;
+        const len: usize = @intFromFloat(phrases[base]);
+        for (1..len) |t| {
+            const s: u32 = @intCast(base + 1 + t);
+            if (live[2 * s] == 0) continue;
+            const id: u32 = @intFromFloat(phrases[s]);
+            const budget = @min(D.phrase_allowance - live[2 * s + 1], limit);
+            const candidate = budget - (best - row[id]);
+            if (!(candidate > 0)) continue;
+            if (pick == null or dictionaryBefore(phrases, plain, candidate, s, score, pick.?)) {
+                pick = s;
+                score = candidate;
+            }
+        }
+    }
+    return if (pick) |s| @intFromFloat(phrases[s]) else plain;
+}
+
+/// Advance every match by `id` with `debt` (its logit shortfall): a match
+/// whose next token is `id` and whose debt stays within the phrase
+/// allowance moves on, or completes its phrase; the rest drop. With
+/// `allow_start`, phrases starting with `id` begin. Whether one completed.
+pub fn dictionaryAdvance(phrases: []const f32, live: []f32, count: u32, id: u32, debt: f32, allow_start: bool) bool {
+    const D = Dictionary;
+    var complete = false;
+    for (0..count) |q| {
+        const base = q * D.stride;
+        const len: usize = @intFromFloat(phrases[base]);
+        // From the last token down, so each match moves into a slot already
+        // read.
+        var t = len;
+        while (t > 1) {
+            t -= 1;
+            const s = base + 1 + t;
+            if (live[2 * s] == 0) continue;
+            live[2 * s] = 0;
+            const sum = live[2 * s + 1] + debt;
+            if (@as(u32, @intFromFloat(phrases[s])) != id or sum > D.phrase_allowance) continue;
+            if (t + 1 == len) {
+                complete = true;
+            } else {
+                live[2 * s + 2] = 1;
+                live[2 * s + 3] = sum;
+            }
+        }
+        if (allow_start and len > 1 and @as(u32, @intFromFloat(phrases[base + 1])) == id) {
+            live[2 * (base + 2)] = 1;
+            live[2 * (base + 2) + 1] = debt;
+        }
+    }
+    return complete;
+}
+
+fn dictionaryAny(live: []const f32, count: u32) bool {
+    for (0..count * Dictionary.stride) |s| if (live[2 * s] != 0) return true;
+    return false;
+}
+
+fn dictionaryCopy(to: []f32, from: []const f32, count: u32) void {
+    @memcpy(to[0 .. 2 * count * Dictionary.stride], from[0 .. 2 * count * Dictionary.stride]);
+}
+
+fn dictionaryClear(live: []f32, count: u32) void {
+    for (0..count * Dictionary.stride) |s| live[2 * s] = 0;
+}
+
+/// The greedy walk with dictionary biasing (`Dictionary`) for one sequence:
+/// `greedyAdvance` where the window's table is empty, else the step loop's
+/// dictionary rules, rule for rule. A changed token saves the decode state
+/// and the match set and asks `checkpointRows` to save the prediction
+/// network's rows (`State.checkpoint`); a phrase that cannot complete in
+/// time rewinds in the same iteration: the saved state comes back,
+/// `checkpointRows` restores the rows, and the plain token is taken. Either
+/// ends the walk for the iteration, as an emitted label does.
+pub fn biasedAdvance(comptime T: type, logits: []const f32, table: []const T, state: []f32, log: []f32, input: []f32, phrases: []const f32, block: []f32, bp: BiasedAdvanceParams) void {
+    const D = Dictionary;
+    const p = bp.advance;
+    const live = block[D.header..];
+    const saved = block[D.header + 2 * bp.phrase_capacity * D.stride ..];
+    var frame: u32 = @intFromFloat(state[State.frame]);
+    var symbols: u32 = @intFromFloat(state[State.symbols]);
+    const frames: u32 = @intFromFloat(state[State.frames]);
+    var count: u32 = @intFromFloat(state[State.count]);
+    var steps: u32 = @intFromFloat(state[State.steps]);
+    var pending = state[State.pending] != 0;
+    const phrase_count: u32 = @intFromFloat(block[D.phrases]);
+    var rejected: u32 = @intFromFloat(block[D.rejected]);
+    var action: u32 = 0;
+    var emitted: ?u32 = null;
+    if (frame < frames or pending) {
+        const start = frame;
+        const end = @min(start + p.window, frames);
+        while (true) {
+            var rewind = false;
+            var id: u32 = undefined;
+            var duration: u32 = undefined;
+            if (pending and frame >= frames) {
+                rewind = true;
+            } else {
+                if (frame >= end) break;
+                steps += 1;
+                const row = logits[(frame - start) * p.outputs ..][0..p.outputs];
+                const plain = firstMaximum(row[0..p.vocab]);
+                id = plain;
+                duration = p.durations[firstMaximum(row[p.vocab..][0..p.duration_count])];
+                if (phrase_count != 0 and rejected < D.max_rejected_steps) {
+                    var complete = false;
+                    id = dictionaryChoose(phrases, live, phrase_count, row, plain, p.blank);
+                    if (id != p.blank) {
+                        if (plain != id and !pending) {
+                            pending = true;
+                            block[D.saved_frame] = @floatFromInt(frame);
+                            block[D.saved_symbols] = @floatFromInt(symbols);
+                            block[D.saved_count] = @floatFromInt(count);
+                            block[D.saved_plain] = @floatFromInt(plain);
+                            block[D.saved_duration] = @floatFromInt(duration);
+                            block[D.saved_step] = @floatFromInt(steps);
+                            dictionaryCopy(saved, live, phrase_count);
+                            action = Checkpoint.save;
+                        }
+                        complete = dictionaryAdvance(phrases, live, phrase_count, id, row[plain] - row[id], !pending);
+                    }
+                    if (pending) {
+                        if (complete) {
+                            pending = false;
+                            dictionaryClear(live, phrase_count);
+                        } else if (!dictionaryAny(live, phrase_count) or
+                            frame - @as(u32, @intFromFloat(block[D.saved_frame])) >= D.max_span_frames or
+                            count - @as(u32, @intFromFloat(block[D.saved_count])) >= D.max_speculative_tokens)
+                        {
+                            rewind = true;
+                        }
+                    }
+                }
+            }
+            if (rewind) {
+                dictionaryCopy(live, saved, phrase_count);
+                rejected += steps - @as(u32, @intFromFloat(block[D.saved_step]));
+                pending = false;
+                count = @intFromFloat(block[D.saved_count]);
+                frame = @intFromFloat(block[D.saved_frame]);
+                symbols = @intFromFloat(block[D.saved_symbols]);
+                id = @intFromFloat(block[D.saved_plain]);
+                duration = @intFromFloat(block[D.saved_duration]);
+                if (id != p.blank and rejected < D.max_rejected_steps) _ = dictionaryAdvance(phrases, live, phrase_count, id, 0, true);
+                // Saved and rewound in one step: the rows are the saved ones.
+                action = if (action == Checkpoint.save) 0 else Checkpoint.restore;
+            }
+            if (id != p.blank) {
+                if (count < p.log_capacity) {
+                    const entry = log[count * log_stride ..][0..log_stride];
+                    entry[0] = @floatFromInt(id);
+                    entry[1] = @floatFromInt(frame);
+                    entry[2] = @floatFromInt(duration);
+                    entry[3] = 0;
+                }
+                count += 1;
+                symbols += 1;
+                emitted = id;
+            } else if (duration == 0) duration = 1;
+            if (duration == 0 and symbols >= p.max_symbols) duration = 1;
+            if (duration > 0) symbols = 0;
+            frame += duration;
+            if (emitted != null or rewind) break;
+        }
+    }
+    state[State.frame] = @floatFromInt(frame);
+    state[State.symbols] = @floatFromInt(symbols);
+    state[State.count] = @floatFromInt(count);
+    state[State.emitted] = if (emitted != null) 1 else 0;
+    state[State.steps] = @floatFromInt(steps);
+    state[State.checkpoint] = @floatFromInt(action);
+    state[State.pending] = if (pending) 1 else 0;
+    block[D.rejected] = @floatFromInt(rejected);
+    if (emitted) |id| for (input[0..p.width], table[id * p.width ..][0..p.width]) |*x, y| {
+        x.* = @floatCast(y);
+    };
+}
+
+pub fn biasedAdvanceBatch(comptime T: type, logits: []const f32, table: []const T, state: []f32, log: []f32, input: []f32, phrases: []const f32, blocks: []f32, bp: BiasedAdvanceParams) void {
+    const p = bp.advance;
+    const capacity: usize = bp.phrase_capacity;
+    for (0..p.batch) |b| biasedAdvance(T, logits[b * p.window * p.outputs ..], table, state[b * State.len ..], log[b * p.log_capacity * log_stride ..], input[b * p.width ..], phrases[b * capacity * Dictionary.stride ..], blocks[b * Dictionary.blockLen(capacity) ..], bp);
+}
+
+/// The prediction network's rows of one layer around a dictionary edit: with
+/// `State.checkpoint` at `Checkpoint.save`, `hidden` and `cell` go to
+/// `saved` (`[2 * width]` per sequence); at `Checkpoint.restore` they come
+/// back; else nothing changes.
+pub fn checkpointRows(hidden: []f32, cell: []f32, saved: []f32, state: []const f32, p: CheckpointParams) void {
+    const w: usize = p.width;
+    for (0..p.batch) |b| {
+        const rows = saved[b * 2 * w ..][0 .. 2 * w];
+        const h = hidden[b * w ..][0..w];
+        const c = cell[b * w ..][0..w];
+        const action = state[b * State.len + State.checkpoint];
+        if (action == Checkpoint.save) {
+            @memcpy(rows[0..w], h);
+            @memcpy(rows[w..], c);
+        } else if (action == Checkpoint.restore) {
+            @memcpy(h, rows[0..w]);
+            @memcpy(c, rows[w..]);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Metal and CUDA lowering.
 
@@ -357,6 +656,8 @@ fn structs() []const u8 {
         \\struct AntflyTransducerAdvanceParams {{ unsigned int window; unsigned int vocab; unsigned int outputs; unsigned int blank; unsigned int max_symbols; unsigned int duration_count; unsigned int width; unsigned int log_capacity; unsigned int batch; unsigned int durations[{d}]; }};
         \\struct AntflyLstmStepParams {{ unsigned int width; unsigned int input_width; unsigned int projected_input; unsigned int batch; }};
         \\struct AntflyTransducerHeadParams {{ unsigned int rows; unsigned int width; unsigned int outputs; }};
+        \\struct AntflyTransducerBiasedAdvanceParams {{ AntflyTransducerAdvanceParams advance; unsigned int phrase_capacity; }};
+        \\struct AntflyTransducerCheckpointParams {{ unsigned int width; unsigned int batch; }};
         \\
     , .{max_durations});
 }
@@ -656,6 +957,320 @@ fn advanceSource(comptime lang: Lang, comptime half_table: bool) []const u8 {
     , .{ D.shared_float, n, D.shared_uint, D.uint_t, State.frame, State.symbols, State.frames, State.count, State.steps, D.in, log_stride, State.emitted, if (half_table) D.half_to_float else "" });
 }
 
+/// `text` with each `pairs[i][0]` replaced by `pairs[i][1]`.
+fn substitute(comptime text: []const u8, comptime pairs: anytype) []const u8 {
+    comptime {
+        var out: []const u8 = text;
+        for (pairs) |pair| {
+            var next: []const u8 = "";
+            var rest: []const u8 = out;
+            while (std.mem.indexOf(u8, rest, pair[0])) |at| {
+                next = next ++ rest[0..at] ++ pair[1];
+                rest = rest[at + pair[0].len ..];
+            }
+            out = next ++ rest;
+        }
+        return out;
+    }
+}
+
+/// Substitutions of the dictionary programs' templates.
+fn dictionaryTokens(comptime lang: Lang) [12][2][]const u8 {
+    const D = Dialect(lang);
+    return .{
+        .{ "$INLINE", D.inline_fn },
+        .{ "$UINT", D.uint_t },
+        .{ "$IN", D.in },
+        .{ "$OUT", D.out },
+        .{ "$SFLOAT", D.shared_float_ptr },
+        .{ "$SUINT", D.shared_uint_ptr },
+        .{ "$BARRIER", D.barrier },
+        .{ "$THREADS", fmt("{d}", .{advance_threads}) },
+        .{ "$HALF_THREADS", fmt("{d}", .{advance_threads / 2}) },
+        .{ "$STRIDE", fmt("{d}", .{Dictionary.stride}) },
+        .{ "$FMIN", if (lang == .metal) "fmin" else "fminf" },
+        .{ "$ALLOWANCE", "14.0f" },
+    };
+}
+
+/// Helpers of the biased walk: each thread owns phrases `tid, tid +
+/// threads, ...` and their match slots; picks and flags reduce across the
+/// workgroup. Emitted once, with the F32 program.
+fn dictionaryHelpers(comptime lang: Lang) []const u8 {
+    return substitute(
+        \\$INLINE bool antfly_dictionary_before($IN phrases, $UINT plain, float ca, $UINT a, float cb, $UINT b) {
+        \\    if (ca != cb) return ca > cb;
+        \\    const bool plain_a = ($UINT)phrases[a] == plain, plain_b = ($UINT)phrases[b] == plain;
+        \\    if (plain_a != plain_b) return plain_a;
+        \\    const $UINT ta = a % $STRIDEu, tb = b % $STRIDEu;
+        \\    if (ta != tb) return ta > tb;
+        \\    return a < b;
+        \\}
+        \\$INLINE $UINT antfly_dictionary_choose($IN phrases, $IN live, $UINT count, $IN row, $UINT plain, $UINT blank, $SFLOAT *vals, $SUINT *ids, $UINT tid) {
+        \\    const float limit = plain == blank ? 2.0f : 8.0f;
+        \\    const float best = row[plain];
+        \\    float score = 0.0f;
+        \\    $UINT pick = 0xffffffffu;
+        \\    for ($UINT q = tid; q < count; q += $THREADSu) {
+        \\        const $UINT base = q * $STRIDEu, len = ($UINT)phrases[base];
+        \\        for ($UINT t = 1u; t < len; ++t) {
+        \\            const $UINT s = base + 1u + t;
+        \\            if (live[2u * s] == 0.0f) continue;
+        \\            const $UINT id = ($UINT)phrases[s];
+        \\            const float budget = $FMIN($ALLOWANCE - live[2u * s + 1u], limit);
+        \\            const float candidate = budget - (best - row[id]);
+        \\            if (!(candidate > 0.0f)) continue;
+        \\            if (pick == 0xffffffffu || antfly_dictionary_before(phrases, plain, candidate, s, score, pick)) { pick = s; score = candidate; }
+        \\        }
+        \\    }
+        \\    vals[tid] = score;
+        \\    ids[tid] = pick;
+        \\    $BARRIER
+        \\    for ($UINT stride = $HALF_THREADSu; stride != 0u; stride >>= 1u) {
+        \\        if (tid < stride) {
+        \\            const $UINT other = ids[tid + stride];
+        \\            if (other != 0xffffffffu && (ids[tid] == 0xffffffffu || antfly_dictionary_before(phrases, plain, vals[tid + stride], other, vals[tid], ids[tid]))) {
+        \\                vals[tid] = vals[tid + stride];
+        \\                ids[tid] = other;
+        \\            }
+        \\        }
+        \\        $BARRIER
+        \\    }
+        \\    const $UINT found = ids[0];
+        \\    $BARRIER
+        \\    return found == 0xffffffffu ? plain : ($UINT)phrases[found];
+        \\}
+        \\$INLINE $UINT antfly_dictionary_or($UINT value, $SUINT *ids, $UINT tid) {
+        \\    ids[tid] = value;
+        \\    $BARRIER
+        \\    for ($UINT stride = $HALF_THREADSu; stride != 0u; stride >>= 1u) {
+        \\        if (tid < stride) ids[tid] |= ids[tid + stride];
+        \\        $BARRIER
+        \\    }
+        \\    const $UINT result = ids[0];
+        \\    $BARRIER
+        \\    return result;
+        \\}
+        \\$INLINE $UINT antfly_dictionary_advance($IN phrases, $OUT live, $UINT count, $UINT id, float debt, bool allow_start, $SUINT *ids, $UINT tid) {
+        \\    $UINT complete = 0u;
+        \\    for ($UINT q = tid; q < count; q += $THREADSu) {
+        \\        const $UINT base = q * $STRIDEu, len = ($UINT)phrases[base];
+        \\        for ($UINT t = len; t > 1u;) {
+        \\            --t;
+        \\            const $UINT s = base + 1u + t;
+        \\            if (live[2u * s] == 0.0f) continue;
+        \\            live[2u * s] = 0.0f;
+        \\            const float sum = live[2u * s + 1u] + debt;
+        \\            if (($UINT)phrases[s] != id || sum > $ALLOWANCE) continue;
+        \\            if (t + 1u == len) {
+        \\                complete = 1u;
+        \\            } else {
+        \\                live[2u * s + 2u] = 1.0f;
+        \\                live[2u * s + 3u] = sum;
+        \\            }
+        \\        }
+        \\        if (allow_start && len > 1u && ($UINT)phrases[base + 1u] == id) {
+        \\            live[2u * (base + 2u)] = 1.0f;
+        \\            live[2u * (base + 2u) + 1u] = debt;
+        \\        }
+        \\    }
+        \\    return antfly_dictionary_or(complete, ids, tid);
+        \\}
+        \\$INLINE $UINT antfly_dictionary_any($IN live, $UINT count, $SUINT *ids, $UINT tid) {
+        \\    $UINT active = 0u;
+        \\    for ($UINT q = tid; q < count; q += $THREADSu)
+        \\        for ($UINT k = 0u; k < $STRIDEu; ++k) if (live[2u * (q * $STRIDEu + k)] != 0.0f) active = 1u;
+        \\    return antfly_dictionary_or(active, ids, tid);
+        \\}
+        \\$INLINE void antfly_dictionary_copy($OUT to, $IN from, $UINT count, $UINT tid) {
+        \\    for ($UINT q = tid; q < count; q += $THREADSu)
+        \\        for ($UINT k = 0u; k < 2u * $STRIDEu; ++k) to[2u * q * $STRIDEu + k] = from[2u * q * $STRIDEu + k];
+        \\}
+        \\$INLINE void antfly_dictionary_clear($OUT live, $UINT count, $UINT tid) {
+        \\    for ($UINT q = tid; q < count; q += $THREADSu)
+        \\        for ($UINT k = 0u; k < $STRIDEu; ++k) live[2u * (q * $STRIDEu + k)] = 0.0f;
+        \\}
+        \\
+    , dictionaryTokens(lang));
+}
+
+/// The greedy walk with dictionary biasing (`biasedAdvance`).
+fn biasedSource(comptime lang: Lang, comptime half_table: bool) []const u8 {
+    const D = Dialect(lang);
+    const name = if (half_table) biased_kernel_f16 else biased_kernel;
+    const table_t = if (half_table) D.in_half else D.in;
+    const signature = if (lang == .metal) fmt(
+        \\kernel void {s}({s}logits{s}, {s}table{s}, {s}state{s}, {s}log{s}, {s}input{s}, {s}phrases{s}, {s}block{s}, constant AntflyTransducerBiasedAdvanceParams &bp{s}, uint tid [[thread_position_in_threadgroup]], uint sequence [[threadgroup_position_in_grid]])
+    , .{ name, D.in, bind(lang, 0), table_t, bind(lang, 1), D.out, bind(lang, 2), D.out, bind(lang, 3), D.out, bind(lang, 4), D.in, bind(lang, 5), D.out, bind(lang, 6), bind(lang, 7) }) else fmt(
+        \\extern "C" __global__ void __launch_bounds__({d}) {s}({s}logits, {s}table, {s}state, {s}log, {s}input, {s}phrases, {s}block, const AntflyTransducerBiasedAdvanceParams bp)
+    , .{ advance_threads, name, D.in, table_t, D.out, D.out, D.out, D.in, D.out });
+    const prologue = if (lang == .metal)
+        "    constant AntflyTransducerAdvanceParams &p = bp.advance;\n"
+    else
+        "    const unsigned int tid = threadIdx.x, sequence = blockIdx.x;\n    const AntflyTransducerAdvanceParams &p = bp.advance;\n";
+    const body = substitute(
+        \\    if (sequence >= p.batch) return;
+        \\    logits += sequence * p.window * p.outputs;
+        \\    state += sequence * $STATE_LENu;
+        \\    log += sequence * p.log_capacity * $LOG_STRIDEu;
+        \\    input += sequence * p.width;
+        \\    phrases += sequence * bp.phrase_capacity * $STRIDEu;
+        \\    block += sequence * ($HEADERu + 4u * bp.phrase_capacity * $STRIDEu);
+        \\    $LOCAL live = block + $HEADERu;
+        \\    $LOCAL saved = live + 2u * bp.phrase_capacity * $STRIDEu;
+        \\    $SHARED_FLOAT vals[$THREADS];
+        \\    $SHARED_UINT ids[$THREADS];
+        \\    $UINT frame = ($UINT)state[0];
+        \\    $UINT symbols = ($UINT)state[1];
+        \\    const $UINT frames = ($UINT)state[2];
+        \\    $UINT count = ($UINT)state[3];
+        \\    $UINT steps = ($UINT)state[5];
+        \\    $UINT pending = state[7] != 0.0f ? 1u : 0u;
+        \\    const $UINT phrase_count = ($UINT)block[0];
+        \\    $UINT rejected = ($UINT)block[1];
+        \\    $UINT saved_frame = ($UINT)block[2], saved_symbols = ($UINT)block[3], saved_count = ($UINT)block[4];
+        \\    $UINT saved_plain = ($UINT)block[5], saved_duration = ($UINT)block[6], saved_step = ($UINT)block[7];
+        \\    $UINT action = 0u, emitted = 0u, token = 0u;
+        \\    if (frame < frames || pending != 0u) {
+        \\        const $UINT start = frame;
+        \\        const $UINT end = min(start + p.window, frames);
+        \\        while (true) {
+        \\            $UINT rewind = 0u, id = 0u, duration = 0u;
+        \\            if (pending != 0u && frame >= frames) {
+        \\                rewind = 1u;
+        \\            } else {
+        \\                if (frame >= end) break;
+        \\                steps += 1u;
+        \\                $IN row = logits + (frame - start) * p.outputs;
+        \\                const $UINT plain = antfly_transducer_first_max(row, p.vocab, vals, ids, tid);
+        \\                id = plain;
+        \\                duration = p.durations[antfly_transducer_first_max(row + p.vocab, p.duration_count, vals, ids, tid)];
+        \\                if (phrase_count != 0u && rejected < $MAX_REJECTEDu) {
+        \\                    $UINT complete = 0u;
+        \\                    id = antfly_dictionary_choose(phrases, live, phrase_count, row, plain, p.blank, vals, ids, tid);
+        \\                    if (id != p.blank) {
+        \\                        if (plain != id && pending == 0u) {
+        \\                            pending = 1u;
+        \\                            saved_frame = frame;
+        \\                            saved_symbols = symbols;
+        \\                            saved_count = count;
+        \\                            saved_plain = plain;
+        \\                            saved_duration = duration;
+        \\                            saved_step = steps;
+        \\                            antfly_dictionary_copy(saved, live, phrase_count, tid);
+        \\                            action = $SAVEu;
+        \\                        }
+        \\                        complete = antfly_dictionary_advance(phrases, live, phrase_count, id, row[plain] - row[id], pending == 0u, ids, tid);
+        \\                    }
+        \\                    if (pending != 0u) {
+        \\                        if (complete != 0u) {
+        \\                            pending = 0u;
+        \\                            antfly_dictionary_clear(live, phrase_count, tid);
+        \\                        } else {
+        \\                            const $UINT active = antfly_dictionary_any(live, phrase_count, ids, tid);
+        \\                            if (active == 0u || frame - saved_frame >= $MAX_SPANu || count - saved_count >= $MAX_TOKENSu) rewind = 1u;
+        \\                        }
+        \\                    }
+        \\                }
+        \\            }
+        \\            if (rewind != 0u) {
+        \\                antfly_dictionary_copy(live, saved, phrase_count, tid);
+        \\                rejected += steps - saved_step;
+        \\                pending = 0u;
+        \\                count = saved_count;
+        \\                frame = saved_frame;
+        \\                symbols = saved_symbols;
+        \\                id = saved_plain;
+        \\                duration = saved_duration;
+        \\                if (id != p.blank && rejected < $MAX_REJECTEDu) antfly_dictionary_advance(phrases, live, phrase_count, id, 0.0f, true, ids, tid);
+        \\                action = action == $SAVEu ? 0u : $RESTOREu;
+        \\            }
+        \\            if (id != p.blank) {
+        \\                if (tid == 0u && count < p.log_capacity) {
+        \\                    log[count * $LOG_STRIDEu + 0u] = (float)id;
+        \\                    log[count * $LOG_STRIDEu + 1u] = (float)frame;
+        \\                    log[count * $LOG_STRIDEu + 2u] = (float)duration;
+        \\                    log[count * $LOG_STRIDEu + 3u] = 0.0f;
+        \\                }
+        \\                count += 1u;
+        \\                symbols += 1u;
+        \\                emitted = 1u;
+        \\                token = id;
+        \\            } else if (duration == 0u) duration = 1u;
+        \\            if (duration == 0u && symbols >= p.max_symbols) duration = 1u;
+        \\            if (duration > 0u) symbols = 0u;
+        \\            frame += duration;
+        \\            if (emitted != 0u || rewind != 0u) break;
+        \\        }
+        \\    }
+        \\    $BARRIER
+        \\    if (tid == 0u) {
+        \\        state[0] = (float)frame;
+        \\        state[1] = (float)symbols;
+        \\        state[3] = (float)count;
+        \\        state[4] = (float)emitted;
+        \\        state[5] = (float)steps;
+        \\        state[6] = (float)action;
+        \\        state[7] = (float)pending;
+        \\        block[1] = (float)rejected;
+        \\        block[2] = (float)saved_frame;
+        \\        block[3] = (float)saved_symbols;
+        \\        block[4] = (float)saved_count;
+        \\        block[5] = (float)saved_plain;
+        \\        block[6] = (float)saved_duration;
+        \\        block[7] = (float)saved_step;
+        \\    }
+        \\    if (emitted != 0u) for ($UINT j = tid; j < p.width; j += $THREADSu) input[j] = $WIDEN(table[token * p.width + j]);
+        \\}
+        \\
+    , dictionaryTokens(lang) ++ [_][2][]const u8{
+        .{ "$STATE_LEN", fmt("{d}", .{State.len}) },
+        .{ "$LOCAL", if (lang == .metal) "device float *" else "float *" },
+        .{ "$LOG_STRIDE", fmt("{d}", .{log_stride}) },
+        .{ "$HEADER", fmt("{d}", .{Dictionary.header}) },
+        .{ "$SHARED_FLOAT", D.shared_float },
+        .{ "$SHARED_UINT", D.shared_uint },
+        .{ "$MAX_REJECTED", fmt("{d}", .{Dictionary.max_rejected_steps}) },
+        .{ "$MAX_SPAN", fmt("{d}", .{Dictionary.max_span_frames}) },
+        .{ "$MAX_TOKENS", fmt("{d}", .{Dictionary.max_speculative_tokens}) },
+        .{ "$SAVE", fmt("{d}", .{Checkpoint.save}) },
+        .{ "$RESTORE", fmt("{d}", .{Checkpoint.restore}) },
+        .{ "$WIDEN", if (half_table) D.half_to_float else "" },
+    });
+    return (if (half_table) "" else dictionaryHelpers(lang)) ++ signature ++ " {\n" ++ prologue ++ body;
+}
+
+/// `checkpointRows`: one workgroup per sequence.
+fn checkpointSource(comptime lang: Lang) []const u8 {
+    const D = Dialect(lang);
+    const signature = if (lang == .metal) fmt(
+        \\kernel void {s}({s}hidden{s}, {s}cell{s}, {s}saved{s}, {s}state{s}, constant AntflyTransducerCheckpointParams &p{s}, uint tid [[thread_position_in_threadgroup]], uint sequence [[threadgroup_position_in_grid]])
+    , .{ checkpoint_kernel, D.out, bind(lang, 0), D.out, bind(lang, 1), D.out, bind(lang, 2), D.in, bind(lang, 3), bind(lang, 4) }) else fmt(
+        \\extern "C" __global__ void __launch_bounds__({d}) {s}({s}hidden, {s}cell, {s}saved, {s}state, const AntflyTransducerCheckpointParams p)
+    , .{ advance_threads, checkpoint_kernel, D.out, D.out, D.out, D.in });
+    const prologue = if (lang == .metal) "" else "    const unsigned int tid = threadIdx.x, sequence = blockIdx.x;\n";
+    return signature ++ " {\n" ++ prologue ++ fmt(
+        \\    if (sequence >= p.batch) return;
+        \\    const float action = state[sequence * {1d}u + {2d}u];
+        \\    if (action != {3d}.0f && action != {4d}.0f) return;
+        \\    const {0s} w = p.width;
+        \\    hidden += sequence * w;
+        \\    cell += sequence * w;
+        \\    saved += sequence * 2u * w;
+        \\    for ({0s} j = tid; j < w; j += {5d}u) {{
+        \\        if (action == {3d}.0f) {{
+        \\            saved[j] = hidden[j];
+        \\            saved[w + j] = cell[j];
+        \\        }} else {{
+        \\            hidden[j] = saved[j];
+        \\            cell[j] = saved[w + j];
+        \\        }}
+        \\    }}
+        \\}}
+        \\
+    , .{ D.uint_t, State.len, State.checkpoint, Checkpoint.save, Checkpoint.restore, advance_threads });
+}
+
 pub fn render(comptime lang: Lang) []const u8 {
     comptime {
         @setEvalBranchQuota(400_000);
@@ -672,7 +1287,8 @@ pub fn render(comptime lang: Lang) []const u8 {
         else
             "";
         return prelude ++ structs() ++ stepSource(lang) ++ jointSource(lang) ++ advanceSource(lang, false) ++
-            halfHelpers(lang) ++ stepSourceHalf(lang) ++ jointSourceHalf(lang) ++ advanceSource(lang, true) ++ headSource(lang);
+            halfHelpers(lang) ++ stepSourceHalf(lang) ++ jointSourceHalf(lang) ++ advanceSource(lang, true) ++ headSource(lang) ++
+            biasedSource(lang, false) ++ biasedSource(lang, true) ++ checkpointSource(lang);
     }
 }
 
@@ -701,7 +1317,7 @@ pub fn renderMetalEncoded() []const u8 {
 test "transducer step renders both dialects" {
     const metal = comptime render(.metal);
     const cuda = comptime render(.cuda);
-    inline for (.{ joint_kernel, advance_kernel, step_kernel, joint_kernel_f16, advance_kernel_f16, step_kernel_f16, head_kernel_f16 }) |name| {
+    inline for (.{ joint_kernel, advance_kernel, step_kernel, joint_kernel_f16, advance_kernel_f16, step_kernel_f16, head_kernel_f16, biased_kernel, biased_kernel_f16, checkpoint_kernel }) |name| {
         try std.testing.expect(std.mem.indexOf(u8, metal, "kernel void " ++ name ++ "(") != null);
         try std.testing.expect(std.mem.indexOf(u8, cuda, name ++ "(") != null);
     }
@@ -710,6 +1326,7 @@ test "transducer step renders both dialects" {
     try std.testing.expect(std.mem.indexOf(u8, cuda, "threadgroup") == null);
     try std.testing.expect(std.mem.indexOf(u8, metal, "__shared__") == null);
     try std.testing.expectEqual(@as(usize, 68), @sizeOf(AdvanceParams));
+    try std.testing.expectEqual(@as(usize, 72), @sizeOf(BiasedAdvanceParams));
 }
 
 test "first maximum is the in-order scan with ties and NaN" {
@@ -823,4 +1440,105 @@ test "f16 weights give the f32 lowering's results for values f16 holds exactly" 
     try std.testing.expect(halfShapes(640, 640, 8));
     try std.testing.expect(!halfShapes(640, 640, 9));
     try std.testing.expect(!halfShapes(642, 640, 1));
+}
+
+/// A phrase table and live match set of `entries` (`[length, tokens...]`
+/// each) for the dictionary tests.
+fn testDictionary(comptime entries: []const []const u32) struct { phrases: [entries.len * Dictionary.stride]f32, live: [2 * entries.len * Dictionary.stride]f32 } {
+    var phrases: [entries.len * Dictionary.stride]f32 = @splat(0);
+    for (entries, 0..) |entry, q| {
+        phrases[q * Dictionary.stride] = @floatFromInt(entry.len);
+        for (entry, 0..) |id, t| phrases[q * Dictionary.stride + 1 + t] = @floatFromInt(id);
+    }
+    return .{ .phrases = phrases, .live = @splat(0) };
+}
+
+test "dictionary keeps a partial across blanks and limits total shortfall" {
+    var d = testDictionary(&.{&.{ 1, 2, 3 }});
+    const blank = 4;
+    try std.testing.expect(!dictionaryAdvance(&d.phrases, &d.live, 1, 1, 0, true));
+    try std.testing.expectEqual(@as(u32, blank), dictionaryChoose(&d.phrases, &d.live, 1, &.{ 3, 0, 6.5, 0, 9 }, blank, blank));
+    try std.testing.expectEqual(@as(u32, 2), dictionaryChoose(&d.phrases, &d.live, 1, &.{ 9, 0, 1.5, 0, -1 }, 0, blank));
+    try std.testing.expect(!dictionaryAdvance(&d.phrases, &d.live, 1, 2, 7.5, false));
+    try std.testing.expectEqual(@as(u32, 0), dictionaryChoose(&d.phrases, &d.live, 1, &.{ 9, 0, 0, 2.25, -1 }, 0, blank));
+    try std.testing.expectEqual(@as(u32, 3), dictionaryChoose(&d.phrases, &d.live, 1, &.{ 9, 0, 0, 3, -1 }, 0, blank));
+    try std.testing.expect(dictionaryAdvance(&d.phrases, &d.live, 1, 3, 6, false));
+}
+
+test "dictionary cannot confirm an edit with an unrelated phrase" {
+    var d = testDictionary(&.{ &.{ 1, 2, 3 }, &.{ 2, 4 } });
+    try std.testing.expect(!dictionaryAdvance(&d.phrases, &d.live, 2, 1, 0, true));
+    const alternative = dictionaryChoose(&d.phrases, &d.live, 2, &.{ 9, 0, 8, 0, 0, -1 }, 0, 5);
+    try std.testing.expectEqual(@as(u32, 2), alternative);
+    try std.testing.expect(!dictionaryAdvance(&d.phrases, &d.live, 2, alternative, 1, false));
+    try std.testing.expect(!dictionaryAdvance(&d.phrases, &d.live, 2, 4, 0, false));
+}
+
+test "dictionary does not force a start or displace an equally supported prefix" {
+    var d = testDictionary(&.{ &.{ 1, 2 }, &.{ 1, 3 } });
+    try std.testing.expectEqual(@as(u32, 0), dictionaryChoose(&d.phrases, &d.live, 2, &.{ 9, 8.5, 0, 0, -1 }, 0, 4));
+    try std.testing.expect(!dictionaryAdvance(&d.phrases, &d.live, 2, 1, 0, true));
+    try std.testing.expectEqual(@as(u32, 3), dictionaryChoose(&d.phrases, &d.live, 2, &.{ 0, 0, 8, 9, -1 }, 3, 4));
+}
+
+test "dictionary can complete an active phrase against blank but not start one" {
+    var d = testDictionary(&.{&.{ 1, 2 }});
+    const blank = 3;
+    const logits = &[_]f32{ 0, 8.75, 7.5, 9 };
+    try std.testing.expectEqual(@as(u32, blank), dictionaryChoose(&d.phrases, &d.live, 1, logits, blank, blank));
+    try std.testing.expect(!dictionaryAdvance(&d.phrases, &d.live, 1, 1, 0, true));
+    const continuation = dictionaryChoose(&d.phrases, &d.live, 1, logits, blank, blank);
+    try std.testing.expectEqual(@as(u32, 2), continuation);
+    try std.testing.expect(dictionaryAdvance(&d.phrases, &d.live, 1, continuation, logits[blank] - logits[continuation], false));
+}
+
+test "dictionary ties go to the earlier match: more tokens matched, then the lower phrase" {
+    // Phrase 0 waits for token 2 after two tokens, phrase 1 and 2 for
+    // tokens 3 and 4 after one; all three have the same shortfall.
+    var d = testDictionary(&.{ &.{ 5, 1, 2 }, &.{ 1, 3 }, &.{ 1, 4 } });
+    try std.testing.expect(!dictionaryAdvance(&d.phrases, &d.live, 3, 5, 0, true));
+    try std.testing.expect(!dictionaryAdvance(&d.phrases, &d.live, 3, 1, 0, true));
+    const row = &[_]f32{ 9, 0, 5, 5, 5, 0, -1 };
+    try std.testing.expectEqual(@as(u32, 2), dictionaryChoose(&d.phrases, &d.live, 3, row, 0, 6));
+    // Without phrase 0's match, the lower phrase.
+    d.live[2 * (0 * Dictionary.stride + 1 + 2)] = 0;
+    try std.testing.expectEqual(@as(u32, 3), dictionaryChoose(&d.phrases, &d.live, 3, row, 0, 6));
+}
+
+test "biased advance rewinds an unconfirmed edit and stops after the rejected-step limit" {
+    // Vocabulary 4 (blank 3), durations {0, 1}. Even frames emit a plain 0
+    // just ahead of 1, odd frames are blank. The phrase [0, 1, 2] starts on
+    // a 0, then prefers 1 over the next plain 0; 2 never wins, so each edit
+    // rewinds and the plain token is taken.
+    const v = 4;
+    const outputs = v + 2;
+    var p = AdvanceParams{ .window = 1, .vocab = v, .outputs = outputs, .blank = 3, .max_symbols = 4, .duration_count = 2, .width = 1, .log_capacity = 64, .batch = 1, .durations = @splat(0) };
+    p.durations[1] = 1;
+    const bp = BiasedAdvanceParams{ .advance = p, .phrase_capacity = 1 };
+    var d = testDictionary(&.{&.{ 0, 1, 2 }});
+    var block: [Dictionary.blockLen(1)]f32 = @splat(0);
+    block[Dictionary.phrases] = 1;
+    const emit = [_]f32{ 5, 4.5, -9, 0, 0, 9 };
+    const quiet = [_]f32{ 0, 0, -9, 9, 0, 9 };
+    const table = [_]f32{ 10, 11, 12, 13 };
+    var state: [State.len]f32 = @splat(0);
+    state[State.frames] = 40;
+    var log: [64 * log_stride]f32 = @splat(0);
+    var input = [_]f32{0};
+    // Frame 0 emits 0 and starts the phrase.
+    biasedAdvance(f32, &emit, &table, &state, &log, &input, &d.phrases, &block, bp);
+    try std.testing.expectEqual(@as(f32, 0), state[State.pending]);
+    try std.testing.expectEqual(@as(f32, 0), log[0]);
+    var rewinds: usize = 0;
+    var iterations: usize = 0;
+    while ((state[State.frame] < state[State.frames] or state[State.pending] != 0) and iterations < 1000) : (iterations += 1) {
+        const row: []const f32 = if (@as(u32, @intFromFloat(state[State.frame])) % 2 == 0) &emit else &quiet;
+        biasedAdvance(f32, row, &table, &state, &log, &input, &d.phrases, &block, bp);
+        if (state[State.checkpoint] == Checkpoint.restore) rewinds += 1;
+    }
+    try std.testing.expect(rewinds > 0);
+    try std.testing.expect(block[Dictionary.rejected] >= Dictionary.max_rejected_steps);
+    // Every committed token is the plain one: 0 on even frames.
+    const count: usize = @intFromFloat(state[State.count]);
+    for (0..count) |i| try std.testing.expectEqual(@as(f32, 0), log[i * log_stride]);
 }

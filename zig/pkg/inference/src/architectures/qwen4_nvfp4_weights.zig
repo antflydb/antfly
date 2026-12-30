@@ -500,6 +500,7 @@ const Store = struct {
 };
 
 test "qwen4 nvfp4 weights: putBf16 stores a plain byte copy under the alias name, untransformed" {
+    try built_architectures.skipUnless(.qwen4);
     const allocator = std.testing.allocator;
     var out: Weights = .{ .allocator = allocator, .arena_state = std.heap.ArenaAllocator.init(allocator) };
     defer out.deinit();
@@ -518,6 +519,7 @@ test "qwen4 nvfp4 weights: putBf16 stores a plain byte copy under the alias name
 }
 
 test "qwen4 nvfp4 weights: putRaw stores an owned buffer verbatim under its alias, for the routed experts' E2M1/E4M3/F32 arrays" {
+    try built_architectures.skipUnless(.qwen4);
     const allocator = std.testing.allocator;
     var out: Weights = .{ .allocator = allocator, .arena_state = std.heap.ArenaAllocator.init(allocator) };
     defer out.deinit();
@@ -541,6 +543,7 @@ test "qwen4 nvfp4 weights: putRaw stores an owned buffer verbatim under its alia
 }
 
 test "qwen4 nvfp4 weights: sourceHead is the bijection (h%16)*2+h/16 from checkpoint head h to graph head" {
+    try built_architectures.skipUnless(.qwen4);
     // Lock down `sourceHead`'s literal formula (checkpoint index h, 32
     // value heads, 16 keys x 2 values-within-key) against a value computed
     // independently of `qwen4_nvfp4.zig`'s source, so a future edit to
@@ -564,3 +567,5 @@ test "qwen4 nvfp4 weights: sourceHead is the bijection (h%16)*2+h/16 from checkp
     try std.testing.expectEqual(@as(usize, ((0 % 16) * 2 + 0 / 16) * 4 + 2), sourceHead(0 * 4 + 2, 4));
     try std.testing.expectEqual(@as(usize, ((16 % 16) * 2 + 16 / 16) * 4 + 2), sourceHead(16 * 4 + 2, 4));
 }
+
+const built_architectures = @import("built.zig");

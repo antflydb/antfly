@@ -339,6 +339,7 @@ const smith_corpus = blk: {
 };
 
 test "GLiNER25 fuzz v2 request schema and document source invariants" {
+    try built_architectures.skipUnless(.gliner);
     try std.testing.fuzz({}, struct {
         fn run(_: void, smith: *std.testing.Smith) !void {
             // Smith.in is null under the real fuzzer. Always use its typed
@@ -351,6 +352,7 @@ test "GLiNER25 fuzz v2 request schema and document source invariants" {
 }
 
 test "GLiNER25 fuzz corpus reaches mixed tasks replacements regex and multiwindow plans" {
+    try built_architectures.skipUnless(.gliner);
     var multiple = false;
     for (corpus.valid, 0..) |bytes, index| {
         const observation = try exercise(std.testing.allocator, bytes, max_heap_bytes, max_checks);
@@ -370,6 +372,7 @@ test "GLiNER25 fuzz corpus reaches mixed tasks replacements regex and multiwindo
 }
 
 test "GLiNER25 fuzz malformed truncation and delimiter mutation are owned and bounded" {
+    try built_architectures.skipUnless(.gliner);
     // Every proper prefix of this one complete object is invalid JSON. This
     // exercises rejection at each string/escape/container boundary without
     // deriving the expected result from our parser's implementation.
@@ -393,6 +396,7 @@ fn allocationProbe(a: Allocator) !void {
     try std.testing.expect((try exercise(a, corpus.basic, max_heap_bytes, max_checks)).parsed);
 }
 test "GLiNER25 fuzz typed rejection cancellation allocation failure and recovery" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     try std.testing.expectEqual(error.ExtractionRequestLimitExceeded, (try exercise(a, &(@as([(max_input_bytes + 1)]u8, @splat('x'))), 0, max_checks)).rejection.?);
     try std.testing.expectEqual(error.ExtractionRequestLimitExceeded, (try exercise(a, &(@as([17]u8, @splat('[')) ++ @as([17]u8, @splat(']'))), 0, max_checks)).rejection.?);
@@ -443,9 +447,12 @@ fn solverLimitsOwned(a: Allocator) !void {
 }
 
 test "GLiNER25 fuzz compiled solver limits preserve exhaustion validity and recovery" {
+    try built_architectures.skipUnless(.gliner);
     var budget = Budget{ .backing = std.testing.allocator, .limit = max_heap_bytes };
     const result = solverLimitsOwned(budget.allocator());
     try std.testing.expectEqual(@as(usize, 0), budget.live);
     try std.testing.expect(budget.peak <= max_heap_bytes);
     try result;
 }
+
+const built_architectures = @import("architectures/built.zig");

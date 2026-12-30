@@ -225,6 +225,7 @@ def _check_late_result(cluster, echo_generator, monkeypatch, *, return_to_author
     replacement = threading.Event()
     release_first = threading.Event()
     release_next = threading.Event()
+    cold = threading.Event()
     original = echo_generator.reply
 
     def hold_result(body):
@@ -235,7 +236,10 @@ def _check_late_result(cluster, echo_generator, monkeypatch, *, return_to_author
         content = body["messages"][1]
         prompt = json.loads(content["content"])
         for item in prompt["items"]:
-            item["input"] = "former worker" if first else "current worker"
+            if first:
+                item["input"] = "former worker"
+            else:
+                item["input"] = "cold worker" if cold.is_set() else "current worker"
         content["content"] = json.dumps(prompt)
         return original(body)
 
@@ -297,9 +301,9 @@ def _check_late_result(cluster, echo_generator, monkeypatch, *, return_to_author
             assert not echo_generator.errors
             assert wait_owner() == successor
 
-            def matches(voter, expected):
-                response = session.get(
-                    f"{cluster.data_api_urls[voter]}{path}/documents/row",
+            def matches(voter, expected, *, client=session, row="row"):
+                response = client.get(
+                    f"{cluster.data_api_urls[voter]}{path}/documents/{row}",
                     params={"fields": "_artifacts.brief", "consistency": "read_index"},
                     timeout=10,
                 )
@@ -313,6 +317,8 @@ def _check_late_result(cluster, echo_generator, monkeypatch, *, return_to_author
                     value = json.loads(value)
                 statement = value.get("statement") if isinstance(value, dict) else None
                 assert statement != "former worker", response.text
+                if row == "row":
+                    assert statement != "cold worker", response.text
                 return statement == expected
 
             # The input revision never changes. Only ownership can invalidate
@@ -326,6 +332,41 @@ def _check_late_result(cluster, echo_generator, monkeypatch, *, return_to_author
                 assert wait_until(
                     lambda voter=voter: matches(voter, "current worker"), timeout_s=60
                 ), (echo_generator.errors, cluster.debug_logs())
+            if return_to_author:
+                # Recover without the node that held both generations. An
+                # inference after restart must not stand in for the durable
+                # output observed before the crash.
+                survivors = tuple(
+                    i for i in range(len(cluster.data_procs)) if i != former
+                )
+                cluster.restart_cold_majority(
+                    metadata=False, voters=survivors, inspect_stopped=cold.set
+                )
+                with requests.Session() as recovered:
+                    for voter in survivors:
+                        assert wait_until(
+                            lambda voter=voter: matches(
+                                voter, "current worker", client=recovered
+                            ),
+                            timeout_s=60,
+                        ), cluster.debug_logs()
+                    _batch_cluster_docs_when_writable(
+                        cluster,
+                        recovered,
+                        table,
+                        inserts={"fresh": {"body": "new revision"}},
+                        offline_data=(former,),
+                    )
+                    for voter in survivors:
+                        assert wait_until(
+                            lambda voter=voter: matches(
+                                voter, "cold worker", client=recovered, row="fresh"
+                            ),
+                            timeout_s=60,
+                        ), (echo_generator.errors, cluster.debug_logs())
+                        assert matches(voter, "current worker", client=recovered)
+                cluster.assert_processes_alive(offline_data=(former,))
+                assert not echo_generator.errors
         finally:
             release_first.set()
             release_next.set()
@@ -342,16 +383,26 @@ def test_hosted_context_maintenance_rebuilds_from_another_shard(
     base = cluster.data_api_urls[0]
     cluster._enroll_store_roots()
     with requests.Session() as session, requests.Session() as recovered_session:
-        for table in (source, dependent):
+        # Exercise a document outside the first range. A control routed
+        # by its empty key instead of the document would land there.
+        for table, shards in ((source, 1), (dependent, 1 if cold else 3)):
             _create_cluster_table_when_admitted(
-                cluster, session, table, {"num_shards": 1}
+                cluster, session, table, {"num_shards": shards}
             )
-            assert wait_until(
-                lambda table=table: cluster.fully_replicated_topology(
-                    table, shard_count=1
+            topology = wait_until(
+                lambda table=table, shards=shards: cluster.fully_replicated_topology(
+                    table, shard_count=shards
                 ),
                 timeout_s=90,
-            ), cluster.debug_logs()
+            )
+            assert topology is not None, cluster.debug_logs()
+            if shards > 1:
+                assert any(
+                    row["table_id"] == topology[0]
+                    and "" < row["start_key"] <= "person"
+                    and (row["end_key"] is None or "person" < row["end_key"])
+                    for row in cluster.last_metadata_snapshots[0]["ranges"]
+                )
         registered = session.put(
             f"{base}/tables/{dependent}/artifacts/brief/enrichment",
             json=_enrichment(
@@ -490,7 +541,9 @@ def test_hosted_context_maintenance_rebuilds_from_another_shard(
             return response.json()
 
         fingerprints = set()
-        for voter in survivors:
+        # A metadata gateway has no local shard. Its dependency controls
+        # must reach the same range as the document even after a cold cut.
+        for voter in [*survivors, cluster.metadata_public_urls[1]]:
             current = wait_until(
                 lambda voter=voter: current_dependencies(voter), timeout_s=60
             )
@@ -516,18 +569,19 @@ def test_hosted_context_maintenance_rebuilds_from_another_shard(
                 (item["name"], item["tracking"]) for item in current["sources"]
             ] == [("orgs", "live")]
         assert len(fingerprints) == 1, fingerprints
-        impact = session.post(
-            f"{base}/tables/{source}/dependencies/impact",
-            json={"key": "org", "limit": 50},
-            timeout=30,
-        )
-        impact.raise_for_status()
-        assert any(
-            row.get("table") == dependent
-            and row["key"] == "person"
-            and row["artifact"] == "brief"
-            for row in impact.json()["dependents"]
-        )
+        for origin in (base, cluster.metadata_public_urls[1]):
+            impact = session.post(
+                f"{origin}/tables/{source}/dependencies/impact",
+                json={"key": "org", "limit": 50},
+                timeout=30,
+            )
+            impact.raise_for_status()
+            assert any(
+                row.get("table") == dependent
+                and row["key"] == "person"
+                and row["artifact"] == "brief"
+                for row in impact.json()["dependents"]
+            ), (origin, impact.text)
         removed = session.delete(f"{artifacts}/brief/enrichment", timeout=30)
         removed.raise_for_status()
         assert wait_until(lambda: "brief" not in listed(), timeout_s=30)
@@ -832,16 +886,6 @@ def test_forwarded_enrichment_wait_reports_committed_pending(
         _batch_cluster_docs_when_writable(
             cluster, client, table, inserts={"warm": {"body": "warm"}}
         )
-        assert wait_until(lambda: echo_generator.calls_for("warm"), timeout_s=60)
-
-        release = threading.Event()
-        original_reply = echo_generator.reply
-
-        def blocked_reply(body):
-            assert release.wait(timeout=20), "test did not release the generator"
-            return original_reply(body)
-
-        monkeypatch.setattr(echo_generator, "reply", blocked_reply)
         if cluster.backend == "quepaxa":
             snapshot = cluster.metadata_snapshot(0, request_timeout_s=5)
             proposing_nodes = {
@@ -859,6 +903,35 @@ def test_forwarded_enrichment_wait_reports_committed_pending(
             if node not in proposing_nodes
         )
         forwarder_url = cluster.data_api_urls[forwarder]
+
+        def visible(key, statement):
+            observed = client.get(
+                f"{forwarder_url}/tables/{table}/documents/{key}",
+                params={"fields": "_artifacts.brief", "consistency": "read_index"},
+                timeout=10,
+            )
+            if observed.status_code in (503, 504):
+                return False
+            observed.raise_for_status()
+            value = observed.json().get("_artifacts", {}).get("brief", {}).get("value")
+            if isinstance(value, str):
+                value = json.loads(value)
+            return isinstance(value, dict) and value.get("statement") == statement
+
+        # A generator call precedes publication. Finish the warm-up through
+        # this forwarder before blocking the next call and starting its clock.
+        assert wait_until(lambda: visible("warm", "warm"), timeout_s=60), (
+            cluster.debug_logs()
+        )
+        assert echo_generator.calls_for("warm")
+        release = threading.Event()
+        original_reply = echo_generator.reply
+
+        def blocked_reply(body):
+            assert release.wait(timeout=20), "test did not release the generator"
+            return original_reply(body)
+
+        monkeypatch.setattr(echo_generator, "reply", blocked_reply)
         try:
             response = client.post(
                 f"{forwarder_url}/tables/{table}/batch",
@@ -884,21 +957,9 @@ def test_forwarded_enrichment_wait_reports_committed_pending(
         assert row.json()["body"] == "blocked"
 
         # Visibility must converge without a second submission.
-        def visible():
-            observed = client.get(
-                f"{forwarder_url}/tables/{table}/documents/pending",
-                params={"fields": "_artifacts.brief", "consistency": "read_index"},
-                timeout=10,
-            )
-            if observed.status_code in (503, 504):
-                return False
-            observed.raise_for_status()
-            value = observed.json().get("_artifacts", {}).get("brief", {}).get("value")
-            if isinstance(value, str):
-                value = json.loads(value)
-            return isinstance(value, dict) and value.get("statement") == "blocked"
-
-        assert wait_until(visible, timeout_s=60), cluster.debug_logs()
+        assert wait_until(lambda: visible("pending", "blocked"), timeout_s=60), (
+            cluster.debug_logs()
+        )
         assert not echo_generator.errors, echo_generator.errors
 
 

@@ -242,6 +242,7 @@ fn reshapeLastUse(cb: *const ComputeBackend, source: *?CT, rows: usize, columns:
 }
 
 test "embeddinggemma2 CPU last use preserves aliases allocation failure retry and independent activations" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const native = @import("../ops/native_compute.zig");
     const Budget = @import("../runtime/bounded_allocator.zig").BoundedAllocator;
@@ -316,6 +317,7 @@ test "embeddinggemma2 CPU last use preserves aliases allocation failure retry an
 }
 
 test "embeddinggemma2 CPU last use preserves source ownership after operation failure" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const native = @import("../ops/native_compute.zig");
     var store = native.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
@@ -510,6 +512,7 @@ pub fn windowedRanges(allocator: std.mem.Allocator, vis: Visibility, window: u32
 }
 
 test "embeddinggemma2 sliding ranges preserve positions holes and batch isolation" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const vis = try visibility(a, &.{ 1, 1, 0, 1, 0, 1, 1, 1, 0, 1, 0, 0, 1, 1, 1, 0, 1, 1 }, 2, 9);
     defer vis.deinit();
@@ -928,6 +931,7 @@ fn tokenEmbeddingScale(dtype: ops.GraphDType, hidden: usize) f32 {
 }
 
 test "token embedding normalizer retains its scalar storage precision" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectEqual(@as(f32, 22.625), tokenEmbeddingScale(.bf16, 512));
     try std.testing.expectEqual(@as(f32, 22.625), tokenEmbeddingScale(.f16, 512));
     try std.testing.expectEqual(@sqrt(@as(f32, 512)), tokenEmbeddingScale(.f32, 512));
@@ -951,10 +955,10 @@ pub fn forwardCT(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: C
 
 const Tap = struct { layer: usize, rows: []f32 };
 
-/// Native span readers use the pre-projection, final-normalized states and
+/// Span readers use the pre-projection, final-normalized states and
 /// one intermediate residual stream (one-based layer number).
 pub fn tokenStatesCT(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: Config, ids: []const i64, mask: []const i64, layer: usize, intermediate: []f32) !CT {
-    if (cb.kind() != .native or layer == 0 or layer > cfg.num_hidden_layers or
+    if ((cb.kind() != .native and cb.kind() != .cuda) or layer == 0 or layer > cfg.num_hidden_layers or
         intermediate.len != try std.math.mul(usize, ids.len, cfg.hidden_size)) return error.InvalidInputShape;
     return forwardText(cb, allocator, cfg, ids, mask, 1, ids.len, .{ .layer = layer, .rows = intermediate });
 }
@@ -1031,6 +1035,7 @@ pub fn metalProjectionSliceHostBytes(cfg: Config, rows: usize) usize {
 }
 
 test "embeddinggemma2 Metal forwards declare the projection slices they hold" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const cfg = Config{};
     // Up to 1,365 rows the packed inputs fit 64 MiB; up to 4,096 one streamed
     // frame holds all 24 layers. Neither slices the table.
@@ -1045,6 +1050,7 @@ test "embeddinggemma2 Metal forwards declare the projection slices they hold" {
 }
 
 test "embeddinggemma2 video cohorts cross former frame boundaries without singleton fallback" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectEqual(@as(usize, 4), metalBatchCapacity(386, 4));
     try std.testing.expectEqual(@as(usize, 4), metalBatchCapacity(513, 4));
     try std.testing.expectEqual(@as(usize, 2), metalBatchCapacity(4096, 4));
@@ -1144,6 +1150,7 @@ fn forwardCompactInput(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: Con
 }
 
 test "embeddinggemma2 compact visibility preserves holes positions windows and item isolation" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var original = try visibility(a, &.{ 1, 0, 1, 1, 0, 0, 0, 1, 0, 1, 1, 1 }, 2, 6);
     defer original.deinit();
@@ -1642,6 +1649,7 @@ fn expectBackendParity(a: std.mem.Allocator, cpu: *const ComputeBackend, gpu: *c
 }
 
 test "embeddinggemma2 native Metal layer parity" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const env = @import("antfly_platform").env;
     if (!env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_METAL")) return error.SkipZigTest;
     const model = env.getenv("ANTFLY_EMBEDDINGGEMMA2_MODEL") orelse return error.SkipZigTest;
@@ -1730,6 +1738,7 @@ test "embeddinggemma2 native Metal layer parity" {
 }
 
 test "embeddinggemma2 visibility preserves padding holes and batch boundaries" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const vis = try visibility(std.testing.allocator, &.{ 1, 0, 1, 0, 1, 0 }, 2, 3);
     defer vis.deinit();
     try std.testing.expectEqualSlices(i64, &.{ 0, 2, 4 }, vis.gather);
@@ -1740,6 +1749,7 @@ test "embeddinggemma2 visibility preserves padding holes and batch boundaries" {
 }
 
 test "embeddinggemma2 official task prefixes and matryoshka dimensions" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectEqualStrings("title: none | text: ", try taskPrefix("RETRIEVAL_DOCUMENT"));
     try std.testing.expectEqualStrings("task: clustering | query: ", try taskPrefix("CLUSTERING"));
     try std.testing.expectError(error.UnsupportedEmbeddingTask, taskPrefix("unknown"));
@@ -1752,6 +1762,7 @@ test "embeddinggemma2 official task prefixes and matryoshka dimensions" {
 }
 
 test "embeddinggemma2 real official checkpoint matches F32 oracle" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const env = @import("antfly_platform").env;
     const model = env.getenv("ANTFLY_EMBEDDINGGEMMA2_MODEL") orelse return error.SkipZigTest;
     const oracle_path = env.getenv("ANTFLY_EMBEDDINGGEMMA2_ORACLE") orelse return error.MissingEmbeddingGemma2Oracle;
@@ -1821,6 +1832,7 @@ test "embeddinggemma2 real official checkpoint matches F32 oracle" {
 }
 
 test "embeddinggemma2 real padded batch is invariant and cancellation permits retry" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const env = @import("antfly_platform").env;
     const model = env.getenv("ANTFLY_EMBEDDINGGEMMA2_MODEL") orelse return error.SkipZigTest;
     const oracle_path = env.getenv("ANTFLY_EMBEDDINGGEMMA2_ORACLE") orelse return error.MissingEmbeddingGemma2Oracle;
@@ -2007,6 +2019,7 @@ test "embeddinggemma2 real padded batch is invariant and cancellation permits re
 }
 
 test "embeddinggemma2 rejects incompatible checkpoint semantics" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const fixture = @embedFile("embedding_gemma2_config.json");
     const cfg = try parseConfig(a, fixture);
@@ -2083,9 +2096,11 @@ fn checkPooledProjection(cb: ComputeBackend, _: ComputeBackend) !void {
     }
 }
 test "embeddinggemma2 native pooled projection preserves masked token reference all dimensions" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try @import("../ops/media_residency_test.zig").onNative(@import("../ops/media_residency_test.zig").noWeights, checkPooledProjection);
 }
 test "embeddinggemma2 Metal pooled projection stays resident across dimensions and independent items" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, checkPooledProjection);
 }
 
@@ -2152,9 +2167,11 @@ fn checkPreparedHeadFusion(cb: ComputeBackend, _: ComputeBackend) !void {
     };
 }
 test "embeddinggemma2 native fused heads preserve strided slices masks rotary and compact expansion" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try @import("../ops/media_residency_test.zig").onNative(@import("../ops/media_residency_test.zig").noWeights, checkPreparedHeadFusion);
 }
 test "embeddinggemma2 Metal fused heads preserve strided slices masks rotary without downloads" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, checkPreparedHeadFusion);
 }
 
@@ -2209,16 +2226,19 @@ fn checkGroupedRangeTiles(cb: ComputeBackend, reference: ComputeBackend) !void {
     }
 }
 test "embeddinggemma2 Metal disjoint grouped GEMM tiles preserve holes empty queries and window tails" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try @import("../ops/media_residency_test.zig").onMetal(@import("../ops/media_residency_test.zig").noWeights, checkGroupedRangeTiles);
 }
 
 test "EmbeddingGemma2 text metadata counts actual indexed RMS roles before backend work" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectEqual(@as(u32, 170), try textRmsMetadataEntries(24));
     try std.testing.expectError(error.UnsupportedEmbeddingGemma2Geometry, textRmsMetadataEntries(0));
     try std.testing.expectError(error.UnsupportedEmbeddingGemma2Geometry, textRmsMetadataEntries(23));
 }
 
 test "Gemma projection metadata enumerates actual registered and packed PLE widths" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const cfg = Config{};
     const declaration = try textProjectionMetadata(cfg);
     try std.testing.expectEqual(@as(u32, 242), declaration.linear_entries);
@@ -2239,6 +2259,7 @@ test "Gemma projection metadata enumerates actual registered and packed PLE widt
 }
 
 test "Gemma text metadata and validation share the full exact registered checkpoint inventory" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const declaration = try textWeightMetadata(.{});
     try std.testing.expectEqual(@as(u32, 413), declaration.entries);
     try std.testing.expectEqual(@as(usize, 632), declaration.shape_axes);
@@ -2268,6 +2289,7 @@ test "Gemma text metadata and validation share the full exact registered checkpo
 }
 
 test "projected pooling preserves per-token reduced-precision publication" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const native = @import("../ops/native_compute.zig");
     const round = @import("antfly_tile").fexpr.roundBf16Value;
     const Rounded = struct {
@@ -2328,3 +2350,5 @@ test "projected pooling preserves per-token reduced-precision publication" {
         for (expected, actual) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-6);
     }
 }
+
+const built_architectures = @import("built.zig");

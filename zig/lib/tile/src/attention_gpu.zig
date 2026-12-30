@@ -985,8 +985,224 @@ const cuda_vector_helpers =
     \\
 ;
 
+/// Four stored elements as two F16 pairs (each rounds as `__float2half_rn`
+/// of its F32 value does) and the raw register type a prefetch holds.
+fn cudaRaw4(comptime e: attention.Element) []const u8 {
+    return if (e == .f32) "float4" else "uint2";
+}
+fn cudaRawLoad4(comptime e: attention.Element, comptime ptr: []const u8) []const u8 {
+    return "*reinterpret_cast<const " ++ cudaRaw4(e) ++ " *>(" ++ ptr ++ ")";
+}
+fn cudaRawZero4(comptime e: attention.Element) []const u8 {
+    return if (e == .f32) "make_float4(0.0f, 0.0f, 0.0f, 0.0f)" else "make_uint2(0u, 0u)";
+}
+fn cudaRawHalf4(comptime e: attention.Element, comptime x: []const u8) []const u8 {
+    return switch (e) {
+        .f16 => x,
+        .bf16 => "antfly_tile_bfloat4_to_half4(" ++ x ++ ")",
+        .f32 => "antfly_tile_float4_to_half4(" ++ x ++ ")",
+    };
+}
+const cuda_half4_helpers =
+    \\#ifndef ANTFLY_TILE_HALF4
+    \\#define ANTFLY_TILE_HALF4
+    \\static __device__ __forceinline__ uint2 antfly_tile_float4_to_half4(float4 x) {
+    \\    __half2 a = __floats2half2_rn(x.x, x.y), b = __floats2half2_rn(x.z, x.w);
+    \\    return make_uint2(*reinterpret_cast<unsigned int *>(&a), *reinterpret_cast<unsigned int *>(&b));
+    \\}
+    \\static __device__ __forceinline__ uint2 antfly_tile_bfloat4_to_half4(uint2 w) {
+    \\    const float2 x = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&w.x)), y = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&w.y));
+    \\    __half2 a = __floats2half2_rn(x.x, x.y), b = __floats2half2_rn(y.x, y.y);
+    \\    return make_uint2(*reinterpret_cast<unsigned int *>(&a), *reinterpret_cast<unsigned int *>(&b));
+    \\}
+    \\#endif
+    \\
+;
+
+const cuda_mma_template = "asm volatile(\"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\\n\" : \"+f\"(C[0]), \"+f\"(C[1]), \"+f\"(C[2]), \"+f\"(C[3]) : \"r\"(A[0]), \"r\"(A[1]), \"r\"(A[2]), \"r\"(A[3]), \"r\"(B0), \"r\"(B1));";
+
+/// `warp_rows` with `row_tiles` MMA tiles per warp and optional prefetch
+/// (the ldmatrix, four-wide form). Each row's operations are the one-tile
+/// renderer's in the same order: query pairs scaled then rounded to F16,
+/// keys and values staged as F16 per key tile, scores from the same
+/// ldmatrix fragments and m16n8k16 chain, the same online softmax
+/// expressions and the same output stores.
+fn renderMatrixWarpRowsStaged(comptime att: Attention, comptime d: Dialect) []const u8 {
+    const X = Exprs(att, d);
+    const m = att.schedule.matrix_tile;
+    const L = attention.matrixShared(att);
+    const R = m.row_tiles;
+    const T = 32 * m.warps;
+    const M = m.query_rows;
+    const KT = m.key_cols;
+    const DP = attention.matrixHeadDim(att);
+    const KP = L.pitch;
+    const QS = DP / 16;
+    const NS = KT / 8;
+    const NO = DP / 8;
+    const PS = KT / 16;
+    const PER = KT * DP / 4 / T;
+    const pair_bytes = if (m.prefetch) L.total / 2 else L.total;
+    const pad = DP != att.head_dim;
+    const mma = cuda_mma_template;
+    const ex = struct {
+        fn f(comptime x: []const u8) []const u8 {
+            return Dialect.exp(.{ .lang = .cuda }, att.softmax.exp, x);
+        }
+    }.f;
+    const narrow_io = att.storage.q != .f32 or att.storage.k != .f32 or att.storage.v != .f32;
+    var s: []const u8 = if (narrow_io) cuda_vector_helpers else "";
+    s = s ++ cuda_half4_helpers;
+    s = s ++ signature(att, d, att.name, T, .out, true, group_builtins);
+    s = s ++ "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800\n" ++ groupIds(d);
+    s = s ++ "    const unsigned int h = tg.y;\n    const unsigned int b = tg.z;\n    if (h >= p.heads || b >= p.batch) return;\n" ++ X.prologue();
+    s = s ++ fmt("    const unsigned int start = tg.x * {d}u;\n    if (start >= q_len) return;\n", .{M});
+    s = s ++ if (attention.cudaStaticShared(att))
+        fmt("    __shared__ __align__(128) unsigned char antfly_attention_smem[{d}];\n", .{L.total})
+    else
+        "    extern __shared__ __align__(128) unsigned char antfly_attention_smem[];\n";
+    s = s ++ "    const unsigned int c = (lane % 4u) * 2u;\n";
+    s = s ++ fmt("    unsigned int qa[{d}][{d}][4];\n    {{\n        __half2 pair;\n", .{ R, QS });
+    const scale_q = " * " ++ X.scale();
+    for (0..R) |w| {
+        s = s ++ fmt("        {{\n        const unsigned int r0 = start + (sg * {d}u + {d}u) * 16u + lane / 4u, r1 = r0 + 8u;\n", .{ R, w });
+        for (0..QS) |step| {
+            for ([_][2][]const u8{ .{ "r0", "0" }, .{ "r1", "1" }, .{ "r0", "2" }, .{ "r1", "3" } }) |e| {
+                const off: usize = if (e[1][0] == '2' or e[1][0] == '3') 8 else 0;
+                const col = fmt("({d}u + c)", .{step * 16 + off});
+                const col_ok = if (pad) " && " ++ col ++ " < " ++ X.D else "";
+                s = s ++ "        { const float2 x = " ++ e[0] ++ " < q_len" ++ col_ok ++ " ? " ++ cudaLoad2(att.storage.q, "q + " ++ X.qIdx(e[0], col)) ++ " : make_float2(0.0f, 0.0f);\n";
+                s = s ++ fmt("          pair = __floats2half2_rn(x.x{s}, x.y{s}); qa[{d}][{d}][{s}] = *reinterpret_cast<unsigned int *>(&pair); }}\n", .{ scale_q, scale_q, w, step, e[1] });
+            }
+        }
+        s = s ++ "        }\n";
+    }
+    s = s ++ "    }\n";
+    s = s ++ fmt("    float o[{d}][{d}][4];\n    float m[{d}][2], l[{d}][2];\n", .{ R, NO, R, R });
+    s = s ++ fmt("    #pragma unroll\n    for (unsigned int w = 0u; w < {d}u; ++w) {{\n        m[w][0] = m[w][1] = (-INFINITY);\n        l[w][0] = l[w][1] = 0.0f;\n", .{R});
+    s = s ++ fmt("        #pragma unroll\n        for (unsigned int i = 0u; i < {d}u; ++i) o[w][i][0] = o[w][i][1] = o[w][i][2] = o[w][i][3] = 0.0f;\n    }}\n", .{NO});
+    s = s ++ fmt("    {s} rk[{d}];\n    {s} rv[{d}];\n", .{ cudaRaw4(att.storage.k), PER, cudaRaw4(att.storage.v), PER });
+    // Staging: element group i = tid + j * T is key row i / (DP / 4),
+    // columns (i % (DP / 4)) * 4 .. + 3.
+    const fetch = struct {
+        fn f(comptime key0: []const u8) []const u8 {
+            const XX = Exprs(att, .{ .lang = .cuda });
+            var t: []const u8 = fmt("        #pragma unroll\n        for (unsigned int j = 0u; j < {d}u; ++j) {{\n", .{PER});
+            t = t ++ fmt("            const unsigned int i = tid + j * {d}u, row = i / {d}u, col = (i % {d}u) * 4u, key = {s} + row;\n", .{ T, DP / 4, DP / 4, key0 });
+            t = t ++ "            const bool ok = key < k_len" ++ (if (pad) " && col < " ++ XX.D else "") ++ XX.keyPadding(XX.krow("key")) ++ ";\n";
+            t = t ++ "            rk[j] = ok ? " ++ cudaRawLoad4(att.storage.k, "k + " ++ XX.kIdx("key", "col")) ++ " : " ++ cudaRawZero4(att.storage.k) ++ ";\n";
+            t = t ++ "            rv[j] = ok ? " ++ cudaRawLoad4(att.storage.v, "v + " ++ XX.vIdx("key", "col")) ++ " : " ++ cudaRawZero4(att.storage.v) ++ ";\n        }\n";
+            return t;
+        }
+    }.f;
+    const put = struct {
+        fn f(comptime base: []const u8) []const u8 {
+            var t: []const u8 = fmt("        #pragma unroll\n        for (unsigned int j = 0u; j < {d}u; ++j) {{\n", .{PER});
+            t = t ++ fmt("            const unsigned int i = tid + j * {d}u, row = i / {d}u, col = (i % {d}u) * 4u;\n", .{ T, DP / 4, DP / 4 });
+            t = t ++ fmt("            *reinterpret_cast<uint2 *>((half *)(antfly_attention_smem + {s}) + row * {d}u + col) = {s};\n", .{ base, KP, cudaRawHalf4(att.storage.k, "rk[j]") });
+            t = t ++ fmt("            *reinterpret_cast<uint2 *>((half *)(antfly_attention_smem + {s} + {d}u) + row * {d}u + col) = {s};\n        }}\n", .{ base, L.v, KP, cudaRawHalf4(att.storage.v, "rv[j]") });
+            return t;
+        }
+    }.f;
+    if (m.prefetch) {
+        s = s ++ "    {\n        const unsigned int key0 = 0u;\n" ++ fetch("key0") ++ put("0u") ++ "    }\n    __syncthreads();\n    unsigned int buf = 0u;\n";
+    }
+    s = s ++ fmt("    for (unsigned int key0 = 0u; key0 < k_len; key0 += {d}u) {{\n        const bool more = key0 + {d}u < k_len;\n", .{ KT, KT });
+    if (m.prefetch) {
+        s = s ++ "        if (more) {\n" ++ fetch(fmt("(key0 + {d}u)", .{KT})) ++ "        }\n";
+        s = s ++ fmt("        const half *ks = (const half *)(antfly_attention_smem + buf * {d}u);\n        const half *vt = (const half *)(antfly_attention_smem + buf * {d}u + {d}u);\n", .{ pair_bytes, pair_bytes, L.v });
+    } else {
+        s = s ++ "        __syncthreads();\n" ++ fetch("key0") ++ put("0u") ++ "        __syncthreads();\n";
+        s = s ++ fmt("        const half *ks = (const half *)antfly_attention_smem;\n        const half *vt = (const half *)(antfly_attention_smem + {d}u);\n", .{L.v});
+    }
+    // Scores: the one-tile ldmatrix chain, each fragment feeding every row tile.
+    s = s ++ fmt("        float sc[{d}][{d}][4];\n        #pragma unroll\n        for (unsigned int n = 0u; n < {d}u; ++n) {{\n", .{ R, NS, NS });
+    s = s ++ fmt("            #pragma unroll\n            for (unsigned int w = 0u; w < {d}u; ++w) sc[w][n][0] = sc[w][n][1] = sc[w][n][2] = sc[w][n][3] = 0.0f;\n", .{R});
+    s = s ++ fmt("            const half *kp = ks + (n * 8u + (lane & 7u)) * {d}u + (lane >> 3u) * 8u;\n", .{KP});
+    s = s ++ fmt("            #pragma unroll\n            for (unsigned int step = 0u; step + 1u < {d}u; step += 2u) {{\n                unsigned int b0, b1, b2, b3;\n", .{QS});
+    s = s ++ "                asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\\n\" : \"=r\"(b0), \"=r\"(b1), \"=r\"(b2), \"=r\"(b3) : \"r\"((unsigned int)__cvta_generic_to_shared(kp + step * 16u)));\n";
+    s = s ++ fmt("                #pragma unroll\n                for (unsigned int w = 0u; w < {d}u; ++w) {{\n", .{R});
+    s = s ++ "                    " ++ comptime sub(mma, .{ .{ "C[", "sc[w][n][" }, .{ "A[", "qa[w][step][" }, .{ "B0", "b0" }, .{ "B1", "b1" } }) ++ "\n";
+    s = s ++ "                    " ++ comptime sub(mma, .{ .{ "C[", "sc[w][n][" }, .{ "A[", "qa[w][step + 1u][" }, .{ "B0", "b2" }, .{ "B1", "b3" } }) ++ "\n                }\n            }\n";
+    if (QS % 2 == 1) {
+        s = s ++ fmt("            {{\n                unsigned int b0, b1;\n                asm volatile(\"ldmatrix.sync.aligned.m8n8.x2.shared.b16 {{%0,%1}}, [%2];\\n\" : \"=r\"(b0), \"=r\"(b1) : \"r\"((unsigned int)__cvta_generic_to_shared(kp + {d}u * 16u)));\n", .{QS - 1});
+        s = s ++ fmt("                #pragma unroll\n                for (unsigned int w = 0u; w < {d}u; ++w) {{\n", .{R});
+        s = s ++ "                    " ++ comptime sub(mma, .{ .{ "C[", "sc[w][n][" }, .{ "A[", fmt("qa[w][{d}u][", .{QS - 1}) }, .{ "B0", "b0" }, .{ "B1", "b1" } }) ++ "\n                }\n            }\n";
+    }
+    s = s ++ "        }\n";
+    // Keys past the sequence (the last tile) or padded keys score -inf;
+    // every other score is kept exactly.
+    s = s ++ "        if (!more" ++ (if (att.mask.key_padding != null) " || mask" else "") ++ ") {\n";
+    s = s ++ fmt("            #pragma unroll\n            for (unsigned int n = 0u; n < {d}u; ++n) {{\n                const unsigned int key = key0 + n * 8u + c;\n", .{NS});
+    s = s ++ "                const bool v0 = key < k_len" ++ X.keyPadding(X.krow("key")) ++ ", v1 = (key + 1u) < k_len" ++ X.keyPadding(X.krow("(key + 1u)")) ++ ";\n";
+    s = s ++ fmt("                #pragma unroll\n                for (unsigned int w = 0u; w < {d}u; ++w) {{\n", .{R});
+    s = s ++ "                    if (!v0) sc[w][n][0] = sc[w][n][2] = (-INFINITY);\n                    if (!v1) sc[w][n][1] = sc[w][n][3] = (-INFINITY);\n                }\n            }\n        }\n";
+    s = s ++ fmt("        unsigned int pa[{d}][{d}][4];\n        #pragma unroll\n        for (unsigned int w = 0u; w < {d}u; ++w) {{\n", .{ R, PS, R });
+    s = s ++ "            float m0 = m[w][0], m1 = m[w][1], l0 = l[w][0], l1 = l[w][1];\n";
+    s = s ++ "            float next0 = m0, next1 = m1;\n";
+    s = s ++ fmt("            #pragma unroll\n            for (unsigned int n = 0u; n < {d}u; ++n) {{\n                next0 = fmaxf(next0, fmaxf(sc[w][n][0], sc[w][n][1]));\n                next1 = fmaxf(next1, fmaxf(sc[w][n][2], sc[w][n][3]));\n            }}\n", .{NS});
+    s = s ++ "            next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 1));\n            next0 = fmaxf(next0, __shfl_xor_sync(0xffffffffu, next0, 2));\n";
+    s = s ++ "            next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 1));\n            next1 = fmaxf(next1, __shfl_xor_sync(0xffffffffu, next1, 2));\n";
+    s = s ++ "            const float base0 = isfinite(next0) ? next0 : 0.0f, base1 = isfinite(next1) ? next1 : 0.0f;\n";
+    s = s ++ "            const float a0 = " ++ ex("m0 - base0") ++ ", a1 = " ++ ex("m1 - base1") ++ ";\n            m[w][0] = next0;\n            m[w][1] = next1;\n";
+    s = s ++ "            float sum0 = 0.0f, sum1 = 0.0f;\n";
+    s = s ++ fmt("            #pragma unroll\n            for (unsigned int n = 0u; n < {d}u; ++n) {{\n", .{NS});
+    s = s ++ "                const float p0 = " ++ ex("sc[w][n][0] - base0") ++ ", p1 = " ++ ex("sc[w][n][1] - base0") ++ ";\n";
+    s = s ++ "                const float p2 = " ++ ex("sc[w][n][2] - base1") ++ ", p3 = " ++ ex("sc[w][n][3] - base1") ++ ";\n";
+    s = s ++ "                sum0 += p0 + p1;\n                sum1 += p2 + p3;\n";
+    s = s ++ "                __half2 lo = __floats2half2_rn(p0, p1), hi = __floats2half2_rn(p2, p3);\n";
+    s = s ++ "                pa[w][n / 2u][(n & 1u) * 2u + 0u] = *reinterpret_cast<unsigned int *>(&lo);\n                pa[w][n / 2u][(n & 1u) * 2u + 1u] = *reinterpret_cast<unsigned int *>(&hi);\n            }\n";
+    s = s ++ "            l[w][0] = l0 * a0 + sum0;\n            l[w][1] = l1 * a1 + sum1;\n";
+    s = s ++ fmt("            #pragma unroll\n            for (unsigned int i = 0u; i < {d}u; ++i) {{\n                o[w][i][0] *= a0; o[w][i][1] *= a0;\n                o[w][i][2] *= a1; o[w][i][3] *= a1;\n            }}\n        }}\n", .{NO});
+    s = s ++ fmt("        #pragma unroll\n        for (unsigned int step = 0u; step < {d}u; ++step) {{\n            #pragma unroll\n            for (unsigned int n = 0u; n < {d}u; n += 2u) {{\n                unsigned int b0, b1, b2, b3;\n", .{ PS, NO });
+    s = s ++ fmt("                const half *vp = vt + (step * 16u + (lane & 7u) + ((lane >> 3u) & 1u) * 8u) * {d}u + n * 8u + (lane >> 4u) * 8u;\n", .{KP});
+    s = s ++ "                asm volatile(\"ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\\n\" : \"=r\"(b0), \"=r\"(b1), \"=r\"(b2), \"=r\"(b3) : \"r\"((unsigned int)__cvta_generic_to_shared(vp)));\n";
+    s = s ++ fmt("                #pragma unroll\n                for (unsigned int w = 0u; w < {d}u; ++w) {{\n", .{R});
+    s = s ++ "                    " ++ comptime sub(mma, .{ .{ "C[", "o[w][n][" }, .{ "A[", "pa[w][step][" }, .{ "B0", "b0" }, .{ "B1", "b1" } }) ++ "\n";
+    s = s ++ "                    " ++ comptime sub(mma, .{ .{ "C[", "o[w][n + 1u][" }, .{ "A[", "pa[w][step][" }, .{ "B0", "b2" }, .{ "B1", "b3" } }) ++ "\n                }\n            }\n        }\n";
+    if (m.prefetch) {
+        s = s ++ "        if (more) {\n" ++ put(fmt("(buf ^ 1u) * {d}u", .{pair_bytes})) ++ "            buf ^= 1u;\n            __syncthreads();\n        }\n";
+    }
+    s = s ++ "    }\n";
+    const fin = switch (att.softmax.final) {
+        .reciprocal => "        const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;\n",
+        .divide => "",
+    };
+    const norm = struct {
+        fn f(comptime x: []const u8, comptime which: []const u8) []const u8 {
+            return switch (att.softmax.final) {
+                .reciprocal => x ++ " * i" ++ which,
+                .divide => "(l" ++ which ++ " > 0.0f ? " ++ x ++ " / l" ++ which ++ " : 0.0f)",
+            };
+        }
+    }.f;
+    s = s ++ fmt("    #pragma unroll\n    for (unsigned int w = 0u; w < {d}u; ++w) {{\n", .{R});
+    s = s ++ fmt("        const unsigned int r0 = start + (sg * {d}u + w) * 16u + lane / 4u, r1 = r0 + 8u;\n", .{R});
+    s = s ++ "        float l0 = l[w][0], l1 = l[w][1];\n";
+    s = s ++ "        l0 += __shfl_xor_sync(0xffffffffu, l0, 1);\n        l0 += __shfl_xor_sync(0xffffffffu, l0, 2);\n";
+    s = s ++ "        l1 += __shfl_xor_sync(0xffffffffu, l1, 1);\n        l1 += __shfl_xor_sync(0xffffffffu, l1, 2);\n" ++ fin;
+    s = s ++ fmt("        #pragma unroll\n        for (unsigned int n = 0u; n < {d}u; ++n) {{\n            const unsigned int col = n * 8u + c;\n", .{NO});
+    const col_ok0 = if (pad) " && col < " ++ X.D else "";
+    const col_ok1 = if (pad) " && col + 1u < " ++ X.D else "";
+    if (att.storage.out == .f32) {
+        s = s ++ "            if (r0 < q_len" ++ col_ok0 ++ ") *reinterpret_cast<float2 *>(out + " ++ X.oIdx("r0", "col") ++ ") = make_float2(" ++ norm("o[w][n][0]", "0") ++ ", " ++ norm("o[w][n][1]", "0") ++ ");\n";
+        s = s ++ "            if (r1 < q_len" ++ col_ok0 ++ ") *reinterpret_cast<float2 *>(out + " ++ X.oIdx("r1", "col") ++ ") = make_float2(" ++ norm("o[w][n][2]", "1") ++ ", " ++ norm("o[w][n][3]", "1") ++ ");\n";
+    } else if (att.storage.out == .bf16) {
+        s = s ++ "            if (r0 < q_len" ++ col_ok0 ++ ") *reinterpret_cast<__nv_bfloat162 *>(out + " ++ X.oIdx("r0", "col") ++ ") = __floats2bfloat162_rn(" ++ norm("o[w][n][0]", "0") ++ ", " ++ norm("o[w][n][1]", "0") ++ ");\n";
+        s = s ++ "            if (r1 < q_len" ++ col_ok0 ++ ") *reinterpret_cast<__nv_bfloat162 *>(out + " ++ X.oIdx("r1", "col") ++ ") = __floats2bfloat162_rn(" ++ norm("o[w][n][2]", "1") ++ ", " ++ norm("o[w][n][3]", "1") ++ ");\n";
+    } else {
+        s = s ++ "            if (r0 < q_len" ++ col_ok0 ++ ") out[" ++ X.oIdx("r0", "col") ++ "] = " ++ X.store(norm("o[w][n][0]", "0")) ++ ";\n";
+        s = s ++ "            if (r0 < q_len" ++ col_ok1 ++ ") out[" ++ X.oIdx("r0", "col + 1u") ++ "] = " ++ X.store(norm("o[w][n][1]", "0")) ++ ";\n";
+        s = s ++ "            if (r1 < q_len" ++ col_ok0 ++ ") out[" ++ X.oIdx("r1", "col") ++ "] = " ++ X.store(norm("o[w][n][2]", "1")) ++ ";\n";
+        s = s ++ "            if (r1 < q_len" ++ col_ok1 ++ ") out[" ++ X.oIdx("r1", "col + 1u") ++ "] = " ++ X.store(norm("o[w][n][3]", "1")) ++ ";\n";
+    }
+    s = s ++ "        }\n    }\n";
+    return s ++ "#endif\n}\n";
+}
+
 fn renderMatrixWarpRows(comptime att: Attention, comptime d: Dialect) []const u8 {
     if (!d.cu()) @compileError("the warp-row matrix schedule is CUDA only");
+    if (att.schedule.matrix_tile.row_tiles != 1 or att.schedule.matrix_tile.prefetch) return renderMatrixWarpRowsStaged(att, d);
     const X = Exprs(att, d);
     const m = att.schedule.matrix_tile;
     const L = attention.matrixShared(att);

@@ -163,6 +163,7 @@ pub const A4bProjectedArenaTelemetry = struct {
 };
 
 test "metal_compute: projected A4B arenas distinguish cold and warm tokens" {
+    try built_architectures.skipUnless(.gpt);
     var telemetry = A4bProjectedArenaTelemetry{};
     var stats = ops.NativeQuantTimingStats{};
     const route = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 7 };
@@ -183,6 +184,7 @@ test "metal_compute: projected A4B arenas distinguish cold and warm tokens" {
 }
 
 test "metal_compute: projected A4B arenas expose capacity working set" {
+    try built_architectures.skipUnless(.gpt);
     var telemetry = A4bProjectedArenaTelemetry{};
     var stats = ops.NativeQuantTimingStats{};
     const route_a = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 7 };
@@ -202,6 +204,7 @@ test "metal_compute: projected A4B arenas expose capacity working set" {
 }
 
 test "metal_compute: projected A4B arena policy matches authoritative directory" {
+    try built_architectures.skipUnless(.gpt);
     const routes = [_][8]u32{
         .{ 0, 1, 2, 3, 4, 5, 6, 7 },
         .{ 4, 5, 6, 7, 8, 9, 10, 11 },
@@ -2044,3 +2047,5 @@ pub fn runCoordinatedGemma4Rows(
     self.timing_stats.active_decode_frame_successes += 1;
     return true;
 }
+
+const built_architectures = @import("../../../architectures/built.zig");

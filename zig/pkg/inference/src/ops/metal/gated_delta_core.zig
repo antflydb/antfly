@@ -280,7 +280,7 @@ pub fn depthwiseGatedDeltaOp(ctx: *anyopaque, request: *const ops.DepthwiseGated
         .conv_kernel = @as(usize, 4),
         .eps = request.eps,
     };
-    const core = (try MetalCompute.glidePackedCore(&cb, fields)) orelse serial: {
+    const core = (try MetalCompute.packedDeltaCore(&cb, fields)) orelse serial: {
         const output = (try cb.allocUninitF32Shape(&.{ @intCast(n), @intCast(width) })) orelse return null;
         errdefer cb.free(output);
         var state: MetalRecurrentState = .{};

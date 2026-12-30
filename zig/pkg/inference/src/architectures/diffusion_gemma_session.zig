@@ -94,6 +94,7 @@ const MediaRequest = struct {
 };
 
 test "DiffusionGemma CUDA session bounds the waste of a reused temporary while its vision tower runs" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const env = @import("antfly_platform").env;
     if (env.getenv("ANTFLY_INFERENCE_CUDA_TEMP_FIT_SLACK_KB") != null or env.getenv("ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB") != null) return error.SkipZigTest;
@@ -126,6 +127,7 @@ test "DiffusionGemma CUDA session bounds the waste of a reused temporary while i
 }
 
 test "DiffusionGemma resident video checks image attachments before projector admission" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     const a = std.testing.allocator;
     var request = MediaRequest{};
     defer request.deinit(a);
@@ -183,6 +185,7 @@ fn parseProcessorImageTokenBudget(a: std.mem.Allocator, bytes: []const u8) !?usi
 }
 
 test "DiffusionGemma reads its image budget from the checkpoint processor" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     const a = std.testing.allocator;
     try std.testing.expectEqual(@as(?usize, 280), try parseProcessorImageTokenBudget(a,
         \\{"image_processor":{"max_soft_tokens":280,"patch_size":16},"video_processor":{"max_soft_tokens":70}}
@@ -231,6 +234,7 @@ fn testClip(a: std.mem.Allocator) ![]u8 {
 }
 
 test "DiffusionGemma resident video checks the real projector and MP4 before inference" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     const a = std.testing.allocator;
     const vision = (try testProjectorPath(a)) orelse return error.SkipZigTest;
     defer a.free(vision);
@@ -255,6 +259,7 @@ test "DiffusionGemma resident video checks the real projector and MP4 before inf
 }
 
 test "DiffusionGemma resident video checks the Metal projector weight lookup lifecycle" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -267,6 +272,7 @@ test "DiffusionGemma resident video checks the Metal projector weight lookup lif
 }
 
 test "DiffusionGemma resident Metal projects the real video clip from its separate checkpoint" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -289,6 +295,7 @@ test "DiffusionGemma resident Metal projects the real video clip from its separa
 }
 
 test "DiffusionGemma CUDA serving session selects the resident BF16 text path on a qualified device" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const path = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -309,7 +316,7 @@ test "DiffusionGemma CUDA serving session selects the resident BF16 text path on
         fn publish(raw: *anyopaque, block: []const u32) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.emitted += block.len;
-            self.sampled_on_device = arithmetic.cudaEnabled() and diffusion.model.cudaGroupedExpertTransfers();
+            self.sampled_on_device = arithmetic.cudaEnabled();
         }
     };
     var sink: Sink = .{};
@@ -317,7 +324,7 @@ test "DiffusionGemma CUDA serving session selects the resident BF16 text path on
     defer _ = arithmetic.setResidentText(previous);
     var cb = resident.device.computeBackend();
     const prompt = [_]i64{ 2, 105, 2364, 107, 9259, 236764, 1902, 106, 107, 105, 4368, 107 };
-    var request = try diffusion.TextRequest.init(a, &cb, &resident.weights, &prompt, 17, .{ .context = &sink, .publish = Sink.publish });
+    var request = try diffusion.TextRequest.init(a, &cb, resident.planned, &prompt, 17, .{ .context = &sink, .publish = Sink.publish });
     defer request.deinit();
     try std.testing.expect(request.device_sampling);
     const result = try diffusion.generate(&request, diffusion.canvas_length, &.{}, .{});
@@ -340,10 +347,8 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
         device: Device,
         bf16_upload_fallbacks: ?@import("../ops/cuda/mapped_readonly_bank.zig").UploadFallbacks = null,
         weights: diffusion.model.TextModel,
-        /// The planned text forward over `weights` (the default where the
-        /// backend supports it; `ANTFLY_DIFFUSIONGEMMA_PLANNED=0` turns it
-        /// off); null serves from the resident forward.
-        planned: ?*planned_forward.Planned = null,
+        /// The planned text forward over `weights`.
+        planned: *planned_forward.Planned = undefined,
         source_provider: ?mps.Provider = null,
         projector: ?*projector_mod.ProjectorStore = null,
         scheduler: Scheduler = .{},
@@ -437,12 +442,13 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
         };
 
         pub fn load(a: std.mem.Allocator, manifest: *const Manifest) !backends.Session {
-            return loadWithHostAdmission(a, manifest, null, false, true);
+            return loadWithHostAdmission(a, manifest, null, false);
         }
 
-        /// `allow_automatic_plan` is false when load admission could not fund
-        /// the resident expert banks (`load_plan.diffusionGemmaLoadPlan`).
-        pub fn loadWithHostAdmission(a: std.mem.Allocator, manifest: *const Manifest, admission: ?@import("../ops/cuda/load_plan.zig").PlaneHostAdmission, host_funded: bool, allow_automatic_plan: bool) !backends.Session {
+        /// `host_funded`: the load admitted the expert banks as host pages
+        /// the device reads from the file (`load_plan.diffusionGemmaLoadPlan`,
+        /// the mapped placement) rather than as uploads.
+        pub fn loadWithHostAdmission(a: std.mem.Allocator, manifest: *const Manifest, admission: ?@import("../ops/cuda/load_plan.zig").PlaneHostAdmission, host_funded: bool) !backends.Session {
             const path = manifest.gguf_path orelse return error.MissingCheckpoint;
             const self = try a.create(Self);
             errdefer a.destroy(self);
@@ -455,7 +461,9 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
                 @import("antfly_platform").env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_REQUEST_HIGH_WATER_REUSE", true);
             errdefer if (self.bf16_upload_fallbacks) |*fallbacks| fallbacks.deinit(a);
             errdefer self.deinitDevice();
-            if (backend_kind == .cuda and allow_automatic_plan and !host_funded) {
+            // The resident BF16 text weights where the device qualifies, as the
+            // load plan sized them; F32 projections elsewhere.
+            if (backend_kind == .cuda) {
                 const cfg = try @import("model_definition.zig").diffusionGemmaBackboneFromStore(a, self.store);
                 const info = self.device.ctx.info;
                 if (arithmetic.residentTextQualified(self.store, cfg.num_hidden_layers, cfg.num_experts_per_tok, info.compute_major, info.compute_minor)) {
@@ -489,12 +497,15 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             const previous_site = enterMemorySite(.weights);
             defer _ = enterMemorySite(previous_site);
             self.weights = try diffusion.model.TextModel.loadGguf(&self.device.computeBackend(), a, self.store);
-            if (planned_forward.requested() and planned_forward.supported(&self.device.computeBackend(), &self.weights)) {
-                errdefer self.weights.deinit(&self.device.computeBackend());
-                self.planned = try planned_forward.Planned.create(a, self.device.computeBackend(), &self.weights);
-                if (self.projector) |projector| try self.planned.?.attachProjector(projector);
-                std.log.info("diffusion text forward: planned, tower {s}", .{if (self.planned.?.hasTower()) "planned" else "resident"});
+            errdefer self.weights.deinit(&self.device.computeBackend());
+            if (!planned_forward.supported(&self.device.computeBackend(), &self.weights)) {
+                std.log.err("DiffusionGemma's planned forward needs BF16 routed expert banks (a BF16 GGUF) and a backend with grouped attention, device routes and routed experts", .{});
+                return error.UnsupportedDiffusionBackend;
             }
+            self.planned = try planned_forward.Planned.create(a, self.device.computeBackend(), &self.weights);
+            errdefer self.planned.destroy();
+            if (self.projector) |projector| try self.planned.attachProjector(projector);
+            std.log.info("diffusion text forward: planned, tower {s}", .{if (self.planned.hasTower()) "planned" else "source"});
             return self.asSession();
         }
 
@@ -517,45 +528,17 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             // The planned forward charges its own phases (the plan's measured
             // peaks or the forward's tensor bounds); the media phase runs
             // before the text phases, so it is charged against them, not added.
-            if (self.planned) |planned| {
-                var estimate = try planned.estimate(reserved, aligned_output, has_media, prepared.workspace);
-                estimate.host_metadata_bytes +|= prepared.host;
-                if (has_media) estimate.host_metadata_bytes +|= reserved *| @as(usize, cfg.hidden_size) *| 4;
-                if (estimate.retained_tokens > cfg.max_position_embeddings) return error.PromptTooLong;
-                return self.generateAdmitted(a, session, control, prepared, encoding, tokenizer, rendered, prompt, prompt_count, limit, stops, sink, estimate, has_media);
-            }
-            var estimate = try self.memory.requestEstimate(cfg, reserved, aligned_output, has_media);
-            if (backend_kind == .cuda) diffusion.reserveCudaReferenceWorkspace(&estimate, cfg, has_media);
-            const text_scratch = estimate.scratch_bytes;
-            if (self.source_provider != null) mps.reserveWorkspace(&estimate, cfg.hidden_size, cfg.vocab_size, cfg.num_experts_per_tok);
-            const source_scratch = estimate.scratch_bytes - text_scratch;
-            if (estimate.retained_tokens > cfg.max_position_embeddings) return error.PromptTooLong;
-            if (backend_kind == .metal) {
-                // The tower (or the clip's decode and frame projection) runs
-                // and frees its workspace before the text request allocates
-                // anything: KV, prefill and refinement scratch, logits. Each
-                // phase needs its own peak, so a component is charged the
-                // larger of the two, plus the encoded media that outlive the
-                // tower. Summing them refused 8 images (7.29 GB against the
-                // 7.25 GB cap, host scratch included) though neither phase
-                // came near it. CUDA keeps the sum: the tower's widened
-                // temporary cache outlives the tower.
-                estimate.scratch_bytes = @max(estimate.scratch_bytes, prepared.workspace);
-                estimate.host_metadata_bytes = @max(estimate.host_metadata_bytes, prepared.host) +| prepared.retained;
-            } else {
-                estimate.host_metadata_bytes +|= prepared.host;
-                estimate.scratch_bytes +|= prepared.workspace;
-            }
+            var estimate = try self.planned.estimate(reserved, aligned_output, has_media, prepared.workspace);
+            estimate.host_metadata_bytes +|= prepared.host;
             if (has_media) estimate.host_metadata_bytes +|= reserved *| @as(usize, cfg.hidden_size) *| 4;
-            if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES"))
-                std.log.info("diffusion admission prompt_rows={d} kv={d} scratch={d} (text {d}, source arithmetic {d}, media {d}) host={d} (media {d})", .{ reserved, estimate.kv_bytes, estimate.scratch_bytes, text_scratch, source_scratch, prepared.workspace, estimate.host_metadata_bytes, prepared.host });
+            if (estimate.retained_tokens > cfg.max_position_embeddings) return error.PromptTooLong;
             return self.generateAdmitted(a, session, control, prepared, encoding, tokenizer, rendered, prompt, prompt_count, limit, stops, sink, estimate, has_media);
         }
 
         fn generateAdmitted(self: *Self, a: std.mem.Allocator, session: backends.Session, control: Control, prepared: *const MediaRequest, encoding: media.PromptEncoding, tokenizer: Tokenizer, rendered: []const u8, prompt: []const i64, prompt_count: *usize, limit: usize, stops: []const u32, sink: diffusion.TextRequest.Sink, estimate: @import("../runtime/tier/memory.zig").Estimate, has_media: bool) !diffusion.Generation {
             const reserved = estimate.prompt_tokens;
             if (@import("antfly_platform").env.getenvBool("ANTFLY_DIFFUSIONGEMMA_TRACE_PHASES"))
-                std.log.info("diffusion admitted {s} prompt_rows={d} kv={d} scratch={d} host={d}", .{ if (self.planned != null) "planned" else "resident", reserved, estimate.kv_bytes, estimate.scratch_bytes, estimate.host_metadata_bytes });
+                std.log.info("diffusion admitted prompt_rows={d} kv={d} scratch={d} host={d}", .{ reserved, estimate.kv_bytes, estimate.scratch_bytes, estimate.host_metadata_bytes });
             var waiter: Scheduler.Waiter = .{};
             try self.scheduler.selectReady(&waiter, &self.gate, control);
             defer Scheduler.leave(&waiter);
@@ -578,11 +561,11 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             defer _ = enterMemorySite(previous_site);
             var temporaries: MediaTemporaries = if (comptime backend_kind == .cuda) .widen(&self.device, has_media) else .{};
             errdefer if (comptime backend_kind == .cuda) temporaries.restore(&self.device);
-            const planned_tower = if (self.planned) |planned| planned.hasTower() else false;
+            const planned_tower = self.planned.hasTower();
             var images = if (prepared.images.items.len == 0)
                 null
             else if (planned_tower)
-                try self.planned.?.projectImages(a, prepared.images.items, .torchvision_bicubic)
+                try self.planned.projectImages(a, prepared.images.items, .torchvision_bicubic)
             else
                 try projector_mod.encodeProjectedImagesWithResample(&cb, a, self.projector.?, prepared.images.items, .torchvision_bicubic);
             defer if (images) |*rows| rows.deinit();
@@ -605,9 +588,8 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             if (final_ids.len > reserved) return error.PromptTooLong;
             prompt_count.* = final_ids.len;
             _ = enterMemorySite(.kv_cache);
-            var request = try diffusion.TextRequest.init(a, &cb, &self.weights, final_ids, 17, controlled);
+            var request = try diffusion.TextRequest.init(a, &cb, self.planned, final_ids, 17, controlled);
             defer request.deinit();
-            request.planned = self.planned;
             const features = if (images) |*rows| rows.promptRows() else if (clip) |*v| v.images.promptRows() else null;
             if (features) |rows| request.vision = .{
                 .start_id = try multimodal.singleTokenId(a, tokenizer, "<|image>"),
@@ -639,7 +621,7 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             const self: *Self = @ptrCast(@alignCast(ptr));
             const previous_resident = self.enterResidentText();
             defer _ = arithmetic.setResidentText(previous_resident);
-            if (self.planned) |planned| planned.destroy();
+            self.planned.destroy();
             self.weights.deinit(&self.device.computeBackend());
             if (self.source_provider) |*provider| provider.close();
             if (self.projector) |source| source.releaseResidentWeights(&self.device.computeBackend());
@@ -773,3 +755,5 @@ pub fn ServingPipeline(comptime kind: backends.BackendType) type {
         }
     };
 }
+
+const built_architectures = @import("built.zig");

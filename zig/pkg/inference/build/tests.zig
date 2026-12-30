@@ -172,14 +172,6 @@ pub fn create(ctx: Context) Suite {
     tests.root_module.addImport("antfly_reader_config", ctx.graph.reader_config_mod);
     tests.root_module.addImport("inference_internal", tests.root_module);
     if (ctx.backend.enable_cuda) {
-        const fast_root = b.createModule(.{ .root_source_file = ctx.path("src/test_gliner25_fast_f32.zig"), .target = ctx.target, .optimize = ctx.optimize });
-        var fast_imports = tests.root_module.import_table.iterator();
-        while (fast_imports.next()) |entry| fast_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
-        fast_root.link_libc = true;
-        const fast_tests = b.addTest(.{ .root_module = fast_root, .filters = &.{"GLiNER fast FP32"} });
-        const fast_run = ctx.addRunArtifact(fast_tests);
-        fast_run.setEnvironmentVariable("ANTFLY_REQUIRE_CUDA_TESTS", "1");
-        ctx.step("test-gliner25-fast-f32", "Require CUDA and validate accurate Tensor Core projections").dependOn(&fast_run.step);
         const attention_root = b.createModule(.{ .root_source_file = ctx.path("src/test_gliner25_fp32_attention.zig"), .target = ctx.target, .optimize = ctx.optimize });
         var imports = tests.root_module.import_table.iterator();
         while (imports.next()) |entry| attention_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
@@ -212,7 +204,9 @@ pub fn create(ctx: Context) Suite {
         .test_runner = runtime_filter_test_runner,
         .max_rss = tests.step.max_rss,
     });
-    ctx.step("check-inference-tests", "Type-check the inference tests without emitting a binary").dependOn(&test_check.step);
+    const check_tests_step = ctx.step("check-inference-tests", "Type-check the inference tests without emitting a binary (honors -Dtest-architectures)");
+    check_tests_step.dependOn(&test_check.step);
+    check_tests_step.dependOn(&@import("commands.zig").addArchConfigAudit(ctx).step);
 
     // Keep the standalone server's CLI and configuration parsing covered too.
     // `src/inference.zig` does not import `src/main.zig`, so tests declared by
@@ -351,7 +345,7 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
     const selected_test_filters = suite.selected_test_filters;
     const run_tests = suite.run_tests;
     const run_cli_tests = suite.run_cli_tests;
-    const quant_kernel_codegen_test_check = checks.codegen;
+    const tile_kernel_codegen_check = checks.codegen;
     const cuda_artifact_source_policy_check = checks.cuda_source;
     const run_quant_kernel_metal_runtime_check_tests = checks.metal_runtime;
     const run_bge_m3_e2e_bench_tests = checks.bge_benchmark;
@@ -410,7 +404,7 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
     while (training_graph_imports.next()) |entry| training_graph_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
     const training_graph_tests = b.addTest(.{
         .root_module = training_graph_root,
-        .filters = &.{ "plan compute", "primitive elementwise", "GLiDE CUDA vision", "GLiDE CUDA hybrid adjoints", "CUDA generic paged attention reads authoritative", "CUDA eager paged attention splits", "stateful: paged attention", "stateful: causal attention", "CompiledTrainSession", "seeded training", "recomputed training", "buildForwardGraph:", "qwen3_5", "decoder graph cache", "cached decoder graph preparation", "model program capture", "TracingCompute", "arena placement", "buffer plan", "EmbeddingGemma2 CUDA tape", "EmbeddingGemma2 projection", "EmbeddingGemma2 objective", "EmbeddingGemma2 checkpoint", "EmbeddingGemma2 SplitMix", "EmbeddingGemma2 optimizer", "EmbeddingGemma2 resident adapter", "packed Adam", "EG2 checkpoint", "owned staging", "CUDA command workspace", "layout planner" },
+        .filters = &.{ "plan compute", "primitive elementwise", "CUDA generic paged attention reads authoritative", "CUDA eager paged attention splits", "stateful: paged attention", "stateful: causal attention", "CompiledTrainSession", "seeded training", "recomputed training", "buildForwardGraph:", "qwen3_5", "decoder graph cache", "cached decoder graph preparation", "model program capture", "TracingCompute", "arena placement", "buffer plan", "EmbeddingGemma2 CUDA tape", "EmbeddingGemma2 projection", "EmbeddingGemma2 objective", "EmbeddingGemma2 checkpoint", "EmbeddingGemma2 SplitMix", "EmbeddingGemma2 optimizer", "EmbeddingGemma2 resident adapter", "packed Adam", "EG2 checkpoint", "owned staging", "CUDA command workspace", "layout planner" },
     });
     ctx.step("test-training-graph", "Check semantic plan capture, autodiff, buffer reuse and checkpoint layouts").dependOn(&ctx.addRunArtifact(training_graph_tests).step);
     const lifecycle_root = b.createModule(.{ .root_source_file = ctx.path("src/test_cuda_allocation_lifecycle.zig"), .target = ctx.target, .optimize = ctx.optimize });
@@ -623,7 +617,7 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
         cancellation_e2e_step.dependOn(integration);
         if (selected_test_filters.len == 0) test_step.dependOn(cancellation_e2e_step);
     }
-    test_step.dependOn(&quant_kernel_codegen_test_check.step);
+    test_step.dependOn(&tile_kernel_codegen_check.step);
     test_step.dependOn(&cuda_artifact_source_policy_check.step);
     test_step.dependOn(&run_quant_kernel_metal_runtime_check_tests.step);
     test_step.dependOn(&run_tests.step);
@@ -653,7 +647,7 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
     run_gliner25_cuda_tests.setEnvironmentVariable("ANTFLY_REQUIRE_CUDA_TESTS", "1");
     const cuda_step = ctx.step("test-gliner25-cuda", "Run required-hardware GLiNER2.5 CUDA parity, optimizer and lifecycle tests");
     cuda_step.dependOn(&run_gliner25_cuda_tests.step);
-    cuda_step.dependOn(&quant_kernel_codegen_test_check.step);
+    cuda_step.dependOn(&tile_kernel_codegen_check.step);
     cuda_step.dependOn(&cuda_artifact_source_policy_check.step);
     // Serving qualification is separate from the optimizer/kernel gate above.
     // A passing run requires real pinned artifacts and the production policy;

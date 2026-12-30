@@ -21,7 +21,7 @@ test {
     _ = @import("graph/training.zig");
     _ = @import("graph/seeded_training_test.zig");
     _ = @import("graph/recomputed_training_test.zig");
-    _ = @import("finetune/glide_adapters.zig");
+    _ = @import("finetune/decider_adapters.zig");
     _ = @import("architectures/qwen2_graph.zig");
     _ = @import("graph/execution.zig");
     _ = @import("execution/capture.zig");
@@ -33,7 +33,7 @@ test {
     _ = @import("finetune/embedding_gemma2_checkpoint.zig");
     _ = @import("finetune/checkpoint_publication.zig");
     _ = @import("finetune/packed_adam.zig");
-    _ = @import("finetune/glide_vision.zig");
+    _ = @import("finetune/decider_adapters.zig");
     _ = @import("ops/cuda/buffer.zig");
     _ = @import("plan/root.zig");
     _ = @import("plan/layout.zig");

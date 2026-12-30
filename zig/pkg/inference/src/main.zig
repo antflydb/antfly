@@ -314,8 +314,11 @@ pub fn runFromArgs(
     if (std.mem.eql(u8, args[0], "gguf-merge")) return inference.native_gguf_merge.main(allocator, init.io, args[1..]);
     // Kernel generation and CUDA kernel benchmarks are architecture
     // independent and dev-only: they ship in no production CLI.
-    if (std.mem.eql(u8, args[0], "quant-kernel-codegen")) return inference.native_quant_kernel_codegen.main(allocator, init.io, args[1..]);
+    if (std.mem.eql(u8, args[0], "wgsl-quant-fixtures")) return writeWgslQuantFixtures(allocator, init.io, args[1..]);
     if (std.mem.eql(u8, args[0], "bench-cuda")) return inference.cuda_microbench.main(allocator, init.io, args[1..]);
+    if (std.mem.eql(u8, args[0], "cuda-check")) return inference.cuda_info.checkMain(allocator, init.io, args[1..]);
+    if (std.mem.eql(u8, args[0], "metal-info")) return inference.printMetalInfo();
+    if (std.mem.eql(u8, args[0], "inspect")) return inference.native_inspect.main(allocator, args[1..]);
     if (comptime inference.dev.all_architectures) return runCommand(init, allocator, usage_name, args);
     if (std.mem.eql(u8, args[0], "version")) return printVersion(usage_name);
     // A -Ddev-architectures build carries only the architecture subcommands:
@@ -324,6 +327,17 @@ pub fn runFromArgs(
     if (!std.mem.eql(u8, args[0], "--help") and !std.mem.eql(u8, args[0], "-h") and !std.mem.eql(u8, args[0], "help"))
         print("unknown command for a -Ddev-architectures build: {s}\n", .{args[0]});
     printUsage(usage_name);
+}
+
+/// Conformance data for web/test-webgpu-quant-conformance.mjs (not checked in).
+fn writeWgslQuantFixtures(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) !void {
+    if (args.len != 1) {
+        print("usage: antfly-inference-dev wgsl-quant-fixtures <fixtures.bin>\n", .{});
+        return error.InvalidArguments;
+    }
+    const data = try inference.graph.quant_kernel_wgsl_renderer.renderFixtures(allocator);
+    defer allocator.free(data);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = args[0], .data = data });
 }
 
 fn runCommand(
@@ -386,10 +400,6 @@ fn runCommand(
         try inference.finetune_cli.main(init, command_args);
     } else if (std.mem.eql(u8, command, "cuda-info")) {
         try inference.cuda_info.main(allocator, init.io, command_args);
-    } else if (std.mem.eql(u8, command, "metal-info")) {
-        inference.printMetalInfo();
-    } else if (std.mem.eql(u8, command, "smoke")) {
-        try inference.native_smoke.main(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "list")) {
         try listModels(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "pull")) {
@@ -781,6 +791,7 @@ pub fn listModels(allocator: std.mem.Allocator, io: std.Io, args: []const []cons
 fn pullModel(allocator: std.mem.Allocator, io: std.Io, usage_name: []const u8, args: []const []const u8) !void {
     if (args.len == 0) {
         print("usage: {s} pull <owner/name|hf:owner/name>[:gguf|:gguf:Q4_K_M|:mmproj] [--token <hf-token>] [--models-dir <dir>] [--tasks <task1,task2>] [--capabilities <cap1,cap2>] [--projector <auto|none|Q8_0|filename>] [--max-artifact-bytes <n>] [--max-model-bytes <n>]\n", .{usage_name});
+        print("       {s} pull hf:<owner>/<repo>[@revision] --type memory_module [--models-dir <dir>]\n", .{usage_name});
         print("       {s} pull hf:<owner>/<repo>[@revision] --type predictor [--name <predictor-name>] [--ml-dir <dir>] [--file <repo-path>] [--framework auto|onnx|xgboost|lightgbm]\n", .{usage_name});
         print("       {s} pull <https-url-to-tabular-artifact> --name <predictor-name> [--ml-dir <dir>] [--token <bearer-token>]\n", .{usage_name});
         print("variants: <model-ref>:gguf, <model-ref>:gguf:Q4_K, <model-ref>:onnx, <model-ref>:hybrid, <model-ref>:safetensors; append @<branch|tag|commit> to any format\n", .{});
@@ -795,6 +806,7 @@ fn pullModel(allocator: std.mem.Allocator, io: std.Io, usage_name: []const u8, a
 
     // Parse optional --token flag
     var token: ?[]const u8 = null;
+    var memory_module = false;
     var tasks_csv: ?[]const u8 = null;
     var capabilities_csv: ?[]const u8 = null;
     var models_dir: []const u8 = defaultModelsDir(allocator);
@@ -810,6 +822,10 @@ fn pullModel(allocator: std.mem.Allocator, io: std.Io, usage_name: []const u8, a
             models_dir = args[i + 1];
             i += 1;
         } else if (std.mem.eql(u8, args[i], "--ml-dir") and i + 1 < args.len) {
+            i += 1;
+        } else if (std.mem.eql(u8, args[i], "--type")) {
+            if (memory_module or i + 1 >= args.len or !std.mem.eql(u8, args[i + 1], "memory_module")) return error.InvalidArguments;
+            memory_module = true;
             i += 1;
         } else if (std.mem.eql(u8, args[i], "--tasks") and i + 1 < args.len) {
             tasks_csv = args[i + 1];
@@ -839,6 +855,7 @@ fn pullModel(allocator: std.mem.Allocator, io: std.Io, usage_name: []const u8, a
     var reg = inference.registry.ModelRegistry.init(allocator, models_dir);
     defer reg.deinit();
     try reg.pull(io, ref, .{
+        .memory_module = memory_module,
         .token = token,
         .max_artifact_bytes = max_artifact_bytes,
         .max_model_bytes = max_model_bytes,
@@ -872,6 +889,16 @@ fn printUsage(usage_name: []const u8) void {
     if (comptime inference.dev.all_architectures) {
         printTaskUsage(usage_name);
         print("\n", .{});
+        // These go through the server's model manager, which reaches every
+        // architecture, so -Ddev-architectures builds leave them out.
+        print(
+            \\Development commands (all-architecture builds):
+            \\  compare <native-model-dir> <reference-model-dir> <prompt> [...]  Compare inference backends or implementations
+            \\  compile-artifact <model-dir> <prompt> [...]                     Compile one or more traced generation artifacts
+            \\  run-artifact <artifact-or-manifest> [<prompt>|--validate] [...]  Run or validate a compiled offline artifact
+            \\
+            \\
+        , .{});
     }
     inference.dev.printUsage(usage_name);
     printArchitectureIndependentUsage();
@@ -881,8 +908,11 @@ fn printArchitectureIndependentUsage() void {
     print(
         \\Development commands (every build):
         \\  gguf-merge <first-shard.gguf> <output.gguf>  Merge a split GGUF checkpoint into one file
-        \\  quant-kernel-codegen [--check|--write|...]    Verify or rewrite dev-generated quant kernel sources
+        \\  wgsl-quant-fixtures <fixtures.bin>            Write WebGPU quant shader conformance data
         \\  bench-cuda [options]                          Benchmark CUDA kernel shapes and record kernel evidence
+        \\  cuda-check <check>...                         CUDA kernel smoke checks and Gemma 4 GGUF/HF weight parity
+        \\  metal-info                                    Inspect Metal build and device availability
+        \\  inspect <model-dir>                           Report GGUF tensor coverage without loading weights
         \\
     , .{});
 }
@@ -899,20 +929,15 @@ fn printTaskUsage(usage_name: []const u8) void {
         \\  rerank    Run native text reranking from the command line
         \\  generate  Run native text generation from the command line
         \\  chat      Interactive chat with a local model (pulls known models on first use)
-        \\  compile-artifact Compile one or more traced generation artifacts
         \\  export    Convert a model artifact to ONNX, GGUF, or safetensors
         \\  quantize  Create a quantized model variant
-        \\  run-artifact Run or validate a compiled offline artifact
         \\  transcribe Run native audio transcription from the command line
         \\  diarize    Run native speaker diarization from the command line
         \\  shots      Run native video shot-boundary detection from the command line
         \\  read      Run image/document reading from the command line
         \\  extract   Run entity extraction or version 2 extraction with --request
-        \\  compare   Compare inference backends or implementations
         \\  finetune  Run fine-tuning recipes, datasets, adapters, train/eval, and workflows
-        \\  smoke     Run a native GGUF/SafeTensors smoke test
         \\  cuda-info Inspect CUDA Driver API availability and optionally run CUDA smoke checks
-        \\  metal-info Inspect Metal device availability
         \\  list      List available models
         \\  pull      Download a HuggingFace model, or pull a hosted tabular_model.json predictor URL
         \\  convert   Convert a native ML model (XGBoost/LightGBM/ONNX) to the antfly tabular IR

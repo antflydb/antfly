@@ -349,6 +349,7 @@ pub const Gate = struct {
 };
 
 test "boundary qualification request feature union respects whole-item replacements" {
+    try built_architectures.skipUnless(.gliner);
     var request = try wire.parseJson(std.testing.allocator,
         \\{"schema_version":2,"model":"boundary","schema":{"entities":["person"]},"options":{"include_spans":true},"inputs":[{"content":"Ada"},{"content":"Tokyo","schema":{"classifications":[{"name":"topic","labels":["a","b"],"max_labels":null,"ordered":false}]},"options":{"word_splitter":"char"}}]}
     , .{});
@@ -362,6 +363,7 @@ test "boundary qualification request feature union respects whole-item replaceme
 }
 
 test "boundary qualification distinguishes single-window source and explicit or global native decoders" {
+    try built_architectures.skipUnless(.gliner);
     var request = try wire.parseJson(std.testing.allocator,
         \\{"schema_version":2,"model":"boundary","schema":{"joint_ie":{"entities":{"person":{}}}},"inputs":[
         \\{"content":"Ada"},
@@ -398,6 +400,7 @@ test "boundary qualification distinguishes single-window source and explicit or 
 }
 
 test "boundary qualification resolved decoder features follow service defaults and mixed tasks" {
+    try built_architectures.skipUnless(.gliner);
     var request = try wire.parseJson(std.testing.allocator,
         \\{"schema_version":2,"model":"boundary","schema":{"joint_ie":{"entities":{"person":{}}}},"inputs":[{"content":"Ada"}]}
     , .{});
@@ -446,6 +449,7 @@ test "boundary qualification resolved decoder features follow service defaults a
 }
 
 test "boundary qualification source words preserve Unicode and release every failed allocation" {
+    try built_architectures.skipUnless(.gliner);
     const Exercise = struct {
         fn run(a: Allocator) !void {
             try std.testing.expectEqual(@as(usize, 2), try sourceWords(a, "Cafe 東京", .{}));
@@ -463,6 +467,7 @@ test "boundary qualification source words preserve Unicode and release every fai
 }
 
 test "boundary qualification request cancellation preserves schema and closed policy" {
+    try built_architectures.skipUnless(.gliner);
     var request = try wire.parseJson(std.testing.allocator,
         \\{"schema_version":2,"model":"boundary","schema":{"entities":["person"]},"inputs":[{"content":"Ada"}]}
     , .{});
@@ -483,6 +488,7 @@ test "boundary qualification request cancellation preserves schema and closed po
 }
 
 test "boundary qualification geometry separates original source window and padded tokens" {
+    try built_architectures.skipUnless(.gliner);
     // Borrowed scalar metadata only; no arena, tensor or model is constructed.
     const sample = processor.Sample{ .original_text = "Cafe 東京", .schema_fingerprint = @splat(0), .input_ids = &.{ 1, 2, 3 }, .words = &.{}, .groups = &.{}, .queries = &.{}, .classification_labels = &.{}, .enum_choices = &.{}, .prefix_word_count = 7, .body_word_count = 3, .terminal_period_added = true, .is_joint_ie = false };
     var prepared: processor.PreparedBatch = undefined;
@@ -503,6 +509,7 @@ test "boundary qualification geometry separates original source window and padde
 }
 
 test "boundary qualification canonical feature matrix covers every task and option family" {
+    try built_architectures.skipUnless(.gliner);
     const Case = struct {
         name: []const u8,
         schema: []const u8,
@@ -1162,6 +1169,7 @@ fn familyIdentity(checkpoint: pipeline.FamilyCheckpoint) !artifact.Identity {
 // Reproducible policy measurement over the exact committed Python captures.
 // Loads tokenizer/config sidecars only; model weights are never opened.
 test "GLiNER2.5 multilingual family qualification measures exact captured wire geometry" {
+    try built_architectures.skipUnless(.gliner);
     const fixtures = @import("../architectures/gliner/boundary_parity_test.zig");
     const c_file = @import("../util/c_file.zig");
     const platform = @import("antfly_platform");
@@ -1247,6 +1255,7 @@ test "GLiNER2.5 multilingual family qualification measures exact captured wire g
 // is reviewed against these printed numbers; a future narrowing of that row
 // below an observed value here is a release regression, not just a test edit.
 test "gliner boundary qualification measures pinned base checkpoint production geometry" {
+    try built_architectures.skipUnless(.gliner);
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_BASE_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     const c_file = @import("../util/c_file.zig");
@@ -1557,6 +1566,7 @@ fn measureLongDocumentGeometry(
 // showed 1024-word windows completing real sections several times faster
 // than 4096-word windows, at the cost of more windows per long document).
 test "gliner boundary qualification measures pinned base checkpoint long-document production geometry" {
+    try built_architectures.skipUnless(.gliner);
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_BASE_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     const c_file = @import("../util/c_file.zig");
@@ -1590,6 +1600,7 @@ test "gliner boundary qualification measures pinned base checkpoint long-documen
 }
 
 test "boundary qualification Gate accepts short window prompts and composed windows" {
+    try built_architectures.skipUnless(.gliner);
     var request = try wire.parseJson(std.testing.allocator,
         \\{"schema_version":2,"model":"boundary","schema":{"entities":["person","org","model","component","decision","concept"],"relations":[{"type":"uses"},{"type":"replaces"},{"type":"about"}]},"options":{"long_document":{"mode":"window"}},"inputs":[{"content":"Use EmbeddingGemma instead of Qwen."}]}
     , .{});
@@ -1612,6 +1623,7 @@ test "boundary qualification Gate accepts short window prompts and composed wind
 }
 
 test "base allow-overlap qualification preserves exact identity backend features and original geometry bounds" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const fixture = try @import("../architectures/gliner/boundary_parity_test.zig").fixtureBytes(a, "base_overlap_allow_reference.json");
     defer a.free(fixture);
@@ -1657,6 +1669,7 @@ test "base allow-overlap qualification preserves exact identity backend features
 }
 
 test "allow-overlap postprocess retains bounded crossings nesting adjacency and exact tie order" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const decode = @import("../pipelines/gliner_boundary_decode.zig");
     const candidates = [_]decode.Candidate{
@@ -1675,3 +1688,5 @@ test "allow-overlap postprocess retains bounded crossings nesting adjacency and 
     invalid[0].probability = std.math.nan(f32);
     try std.testing.expectError(error.NonFiniteBoundaryScore, decode.resolveOverlaps(a, &invalid, .allow, .{}));
 }
+
+const built_architectures = @import("../architectures/built.zig");

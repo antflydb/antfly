@@ -295,6 +295,29 @@ pub const Fence = struct {
 };
 
 pub fn loadFence(alloc: std.mem.Allocator, txn: anytype, receiver: Namespace, transition_id: u64, attempt: Attempt, source_pin: Digest) !?Fence {
+    return loadReceiverFence(alloc, txn, .{
+        .receiver = receiver,
+        .transition_id = transition_id,
+        .attempt = attempt,
+        .source_pin = source_pin,
+    });
+}
+
+const ExpectedCopy = struct {
+    receiver: Namespace,
+    transition_id: u64,
+    attempt: Attempt,
+    source_pin: Digest,
+};
+
+/// Receiver replay sees imported rows before their guarded artifacts and
+/// witnesses. Only the active copy can supply their proofs. No ownership or
+/// completion credit is conferred by observing this fence.
+pub fn pendingProducerFence(alloc: std.mem.Allocator, txn: anytype) !?Fence {
+    return loadReceiverFence(alloc, txn, null);
+}
+
+fn loadReceiverFence(alloc: std.mem.Allocator, txn: anytype, expected: ?ExpectedCopy) !?Fence {
     const state_raw = txn.get(merge.key) catch |err| {
         if (err == error.NotFound) return null;
         return err;
@@ -302,6 +325,7 @@ pub fn loadFence(alloc: std.mem.Allocator, txn: anytype, receiver: Namespace, tr
     var state = try merge.decodeAlloc(alloc, state_raw);
     var state_owned = true;
     defer if (state_owned) state.deinit(alloc);
+    if (state.phase != .accepting or state.bootstrap_complete) return null;
     const progress_raw = txn.get(pages.key) catch |err| {
         if (err == error.NotFound) return null;
         return err;
@@ -310,16 +334,19 @@ pub fn loadFence(alloc: std.mem.Allocator, txn: anytype, receiver: Namespace, tr
     var progress_owned = true;
     defer if (progress_owned) progress.deinit();
     const source = progress.value.source;
-    if (!progress.value.receiver_namespace.eql(receiver) or !source.provenance_required or
-        !std.mem.eql(u8, &source.pin_digest, &source_pin) or
-        progress.value.transition_id != transition_id or
-        progress.value.attempt.order(attempt) != .eq or
+    if (expected) |copy| {
+        if (!progress.value.receiver_namespace.eql(copy.receiver) or
+            !std.mem.eql(u8, &source.pin_digest, &copy.source_pin) or
+            progress.value.transition_id != copy.transition_id or
+            progress.value.attempt.order(copy.attempt) != .eq) return null;
+    } else if (!progress.value.provenance_pending) return null;
+    if (!source.provenance_required or
         !merge.copyAllowed(state, .{
             .transition_id = progress.value.transition_id,
             .donor_group_id = progress.value.donor_group_id,
             .receiver_group_id = progress.value.receiver_group_id,
-            .identity_namespace = receiver,
-            .copy_attempt = attempt,
+            .identity_namespace = progress.value.receiver_namespace,
+            .copy_attempt = progress.value.attempt,
         })) return null;
     const state_copy = try alloc.dupe(u8, state_raw);
     errdefer alloc.free(state_copy);

@@ -142,6 +142,8 @@ pub fn entry(comptime op: Op) Entry {
         .moeLinearNoBiasPair => .{ .trace = "moeLinearNoBiasPairOp" },
         .moeScatterAdd => .{ .trace = "moeScatterAddOp" },
         .moeSelectRoutes => .{ .trace = "moeSelectRoutesOp" },
+        .moeSelectRoutesTensor => .{ .trace = "moeSelectRoutesTensorOp" },
+        .moeRoutedExperts => .{ .trace = "moeRoutedExpertsOp" },
         .setMoeExpertScale => .{ .trace = "setMoeExpertScaleOp" },
         .evalTensor => .{ .trace = "evalTensorOp" },
         .argmaxLastRow => .{ .trace = "argmaxLastRowOp" },
@@ -175,7 +177,10 @@ pub fn entry(comptime op: Op) Entry {
         .copyElements => .{ .behavior = .write },
         .encodeLogitsChoice => .{ .behavior = .write },
         .softcappedSumArgmax => .{ .behavior = .write },
+        .copyRows => .{ .behavior = .write },
         .transducerGreedyAdvance => .{ .behavior = .write },
+        .transducerBiasedAdvance => .{ .behavior = .write },
+        .transducerCheckpointRows => .{ .behavior = .write },
         .lstmStepMasked => .{ .behavior = .write },
         .transducerJointInput => .{ .behavior = .pure },
         .transducerJointHead => .{ .behavior = .pure },
@@ -220,6 +225,7 @@ pub fn stepOperands(comptime op: Op) []const []const u8 {
         .rope => &.{"#7"},
         .ropeScaled => &.{"#8"},
         .rmsNormHeadsRope => &.{"#10"},
+        .rmsNormQkvHeadsRope => &.{"position_offset"},
         // row
         .cacheWrite => &.{"#3"},
         .kvCacheWrite => &.{"#5"},
@@ -237,13 +243,15 @@ pub fn stepOperands(comptime op: Op) []const []const u8 {
         .concatRows2D => &.{"#3"},
         // enc_seq: the live key rows of a cached prefix
         .crossAttention => &.{"#7"},
-        // The step's cache row and the visible key range; the range's page
-        // fields move once a page, by value.
-        .pagedRelativeAttention => &.{ "attention.start", "range.visible_start", "range.visible_end" },
+        // The step's cache row, the visible key range and its pages: a
+        // backend that reads the row from the device plans from the whole
+        // page table, so a new page changes no launch.
+        .pagedRelativeAttention => &.{ "attention.start", "range.visible_start", "range.visible_end", "range.first_page", "range.page_count" },
         .logScaledHeadNorm => &.{"position"},
         // A block drafter's position and its live key count.
         .headRmsRope => &.{"start"},
-        .blockGqaAttention => &.{"key_count"},
+        .blockGqaAttention => &.{ "key_count", "first_key" },
+        .copyRows => &.{ "dst_row", "src_row" },
         else => &.{},
     };
 }

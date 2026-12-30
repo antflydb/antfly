@@ -592,6 +592,7 @@ fn writeJson(a: Allocator, io: std.Io, path: []const u8, value: anytype, control
 }
 
 test "boundary training job rejects invalid paths modes precision and combined admission" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const json = "{\"version\":1,\"source_dir\":\"/tmp/source\",\"train_file\":\"/tmp/train.jsonl\",\"output_dir\":\"/tmp/new-run\",\"run\":{\"mode\":\"heads\"}}";
     var parsed = try parse(a, json);
@@ -656,6 +657,7 @@ fn exerciseReceipt(a: Allocator) !void {
 }
 
 test "boundary training job receipts publish atomically without replacement and clean allocation failures" {
+    try built_architectures.skipUnless(.gliner);
     try exerciseReceipt(std.testing.allocator);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, exerciseReceipt, .{});
 }
@@ -678,6 +680,7 @@ fn admissionTestConfig() Config {
 }
 
 test "boundary training job admission splits resident payload from host metadata without losing bytes" {
+    try built_architectures.skipUnless(.gliner);
     var config = admissionTestConfig();
     const source_reserved = 512 * mib;
     const expected = source_reserved + config.memory.job_bytes + config.dataset_limits.max_host_bytes + config.memory.host_bytes + config.memory.backend_bytes;
@@ -700,6 +703,7 @@ test "boundary training job admission splits resident payload from host metadata
 }
 
 test "boundary training job admission retains every preflight split and checks arithmetic overflow" {
+    try built_architectures.skipUnless(.gliner);
     var config = admissionTestConfig();
     config.calibration_file = "/tmp/calibration.jsonl";
     config.test_file = "/tmp/test.jsonl";
@@ -736,6 +740,7 @@ test "boundary training job admission retains every preflight split and checks a
 }
 
 test "boundary training job sizes the progress log to the remaining run" {
+    try built_architectures.skipUnless(.gliner);
     // 34,264 steps of 2 microbatches: the run that a fixed 64 MiB cap stopped
     // at 57,505 microbatches (about 1.2 KB per report).
     const whole = try progressBudget(34_264, 2, 0);
@@ -751,6 +756,7 @@ test "boundary training job sizes the progress log to the remaining run" {
 }
 
 test "boundary training job forwards resource overrides without changing semantic run options" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const parsed = try parse(a,
         \\{"version":1,"source_dir":"/tmp/source","train_file":"/tmp/train.jsonl","output_dir":"/tmp/new-run","run":{"mode":"full"},"training_limits":{"encoder":{"max_forward_tensor_bytes":17179869184},"resident":{"program":{"max_capture_bytes":2147483648,"max_working_bytes":2147483648,"instruction":{"primitive":{"max_scatter_work":268435456}}}}}}
@@ -780,6 +786,7 @@ test "boundary training job forwards resource overrides without changing semanti
 }
 
 test "boundary training job cooperative pause combines callback and invocation limit" {
+    try built_architectures.skipUnless(.gliner);
     const Flag = struct {
         requested: bool = false,
         pub fn read(raw: ?*const anyopaque) bool {
@@ -831,14 +838,18 @@ fn exerciseConfigSnapshot(a: Allocator) !void {
 }
 
 test "boundary training job config snapshot binds consumed bytes and cleans allocation failures" {
+    try built_architectures.skipUnless(.gliner);
     try exerciseConfigSnapshot(std.testing.allocator);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, exerciseConfigSnapshot, .{});
 }
 
 test "boundary training job dataset open preserves declared and backing allocation errors before model loading" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     // Both failures happen before opening the file or loading any checkpoint.
     try std.testing.expectError(error.BoundaryTrainingDatasetMemoryLimitExceeded, openDataset(a, "missing-dataset.jsonl", .{ .max_host_bytes = 1 }, .train, null));
     var backing_failure = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
     try std.testing.expectError(error.OutOfMemory, openDataset(backing_failure.allocator(), "missing-dataset.jsonl", .{}, .train, null));
 }
+
+const built_architectures = @import("../../architectures/built.zig");

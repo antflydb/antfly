@@ -122,6 +122,61 @@ class BoundedZigBuildTest(unittest.TestCase):
             check=True,
         )
 
+    def test_remote_claims_follow_server_dependencies_before_explicit_overrides(self):
+        root = SCRIPT.parents[1]
+        cache = root / ".zig-cache"
+        cache.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cache) as temp:
+            fixture = Path(temp)
+            (fixture / "compile_memory.zig").write_bytes(
+                (root / "build_support/compile_memory.zig").read_bytes()
+            )
+            (fixture / "lib.zig").write_text("")
+            (fixture / "build.zig").write_text("""
+const std = @import("std");
+const policy = @import("compile_memory.zig");
+pub fn build(b: *std.Build) void {
+    const mod = b.createModule(.{
+        .root_source_file = b.path("lib.zig"), .target = b.graph.host,
+        .optimize = .debug, .strip = true,
+    });
+    const query = b.addLibrary(.{ .name = "antfly-runtime-local_query", .root_module = mod, .max_rss = 1024 });
+    const app = b.addExecutable(.{ .name = "antfly", .root_module = b.createModule(.{
+        .root_source_file = b.path("lib.zig"), .target = b.graph.host, .optimize = .debug, .strip = true,
+    }) });
+    app.root_module.linkLibrary(query);
+    b.step("runtime-unit-local_query", "Query").dependOn(&query.step);
+    const other = b.addLibrary(.{ .name = "antfly-pdf-font-assets", .root_module = mod, .max_rss = 4096 });
+    b.getInstallStep().dependOn(&other.step);
+    b.getInstallStep().dependOn(&app.step);
+    policy.StrippedRemote.linux_debug.apply(b, &app.step);
+    policy.applyMemoryOverrides(b);
+}
+""")
+            for flags, expected in (
+                ([], (187_000_000 * 6 + 1279) // 1280 * 256),
+                (["-Dmemory-overrides=antfly-runtime-local_query=2GiB"], 2 << 30),
+            ):
+                output = subprocess.check_output(
+                    [
+                        os.environ.get("ZIG", "zig"),
+                        "build",
+                        "--print-configuration",
+                        *flags,
+                    ],
+                    cwd=fixture,
+                    text=True,
+                )
+                claims = dict(
+                    re.findall(
+                        r'\.name = "compile lib (\S+) [^"]+",.*?\.max_rss = (\d+),',
+                        output,
+                        re.DOTALL,
+                    )
+                )
+                self.assertEqual(int(claims["antfly-runtime-local_query"]), expected)
+                self.assertEqual(int(claims["antfly-pdf-font-assets"]), 4096)
+
     def test_memory_override_changes_only_the_named_compiler(self):
         root = SCRIPT.parents[1]
         cache = root / ".zig-cache"

@@ -268,6 +268,7 @@ pub fn phrases(allocator: std.mem.Allocator, text: []const u8, spans: []const i6
 }
 
 test "Parakeet phrases end at sentence marks and pauses and keep word clocks" {
+    try built_architectures.skipUnless(.parakeet);
     const a = std.testing.allocator;
     const text = "Hello there. How are you today";
     //             0     6      13  17  21  25
@@ -306,3 +307,5 @@ test "Parakeet phrases end at sentence marks and pauses and keep word clocks" {
     try std.testing.expectEqual(@as(usize, 0), (try phrases(a, text, spans[0..20], 3200)).len);
     try std.testing.expectEqual(@as(usize, 0), (try phrases(a, text, &.{}, 3200)).len);
 }
+
+const built_architectures = @import("../architectures/built.zig");

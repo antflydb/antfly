@@ -120,6 +120,7 @@ pub const StatusSource = struct {
         linearizable_routing_snapshot: ?*const fn (ptr: *anyopaque, deadline_ns: ?u64) anyerror!metadata_api.CatalogRoutingSnapshot = null,
         free_routing_snapshot: ?*const fn (ptr: *anyopaque, snapshot: *metadata_api.CatalogRoutingSnapshot) void = null,
         create_table: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: tables_api.CreateTableRequest) anyerror!void = null,
+        create_table_with_receipt: ?*const fn (ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, req: tables_api.CreateTableRequest) anyerror!?@import("../metadata/topology_protocol.zig").CreateReceipt = null,
         replace_table_definition: ?*const fn (ptr: *anyopaque, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) anyerror!void = null,
         /// Whether this backend can ever replicate a non-empty
         /// `replication_sources` definition right now (an HA hot-standby
@@ -268,6 +269,11 @@ pub const StatusSource = struct {
             .resolve_many => {
                 var parsed = try std.json.parseFromSlice(system_catalog.ResolvedMany, alloc, bytes, .{ .ignore_unknown_fields = true });
                 defer parsed.deinit();
+                // A peer that omitted the requested policy cut cannot attest
+                // unrestricted reads. Never pass unsolicited policy data on
+                // to a caller that only requested ordinary identities.
+                if (input.resolve_many.include_storage_policy_status or parsed.value.storage_policy_status.len != 0)
+                    try parsed.value.validateAuthority(alloc, input.resolve_many);
                 for (parsed.value.tables) |table| if (table) |value| try value.requireRequestAccess(context.native_service, context.sql_relation_owner);
                 for (parsed.value.storage_tables) |table| if (table) |value| try value.requireRequestAccess(context.native_service, context.sql_relation_owner);
                 for (parsed.value.relations) |relation| if (relation) |value| try value.table.requireRequestAccess(context.native_service, context.sql_relation_owner);
@@ -368,6 +374,20 @@ pub const StatusSource = struct {
         try tables_api.validateTableMutationName(table_name);
         const fn_ptr = self.vtable.create_table orelse return error.UnsupportedOperation;
         return try BoundaryAbi.call("create_table", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, table_name, req });
+    }
+
+    /// A successful create without a receipt cannot authorize a compensating
+    /// drop. The caller may still wait for the table to become visible.
+    pub fn createTableWithReceipt(self: StatusSource, alloc: std.mem.Allocator, table_name: []const u8, req: tables_api.CreateTableRequest) !?@import("../metadata/topology_protocol.zig").CreateReceipt {
+        try tables_api.validateTableMutationName(table_name);
+        if (self.vtable.create_table_with_receipt) |create| {
+            const receipt = (try BoundaryAbi.call("create_table_with_receipt", self.boundary_dispatch, create, .{ self.ptr, alloc, table_name, req })) orelse return null;
+            if (receipt.table_id == 0 or receipt.fence != .transition or receipt.fence.transition == 0)
+                return error.MetadataMutationOutcomeUnknown;
+            return receipt;
+        }
+        try self.createTable(alloc, table_name, req);
+        return null;
     }
 
     pub fn replaceTableDefinition(self: StatusSource, expected: metadata_table_manager.TableRecord, replacement: metadata_table_manager.TableRecord) !void {
@@ -509,6 +529,7 @@ pub const StatusSource = struct {
 
     pub fn dropTableBound(self: StatusSource, alloc: std.mem.Allocator, target: @import("../metadata/topology_protocol.zig").DropTarget) !metadata_table_topology_mutations.DropResult {
         try tables_api.validateInternalTableMutationName(target.name);
+        if (target.creation_fence != null and target.expected_table_id == null) return error.InvalidTableId;
         if (self.vtable.drop_table_exact) |fn_ptr| {
             var receipt = try BoundaryAbi.call("drop_table_exact", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, target });
             errdefer receipt.deinit(alloc);
@@ -849,6 +870,7 @@ pub const StatusSource = struct {
             .linearizable_routing_snapshot = Projection.linearizableRoutingSnapshot,
             .free_routing_snapshot = Projection.freeRoutingSnapshot,
             .create_table = Tables.create,
+            .create_table_with_receipt = Tables.createWithReceipt,
             .replace_table_definition = Tables.replace,
             .replace_table_definition_stamped = Tables.replaceReceipt,
             .get_lake_index_lifecycle = Gen.getLakeIndexLifecycle,
@@ -938,6 +960,40 @@ pub const StatusSource = struct {
         return fromMetadataHttpService(srv.svc);
     }
 };
+
+test "system catalog storage policy reads reject missing and unsolicited decisions" {
+    const Call = @import("../system_catalog/server_call.zig").Call;
+    const Fixture = struct {
+        calls: usize = 0,
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return error.UnexpectedCall;
+        }
+        fn catalog(raw: *anyopaque, a: std.mem.Allocator, context: api_operation.RequestContext, input: Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            try std.testing.expectEqual(input.resolve_many.include_storage_policy_status, context.row_policy_install_authority);
+            // Simulate an old peer omitting the projection, then a peer
+            // returning the projection to an ordinary reverse lookup.
+            return std.json.Stringify.valueAlloc(a, system_catalog.ResolvedMany{
+                .revision = 3,
+                .tables = &.{},
+                .storage_tables = &.{null},
+                .logical_names = &.{null},
+                .storage_policy_status = if (input.resolve_many.include_storage_policy_status) &.{} else &.{null},
+            }, .{});
+        }
+    };
+    const a = std.testing.allocator;
+    var fixture: Fixture = .{};
+    const source: StatusSource = .{ .ptr = &fixture, .vtable = &.{ .status = Fixture.status, .system_catalog = Fixture.catalog } };
+    var lookup: Call = .{ .resolve_many = .{ .storage_names = &.{"rows"}, .include_storage_bindings = true, .include_source_epoch = true, .include_storage_policy_status = true } };
+    try std.testing.expectError(error.Forbidden, source.systemCatalog(a, .{ .setting_admin = true }, lookup));
+    try std.testing.expectEqual(@as(usize, 0), fixture.calls);
+    try std.testing.expectError(error.InvalidSqlBackendResponse, source.systemCatalog(a, .{ .row_policy_install_authority = true }, lookup));
+    lookup.resolve_many.include_storage_policy_status = false;
+    try std.testing.expectError(error.InvalidSqlBackendResponse, source.systemCatalog(a, .{}, lookup));
+    try std.testing.expectEqual(@as(usize, 2), fixture.calls);
+}
 
 fn restoreExtensionsOnService(
     service: anytype,

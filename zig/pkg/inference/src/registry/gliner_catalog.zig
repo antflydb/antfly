@@ -37,8 +37,11 @@ pub fn defaultRevision(owner: []const u8, name: []const u8) ?[]const u8 {
 }
 
 test "GLiNER default revisions are scoped to reviewed upstream repositories" {
+    try built_architectures.skipUnless(.gliner);
     inline for (pins) |pin| try std.testing.expectEqualStrings(pin[1], defaultRevision("fastino", pin[0]).?);
     try std.testing.expectEqualStrings(pins[5][1], defaultRevision("Fastino", "gliner2.5-decide-1b").?);
     try std.testing.expect(defaultRevision("antflydb", "GLiNER2.5-Decide-1B") == null);
     try std.testing.expect(defaultRevision("fastino", "unknown") == null);
 }
+
+const built_architectures = @import("../architectures/built.zig");

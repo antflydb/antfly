@@ -39,6 +39,7 @@
 //! | kernel | grid | threads | shared |
 //! |--------|------|---------|--------|
 //! | staged | rows * ceil(out_dim / 8) | 32 * warps * groups | static, 8 * max_row_blocks * 210 bytes |
+//! | staged F32 | rows * ceil(out_dim / 8) | 32 * warps * groups | static, 8 * max_row_blocks * 210 bytes |
 
 const std = @import("std");
 const template = @import("source_template.zig");
@@ -66,14 +67,23 @@ pub const heads = [_]Head{
     .{ .name = "antfly_linear_q6_k_q8_1_argmax_rows_stage1_staged_rb10", .warps = 5, .groups = 4, .max_row_blocks = 10 },
 };
 
+/// Full F32 logits from the same staged tile: the sampled head, and the
+/// greedy head while a step needs its logits. Each column is the direct
+/// `antfly_linear_q6_k_q8_1_f32_tile8_e4b` value bit for bit (same tasks,
+/// shuffle tree and warp-order fold from the first partial).
+pub const f32_heads = [_]Head{
+    .{ .name = "antfly_linear_q6_k_q8_1_f32_rows_staged_rb10", .warps = 5, .groups = 4, .max_row_blocks = 10 },
+};
+
 pub fn find(comptime name: []const u8) Head {
-    for (heads) |h| if (std.mem.eql(u8, h.name, name)) return h;
+    for (heads ++ f32_heads) |h| if (std.mem.eql(u8, h.name, name)) return h;
     @compileError("no Q6_K head named " ++ name);
 }
 
-const impl =
-    \\template<unsigned int Warps, unsigned int Groups, unsigned int MaxRowBlocks>
-    \\__device__ __forceinline__ void antfly_q6_k_q8_1_argmax_staged_impl(ANTFLY_CUDA_Q8_QUANT_ARGMAX_PARAMS) {
+/// The staged tile and the column products, shared by every entry: each
+/// workgroup's warp partials for its eight columns, folded in warp order by
+/// the entry's epilogue (argmax per tile, or the F32 logits).
+const staged_partials =
     \\    const unsigned int cols = 8u;
     \\    const unsigned int group_threads = Warps * 32u;
     \\    unsigned int col_tiles = (out_dim + cols - 1u) / cols;
@@ -139,6 +149,14 @@ const impl =
     \\        if (lane == 0u) warp_partial[group + i * Groups][warp] = sum;
     \\    }
     \\    __syncthreads();
+    \\
+;
+
+const impl =
+    \\template<unsigned int Warps, unsigned int Groups, unsigned int MaxRowBlocks>
+    \\__device__ __forceinline__ void antfly_q6_k_q8_1_argmax_staged_impl(ANTFLY_CUDA_Q8_QUANT_ARGMAX_PARAMS) {
+    \\
+++ staged_partials ++
     \\    if (tid == 0u) {
     \\        float best_value = -3.402823466e+38f;
     \\        unsigned int best_index = 0xffffffffu;
@@ -171,6 +189,22 @@ const impl =
     \\
 ;
 
+const f32_impl =
+    \\template<unsigned int Warps, unsigned int Groups, unsigned int MaxRowBlocks>
+    \\__device__ __forceinline__ void antfly_q6_k_q8_1_f32_staged_impl(float* dst, const unsigned char* input_q8_1, const unsigned char* weight, unsigned int rows, unsigned int in_dim, unsigned int out_dim) {
+    \\
+++ staged_partials ++
+    \\    // Fold from the first warp partial, the direct F32 head's order (no 0.0f seed).
+    \\    if (row < rows && tid < cols && col_tile + tid < out_dim) {
+    \\        float value = warp_partial[tid][0];
+    \\        #pragma unroll
+    \\        for (unsigned int w = 1u; w < Warps; ++w) value += warp_partial[tid][w];
+    \\        dst[(size_t)row * out_dim + col_tile + tid] = value;
+    \\    }
+    \\}
+    \\
+;
+
 fn renderEntry(comptime h: Head) []const u8 {
     if (8 % h.groups != 0) @compileError("groups must divide 8");
     if (h.threads() > 1024) @compileError("a staged head workgroup exceeds 1024 threads");
@@ -183,10 +217,24 @@ fn renderEntry(comptime h: Head) []const u8 {
     , .{ .name = h.name, .warps = fmt("{d}", .{h.warps}), .groups = fmt("{d}", .{h.groups}), .rows = fmt("{d}", .{h.max_row_blocks}) });
 }
 
-/// The impl and its entries, one region of the CUDA artifact.
+fn renderF32Entry(comptime h: Head) []const u8 {
+    if (8 % h.groups != 0) @compileError("groups must divide 8");
+    if (h.threads() > 1024) @compileError("a staged head workgroup exceeds 1024 threads");
+    return template.render(
+        \\
+        \\extern "C" __global__ void {{name}}(float* dst, const unsigned char* input_q8_1, const unsigned char* weight, unsigned int rows, unsigned int in_dim, unsigned int out_dim) {
+        \\    antfly_q6_k_q8_1_f32_staged_impl<{{warps}}u, {{groups}}u, {{rows}}u>(dst, input_q8_1, weight, rows, in_dim, out_dim);
+        \\}
+        \\
+    , .{ .name = h.name, .warps = fmt("{d}", .{h.warps}), .groups = fmt("{d}", .{h.groups}), .rows = fmt("{d}", .{h.max_row_blocks}) });
+}
+
+/// The impls and their entries, one region of the CUDA artifact.
 pub const cuda_source: []const u8 = blk: {
     var out: []const u8 = impl;
     for (heads) |h| out = out ++ renderEntry(h);
+    out = out ++ f32_impl;
+    for (f32_heads) |h| out = out ++ renderF32Entry(h);
     break :blk out;
 };
 
@@ -196,4 +244,8 @@ test "staged Q6_K heads cover their row lengths" {
         try std.testing.expect(std.mem.indexOf(u8, cuda_source, h.name) != null);
     }
     try std.testing.expectEqual(@as(u32, 768), comptime find("antfly_linear_q6_k_q8_1_argmax_rows_stage1_staged_rb6").threads());
+    inline for (f32_heads) |h| {
+        try std.testing.expect(h.max_row_blocks * 16 <= h.warps * 32);
+        try std.testing.expect(std.mem.indexOf(u8, cuda_source, h.name ++ "(") != null);
+    }
 }

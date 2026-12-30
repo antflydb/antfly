@@ -131,8 +131,12 @@ def reconcile_logged(
                 directory, track_payloads=True
             )
             require(
-                required <= found and not snapshots,
-                "incomplete or unexpected voter storage",
+                required <= found,
+                f"incomplete voter storage (missing envelope count {len(required - found)})",
+            )
+            require(
+                not snapshots,
+                f"unexpected voter storage (snapshot entry count {len(snapshots)})",
             )
             generations.update(observed)
             envelopes.update(found)

@@ -474,6 +474,7 @@ fn replaceMediaEmbeddings(ids: []const i64, embeddings: []f32, media: []const Me
 }
 
 test "media layout accepts ordered variable token runs" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const image_embeddings = try std.testing.allocator.alloc(f32, 2 * hidden_size);
     defer std.testing.allocator.free(image_embeddings);
     const audio_embeddings = try std.testing.allocator.alloc(f32, hidden_size);
@@ -486,6 +487,7 @@ test "media layout accepts ordered variable token runs" {
 }
 
 test "media layout rejects placeholder count and order mismatches" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const values = try std.testing.allocator.alloc(f32, 2 * hidden_size);
     defer std.testing.allocator.free(values);
     const media = [_]Media{.{ .kind = .image, .embeddings = values, .tokens = 2 }};
@@ -494,6 +496,7 @@ test "media layout rejects placeholder count and order mismatches" {
 }
 
 test "media replacement preserves wrapper rows and does not scale tower values" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const embeddings = try std.testing.allocator.alloc(f32, 5 * hidden_size);
     defer std.testing.allocator.free(embeddings);
     @memset(embeddings, 0);
@@ -507,11 +510,13 @@ test "media replacement preserves wrapper rows and does not scale tower values" 
 }
 
 test "text token scaling follows BF16 cast boundaries" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectEqual(@as(f32, 22.625), roundToBfloat16(@as(f32, 1.0) * 22.625));
     try std.testing.expectEqual(@as(f32, 0.2265625), roundToBfloat16(@as(f32, 0.01) * 22.625));
 }
 
 test "manual markers consume supplied media in textual order" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const parts = [_]Part{
         .{ .text = "listen <|audio|> then inspect <|image|>" },
         .{ .image = "encoded-image" },
@@ -540,6 +545,7 @@ test "manual markers consume supplied media in textual order" {
 }
 
 test "EmbeddingGemma2 text-only requests reject missing media and deferred video" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try validateTextOnly("Multilingual code: fn dot(a: []f32) f32 { return a[0]; } 世界 <bos>");
     try std.testing.expectError(error.MediaPlaceholderMismatch, validateTextOnly("describe <|image|>"));
     try std.testing.expectError(error.MediaPlaceholderMismatch, validateTextOnly("listen <|audio|>"));
@@ -547,6 +553,7 @@ test "EmbeddingGemma2 text-only requests reject missing media and deferred video
 }
 
 test "embeddinggemma2 CUDA resident ordered composition matches legacy BF16 boundaries" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const env = @import("antfly_platform").env;
     const model = env.getenv("ANTFLY_EMBEDDINGGEMMA2_MODEL") orelse return error.SkipZigTest;
@@ -619,16 +626,19 @@ fn orderedRenderingCase(a: std.mem.Allocator) !void {
 }
 
 test "embeddinggemma2 ordered content rendering preserves task prefix and processor separators" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try orderedRenderingCase(std.testing.allocator);
 }
 
 test "embeddinggemma2 ordered content rendering unwinds every allocation failure" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, orderedRenderingCase, .{});
 }
 
 // These immutable IDs are the original independent processor corpus, not
 // generated from this renderer or rewritten after the observed CUDA mismatch.
 test "embeddinggemma2 ordered content matches pinned processor mixed token IDs" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const model = @import("antfly_platform").env.getenv("ANTFLY_EMBEDDINGGEMMA2_MODEL") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     const tokenizer_path = try std.fs.path.join(a, &.{ model, "tokenizer.json" });
@@ -668,3 +678,5 @@ test "embeddinggemma2 ordered content matches pinned processor mixed token IDs" 
         for (case.ids[1 .. case.ids.len - 1], ids) |expected, actual| try std.testing.expectEqual(expected, @as(i64, actual));
     }
 }
+
+const built_architectures = @import("../architectures/built.zig");

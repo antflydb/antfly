@@ -16,10 +16,10 @@
 
 import pytest
 
-from embedded_archive_restore import parse_profile
+from embedded_archive_restore import DESTINATION_DENIALS, parse_profile
 
 
-def profile():
+def profile(*, rss=4, peak=9):
     events = [
         ("prepare_generation", None),
         ("stage_primary", 4096),
@@ -34,7 +34,7 @@ def profile():
         ("publish_generation", None),
     ]
     return "\n".join(
-        f"antfly_lite_restore phase={name} ns={n} rss_bytes=4 peak_rss_bytes=9 file_bytes={size or 'null'}"
+        f"antfly_lite_restore phase={name} ns={n} rss_bytes={rss} peak_rss_bytes={peak} file_bytes={size or 'null'}"
         for n, (name, size) in enumerate(events)
     )
 
@@ -64,6 +64,10 @@ def test_profile_preserves_retries_and_forwards_unrelated_diagnostics(capsys):
         profile().replace("runUntilIdle", "unknown"),
         profile().replace("file_bytes=4096", "file_bytes=null"),
         profile().replace("rss_bytes=4", "rss_bytes=-1"),
+        profile(rss=0),
+        profile(peak=0),
+        profile().replace("peak_rss_bytes=9", "peak_rss_bytes=10", 1),
+        profile().replace("peak_rss_bytes=9", "peak_rss_bytes=10 peak_rss_bytes=9", 1),
     ],
 )
 def test_profile_rejects_missing_or_invalid_evidence(stderr):
@@ -172,7 +176,7 @@ def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
     emit_mode = False
 
     def run(command, *, env, **kwargs):
-        diagnostics = profile()
+        diagnostics = profile(rss=1, peak=1)
         if emit_mode:
             mode = env["ANTFLY_LITE_RESTORE_LOW_MEMORY"]
             observed.append(mode)
@@ -210,6 +214,7 @@ def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
                 | info
                 | {
                     "verified_source_sha256": pins[-1],
+                    "destination_denials": DESTINATION_DENIALS,
                     "archive_bytes": 4,
                     "archive_restore_bytes_per_second": 4 / len(order),
                     "integrity_verified": True,
@@ -334,7 +339,7 @@ def test_compare_alternates_fresh_processes_and_rejects_fixture_drift(
         assert metrics["activation_rss_change_bytes"] == 0
         assert metrics["drain_ns"] == 4 + 7
         assert metrics["dense_rebuild_ns"] == metrics["sparse_rebuild_ns"] == 0
-        assert metrics["peak_through_primary_bytes"] == 9
+        assert metrics["peak_through_primary_bytes"] == 1
         assert metrics["staged_primary_file_bytes"] == 4096
     assert result["run_order"] == ["baseline", "candidate", "candidate", "baseline"]
     order.clear()
@@ -655,7 +660,10 @@ def test_profile_timeout_cleans_only_automatic_destination(
         assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("failure", [False, True, "before", "during"])
+@pytest.mark.parametrize(
+    "failure",
+    [False, True, "before", "during", "duplicate_restore", "duplicate_reopen"],
+)
 def test_cold_reopen_isolates_database_and_preserves_restore_measurement(
     tmp_path, monkeypatch, failure
 ):
@@ -671,6 +679,10 @@ def test_cold_reopen_isolates_database_and_preserves_restore_measurement(
         assert timeout == 9
         assert env["ANTFLY_LIBRARY"] == "test-library"
         calls.append(command[2])
+        if failure == "duplicate_" + command[2]:
+            return subprocess.CompletedProcess(
+                command, 0, '{"peak_rss_bytes":999,"peak_rss_bytes":12}', profile()
+            )
         if command[2] == "restore":
             target = Path(command[command.index("--destination-dir") + 1])
             target.mkdir()
@@ -711,7 +723,10 @@ def test_cold_reopen_isolates_database_and_preserves_restore_measurement(
             cold_reopen=True,
         )
 
-    if isinstance(failure, str):
+    if failure in ("duplicate_restore", "duplicate_reopen"):
+        with pytest.raises(ValueError, match="repeated JSON field"):
+            run()
+    elif isinstance(failure, str):
         with pytest.raises(ValueError, match=f"database changed {failure} cold reopen"):
             run()
     elif failure:
@@ -721,7 +736,11 @@ def test_cold_reopen_isolates_database_and_preserves_restore_measurement(
         result = run()
         assert result["peak_rss_bytes"] == 12
         assert result["cold_reopen"]["peak_rss_bytes"] == 21
-    assert calls == (["restore"] if failure == "before" else ["restore", "reopen"])
+    assert calls == (
+        ["restore"]
+        if failure in ("before", "duplicate_restore")
+        else ["restore", "reopen"]
+    )
     assert not list(tmp_path.iterdir())
 
 
@@ -860,17 +879,72 @@ def test_restore_counts_page_faults_and_cpu_through_close_only(tmp_path, monkeyp
         usage.ru_majflt += 1000
         return {}
 
+    def denials(path, keyring):
+        assert path.name == "target.aflite" and keyring == tmp_path / "archive-key.json"
+        assert usage.ru_minflt == 1360
+        return DESTINATION_DENIALS
+
     monkeypatch.setitem(sys.modules, "antfly_embedded", SimpleNamespace(create=create))
     monkeypatch.setattr(bench, "verify_restored", verify)
+    monkeypatch.setattr(bench, "verify_destination_keys", denials)
     monkeypatch.setattr(bench, "peak_rss_bytes", lambda: 1)
     monkeypatch.setattr(
         bench.resource, "getrusage", lambda who: SimpleNamespace(**vars(usage))
     )
     result = bench.restore(tmp_path)
+    assert result["destination_denials"] == DESTINATION_DENIALS
     assert result["restore_user_seconds"] == 2
     assert result["restore_system_seconds"] == 1
     assert result["restore_minor_faults"] == 60
     assert result["restore_major_faults"] == 3
+
+
+@pytest.mark.parametrize("fault", [None, "plaintext", "archive_access", "unrelated"])
+def test_restore_requires_both_specific_destination_denials(
+    monkeypatch, tmp_path, fault
+):
+    import sys
+    from types import SimpleNamespace
+    from embedded_archive_restore import verify_destination_keys
+
+    class InvalidArgumentError(Exception):
+        def __init__(self, message):
+            self.message = message
+
+    calls = []
+    opened = []
+    target, archive = tmp_path / "target.aflite", tmp_path / "archive-key.json"
+
+    def read(path, *, file_keyring):
+        assert path == target
+        calls.append(file_keyring)
+        if fault == "plaintext" or (fault == "archive_access" and file_keyring):
+            return SimpleNamespace(close=lambda: opened.append("closed"))
+        if file_keyring is None:
+            raise InvalidArgumentError("LiteFileKeyRequired")
+        reason = (
+            "FileNotFound" if fault == "unrelated" else "InvalidLiteFileCredentials"
+        )
+        raise InvalidArgumentError("credential check: " + reason)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "antfly_embedded",
+        SimpleNamespace(
+            open_readonly=read,
+            errors=SimpleNamespace(InvalidArgumentError=InvalidArgumentError),
+        ),
+    )
+    if fault is None:
+        assert verify_destination_keys(target, archive) == {
+            "without_key": "LiteFileKeyRequired",
+            "archive_key": "InvalidLiteFileCredentials",
+        }
+    else:
+        with pytest.raises(ValueError, match="destination"):
+            verify_destination_keys(target, archive)
+    assert calls == ([None] if fault == "plaintext" else [None, archive])
+    assert opened == (["closed"] if fault in ("plaintext", "archive_access") else [])
 
 
 def test_term_only_projection_requires_exact_index_config():
@@ -1175,6 +1249,7 @@ def test_mixed_measurement_requires_complete_independent_readers(cold, path, val
         ("archive_restore_bytes_per_second", float("nan")),
         ("archive_restore_bytes_per_second", 4095),
         ("peak_through_import_bytes", 13),
+        ("restore_phases", parse_profile(profile(peak=11))),
         ("peak_through_verification_bytes", None),
         ("cold_reopen", {"integrity_verified": True, "peak_rss_bytes": 9}),
     ],
@@ -1191,6 +1266,7 @@ def test_nonindexed_comparison_requires_matching_work_and_independent_peaks(
         "restore_seconds": 2,
         "archive_restore_bytes_per_second": 4096,
         "integrity_verified": True,
+        "restore_phases": parse_profile(profile(peak=10)),
         "peak_through_import_bytes": 10,
         "peak_rss_bytes": 12,
         "peak_through_verification_bytes": 40,
@@ -1352,6 +1428,7 @@ def test_paired_mixed_qualification_checks_all_trials(tmp_path, monkeypatch):
         report.update(
             info,
             **mixed_reader(),
+            destination_denials=DESTINATION_DENIALS,
             archive_bytes=len("backup.afe"),
             archive_restore_bytes_per_second=len("backup.afe"),
             cold_reopen=mixed_reader(),
@@ -1518,6 +1595,7 @@ def test_profile_identifies_inputs_and_qualifies_measured_size(
                 restored_generation=bench.file_generation(output.lstat()),
                 restored_file_bytes=output.stat().st_size,
                 verified_source_sha256=digest,
+                destination_denials=DESTINATION_DENIALS,
             )
         return subprocess.CompletedProcess(
             command, 0, json.dumps(report), profile() if command[2] == "restore" else ""
@@ -1555,6 +1633,8 @@ def test_profile_identifies_inputs_and_qualifies_measured_size(
         "archive_bytes",
         "restore",
         "reopen",
+        "denials_missing",
+        "denials_changed",
     ],
 )
 def test_profile_rejects_stale_or_incomplete_worker_results(
@@ -1567,16 +1647,23 @@ def test_profile_rejects_stale_or_incomplete_worker_results(
             replacement = tmp_path / "new"
             replacement.write_text(drift)
             replacement.replace(tmp_path / drift)
-        return {
+        report = {
             "peak_rss_bytes": 80,
             "archive_bytes": len("backup.afe") + (drift == "archive_bytes"),
             "restored_file_bytes": 1,
             "integrity_verified": drift != "restore",
             "cold_reopen": {"integrity_verified": drift != "reopen"},
         }
+        if drift != "denials_missing":
+            report["destination_denials"] = DESTINATION_DENIALS.copy()
+            if drift == "denials_changed":
+                report["destination_denials"]["archive_key"] = "FileNotFound"
+        return report
 
     monkeypatch.setattr(bench, "profiled_restore", changed)
-    with pytest.raises(ValueError, match="changed|archive size|integrity"):
+    with pytest.raises(
+        ValueError, match="changed|archive size|integrity|destination key denials"
+    ):
         bench.main()
 
 

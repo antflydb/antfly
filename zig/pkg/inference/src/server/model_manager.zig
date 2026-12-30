@@ -4072,13 +4072,13 @@ pub const ModelManager = struct {
         }.matches);
     }
 
-    /// Warm GLiDE decisions reuse the loaded generation's manifest instead of
+    /// Warm Decider decisions reuse the loaded generation's manifest instead of
     /// re-reading the checkpoint sidecars on every request. Execution pins and
     /// verifies its own generation independently.
-    pub fn copyCachedGlideManifestWithControl(self: *ModelManager, allocator: std.mem.Allocator, model_dir: []const u8, control: InferenceExecutionControl) !?manifest_mod.ModelManifest {
+    pub fn copyCachedDeciderManifestWithControl(self: *ModelManager, allocator: std.mem.Allocator, model_dir: []const u8, control: InferenceExecutionControl) !?manifest_mod.ModelManifest {
         return self.copyCachedManifestWhere(allocator, model_dir, control, struct {
             fn matches(man: *const manifest_mod.ModelManifest) bool {
-                return man.glide_declared;
+                return man.decider_declared;
             }
         }.matches);
     }
@@ -9183,6 +9183,9 @@ test "native compatibility rejects unsupported companion GGUF tensor types" {
 }
 
 test "DiffusionGemma vision admission checks the GGUF backbone width" {
+    // The compatibility summary also probes the BERT family's admission.
+    try @import("../architectures/built.zig").skipUnless(.diffusion_gemma);
+    try @import("../architectures/built.zig").skipUnless(.bert);
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -13398,11 +13401,12 @@ fn checkManagedPackedProjectionHead(comptime count: usize, comptime rows: usize,
             outputs[0] = pair.first;
             outputs[1] = pair.second;
         } else {
-            // Metal intentionally leaves this generic hook absent: its public
-            // fallback is Q + a KV pair, which does NOT read the triple pack.
-            try std.testing.expect(target.cb.vtable.linearNoBiasQkv == null);
+            // Metal's generic hook projects through the weights' linear slots
+            // as the slot region's fused triple, so it reads the same triple
+            // pack: the frame retains the packed owner once, here.
+            try std.testing.expect(target.cb.vtable.linearNoBiasQkv != null);
             generic_qkv = try target.cb.linearNoBiasQkv(resident, weights[0], weights[1], weights[2], rows, width, width, width);
-            try std.testing.expectEqual(owner_references, cached.owner.references);
+            try std.testing.expectEqual(owner_references + 1, cached.owner.references);
             // This is the actual grouped-QKV compatibility consumer used by
             // the production Metal partition executor, with its real slots.
             const triple = (try target.cb.decoderRuntimeApplyLinearQkv(&.{

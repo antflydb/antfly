@@ -170,6 +170,7 @@ fn metaI32(view: gguf_metadata.View, key: []const u8) ?i32 {
 // -- Tests --
 
 test "parse whisper tiny config" {
+    try built_architectures.skipUnless(.whisper);
     const allocator = std.testing.allocator;
     const json =
         \\{"model_type": "whisper", "d_model": 384, "encoder_layers": 4, "decoder_layers": 4, "encoder_attention_heads": 6, "decoder_attention_heads": 6, "num_mel_bins": 80, "vocab_size": 51865, "torch_dtype": "float32"}
@@ -183,6 +184,7 @@ test "parse whisper tiny config" {
 }
 
 test "parse whisper large-v3 config" {
+    try built_architectures.skipUnless(.whisper);
     const allocator = std.testing.allocator;
     const json =
         \\{"model_type": "whisper", "d_model": 1280, "encoder_layers": 32, "decoder_layers": 32, "encoder_attention_heads": 20, "decoder_attention_heads": 20, "num_mel_bins": 128, "vocab_size": 51866, "torch_dtype": "float16"}
@@ -195,12 +197,14 @@ test "parse whisper large-v3 config" {
 }
 
 test "isWhisperModel" {
+    try built_architectures.skipUnless(.whisper);
     try std.testing.expect(isWhisperModel("whisper"));
     try std.testing.expect(!isWhisperModel("bert"));
     try std.testing.expect(!isWhisperModel("t5"));
 }
 
 test "parse whisper gguf metadata" {
+    try built_architectures.skipUnless(.whisper);
     const allocator = std.testing.allocator;
     const writer = @import("../gguf/writer.zig");
     const metadata = [_]gguf_format.MetadataEntry{
@@ -232,3 +236,5 @@ test "parse whisper gguf metadata" {
     try std.testing.expectEqual(@as(u32, 80), config.num_mel_bins);
     try std.testing.expectEqual(@as(i32, 50258), config.decoder_start_token_id);
 }
+
+const built_architectures = @import("../architectures/built.zig");

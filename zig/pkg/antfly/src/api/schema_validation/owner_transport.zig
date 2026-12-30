@@ -60,8 +60,8 @@ pub const Transport = struct {
         return local.api_relational_integrity_commit.captureForeignKeyValidationSource(a, reader, snapshot.tables, before.name, names, context);
     }
 
-    pub fn prepareCohort(self: *@This(), ranges: []const local.common_topology_records.RangeRecord, context: local.api_operation.RequestContext) !void {
-        try context.ensureActive();
+    pub fn prepareCohort(self: *@This(), ranges: []const local.common_topology_records.RangeRecord, caller: local.api_operation.RequestContext) !void {
+        const context = try caller.platformDeadline();
         if (self.groups.len != 0) return error.InvalidGenerationPublication;
         // Owners are prepared sequentially. Bound the full cohort by the
         // statement budget even when the caller supplied no deadline.
@@ -77,7 +77,8 @@ pub const Transport = struct {
     /// Resolves the complete route cut for `table` before the first owner is
     /// prepared, waiting within the request budget for a cut still being
     /// published. `prepare` calls it; it is public for the transport tests.
-    pub fn refreshRoutes(self: *@This(), table: []const u8, context: local.api_operation.RequestContext) !void {
+    pub fn refreshRoutes(self: *@This(), table: []const u8, caller: local.api_operation.RequestContext) !void {
+        const context = try caller.platformDeadline();
         var fallback = router.CatalogBackedGroupRouter.init(self.server.catalogSource(), self.server.localSessionNodeId());
         const io = self.server.sharedApiIo() orelse return error.UnsupportedSqlExecution;
         const platform = @import("antfly_platform");
@@ -104,8 +105,8 @@ pub const Transport = struct {
         }
     }
 
-    pub fn prepare(self: *@This(), a: std.mem.Allocator, group: u64, table: []const u8, request: preparation.Request, context: local.api_operation.RequestContext) ![]u8 {
-        try context.ensureActive();
+    pub fn prepare(self: *@This(), a: std.mem.Allocator, group: u64, table: []const u8, request: preparation.Request, caller: local.api_operation.RequestContext) ![]u8 {
+        const context = try caller.platformDeadline();
         if (self.next >= self.groups.len or self.groups[self.next] != group) return error.InvalidGenerationPublication;
         // Freeze the owner's budget before routing so neither a refresh nor
         // a retry can extend it or borrow time from a later owner.

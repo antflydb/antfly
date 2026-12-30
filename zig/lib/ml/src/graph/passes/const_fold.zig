@@ -135,10 +135,11 @@ pub fn fold(allocator: std.mem.Allocator, graph: *const Graph) !ConstFoldResult 
         const elements = n.output_shape.numElements() orelse continue;
         if (elements < 0 or elements > max_folded_constant_bytes / n.output_shape.dtype.byteSize()) continue;
 
-        // Skip constants and parameters — nothing to fold.
+        // Skip constants and parameters — nothing to fold. Holders lend
+        // their inputs to a consumer and have no value of their own.
         switch (n.op) {
-            .constant, .parameter => continue,
-            else => {},
+            .constant, .parameter, .fused_moe_routed_experts => continue,
+            else => if (n.op.holdsInputs()) continue,
         }
 
         // Check if all inputs are constants (after following redirects).

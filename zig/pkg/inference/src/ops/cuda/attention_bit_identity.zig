@@ -798,7 +798,7 @@ test "attention bit identity: score softmax matches the frozen row softmax" {
     defer compute.deinit();
     var frozen = (try Frozen.load(&compute, a)) orelse return error.SkipZigTest;
     defer frozen.deinit();
-    const function = try frozen.function("antfly_embedding_gemma2_training_softmax_f32");
+    const function = try frozen.function("antfly_attention_softmax_training_f32");
     var failures: usize = 0;
     const cases = [_]struct { rows: usize, width: usize, schedule: @import("kernels.zig").KernelModule.WideSoftmaxSchedule }{
         .{ .rows = 2 * 1100 + 37, .width = 1100, .schedule = .warp_32 },
@@ -1035,7 +1035,7 @@ test "attention timing: migrated families against their frozen originals" {
                         var h32: u32 = 1;
                         var params = [_]?*anyopaque{ @ptrCast(&o), @ptrCast(&p), @ptrCast(&nul), @ptrCast(&b32), @ptrCast(&s32), @ptrCast(&h32), @ptrCast(&zero) };
                         try ctx.makeCurrent();
-                        try ctx.launchKernel(try frozen.function("antfly_embedding_gemma2_training_softmax_f32"), @intCast(rows), 1, 1, if (case == .score_softmax32) 32 else 1024, 1, 1, 0, ctx.stream, &params, null);
+                        try ctx.launchKernel(try frozen.function("antfly_attention_softmax_training_f32"), @intCast(rows), 1, 1, if (case == .score_softmax32) 32 else 1024, 1, 1, 0, ctx.stream, &params, null);
                     } else _ = try k.launchRowSoftmaxF32WithWideSchedule(ctx, out, buf, rows, width, if (case == .score_softmax32) .warp_32 else .register_block_1024);
                 },
                 .flash_w4, .flash_w8 => {

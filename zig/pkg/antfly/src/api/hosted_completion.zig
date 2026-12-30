@@ -151,13 +151,13 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
             fn localStatus(_: *anyopaque, _: u64) @import("../raft/host.zig").HostedReplicaStatus {
                 return .absent;
             }
-            fn leaderNode(ptr: *anyopaque, _: u64) ?u64 {
+            fn leaderNode(ptr: *anyopaque, _: u64, _: local.api_routing_budget.RouteBudget) ?u64 {
                 return (@as(*@This(), @ptrCast(@alignCast(ptr)))).leader;
             }
-            fn status(ptr: *anyopaque, _: u64, _: u64) @import("../raft/host.zig").HostedReplicaStatus {
+            fn status(ptr: *anyopaque, _: u64, _: u64, _: local.api_routing_budget.RouteBudget) @import("../raft/host.zig").HostedReplicaStatus {
                 return if ((@as(*@This(), @ptrCast(@alignCast(ptr)))).active) .active else .absent;
             }
-            fn arbitrary(_: *anyopaque, _: A, _: u64) !?[]u8 {
+            fn arbitrary(_: *anyopaque, _: A, _: u64, _: local.api_routing_budget.RouteBudget) !?[]u8 {
                 return error.UnexpectedFallback;
             }
             fn endpoint(ptr: *anyopaque, a: A, group: u64, node: u64, budget: @import("table_router.zig").RouteBudget) !?[]u8 {

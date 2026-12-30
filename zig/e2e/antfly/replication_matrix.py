@@ -19,6 +19,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -72,9 +73,21 @@ _STORE_ROOT = (
 )
 _ENROLLMENT_STATUS = "POST /db/v1/store-roots/enrollment-status"
 _DISCOVERY = "test_metadata_mutation_discovery.py::"
+_CREATE_REPLY = (
+    _DISCOVERY + "test_create_commit_lost_reply_is_observed_without_redelivery"
+)
 _SCHEMA_REPLY = (
     _DISCOVERY
     + "test_schema_commit_lost_reply_is_observed_without_redelivery[schema_reply-{engine}]"
+)
+_DROP_REPLY = (
+    _DISCOVERY
+    + "test_lost_drop_reply_cannot_retire_a_same_name_successor[drop_reply-{engine}]"
+)
+_INTEGRITY = "test_relational_integrity_recovery.py::"
+_MANAGED_HANDOFF = (
+    "test_managed_enrollment.py::test_managed_enrollment_publishes_after_pgwire_client_disconnect"
+    "[relational-handoff-{engine}]"
 )
 _ABORT_REPLY = _DISCOVERY + "test_dag_abort_recovers_lost_metadata_reply"
 _BATCH = f"POST {_TABLE}/batch"
@@ -83,7 +96,13 @@ _BATCH = f"POST {_TABLE}/batch"
 # the outcome the test explicitly asserted on its own gateway response.
 GATEWAY_OUTCOMES = {
     _STORE_ROOT: (_ENROLLMENT_STATUS, 503, "MetadataMutationOutcomeUnknown"),
+    _CREATE_REPLY + "[create_unconfirmed-{engine}]": (
+        f"POST {_TABLE}",
+        409,
+        "unknown-v1",
+    ),
     _SCHEMA_REPLY: (f"PUT {_TABLE}/schema", 409, "unknown-v1"),
+    _DROP_REPLY: (f"DELETE {_TABLE}", 409, "unknown-v1"),
     _ABORT_REPLY + "[abort-{engine}]": (_BATCH, 409, "graph_cycle"),
     _ABORT_REPLY + "[unconfirmed-abort-{engine}]": (
         _BATCH,
@@ -103,7 +122,21 @@ def gateway_outcome_failures(routes, cases):
 
 
 _READ_DOCUMENT = f"GET {_TABLE}/documents/{{key}}"
+_ARTIFACT_REPLAY = "test_distributed_artifact_replay.py::test_distributed_"
+_REPROCESS_JOB = _TABLE + "/artifacts/{artifactName}/reprocess-jobs/{jobId}"
 RECOVERY_ROLES = {
+    # Require both the model change and a successful advance of its job.
+    # Creating the original enrichment cannot stand in for the PATCH.
+    **{
+        _ARTIFACT_REPLAY + case: {
+            "data": (f"PATCH {_ENRICHMENT}", f"POST {_REPROCESS_JOB}/advance"),
+        }
+        for case in (
+            "generator_rotation[leaf-{engine}]",
+            "generator_rotation[downstream-{engine}]",
+            "pdf_reader_rotation[{engine}]",
+        )
+    },
     "test_distributed_privacy.py::test_distributed_privacy_scan_recovers_lost_submission_reply[{engine}]": {
         "data": (
             f"PUT {_SCOPED_PRIVACY}",
@@ -121,7 +154,38 @@ RECOVERY_ROLES = {
     + "test_catalog_mutations_do_not_wait_for_diagnostic_status[all-{engine}]": {
         "data": ("POST /db/v1/databases/{databaseName}",),
     },
+    _CREATE_REPLY + "[create_reply-{engine}]": {
+        "data": (f"POST {_TABLE}", f"GET {_TABLE}"),
+    },
+    _CREATE_REPLY + "[create_unconfirmed-{engine}]": {"data": (f"GET {_TABLE}",)},
     _SCHEMA_REPLY: {"data": (f"GET {_TABLE}",)},
+    _DROP_REPLY: {"data": (f"POST {_TABLE}", f"GET {_TABLE}")},
+    _MANAGED_HANDOFF: {
+        "metadata": (
+            "POST /db/v1/sql",
+            "POST /db/v1/sql/prepared",
+            "POST /db/v1/sql/prepared/{prepared_id}/execute",
+        ),
+    },
+    # MCP verifies its own JSON-RPC receipt. Only the public REST operations
+    # observing and using the published table count toward OpenAPI coverage.
+    _INTEGRITY
+    + "test_mcp_initial_fk_retains_publication_identity_after_cold_quorum[{engine}]": {
+        "data": (f"GET {_TABLE}", f"GET {_TABLE}/constraints/status", _BATCH),
+    },
+    _INTEGRITY
+    + "test_initial_not_valid_fk_enforces_new_rows_after_cold_restart[{engine}]": {
+        "data": (
+            f"POST {_TABLE}",
+            f"GET {_TABLE}/schema/publication",
+            _BATCH,
+            _READ_DOCUMENT,
+        ),
+    },
+    _INTEGRITY
+    + "test_initial_partial_fk_builds_parent_support_before_publishing[{engine}]": {
+        "data": (f"POST {_TABLE}", f"GET {_TABLE}", _BATCH),
+    },
     _DISCOVERY
     + "test_dag_commit_recovers_lost_metadata_handoff_reply[prepared_handoff_reply-{engine}]": {
         "data": (_BATCH, _READ_DOCUMENT),
@@ -174,13 +238,25 @@ def catalog_capability_failures(build):
         yield f"Different hosted catalog capabilities: {observations}"
 
 
-def scenarios(include_recovery=False):
+def scenarios(include_recovery=False, include_loopback_s3=False):
     cases = (ROOT / "replication_matrix.txt").read_text(encoding="utf-8").splitlines()
     if include_recovery:
         cases.extend(
             (ROOT / "replication_recovery_matrix.txt")
             .read_text(encoding="utf-8")
             .splitlines()
+        )
+    if include_loopback_s3:
+        cases.extend(
+            "test_backup_publication.py::test_distributed_s3_publication_after_cold_catalog"
+            f"[{fault}-{backup_format}-{{engine}}]"
+            for fault in (
+                "decision",
+                "aggregate",
+                "unavailable",
+                "decision_unavailable",
+            )
+            for backup_format in ("native", "portable")
         )
     return cases
 
@@ -195,8 +271,19 @@ def node_ids(cases):
             yield case.format(engine=engine)
 
 
-def failures(report, cases, digest):
-    """Reject mixed binaries, skipped fixtures and unpaired public operations."""
+def _rejection_cases(operation, row):
+    status = REJECTIONS[operation]
+    if any(row["observed"].values()):
+        return set()
+    return {
+        entry["test"]
+        for entry in row["matched_rejections"]
+        if entry["role"] == "data" and entry["status"] == status
+    }
+
+
+def scenario_failures(report, cases, digest):
+    """Check a set of paired workloads independently of OpenAPI completeness."""
     if report["excluded_binary_changes"]:
         yield "A binary changed during the run"
     if len(report["builds"]) != 1:
@@ -224,23 +311,26 @@ def failures(report, cases, digest):
 
     paired = set()
     for operation, row in report["routes"].items():
-        paired.update(row["matched"])
+        if operation in REJECTIONS:
+            paired.update(_rejection_cases(operation, row))
+        else:
+            paired.update(row["matched"])
+    for case in sorted(set(cases) - paired):
+        yield f"No common route on the same server role for {case}"
+
+
+def failures(report, cases, digest):
+    """Require the paired workloads and the entire public operation surface."""
+    yield from scenario_failures(report, cases, digest)
+    for operation, row in report["routes"].items():
         if operation in REJECTIONS:
             status = REJECTIONS[operation]
-            rejected = {
-                entry["test"]
-                for entry in row["matched_rejections"]
-                if entry["role"] == "data" and entry["status"] == status
-            }
-            if not rejected or any(row["observed"].values()):
+            if not _rejection_cases(operation, row):
                 yield f"Expected only paired HTTP {status} rejections for {operation}"
-            paired.update(rejected)
         elif not row["matched"]:
             yield f"No paired success for {operation}"
     for operation in sorted(REJECTIONS.keys() - report["routes"].keys()):
         yield f"Obsolete rejection expectation for {operation}"
-    for case in sorted(set(cases) - paired):
-        yield f"No common route on the same server role for {case}"
 
 
 def publish_report(output, report, *, incomplete=False):
@@ -271,7 +361,14 @@ def main():
         action="store_true",
         help="Also require SQL, integrity and grouped-source recovery pairs (needs ANTFLY_WASMTIME_LIB)",
     )
+    parser.add_argument(
+        "--include-loopback-s3",
+        action="store_true",
+        help="Require interrupted backup publication on private loopback MinIO (needs minio and aws)",
+    )
     args = parser.parse_args()
+    if args.include_loopback_s3 and not (shutil.which("minio") and shutil.which("aws")):
+        parser.error("--include-loopback-s3 requires minio and aws on PATH")
     if args.include_recovery and not os.environ.get("ANTFLY_WASMTIME_LIB"):
         parser.error("--include-recovery requires ANTFLY_WASMTIME_LIB")
     binary = args.binary.resolve(strict=True)
@@ -282,8 +379,12 @@ def main():
         parser.error("The report must be separate from the server executable")
     with binary.open("rb") as executable:
         digest = hashlib.file_digest(executable, "sha256").hexdigest()
-    cases = scenarios(args.include_recovery)
+    cases = scenarios(args.include_recovery, args.include_loopback_s3)
     env = os.environ.copy()
+    if args.include_loopback_s3:
+        env["ANTFLY_E2E_LOOPBACK_S3"] = "1"
+    else:
+        env.pop("ANTFLY_E2E_LOOPBACK_S3", None)
     for name in (
         "ANTFLY_E2E_METADATA_BIN",
         "ANTFLY_E2E_DATA_BIN",
@@ -325,6 +426,7 @@ def main():
             errors = ["No final route observations were recorded"]
         report["matrix"] = {
             "include_recovery": args.include_recovery,
+            "include_loopback_s3": args.include_loopback_s3,
             "binary_sha256": digest,
             "pytest_exit_code": result.returncode,
             "failures": errors,

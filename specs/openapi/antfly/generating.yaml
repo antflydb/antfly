@@ -175,6 +175,21 @@ components:
           $ref: "#/components/schemas/SemanticQueryMode"
           description: "Override semantic query mode selection."
 
+    MemoryModuleConfig:
+      type: object
+      additionalProperties: false
+      required: [model, embedder, field]
+      description: |
+        Use a trained memory module for the final answer from ranked passages.
+        The step generator selects the Antfly decoder. The module and embedder
+        must be installed on the same inference worker.
+        The field must contain the original passage text on the authorized hits.
+      properties:
+        model: {type: string, minLength: 1}
+        embedder: {type: string, minLength: 1}
+        field: {type: string, minLength: 1}
+        read_mode: {type: string, enum: [none, narrow, wide, auto]}
+        max_tokens: {type: integer, minimum: 1, maximum: 128}
     GenerationStepConfig:
       x-go-type-skip-optional-pointer: false
       type: object
@@ -183,6 +198,9 @@ components:
         Configuration for the generation step. This step generates the final
         response from retrieved documents using the reasoning as context.
       properties:
+        memory_module:
+          $ref: "#/components/schemas/MemoryModuleConfig"
+          description: Condition the Antfly generator on ranked passages. Incompatible with generator chains.
         generator:
           $ref: "../shared/generating.yaml#/components/schemas/GeneratorConfig"
           description: "Canonical generator configuration for this step. When omitted, the top-level request generator is used."

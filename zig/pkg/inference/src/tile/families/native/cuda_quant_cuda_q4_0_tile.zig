@@ -78,16 +78,6 @@ pub const source_1 = program.join(&.{
     \\
     \\
     ,
-    q4_q8.renderCuda(q4_q8.find("antfly_linear_q4_0_q8_1_f32_tile4_e4b_attn_2048")),
-
-    \\
-    \\
-    ,
-    q4_q8.renderCuda(q4_q8.find("antfly_linear_q4_0_q8_1_f32_tile4_e4b_attn_4096")),
-
-    \\
-    \\
-    ,
     q4_q8.renderCuda(q4_q8.find("antfly_linear_q4_0_q8_1_f32_tile4_w8")),
 
     \\
@@ -170,23 +160,16 @@ pub const source_2 = program.join(&.{
         \\}
         \\
     , row_schedules.linear8.native()),
-
-    \\
-    \\
-    ,
-    q4_q8.renderCuda(q4_q8.find("antfly_linear_q4_0_q8_1_f32_tile4_w8_e4b_down")),
 });
 
-pub const source_3 = q4_q8.renderCuda(q4_q8.find("antfly_linear_q4_0_q8_1_f32_tile4_w10_e4b_down"));
-
-pub const source_4 =
+pub const source_3 =
     \\extern "C" __global__ void antfly_linear_q4_0_f32_tile8(ANTFLY_CUDA_QUANT_LINEAR_PARAMS) {
     \\    antfly_q4_0_tile_cols<8u>(dst, input, weight, rows, in_dim, out_dim);
     \\}
     \\
 ;
 
-pub const source_5 = program.join(&.{
+pub const source_4 = program.join(&.{
     program.render(program_2, .{ .name = "antfly_linear_q4_0_activation_slice_last_dim_f32_tile4", .literal_4 = "8", .literal_5 = "8u", .literal_10 = "8u" }),
 
     \\
@@ -195,7 +178,7 @@ pub const source_5 = program.join(&.{
     program.render(program_2, .{ .name = "antfly_linear_q4_0_activation_slice_last_dim_f32_tile4_w4", .literal_4 = "4", .literal_5 = "4u", .literal_10 = "4u" }),
 });
 
-pub const source_6 = program.join(&.{
+pub const source_5 = program.join(&.{
     program.render(program_3, .{ .name = "antfly_linear_q4_0_gated_down_f32_tile4", .literal_0 = "4u", .literal_1 = "8u" }),
 
     \\

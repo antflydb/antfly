@@ -701,11 +701,13 @@ pub fn diffusionGemmaResidentQualified(store: @import("tensor_store.zig").Tensor
     return @import("../architectures/diffusion_gemma_arithmetic.zig").residentTextQualified(store, cfg.num_hidden_layers, cfg.num_experts_per_tok, capability.major, capability.minor);
 }
 
-/// DiffusionGemma's CUDA serving session uploads the routed expert banks and
-/// runs the resident BF16 text path when its device qualifies. Those banks
-/// are optional mirrors here: admission that cannot fund them loads the
-/// ordinary plan, whose experts stay in the mapped GGUF, and the session then
-/// sees `allow_automatic_plan == false` and does not select the resident path.
+/// DiffusionGemma's CUDA serving session holds every BF16 expert bank on the
+/// device for its planned forward, on any compute capability, with the
+/// resident BF16 text weights where the device qualifies (compact
+/// projections; F32 ones elsewhere). The plan charges the uploaded banks. On
+/// a coherent device whose admission cannot fund them, the mapped plan
+/// (`mappedBf16Plan`) charges the same banks as host pages the device reads
+/// from the file instead (`session_loader.reserveLoadPlan`).
 pub fn diffusionGemmaLoadPlan(man: manifest_mod.ModelManifest, backend_kind: backends.BackendType, qualified: *const fn (@import("tensor_store.zig").TensorStore, @import("gpt.zig").Config) bool) !ModelLoadAdmissionPlan {
     const block_diffusion = @import("../pipelines/block_diffusion.zig");
     const arithmetic = @import("../architectures/diffusion_gemma_arithmetic.zig");
@@ -713,14 +715,12 @@ pub fn diffusionGemmaLoadPlan(man: manifest_mod.ModelManifest, backend_kind: bac
     const store = gguf.tensorStore();
     store.preserveFileCacheOnDeinit();
     defer store.deinit();
-    const checkpoint = try block_diffusion.CheckpointMemory.inspect(store, backend_kind);
-    const resident: ?block_diffusion.CheckpointMemory = if (backend_kind == .cuda and
-        qualified(store, try @import("../architectures/model_definition.zig").diffusionGemmaBackboneFromStore(man.allocator, store)))
-    sized: {
-        const previous = arithmetic.setResidentText(true);
+    const resident_text = backend_kind == .cuda and qualified(store, try @import("../architectures/model_definition.zig").diffusionGemmaBackboneFromStore(man.allocator, store));
+    const checkpoint = sized: {
+        const previous = arithmetic.setResidentText(resident_text);
         defer _ = arithmetic.setResidentText(previous);
         break :sized try block_diffusion.CheckpointMemory.inspect(store, backend_kind);
-    } else null;
+    };
     var host = checkpoint.host_weights;
     var backend = checkpoint.backend_weights;
     if (man.gguf_projector_path) |path| {
@@ -731,29 +731,23 @@ pub fn diffusionGemmaLoadPlan(man: manifest_mod.ModelManifest, backend_kind: bac
         host = try std.math.add(usize, host, sizes.host);
         backend = try std.math.add(usize, backend, sizes.backend);
     }
-    const coherent = if (@import("build_options").enable_cuda and backend_kind == .cuda and
-        checkpoint.mapped_expert_bytes != 0 and @import("../architectures/diffusion_gemma.zig").cudaMappedBf16ExpertSources())
-    supported: {
+    const coherent = if (@import("build_options").enable_cuda and backend_kind == .cuda and checkpoint.mapped_expert_bytes != 0) supported: {
         var driver = @import("../ops/cuda/driver.zig").CudaDriver.open() catch break :supported false;
         defer driver.deinit();
         break :supported driver.defaultSupportsMappedBf16Banks();
     } else false;
-    const mirrors = if (resident) |sized| try std.math.sub(usize, sized.backend_weights, checkpoint.backend_weights) else 0;
-    const upload = if (resident) |sized| @max(checkpoint.largest_dense_upload, sized.largest_dense_upload) else checkpoint.largest_dense_upload;
     return .{
         .bf16_source_bytes = if (coherent) checkpoint.mapped_expert_bytes else 0,
         .bf16_source_pages = if (coherent) checkpoint.mapped_expert_pages else 0,
-        .optional_cuda_peak_weight_bytes = mirrors,
-        .optional_cuda_resident_weight_bytes = mirrors,
         .peak = .{
-            .host_weight_bytes = try std.math.add(usize, host, upload),
-            .backend_weight_bytes = try std.math.add(usize, try std.math.add(usize, backend, checkpoint.compact_upload), mirrors),
+            .host_weight_bytes = try std.math.add(usize, host, checkpoint.largest_dense_upload),
+            .backend_weight_bytes = try std.math.add(usize, backend, checkpoint.compact_upload),
         },
-        .resident = .{ .host_weight_bytes = host, .backend_weight_bytes = try std.math.add(usize, backend, mirrors) },
+        .resident = .{ .host_weight_bytes = host, .backend_weight_bytes = backend },
     };
 }
 
-test "DiffusionGemma CUDA load plan funds the resident expert banks as optional mirrors" {
+test "DiffusionGemma CUDA load plan charges the expert banks on every device and maps them where coherent" {
     const env = @import("antfly_platform").env;
     const path = env.getenv("ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -766,25 +760,20 @@ test "DiffusionGemma CUDA load plan funds the resident expert banks as optional 
         }
     };
     const man = manifest_mod.ModelManifest{ .allocator = a, .gguf_path = path };
-    const ordinary = try diffusionGemmaLoadPlan(man, .cuda, Qualified.no);
-    const resident = try diffusionGemmaLoadPlan(man, .cuda, Qualified.yes);
-    try std.testing.expectEqual(@as(usize, 0), ordinary.optional_cuda_resident_weight_bytes);
-    // Sixty BF16 banks (gate/up and down for 30 layers) are about 46 GB, less
-    // the compact BF16 projections' saving over their widened F32 copies.
-    std.debug.print("DiffusionGemma optional resident bytes={d} ordinary backend={d}\n", .{ resident.optional_cuda_resident_weight_bytes, ordinary.resident.backend_weight_bytes });
-    try std.testing.expect(resident.optional_cuda_resident_weight_bytes > 30 * 1024 * 1024 * 1024);
-    try std.testing.expectEqual(resident.optional_cuda_resident_weight_bytes, resident.optional_cuda_peak_weight_bytes);
-    const mandatory = resident.withoutOptionalCudaMirrors();
-    try std.testing.expectEqual(ordinary.resident.backend_weight_bytes, mandatory.resident.backend_weight_bytes);
-    try std.testing.expectEqual(ordinary.peak.backend_weight_bytes, mandatory.peak.backend_weight_bytes);
-    // The automatic selection must agree with the device: a GB10 qualifies.
-    if (comptime !@import("build_options").enable_cuda) return;
-    var driver = @import("../ops/cuda/driver.zig").CudaDriver.open() catch return;
-    defer driver.deinit();
-    const capability = driver.defaultComputeCapability() orelse return;
-    if (capability.major != 12 or capability.minor != 1) return;
-    const automatic = try estimateModelLoadAdmission(path, .{ .allocator = a, .gguf_path = path, .config_model_arch = "diffusion_gemma" }, .{ .backend = .cuda }, null, false);
-    try std.testing.expectEqual(resident.optional_cuda_resident_weight_bytes, automatic.optional_cuda_resident_weight_bytes);
+    const unqualified = try diffusionGemmaLoadPlan(man, .cuda, Qualified.no);
+    const qualified = try diffusionGemmaLoadPlan(man, .cuda, Qualified.yes);
+    // Sixty BF16 banks (gate/up and down for 30 layers) are about 46 GB on
+    // either device; the qualified one's compact BF16 projections are
+    // smaller than the unqualified one's F32 copies.
+    std.debug.print("DiffusionGemma CUDA backend weights qualified={d} unqualified={d} mapped={d}\n", .{ qualified.resident.backend_weight_bytes, unqualified.resident.backend_weight_bytes, qualified.bf16_source_bytes });
+    try std.testing.expect(qualified.resident.backend_weight_bytes > 40 * 1024 * 1024 * 1024);
+    try std.testing.expect(unqualified.resident.backend_weight_bytes > qualified.resident.backend_weight_bytes);
+    try std.testing.expectEqual(@as(usize, 0), qualified.optional_cuda_resident_weight_bytes);
+    if (qualified.bf16_source_bytes != 0) {
+        const mapped = try qualified.mappedBf16Plan();
+        try std.testing.expect(mapped.bf16_host_funded);
+        try std.testing.expectEqual(qualified.resident.backend_weight_bytes - qualified.bf16_source_bytes, mapped.resident.backend_weight_bytes);
+    }
 }
 
 pub fn withNativeAuxiliaryAdmission(man: manifest_mod.ModelManifest, backend: backends.BackendType, base: ModelLoadAdmissionPlan) !ModelLoadAdmissionPlan {
@@ -921,7 +910,15 @@ fn strictDenseF32CudaLoadPlan(man: manifest_mod.ModelManifest, encoded: usize, p
         if ((try decision.effectiveWeightQuantization()) != .none or decision.packing.enabled()) return null;
     } else if (!span) return null;
     const cuda_weights = @import("cuda_weights.zig");
-    const architecture: @import("../architectures/model_definition.zig").ArchConfig = if (span) .{ .gliner_modern_bert = cfg } else .{ .modern_bert = cfg };
+    const model_definition = @import("../architectures/model_definition.zig");
+    // A pruned dev build without these families has no payload to build.
+    const architecture: model_definition.ArchConfig = if (span) arch: {
+        if (comptime !model_definition.hasPayload(.gliner_modern_bert)) return null;
+        break :arch .{ .gliner_modern_bert = cfg };
+    } else arch: {
+        if (comptime !model_definition.hasPayload(.modern_bert)) return null;
+        break :arch .{ .modern_bert = cfg };
+    };
     const profile = cuda_weights.cudaProfileForArch(architecture, if (span) .extractor else .classifier, &man) orelse return null;
     // These actual uploader profiles prohibit packed expansion of dense source
     // tensors. Explicit F16/BF16 encoder uploads only reduce this F32 bound.
@@ -938,13 +935,13 @@ fn strictDenseF32CudaLoadPlan(man: manifest_mod.ModelManifest, encoded: usize, p
     return .{ .peak = .{ .host_weight_bytes = host, .backend_weight_bytes = device }, .resident = .{ .backend_weight_bytes = device } };
 }
 
-const GlideCudaWeightInventory = struct {
+const DeciderCudaWeightInventory = struct {
     // Cover the readout head, device flag and small ownership tables.
     const margin = 64 * 1024 * 1024;
     // Bounded parser allocations, name maps and source ownership metadata.
     const metadata_budget = safetensors_format.MetadataBudget{
-        .bytes = @import("glide.zig").metadata_budget_bytes,
-        .tensors = @import("glide.zig").metadata_budget_tensors,
+        .bytes = @import("decider.zig").metadata_budget_bytes,
+        .tensors = @import("decider.zig").metadata_budget_tensors,
     };
     device: usize = margin,
     nf4: bool = false,
@@ -958,7 +955,7 @@ const GlideCudaWeightInventory = struct {
     fn add(self: *@This(), reader: *const safetensors_format.MMapReader, name: []const u8) !bool {
         const weight = reader.header.tensors.get(name) orelse return error.TensorNotFound;
         if (weight.encoding != .dense) return false;
-        const dtype = @import("cuda_weights.zig").glidePackedDestination(name, weight.shape.len, weight.dtype) orelse return false;
+        const dtype = @import("cuda_weights.zig").deciderPackedDestination(name, weight.shape.len, weight.dtype) orelse return false;
         // Validates the shape, bounds and encoded extent without touching the payload.
         const raw = try reader.rawTensorBytes(name);
         const bytes = raw.len;
@@ -998,17 +995,17 @@ const GlideCudaWeightInventory = struct {
     }
 };
 
-/// The 27B CUDA uploader keeps BF16 matrices at two bytes per element and
+/// The Decider CUDA uploader keeps BF16 matrices at two bytes per element and
 /// widens vectors. The bound covers both packed and per-tensor upload paths.
-fn glideDecoderCudaLoadPlan(man: manifest_mod.ModelManifest) !?ModelLoadAdmissionPlan {
-    return glideDecoderPlanForPrecision(man, @import("glide.zig").deciderNf4Enabled(man.decider_joint));
+fn deciderCudaLoadPlan(man: manifest_mod.ModelManifest) !?ModelLoadAdmissionPlan {
+    return deciderPlanForPrecision(man, @import("decider.zig").deciderNf4Enabled(man.decider_declared));
 }
 
-fn glideDecoderPlanForPrecision(man: manifest_mod.ModelManifest, nf4: bool) !?ModelLoadAdmissionPlan {
-    if ((!man.glide_midloop and !man.decider_joint) or man.glide_unsupported or man.nativeCompanion() != .none or
-        @import("antfly_platform").env.getenvBool("ANTFLY_GLIDE_CUDA_FP32")) return null;
-    var inventory: GlideCudaWeightInventory = .{ .nf4 = nf4 };
-    var budget = GlideCudaWeightInventory.metadata_budget;
+fn deciderPlanForPrecision(man: manifest_mod.ModelManifest, nf4: bool) !?ModelLoadAdmissionPlan {
+    if (!man.decider_declared or man.decider_unsupported or man.nativeCompanion() != .none or
+        @import("antfly_platform").env.getenvBool("ANTFLY_DECIDER_CUDA_FP32")) return null;
+    var inventory: DeciderCudaWeightInventory = .{ .nf4 = nf4 };
+    var budget = DeciderCudaWeightInventory.metadata_budget;
     var encoded: usize = 0;
     switch (man.nativeWeightArtifactKind() orelse return null) {
         .safetensors => {
@@ -1041,7 +1038,7 @@ fn glideDecoderPlanForPrecision(man: manifest_mod.ModelManifest, nf4: bool) !?Mo
         const expanded = try std.math.mul(usize, inventory.largest_projection, 5);
         inventory.device = try std.math.add(usize, inventory.device, expanded);
     }
-    const resident_host = try std.math.add(usize, try std.math.add(usize, GlideCudaWeightInventory.margin, inventory.packed_host), inventory.largest_projection);
+    const resident_host = try std.math.add(usize, try std.math.add(usize, DeciderCudaWeightInventory.margin, inventory.packed_host), inventory.largest_projection);
     const host = try std.math.add(usize, source, resident_host);
     return .{
         .peak = .{ .host_weight_bytes = host, .backend_weight_bytes = inventory.device },
@@ -1081,10 +1078,10 @@ pub fn estimateBaseModelLoadAdmission(
         if (backend_runtime.backend != .cuda and backend_runtime.backend != .metal) return error.UnsupportedBackend;
         return diffusionGemmaLoadPlan(man, backend_runtime.backend, diffusionGemmaResidentQualified);
     }
-    // Inspect GLiDE before generic sizing, which opens the shard index with the
+    // Inspect Decider before generic sizing, which opens the shard index with the
     // ordinary reader's larger metadata allowance.
     if (backend_runtime.backend == .cuda) {
-        if (glideDecoderCudaLoadPlan(man) catch |err| switch (err) {
+        if (deciderCudaLoadPlan(man) catch |err| switch (err) {
             error.MetadataBudgetExceeded => return error.ResourceLimitExceeded,
             else => return err,
         }) |plan| return plan;
@@ -1200,7 +1197,7 @@ pub fn estimateBaseModelLoadAdmission(
         if (try session_factory.glinerBoundaryResidentLoadAmounts(man, weights)) |resident| {
             return .{ .peak = resident.peak, .resident = resident.resident };
         }
-        if (try session_factory.glideDecoderResidentLoadAmounts(man, weights)) |resident| {
+        if (try session_factory.deciderDecoderResidentLoadAmounts(man, weights)) |resident| {
             return .{ .peak = resident.peak, .resident = resident.resident };
         }
     }
@@ -1272,7 +1269,7 @@ test "strict F32 CUDA footprint authenticates every dtype extent and checked dim
     }
 }
 
-test "GLiDE CUDA admission counts merged F16 projections with BF16 vectors and import staging" {
+test "Decider CUDA admission counts merged F16 projections with BF16 vectors and import staging" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1287,16 +1284,16 @@ test "GLiDE CUDA admission counts merged F16 projections with BF16 vectors and i
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model.safetensors", .data = &raw });
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, "model.safetensors", a);
     defer a.free(path);
-    var man = manifest_mod.ModelManifest{ .allocator = a, .safetensors_path = path, .glide_midloop = true };
-    const plan = (try glideDecoderCudaLoadPlan(man)).?;
-    try std.testing.expectEqual(GlideCudaWeightInventory.margin + 16 + 3 * 4 + 2 * 255, plan.peak.backend_weight_bytes);
+    var man = manifest_mod.ModelManifest{ .allocator = a, .safetensors_path = path, .decider_declared = true };
+    const plan = (try deciderCudaLoadPlan(man)).?;
+    try std.testing.expectEqual(DeciderCudaWeightInventory.margin + 16 + 3 * 4 + 2 * 255, plan.peak.backend_weight_bytes);
     const peak_host = if (c_file.supports_posix_file_advice) 32 else raw.len + 16;
-    try std.testing.expectEqual(GlideCudaWeightInventory.margin + peak_host, plan.peak.host_weight_bytes);
+    try std.testing.expectEqual(DeciderCudaWeightInventory.margin + peak_host, plan.peak.host_weight_bytes);
     try std.testing.expectEqual(plan.peak.backend_weight_bytes, plan.resident.backend_weight_bytes);
     // One partial block covers eight weights with four code bytes and one F32 scale.
-    const quant = (try glideDecoderPlanForPrecision(man, true)).?;
-    try std.testing.expectEqual(GlideCudaWeightInventory.margin + 8 + 16, quant.resident.host_weight_bytes);
-    try std.testing.expectEqual(GlideCudaWeightInventory.margin + 3 * 4 + 255 + 5 * 16, quant.resident.backend_weight_bytes);
+    const quant = (try deciderPlanForPrecision(man, true)).?;
+    try std.testing.expectEqual(DeciderCudaWeightInventory.margin + 8 + 16, quant.resident.host_weight_bytes);
+    try std.testing.expectEqual(DeciderCudaWeightInventory.margin + 3 * 4 + 255 + 5 * 16, quant.resident.backend_weight_bytes);
     try std.testing.expect(quant.peak.host_weight_bytes >= quant.resident.host_weight_bytes + 48);
     // With an odd data offset both tensors get aligned host copies. They
     // survive together until the host session is released after CUDA upload.
@@ -1306,28 +1303,28 @@ test "GLiDE CUDA admission counts merged F16 projections with BF16 vectors and i
     unaligned[8 + header_bytes] = ' ';
     unaligned[raw.len] = 0;
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model.safetensors", .data = &unaligned });
-    const copied = (try glideDecoderCudaLoadPlan(man)).?;
-    try std.testing.expectEqual(GlideCudaWeightInventory.margin + unaligned.len + 20 + 16, copied.peak.host_weight_bytes);
+    const copied = (try deciderCudaLoadPlan(man)).?;
+    try std.testing.expectEqual(DeciderCudaWeightInventory.margin + unaligned.len + 20 + 16, copied.peak.host_weight_bytes);
     try std.testing.expectEqual(plan.resident, copied.resident);
-    man.glide_unsupported = true;
-    try std.testing.expect((try glideDecoderCudaLoadPlan(man)) == null);
+    man.decider_unsupported = true;
+    try std.testing.expect((try deciderCudaLoadPlan(man)) == null);
 }
 
-test "GLiDE CUDA base admission checks metadata limits before generic artifact sizing" {
+test "Decider CUDA base admission checks metadata limits before generic artifact sizing" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const oversized_index = try a.alloc(u8, GlideCudaWeightInventory.metadata_budget.bytes + 1);
+    const oversized_index = try a.alloc(u8, DeciderCudaWeightInventory.metadata_budget.bytes + 1);
     defer a.free(oversized_index);
     @memset(oversized_index, '!');
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model.safetensors.index.json", .data = oversized_index });
     const path = try tmp.dir.realPathFileAlloc(std.testing.io, "model.safetensors.index.json", a);
     defer a.free(path);
-    var man = manifest_mod.ModelManifest{ .allocator = a, .safetensors_index_path = path, .glide_midloop = true };
+    var man = manifest_mod.ModelManifest{ .allocator = a, .safetensors_index_path = path, .decider_declared = true };
     try std.testing.expectError(error.ResourceLimitExceeded, estimateBaseModelLoadAdmission(".", man, .{ .backend = .cuda }, null, false));
 
     var prefix: [8]u8 = undefined;
-    std.mem.writeInt(u64, &prefix, GlideCudaWeightInventory.metadata_budget.bytes, .little);
+    std.mem.writeInt(u64, &prefix, DeciderCudaWeightInventory.metadata_budget.bytes, .little);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "model.safetensors", .data = &prefix });
     const single = try tmp.dir.realPathFileAlloc(std.testing.io, "model.safetensors", a);
     defer a.free(single);
@@ -1410,6 +1407,7 @@ fn cudaDecideQ8MirrorAdmission(man: manifest_mod.ModelManifest) runtime.tier.mem
 }
 
 test "automatic native load admission uses parsed inventory independent of generator marker" {
+    try built_architectures.skipUnlessPayload(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const platform = @import("antfly_platform");
     const path = platform.env.getenv("ANTFLY_CUDA_NATIVE_MODEL") orelse return error.SkipZigTest;
@@ -1446,3 +1444,5 @@ test "automatic native load admission uses parsed inventory independent of gener
     try std.testing.expectEqual(plan.peak.backend_weight_bytes - mirrors, mandatory.peak.backend_weight_bytes);
     try std.testing.expectEqual(plan.resident.backend_weight_bytes - mirrors, mandatory.resident.backend_weight_bytes);
 }
+
+const built_architectures = @import("../architectures/built.zig");

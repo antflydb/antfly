@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
@@ -40,15 +41,17 @@ from conftest import (
 )
 from helpers import execute_distributed_sql as _execute_distributed_sql
 from helpers import (
+    precommit_batch_retry_delay,
     read_committed_document,
     retryable_precommit_read,
     wait_for_ddl_restore,
     wait_until,
 )
 from test_backup_restore import (
+    _lifecycle_catalog_reads,
+    _native_relation_boot,
     _create_cluster_table_when_admitted,
     _is_metadata_not_leader_response,
-    _precommit_batch_retry_delay,
     _quepaxa_backend,
     _replication_backends,
     _seed_cluster_docs_when_writable,
@@ -66,22 +69,67 @@ pg_cdc_source = _pg_cdc_source
 
 
 def _committed_sql_catalog_receipt(cluster, session, origin, token):
+    observations = Counter()
+    deadline = time.monotonic() + 45
+
     def outcome():
-        response = session.post(
-            origin + "/sql/operations/status",
-            json={"recovery_token": token},
-            timeout=5,
-        )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        try:
+            response = session.post(
+                origin + "/sql/operations/status",
+                json={"recovery_token": token},
+                timeout=min(5, remaining),
+            )
+        except requests.Timeout:
+            # An interrupted status response permits another lookup of
+            # this exact operation. Never send the SQL statement again.
+            observations["timeout"] += 1
+            return None
         if response.status_code in (404, 503, 504):
+            observations[response.status_code] += 1
             return None
         response.raise_for_status()
         result = response.json()
+        observations[result["state"]] += 1
         assert result["state"] != "rejected", result
         return result if result["state"] == "committed" else None
 
-    result = wait_until(outcome, timeout_s=45)
-    assert result, cluster.debug_logs()
+    result = wait_until(outcome, timeout_s=deadline - time.monotonic())
+    if not result:
+        raise AssertionError(
+            f"catalog receipt observations {dict(observations)}\n{cluster.debug_logs()}"
+        )
     return result
+
+
+def test_catalog_receipt_lookup_keeps_token_and_deadline_after_lost_reply(monkeypatch):
+    now = 0.0
+    lookups = []
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    monkeypatch.setattr(time, "sleep", lambda seconds: None)
+
+    class Session:
+        @staticmethod
+        def post(url, *, json, timeout):
+            nonlocal now
+            assert url == "http://observer/sql/operations/status"
+            assert json == {"recovery_token": "original"}
+            lookups.append(timeout)
+            if len(lookups) <= 9:
+                now += 5 if len(lookups) < 9 else 4
+                raise requests.ReadTimeout()
+            response = requests.Response()
+            response.status_code = 200
+            response._content = b'{"state":"committed","name":"retirement_phase"}'
+            return response
+
+    receipt = _committed_sql_catalog_receipt(
+        None, Session(), "http://observer", "original"
+    )
+    assert receipt == {"state": "committed", "name": "retirement_phase"}
+    assert lookups == [5] * 9 + [1]
 
 
 @both_replication_backends
@@ -132,7 +180,7 @@ def test_distributed_catalog_renames_preserve_table_identity(
                 )
                 if response.ok:
                     return
-                delay = _precommit_batch_retry_delay(response)
+                delay = precommit_batch_retry_delay(response)
                 if (
                     response.status_code == 503
                     and response.text.strip() == "write unavailable"
@@ -815,7 +863,12 @@ def test_distributed_sql_native_indexes_survive_cold_majority(
             )
 
         def read_index(origin, name):
-            response = session.get(f"{origin}{table_path}/indexes/{name}", timeout=5)
+            try:
+                response = session.get(
+                    f"{origin}{table_path}/indexes/{name}", timeout=5
+                )
+            except (requests.ConnectionError, requests.Timeout):
+                return None
             if response.status_code in (404, 409, 503, 504):
                 return None
             response.raise_for_status()
@@ -852,16 +905,21 @@ def test_distributed_sql_native_indexes_survive_cold_majority(
 
         def expect_text(origin, word, title):
             def search():
-                response = session.post(
-                    origin + table_path + "/query",
-                    json={
-                        "full_text_index": text_index,
-                        "full_text_search": {"match": word, "field": "title"},
-                        "fields": ["title"],
-                        "limit": 5,
-                    },
-                    timeout=5,
-                )
+                try:
+                    response = session.post(
+                        origin + table_path + "/query",
+                        json={
+                            "full_text_index": text_index,
+                            "full_text_search": {"match": word, "field": "title"},
+                            "fields": ["title"],
+                            "limit": 5,
+                        },
+                        timeout=5,
+                    )
+                except (requests.ConnectionError, requests.Timeout):
+                    # A missing read response supplies no evidence about
+                    # visibility. Keep polling within the original budget.
+                    return None
                 if response.status_code in (404, 409, 503, 504):
                     return None
                 response.raise_for_status()
@@ -2676,7 +2734,7 @@ def test_distributed_guarded_document_view_survives_cold_majority(
 
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
-    [_quepaxa_backend(catalog_compact_after_entries=1)],
+    [_quepaxa_backend(catalog_compact_after_entries=1, metadata_peer_faults=True)],
     indirect=True,
 )
 @pytest.mark.parametrize("recovery", ["restart", "live"])
@@ -2754,6 +2812,9 @@ def test_quepaxa_catalog_compacts_and_recovers_a_lagging_voter(
         receiver_selector = cluster.root / "metadata-3-replicas/quepaxa-voter-wal.v1"
         paused = recovery == "live"
         if paused:
+            # SIGSTOP alone leaves TCP accepting the decision. On resume
+            # that queued entry can close the gap without a snapshot.
+            cluster.metadata_peer_links.partition(3)
             recipient.send_signal(signal.SIGSTOP)
         else:
             recipient.kill()
@@ -2765,17 +2826,44 @@ def test_quepaxa_catalog_compacts_and_recovers_a_lagging_voter(
                 int(row["table_id"]) == recent for row in recent_snapshot["tables"]
             )
             recent_index = int(recent_snapshot["status"]["metadata_epoch"])
+            # A compacted voter keeps the command at the checkpoint boundary.
+            # If the only missed commit were that command, the live recipient
+            # could learn it and its suffix without installing any snapshot.
+            # Force a distinct, later cut before reopening the donor.
+            boundary = create_table(f"checkpoint_boundary_{uuid.uuid4().hex[:8]}")
+            boundary_snapshot = cluster.metadata_snapshot(0, request_timeout_s=5)
+            assert any(
+                int(row["table_id"]) == boundary for row in boundary_snapshot["tables"]
+            )
+            boundary_index = int(boundary_snapshot["status"]["metadata_epoch"])
+            assert boundary_index > recent_index
             assert checkpoint_index(source_selector.read_bytes()) < recent_index
             cluster.metadata_procs[0].kill()
             cluster.metadata_procs[0].wait(timeout=10)
             cluster.restart_crashed_node(metadata=True, index=0, startup_timeout_s=45)
             cold_selection = source_selector.read_bytes()
-            assert checkpoint_index(cold_selection) >= recent_index
+            assert checkpoint_index(cold_selection) >= boundary_index
 
             # The recipient has only the compacted donor to fill its gap.
             cluster.metadata_procs[1].kill()
             cluster.metadata_procs[1].wait(timeout=10)
+            # Simulate a previous transfer interrupted before a valid marker
+            # reached disk. Neither the extra tail nor a torn offset can be
+            # trusted when the same voter resumes or reopens its replica.
+            partial = receiver_selector.with_name("quepaxa-voter-snapshot.partial")
+            progress = partial.with_name(partial.name + ".progress")
+            partial.touch(mode=0o600, exist_ok=False)
+            with partial.open("r+b") as spool:
+                spool.write(b"unverified catalog bytes")
+                spool.truncate(64 * 1024 * 1024)
+            if not paused:
+                progress.touch(mode=0o600, exist_ok=False)
+                progress.write_bytes(b"QPSPOOL1" + bytes(73))
             if paused:
+                # Allow the recipient to fetch the donor's checkpoint before
+                # accepting proposals above that checkpoint. A live voter
+                # must preserve any such promises made during the transfer.
+                cluster.metadata_peer_links.partition(3, inbound_only=True)
                 recipient.send_signal(signal.SIGCONT)
                 paused = False
 
@@ -2787,23 +2875,43 @@ def test_quepaxa_catalog_compacts_and_recovers_a_lagging_voter(
                         return False
                     return (
                         selection[:4] == b"QWG2"
-                        and int.from_bytes(selection[60:68], "little") >= recent_index
+                        and int.from_bytes(selection[60:68], "little") >= boundary_index
                     )
 
                 assert wait_until(donor_checkpoint_installed, timeout_s=45), (
                     cluster.debug_logs()
                 )
+                cluster.metadata_peer_links.partition()
                 assert cluster.metadata_procs[2] is recipient
             else:
                 cluster.restart_crashed_node(
                     metadata=True, index=2, startup_timeout_s=45
                 )
-                assert receiver_selector.read_bytes()[:4] == b"QWG2"
+                selection = receiver_selector.read_bytes()
+                assert selection[:4] == b"QWG2"
+                assert int.from_bytes(selection[60:68], "little") >= boundary_index
+            assert not partial.exists()
+            assert not progress.exists()
         finally:
             if paused and recipient.poll() is None:
                 recipient.send_signal(signal.SIGCONT)
-        snapshot = cluster.metadata_snapshot(2, request_timeout_s=10)
-        assert {first, recent} <= {int(row["table_id"]) for row in snapshot["tables"]}
+
+        def recovered_snapshot():
+            # Publication selects the installation for crash recovery. The
+            # voter must still install the projection and learn any tail
+            # committed after the checkpoint before serving a strong read.
+            response = cluster.metadata_snapshot_response(2, request_timeout_s=10)
+            if response.status_code == 503 and response.text.strip() == (
+                "metadata authority unavailable"
+            ):
+                return None
+            assert response.status_code == 200, response.text
+            tables = {int(row["table_id"]) for row in response.json()["tables"]}
+            # A successful linearizable read may never omit any of the commits.
+            assert {first, recent, boundary} <= tables
+            return True
+
+        assert wait_until(recovered_snapshot, timeout_s=30), cluster.debug_logs()
 
         later = create_table(f"recovered_catalog_{uuid.uuid4().hex[:8]}")
         assert any(
@@ -3886,6 +3994,60 @@ def test_catalog_mutation_results_keep_resource_and_binding_identities(stateful_
 
 
 @both_replication_backends
+def test_sql_connection_directory_across_gateways(three_by_three_backup_cluster):
+    """Unrelated SQL connections can share one replicated directory."""
+    cluster = three_by_three_backup_cluster
+    gateways = cluster.data_api_urls
+    auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+
+    def together(pool, action):
+        ready = threading.Barrier(len(gateways), timeout=10)
+
+        def run(index):
+            ready.wait()
+            return action(index)
+
+        return list(pool.map(run, range(len(gateways))))
+
+    def connect(index):
+        response = requests.post(
+            gateways[index] + "/sql/connections", auth=auth, json={}, timeout=20
+        )
+        assert response.ok, (response.status_code, response.text, cluster.debug_logs())
+        result = response.json()
+        assert int(result["owner_node_id"]) == cluster.data_node_ids[index]
+        return result["connection_id"]
+
+    def query(index):
+        return requests.post(
+            gateways[(index + 1) % len(gateways)] + "/sql",
+            auth=auth,
+            json={"connection_id": connections[index], "statement": "SELECT 1"},
+            timeout=20,
+        )
+
+    def close(index):
+        response = requests.delete(
+            gateways[index] + "/sql/connections/" + connections[index],
+            auth=auth,
+            timeout=35,
+        )
+        assert response.status_code in (200, 204), (response.text, cluster.debug_logs())
+
+    # No client retries. Each gateway must preserve other gateways' entries
+    # while claiming and releasing its own connection.
+    with ThreadPoolExecutor(max_workers=len(gateways)) as pool:
+        connections = together(pool, connect)
+        assert len(set(connections)) == len(gateways)
+        for response in together(pool, query):
+            assert response.ok, (response.text, cluster.debug_logs())
+            assert response.json()["rows"] == [["1"]]
+        together(pool, close)
+        for response in together(pool, query):
+            assert not response.ok and response.json()["code"] == "08003", response.text
+
+
+@both_replication_backends
 def test_distributed_catalog_receipts_and_pagination(
     three_by_three_backup_cluster, replicated_api
 ):
@@ -3953,35 +4115,92 @@ def _assert_graph_metric_identity(api, *, cluster=None):
         {"type": "graph", "metrics": {"rank": {"kind": "pagerank"}}},
     )
     metric = "/indexes/graph_idx/graph-metrics/rank"
+    query = {
+        "limit": 0,
+        "graph_metric": {"index": "graph_idx", "metric": "rank", "top_k": 10},
+    }
+
+    def require_replica_publications(table_id, voters, *, paused, previous=None):
+        # Pause replicates the scheduling decision. The scores themselves
+        # are replica-local. Confirm that each member of the next cold
+        # majority has published its generation before stopping maintenance.
+        snapshot = cluster.metadata_snapshot(voters[0], request_timeout_s=5)
+        (physical,) = [
+            row["name"]
+            for row in snapshot["tables"]
+            if int(row["table_id"]) == int(table_id)
+        ]
+        (group,) = [
+            row["group_id"]
+            for row in snapshot["ranges"]
+            if int(row["table_id"]) == int(table_id)
+        ]
+        pending = set(voters)
+        last = {}
+        generations = {}
+
+        def ready():
+            for voter in tuple(pending):
+                url = (
+                    f"{cluster.data_urls[voter]}/internal/v1/groups/{group}"
+                    f"/tables/{quote(physical, safe='')}/query"
+                )
+                response = api.s.post(
+                    url, headers=internal_service_headers(), json=query, timeout=5
+                )
+                if response.status_code in (503, 504):
+                    last[voter] = (response.status_code, response.text[:160])
+                    continue
+                assert response.status_code == 200, (voter, response.text[:160])
+                (result,) = response.json()["responses"]
+                rank = result["graph_metric_results"]["rank"]
+                status = rank["status"]
+                last[voter] = (status["state"], status["maintenance_paused"])
+                if last[voter] != ("fresh", paused):
+                    continue
+                nodes = {score["node"] for score in rank["scores"]}
+                if nodes != ({"a", "b"} if table_id == default_id else set()):
+                    last[voter] = (status["state"], nodes)
+                    continue
+                generations[voter] = int(status["published_generation"])
+                # The public generation names the edge snapshot. An empty
+                # graph has a real, queryable publication at generation zero.
+                assert (generations[voter] > 0) == bool(nodes)
+                if previous is not None:
+                    assert generations[voter] == previous[voter]
+                pending.remove(voter)
+            return not pending
+
+        assert wait_until(ready, timeout_s=30), (pending, last)
+        return generations
 
     def await_publication(table_path):
         last = None
 
         def published():
             nonlocal last
-            response = api._request(
-                "POST",
-                table_path + "/query",
-                {"limit": 0, "graph_metric": {"index": "graph_idx", "metric": "rank"}},
-            )
+            response = api._request("POST", table_path + "/query", query)
             if response.status_code == 503:
                 last = (503, response.text[:512])
                 return None
             assert response.status_code == 200, response.text
             result = response.json()["responses"][0]["graph_metric_results"]["rank"]
             last = result["status"]
+            expected = {"a", "b"} if table_path == default_path else set()
+            if {score["node"] for score in result["scores"]} != expected:
+                return None
             return last if last["state"] == "fresh" else None
 
         status = wait_until(published, timeout_s=30)
         assert status is not None, (table_path, last)
         return status
 
-    initial = await_publication(path)
-    assert initial and not initial["maintenance_paused"], initial
     # Give the short route a different table with the same leaf name and
     # metric as the renamed table in the explicitly selected database.
     leaf = "renamed_" + uuid.uuid4().hex[:12]
     default_path = "/tables/" + leaf
+    initial = await_publication(path)
+    assert initial and not initial["maintenance_paused"], initial
     api.post(default_path, {"num_shards": 1})
     if cluster is not None:
         read_committed_document(api, default_path + "/documents/probe", 404)
@@ -3991,8 +4210,25 @@ def _assert_graph_metric_identity(api, *, cluster=None):
         default_path + "/indexes/graph_idx",
         {"type": "graph", "metrics": {"rank": {"kind": "pagerank"}}},
     )
+    api.post(
+        default_path + "/batch",
+        {
+            "sync_level": "full_index",
+            "inserts": {
+                key: {"_edges": {"graph_idx": {"cites": [{"target": other}]}}}
+                for key, other in (("a", "b"), ("b", "a"))
+            },
+        },
+    )
     default_initial = await_publication(default_path)
     assert default_initial and not default_initial["maintenance_paused"]
+    if cluster is not None:
+        original_generations = require_replica_publications(
+            original_id, (0, 1, 2), paused=False
+        )
+        default_generations = require_replica_publications(
+            default_id, (0, 1, 2), paused=False
+        )
     paused = api.post(path + metric + ":pause", {})
     assert paused["status"]["maintenance_paused"] is True
     api.post(path + "/rename", {"name": leaf})
@@ -4006,6 +4242,10 @@ def _assert_graph_metric_identity(api, *, cluster=None):
     assert api._request("POST", path + metric + ":resume", {}).status_code == 404
     recovered = await_publication(renamed)
     assert recovered and recovered["maintenance_paused"], recovered
+    if cluster is not None:
+        require_replica_publications(
+            original_id, (1, 2), paused=True, previous=original_generations
+        )
     for resource in (renamed, renamed + "/indexes", renamed + "/indexes/graph_idx"):
         assert "_graph_metric_controls" not in json.dumps(api.get(resource))
     other = await_publication(default_path)
@@ -4023,6 +4263,10 @@ def _assert_graph_metric_identity(api, *, cluster=None):
         read_committed_document(api, renamed + "/documents/probe", 404)
         reopened = await_publication(renamed)
         assert reopened and not reopened["maintenance_paused"], reopened
+        require_replica_publications(original_id, (0, 2), paused=False)
+        require_replica_publications(
+            default_id, (0, 2), paused=True, previous=default_generations
+        )
     assert api.get(default_path)["table_id"] == default_id
     other = await_publication(default_path)
     assert other and other["maintenance_paused"], other
@@ -4327,46 +4571,6 @@ def _assert_concurrent_catalog_reads(api, *, cluster=None):
             cleanup = api._request("DELETE", path)
             assert cleanup.status_code in (204, 404), cleanup.text
             api.delete(f"/databases/{database}")
-
-
-def _native_lifecycle_reads(cluster, session, query):
-    yield from _lifecycle_catalog_reads(
-        cluster.metadata_admin_urls, session, {"sql_relation_boot_read": query}
-    )
-
-
-def _lifecycle_catalog_reads(origins, session, query):
-    body = json.dumps(query).encode()
-    for origin in origins:
-        response = session.post(
-            origin + "/internal/v1/system-catalog",
-            data=body,
-            headers={
-                **internal_service_headers(),
-                **setting_authority_header(body, "admin"),
-                "Content-Type": "application/json",
-                "X-Antfly-Raft-Mutation-Remaining-Ms": "4000",
-                "X-Antfly-Raft-Mutation-Forwards-Remaining": "1",
-                "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
-            },
-            timeout=5,
-        )
-        if response.status_code in (409, 503, 504):
-            continue
-        assert response.ok, (response.status_code, response.text)
-        yield response.json()
-
-
-def _native_relation_boot(cluster, session, node, *, previous_generation=0):
-    for observed in _native_lifecycle_reads(cluster, session, {"node": node}):
-        boot = observed.get("record") or {}
-        if (
-            observed["registration_current"]
-            and boot.get("phase") == "ready"
-            and boot["generation"] > previous_generation
-        ):
-            return boot
-    return None
 
 
 @_replication_backends(auth_enabled=True)

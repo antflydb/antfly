@@ -60,6 +60,7 @@ pub fn referenceBytes(a: std.mem.Allocator) ![]u8 {
 }
 
 test "GLiNER2.5 Decide 1B reference binds whole capture bytes and rejects drift" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const bytes = try @import("../architectures/gliner/boundary_parity_test.zig").fixtureBytes(a, "family/decide_1b_capture.json");
     defer a.free(bytes);
@@ -235,6 +236,7 @@ fn extractionResponseJson(a: std.mem.Allocator, classifications: []const pipelin
 }
 
 test "Decide frozen public probabilities require the complete current presenter contract" {
+    try built_architectures.skipUnless(.gliner);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -634,15 +636,18 @@ pub fn pjrtOptions() !factory.PjrtSessionOptions {
 }
 
 test "GLiNER2.5 Decide 1B pinned full session PJRT F32 classifier qualification" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !@import("build_options").enable_pjrt) return error.SkipZigTest;
     if (!platform.env.getenvBool("ANTFLY_GLINER25_DECIDE_1B_PJRT_PARITY")) return error.SkipZigTest;
     try parity(.pjrt);
 }
 
 test "GLiNER2.5 Decide 1B pinned full session native classifier parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity(.native);
 }
 test "GLiNER2.5 Decide 1B pinned full session Metal classifier parity" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
     try parity(.metal);
 }
@@ -650,6 +655,7 @@ test "GLiNER2.5 Decide 1B pinned full session Metal classifier parity" {
 // Explicit opt-in turns an absent model/backend into a failure rather than a
 // successful soft skip. Exact weight/capture bytes are checked by parity().
 test "GLiNER2.5 Decide 1B pinned full session CUDA F32 classifier qualification" {
+    try built_architectures.skipUnless(.gliner);
     if (!platform.env.getenvBool("ANTFLY_GLINER25_DECIDE_1B_CUDA_PARITY")) return error.SkipZigTest;
     if (comptime !@import("build_options").enable_cuda) return error.CudaNotEnabled;
     try parity(.cuda);
@@ -788,6 +794,7 @@ fn cudaWindowParity(a: std.mem.Allocator, session: @import("../backends/session.
 }
 
 test "Decide CUDA composed classifier shapes fit unchanged floor and reject insufficient scratch" {
+    try built_architectures.skipUnless(.gliner);
     const memory = @import("../runtime/tier/memory.zig");
     const planner = @import("../models/cuda_weights.zig").layaCudaWorkspace;
     const floor = try planner(1, 16384, 16384, 1792, 3840);
@@ -1005,9 +1012,11 @@ fn longContextParity(metal: bool) !void {
 }
 
 test "GLiNER2.5 Decide 1B long context native oracle parity" {
+    try built_architectures.skipUnless(.gliner);
     try longContextParity(false);
 }
 test "GLiNER2.5 Decide 1B long context Metal oracle parity" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
     try longContextParity(true);
 }
@@ -1065,10 +1074,12 @@ fn extractionParity(metal: bool) !void {
 }
 
 test "ModernBERT span extraction pinned native" {
+    try built_architectures.skipUnless(.gliner);
     try extractionParity(false);
 }
 
 test "ModernBERT span extraction pinned Metal" {
+    try built_architectures.skipUnless(.gliner);
     if (!@import("build_options").enable_metal) return error.SkipZigTest;
     try extractionParity(true);
 }
@@ -1130,3 +1141,5 @@ fn expectSpanHeads(cb: *const @import("../ops/ops.zig").ComputeBackend, backing:
     }
     try std.testing.expectEqual(references.len, index);
 }
+
+const built_architectures = @import("../architectures/built.zig");

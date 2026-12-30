@@ -18,10 +18,7 @@ const docstore_mod = @import("antfly_local_sources").storage_docstore;
 const db_mod = @import("antfly_local_sources").storage_db_selected_root.db;
 const platform_time = @import("antfly_platform").time;
 
-pub const NodeDirectory = struct {
-    root: []const u8,
-    issuer: enum { metadata, data },
-};
+pub const NodeDirectory = workflow.NodeDirectory;
 
 pub const StoreConfig = struct {
     issuer_seed: ?u52 = null,
@@ -108,7 +105,7 @@ pub const Store = struct {
     // store owns the handle and closes it after the last request has drained.
     docstore: ?*docstore_mod.DocStore = null,
     opened_store: ?*OpenedStore = null,
-    node: ?struct { path: []u8, storage: workflow.Context } = null,
+    node: ?*workflow.IssuerJournal = null,
     mutex: std.atomic.Mutex = .unlocked,
     // Without a durable store this map owns every live record. With one,
     // it is a bounded cache. Large records go directly to the caller.
@@ -137,7 +134,7 @@ pub const Store = struct {
     }
 
     pub fn deinit(self: *Store) void {
-        if (self.node) |node| self.alloc.free(node.path);
+        if (self.node) |node| node.destroy();
         if (self.history_cursor) |key| self.alloc.free(key);
         for (self.jobs.values()) |value| self.alloc.free(value.bytes);
         self.jobs.deinit(self.alloc);
@@ -176,37 +173,17 @@ pub const Store = struct {
     // authenticate its journal and recover its cursor before serving requests.
     pub fn configureNodeDirectory(self: *Store, dir: NodeDirectory, storage: workflow.Context) !void {
         if (self.node != null or self.docstore != null or self.jobs.count() != 0) return error.AlreadyInitialized;
-        // Bind the lazy open to the same issuer mount as eager API jobs.
-        // The API owner keeps its provider alive until this store closes.
-        self.node = .{
-            .storage = storage,
-            .path = try std.fs.path.join(self.alloc, &.{ dir.root, switch (dir.issuer) {
-                .metadata => "metadata-api-artifact-reprocess-jobs",
-                .data => "api-artifact-reprocess-jobs",
-            } }),
-        };
-        errdefer {
-            self.alloc.free(self.node.?.path);
-            self.node = null;
-        }
-        if (try storage.reopenIfPresent(self.alloc, .artifact_reprocess, self.node.?.path)) |existing|
-            try self.adoptLocked(existing);
+        const node = try workflow.IssuerJournal.create(self.alloc, dir, storage);
+        errdefer node.destroy();
+        self.node = node;
+        errdefer self.node = null;
+        if (node.opened) |opened| try self.attachLocked(opened.docstore);
     }
 
     fn ensureStoreLocked(self: *Store) !void {
         if (self.docstore != null) return;
         const node = self.node orelse return;
-        try self.adoptLocked(try node.storage.open(self.alloc, .artifact_reprocess, node.path));
-    }
-
-    fn adoptLocked(self: *Store, store: OpenedStore) !void {
-        var owned = store;
-        errdefer owned.deinit();
-        const opened = try self.alloc.create(OpenedStore);
-        errdefer self.alloc.destroy(opened);
-        opened.* = owned;
-        try self.attachLocked(opened.docstore);
-        self.opened_store = opened;
+        try self.attachLocked((try node.ensureOpen()).docstore);
     }
 
     pub fn startJob(
@@ -458,31 +435,11 @@ pub const Store = struct {
         self.cached_bytes += owned.len;
     }
 
-    const ReservedJobId = struct {
-        job_id: u64,
-        next_job_id: u64,
-    };
-
-    fn reserveJobId(self: *Store) !ReservedJobId {
+    fn reserveJobId(self: *Store) !workflow.ReservedJobId {
         lockAtomic(&self.mutex);
         defer self.mutex.unlock();
         try self.ensureStoreLocked();
-        // Gateways have independent durable counters. Starting each at 1
-        // would let a misrouted advance or cancellation mutate another job.
-        // Seed once, after recovering any legacy IDs, and commit the next
-        // value with the job as usual. Leave at least 2^51 exact JSON integers
-        // above even the largest initial value for subsequent reservations.
-        if (self.cfg.issuer_seed) |seed| {
-            const first: u64 = 1 << 51;
-            if (self.next_job_id < first) self.next_job_id = first + seed;
-            if (self.next_job_id > std.math.maxInt(u53)) return error.JobIdExhausted;
-        }
-        const job_id = self.next_job_id;
-        self.next_job_id = std.math.add(u64, job_id, 1) catch return error.JobIdExhausted;
-        return .{
-            .job_id = job_id,
-            .next_job_id = self.next_job_id,
-        };
+        return workflow.reserveJobId(&self.next_job_id, self.cfg.issuer_seed);
     }
 
     fn storeEncoded(self: *Store, job_id: u64, encoded: []const u8, next_job_id: ?u64, expires: u64) !void {
@@ -932,6 +889,7 @@ test "artifact reprocess job store opens per issuer on first use and restores be
 }
 
 test "artifact reprocess job store lazy issuers inherit the workflow mount through cold recovery" {
+    const repair = @import("repair_jobs.zig");
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -948,14 +906,24 @@ test "artifact reprocess job store lazy issuers inherit the workflow mount throu
         const session = @tagName(dir.issuer);
         const storage: workflow.Context = .{ .session = .{ .io = io, .owner = session, .provider = ring.provider() } };
         const cursor = "private-document-key";
+        const repair_cursor = "private-repair-cursor";
+        const repair_id: u64 = (1 << 51) + 43;
         {
             var store = Store.init(a, .{});
             defer store.deinit();
             try store.configureNodeDirectory(dir, storage);
+            var repairs = repair.Store.init(a, .{ .issuer_seed = 43 });
+            defer repairs.deinit();
+            try repairs.borrowIssuer(store.node.?);
+            try std.testing.expect(repairs.opened_store == null);
             try std.testing.expect(store.docstore == null);
             try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, store.node.?.path, .{}));
-            a.free(try store.startJob(a, "docs", "advice", .{ .from_key = cursor }));
-            try std.testing.expectEqualStrings(&workflow.Role.artifact_reprocess.owner(session), store.opened_store.?.owner.?);
+            // Exercise each namespace opening the protected journal first.
+            if (dir.issuer == .data) a.free(try store.startJob(a, "docs", "advice", .{ .from_key = cursor }));
+            a.free(try repairs.startJobForTable(a, "docs", 42, .{ .target = "artifact", .cursor = repair_cursor, .advance = false }));
+            if (dir.issuer == .metadata) a.free(try store.startJob(a, "docs", "advice", .{ .from_key = cursor }));
+            try std.testing.expect(store.docstore.? == repairs.opened_store.?.docstore);
+            try std.testing.expectEqualStrings(&workflow.Role.artifact_reprocess.owner(session), store.node.?.opened.?.owner.?);
         }
         {
             var plain = Store.init(a, .{});
@@ -970,6 +938,16 @@ test "artifact reprocess job store lazy issuers inherit the workflow mount throu
         defer reopened.deinit();
         try reopened.configureNodeDirectory(dir, storage);
         try std.testing.expect(reopened.docstore != null);
+        var repairs = repair.Store.init(a, .{ .issuer_seed = 101 });
+        defer repairs.deinit();
+        try repairs.borrowIssuer(reopened.node.?);
+        const record = (try repairs.loadJobAlloc(a, repair_id)) orelse return error.TestUnexpectedResult;
+        defer a.free(record);
+        const saved = try std.json.parseFromSlice(repair.JobState, a, record, .{});
+        defer saved.deinit();
+        try std.testing.expectEqual(@as(u64, 42), saved.value.owner_table_id.?);
+        try std.testing.expectEqualStrings(repair_cursor, saved.value.cursor.?);
+        try std.testing.expectEqual(repair_id + 1, repairs.next_job_id);
         try std.testing.expectEqual(@as(u64, 2), reopened.next_job_id);
         const encoded = (try reopened.loadJobAlloc(a, 1)) orelse return error.TestUnexpectedResult;
         defer a.free(encoded);

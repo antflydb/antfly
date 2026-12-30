@@ -105,10 +105,10 @@
     "path": "zig/lib/ml/src/graph/node.zig"
   },
   "compiler-schedules": {
-    "path": "zig/pkg/inference/src/graph/quant_kernel_compiler.zig"
+    "path": "zig/lib/tile/src/quant_kernel_schedule.zig"
   },
   "renderer": {
-    "path": "zig/pkg/inference/src/graph/quant_kernel_metal_renderer.zig"
+    "path": "zig/lib/tile/src/quant_metal_renderer.zig"
   },
   "perf-plan-comparison": {
     "path": "zig/pkg/inference/models/gemma4/GEMMA4.md"

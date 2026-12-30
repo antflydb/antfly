@@ -7,6 +7,7 @@ class InferenceModelKind(StrEnum):
     EMBEDDER = "embedder"
     EXTRACTOR = "extractor"
     GENERATOR = "generator"
+    MEMORY_MODULE = "memory_module"
     READER = "reader"
     RERANKER = "reranker"
     REWRITER = "rewriter"

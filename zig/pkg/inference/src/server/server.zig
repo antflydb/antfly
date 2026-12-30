@@ -1589,9 +1589,6 @@ pub const NodeConfig = struct {
     pjrt_gemm: @import("../execution/precision.zig").Gemm = .provider_default,
     audio_readers: []const transcribing_api.NamedConfig = &.{},
     image_readers: []const NamedImageReader = &.{},
-    /// Borrowed for the node lifetime. Standalone workers can instead set
-    /// ANTFLY_INFERENCE_MEMORY_READERS to the JSON profile array.
-    memory_readers: []const memory_generation.Profile = &.{},
     generated_extractors: []const NamedGeneratedExtractor = &.{},
     chunking_limits: @import("../pipelines/media_chunk_limits.zig").Limits = .{},
     models_dir: []const u8 = "./models",
@@ -3433,11 +3430,8 @@ fn addCompatibilityManifestFacts(
         @intFromBool(man.hasIncompleteClipclapGgufBundle()),
         @intFromBool(man.hasIncompleteFlorence2GgufBundle()),
         @intFromBool(man.isClipclapGgufBundle()),
-        @intFromBool(man.glide_declared),
-        @intFromBool(man.glide_unsupported),
-        @intFromBool(man.glide_midloop),
-        @intFromBool(man.decider_joint),
-        @backingInt(man.glide_backbone),
+        @intFromBool(man.decider_declared),
+        @intFromBool(man.decider_unsupported),
     });
 }
 
@@ -4083,6 +4077,7 @@ fn registryKindListingTask(kind: registry_mod.ModelKind) []const u8 {
         .reranker => "rerankers",
         .generator => "generators",
         .classifier, .extractor => "extractors",
+        .memory_module => "memory_modules",
         .rewriter => "rewriters",
         .reader => "readers",
         .transcriber => "transcribers",
@@ -4228,6 +4223,7 @@ const ListingSupport = struct {
 };
 
 fn listingSupport(allocator: std.mem.Allocator, path: []const u8, man: *const manifest_mod.ModelManifest) !?ListingSupport {
+    if (man.model_type == .memory_module) return .{ .generic = true, .reader = false };
     const generic = model_manager_mod.isManifestPotentiallyLoadableInCurrentBuild(man.*);
     const reader = if (isGenerativeReadModel(man))
         generic
@@ -5074,7 +5070,7 @@ const HostCaches = struct {
 pub const Node = struct {
     /// Every executable/host/engine path acquires this before model loading.
     cuda_device_budget_owner: ?*@import("../ops/cuda/device_budget_owner.zig").Owner = null,
-    memory_readers: memory_generation.Registry = .{},
+    memory_modules: memory_generation.Cache = .{},
     native_checkpoint_active: std.atomic.Value(bool) = .init(false),
     config: NodeConfig,
     document_artifacts: @import("../documents/artifacts.zig").Store = .{},
@@ -5235,8 +5231,6 @@ pub const Node = struct {
     pub fn init(allocator: std.mem.Allocator, supplied_config: NodeConfig) !Node {
         var config = supplied_config;
         config.chunking_limits = try config.chunking_limits.environment(allocator);
-        var readers = try memory_generation.Registry.init(allocator, config.memory_readers, platform.env.getenv("ANTFLY_INFERENCE_MEMORY_READERS"));
-        errdefer readers.deinit(allocator);
         try config.request_limits.validate();
         for (config.image_readers) |reader| {
             if (reader.config.provider == .antfly) try validateRemoteDocumentImageReader(reader.config);
@@ -5307,7 +5301,6 @@ pub const Node = struct {
         host_caches.* = .{ .allocator = allocator };
         errdefer allocator.destroy(host_caches);
         var node: Node = .{
-            .memory_readers = readers,
             .host_caches = host_caches,
             .cuda_device_budget_owner = cuda_owner,
             .config = config,
@@ -5433,7 +5426,7 @@ pub const Node = struct {
         // cache and the models directory.
         self.awaitSpeakerDiskWrites();
         self.diarizer_memo.deinit(self.allocator);
-        self.memory_readers.deinit(self.allocator);
+        self.memory_modules.deinit();
         self.document_artifacts.deinit(self.allocator);
         self.listing_manifests.deinit(self.allocator);
         if (self.provider_credentials) |credentials| {
@@ -7267,17 +7260,6 @@ pub const Node = struct {
         var owned_io: ?std.Io.Threaded = null;
         defer if (owned_io) |*io_impl| io_impl.deinit();
         const io = self.inferenceIo(allocator, null, &owned_io);
-
-        if (self.memory_readers.lookup(model_name)) |reader| {
-            if (stream != null or prompt_cache_key != null or a4b_request != null) return error.UnsupportedMemoryReaderOptions;
-            if (preferred_backends) |choices| if (std.mem.indexOfScalar(backends_mod.BackendType, choices, reader.profile.placement()) == null)
-                return error.UnsupportedMemorillaBackend;
-            var arena = std.heap.ArenaAllocator.init(allocator);
-            defer arena.deinit();
-            const result = try self.generateMemory(reader, arena.allocator(), io, messages, @intCast(max_tokens), execution_control);
-            return .{ .text = try caller_allocator.dupe(u8, result.text), .prompt_tokens = result.prompt_tokens, .completion_tokens = result.tokens_used, .truncated = std.mem.eql(u8, result.finish_reason, "length"), .naturally_completed = std.mem.eql(u8, result.finish_reason, "stop") };
-        }
-        if (std.mem.startsWith(u8, model_name, "memory:")) return error.ModelNotFound;
 
         const model_path_selection = self.resolveModelSelection(io, if (model_name.len > 0) model_name else null, "generators") catch |err| {
             std.log.err("direct generator resolve failed model={s}: {s}", .{ model_name, @errorName(err) });
@@ -14409,10 +14391,10 @@ pub const Node = struct {
         // listing validation. Execution still requires the live artifact identity.
         resolved_path: []const u8,
     };
-    /// GLiDE decisions reuse the extraction admission, lease and bounded
+    /// Decider decisions reuse the extraction admission, lease and bounded
     /// request heap; only decideJsonWithAdmission creates this after model
     /// resolution and listing validation.
-    const DecideGlideInput = struct {
+    const DecideDeciderInput = struct {
         request: @import("antfly_decisions").Request,
         selected: ResolvedModel,
         max_input_tokens: ?usize,
@@ -14421,7 +14403,7 @@ pub const Node = struct {
     const ExtractionV2Input = union(enum) {
         json: []const u8,
         decide_span: DecideSpanInput,
-        decide_glide: DecideGlideInput,
+        decide_decider: DecideDeciderInput,
         // An origin marker owned by the legacy HTTP upgrade; never a wire field.
         legacy_classification_json: []const u8,
         typed: struct {
@@ -14497,7 +14479,7 @@ pub const Node = struct {
         const control: ?InferenceExecutionControl = self.extractionExecutionControl(supplied_control);
         if (control) |active| try active.check();
         const serialized: ?[]u8 = switch (input) {
-            .json, .legacy_classification_json, .decide_span, .decide_glide => null,
+            .json, .legacy_classification_json, .decide_span, .decide_decider => null,
             .typed => |typed| blk: {
                 observer.emit(.{ .phase = .parsing });
                 if (typed.request.attachments.len != 0) return error.UnsupportedExtractionInput;
@@ -14509,7 +14491,7 @@ pub const Node = struct {
             .json => |bytes| bytes,
             .legacy_classification_json => |bytes| bytes,
             .typed => serialized.?,
-            .decide_span, .decide_glide => "",
+            .decide_span, .decide_decider => "",
         };
         observer.emit(.{ .phase = .admission });
         switch (admission_owner) {
@@ -14540,17 +14522,17 @@ pub const Node = struct {
         const scratch = allocation_failure.allocator(&bounded);
         defer std.debug.assert(bounded.live == 0);
         const resolved_span_selection = switch (input) {
-            .json, .legacy_classification_json, .decide_span, .decide_glide => null,
+            .json, .legacy_classification_json, .decide_span, .decide_decider => null,
             .typed => |typed| typed.resolved_span_selection,
         };
         const classification_compatibility: ClassificationCompatibility = switch (input) {
-            .json, .decide_span, .decide_glide => .none,
+            .json, .decide_span, .decide_decider => .none,
             .legacy_classification_json => .legacy_extraction,
             .typed => |typed| typed.classification_compatibility,
         };
         const json = (switch (input) {
             .decide_span => |decision| self.extractDecideSpanInMemory(scratch, decision, control, failure, response_limit, observer, &budget, working_bytes, &allocation_failure),
-            .decide_glide => |decision| self.decideGlideInMemory(scratch, decision, control, failure, observer, working_bytes),
+            .decide_decider => |decision| self.decideDeciderInMemory(scratch, decision, control, failure, observer, working_bytes),
             else => self.extractV2InMemory(scratch, request_json, resolved_span_selection, classification_compatibility, control, failure, response_limit, observer, &budget, working_bytes, &allocation_failure, decision_execution),
         }) catch |err| return allocation_failure.translate(err);
         defer scratch.free(json);
@@ -14615,27 +14597,27 @@ pub const Node = struct {
         return error.UnsupportedExtractionModel;
     }
 
-    /// GLiDE: one readout forward per (input, question) prompt, batched under
-    /// the reference padded-token budget (pipelines/glide.zig), presented with
-    /// the shared typed-decision response.
-    fn decideGlideInMemory(
+    /// Decider: one readout forward per input's joint prompt, batched under
+    /// the reference padded-token budget (pipelines/decider.zig), presented
+    /// with the shared typed-decision response.
+    fn decideDeciderInMemory(
         self: *Node,
         scratch: std.mem.Allocator,
-        decision: DecideGlideInput,
+        decision: DecideDeciderInput,
         control: ?InferenceExecutionControl,
         failure: *extraction_v2.FailureContext,
         observer: metrics_mod.extraction.observation.Observer,
         working_bytes: usize,
     ) ![]u8 {
-        const glide_pipeline = @import("../pipelines/glide.zig");
+        const decider_pipeline = @import("../pipelines/decider.zig");
         const decision_api = @import("antfly_decisions");
-        glide_pipeline.trace.mark("extraction admission+lease");
+        decider_pipeline.trace.mark("extraction admission+lease");
         observer.emit(.{ .phase = .parsing });
         var arena = std.heap.ArenaAllocator.init(scratch);
         defer arena.deinit();
         const a = arena.allocator();
         const request = decision.request;
-        const questions = try glide_pipeline.prompt.questionsFromPublic(a, request);
+        const questions = try decider_pipeline.prompt.questionsFromPublic(a, request);
         const states = try a.alloc([]const u8, request.items.len);
         var input_bytes: usize = 0;
         for (states, request.items) |*state, item| {
@@ -14650,11 +14632,11 @@ pub const Node = struct {
         var handle = try self.model_manager.acquireFromDirWithControl(decision.selected.path, effective);
         defer handle.release();
         const loaded = handle.get();
-        const head = session_factory.getGlideHead(loaded.session) orelse return error.UnsupportedDecideModel;
-        glide_pipeline.trace.mark("acquire model");
-        var media = try @import("../pipelines/glide_images.zig").prepare(a, scratch, loaded.session, session_factory.getGptConfig(loaded.session), request.items, states, decision.max_decoded_pixels, effective);
+        const head = session_factory.getDeciderHead(loaded.session) orelse return error.UnsupportedDecideModel;
+        decider_pipeline.trace.mark("acquire model");
+        var media = try @import("../pipelines/decider_images.zig").prepare(a, scratch, loaded.session, session_factory.getGptConfig(loaded.session), request.items, decision.max_decoded_pixels, effective);
         defer media.deinit();
-        const options = glide_pipeline.Options{
+        const options = decider_pipeline.Options{
             .images = media.rows,
             .max_input_tokens = decision.max_input_tokens,
             // Native forwards allocate their activations on the bounded
@@ -14666,7 +14648,7 @@ pub const Node = struct {
         // forwards serialize on the model.
         failure.* = .{ .stage = "tokenizing" };
         observer.emit(.{ .phase = .tokenizing });
-        var plan = try glide_pipeline.prepare(a, scratch, loaded.session, loaded.getTokenizer(), &head.config, states, questions, effective, options);
+        var plan = try decider_pipeline.prepare(a, scratch, loaded.session, loaded.getTokenizer(), &head.config, states, questions, effective, options);
         defer plan.deinit();
         failure.* = .{ .stage = "execution" };
         observer.emit(.{ .phase = .execution });
@@ -14675,7 +14657,7 @@ pub const Node = struct {
             if (mutex) |lock| try effective.lock(lock);
             defer if (mutex) |lock| lock.unlock();
             while (true) {
-                break :blk glide_pipeline.run(a, scratch, loaded.session, &plan, &head.config, questions, effective, options) catch |err| {
+                break :blk decider_pipeline.run(a, scratch, loaded.session, &plan, &head.config, questions, effective, options) catch |err| {
                     // Run admission does not evict idle models; this model is
                     // pinned by `handle`, so reclaim another and retry.
                     if (err == error.ResourceTemporarilyUnavailable and self.model_manager.reclaimIdleForRun(loaded.session.backend())) continue;
@@ -14685,11 +14667,11 @@ pub const Node = struct {
         };
         failure.* = .{ .stage = "serializing" };
         observer.emit(.{ .phase = .serializing });
-        const json = try glide_pipeline.prompt.decisionsJson(a, questions, states.len, result.probabilities, result.prompt_tokens);
-        // GLiDE answers share Laya's complete-distribution `decisions` rows.
+        const json = try decider_pipeline.prompt.decisionsJson(a, questions, states.len, result.probabilities, result.prompt_tokens);
+        // Decider answers share Laya's complete-distribution `decisions` rows.
         const response = try decision_api.trainedResponse(a, request, json, .laya);
         try effective.check();
-        glide_pipeline.trace.mark("present");
+        decider_pipeline.trace.mark("present");
         return scratch.dupe(u8, response);
     }
 
@@ -18508,7 +18490,7 @@ pub const Node = struct {
 
     fn contextRequestFailure(ctx: *httpx.Context, err: anyerror) !httpx.Response {
         return switch (err) {
-            error.MemorillaCompositionRequired => ctx.status(400).json(.{ .@"error" = "MEMORILLA_COMPOSITION_REQUIRED", .message = "select a configured memory reader instead of the underlying decoder", .retryable = false }),
+            error.MemorillaCompositionRequired => ctx.status(400).json(.{ .@"error" = "MEMORILLA_COMPOSITION_REQUIRED", .message = "supply memory_module with the compatible embedder on /ai/v1/generate", .retryable = false }),
             error.StaleCheckpoint => ctx.status(409).json(.{ .@"error" = "CONTEXT_CHECKPOINT_STALE_REVISION", .message = @errorName(err), .retryable = false }),
             error.CheckpointHistoryMismatch,
             error.CheckpointMemoryMismatch,
@@ -18880,46 +18862,41 @@ pub const Node = struct {
         return ctx.response.build();
     }
 
-    fn generateMemory(self: *Node, reader: *memory_generation.Entry, arena: std.mem.Allocator, io: std.Io, messages: []const generation.Message, max_tokens: usize, control: InferenceExecutionControl) !memory_generation.Answer {
-        const backend = reader.profile.placement();
-        const defaults = backends_mod.defaultMemoryLimits(backend, self.config.process_memory_limit_bytes);
-        const limits = self.config.generation_budget_overrides.apply(defaults);
-        return reader.generate(arena, io, &self.model_manager, messages, max_tokens, limits, self.config.request_limits, control);
-    }
-
-    fn generateMemoryResponse(self: *Node, ctx: *httpx.Context, reader: *memory_generation.Entry, body: api.GenerateRequest, max_tokens: usize, control: InferenceExecutionControl) !httpx.Response {
-        // Only scalar greedy text generation is supported. Reject unsupported
-        // options before media decoding, model loading or request-side I/O.
-        const unsupported = .{ .@"error" = "UNSUPPORTED_FEATURE", .message = "Memory readers support non-streaming greedy text generation" };
-        if ((body.stream orelse false) or (body.temperature orelse 0) != 0 or (body.logprobs orelse false) or
-            (body.ignore_eos orelse false) or (body.prompt_cache orelse false) or generateRequestHasNonTextContentParts(body))
-            return ctx.status(400).json(unsupported);
-        if (body.backend) |backend| if (backend != .auto and !std.mem.eql(u8, @tagName(backend), @tagName(reader.profile.backend)))
-            return ctx.status(400).json(unsupported);
+    fn generateWithMemoryModule(self: *Node, ctx: *httpx.Context, body: api.GenerateRequest, control: InferenceExecutionControl) !httpx.Response {
+        const module = body.memory_module.?;
+        const unsupported = .{ .@"error" = "UNSUPPORTED_FEATURE", .message = "Memory modules require one text-only user question and greedy, non-streaming generation" };
+        if (body.messages.len != 1 or (body.stream orelse false) or (body.temperature orelse 0) != 0 or (body.logprobs orelse false) or (body.prompt_cache orelse false) or (body.ignore_eos orelse false)) return ctx.status(400).json(unsupported);
         inline for (comptime std.meta.fieldNames(api.GenerateRequest)) |field| {
-            if (comptime !memoryReaderOption(field)) {
+            if (comptime !memoryOption(field)) {
                 if (@field(body, field) != null) return ctx.status(400).json(unsupported);
             }
         }
-        for (body.messages) |msg| if (msg.extra_content != null) return ctx.status(400).json(unsupported);
-        var owned = self.parseGenerateMessages(ctx.allocator, body) catch |err| return switch (err) {
-            error.OutOfMemory => err,
-            else => ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "Expected one user message with text parts" }),
-        };
-        defer owned.deinit();
+        const msg = body.messages[0];
+        if (msg.role != .user or msg.content == null or msg.content.? != .string or msg.tool_calls != null or msg.tool_call_id != null or msg.extra_content != null or msg.reasoning_content != null) return ctx.status(400).json(unsupported);
         var arena = std.heap.ArenaAllocator.init(ctx.allocator);
         defer arena.deinit();
-        const result = self.generateMemory(reader, arena.allocator(), ctx.io, owned.messages, max_tokens, control) catch |err| switch (err) {
-            error.InferenceBatchTooLarge, error.InferenceOutputTokensExceeded, error.InferenceInputTokensExceeded, error.MemorillaTextLimitExceeded, error.MemorillaSourceTextLimitExceeded, error.MemorillaCollectionBudgetExceeded, error.EmbeddingInputTooLong, error.MemorillaEncoderBoundExceeded, error.SpanQuestionTooLong, error.InvalidSpanDocumentLength, error.PromptTooLong => return ctx.status(413).json(.{ .@"error" = @errorName(err), .message = "Memory reader input or output exceeds the configured limit" }),
-            error.InvalidMemorillaQuestion, error.EmptyMemorillaQuestion, error.NonFiniteMemorillaFeature, error.InvalidMemoryReaderInput, error.MissingDocumentEmbeddings, error.MissingEncoderIdentity, error.UnexpectedDocumentText, error.UnexpectedMemorillaEmbeddings, error.InvalidQuestion, error.MissingDocument, error.InvalidMemorillaInput, error.InvalidMemorillaSourceCount, error.InvalidMemorillaSourceText, error.IncompatibleMemorillaProducer, error.InvalidMemorillaFeatureWidth, error.UnnormalizedMemorillaFeature, error.UnsupportedMemorillaReadMode, error.EmptyMemorillaCollection, error.InvalidMaxTokens, error.MemorillaGenerationLimitExceeded => return ctx.status(400).json(.{ .@"error" = @errorName(err), .message = "Expected a question and matching evidence for the selected memory reader" }),
+        const a = arena.allocator();
+        const result = self.memory_modules.generate(a, ctx.io, &self.model_manager, &self.config, module, body.model, msg.content.?.string, body.max_tokens orelse 64, control) catch |err| switch (err) {
+            error.ModelNotFound, error.AmbiguousModelIdentifier => return requestModelResolutionError(ctx, err),
+            error.InferenceBatchTooLarge, error.InferenceOutputTokensExceeded, error.InferenceInputTokensExceeded, error.MemorillaTextLimitExceeded, error.MemorillaSourceTextLimitExceeded, error.MemorillaCollectionBudgetExceeded, error.EmbeddingInputTooLong, error.MemorillaEncoderBoundExceeded, error.SpanQuestionTooLong, error.InvalidSpanDocumentLength, error.PromptTooLong => return ctx.status(413).json(.{ .@"error" = @errorName(err), .message = "Memory module input or output exceeds the configured limit" }),
+            error.UnsupportedMemorillaBackend, error.UnsupportedMemorillaProfile, error.MemorillaManagedProducerRequired => return ctx.status(400).json(.{ .@"error" = "UNSUPPORTED_FEATURE", .message = "The selected models, passage format and backend do not support this memory module" }),
+            error.InvalidMemorillaQuestion, error.EmptyMemorillaQuestion, error.NonFiniteMemorillaFeature, error.InvalidMemoryModuleInput, error.IncompatibleMemoryModule, error.InvalidMemoryModule, error.MissingDocumentEmbeddings, error.MissingEncoderIdentity, error.UnexpectedDocumentText, error.UnexpectedMemorillaEmbeddings, error.InvalidQuestion, error.MissingDocument, error.InvalidMemorillaInput, error.InvalidMemorillaSourceCount, error.InvalidMemorillaSourceText, error.IncompatibleMemorillaProducer, error.InvalidMemorillaFeatureWidth, error.UnnormalizedMemorillaFeature, error.UnsupportedMemorillaReadMode, error.EmptyMemorillaCollection, error.InvalidMaxTokens, error.MemorillaGenerationLimitExceeded => return ctx.status(400).json(.{ .@"error" = @errorName(err), .message = "Expected a question and matching evidence for the selected memory module" }),
             else => return inferenceFailureResponse(ctx, err),
         };
-        return self.buildGenerateResponse(ctx, body.model, result.text, null, result.finish_reason, result.prompt_tokens, result.tokens_used, 0, null, null, null, null);
+        const response = try memoryResponse(a, body.model, module, result);
+        return ctx.json(response);
     }
 
-    fn memoryReaderOption(comptime name: []const u8) bool {
-        inline for (.{ "model", "messages", "max_tokens", "stream", "temperature", "backend", "logprobs", "ignore_eos", "prompt_cache" }) |allowed| {
-            if (std.mem.eql(u8, name, allowed)) return true;
+    fn memoryResponse(a: std.mem.Allocator, model: []const u8, module: api.MemoryModuleOptions, result: memory_generation.Result) !api.GenerateResponse {
+        var response = try buildGenerateResponseValue(a, model, result.answer, null, result.finish_reason, result.prompt_tokens, result.completion_tokens);
+        response.citations = result.citations;
+        response.memory_diagnostics = .{ .model = module.model, .embedder = module.embedder, .abstained = result.abstained, .context_source = result.context_source };
+        return response;
+    }
+
+    fn memoryOption(comptime name: []const u8) bool {
+        inline for (.{ "model", "memory_module", "messages", "max_tokens", "stream", "temperature", "logprobs", "ignore_eos", "prompt_cache" }) |field| {
+            if (std.mem.eql(u8, name, field)) return true;
         }
         return false;
     }
@@ -18976,6 +18953,7 @@ pub const Node = struct {
         var parsed_body_value: ?std.json.Parsed(std.json.Value) = null;
         defer if (parsed_body_value) |*owned| owned.deinit();
         if (std.mem.indexOf(u8, request_json, "chat_template_kwargs") != null or
+            std.mem.indexOf(u8, request_json, "\"memory_module\"") != null or
             std.mem.indexOfScalar(u8, request_json, '\\') != null)
         {
             parsed_body_value = @import("antfly-json").parseValueLossless(ctx.allocator, request_json) catch null;
@@ -18989,12 +18967,21 @@ pub const Node = struct {
             }
         }
         var parsed = (if (parsed_body_value) |owned|
-            std.json.parseFromValue(api.GenerateRequest, ctx.allocator, owned.value, .{ .ignore_unknown_fields = true })
+            std.json.parseFromValue(api.GenerateRequest, ctx.allocator, owned.value, .{
+                .ignore_unknown_fields = owned.value != .object or !owned.value.object.contains("memory_module"),
+            })
         else
             parseGenerateBody(api.GenerateRequest, ctx.allocator, request_json)) catch
             return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "invalid generation request" });
         defer parsed.deinit();
         const body = parsed.value;
+        if (body.memory_module != null) {
+            if (native_transfer != null or uses_attachment_envelope) return ctx.status(400).json(.{ .@"error" = "UNSUPPORTED_FEATURE" });
+            const units = @max(self.estimateHttpRequestAdmissionUnits(ctx), estimateGenerateRequestAdmissionUnits(body, 128));
+            if (try self.acquireSlotUnits(ctx, units)) |resp| return resp;
+            defer self.releaseSlotUnits(units);
+            return self.generateWithMemoryModule(ctx, body, execution_control);
+        }
         if (native_transfer) |transfer| {
             if ((transfer.prepare == null) == (transfer.resume_request == null) or body.context_management != null or
                 body.kv_cache != null or body.cache_compaction_ratio != null or body.prompt_cache_key != null or
@@ -19071,15 +19058,6 @@ pub const Node = struct {
         var reserved_units = admission_units;
         defer self.releaseSlotUnits(reserved_units);
         var media_budget = RequestMediaBudget.init(media_admission.byte_cap);
-
-        if (std.mem.startsWith(u8, body.model, "memory:")) {
-            if (native_transfer != null or uses_attachment_envelope)
-                return ctx.status(400).json(.{ .@"error" = "UNSUPPORTED_FEATURE", .message = "Memory readers require plain text requests" });
-            const reader = self.memory_readers.lookup(body.model) orelse
-                return ctx.status(404).json(.{ .@"error" = "MODEL_NOT_FOUND", .message = "Unknown memory reader" });
-            const requested: usize = if (body.max_tokens != null) @intCast(numeric.max_tokens) else 64;
-            return self.generateMemoryResponse(ctx, reader, body, requested, execution_control);
-        }
 
         const model_name: ?[]const u8 = if (body.model.len > 0) body.model else null;
         const model_path_selection = self.resolveRequestModelSelection(ctx.allocator, ctx.io, model_name, "generators") catch |err|
@@ -21619,8 +21597,7 @@ pub const Node = struct {
     }
 
     fn generateBatchUnsupportedReasonPreflight(body: api.GenerateRequest) ?api.GenerateBatchError {
-        if (std.mem.startsWith(u8, body.model, "memory:"))
-            return .{ .code = "UNSUPPORTED_FEATURE", .message = "Memory readers require scalar generation", .retryable = false };
+        if (body.memory_module != null) return .{ .code = "UNSUPPORTED_FEATURE", .message = "Memory modules require scalar generation", .retryable = false };
         if (body.context_management != null or body.kv_cache != null)
             return .{ .code = "UNSUPPORTED_CONTEXT_POLICY", .message = "prepare context explicitly before batch generation; batch KV policies are not supported", .retryable = false };
         if (body.logprobs orelse false) return .{ .code = "UNSUPPORTED_TOKEN_LOGPROBS", .message = "token evidence is available on the scalar native grammar route", .retryable = false };
@@ -30027,8 +30004,8 @@ pub const Node = struct {
     }
 
     fn decideJsonWithAdmission(self: *Node, allocator: std.mem.Allocator, request_json: []const u8, owner: ExtractionAdmissionOwner, control: ?InferenceExecutionControl, failure: *extraction_v2.FailureContext) ![]u8 {
-        const glide_trace = @import("../pipelines/glide.zig").trace;
-        glide_trace.begin();
+        const decider_trace = @import("../pipelines/decider.zig").trace;
+        decider_trace.begin();
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -30044,21 +30021,21 @@ pub const Node = struct {
         };
         const public_request = try decision_api.parseValueWithImageEvidence(a, envelope);
         const request = public_request.inner;
-        glide_trace.mark("parse");
+        decider_trace.mark("parse");
         var owned_io: ?std.Io.Threaded = null;
         defer if (owned_io) |*io_impl| io_impl.deinit();
         const io = self.inferenceIo(a, null, &owned_io);
         const selected = try self.resolveRequestModelSelection(a, io, request.model, "deciders");
         const path = selected.path;
         const selected_control = self.bindModelSelection(selected, control);
-        glide_trace.mark("resolve model");
-        // A warm GLiDE model already holds this generation's manifest.
-        var manifest = if (try self.model_manager.copyCachedGlideManifestWithControl(a, path, selected_control)) |cached|
+        decider_trace.mark("resolve model");
+        // A warm Decider model already holds this generation's manifest.
+        var manifest = if (try self.model_manager.copyCachedDeciderManifestWithControl(a, path, selected_control)) |cached|
             cached
         else
             try self.loadBoundManifest(a, path, true, selected_control);
         defer manifest.deinit();
-        glide_trace.mark("manifest");
+        decider_trace.mark("manifest");
         try validateDecisionMessageEvidence(&manifest, public_request.items);
         if (manifest.embedding_style == .embedding_gemma2) {
             if (request.long_document.mode == .window) return error.UnsupportedDecisionWindowing;
@@ -30067,10 +30044,10 @@ pub const Node = struct {
         if (request.model_identity != null) return error.UnsupportedDecideModel;
         for (public_request.policies) |policy| if (policy.embedding_configured or policy.kind == .multi_choice) return error.UnsupportedDecideModel;
         for (request.questions) |question| for (question.examples) |examples| if (examples.len != 0) return if (owner == .http_route) error.UnsupportedDecideExamples else error.UnsupportedDecideModel;
-        if (manifest.glide_declared) {
-            // GLiDE truncates (encoder) or rejects (decoder) long prompts itself.
+        if (manifest.decider_declared) {
+            // Decider bisects or rejects long prompts itself.
             if (request.long_document.mode == .window) return error.UnsupportedDecisionWindowing;
-            const glide_input = try decision_api.extractionValue(a, public_request, .laya);
+            const decider_input = try decision_api.extractionValue(a, public_request, .laya);
             const contract = try resolvedInferenceExecutorContract(self, "decide", &manifest);
             var max_labels: usize = 0;
             for (request.questions) |question| max_labels = @max(max_labels, question.labels.len);
@@ -30090,17 +30067,17 @@ pub const Node = struct {
                 .has_text = true,
                 .has_image = max_images > 0,
                 .candidates_per_request = max_labels,
-                .schema_bytes = glide_input.schema_bytes,
+                .schema_bytes = decider_input.schema_bytes,
             });
-            glide_trace.mark("contract");
-            var extraction = try self.extractV2WithAdmission(a, .{ .decide_glide = .{
+            decider_trace.mark("contract");
+            var extraction = try self.extractV2WithAdmission(a, .{ .decide_decider = .{
                 .request = public_request,
                 .selected = selected,
                 .max_input_tokens = contract.batch.max_input_tokens_per_item,
                 .max_decoded_pixels = contract.batch.max_decoded_pixels,
             } }, owner, selected_control, failure, null, "decide");
             defer extraction.deinit();
-            glide_trace.mark("admission teardown");
+            decider_trace.mark("admission teardown");
             return allocator.dupe(u8, extraction.json);
         }
         const decision_contract = decideExecutionContract(manifest) orelse return error.UnsupportedDecideModel;
@@ -31040,7 +31017,7 @@ pub const Node = struct {
             error.DecideRequestLimitExceeded, error.DecisionLimitExceeded, error.VisionAdmissionExceeded => ctx.status(413).json(.{ .@"error" = "REQUEST_TOO_LARGE", .message = @errorName(err) }),
             error.ImageDecodeFailed, error.ImageTooLarge => readImageErrorResponse(ctx, err),
             error.InvalidDecisionSpecification,
-            error.UnsupportedGlideImages,
+            error.UnsupportedDeciderImages,
             error.ImagePlaceholderCountMismatch,
             error.ImageTokenCountMismatch,
             error.InvalidDecideRequest,
@@ -31064,23 +31041,23 @@ pub const Node = struct {
             error.AmbiguousModelIdentifier,
             => requestModelResolutionError(ctx, err),
             error.UnsupportedDecideModel => ctx.status(400).json(.{ .@"error" = "INVALID_MODEL", .message = @errorName(err) }),
-            // A GLiDE decoder prompt over the checkpoint's context (the
+            // A Decider decoder prompt over the checkpoint's context (the
             // reference's request error); encoder prompts are truncated.
-            error.GlidePromptTooLong => ctx.status(413).json(.{ .@"error" = "REQUEST_TOO_LARGE", .message = "prompt exceeds the model's maximum context length" }),
-            error.InvalidGlideQuestion, error.InvalidGlideRequest => ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = @errorName(err) }),
-            error.UnsupportedGlideBackbone,
-            error.UnsupportedGlideDecisionConfig,
-            error.UnsupportedGlidePromptFormat,
-            error.UnsupportedGlideLoopedCheckpoint,
-            error.UnsupportedGlideAttentionMode,
-            error.UnsupportedGlidePooling,
-            error.InvalidGlideDecisionConfig,
-            error.InvalidGlideReadout,
-            error.GlideReadoutNotFound,
-            error.GlideDecisionConfigNotFound,
-            error.UnsupportedGlideCheckpoint,
-            error.GlideDecoderRequiresMetal,
-            error.GlideDecoderRequiresGpu,
+            error.DeciderPromptTooLong => ctx.status(413).json(.{ .@"error" = "REQUEST_TOO_LARGE", .message = "prompt exceeds the model's maximum context length" }),
+            error.InvalidDeciderQuestion, error.InvalidDeciderRequest => ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = @errorName(err) }),
+            error.UnsupportedDeciderBackbone,
+            error.UnsupportedDeciderDecisionConfig,
+            error.UnsupportedDeciderPromptFormat,
+            error.UnsupportedDeciderLoopedCheckpoint,
+            error.UnsupportedDeciderAttentionMode,
+            error.UnsupportedDeciderPooling,
+            error.InvalidDeciderDecisionConfig,
+            error.InvalidDeciderReadout,
+            error.DeciderReadoutNotFound,
+            error.DeciderDecisionConfigNotFound,
+            error.UnsupportedDeciderCheckpoint,
+            error.DeciderDecoderRequiresMetal,
+            error.DeciderDecoderRequiresGpu,
             => ctx.status(400).json(.{ .@"error" = "INVALID_MODEL", .message = @errorName(err) }),
             else => extractionV2FailureResponse(ctx, err, .{}),
         };
@@ -31132,6 +31109,7 @@ pub const Node = struct {
             .classifier => .classifier,
             .rewriter => .rewriter,
             .reader => .reader,
+            .memory_module => .memory_module,
             .transcriber => .transcriber,
             .extractor => .extractor,
         };
@@ -31146,6 +31124,7 @@ pub const Node = struct {
             .classifier => "classifiers",
             .rewriter => "rewriters",
             .reader => "readers",
+            .memory_module => "memory_modules",
             .transcriber => "transcribers",
             .extractor => "extractors",
         };
@@ -31163,6 +31142,7 @@ pub const Node = struct {
         .classifier,
         .rewriter,
         .reader,
+        .memory_module,
         .transcriber,
         .extractor,
     };
@@ -31805,9 +31785,9 @@ pub const Node = struct {
         }
 
         const task_names = [_][]const u8{
-            "embedders",    "rerankers", "chunkers",  "generators",
-            "extractors",   "deciders",  "rewriters", "readers",
-            "transcribers",
+            "embedders",    "rerankers",      "chunkers",  "generators",
+            "extractors",   "deciders",       "rewriters", "readers",
+            "transcribers", "memory_modules",
         };
         // Keep models alive through unlocked listing work without counting
         // observation as inference use or extending their idle residency.
@@ -35047,6 +35027,8 @@ fn taskMatchesModelListing(
     capabilities: []const []const u8,
     zero_shot_classification: bool,
 ) bool {
+    if (std.mem.eql(u8, task, "memory_modules") or std.mem.eql(u8, model_kind, "memory_module"))
+        return std.mem.eql(u8, task, "memory_modules") and std.mem.eql(u8, model_kind, "memory_module");
     // A listing, including an already loaded model rendered through this
     // string-only path, has no exact prepared request qualification. Explicit
     // tasks/capabilities cannot turn boundary metadata into a serving grant
@@ -35137,7 +35119,7 @@ fn manifestMatchesModelListingTask(
     }
     if (std.mem.eql(u8, task, "extractors") and (manifest.laya_declared or manifest.embedding_style == .embedding_gemma2)) return false;
     if (std.mem.eql(u8, task, "deciders") and manifest.embedding_style != .embedding_gemma2 and
-        !manifest.laya_declared and !manifest.glide_declared and
+        !manifest.laya_declared and !manifest.decider_declared and
         !(manifest.gliner_architecture == .span and manifest.gliner_span_declared)) return false;
     return taskMatchesModelListing(
         task,
@@ -36093,8 +36075,8 @@ pub const ResolvedExecutorBatchImplementation = struct {
 /// Adding a fused backend is an explicit registration here; compatibility
 /// loops cannot accidentally advertise native batching.
 pub const ResolvedExecutorKind = enum {
-    native_generation,
     native_vision_decisions,
+    native_generation,
     inkling2_generation,
     compatibility,
     /// Ordered groups are executed serially, with one vector per group.
@@ -36190,7 +36172,7 @@ pub fn resolvedExecutorKind(
     resolved_task: []const u8,
     manifest: *const manifest_mod.ModelManifest,
 ) ResolvedExecutorKind {
-    if (build_options.enable_cuda and manifest.glide_vision and std.mem.eql(u8, resolved_task, "decide")) return .native_vision_decisions;
+    if (build_options.enable_cuda and manifest.decider_vision and std.mem.eql(u8, resolved_task, "decide")) return .native_vision_decisions;
     if (std.mem.eql(u8, resolved_task, "generate") and manifest.isInkling2())
         return .inkling2_generation;
     if (std.mem.eql(u8, resolved_task, "generate") and
@@ -36283,7 +36265,7 @@ pub fn resolvedExecutorBatchImplementation(
         .max_items = max_items,
         .per_item_failures = std.mem.eql(u8, resolved_task, "generate") or executor_kind == .grouped_dense_embedding,
         .max_media_parts_per_item = switch (executor_kind) {
-            .native_vision_decisions => @import("../architectures/glide_decoder.zig").image_names.len,
+            .native_vision_decisions => @import("../architectures/decider_decoder.zig").image_names.len,
             .grouped_dense_embedding => 64,
             else => null,
         },
@@ -36786,7 +36768,6 @@ fn resolvedSelectedExecutorContract(node: *Node, allocator: std.mem.Allocator, s
 
 fn executorMaxImages(resolved_task: []const u8) usize {
     if (std.mem.eql(u8, resolved_task, "read")) return max_read_batch_images;
-    if (std.mem.eql(u8, resolved_task, "decide")) return resolvedTaskMaxItems(resolved_task) * @import("../architectures/glide_decoder.zig").image_names.len;
     if (std.mem.eql(u8, resolved_task, "generate"))
         return std.math.mul(usize, max_generate_batch_items, max_generate_media_parts_per_item) catch
             std.math.maxInt(usize);
@@ -36795,24 +36776,23 @@ fn executorMaxImages(resolved_task: []const u8) usize {
     return 1;
 }
 
-/// Direct typed decisions accept message evidence only with a vision-capable GLiDE model.
 fn validateDecisionMessageEvidence(manifest: *const manifest_mod.ModelManifest, items: []const @import("antfly_decisions").Item) !void {
     for (items) |item| {
         if (!item.from_messages) continue;
-        if (!manifest.glide_vision) return error.UnsupportedInferenceFeature;
+        if (!manifest.decider_vision) return error.UnsupportedInferenceFeature;
         for (item.images) |image| {
             if (!manifestAcceptsExecutorMime(manifest, image.mime)) return error.UnsupportedInferenceMimeType;
         }
     }
 }
 
-test "direct GLiDE decision messages require the appropriate model and media capabilities" {
+test "direct Decider decision messages require the appropriate model and media capabilities" {
     var manifest = manifest_mod.ModelManifest{ .allocator = std.testing.allocator, .model_type = .classifier };
     const Item = @import("antfly_decisions").Item;
     const text_messages = Item{ .input = "hello", .from_messages = true };
     try validateDecisionMessageEvidence(&manifest, &.{.{ .input = "hello" }});
     try std.testing.expectError(error.UnsupportedInferenceFeature, validateDecisionMessageEvidence(&manifest, &.{text_messages}));
-    manifest.glide_vision = true;
+    manifest.decider_vision = true;
     try validateDecisionMessageEvidence(&manifest, &.{text_messages});
     const gif = Item{ .input = "", .images = &.{.{ .mime = "image/gif", .encoded = "AA==" }}, .from_messages = true };
     try std.testing.expectError(error.UnsupportedInferenceMimeType, validateDecisionMessageEvidence(&manifest, &.{gif}));
@@ -37061,7 +37041,7 @@ const GenerateExecutorContractFailure = struct {
 fn generateExecutorContractError(err: anyerror) GenerateExecutorContractFailure {
     if (err == error.MemorillaCompositionRequired) return .{
         .status = 400,
-        .batch = .{ .code = "MEMORILLA_COMPOSITION_REQUIRED", .message = "select a configured memory reader instead of the underlying decoder", .retryable = false },
+        .batch = .{ .code = "MEMORILLA_COMPOSITION_REQUIRED", .message = "supply memory_module with the compatible embedder on /ai/v1/generate", .retryable = false },
     };
     const invalid_input = err == error.UnsupportedInferenceMimeType or
         err == error.UnsupportedInferenceModality or
@@ -38762,7 +38742,7 @@ test "generate batch validates sampling and speculative options before execution
     try std.testing.expectEqualStrings("speculative_k, speculation_policy, and speculation_calibration require draft_model", speculation_reason.message);
 }
 
-test "Memorilla decoder profile requires composition before ordinary generation execution" {
+test "Memorilla decoder requires composition before ordinary generation execution" {
     var manifest = manifest_mod.ModelManifest{ .allocator = std.testing.allocator, .model_type = .generator, .memorilla_profile = .qwen3_decoder_f32_kv_f32_v1 };
     try std.testing.expectError(error.MemorillaCompositionRequired, resolvedGenerateExecutorContract(undefined, &manifest));
     const failure = generateExecutorContractError(error.MemorillaCompositionRequired);
@@ -38770,48 +38750,83 @@ test "Memorilla decoder profile requires composition before ordinary generation 
     try std.testing.expectEqualStrings("MEMORILLA_COMPOSITION_REQUIRED", failure.batch.code);
 }
 
-test "Gemmarilla and Memorilla profiles require unique configured names and complete paths" {
-    const Reader = memory_generation.Registry;
-    const a = std.testing.allocator;
-    const json =
-        \\[{"kind":"gemmarilla","name":"facts","encoder":"enc","decoder":"dec","reader":"reader","prompts":"tasks","task":"triviaqa"}]
-    ;
-    var readers = try Reader.init(a, &.{}, json);
-    defer readers.deinit(a);
-    try std.testing.expect(readers.lookup("facts") == null);
-    const entry = readers.lookup("memory:facts").?;
-    try std.testing.expect(readers.lookup("memory:facts/other") == null);
-    try std.testing.expectError(error.InvalidMemorillaConfig, Reader.init(a, &.{ entry.profile, entry.profile }, null));
-    var invalid = entry.profile;
-    invalid.prompts = null;
-    try std.testing.expectError(error.InvalidMemorillaConfig, Reader.init(a, &.{invalid}, null));
-    invalid = entry.profile;
-    invalid.backend = .metal;
-    try std.testing.expectError(error.InvalidMemorillaConfig, Reader.init(a, &.{invalid}, null));
+test "memory module extends ordinary completion choices and usage with source spans" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const response = try Node.memoryResponse(a, "lab/g", .{ .model = "lab/m", .embedder = "lab/e", .passages = &.{.{ .id = "p1", .text = "Jo" }} }, .{
+        .answer = "Jo",
+        .abstained = false,
+        .prompt_tokens = 7,
+        .completion_tokens = 1,
+        .finish_reason = "stop",
+        .context_source = "supplied_documents",
+        .citations = &.{.{ .passage_id = "p1", .start_byte = 0, .end_byte = 2, .text = "Jo" }},
+    });
+    const bytes = try std.json.Stringify.valueAlloc(a, response, .{});
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{});
+    try std.testing.expectEqualStrings("Jo", parsed.object.get("choices").?.array.items[0].object.get("message").?.object.get("content").?.string);
+    try std.testing.expectEqual(@as(i64, 8), parsed.object.get("usage").?.object.get("total_tokens").?.integer);
+    try std.testing.expectEqualStrings("lab/m", parsed.object.get("memory_diagnostics").?.object.get("model").?.string);
+    try std.testing.expectEqualStrings("p1", parsed.object.get("citations").?.array.items[0].object.get("passage_id").?.string);
 }
 
-test "Gemmarilla and Memorilla share direct and HTTP admission and reject incompatible requests before loading" {
+test "memory module rejects an installed but incompatible embedder before loading weights" {
     const a = std.testing.allocator;
-    var node = try Node.init(a, .{
-        .native_call_policy = .in_process,
-        .request_limits = .{ .max_items_per_request = 1 },
-        .memory_readers = &.{
-            .{ .kind = .gemmarilla, .name = "gem", .encoder = "enc", .decoder = "dec", .reader = "reader", .prompts = "tasks", .task = "triviaqa" },
-            .{ .kind = .memorilla, .name = "mem", .encoder = "enc", .decoder = "dec", .reader = "reader" },
-        },
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "embedders/lab/e");
+    try tmp.dir.createDirPath(io, "generators/lab/g");
+    try tmp.dir.createDirPath(io, "memory_modules/lab/custom/module");
+    try tmp.dir.writeFile(io, .{ .sub_path = "embedders/lab/e/config.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "generators/lab/g/config.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "memory_modules/lab/custom/config.json", .data =
+        \\{"memory_module_version":1,"architecture":"gemmarilla","embedder":"lab/another","generator":"lab/g","task":"qa"}
     });
+    try tmp.dir.writeFile(io, .{ .sub_path = "memory_modules/lab/custom/model_manifest.json", .data = @import("../registry/memory_module.zig").manifest });
+    try tmp.dir.writeFile(io, .{ .sub_path = "memory_modules/lab/custom/module/model.safetensors", .data = "fixture" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "memory_modules/lab/custom/module/prompts.json", .data = "{}" });
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    var node = try Node.init(a, .{ .models_dir = root });
     defer node.deinit();
-    const parts =
-        \\[{"role":"user","content":[{"type":"text","text":"Where?"},{"type":"text","text":"Berlin"},{"type":"text","text":"Paris"}]}]
+    var req = try httpx.Request.init(a, .POST, "/ai/v1/generate");
+    defer req.deinit();
+    req.body =
+        \\{"model":"lab/g","messages":[{"role":"user","content":"Where?"}],"memory_module":{"model":"lab/custom","embedder":"lab/e","passages":[{"id":"p1","text":"Berlin"}]}}
     ;
-    const cases = [_]struct { body: []const u8, status: u16, code: []const u8 }{
-        .{ .body = "{\"model\":\"memory:gem\",\"messages\":" ++ parts ++ "}", .status = 413, .code = "InferenceBatchTooLarge" },
-        .{ .body = "{\"model\":\"memory:mem\",\"messages\":" ++ parts ++ "}", .status = 400, .code = "MissingDocumentEmbeddings" },
-        .{ .body = "{\"model\":\"memory:missing\",\"messages\":" ++ parts ++ "}", .status = 404, .code = "MODEL_NOT_FOUND" },
-        .{ .body = "{\"model\":\"memory:gem\",\"messages\":" ++ parts ++ ",\"stream\":true}", .status = 400, .code = "UNSUPPORTED_FEATURE" },
-        .{ .body = "{\"model\":\"memory:gem\",\"messages\":" ++ parts ++ ",\"backend\":\"metal\"}", .status = 400, .code = "UNSUPPORTED_FEATURE" },
-        .{ .body = "{\"model\":\"memory:gem\",\"messages\":" ++ parts ++ ",\"temperature\":0.7}", .status = 400, .code = "UNSUPPORTED_FEATURE" },
-        .{ .body = "{\"model\":\"memory:gem\",\"messages\":[{\"role\":\"user\",\"content\":\"missing sources\"}]}", .status = 400, .code = "InvalidMemoryReaderInput" },
+    var ctx = httpx.Context.init(a, io, &req);
+    defer ctx.deinit();
+    var response = try node.generateContent(&ctx);
+    defer response.deinit();
+    try std.testing.expectEqual(@as(u16, 400), response.status.code);
+    try std.testing.expect(std.mem.indexOf(u8, response.body.?, "IncompatibleMemoryModule") != null);
+}
+
+test "memory module route validates passage alignment, admission and installed names before execution" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(root);
+    var node = try Node.init(a, .{ .models_dir = root, .request_limits = .{ .max_items_per_request = 2 } });
+    defer node.deinit();
+    const prefix = "{\"model\":\"lab/g\",\"messages\":[{\"role\":\"user\",\"content\":\"Where?\"}],\"memory_module\":{\"embedder\":\"lab/e\",\"model\":\"lab/custom\",\"passages\":";
+    const cases = [_]struct { body: []const u8, status: u16 }{
+        .{ .body = prefix ++ "[]}}", .status = 400 },
+        .{ .body =
+        \\{"model":"g","messages":[{"role":"user","content":"A"},{"role":"user","content":"B"}],"memory_module":{"model":"m","embedder":"e","passages":[{"id":"p","text":"q"}]}}
+        , .status = 400 },
+        .{ .body = prefix ++ "[{\"id\":\"a\",\"text\":\"Paris\"},{\"id\":\"a\",\"text\":\"Berlin\"}]}}", .status = 400 },
+        .{ .body = prefix ++ "[{\"id\":\"a\",\"text\":\"Paris\"},{\"id\":\"b\",\"embedding\":[1]}]}}", .status = 400 },
+        .{ .body = prefix ++ "[{\"id\":\"a\",\"embedding\":[1]}]}}", .status = 400 },
+        .{ .body = prefix ++ "[{\"id\":\"a\",\"text\":\"B\"},{\"id\":\"b\",\"text\":\"D\"},{\"id\":\"c\",\"text\":\"C\"}]}}", .status = 413 },
+        .{ .body = prefix ++ "[{\"id\":\"a\",\"text\":\"Paris\"}],\"profile\":\"notes\"}}", .status = 400 },
+        .{ .body = prefix ++ "[{\"id\":\"a\",\"text\":\"Paris\"}]},\"stream\":true}", .status = 400 },
+        .{ .body = prefix ++ "[{\"id\":\"a\",\"text\":\"Paris\"}]},\"temperature\":0.5}", .status = 400 },
+        .{ .body = prefix ++ "[{\"id\":\"a\",\"text\":\"Paris\"}]}}", .status = 404 },
+        .{ .body = prefix ++ "[{\"id\":\"a\",\"embedding\":[0.25,0.5]}],\"encoder_execution_identity\":\"test\"}}", .status = 404 },
     };
     for (cases) |case| {
         var req = try httpx.Request.init(a, .POST, "/ai/v1/generate");
@@ -38822,15 +38837,8 @@ test "Gemmarilla and Memorilla share direct and HTTP admission and reject incomp
         var response = try node.generateContent(&ctx);
         defer response.deinit();
         try std.testing.expectEqual(case.status, response.status.code);
-        try std.testing.expect(std.mem.indexOf(u8, response.body.?, case.code) != null);
         try std.testing.expectEqual(@as(usize, 0), node.inference_admission.inFlightUnits());
     }
-    const messages = [_]generation.Message{.{ .role = "user", .content = "Where?BerlinParis", .content_parts = &.{ .{ .text = "Where?" }, .{ .text = "Berlin" }, .{ .text = "Paris" } } }};
-    try std.testing.expectError(error.InferenceBatchTooLarge, node.generateMessagesDirect(a, "memory:gem", &messages));
-    try std.testing.expectError(error.MissingDocumentEmbeddings, node.generateMessagesDirect(a, "memory:mem", &messages));
-    try std.testing.expectError(error.Timeout, node.generateMessagesDirectWithControl(a, "memory:gem", &messages, .{ .deadline_ns = 0 }));
-    try std.testing.expectEqual(@as(usize, 0), node.inference_admission.inFlightUnits());
-    try std.testing.expect(node.memory_readers.lookup("memory:gem").?.resident == null);
 }
 
 test "context policy preflight fails closed before model resolution" {
@@ -43601,7 +43609,7 @@ test "decider listing requires a registered decision architecture" {
     try std.testing.expect(manifestMatchesModelListingTask("deciders", "extractor", &manifest));
 }
 
-test "GLiDE checkpoints list only as deciders" {
+test "Decider checkpoints list only as deciders" {
     var tasks = [_][]const u8{"decide"};
     var capabilities = [_][]const u8{"typed_decisions"};
     const manifest = manifest_mod.ModelManifest{
@@ -43609,13 +43617,12 @@ test "GLiDE checkpoints list only as deciders" {
         .model_type = .classifier,
         .tasks = &tasks,
         .capabilities = &capabilities,
-        .glide_declared = true,
-        .glide_backbone = .encoder,
+        .decider_declared = true,
     };
     try std.testing.expect(manifestMatchesModelListingTask("deciders", "classifier", &manifest));
     try std.testing.expect(!manifestMatchesModelListingTask("extractors", "classifier", &manifest));
     try std.testing.expect(!manifestMatchesModelListingTask("classifiers", "classifier", &manifest));
-    // GLiDE routes before the typed-span/boundary/Laya execution contracts.
+    // Decider routes before the typed-span/boundary/Laya execution contracts.
     try std.testing.expect(decideExecutionContract(manifest) == null);
 }
 
@@ -43953,7 +43960,7 @@ test "decide maps model resolution and invalid image evidence errors to client r
         .{ error.InvalidDecisionSpecification, 400, "INVALID_REQUEST" },
         .{ error.ImagePlaceholderCountMismatch, 400, "INVALID_REQUEST" },
         .{ error.ImageTokenCountMismatch, 400, "INVALID_REQUEST" },
-        .{ error.UnsupportedGlideImages, 400, "INVALID_REQUEST" },
+        .{ error.UnsupportedDeciderImages, 400, "INVALID_REQUEST" },
         .{ error.ImageDecodeFailed, 400, "INVALID_IMAGE" },
         .{ error.ImageTooLarge, 413, "IMAGE_TOO_LARGE" },
         .{ error.DecisionLimitExceeded, 413, "REQUEST_TOO_LARGE" },
@@ -59620,7 +59627,7 @@ test "document remote HTTP execution persists a whole PDF through a duplex owner
     defer client.deinit();
     var owner = try protocol.Owner.init(a, io, capability.view(), request);
     defer owner.deinit();
-    var response = try client.requestToWriter(.POST, url, .{ .headers = &.{ .{ "Content-Type", protocol.content_type }, .{ "X-Antfly-Document-Model", "antfly/native-document" }, .{ "X-Antfly-Document-Token-Budget", "0" } }, .body_stream = .{ .context = &owner.upload, .read = protocol.Queue.read }, .timeout_ms = 10_000, .max_retries = 0, .follow_redirects = false }, &owner, null, null);
+    var response = try client.requestToWriter(.POST, url, .{ .headers = &.{ .{ "Content-Type", protocol.content_type }, .{ "X-Antfly-Document-Model", "antfly/native-document" }, .{ "X-Antfly-Document-Token-Budget", "0" } }, .body_stream = owner.upload.stream(), .timeout_ms = 10_000, .max_retries = 0, .follow_redirects = false }, &owner, null, null);
     defer response.deinit();
     try std.testing.expectEqual(@as(u16, 200), response.status.code);
     const final = owner.final orelse return error.MissingDocumentResult;
@@ -62327,10 +62334,7 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
                 peer_replay: bool = false,
                 reentries: usize = 0,
                 worker_reentries: usize = 0,
-                // BEGIN OPTIONAL_DSO138_RECORD
-                optional_dso_calls: usize = 0,
                 packed_host_preparations: u64 = 0,
-                // END OPTIONAL_DSO138_RECORD
             };
         }
         const Collector = struct {
@@ -62482,18 +62486,13 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
             std.debug.print("UNIFIED_READER_H1024 original_error={s} graph_enabled={d} stage={s}\n", .{ @errorName(err), @intFromBool(graph_enabled), stage });
             return err;
         }
-        // BEGIN OPTIONAL_DSO138_WRAPPER
         fn run(path: []const u8, graph_enabled: bool) !Record(original_tokens_per_page) {
             return runMode(path, graph_enabled, false);
         }
-        // END OPTIONAL_DSO138_WRAPPER
         fn runMode(path: []const u8, graph_enabled: bool, comptime resident_text_prefix: bool) !Record(if (resident_text_prefix) mixed_tokens_per_page else original_tokens_per_page) {
-            return runWithDsoRequirement(path, graph_enabled, resident_text_prefix, resident_text_prefix);
+            return runScenario(path, graph_enabled, resident_text_prefix, false);
         }
-        fn runWithDsoRequirement(path: []const u8, graph_enabled: bool, comptime resident_text_prefix: bool, comptime require_dso: bool) !Record(if (resident_text_prefix) mixed_tokens_per_page else original_tokens_per_page) {
-            return runScenario(path, graph_enabled, resident_text_prefix, require_dso, false);
-        }
-        fn runScenario(path: []const u8, graph_enabled: bool, comptime resident_text_prefix: bool, comptime require_dso: bool, comptime scalar: bool) !Record(if (scalar) scalar_tokens_per_page else if (resident_text_prefix) mixed_tokens_per_page else original_tokens_per_page) {
+        fn runScenario(path: []const u8, graph_enabled: bool, comptime resident_text_prefix: bool, comptime scalar: bool) !Record(if (scalar) scalar_tokens_per_page else if (resident_text_prefix) mixed_tokens_per_page else original_tokens_per_page) {
             const rows: usize = if (scalar) 1 else 2;
             // The pinned decoder has 128 positions. On GB10, the ordinary
             // scalar attention splits every 32 keys and KV pages hold 16.
@@ -62551,14 +62550,12 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
             // Two actual sequences; room for one joining, not-yet-executed PAGE.
             try factory.describeKv(prefix_tokens, tokens_per_page, 4, dtype);
             defer factory.deinitKv();
-            // BEGIN OPTIONAL_DSO138_PLAN
             const Plan = @import("../architectures/qwen3vl_plan.zig");
             var text_plan: ?Plan.RequestPlan = if (resident_text_prefix)
                 try Plan.buildRequestPlan(allocator, &@as([prefix_tokens]u8, @splat(Plan.text_modality)), &.{}, cfg.vision_spatial_merge_size, .{ .max_input_tokens = prefix_tokens, .max_images = 0, .max_visual_tokens = 0 })
             else
                 null;
             defer if (text_plan) |*value| value.deinit();
-            // END OPTIONAL_DSO138_PLAN
             var pool: [2]PoolLease = undefined;
             var page: [2]Context.PageLease = undefined;
             var index: [2]usize = undefined;
@@ -62661,18 +62658,11 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
             var result = Record(tokens_per_page){};
             const captures_before = compute.bounded_decode_graph.captures;
             const replays_before = compute.bounded_decode_graph.replays;
-            // BEGIN OPTIONAL_DSO138_COUNTER_BEFORE
-            const optional_dso_before = if (resident_text_prefix)
-                (if (compute.lighton.recurrent.bf16_prefill) |*value| value.calls else if (require_dso) return error.ActualOptionalPrefillLibraryMissing else 0)
-            else
-                0;
             const packed_host_before = executor.packed_host_preparations;
-            // END OPTIONAL_DSO138_COUNTER_BEFORE
             var prompts: [2][prefix_tokens]i64 = undefined;
             for (&prompts, 0..) |*prompt, row| for (prompt, 0..) |*id, token| {
                 id.* = @intCast(1 + 4 * row + token % 4);
             };
-            // BEGIN OPTIONAL_DSO138_MIXED
             if (resident_text_prefix) {
                 // Keep the original four-token geometry. First page enters
                 // normally; then one real resident TEXT prefix and its peer's
@@ -62767,7 +62757,6 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
                     try std.testing.expectEqual(@as(usize, prefix_tokens), state[row].total_tokens);
                 }
             }
-            // END OPTIONAL_DSO138_MIXED
             var count: usize = if (resident_text_prefix) 2 else 1;
             var replay_before_peer: u64 = 0;
             while (count < tokens_per_page) {
@@ -62841,17 +62830,11 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
             result.replays = compute.bounded_decode_graph.replays - replays_before;
             result.reentries = probe.numerical;
             result.worker_reentries = probe.worker_reentries;
-            // BEGIN OPTIONAL_DSO138_COUNTER_AFTER
             if (resident_text_prefix) {
-                result.optional_dso_calls = (if (compute.lighton.recurrent.bf16_prefill) |*value| value.calls else @as(usize, 0)) - optional_dso_before;
                 result.packed_host_preparations = executor.packed_host_preparations - packed_host_before;
                 try std.testing.expect(result.packed_host_preparations > 0);
-                // Module.calls increments ONLY after external execute succeeds;
-                // generic ragged_batch_calls also counts the F32 fallback.
-                if (require_dso) try std.testing.expect(result.optional_dso_calls > 0);
-                std.debug.print("UNIFIED_READER_H1024 optional_dso_successes={d} packed_host_preparations={d} require_dso={d} graph_enabled={d} resident_text_prefix=true\n", .{ result.optional_dso_calls, result.packed_host_preparations, @intFromBool(require_dso), @intFromBool(graph_enabled) });
+                std.debug.print("UNIFIED_READER_H1024 packed_host_preparations={d} graph_enabled={d} resident_text_prefix=true\n", .{ result.packed_host_preparations, @intFromBool(graph_enabled) });
             }
-            // END OPTIONAL_DSO138_COUNTER_AFTER
             if (graph_enabled) {
                 std.debug.print("UNIFIED_READER_H1024 captures={d} replays={d} attempts={d} declines={any} phase={s} reentries={d}\n", .{ result.captures, result.replays, executor.lighton_graph_attempts, executor.lighton_graph_declines, @tagName(compute.bounded_decode_graph.phase), result.reentries });
                 try std.testing.expect(result.captures > 0 and result.replays > 0);
@@ -62931,8 +62914,8 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
         }
     };
     if (platform.env.getenvBool("ANTFLY_CUDA_LIGHTON_SINGLETON_GRAPH")) {
-        const eager_scalar = try Harness.runScenario(model_path, false, false, false, true);
-        const captured_scalar = try Harness.runScenario(model_path, true, false, false, true);
+        const eager_scalar = try Harness.runScenario(model_path, false, false, true);
+        const captured_scalar = try Harness.runScenario(model_path, true, false, true);
         try std.testing.expectEqual(@as(u64, 0), eager_scalar.replays);
         try std.testing.expectEqualSlices(u32, &eager_scalar.tokens[0], &captured_scalar.tokens[0]);
         try std.testing.expectEqualSlices(u8, &eager_scalar.kv_digest, &captured_scalar.kv_digest);
@@ -62942,31 +62925,16 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
     try std.testing.expectEqual(@as(u64, 0), ordinary.replays);
     const captured = try Harness.run(model_path, true);
     for (ordinary.tokens, captured.tokens) |expected, actual| try std.testing.expectEqualSlices(u32, &expected, &actual);
-    // The same mandatory mixed-host path runs even without an optional DSO.
-    // It retains the original token oracle and all actual supplier/gate probes.
-    const packed_control = try Harness.runWithDsoRequirement(model_path, false, true, false);
-    const packed_captured = try Harness.runWithDsoRequirement(model_path, true, true, false);
+    // The mandatory mixed-host path retains the original token oracle and
+    // all actual supplier/gate probes.
+    const packed_control = try Harness.runMode(model_path, false, true);
+    const packed_captured = try Harness.runMode(model_path, true, true);
     for (ordinary.tokens, packed_control.tokens, packed_captured.tokens) |expected, actual, replayed| {
         try std.testing.expectEqualSlices(u32, &expected, actual[0..Harness.original_tokens_per_page]);
         try std.testing.expectEqualSlices(u32, &expected, replayed[0..Harness.original_tokens_per_page]);
         try std.testing.expectEqualSlices(u32, &actual, &replayed);
     }
     try std.testing.expect(packed_control.packed_host_preparations > 0 and packed_captured.packed_host_preparations > 0);
-    // BEGIN OPTIONAL_DSO138_SCENARIOS
-    if (platform.env.getenv("ANTFLY_CUDA_LIGHTON_PREFILL_LIBRARY") != null and
-        platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_BATCHED_RECURRENT") and
-        platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_RAGGED_RECURRENT"))
-    {
-        const mixed = try Harness.runMode(model_path, false, true);
-        const mixed_captured = try Harness.runMode(model_path, true, true);
-        for (ordinary.tokens, mixed.tokens, mixed_captured.tokens) |expected, actual, replayed| {
-            try std.testing.expectEqualSlices(u32, &expected, actual[0..Harness.original_tokens_per_page]);
-            try std.testing.expectEqualSlices(u32, &expected, replayed[0..Harness.original_tokens_per_page]);
-            try std.testing.expectEqualSlices(u32, &actual, &replayed);
-        }
-        try std.testing.expect(mixed.optional_dso_calls > 0 and mixed_captured.optional_dso_calls > 0);
-    }
-    // END OPTIONAL_DSO138_SCENARIOS
 }
 
 test "grouped embedding request applies image security before model loading" {
@@ -63153,11 +63121,10 @@ test "standalone embedding HTTP revision parser and acknowledgements" {
         try std.testing.expectError(error.InvalidEmbeddingRevision, parseEmbedRequest(invalid.value));
     }
 }
-test "CUDA actual standalone generation original admission and optional attention preserve raw control logits bitwise" {
+test "CUDA actual standalone generation original admission preserves raw control logits bitwise" {
     if (comptime !build_options.enable_cuda) return error.SkipZigTest;
     const model_path = platform.env.getenv("ANTFLY_UNIFIED_QWEN_READER_PACKET_FIXTURE") orelse return error.SkipZigTest;
-    if (platform.env.getenv("ANTFLY_CUDA_LIGHTON_PREFILL_LIBRARY") == null or
-        !platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_BATCHED_RECURRENT") or
+    if (!platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_BATCHED_RECURRENT") or
         !platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_RAGGED_RECURRENT")) return error.SkipZigTest;
     const a = std.testing.allocator;
     const fixture_files = .{
@@ -63177,9 +63144,8 @@ test "CUDA actual standalone generation original admission and optional attentio
     }
     const Harness = struct {
         const Arch = @import("../execution/architecture_session.zig");
-        const Cuda = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
         const Cleanup = @import("../execution/cleanup_context.zig").Context;
-        const Result = struct { logits: ?[]f32, attention_calls: usize };
+        const Result = struct { logits: ?[]f32 };
         const limits = runtime.tier.memory.Limits{ .host_limit_bytes = 512 * 1024 * 1024, .backend_limit_bytes = 2 * 1024 * 1024 * 1024, .scratch_limit_bytes = 2 * 1024 * 1024 * 1024 };
         const Probe = struct {
             model_gate: ?*std.atomic.Mutex = null,
@@ -63295,8 +63261,6 @@ test "CUDA actual standalone generation original admission and optional attentio
             var cb = if (locked) |request| try request.acquireBackend(allocator, &budget) else try session_factory.getComputeBackend(session, allocator);
             defer if (locked) |request| request.closeBackend(&cb) else cb.deinitWithCleanup(.{ .boundary = raw_cleanup.epoch() });
             const current = Cleanup{ .boundary = if (locked) |request| request.cleanupOwner().epoch() else raw_cleanup.epoch(), .operation = cb.operationToken() };
-            const compute: *Cuda = @ptrCast(@alignCast(cb.ptr)); // actual canonical factory-produced CUDA backend
-            const before_calls = if (compute.lighton.recurrent.bf16_prefill) |*library| (if (library.attention) |*attention| attention.calls else return error.ActualOptionalAttentionLibraryMissing) else return error.ActualOptionalPrefillLibraryMissing;
             var manager = runtime.kv.manager.KvManager.init(allocator);
             defer manager.deinit();
             const pool_config = decoder_storage.poolPlan(.cuda, dtype, &cfg, .{});
@@ -63331,8 +63295,6 @@ test "CUDA actual standalone generation original admission and optional attentio
             try std.testing.expectEqual(@as(usize, 1), rows.len);
             try std.testing.expectEqual(@as(usize, cfg.vocab_size), rows[0].len);
             for (rows[0]) |value| try std.testing.expect(std.math.isFinite(value));
-            const calls = compute.lighton.recurrent.bf16_prefill.?.attention.?.calls - before_calls;
-            try std.testing.expect(calls > 0);
             if (managed) for (state.recurrent_state_cache.?.layers, 0..) |layer, index| if (cfg.layerUsesQwen35LinearAttention(index)) {
                 try std.testing.expect(layer.device_only and layer.cuda_device.ctx != null and layer.cuda_device.admission == null and layer.cuda_device.temporary_budget == null);
             };
@@ -63342,16 +63304,16 @@ test "CUDA actual standalone generation original admission and optional attentio
                 // Compare and destroy managed host backing while its ORIGINAL
                 // whole-task lease remains alive; no vector escapes that floor.
                 try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(reference orelse return error.MissingRawGenerationOracle), std.mem.sliceAsBytes(rows[0]));
-                return .{ .logits = null, .attention_calls = calls };
+                return .{ .logits = null };
             }
             rows_moved = true; // explicit raw/unmanaged caller-owned host result
-            return .{ .logits = rows[0], .attention_calls = calls };
+            return .{ .logits = rows[0] };
         }
     };
     const raw = try Harness.run(model_path, false, null);
     defer a.free(raw.logits.?);
     const admitted = try Harness.run(model_path, true, raw.logits.?);
-    try std.testing.expect(raw.attention_calls > 0 and admitted.attention_calls > 0 and admitted.logits == null);
+    try std.testing.expect(admitted.logits == null);
 }
 
 test "Native generation cold recurrent state uses same additive primary actual F32 math reset cancel cap and foreign B" {

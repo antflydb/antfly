@@ -408,6 +408,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 test "CUDA frozen vocabulary LoRA feature batches keep shuffled labels aligned in a partial batch" {
+    try built_architectures.skipUnless(.qwen4);
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -450,6 +451,7 @@ test "CUDA frozen vocabulary LoRA feature batches keep shuffled labels aligned i
 }
 
 test "CUDA frozen vocabulary LoRA cache and resume options bind optimizer and data identity" {
+    try built_architectures.skipUnless(.qwen4);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     for ([_][]const u8{ "out", "out/features", "out.checkpoints", "a/../out" }) |path| {
@@ -472,3 +474,5 @@ test "CUDA frozen vocabulary LoRA cache and resume options bind optimizer and da
     try std.testing.expect(!std.meta.eql(digest, trainingDigest(opts, .{ .size = 2 }, @splat(3), @splat(4))));
     try std.testing.expect(!std.meta.eql(digest, trainingDigest(opts, .{}, @splat(3), @splat(5))));
 }
+
+const built_architectures = @import("architectures/built.zig");

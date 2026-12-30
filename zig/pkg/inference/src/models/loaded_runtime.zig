@@ -539,10 +539,10 @@ pub const Runtime = struct {
         }
         if (assets.gliner_span_tokenizer_digest) |digest|
             try session_factory.sealGlinerDecisionTokenizerDigest(session, digest);
-        if (man.decider_joint) {
-            const head = session_factory.getGlideHead(session) orelse return error.ExpectedJointDecider;
-            const tok = if (hf_tok) |ht| ht.tokenizer() else if (sp_tok) |sp| sp.tokenizer() else return error.InvalidGlideTokenizer;
-            try @import("../pipelines/glide_prompt.zig").validateJointTokenizer(allocator, tok, &head.config);
+        if (man.decider_declared) {
+            const head = session_factory.getDeciderHead(session) orelse return error.ExpectedJointDecider;
+            const tok = if (hf_tok) |ht| ht.tokenizer() else if (sp_tok) |sp| sp.tokenizer() else return error.InvalidDeciderTokenizer;
+            try @import("../pipelines/decider_prompt.zig").validateJointTokenizer(allocator, tok, &head.config);
         }
 
         const prompt_preparation = assets.whisper_prompt;

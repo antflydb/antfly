@@ -128,6 +128,71 @@ pub const TablePath = struct {
     const frozen_prefix = live_name ++ ".frozen-import-";
     pub const Marker = [frozen_prefix.len + 64 + ".enrolled".len]u8;
 
+    /// A cancellation or snapshot capture needs a writer. Neither may
+    /// initialize a missing DB or start background jobs during inspection.
+    pub fn coldOptions(comptime Options: type, runtime: anytype, writable: bool) Options {
+        var options: Options = .{
+            .backend_runtime = runtime,
+            .open_mode = if (writable) .writer else .query_readonly,
+            .primary_only_readonly = !writable,
+            .start_index_workers = false,
+            .start_optional_runtimes = false,
+            .start_independent_maintenance = false,
+        };
+        options.primary_backend.lsm.backend.create_if_missing = false;
+        return options;
+    }
+
+    pub fn enrollmentPresent(io: std.Io, group: std.Io.Dir, marker: []const u8) !bool {
+        return try regularFile(io, group, marker) != null;
+    }
+
+    pub fn isEnrolled(io: std.Io, path: []const u8) !bool {
+        var buffer: Marker = undefined;
+        const marker = markerName(path, &buffer) orelse return false;
+        const parent = std.fs.path.dirname(path) orelse return false;
+        const group = std.Io.Dir.cwd().openDir(io, parent, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return err,
+        };
+        defer group.close(io);
+        return enrollmentPresent(io, group, marker);
+    }
+
+    pub fn coldRestoreDirectoryPresent(io: std.Io, path: []const u8, managed: bool) !bool {
+        return coldDirectoryPresent(io, path, managed) catch |err| switch (err) {
+            error.InitialChildPublicationChanged => error.RestoreStagingScopeChanged,
+            else => err,
+        };
+    }
+
+    /// A cold FK replica can have durable admission but no table yet. An
+    /// enrollment marker rules out that case. Neither inspection nor
+    /// cancellation may provision a key or fall back to a plaintext owner.
+    pub fn coldDirectoryPresent(io: std.Io, path: []const u8, managed: bool) !bool {
+        const parent = std.fs.path.dirname(path) orelse return error.InitialChildPublicationChanged;
+        const group = std.Io.Dir.cwd().openDir(io, parent, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return err,
+        };
+        defer group.close(io);
+        var buffer: Marker = undefined;
+        const enrolled = if (markerName(path, &buffer)) |name| try enrollmentPresent(io, group, name) else false;
+        if (enrolled and !managed) return error.LsmDirectoryKeyRequired;
+        const name = std.fs.path.basename(path);
+        const stat = group.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return if (enrolled) error.LsmDirectoryKeyMissing else false,
+            else => return err,
+        };
+        if (stat.kind != .directory) return error.InitialChildPublicationChanged;
+        const dir = try group.openDir(io, name, .{ .follow_symlinks = false });
+        defer dir.close(io);
+        const has_key = try regularFile(io, dir, "directory.key") != null;
+        if (managed and !has_key) return error.LsmDirectoryKeyMissing;
+        if (has_key and !managed) return error.LsmDirectoryKeyRequired;
+        return true;
+    }
+
     pub fn groupId(component: []const u8) ?u64 {
         const prefix = "group-";
         if (!std.mem.startsWith(u8, component, prefix)) return null;
@@ -331,6 +396,15 @@ pub const QuePaxa = struct {
     }
 };
 
+fn regularFile(io: std.Io, dir: std.Io.Dir, name: []const u8) !?std.Io.File.Stat {
+    const st = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    if (st.kind != .file) return error.InvalidReplicaEnrollment;
+    return st;
+}
+
 pub const Journal = union(enum) {
     raft: Raft,
     quepaxa: QuePaxa,
@@ -340,15 +414,6 @@ pub const Journal = union(enum) {
         key: std.Io.File.Stat,
         marker: std.Io.File.Stat,
     };
-
-    fn regularFile(io: std.Io, dir: std.Io.Dir, name: []const u8) !?std.Io.File.Stat {
-        const st = dir.statFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound => return null,
-            else => return err,
-        };
-        if (st.kind != .file) return error.InvalidReplicaEnrollment;
-        return st;
-    }
 
     /// Inspect under the replica lock before admitting an existing journal.
     /// Only provisioning can resume the interval between envelope and marker

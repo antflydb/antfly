@@ -306,6 +306,7 @@ pub fn loraLinearReference(
 }
 
 test "EmbeddingGemma2 training defaults are strict and scoped" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const defaults = TrainingPlan{};
     try std.testing.expectEqual(@as(f32, 2.0), defaults.scale());
     try std.testing.expectEqualSlices(u32, &.{ 128, 256, 512, 768 }, defaults.mrl_dimensions);
@@ -324,6 +325,7 @@ test "EmbeddingGemma2 training defaults are strict and scoped" {
 }
 
 test "EmbeddingGemma2 microbatch rejects empty and malformed rows" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const plan = TrainingPlan{};
     const ids = [_]i64{ 2, 3, 0, 0 };
     const mask = [_]i64{ 1, 1, 0, 0 };
@@ -333,6 +335,7 @@ test "EmbeddingGemma2 microbatch rejects empty and malformed rows" {
 }
 
 test "EmbeddingGemma2 LoRA oracle gradients match finite differences" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const input = [_]f32{ 0.25, -0.5 };
     const base = [_]f32{ 0.1, 0.2, -0.3, 0.4 };
     var adapter_a = [_]f32{ 0.2, -0.1, 0.3, 0.4 };
@@ -380,3 +383,5 @@ test "EmbeddingGemma2 LoRA oracle gradients match finite differences" {
         try std.testing.expectApproxEqAbs(analytical, (plus - minus) / (2 * epsilon), 2e-4);
     }
 }
+
+const built_architectures = @import("../architectures/built.zig");

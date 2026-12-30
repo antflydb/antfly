@@ -1081,18 +1081,8 @@ def exercise_metadata_voters(binary, directory):
         generation = claim(a, 0)
         old_token = a.request("token")
         expect(json.loads(old_token)["generation"], generation)
-        value = json.dumps(
-            {
-                "job_id": "rsj_0123456789abcdef0123456789abcdef",
-                "owner": "alice",
-                "state": "queued",
-                "request": "{}",
-                "created_at_ms": 1,
-                "updated_at_ms": 1,
-                "expires_at_ms": 0,
-            },
-            separators=(",", ":"),
-        )
+        value = a.request("queued-record alice")
+        expect(json.loads(value)["owner"], "alice")
 
         # Establish a fully independent history with the very same numeric
         # owner and generation. Only the original token's incarnation differs.
@@ -1130,7 +1120,9 @@ def exercise_metadata_voters(binary, directory):
         a.kill()
         start(c)
         c.check("poll alice", "queued")
+        c.check("read", value)
         c.check("poll mallory", "null")
+        c.check("poll alice 2", "null")
         c.check("token", "error NotLeader")
         b.kill()
         c.check("poll alice", "error ReadUnavailable")
@@ -1171,6 +1163,7 @@ def exercise_metadata_voters(binary, directory):
         expect(json.loads(current)["lease_term"], next_generation)
         c.check(f"finish {current}", "succeeded")
         a.check("poll alice", "succeeded")
+        a.check("poll alice 2", "null")
     finally:
         for peer in nodes + other_nodes:
             peer.kill(verify=False)
@@ -2133,9 +2126,34 @@ def exercise_local_write_batches(binary, previous, directory, *, native_first=Fa
         if not reply.startswith("ok "):
             raise AssertionError(f"intent release failed: {reply}")
 
+        # Batch widths depend on admission order. The quiescent prefix can
+        # exceed the process reader's 128-entry window. A local inspection
+        # witnesses forward progress only. Require a successful quorum read
+        # covering the acknowledged leader cursor before using any values.
+        target = json.loads(leader.request("inspect"))["cursor"]
+
+        def read_follower(phase):
+            follower = nodes[1]
+            cursor = json.loads(follower.request("inspect"))["cursor"]
+            while True:
+                reply = follower.request("read", retry_writer=True)
+                if reply == "error ReadApplyBudgetExhausted":
+                    progress = json.loads(follower.request("inspect"))["cursor"]
+                    if cursor < progress <= target:
+                        cursor = progress
+                        continue
+                if reply.startswith("error "):
+                    raise AssertionError(
+                        f"follower read {phase} at {cursor}/{target} failed: {reply}"
+                    )
+                state = json.loads(reply)
+                if state["cursor"] < target:
+                    raise AssertionError(f"follower read {phase} missed cut {target}")
+                return state
+
         # Reopen one current result journal with the older reader. The
         # other surviving voter can recover the commands from the WAL.
-        json.loads(nodes[1].request("read", retry_writer=True))
+        before_restart = read_follower("before restart")
         follower_journal = nodes[1].root / journal.name
         if not any(
             frame[223] == 1 for frame in intent_rejections_since(follower_journal, 0)
@@ -2147,7 +2165,9 @@ def exercise_local_write_batches(binary, previous, directory, *, native_first=Fa
             for node in nodes[1:]:
                 node.binary = previous
         start((1, 2), "table-recover")
-        json.loads(nodes[1].request("read", retry_writer=True))
+        recovered = read_follower("after restart")
+        if recovered["cursor"] < before_restart["cursor"]:
+            raise AssertionError("the cold follower lost applied commands")
         expected = {
             key: {"count": row["count"] + (key not in held)}
             for key, row in inserts.items()

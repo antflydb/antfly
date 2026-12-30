@@ -32,6 +32,7 @@ pub fn contextCapacity(prompt_tokens: usize, max_new_tokens: i32, limit: u32) !u
 }
 
 test "Inkling context capacity includes only cache-resident tokens" {
+    try built_architectures.skipUnless(.inkling2);
     const full = 1_048_576;
     try std.testing.expectEqual(@as(u32, full), try contextCapacity(full, 1, full));
     try std.testing.expectEqual(@as(u32, full), try contextCapacity(full - 7, 8, full));
@@ -446,6 +447,7 @@ pub const Output = struct {
 const Utf8Text = @import("../pipelines/utf8_text.zig").Utf8Text;
 
 test "Inkling chat frontend builds prompts and publishes tokens without a device provider" {
+    try built_architectures.skipUnless(.inkling2);
     const allocator = std.testing.allocator;
     const hf_tokenizer = @import("inference_hf_tokenizer");
     var hf = try hf_tokenizer.HfTokenizer.loadFromBytes(allocator,
@@ -513,3 +515,5 @@ test "Inkling chat frontend builds prompts and publishes tokens without a device
     try std.testing.expectEqualStrings("length", result.finish_reason);
     try std.testing.expectEqualSlices(i32, &.{ 11, 1 }, result.token_ids.?);
 }
+
+const built_architectures = @import("built.zig");

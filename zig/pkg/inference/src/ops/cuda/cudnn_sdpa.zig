@@ -1035,7 +1035,7 @@ test "cuDNN SDPA fixed numerical contracts decline before cache or SDK access" {
     try std.testing.expectEqual(@as(u64, 2), module.stats_.plan_declines);
 }
 
-test "GLiDE CUDA single image cuDNN keeps the HD64 and HD72 scales and layout distinct" {
+test "Decider CUDA single image cuDNN keeps the HD64 and HD72 scales and layout distinct" {
     var key = Key{ .batch = 1, .q_heads = 16, .kv_heads = 16, .sequence = 3072, .dim = 64, .scale = 0.125, .dtype = .bf16, .single_image_vision = true };
     try std.testing.expect(eligible(key, 92000));
     try std.testing.expect(!singleImageHd72Shape(1, 3072, 16, 64));

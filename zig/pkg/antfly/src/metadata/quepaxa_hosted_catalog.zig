@@ -104,10 +104,10 @@ pub fn Runtime(comptime Group: type) type {
             return self;
         }
 
-        fn issuerUri(ptr: *anyopaque, a: std.mem.Allocator, node: u64) !?[]u8 {
+        fn issuerUri(ptr: *anyopaque, a: std.mem.Allocator, node: u64, budget: router_mod.RouteBudget) !?[]u8 {
             const issuers: *router_mod.CatalogBackedGroupRouter = @ptrCast(@alignCast(ptr));
             const self: *Self = @alignCast(@fieldParentPtr("issuers", issuers));
-            return hosted_catalog.issuerEndpoint(a, node, self.peers, &self.group.peer.log.config.members, self.router.router());
+            return hosted_catalog.issuerEndpoint(a, node, self.peers, &self.group.peer.log.config.members, self.router.router().withBudget(budget));
         }
 
         pub fn close(self: *Self) void {
@@ -128,8 +128,7 @@ pub fn Runtime(comptime Group: type) type {
             const router: *router_mod.CatalogBackedGroupRouter = @ptrCast(@alignCast(ptr));
             const self: *Self = @alignCast(@fieldParentPtr("router", router));
             try budget.check();
-            var clock = budget.clock;
-            if (budget.cancellation) |token| clock.cancellation = token;
+            const clock = router_mod.catalogBudget(router.catalog, budget);
             var snapshot = try router.catalog.adminSnapshotWithBudget(clock);
             defer router.catalog.freeAdminSnapshot(&snapshot);
             const table_id = for (snapshot.ranges) |range| {
@@ -196,7 +195,7 @@ pub fn Runtime(comptime Group: type) type {
 
         fn acquirePopulationWork(self: *Self, context: @import("antfly_local_sources").api_operation.RequestContext) !WorkToken {
             try context.ensureActive();
-            return capture(self, self.dispatch.ready.load(.acquire));
+            return self.captureAssignment(self.dispatch.ready.load(.acquire), context);
         }
 
         fn isCurrent(ptr: *anyopaque, generation: u64) bool {
@@ -220,23 +219,26 @@ pub fn Runtime(comptime Group: type) type {
             const expected = self.catalog_owner.get() orelse return error.NotLeader;
             if (group != expected.group) return error.NotLeader;
             if (request.metadata_work) |scheduled| if (!std.meta.eql(scheduled, expected)) return error.NotLeader;
-            const owner = try self.group.acquireWork();
-            try request.ensureActive();
+            const owner = try catalog_http.readWorkOwner(self.group, request);
             if (!std.meta.eql(owner, expected) or !self.catalog_owner.matches(owner)) return error.NotLeader;
             return owner;
         }
 
-        fn capture(ptr: *anyopaque, generation: u64) !WorkToken {
+        fn capture(ptr: *anyopaque, generation: u64, context: @import("antfly_local_sources").api_operation.RequestContext) !WorkToken {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            if (!isCurrent(ptr, generation)) return error.NotLeader;
-            const token = try self.group.acquireWork();
-            if (token.generation != generation or !isCurrent(ptr, generation) or !self.dispatch.owner.matches(token)) return error.NotLeader;
+            return self.captureAssignment(generation, context);
+        }
+
+        fn captureAssignment(self: *Self, generation: u64, context: @import("antfly_local_sources").api_operation.RequestContext) !WorkToken {
+            if (!isCurrent(self, generation)) return error.NotLeader;
+            const token = try catalog_http.readWorkOwner(self.group, context);
+            if (token.generation != generation or !isCurrent(self, generation) or !self.dispatch.owner.matches(token)) return error.NotLeader;
             return token;
         }
 
         fn requireCurrent(ptr: *anyopaque) !void {
             const self: *Self = @ptrCast(@alignCast(ptr));
-            _ = try capture(ptr, self.dispatch.ready.load(.acquire));
+            _ = try self.captureAssignment(self.dispatch.ready.load(.acquire), .{});
         }
 
         fn available(ptr: *anyopaque) bool {

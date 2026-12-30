@@ -590,6 +590,20 @@ pub const GroupedBf16 = struct {
     /// DiffusionGemma's 704/2,816 experts, 1.29 GB of F32 rows become 461 MB
     /// of BF16.
     kind: Kind = .projection,
+    /// The paired schedule for canvases (`.projection`, unstaged): a
+    /// 256-thread block takes two consecutive 64-row tiles of one expert
+    /// from the same grouping (a 128-row tile), eight warps each the
+    /// unstaged tile's 64-row by 32-column product, so each output keeps the
+    /// same products in the same K order (bit-identical to the 64-row
+    /// tiles). The block finds its tile's place in the expert by a binary
+    /// search of the expert-ordered tile list; the second tile of a pair
+    /// returns at once. A canvas's experts read their weight rows once per
+    /// 128 rows instead of once per 64, and the eight warps keep more weight
+    /// loads in flight per SM. DiffusionGemma's 256-row canvases on the
+    /// GB10, 30 layers of gate, up and down (90 calls) from captured route
+    /// counts: 140 to 130 ms on real-text routing (75 experts a layer), 98
+    /// to 88 ms on a random canvas (48 experts).
+    paired: bool = false,
 
     pub const Kind = enum { projection, gated, weighted, route_sum };
 };
@@ -670,6 +684,101 @@ pub const cuda_bf16_helpers =
     \\        __syncwarp();
     \\        for (unsigned e = lane; e < 512u; e += 32u) {
     \\            const unsigned r = i * 16u + (e >> 5), c = wn + (e & 31u);
+    \\            if (r < rows && first_o + c < out_dim) output[(unsigned long long)routes[start + r] * out_dim + first_o + c] = ct[e];
+    \\        }
+    \\        __syncwarp();
+    \\    }
+    \\}
+    \\
+;
+
+/// The paired tile (`GroupedBf16.paired`): rows up to 128 of one expert,
+/// 256 threads; warp w takes rows 64 * (w / 4) and columns 32 * (w % 4) of the
+/// unstaged tile's 64 x 128 product.
+pub const cuda_bf16_paired_helpers =
+    \\__device__ __forceinline__ void antfly_qmm_bf16_tile_paired(const float *input, const __nv_bfloat16 *weight, float *output, unsigned in_dim, unsigned out_dim,
+    \\        unsigned first_o, unsigned rows, const unsigned *routes, unsigned start, unsigned routes_per_input) {
+    \\    using namespace nvcuda;
+    \\    constexpr unsigned BK = 64, LDW = BK + 8, LDX = BK + 8, T = 256;
+    \\    __shared__ __align__(128) unsigned char smem[128 * LDW * 2 + 128 * LDX * 2];
+    \\    __nv_bfloat16 *wt = reinterpret_cast<__nv_bfloat16 *>(smem);
+    \\    __nv_bfloat16 *xt = wt + 128 * LDW;
+    \\    const unsigned tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    \\    const unsigned wm = warp >> 2, wn = (warp & 3u) * 32u;
+    \\    const unsigned my_rows = rows > wm * 64u ? min(64u, rows - wm * 64u) : 0u;
+    \\    const unsigned row_frags = (my_rows + 15u) >> 4;
+    \\    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[4][2];
+    \\    #pragma unroll
+    \\    for (int i = 0; i < 4; ++i) for (int j = 0; j < 2; ++j) wmma::fill_fragment(acc[i][j], 0.0f);
+    \\    // Weights: 128 columns x 64 k = 1024 uint4, 4 a thread; inputs: 128 rows x 16 float4, 8 a thread.
+    \\    uint4 wreg[4];
+    \\    float4 xreg[8];
+    \\    unsigned in_rows[8];
+    \\    #pragma unroll
+    \\    for (unsigned s = 0; s < 8u; ++s) {
+    \\        const unsigned idx = tid + s * T, r = idx >> 4;
+    \\        in_rows[s] = ~0u;
+    \\        if (r < rows) { const unsigned route = routes[start + r]; in_rows[s] = routes_per_input != 0u ? route / routes_per_input : route; }
+    \\    }
+    \\    auto load = [&](unsigned k0) {
+    \\        #pragma unroll
+    \\        for (unsigned s = 0; s < 4u; ++s) {
+    \\            const unsigned idx = tid + s * T, col = idx >> 3, part = idx & 7u;
+    \\            const unsigned gcol = min(first_o + col, out_dim - 1u);
+    \\            wreg[s] = *reinterpret_cast<const uint4 *>(weight + (unsigned long long)gcol * in_dim + k0 + part * 8u);
+    \\        }
+    \\        #pragma unroll
+    \\        for (unsigned s = 0; s < 8u; ++s) {
+    \\            const unsigned idx = tid + s * T, k4 = (idx & 15u) * 4u;
+    \\            xreg[s] = in_rows[s] != ~0u ? *reinterpret_cast<const float4 *>(input + (unsigned long long)in_rows[s] * in_dim + k0 + k4) : make_float4(0.f, 0.f, 0.f, 0.f);
+    \\        }
+    \\    };
+    \\    auto store = [&]() {
+    \\        #pragma unroll
+    \\        for (unsigned s = 0; s < 4u; ++s) {
+    \\            const unsigned idx = tid + s * T, col = idx >> 3, part = idx & 7u;
+    \\            const bool live = first_o + col < out_dim;
+    \\            *reinterpret_cast<uint4 *>(wt + col * LDW + part * 8u) = live ? wreg[s] : make_uint4(0, 0, 0, 0);
+    \\        }
+    \\        #pragma unroll
+    \\        for (unsigned s = 0; s < 8u; ++s) {
+    \\            const unsigned idx = tid + s * T, r = idx >> 4, k4 = (idx & 15u) * 4u;
+    \\            __nv_bfloat162 lo = __floats2bfloat162_rn(xreg[s].x, xreg[s].y), hi = __floats2bfloat162_rn(xreg[s].z, xreg[s].w);
+    \\            __nv_bfloat162 *dst = reinterpret_cast<__nv_bfloat162 *>(xt + r * LDX + k4);
+    \\            dst[0] = lo; dst[1] = hi;
+    \\        }
+    \\    };
+    \\    load(0);
+    \\    #pragma unroll
+    \\    for (unsigned k0 = 0; k0 < in_dim; k0 += BK) {
+    \\        store();
+    \\        __syncthreads();
+    \\        if (k0 + BK < in_dim) load(k0 + BK);
+    \\        #pragma unroll
+    \\        for (unsigned kk = 0; kk < BK; kk += 16u) {
+    \\            wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> b[2];
+    \\            #pragma unroll
+    \\            for (int j = 0; j < 2; ++j) wmma::load_matrix_sync(b[j], wt + (wn + j * 16u) * LDW + kk, LDW);
+    \\            #pragma unroll
+    \\            for (unsigned i = 0; i < 4u; ++i) {
+    \\                if (i >= row_frags) break;
+    \\                wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> a;
+    \\                wmma::load_matrix_sync(a, xt + (wm * 64u + i * 16u) * LDX + kk, LDX);
+    \\                #pragma unroll
+    \\                for (int j = 0; j < 2; ++j) wmma::mma_sync(acc[i][j], a, b[j], acc[i][j]);
+    \\            }
+    \\        }
+    \\        __syncthreads();
+    \\    }
+    \\    float *ct = reinterpret_cast<float *>(smem) + warp * (16 * 32);
+    \\    #pragma unroll
+    \\    for (unsigned i = 0; i < row_frags; ++i) {
+    \\        #pragma unroll
+    \\        for (int j = 0; j < 2; ++j) wmma::store_matrix_sync(ct + j * 16, acc[i][j], 32, wmma::mem_row_major);
+    \\        __syncwarp();
+    \\        #pragma unroll
+    \\        for (unsigned e = lane; e < 512u; e += 32u) {
+    \\            const unsigned r = wm * 64u + i * 16u + (e >> 5), c = wn + (e & 31u);
     \\            if (r < rows && first_o + c < out_dim) output[(unsigned long long)routes[start + r] * out_dim + first_o + c] = ct[e];
     \\        }
     \\        __syncwarp();
@@ -914,6 +1023,22 @@ pub fn renderCudaGroupedBf16Entry(comptime desc: GroupedBf16) []const u8 {
             \\
         , .{desc.name}),
     }
+    if (desc.paired) return fmt(
+        \\extern "C" __global__ void {0s}(const float *input, const __nv_bfloat16 *weight, float *output, const unsigned *routes, const uint4 *tiles, const unsigned *tile_count, unsigned in_dim, unsigned out_dim, unsigned source_out_dim, unsigned row_offset, unsigned routes_per_input) {{
+        \\    const unsigned n = tile_count[0], y = blockIdx.y;
+        \\    if (y >= n || blockIdx.x * 128u >= out_dim || in_dim % 64u != 0u) return;
+        \\    const uint4 tile = tiles[y];
+        \\    // The expert's first tile (the list is in ascending expert order): odd tiles of an expert are their pair's second half.
+        \\    unsigned lo = 0u, hi = y;
+        \\    while (lo < hi) {{ const unsigned mid = (lo + hi) >> 1; if (tiles[mid].x < tile.x) lo = mid + 1u; else hi = mid; }}
+        \\    if (((y - lo) & 1u) != 0u) return;
+        \\    unsigned rows = tile.z;
+        \\    if (y + 1u < n) {{ const uint4 next = tiles[y + 1u]; if (next.x == tile.x && next.y == tile.y + tile.z && tile.z == 64u) rows += next.z; }}
+        \\    const __nv_bfloat16 *expert_weight = weight + ((unsigned long long)tile.x * source_out_dim + row_offset) * in_dim;
+        \\    antfly_qmm_bf16_tile_paired(input, expert_weight, output, in_dim, out_dim, blockIdx.x * 128u, rows, routes, tile.y, routes_per_input);
+        \\}}
+        \\
+    , .{desc.name});
     const tile = if (desc.staged) "antfly_qmm_bf16_tile_staged" else "antfly_qmm_bf16_tile";
     return fmt(
         \\extern "C" __global__ void {0s}(const float *input, const __nv_bfloat16 *weight, float *output, const unsigned *routes, const uint4 *tiles, const unsigned *tile_count, unsigned in_dim, unsigned out_dim, unsigned source_out_dim, unsigned row_offset, unsigned routes_per_input) {{
@@ -929,7 +1054,7 @@ pub fn renderCudaGroupedBf16Entry(comptime desc: GroupedBf16) []const u8 {
 /// Standalone CUDA source of the BF16 grouped entries.
 pub fn renderCudaGroupedBf16Source(comptime descs: []const GroupedBf16) []const u8 {
     comptime {
-        var out: []const u8 = cuda_bf16_helpers ++ cuda_bf16_staged_helpers ++ cuda_bf16_fused_helpers;
+        var out: []const u8 = cuda_bf16_helpers ++ cuda_bf16_paired_helpers ++ cuda_bf16_staged_helpers ++ cuda_bf16_fused_helpers;
         for (descs) |d| out = out ++ renderCudaGroupedBf16Entry(d);
         return out;
     }
@@ -1343,6 +1468,13 @@ test "BF16 grouped CUDA source names its entry and stages BF16 tiles" {
     try std.testing.expect(std.mem.indexOf(u8, source, "extern \"C\" __global__ void antfly_bf16_grouped_mm(") != null);
     try std.testing.expect(std.mem.indexOf(u8, source, "__nv_bfloat16, wmma::col_major") != null);
     try std.testing.expect(std.mem.indexOf(u8, source, "__floats2bfloat162_rn(xreg[s].x, xreg[s].y)") != null);
+}
+
+test "BF16 grouped CUDA source renders the paired canvas entry" {
+    const source = comptime renderCudaGroupedBf16Source(&.{.{ .name = "p", .paired = true }});
+    try std.testing.expect(std.mem.indexOf(u8, source, "extern \"C\" __global__ void p(const float *input") != null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "antfly_qmm_bf16_tile_paired(input, expert_weight") != null);
+    try std.testing.expect(std.mem.indexOf(u8, source, "if (((y - lo) & 1u) != 0u) return;") != null);
 }
 
 test "BF16 grouped CUDA source renders the fused gated, weighted and route-sum entries" {

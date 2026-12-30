@@ -870,7 +870,7 @@ test "safetensors unaligned mapped payload becomes an aligned owned tensor" {
     try std.testing.expectEqualSlices(f32, &values, tensor.asFloat32());
 }
 
-test "GLiDE CUDA metadata admission bounds the index and charges each physical shard once" {
+test "Decider CUDA metadata admission bounds the index and charges each physical shard once" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -916,7 +916,7 @@ test "GLiDE CUDA metadata admission bounds the index and charges each physical s
     try std.testing.expectError(error.MetadataBudgetExceeded, limited.findTensorMeta("b"));
 }
 
-test "GLiDE CUDA metadata admission checks tensor count before materializing a header" {
+test "Decider CUDA metadata admission checks tensor count before materializing a header" {
     const a = std.testing.allocator;
     try checkTensorCount(a, "{\"__metadata__\":{},\"a\":{}}", false, 1);
     try std.testing.expectError(error.MetadataBudgetExceeded, checkTensorCount(a, "{\"a\":{},\"b\":malformed}", false, 1));

@@ -32,7 +32,7 @@ pub const Label = struct {
     distribution: []const f64 = &.{},
 
     pub fn validate(self: Label, width: usize) !void {
-        if (self.options < 2 or self.options > width or self.target >= self.options) return error.InvalidGlideObjective;
+        if (self.options < 2 or self.options > width or self.target >= self.options) return error.InvalidDeciderObjective;
         if (self.distribution.len == 0) return;
         if (self.distribution.len != self.options) return error.InvalidTeacherDistribution;
         var mass: f64 = 0;

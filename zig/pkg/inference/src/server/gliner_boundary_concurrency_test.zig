@@ -154,6 +154,7 @@ fn capacityResponse(a: std.mem.Allocator, response: *const httpx.Response) !void
 }
 
 test "gliner boundary socket pinned small concurrent admission rejection release and retry" {
+    try built_architectures.skipUnless(.gliner);
     if (builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
     const requested = platform.env.getenv("ANTFLY_GLINER25_SMALL_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -311,3 +312,5 @@ test "gliner boundary socket pinned small concurrent admission rejection release
     }
     try shared.verifyFiles(a, directory, pins);
 }
+
+const built_architectures = @import("../architectures/built.zig");

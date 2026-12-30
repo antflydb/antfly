@@ -335,6 +335,7 @@ fn expectMapped(source: anytype, destination: anytype) !void {
 }
 
 test "boundary training limits preserve defaults and only map numeric resources" {
+    try built_architectures.skipUnless(.gliner);
     try std.testing.expect(std.meta.eql(native.Limits{}, try apply(.{}, .{})));
     var base = native.Limits{};
     base.max_host_bytes = 123;
@@ -357,6 +358,7 @@ test "boundary training limits preserve defaults and only map numeric resources"
 }
 
 test "boundary training limits bound every numeric field and reject unsupported versions" {
+    try built_architectures.skipUnless(.gliner);
     try validate(.{});
     try validate(hard);
     try checkEachBound(Config{}, hard);
@@ -365,6 +367,7 @@ test "boundary training limits bound every numeric field and reject unsupported 
 }
 
 test "boundary training limits JSON rejects unknown noninteger negative and overflow values" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     for ([_][]const u8{
         "{\"execution\":\"native\"}",
@@ -402,6 +405,7 @@ fn exerciseParse(a: std.mem.Allocator) !void {
 }
 
 test "boundary training limits parser cleans every allocation failure" {
+    try built_architectures.skipUnless(.gliner);
     try exerciseParse(std.testing.allocator);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, exerciseParse, .{});
 }
@@ -424,11 +428,13 @@ fn exerciseRegionalParse(a: std.mem.Allocator) !void {
 }
 
 test "boundary training limits regional groups map exact integers and unwind every parse allocation failure" {
+    try built_architectures.skipUnless(.gliner);
     try exerciseRegionalParse(std.testing.allocator);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, exerciseRegionalParse, .{});
 }
 
 test "boundary training limits regional JSON rejects invalid types bounds and integer overflow" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     for ([_][]const u8{
         "{\"max_recomputed_batch_scratch_bytes\":0}",
@@ -454,6 +460,7 @@ test "boundary training limits regional JSON rejects invalid types bounds and in
 }
 
 test "boundary training limits omitted regional fields preserve the version one native defaults" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     for ([_][]const u8{ "{}", "{\"version\":1}", "{\"step\":{\"recomputation\":{},\"replay\":{}}}" }) |bytes| {
         const parsed = try std.json.parseFromSlice(Config, a, bytes, .{});
@@ -471,3 +478,5 @@ test "boundary training limits omitted regional fields preserve the version one 
     try std.testing.expectEqual((native.Limits{}).step.replay, mapped.step.replay);
     try std.testing.expectEqual((native.Limits{}).max_recomputed_batch_scratch_bytes, mapped.max_recomputed_batch_scratch_bytes);
 }
+
+const built_architectures = @import("../../architectures/built.zig");

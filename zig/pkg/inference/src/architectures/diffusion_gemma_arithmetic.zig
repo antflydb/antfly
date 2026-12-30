@@ -43,7 +43,7 @@ pub fn residentOption(comptime name: [:0]const u8) bool {
 
 pub fn canSelectResidentText(store: @import("../models/tensor_store.zig").TensorStore) bool {
     const env = @import("antfly_platform").env;
-    inline for (.{ "REFERENCE", "RESIDENT_EXPERT_SOURCE", "MAPPED_EXPERT_SOURCE", "GROUP_EXPERT_TRANSFERS", "GROUP_EXPERT_ACTIVATION", "DEVICE_EXPERT_MIX", "PACK_EXPERT_ROWS", "WIDE_EXPERT_GROUPS", "CACHE_LINEAR_WORKSPACE", "FULL_CONDITIONING", "COMPACT_PROJECTIONS", "DEVICE_SAMPLING" }) |setting| {
+    inline for (.{ "REFERENCE", "CACHE_LINEAR_WORKSPACE", "FULL_CONDITIONING", "COMPACT_PROJECTIONS", "DEVICE_SAMPLING" }) |setting| {
         if (env.getenv("ANTFLY_DIFFUSIONGEMMA_CUDA_" ++ setting) != null) return false;
     }
     return hasCanonicalBf16Weights(store);
@@ -81,19 +81,6 @@ pub fn cacheCudaVisionLinearWorkspace() bool {
 
 pub fn cudaActive(cb: *const ops.ComputeBackend) bool {
     return cb.kind() == .cuda and cudaEnabled();
-}
-
-/// Exact compact attention and eight-rank reduction were qualified on SM121.
-pub fn qualifiedGroupedSource(cb: *const ops.ComputeBackend) bool {
-    if (comptime !@import("build_options").enable_cuda) return false;
-    if (!cudaActive(cb)) return false;
-    const device: *const @import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
-    return device.ctx.info.compute_major == 12 and device.ctx.info.compute_minor == 1;
-}
-
-/// Both providers round operands to BF16 and widen an already rounded BF16 result.
-pub fn linearUsesBf16(cb: *const ops.ComputeBackend) bool {
-    return cudaActive(cb) or (cb.kind() == .metal and mps.active());
 }
 
 pub fn linear(cb: *const ops.ComputeBackend, input: CT, weight: CT, rows: usize, width: usize, columns: usize) !CT {

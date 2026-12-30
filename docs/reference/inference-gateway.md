@@ -551,15 +551,13 @@ charged its configured allowance. Limits are 1 MiB of evidence per item and
 Shared text contexts use `context_version: 1`, `contexts: ["..."]`, and optional
 `context_index` on each item. Text inputs become context, newline, and input;
 message inputs receive a leading user message containing that context. Images
-and their ordering are retained. Native trained and embedding deciders accept text
-batches. Generated deciders preserve message and image evidence through constrained
+and their ordering are retained. Direct CUDA requests to vision-capable Perplexity Decider v1.2
+checkpoints support up to eight inline still images per item. Other
+native trained and embedding deciders accept text batches. Generated deciders preserve message and image evidence through constrained
 generation, batching, and selective repair when the selected model supports both
 images and the requested output mode. Native generated requests accept the same
-evidence through `decision_method: "generated"`. The direct CUDA inference node
-also accepts text and inline still images in Perplexity Decider v1.2 (Flash
-and 27B) and GLiDE-27B batches. See the [model guide](../guides/models/glide.mdx#run-glide-27b-on-cuda).
-Jev batches require inline PNG/JPEG images. HTTP(S) image URLs in the example
-above require an OpenAI decider.
+evidence through `decision_method: "generated"`. Jev batches require inline PNG/JPEG images;
+HTTP(S) image URLs in the example above require an OpenAI decider.
 
 Existing string inputs continue to work. Message order and content order are
 preserved. Inputs allow only user messages, `input_text`, and `input_image`;

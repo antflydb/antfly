@@ -32,14 +32,14 @@ cd zig/pkg/inference
 ANTFLY_EMBEDDINGGEMMA2_MODEL=/tmp/embeddinggemma2/model \
 ANTFLY_EMBEDDINGGEMMA2_VIDEO_ORACLE="$PWD/scripts/embeddinggemma2/testdata/video/video-oracle.json" \
 ANTFLY_EMBEDDINGGEMMA2_VIDEO_REPORT=/tmp/embeddinggemma2/native.json \
-zig build test-embeddinggemma2 -Dmetal=false -Doptimize=ReleaseSafe --summary all -- \
+zig build test-inference -Dmetal=false -Doptimize=ReleaseSafe --summary all -- \
   --test-filter 'embeddinggemma2 pretrained video'
 
 ANTFLY_EMBEDDINGGEMMA2_MODEL=/tmp/embeddinggemma2/model \
 ANTFLY_EMBEDDINGGEMMA2_VIDEO_ORACLE="$PWD/scripts/embeddinggemma2/testdata/video/video-oracle.json" \
 ANTFLY_EMBEDDINGGEMMA2_VIDEO_REPORT=/tmp/embeddinggemma2/metal.json \
 ANTFLY_EMBEDDINGGEMMA2_METAL=1 \
-zig build test-embeddinggemma2 -Dmetal=true -Doptimize=ReleaseSafe --summary all -- \
+zig build test-inference -Dmetal=true -Doptimize=ReleaseSafe --summary all -- \
   --test-filter 'embeddinggemma2 pretrained video'
 ```
 

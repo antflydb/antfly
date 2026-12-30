@@ -474,66 +474,82 @@ fn optimizedFfnReleasedArtifactParity(comptime checkpoint: pipeline.FamilyCheckp
 }
 
 test "GLiNER2.5 multilingual v1 optimized resident fused FFN exact classification parity" {
+    try built_architectures.skipUnless(.gliner);
     try optimizedFfnReleasedArtifactParity(pipeline.multilingual_general_classification_checkpoints[0]);
 }
 
 test "GLiNER2.5 multilingual v1 exact family capture Metal resident parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity(pipeline.multilingual_family_checkpoints[0]);
 }
 
 test "GLiNER2.5 multilingual Decide exact family capture Metal resident parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity(pipeline.multilingual_family_checkpoints[1]);
 }
 
 test "GLiNER2.5 multilingual v1 mixed endpoint capture Metal resident parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity(pipeline.multilingual_endpoint_checkpoints[0]);
 }
 
 test "GLiNER2.5 multilingual Decide mixed endpoint capture Metal resident parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity(pipeline.multilingual_endpoint_checkpoints[1]);
 }
 
 test "GLiNER2.5 multilingual v1 classification floor capture Metal resident parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity(pipeline.multilingual_classification_floor_checkpoints[0]);
 }
 
 test "GLiNER2.5 multilingual Decide classification floor capture Metal resident parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity(pipeline.multilingual_classification_floor_checkpoints[1]);
 }
 
 test "GLiNER2.5 multilingual v1 general classification capture Metal resident parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity(pipeline.multilingual_general_classification_checkpoints[0]);
 }
 
 test "GLiNER2.5 multilingual Decide general classification capture Metal resident parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity(pipeline.multilingual_general_classification_checkpoints[1]);
 }
 
 test "GLiNER2.5 multilingual v1 general entity capture Metal resident parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity(pipeline.multilingual_general_entity_checkpoints[0]);
 }
 
 test "GLiNER2.5 multilingual Decide general entity capture Metal resident parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity(pipeline.multilingual_general_entity_checkpoints[1]);
 }
 
 test "GLiNER2.5 multilingual v1 clean short entity capture Metal resident parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity(pipeline.multilingual_clean_entity_short_checkpoints[0]);
 }
 
 test "GLiNER2.5 multilingual Decide clean short entity capture Metal resident parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity(pipeline.multilingual_clean_entity_short_checkpoints[1]);
 }
 
 test "GLiNER2.5 multilingual v1 source-word floor capture Metal resident parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity(pipeline.multilingual_source_word_floor_checkpoints[0]);
 }
 
 test "GLiNER2.5 multilingual Decide source-word floor capture Metal resident parity" {
+    try built_architectures.skipUnless(.gliner);
     try parity(pipeline.multilingual_source_word_floor_checkpoints[1]);
 }
 
 test "GLiNER2.5 multilingual Decide public wire capture Metal resident parity" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     const checkpoint = pipeline.multilingual_family_checkpoints[1];
@@ -661,20 +677,24 @@ test "GLiNER2.5 multilingual Decide public wire capture Metal resident parity" {
 
 // Each capture keeps its own artifact, token, logit and decoded-output pins.
 test "GLiNER2.5 multilingual frozen CUDA family profiles" {
+    try built_architectures.skipUnless(.gliner);
     try cudaFamilyProfiles(false);
 }
 
 // The same captures through a plan over the backend (the planned boundary
 // entries, regions hidden).
 test "GLiNER2.5 multilingual frozen CUDA family profiles on plans" {
+    try built_architectures.skipUnless(.gliner);
     try cudaFamilyProfiles(true);
 }
 
 test "GLiNER2.5 multilingual v1 exact family capture Metal resident parity on plans" {
+    try built_architectures.skipUnless(.gliner);
     try deviceParity(pipeline.multilingual_family_checkpoints[0], .metal, true);
 }
 
 test "GLiNER2.5 multilingual Decide exact family capture Metal resident parity on plans" {
+    try built_architectures.skipUnless(.gliner);
     try deviceParity(pipeline.multilingual_family_checkpoints[1], .metal, true);
 }
 
@@ -689,3 +709,5 @@ fn cudaFamilyProfiles(comptime planned: bool) !void {
         try deviceParity(pipeline.multilingual_source_word_floor_checkpoints[i], .cuda, planned);
     }
 }
+
+const built_architectures = @import("../../architectures/built.zig");

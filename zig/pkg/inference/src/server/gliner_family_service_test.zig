@@ -577,6 +577,8 @@ fn sampleDecisionHttp(a: Allocator, node: *Node, directory: []const u8, backend:
 
 fn familyExtractionServiceParity(comptime backend: BackendType) !void {
     try requireAvailable(backend);
+    const exact: ?shared.ExactF32Cuda = if (backend == .cuda) try shared.ExactF32Cuda.enter() else null;
+    defer if (exact) |guard| guard.exit();
     const a = std.testing.allocator;
     var perf_config = try performanceConfig(a);
     defer if (perf_config) |*config| config.deinit();
@@ -702,14 +704,17 @@ fn familyExtractionServiceParity(comptime backend: BackendType) !void {
 }
 
 test "GLiNER2.5 multilingual family pinned native extraction direct and HTTP service parity" {
+    try built_architectures.skipUnless(.gliner);
     try familyExtractionServiceParity(.native);
 }
 
 test "GLiNER2.5 multilingual family pinned Metal extraction direct and HTTP service parity" {
+    try built_architectures.skipUnless(.gliner);
     try familyExtractionServiceParity(.metal);
 }
 
 test "GLiNER2.5 multilingual family pinned CUDA extraction direct and HTTP service parity" {
+    try built_architectures.skipUnless(.gliner);
     try familyExtractionServiceParity(.cuda);
 }
 
@@ -849,13 +854,18 @@ fn familyDecisionServiceParity(comptime backend: BackendType) !void {
 }
 
 test "GLiNER2.5 multilingual Decide pinned native direct and HTTP distributions" {
+    try built_architectures.skipUnless(.gliner);
     try familyDecisionServiceParity(.native);
 }
 
 test "GLiNER2.5 multilingual Decide pinned Metal direct and HTTP distributions" {
+    try built_architectures.skipUnless(.gliner);
     try familyDecisionServiceParity(.metal);
 }
 
 test "GLiNER2.5 multilingual Decide pinned CUDA direct and HTTP distributions" {
+    try built_architectures.skipUnless(.gliner);
     try familyDecisionServiceParity(.cuda);
 }
+
+const built_architectures = @import("../architectures/built.zig");

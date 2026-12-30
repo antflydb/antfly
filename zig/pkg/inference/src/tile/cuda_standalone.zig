@@ -170,6 +170,9 @@ pub const transducer_step_entries = .{
     .joint_f16 = "antfly_transducer_joint_input_f16w",
     .advance_f16 = "antfly_transducer_greedy_advance_f16t",
     .head_f16 = "antfly_transducer_joint_head_f16w",
+    .biased = "antfly_transducer_biased_advance_f32",
+    .biased_f16 = "antfly_transducer_biased_advance_f16t",
+    .checkpoint = "antfly_transducer_checkpoint_rows_f32",
 };
 pub const transducer_step = nativeProfile("transducer_step", "transducer_step.ptx", "transducer_step.cu", 75, transducer_step_entries, &.{ "--fmad=false", "-std=c++17" }).withThreads(256);
 pub const pooled_selection_entries = .{
@@ -352,6 +355,8 @@ pub const routed_block_scaled_matvec_entries = .{
     .nvfp4_routes64_cols64_band16 = "antfly_routed_e2m1_e4m3_routes64_cols64_band16_bf16_sm120",
     .mxfp8_routes64_cols48_compact8_swiglu = "antfly_routed_e4m3_e8m0_routes64_cols48_compact8_swiglu_bf16_sm120",
     .nvfp4_routes64_cols64_compact8_swiglu = "antfly_routed_e2m1_e4m3_routes64_cols64_compact8_swiglu_bf16_sm120",
+    .nvfp4_routes64_cols128_band16 = "antfly_routed_e2m1_e4m3_routes64_cols128_band16_bf16_sm120",
+    .nvfp4_routes64_cols128_compact8_swiglu = "antfly_routed_e2m1_e4m3_routes64_cols128_compact8_swiglu_bf16_sm120",
     .nvfp4_routes64_cols32 = "antfly_routed_e2m1_e4m3_routes64_cols32_k64_bf16_sm120",
     .mxfp8_routes64_cols32 = "antfly_routed_e4m3_e8m0_routes64_cols32_k32_bf16_sm120",
 };
@@ -410,12 +415,12 @@ pub const block_decoder_bf16_entries = .{
     .argmax_merge = "antfly_argmax_merge_tiles_f32",
 };
 pub const bf16_rows_projection_entries = .{
-    .f32_split8 = "antfly_bf16_rows_projection_f32_split8",
-    .f32_split8_tiles4 = "antfly_bf16_rows_projection_f32_split8_tiles4",
     .f32_split32 = "antfly_bf16_rows_projection_f32_split32",
-    .bf16_split8 = "antfly_bf16_rows_projection_bf16_split8",
-    .bf16_split8_tiles4 = "antfly_bf16_rows_projection_bf16_split8_tiles4",
     .bf16_split32 = "antfly_bf16_rows_projection_bf16_split32",
+    .f32_split32_rows16 = "antfly_bf16_rows_projection_f32_split32_rows16",
+    .f32_split32_rows24 = "antfly_bf16_rows_projection_f32_split32_rows24",
+    .bf16_split32_rows16 = "antfly_bf16_rows_projection_bf16_split32_rows16",
+    .bf16_split32_rows24 = "antfly_bf16_rows_projection_bf16_split32_rows24",
 };
 pub const bf16_rows_projection = nativeProfile("bf16_rows_projection", "bf16_rows_projection.ptx", "bf16_rows_projection.cu", 80, bf16_rows_projection_entries, &.{ "--fmad=false", "-std=c++17" });
 pub const block_decoder_bf16 = nativeProfile("block_decoder_bf16", "block_decoder_bf16.ptx", "block_decoder_bf16.cu", 80, block_decoder_bf16_entries, &.{ "--fmad=false", "-std=c++17" });
@@ -681,11 +686,12 @@ pub const relative_score_softmax = nativeProfile("relative_score_softmax_f32", "
 pub const quant_plane_f16_entries = .{ .q4_k = "antfly_q4_k_plane_f16", .q6_k = "antfly_q6_k_plane_f16" };
 pub const quant_plane_f16 = nativeProfile("quant_plane_f16", "quant_plane_f16.ptx", "quant_plane_f16.cu", 80, quant_plane_f16_entries, &.{ "--fmad=false", "-std=c++17" });
 
-pub const grouped_bf16_matmul_entries = .{ .bf16 = "antfly_bf16_grouped_mm", .bf16_staged = "antfly_bf16_grouped_mm_staged", .gated = "antfly_bf16_grouped_gated_mm", .weighted = "antfly_bf16_grouped_weighted_mm", .route_sum = "antfly_bf16_route_sum" };
-/// Route selection and the final-logit softcap over logits rounded to BF16
-/// values (`lib/tile` `route_select.renderCudaBf16LogitsSelect`,
+pub const grouped_bf16_matmul_entries = .{ .bf16 = "antfly_bf16_grouped_mm", .bf16_staged = "antfly_bf16_grouped_mm_staged", .gated = "antfly_bf16_grouped_gated_mm", .weighted = "antfly_bf16_grouped_weighted_mm", .route_sum = "antfly_bf16_route_sum", .bf16_paired = "antfly_bf16_grouped_mm_paired" };
+/// The final-logit softcap over logits rounded to BF16 values (`lib/tile`
 /// `logit_softcap`): the BF16 runtimes' published logits, read in place.
-pub const bf16_logit_heads_entries = .{ .route_select = "antfly_route_select_softmax_bf16_logits", .softcap = "antfly_softcap_bf16_logits_f32" };
+/// (BF16-valued router logits are a selector of the shared `route_select`
+/// family.)
+pub const bf16_logit_heads_entries = .{ .softcap = "antfly_softcap_bf16_logits_f32" };
 pub const bf16_logit_heads = nativeProfile("bf16_logit_heads", "bf16_logit_heads.ptx", "bf16_logit_heads.cu", 80, bf16_logit_heads_entries, &.{ "--fmad=false", "-std=c++17" });
 
 pub const grouped_bf16_matmul = nativeProfile("grouped_bf16_matmul", "grouped_bf16_matmul.ptx", "grouped_bf16_matmul.cu", 80, grouped_bf16_matmul_entries, &.{ "--fmad=false", "-std=c++17" });
@@ -708,6 +714,8 @@ pub const dense_q4_0_i8_projection_entries = .{
     .m80n32 = "antfly_dense_q4_0_i8_projection_m80n32",
     .gated_pair_m16 = "antfly_gated_pair_q4_0_i8_row_tiles_m16",
     .gated_pair_m64 = "antfly_gated_pair_q4_0_i8_row_tiles_m64",
+    .routed_records = "antfly_routed_q8_1_records",
+    .routed_m32n128 = "antfly_routed_q4_0_q8_1_records_m32n128",
 };
 pub const dense_q4_0_i8_projection = nativeProfile("dense_q4_0_i8_projection", "dense_q4_0_i8_projection.ptx", "dense_q4_0_i8_projection.cu", 80, dense_q4_0_i8_projection_entries, &.{ "--fmad=false", "-std=c++17" });
 
@@ -715,7 +723,6 @@ pub const dense_q4_0_i8_projection = nativeProfile("dense_q4_0_i8_projection", "
 // the Memorilla runner. The attention and adapter schedules are independent.
 pub const memorilla_entries = .{
     .tiled = "memorilla_gqa_prefill_tiled_f32",
-    .flash = "memorilla_gqa_prefill_flash_bf16",
     .lora = "memorilla_lora_up_add_f32",
 };
 pub const memorilla = nativeProfile("memorilla", "memorilla_tiled_prefill.ptx", "memorilla_tiled_prefill.cu", 121, memorilla_entries, &.{"-std=c++17"});

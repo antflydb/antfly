@@ -18,6 +18,20 @@
 const std = @import("std");
 const transport = @import("../../common/http/std_http_executor.zig");
 
+/// The long-lived executor belongs to the replica host. Its bounded pool
+/// leases a connection per concurrent RPC and discards interrupted leases.
+/// A new connection still resolves the address and authenticates the peer.
+/// The caller owns retry and replay decisions.
+pub fn initPeerExecutor(executor: *transport.StdHttpExecutor, alloc: std.mem.Allocator, frame_limit: ?usize) !void {
+    try executor.initInPlaceFallible(alloc, try peerHttpExecutorConfig(.{
+        .resolve_before_connect = true,
+        .keep_alive = true,
+        .reuse_resolved_connections = true,
+        .concurrent_resolved_pool = true,
+        .max_response_bytes = frame_limit orelse (transport.StdHttpExecutorConfig{}).max_response_bytes,
+    }));
+}
+
 /// Translate a resolved peer policy to the lane-bound client used by
 /// distributed reads, routed maintenance and admitted SQL forwarding.
 /// Request limits belong to the caller. Never copy retries or timeouts

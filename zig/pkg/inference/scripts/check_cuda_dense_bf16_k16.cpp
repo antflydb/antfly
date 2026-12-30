@@ -88,7 +88,7 @@ int main(int argc, char **argv) {
     check(cuModuleLoad(&packaged, argv[1]));
     check(cuModuleLoad(&tiles, argv[2]));
     const CUfunction frozen_packed = entry(packaged, "antfly_linear_q4_0_f32_tc_hmma_bf16"),
-                     frozen_raw = entry(packaged, "antfly_linear_gemma4_q4_0_bf16_raw"),
+                     frozen_raw = entry(packaged, "antfly_linear_q4_0_raw_bf16_m64n32"),
                      to_bf16 = entry(packaged, "antfly_f32_to_bf16"),
                      q4_short = entry(tiles, "antfly_dense_q4_0_bf16_projection_k16_m16n32"),
                      q4_tall = entry(tiles, "antfly_dense_q4_0_bf16_projection_k16_m48n32");

@@ -16,7 +16,7 @@
 // Pillow's RGB8 bicubic resize materializes quantized horizontal pixels.
 // The CPU supplies its exact integer coefficient plan; both passes retain
 // the signed 64-bit accumulation and rounding before clipping to RGB8.
-extern "C" __global__ void antfly_embedding_gemma2_pillow_horizontal_rgb8(
+extern "C" __global__ void antfly_bicubic_resize_horizontal_rgb8(
     unsigned char* out, const unsigned char* input,
     const unsigned long long* starts, const unsigned long long* offsets,
     const int* weights, unsigned int source_height, unsigned int target_width,
@@ -41,7 +41,7 @@ extern "C" __global__ void antfly_embedding_gemma2_pillow_horizontal_rgb8(
 // Write scaled, patch-major F32 pixels directly, avoiding the CPU CHW
 // normalization, scaling, and patch-packing passes. The explicit rounding
 // matches 2 * (RGB8 * float32(1/255) - 0.5) before the BF16 projection.
-extern "C" __global__ void antfly_embedding_gemma2_pillow_vertical_patches_f32(
+extern "C" __global__ void antfly_bicubic_resize_vertical_patches_f32(
     float* out, const unsigned char* horizontal,
     const unsigned long long* starts, const unsigned long long* offsets,
     const int* weights, unsigned int target_width, unsigned int target_height,
@@ -84,7 +84,7 @@ extern "C" __global__ void antfly_embedding_gemma2_pillow_vertical_patches_f32(
 
 // Historical export retains its precombined scale and fused dot schedule.
 #include "local_relative_attention_program.cuh"
-extern "C" __global__ void antfly_gemma4_audio_local_attention_f32(
+extern "C" __global__ void antfly_local_relative_attention_combined_f32(
     float* out, const float* q, const float* k, const float* v,
     const float* rel, const float* q_scales, const float* valid,
     unsigned int rows, unsigned int hidden, unsigned int heads,
@@ -102,7 +102,7 @@ extern "C" __global__ void antfly_local_relative_attention_independent_f32(
     antfly_local_relative_attention_program<AntflyLocalRelativeArithmetic::IndependentF32>(out,q,k,v,rel,q_scales,valid,rows,hidden,heads,head_dim,chunk,context_left,context,k_scale,logit_cap,invalid_value,flags,query_scale);
 }
 
-extern "C" __global__ void antfly_embedding_gemma2_lookup_bf16(
+extern "C" __global__ void antfly_embedding_lookup_scaled_bf16(
     __nv_bfloat16* out, const __nv_bfloat16* table, const long long* ids,
     unsigned int rows, unsigned int vocab, unsigned int hidden, float scale) {
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -115,7 +115,7 @@ extern "C" __global__ void antfly_embedding_gemma2_lookup_bf16(
         : __float2bfloat16_rn(0.0f);
 }
 
-extern "C" __global__ void antfly_embedding_gemma2_rms_norm_bf16(
+extern "C" __global__ void antfly_rms_norm_row256_bf16(
     __nv_bfloat16* out, const __nv_bfloat16* input, const __nv_bfloat16* weight,
     unsigned int rows, unsigned int width, float eps) {
     unsigned int row = blockIdx.x;
@@ -130,7 +130,7 @@ extern "C" __global__ void antfly_embedding_gemma2_rms_norm_bf16(
 }
 
 // Historical training export: preserve its vector fold and division policy.
-extern "C" __global__ void antfly_embedding_gemma2_training_rms_norm_bf16(
+extern "C" __global__ void antfly_rms_norm_vector_fold_training_bf16(
     __nv_bfloat16* out, const __nv_bfloat16* input, const __nv_bfloat16* weight,
     unsigned int rows, unsigned int width, float eps) {
     __shared__ float shared[512],inv[16];
@@ -168,42 +168,7 @@ extern "C" __global__ void antfly_rms_contiguous_source_bf16_values_f32(
         [&](size_t i,float value){out[i]=__bfloat162float(__float2bfloat16_rn(value));});
 }
 
-// Input-only RMSNorm VJP for a frozen base model. Adapter training never
-// produces a gradient for the immutable norm weight. The norm math remains
-// F32, while cotangents cross the BF16 output/input cast nodes exactly as in
-// the pinned autocast graph.
-extern "C" __global__ void antfly_embedding_gemma2_rms_norm_input_vjp_f32(
-    float* dx, const float* dy, const __nv_bfloat16* input,
-    const __nv_bfloat16* weight, unsigned int rows, unsigned int width,
-    float eps) {
-    unsigned int row = blockIdx.x;
-    if (row >= rows) return;
-    float square_sum = 0.0f, dot_sum = 0.0f;
-    size_t base = (size_t)row * width;
-    for (unsigned int i = threadIdx.x; i < width; i += blockDim.x) {
-        float x = __bfloat162float(input[base + i]);
-        float w = weight ? __bfloat162float(weight[i]) : 1.0f;
-        square_sum += x * x;
-        float y = __bfloat162float(__float2bfloat16_rn(dy[base + i]));
-        dot_sum += y * w * x;
-    }
-    __shared__ float square_warps[8], dot_warps[8], inv, correction;
-    float statistics[] = {square_sum, dot_sum};
-    float* const planes[] = {square_warps, dot_warps};
-    antfly_warp_block_statistics<false>(statistics, planes, [&](const float* totals) {
-        inv = rsqrtf(totals[0] / (float)width + eps);
-        correction = totals[1] * inv * inv / (float)width;
-    });
-    __syncthreads();
-    for (unsigned int i = threadIdx.x; i < width; i += blockDim.x) {
-        float x = __bfloat162float(input[base + i]);
-        float w = weight ? __bfloat162float(weight[i]) : 1.0f;
-        float y = __bfloat162float(__float2bfloat16_rn(dy[base + i]));
-        dx[base + i] = __bfloat162float(__float2bfloat16_rn(inv * (y * w - x * correction)));
-    }
-}
-
-extern "C" __global__ void antfly_embedding_gemma2_training_rms_norm_input_vjp_f32(
+extern "C" __global__ void antfly_rms_norm_input_vjp_training_f32(
     float* dx, const float* dy, const __nv_bfloat16* input,
     const __nv_bfloat16* weight, unsigned int rows, unsigned int width, float eps) {
     unsigned int row=blockIdx.x*blockDim.y+threadIdx.y;
@@ -326,10 +291,8 @@ extern "C" __global__ void Kernel( \
     ANTFLY_ROPE(Training, true, dq, dk, dq_rotated, dk_rotated); \
 }
 
-ANTFLY_ROPE_FORWARD(antfly_embedding_gemma2_rope_bf16, false)
-ANTFLY_ROPE_VJP(antfly_embedding_gemma2_rope_vjp_f32, false)
-ANTFLY_ROPE_FORWARD(antfly_embedding_gemma2_training_rope_bf16, true)
-ANTFLY_ROPE_VJP(antfly_embedding_gemma2_training_rope_vjp_f32, true)
+ANTFLY_ROPE_FORWARD(antfly_rope_training_bf16, true)
+ANTFLY_ROPE_VJP(antfly_rope_vjp_training_f32, true)
 
 #undef ANTFLY_ROPE_FORWARD
 #undef ANTFLY_ROPE_VJP
@@ -342,7 +305,7 @@ ANTFLY_ROPE_VJP(antfly_embedding_gemma2_training_rope_vjp_f32, true)
 // softmax entirely in registers, so no SxS tensor or block-wide barrier is
 // created. Each lane owns up to 16 values (head_dim <= 512).
 // local_radius==0 denotes full bidirectional attention.
-extern "C" __global__ void antfly_embedding_gemma2_attention_bf16(
+extern "C" __global__ void antfly_attention_warp_online_bf16(
     __nv_bfloat16* out, const __nv_bfloat16* q, const __nv_bfloat16* k,
     const __nv_bfloat16* v, const long long* mask, unsigned int batch,
     unsigned int seq, unsigned int q_heads, unsigned int kv_heads,
@@ -416,7 +379,7 @@ extern "C" __global__ void antfly_embedding_gemma2_attention_bf16(
 // Each deployment entry below selects its own register/occupancy policy.
 #include "online_attention_bf16.cuh"
 
-extern "C" __global__ __launch_bounds__(128, 2) void antfly_embedding_gemma2_attention_local_flash_bf16(
+extern "C" __global__ __launch_bounds__(128, 2) void antfly_local_flash_attention_bf16(
     __nv_bfloat16* out, const __nv_bfloat16* q, const __nv_bfloat16* k,
     const __nv_bfloat16* v, const long long* mask, unsigned batch,
     unsigned seq, unsigned source_seq, unsigned q_heads, unsigned kv_heads, unsigned dim,
@@ -455,7 +418,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void antfly_attention_efficient_
 }
 
 #else
-extern "C" __global__ void antfly_embedding_gemma2_attention_local_flash_bf16(
+extern "C" __global__ void antfly_local_flash_attention_bf16(
     __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*,
     const long long*, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, float*, float*, unsigned, const unsigned*) {}
 extern "C" __global__ void antfly_attention_efficient_bf16_hd256(
@@ -498,7 +461,7 @@ extern "C" __global__ void antfly_attention_split_merge_bf16(
 }
 
 
-extern "C" __global__ void antfly_embedding_gemma2_attention_softmax_bf16(
+extern "C" __global__ void antfly_attention_masked_softmax_bf16(
     __nv_bfloat16* probs, const float* scores, const long long* mask,
     unsigned int sequence, unsigned int query_base, unsigned int rows,
     unsigned int batch_index, unsigned int tile_capacity) {
@@ -507,7 +470,7 @@ extern "C" __global__ void antfly_embedding_gemma2_attention_softmax_bf16(
 }
 
 // tile-codegen:begin statistics.score_bf16_warp256 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void antfly_embedding_gemma2_attention_normalized_softmax_bf16(
+extern "C" __global__ void antfly_attention_normalized_softmax_bf16(
     __nv_bfloat16* probs, const float* scores, const long long* mask,
     unsigned int sequence, unsigned int query_base, unsigned int rows,
     unsigned int batch_index, unsigned int tile_capacity) {
@@ -529,7 +492,7 @@ extern "C" __global__ void antfly_score_softmax_prefix_bf16_warp256(
 }
 // tile-codegen:end statistics.score_bf16_warp256 family
 
-extern "C" __global__ void antfly_embedding_gemma2_matmul_bf16(
+extern "C" __global__ void antfly_matmul_rows_bf16(
     __nv_bfloat16* out, const __nv_bfloat16* input, const __nv_bfloat16* weight,
     unsigned int rows, unsigned int in_dim, unsigned int out_dim) {
     unsigned int row = blockIdx.x;
@@ -550,14 +513,14 @@ __device__ __forceinline__ __nv_bfloat16 antfly_bf16_gelu_product(const __nv_bfl
     return __float2bfloat16_rn(g * __bfloat162float(*right));
 }
 // Historical export; both model adapter calls bind this one native product.
-extern "C" __global__ void antfly_embedding_gemma2_gelu_mul_bf16(
+extern "C" __global__ void antfly_gelu_product_bf16(
     __nv_bfloat16* out, const __nv_bfloat16* gate, const __nv_bfloat16* right,
     unsigned int count) {
     unsigned int i=blockIdx.x*blockDim.x+threadIdx.x; if(i>=count)return;
     out[i]=antfly_bf16_gelu_product(gate+i,right+i);
 }
 
-extern "C" __global__ void antfly_embedding_gemma2_gelu_mul_vjp_f32(
+extern "C" __global__ void antfly_gelu_product_vjp_f32(
     float* dgate, float* dup, const float* dy, const __nv_bfloat16* gate,
     const __nv_bfloat16* up, unsigned int count) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -580,7 +543,7 @@ extern "C" __global__ void antfly_embedding_gemma2_gelu_mul_vjp_f32(
     dup[i] = __bfloat162float(__float2bfloat16_rn(y * rounded_gelu));
 }
 
-extern "C" __global__ void antfly_embedding_gemma2_residual_vjp_f32(
+extern "C" __global__ void antfly_scaled_residual_vjp_f32(
     float* dresidual, float* dbranch, const float* dout,
     const __nv_bfloat16* ple, unsigned int count, float branch_scale,
     float ple_scale) {
@@ -592,69 +555,11 @@ extern "C" __global__ void antfly_embedding_gemma2_residual_vjp_f32(
     dbranch[i] = __bfloat162float(__float2bfloat16_rn(y * p * branch_scale));
 }
 
-// Asymmetric in-batch contrastive objective. `valid[q,c]` is prepared from
-// candidate ids, known-positive ids and duplicate ids by the bounded host
-// dataset driver; the designated target must remain valid.  Probabilities and
-// gradients are FP32 and deterministic (no atomic accumulation).
-extern "C" __global__ void antfly_embedding_gemma2_contrastive_prob_f32(
-    float* probabilities, float* losses, const float* queries,
-    const float* candidates, const unsigned char* valid,
-    const unsigned int* targets, unsigned int query_count,
-    unsigned int candidate_count, unsigned int width, float inverse_temperature,
-    float objective_weight) {
-    unsigned int q = blockIdx.x;
-    if (q >= query_count) return;
-    extern __shared__ float scratch[];
-    const float positive_infinity = __int_as_float(0x7f800000);
-    float local_max = -positive_infinity;
-    for (unsigned int c = threadIdx.x; c < candidate_count; c += blockDim.x) {
-        float score = -positive_infinity;
-        if (!valid || valid[(size_t)q * candidate_count + c]) {
-            score = 0.0f;
-            for (unsigned int d = 0; d < width; ++d)
-                score += queries[(size_t)q * width + d] * candidates[(size_t)c * width + d];
-            score *= inverse_temperature;
-        }
-        probabilities[(size_t)q * candidate_count + c] = score;
-        local_max = fmaxf(local_max, score);
-    }
-    float maxima[] = {local_max}; float* const maxima_planes[] = {scratch};
-    antfly_warp_block_statistics<true>(maxima, maxima_planes, [&](const float* totals) { scratch[0] = totals[0]; }, -positive_infinity);
-    __syncthreads();
-    float row_max = scratch[0], local_sum = 0.0f;
-    // Complete all maximum reads before the next block-statistics invocation
-    // lets warp leaders overwrite this same shared scratch with sum partials.
-    __syncthreads();
-    for (unsigned int c = threadIdx.x; c < candidate_count; c += blockDim.x) {
-        float score = probabilities[(size_t)q * candidate_count + c];
-        float value = isfinite(score) ? expf(score - row_max) : 0.0f;
-        probabilities[(size_t)q * candidate_count + c] = value;
-        local_sum += value;
-    }
-    float sums[] = {local_sum}; float* const sums_planes[] = {scratch};
-    antfly_warp_block_statistics<false>(sums, sums_planes, [&](const float* totals) { scratch[0] = totals[0]; });
-    __syncthreads();
-    float total = scratch[0];
-    for (unsigned int c = threadIdx.x; c < candidate_count; c += blockDim.x)
-        probabilities[(size_t)q * candidate_count + c] = total > 0.0f
-            ? probabilities[(size_t)q * candidate_count + c] / total : 0.0f;
-    // A target may belong to any warp; finish normalization before lane0
-    // reads that other thread's probability for the scalar loss.
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        unsigned int target = targets[q];
-        bool target_valid = target < candidate_count &&
-            (!valid || valid[(size_t)q * candidate_count + target]);
-        float probability = target_valid ? probabilities[(size_t)q * candidate_count + target] : 0.0f;
-        losses[q] = probability > 0.0f ? -logf(probability) * objective_weight : positive_infinity;
-    }
-}
-
 // Eager cross_entropy uses exp(log_softmax), then scales its coefficient
 // matrix before the two GEMM backward edges. Explicit FP32 operations retain
 // those tensor boundaries; fusing raw_logits / temperature with row_max can
 // otherwise move BF16 encoder cotangents across a rounding midpoint.
-extern "C" __global__ void antfly_embedding_gemma2_training_contrastive_ce_f32(
+extern "C" __global__ void antfly_contrastive_cross_entropy_training_f32(
     float* coefficients, float* losses, const float* raw_logits,
     const unsigned char* valid, const unsigned int* targets,
     unsigned int query_count, unsigned int candidate_count,
@@ -720,37 +625,6 @@ extern "C" __global__ void antfly_embedding_gemma2_training_contrastive_ce_f32(
     }
 }
 
-extern "C" __global__ void antfly_embedding_gemma2_contrastive_query_vjp_f32(
-    float* dqueries, const float* probabilities, const float* candidates,
-    const unsigned int* targets, unsigned int query_count,
-    unsigned int candidate_count, unsigned int width, float gradient_scale) {
-    unsigned int d = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned int q = blockIdx.y;
-    if (q >= query_count || d >= width) return;
-    float sum = 0.0f;
-    unsigned int target = targets[q];
-    for (unsigned int c = 0; c < candidate_count; ++c) {
-        float coefficient = probabilities[(size_t)q * candidate_count + c] - (c == target ? 1.0f : 0.0f);
-        sum += coefficient * candidates[(size_t)c * width + d];
-    }
-    dqueries[(size_t)q * width + d] = sum * gradient_scale;
-}
-
-extern "C" __global__ void antfly_embedding_gemma2_contrastive_candidate_vjp_f32(
-    float* dcandidates, const float* probabilities, const float* queries,
-    const unsigned int* targets, unsigned int query_count,
-    unsigned int candidate_count, unsigned int width, float gradient_scale) {
-    unsigned int d = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned int c = blockIdx.y;
-    if (c >= candidate_count || d >= width) return;
-    float sum = 0.0f;
-    for (unsigned int q = 0; q < query_count; ++q) {
-        float coefficient = probabilities[(size_t)q * candidate_count + c] - (c == targets[q] ? 1.0f : 0.0f);
-        sum += coefficient * queries[(size_t)q * width + d];
-    }
-    dcandidates[(size_t)c * width + d] = sum * gradient_scale;
-}
-
 // The warp schedule owns short training rows. A 1024-thread block publishes
 // the same operation for wide source rows, reducing 32 ordered warp totals.
 template<bool Maximum>
@@ -767,7 +641,7 @@ __device__ __forceinline__ float antfly_score_row_reduce(float value, float* par
     return *total;
 }
 
-extern "C" __global__ void antfly_embedding_gemma2_training_softmax_f32(
+extern "C" __global__ void antfly_attention_softmax_training_f32(
     float* probabilities, const float* scores, const long long* mask,
     unsigned int batch, unsigned int sequence, unsigned int heads,
     unsigned int local_radius) {
@@ -832,7 +706,7 @@ extern "C" __global__ void antfly_prefix_softmax_bf16_block1024(
     }
 }
 
-extern "C" __global__ void antfly_embedding_gemma2_training_softmax_vjp_f32(
+extern "C" __global__ void antfly_attention_softmax_vjp_training_f32(
     float* dscores, const float* dprobabilities, const float* probabilities,
     unsigned int batch, unsigned int sequence, unsigned int heads) {
     unsigned int query = blockIdx.x, head = blockIdx.y, b = blockIdx.z;
@@ -854,18 +728,18 @@ extern "C" __global__ void antfly_embedding_gemma2_training_softmax_vjp_f32(
     }
 }
 
-extern "C" __global__ void antfly_embedding_gemma2_scale_bf16(
+extern "C" __global__ void antfly_scale_bf16(
     __nv_bfloat16* out, const __nv_bfloat16* input, unsigned int count, float scale) {
     unsigned int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<count)out[i]=__float2bfloat16_rn(__bfloat162float(input[i])*scale);
 }
 
-extern "C" __global__ void antfly_embedding_gemma2_bf16_to_f32(
+extern "C" __global__ void antfly_widen_bf16_count_f32(
     float* out, const __nv_bfloat16* input, unsigned int count) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) out[i] = __bfloat162float(input[i]);
 }
 
-extern "C" __global__ void antfly_embedding_gemma2_f32_to_bf16(
+extern "C" __global__ void antfly_narrow_f32_count_bf16(
     __nv_bfloat16* out, const float* input, unsigned int count) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) out[i] = __float2bfloat16_rn(input[i]);
@@ -886,29 +760,8 @@ __device__ __forceinline__ size_t antfly_bhsd_to_bshd_index(
     const unsigned source_head = Repeat ? head * source_heads / target_heads : head;
     return (((size_t)b * sequence + position) * source_heads + source_head) * dim + d;
 }
-template<typename Out, typename In> struct AntflyLayoutCast;
-template<typename T> struct AntflyLayoutCast<T,T> {
-    __device__ __forceinline__ static T apply(T x) { return x; }
-};
-template<> struct AntflyLayoutCast<float,__nv_bfloat16> {
-    __device__ __forceinline__ static float apply(__nv_bfloat16 x) { return __bfloat162float(x); }
-};
-template<> struct AntflyLayoutCast<__nv_bfloat16,float> {
-    __device__ __forceinline__ static __nv_bfloat16 apply(float x) { return __float2bfloat16_rn(x); }
-};
-template<typename Out, typename In, bool Scatter>
-__device__ __forceinline__ void antfly_reorder_heads(
-    Out* out, const In* input, unsigned batch, unsigned sequence, unsigned heads, unsigned dim) {
-    const size_t count = (size_t)batch * sequence * heads * dim;
-    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= count) return;
-    const size_t mapped = antfly_bhsd_to_bshd_index<false>(i, sequence, heads, heads, dim);
-    if (Scatter) out[mapped] = AntflyLayoutCast<Out,In>::apply(input[i]);
-    else out[i] = AntflyLayoutCast<Out,In>::apply(input[mapped]);
-}
-
 // Repeat KV heads while packing; cotangents cross the BF16 cast before GEMM.
-extern "C" __global__ void antfly_embedding_gemma2_training_pack_bhsd_bf16(
+extern "C" __global__ void antfly_pack_bhsd_repeat_kv_training_bf16(
     __nv_bfloat16* out, const void* input, unsigned int batch,
     unsigned int sequence, unsigned int source_heads, unsigned int target_heads,
     unsigned int dim, unsigned int input_f32) {
@@ -920,7 +773,7 @@ extern "C" __global__ void antfly_embedding_gemma2_training_pack_bhsd_bf16(
 }
 
 // Collapse repeat_kv in FP32 and cross its BF16 backward boundary once.
-extern "C" __global__ void antfly_embedding_gemma2_training_unpack_bhsd_bf16(
+extern "C" __global__ void antfly_unpack_bhsd_repeat_kv_training_bf16(
     void* out, const __nv_bfloat16* input, unsigned int batch,
     unsigned int sequence, unsigned int source_heads, unsigned int target_heads,
     unsigned int dim, unsigned int output_f32) {
@@ -941,32 +794,6 @@ extern "C" __global__ void antfly_embedding_gemma2_training_unpack_bhsd_bf16(
     if (output_f32) ((float*)out)[i] = __bfloat162float(rounded);
     else ((__nv_bfloat16*)out)[i] = rounded;
 }
-
-// tile-codegen:begin quant_cuda.bshd family (do not edit; run: zig build tile-kernel-codegen -- --write)
-extern "C" __global__ void antfly_embedding_gemma2_pack_bshd_bf16_f32(
-    float* out, const __nv_bfloat16* input, unsigned int batch,
-    unsigned int sequence, unsigned int heads, unsigned int dim) {
-    antfly_reorder_heads<float,__nv_bfloat16,false>(out, input, batch, sequence, heads, dim);
-}
-
-extern "C" __global__ void antfly_embedding_gemma2_pack_bshd_f32(
-    float* out, const float* input, unsigned int batch,
-    unsigned int sequence, unsigned int heads, unsigned int dim) {
-    antfly_reorder_heads<float,float,false>(out, input, batch, sequence, heads, dim);
-}
-
-extern "C" __global__ void antfly_embedding_gemma2_unpack_bhsd_f32(
-    float* out, const float* input, unsigned int batch,
-    unsigned int sequence, unsigned int heads, unsigned int dim) {
-    antfly_reorder_heads<float,float,true>(out, input, batch, sequence, heads, dim);
-}
-
-extern "C" __global__ void antfly_embedding_gemma2_unpack_bhsd_f32_bf16(
-    __nv_bfloat16* out, const float* input, unsigned int batch,
-    unsigned int sequence, unsigned int heads, unsigned int dim) {
-    antfly_reorder_heads<__nv_bfloat16,float,true>(out, input, batch, sequence, heads, dim);
-}
-// tile-codegen:end quant_cuda.bshd family
 
 // Retain the mean and normalization division boundaries used by the training
 // graph. Frozen inference continues to use its separately qualified kernel.
@@ -1018,7 +845,7 @@ __device__ __forceinline__ float antfly_masked_mean_norm_four_lane_bf16(
     return sqrtf(antfly_four_lane_reduce(values, lanes));
 }
 
-extern "C" __global__ void antfly_embedding_gemma2_training_mean_l2_f32(
+extern "C" __global__ void antfly_masked_mean_l2_training_f32(
     float* out, const __nv_bfloat16* projected, const long long* mask,
     unsigned int batch, unsigned int seq, unsigned int width) {
     unsigned int b = blockIdx.x;
@@ -1033,7 +860,7 @@ extern "C" __global__ void antfly_embedding_gemma2_training_mean_l2_f32(
     }
 }
 
-extern "C" __global__ void antfly_embedding_gemma2_mean_l2_vjp_f32(
+extern "C" __global__ void antfly_masked_mean_l2_vjp_f32(
     float* dprojected, const float* dembedding, const __nv_bfloat16* projected,
     const long long* mask, unsigned int batch, unsigned int seq, unsigned int width) {
     unsigned int b = blockIdx.x;
@@ -1073,13 +900,13 @@ extern "C" __global__ void antfly_embedding_gemma2_mean_l2_vjp_f32(
     }
 }
 
-extern "C" __global__ void antfly_embedding_gemma2_scale_device_bf16(
+extern "C" __global__ void antfly_scale_device_bf16(
     __nv_bfloat16* out, const __nv_bfloat16* input, const __nv_bfloat16* scale, unsigned int count) {
     unsigned int i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i<count)out[i]=__float2bfloat16_rn(__bfloat162float(input[i])*__bfloat162float(scale[0]));
 }
 
-extern "C" __global__ void antfly_embedding_gemma2_scale_device_f32_bf16(
+extern "C" __global__ void antfly_scale_device_f32_bf16(
     float* out, const float* input, const __nv_bfloat16* scale, unsigned int count) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
@@ -1088,13 +915,13 @@ extern "C" __global__ void antfly_embedding_gemma2_scale_device_f32_bf16(
     }
 }
 
-extern "C" __global__ void antfly_embedding_gemma2_accumulate_f32(
+extern "C" __global__ void antfly_accumulate_rows_f32(
     float* destination, const float* source, unsigned int count) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) destination[i] += source[i];
 }
 
-extern "C" __global__ void antfly_embedding_gemma2_accumulate_bf16_boundary_f32(
+extern "C" __global__ void antfly_accumulate_bf16_boundary_f32(
     float* destination, const float* source, unsigned int count) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
@@ -1104,7 +931,7 @@ extern "C" __global__ void antfly_embedding_gemma2_accumulate_bf16_boundary_f32(
     }
 }
 
-extern "C" __global__ void antfly_embedding_gemma2_residual_bf16(
+extern "C" __global__ void antfly_scaled_residual_bf16(
     __nv_bfloat16* out, const __nv_bfloat16* residual, const __nv_bfloat16* branch,
     const __nv_bfloat16* ple, unsigned int count, float branch_scale, float ple_scale) {
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1114,7 +941,7 @@ extern "C" __global__ void antfly_embedding_gemma2_residual_bf16(
     out[i] = __float2bfloat16_rn(x);
 }
 
-extern "C" __global__ void antfly_embedding_gemma2_mean_l2_f32(
+extern "C" __global__ void antfly_masked_mean_l2_f32(
     float* out, const __nv_bfloat16* projected, const long long* mask,
     unsigned int batch, unsigned int seq, unsigned int width) {
     unsigned int b = blockIdx.x;
@@ -1135,7 +962,7 @@ extern "C" __global__ void antfly_embedding_gemma2_mean_l2_f32(
         out[(size_t)b * width + d] *= inv_norm;
 }
 
-extern "C" __global__ void antfly_gemma4_audio_clamp_f32(
+extern "C" __global__ void antfly_clamp_ordered_f32(
     float* out, const float* input, unsigned int count,
     float lower, float upper, unsigned int has_lower, unsigned int has_upper) {
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1148,7 +975,7 @@ extern "C" __global__ void antfly_gemma4_audio_clamp_f32(
     out[i] = value;
 }
 
-extern "C" __global__ void antfly_gemma4_audio_glu_rows_f32(
+extern "C" __global__ void antfly_glu_rows_f32(
     float* out, const float* input, unsigned int rows, unsigned int dim) {
     const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     const size_t count = (size_t)rows * dim;

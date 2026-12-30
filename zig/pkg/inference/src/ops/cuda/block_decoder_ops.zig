@@ -97,7 +97,7 @@ pub fn weightedRowsRmsOp(ctx: *anyopaque, request: *const ops.WeightedRowsRmsReq
     defer output.deinit();
     var out_ptr = output.buffer.ptr;
     var inputs: [4]u64 = undefined;
-    for (&inputs, request.planes) |*ptr, plane| ptr.* = bufferOf(plane).ptr;
+    for (&inputs, [_]CT{ request.plane0, request.plane1, request.plane2, request.plane3 }) |*ptr, plane| ptr.* = bufferOf(plane).ptr;
     var alpha = request.weights;
     var gamma = bufferOf(request.gamma).ptr;
     var columns = request.width;
@@ -161,7 +161,8 @@ pub fn blockGqaAttentionOp(ctx: *anyopaque, request: *const ops.BlockGqaAttentio
     try self.block_decoder.ensure(self);
     var output = try bf16Tensor(self, request.rows, @as(usize, request.q_heads) * 128);
     defer output.deinit();
-    var ptrs = [_]u64{ output.buffer.ptr, bufferOf(request.query).ptr, bufferOf(request.keys).ptr, bufferOf(request.values).ptr };
+    const kv_offset = @as(u64, request.first_key) * request.kv_heads * 128 * 2;
+    var ptrs = [_]u64{ output.buffer.ptr, bufferOf(request.query).ptr, bufferOf(request.keys).ptr + kv_offset, bufferOf(request.values).ptr + kv_offset };
     var nq = request.q_heads;
     var nk = request.kv_heads;
     var keys = request.key_count;
@@ -210,6 +211,18 @@ pub fn softcappedSumArgmaxOp(ctx: *anyopaque, request: *const ops.SoftcappedSumA
     try launch(self, .argmax_tiles, tiles, 1, 256, .{ &ptrs[0], &ptrs[1], &ptrs[2], &vocab, &cap });
     try launch(self, .argmax_merge, 1, 1, 256, .{ &ptrs[3], &ptrs[0], &tiles });
     return true;
+}
+
+pub fn copyRowsOp(ctx: *anyopaque, request: *const ops.CopyRowsRequest) anyerror!bool {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const cb = self.computeBackend();
+    return cb.copyElements(&.{
+        .dst = request.dst,
+        .dst_first = @as(usize, request.dst_row) * request.width,
+        .src = request.src,
+        .src_first = @as(usize, request.src_row) * request.width,
+        .count = @as(usize, request.rows) * request.width,
+    });
 }
 
 /// `bf16Linear` with a BF16 bias: BF16 outputs take it directly; F32

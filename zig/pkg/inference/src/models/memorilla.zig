@@ -579,9 +579,7 @@ const TinyBundle = struct {
     }
 };
 
-test "Memorilla Metal released-reader layout matches native soft rows" {
-    if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
-    if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
+test "Memorilla cached reader takes fresh masks and agrees with native soft rows on CPU and Metal" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var temp = std.testing.tmpDir(.{});
@@ -601,18 +599,20 @@ test "Memorilla Metal released-reader layout matches native soft rows" {
         bytes += weight.tensor.data.len;
     }
     const Compare = struct {
-        fn run(cb: *const @import("../ops/ops.zig").ComputeBackend, config: Config) ![]f32 {
+        fn run(cb: *const @import("../ops/ops.zig").ComputeBackend, config: Config, cache: ?*@import("../plan/root.zig").Cache, masked: bool) ![]f32 {
             const docs = try cb.fromFloat32Shape(&.{ 0, 1, 2, 3, 4, 5, 6, 7, 7, 6, 5, 4, 3, 2, 1, 0 }, &.{ 2, TinyBundle.dim });
             defer cb.free(docs);
             const question = try cb.fromFloat32Shape(&.{ 1, 0, 0, 1, 0, 1, 0, 1 }, &.{ 1, TinyBundle.dim });
             defer cb.free(question);
-            const output = try @import("../pipelines/memorilla.zig").forward(cb, a, config, .{
+            const pipeline = @import("../pipelines/memorilla.zig");
+            const input = pipeline.Input{
                 .documents = docs,
                 .question = question,
-                .padding_mask = &.{ false, false },
+                .padding_mask = &.{ false, masked },
                 .batch = 1,
                 .num_documents = 2,
-            }, null);
+            };
+            const output = if (cache) |plans| try pipeline.read(plans, cb, a, config, input) else try pipeline.forward(cb, a, config, input, null);
             defer cb.free(output);
             return cb.toFloat32(output, a);
         }
@@ -620,7 +620,20 @@ test "Memorilla Metal released-reader layout matches native soft rows" {
     const expected = blk: {
         var compute = @import("../ops/native_compute.zig").NativeCompute.init(a, &store, null);
         defer compute.deinit();
-        break :blk try Compare.run(&compute.computeBackend(), bundle.config);
+        const cb = compute.computeBackend();
+        var cache = @import("../plan/root.zig").Cache.init(a, .{});
+        defer cache.deinit();
+        for ([_]bool{ false, true }) |masked| {
+            const expected = try Compare.run(&cb, bundle.config, null, masked);
+            defer a.free(expected);
+            const actual = try Compare.run(&cb, bundle.config, &cache, masked);
+            defer a.free(actual);
+            for (expected, actual) |want, got| try std.testing.expectApproxEqAbs(want, got, 0.00001);
+        }
+        try std.testing.expectEqual(1, cache.stats.hits);
+        if (comptime !@import("build_options").enable_metal) return;
+        if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return;
+        break :blk try Compare.run(&cb, bundle.config, null, false);
     };
     defer a.free(expected);
     var resident = try @import("memorilla_metal.zig").Weights.init(a);
@@ -629,10 +642,15 @@ test "Memorilla Metal released-reader layout matches native soft rows" {
     try std.testing.expectEqual(@as(usize, 0), store.resident_weights.count());
     var cb = try resident.compute(io);
     defer cb.deinit();
-    const actual = try Compare.run(&cb, bundle.config);
-    defer a.free(actual);
-    try std.testing.expectEqual(expected.len, actual.len);
-    for (expected, actual) |want, got| try std.testing.expectApproxEqAbs(want, got, 0.0003);
+    var plans = @import("../plan/root.zig").Cache.init(a, .{});
+    defer plans.deinit();
+    for (0..2) |_| {
+        const actual = try Compare.run(&cb, bundle.config, &plans, false);
+        defer a.free(actual);
+        try std.testing.expectEqual(expected.len, actual.len);
+        for (expected, actual) |want, got| try std.testing.expectApproxEqAbs(want, got, 0.0003);
+    }
+    try std.testing.expectEqual(1, plans.stats.hits);
 }
 
 test "memorilla research bundle verifies its pinned files and reads the protocol" {

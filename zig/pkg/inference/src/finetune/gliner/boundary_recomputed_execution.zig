@@ -447,18 +447,21 @@ fn exerciseMerge(a: Allocator, tiny: *const Tiny) !void {
 }
 
 test "boundary recomputed execution merges canonical shared parameters and preserves zero None and independent lifetime" {
+    try built_architectures.skipUnless(.gliner);
     var tiny = try Tiny.init(std.testing.allocator);
     defer tiny.deinit();
     try exerciseMerge(std.testing.allocator, &tiny);
 }
 
 test "boundary recomputed execution numerical ownership unwinds every allocation failure" {
+    try built_architectures.skipUnless(.gliner);
     var tiny = try Tiny.init(std.testing.allocator);
     defer tiny.deinit();
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, exerciseMerge, .{&tiny});
 }
 
 test "boundary recomputed execution admission counts pending shared sums and native operand copies" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var tiny = try Tiny.init(a);
     defer tiny.deinit();
@@ -486,6 +489,7 @@ test "boundary recomputed execution admission counts pending shared sums and nat
 }
 
 test "boundary recomputed execution rejects duplicate unselected malformed shape and mismatched loss without consuming inputs" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const native = @import("../../ops/native_compute.zig");
     var tiny = try Tiny.init(a);
@@ -541,6 +545,7 @@ test "boundary recomputed execution rejects duplicate unselected malformed shape
 }
 
 test "boundary recomputed execution absent dEL permits head only and empty results while explicit zero stays present" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const native = @import("../../ops/native_compute.zig");
     var tiny = try Tiny.init(a);
@@ -567,6 +572,7 @@ test "boundary recomputed execution absent dEL permits head only and empty resul
 }
 
 test "boundary recomputed execution preserves both controls and retries after every cancellation boundary" {
+    try built_architectures.skipUnless(.gliner);
     const Gate = struct {
         remaining: usize,
         fn apply(raw: ?*anyopaque) anyerror!void {
@@ -614,3 +620,5 @@ test "boundary recomputed execution preserves both controls and retries after ev
     defer retry.deinit(&cb);
     try std.testing.expectEqual(@as(usize, 3), retry.parameter_ids.len);
 }
+
+const built_architectures = @import("../../architectures/built.zig");

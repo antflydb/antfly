@@ -774,6 +774,7 @@ fn exerciseCompactDebertaRows(allocator: std.mem.Allocator) !void {
 }
 
 test "metal_compute: compact DeBERTa rows validate indices and unwind allocation or cancellation" {
+    try built_architectures.skipUnless(.deberta);
     if (!build_options.enable_metal) return error.SkipZigTest;
     const a = std.testing.allocator;
     try @import("antfly_platform").allocator.checkAllAllocationFailures(a, exerciseCompactDebertaRows, .{});
@@ -797,6 +798,7 @@ test "metal_compute: compact DeBERTa rows validate indices and unwind allocation
 }
 
 test "metal_compute: disentangled relative attention forward matches native at multi-simdgroup threadgroup width" {
+    try built_architectures.skipUnless(.deberta);
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../../../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
 
@@ -804,6 +806,7 @@ test "metal_compute: disentangled relative attention forward matches native at m
 }
 
 test "metal_compute: legacy threadgroup disentangled relative attention matches native at multi-simdgroup threadgroup width" {
+    try built_architectures.skipUnless(.deberta);
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../../../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
 
@@ -820,3 +823,5 @@ test "metal_compute: legacy threadgroup disentangled relative attention matches 
 
     try expectStableDebertaForward(std.testing.allocator);
 }
+
+const built_architectures = @import("../../../architectures/built.zig");

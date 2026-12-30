@@ -141,7 +141,7 @@ jobs:
       - name: Check shared descriptor accounting without libc
         if: runner.os == 'Linux'
         working-directory: zig
-        run: zig build storage-fd-admission-link-test -Dtarget=x86_64-linux-none -Dlink-libc=false -Doptimize=debug
+        run: zig build storage-fd-admission-link-test -Dtarget=x86_64-linux-none -Dlink-libc=false -Doptimize=debug -Dstrip=true -j1
       - name: Negative guard and transport receipt tests
         run: |
           python3 -m unittest discover -s zig/tools -p 'test_check_image_owner*.py'
@@ -233,8 +233,8 @@ jobs:
           mkdir -p .benchmark-results/owner-qualification
           uname -a > .benchmark-results/owner-qualification/host.txt
           zig version > .benchmark-results/owner-qualification/zig.txt
-      # Behavioral checks omit debug information; the production archive job
-      # below retains symbols for ownership and trace diagnostics.
+      # Share stripped objects with the S3 exercise. Its run step always
+      # executes and checks the live fixture's completion marker.
       - name: Source/native image, retained PDF, and lake equivalence
         working-directory: zig
         run: |
@@ -356,7 +356,7 @@ jobs:
       matrix:
         profile: ${{ fromJSON((github.event_name == 'schedule' || inputs.cache_matrices) && '["archive","sessions","capture","publication"]' || '["archive"]') }}
     name: ${{ matrix.profile == 'archive' && 'Production archive ownership' || format('Read session cache / {0}', matrix.profile) }} / native Linux x86_64
-    # The unstripped shared-lake API determines the serial archive budget.
+    # The shared-lake API determines the serial archive budget.
     runs-on: arc-antfly-heavy
     permissions:
       contents: read
@@ -414,7 +414,7 @@ jobs:
           sparse-checkout-cone-mode: false
       - name: Prepare verified Zig source dependencies
         uses: ./.ci-dependency-policy/.github/actions/prepare-zig-dependencies
-      - name: Build and guard actual unstripped production archives
+      - name: Build and audit production archives without debug information
         if: matrix.profile == 'archive'
         working-directory: zig
         run: |
@@ -422,7 +422,7 @@ jobs:
           test "$(uname -s):$(uname -m)" = Linux:x86_64
           mkdir -p ../.benchmark-results/production-owners
           uname -a > ../.benchmark-results/production-owners/host.txt
-          python3 tools/run_bounded_zig_build.py -- build antfly runtime-archives capi capi-smoke opaque-read-session-test -Dshared-image-operations=true -Dshared-lake-execution=true -Doptimize=debug -Dstrip=false -Dcpu=baseline -Dmetal=false -Dcuda=false -Dsystem-blas=false --summary all -j1 2>&1 | tee ../.benchmark-results/production-owners/build.log
+          python3 tools/run_bounded_zig_build.py -- build antfly runtime-archives capi capi-smoke opaque-read-session-test -Dshared-image-operations=true -Dshared-lake-execution=true -Doptimize=debug -Dstrip=true -Dcpu=baseline -Dmetal=false -Dcuda=false -Dsystem-blas=false --summary all -j1 2>&1 | tee ../.benchmark-results/production-owners/build.log
           python3 tools/check_owner_archive_symbols.py --report ../.benchmark-results/production-owners/symbols.json
       - name: Production lake owner/client/contract cache matrix
         if: matrix.profile == 'archive' && (github.event_name == 'schedule' || inputs.cache_matrices)
@@ -435,13 +435,12 @@ jobs:
         working-directory: zig
         run: |
           set -euo pipefail
-          flags=()
           case "$OWNER_PROFILE" in
             sessions) report=read-session-cache ;;
             capture) report=statement-capture-cache ;;
-            publication) report=publication-lease-cache; flags+=(--strip) ;;
+            publication) report=publication-lease-cache ;;
           esac
-          python3 tools/check_read_session_owner_cache.py --profile "$OWNER_PROFILE" "${flags[@]}" --report "../.benchmark-results/production-owners/$report.json"
+          python3 tools/check_read_session_owner_cache.py --profile "$OWNER_PROFILE" --strip --report "../.benchmark-results/production-owners/$report.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

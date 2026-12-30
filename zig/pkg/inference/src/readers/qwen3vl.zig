@@ -28,6 +28,7 @@ pub fn resolvePrompt(prompt: ?[]const u8) []const u8 {
 }
 
 test "Qwen3-VL read prompt defaults to OCR and preserves document modes" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expectEqualStrings(DefaultPrompt, resolvePrompt(null));
     try std.testing.expectEqualStrings(DefaultPrompt, resolvePrompt(""));
     try std.testing.expectEqualStrings(DefaultPrompt, resolvePrompt(" \n\t\r"));
@@ -36,3 +37,5 @@ test "Qwen3-VL read prompt defaults to OCR and preserves document modes" {
     try std.testing.expectEqualStrings("Extract the invoice number only.", resolvePrompt("Extract the invoice number only."));
     try std.testing.expectEqualStrings(" \nTranscribe this page.\t ", resolvePrompt(" \nTranscribe this page.\t "));
 }
+
+const built_architectures = @import("../architectures/built.zig");

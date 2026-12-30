@@ -1216,6 +1216,168 @@ __device__ __forceinline__ void project_nvfp4_expert_tile(
         }
     }
 }
+
+// A 128-column expert tile over a group's `Routes` routed rows. Each warp
+// owns two adjacent 16-column tiles and half of the routes, so one staged
+// activation fragment feeds two products and one staged weight fragment
+// feeds every route panel. Every output keeps the 64-column tile's MMA
+// shape and K order, so its value is bit-identical to that tile's; only
+// the number of blocks that reread each expert's weights and each route's
+// activation changes. (128-route groups over the same tile were slower on
+// the GB10: more padded routes per expert.)
+constexpr unsigned wide_tile_columns = 128;
+constexpr unsigned wide_tile_column_tiles = wide_tile_columns / output_tile;
+
+template<unsigned Routes>
+struct Nvfp4WideExpertTile {
+    uint4 weights[wide_tile_column_tiles][32];
+    uint4 activation[Routes][2];
+    uint32_t weight_scale[wide_tile_column_tiles][16];
+    uint32_t activation_scale[Routes];
+};
+
+template<unsigned Routes>
+union Nvfp4WideExpertShared {
+    Nvfp4WideExpertTile<Routes> stages[2];
+    __nv_bfloat16 published[Routes][wide_tile_columns];
+};
+
+template<unsigned RouteRepeat, unsigned Routes>
+__device__ void prefetch_nvfp4_wide_expert_tile(
+    Nvfp4WideExpertTile<Routes>& stage, const ExpertRouteGroup<Routes>& group,
+    const uint8_t* act, const uint32_t* as, const uint4* w, const uint32_t* ws,
+    unsigned tiles, unsigned t
+) {
+    constexpr unsigned threads = 256;
+    const unsigned tid = threadIdx.x;
+    {
+        const unsigned col = tid / 32;
+        const unsigned lane = tid % 32;
+        const size_t index = size_t(col) * tiles + t;
+        prefetch_fragment16(&stage.weights[col][lane], w + index * 32 + lane, true);
+        if (lane < 16) stage.weight_scale[col][lane] = ws[index * 16 + lane];
+    }
+    #pragma unroll
+    for (unsigned i = tid; i < Routes * 2; i += threads) {
+        const unsigned slot = i / 2;
+        const unsigned row = group.rows[slot];
+        const bool valid = row != UINT32_MAX;
+        const size_t index = valid ? size_t(row / RouteRepeat) * tiles + t : 0;
+        prefetch_fragment16(&stage.activation[slot][i % 2], reinterpret_cast<const uint4*>(act) + index * 2 + i % 2, valid);
+        if ((i & 1) == 0) stage.activation_scale[slot] = valid ? as[index] : 0;
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+}
+
+template<bool SwiGlu, unsigned GroupBand, unsigned Routes>
+__device__ __forceinline__ void project_nvfp4_wide_expert_tile(
+    __nv_bfloat16* output, const uint8_t* act, const uint32_t* as,
+    const uint8_t* weights, const uint32_t* ws, const ExpertRouteGroup<Routes>* groups,
+    const float* scale, uint32_t k, uint32_t n, uint32_t experts, const uint32_t* count,
+    const float* route_weights = nullptr, float gate_cap = 0.0f, float up_cap = 0.0f
+) {
+    constexpr unsigned warps = 8;
+    constexpr unsigned panel_rows = Routes / 2;
+    constexpr unsigned panels = panel_rows / routes_per_group;
+    constexpr unsigned warp_tiles = wide_tile_column_tiles / 4;
+    const unsigned tid = threadIdx.x;
+    const unsigned warp = tid / warp_size;
+    const unsigned lane = tid % warp_size;
+    const unsigned quad = lane / 4;
+    const unsigned side = lane % 4;
+    const unsigned first = warp / 4 * panel_rows;
+    const unsigned first_tile = warp % 4 * warp_tiles;
+    const unsigned linear = (blockIdx.y % GroupBand) * gridDim.x + blockIdx.x;
+    const unsigned group_index = (blockIdx.y / GroupBand) * GroupBand + linear % GroupBand;
+    const unsigned column_tile = linear / GroupBand;
+    if (group_index >= *count) return;
+    const auto& group = groups[group_index];
+    const unsigned expert = group.expert;
+    __shared__ __align__(16) Nvfp4WideExpertShared<Routes> shared;
+    float sums[warp_tiles][panels][4] = {};
+    if (expert < experts) {
+        const unsigned tiles = k / 64;
+        const size_t base = (size_t(expert) * (n / 16) + column_tile * wide_tile_column_tiles) * tiles;
+        const uint4* w = reinterpret_cast<const uint4*>(weights) + base * warp_size;
+        const uint32_t* s = ws + base * output_tile;
+        prefetch_nvfp4_wide_expert_tile<SwiGlu ? 8 : 1, Routes>(shared.stages[0], group, act, as, w, s, tiles, 0);
+        unsigned buffer = 0;
+        for (unsigned t = 0; t < tiles; ++t) {
+            if (t + 1 < tiles) {
+                prefetch_nvfp4_wide_expert_tile<SwiGlu ? 8 : 1, Routes>(shared.stages[buffer ^ 1], group, act, as, w, s, tiles, t + 1);
+                asm volatile("cp.async.wait_group 1;" ::: "memory");
+            } else {
+                asm volatile("cp.async.wait_group 0;" ::: "memory");
+            }
+            __syncthreads();
+            const auto& stage = shared.stages[buffer];
+            const unsigned scale_row = quad + (side == 1 ? 8 : 0);
+            uint4 packed[warp_tiles];
+            uint32_t sw[warp_tiles];
+            #pragma unroll
+            for (unsigned c = 0; c < warp_tiles; ++c) {
+                packed[c] = stage.weights[first_tile + c][lane];
+                sw[c] = side < 2 ? stage.weight_scale[first_tile + c][scale_row] : 0;
+            }
+            #pragma unroll
+            for (unsigned i = 0; i < panels; ++i) {
+                const unsigned slot = first + i * routes_per_group + quad;
+                const uint32_t* a = reinterpret_cast<const uint32_t*>(stage.activation[slot]);
+                const uint32_t sa = stage.activation_scale[slot];
+                #pragma unroll
+                for (unsigned c = 0; c < warp_tiles; ++c)
+                    block_dot_nvfp4(sums[c][i], packed[c], a, side, sw[c], sa);
+            }
+            __syncthreads();
+            buffer ^= 1;
+        }
+    }
+    // The last iteration's barrier retired every stage read, so the
+    // published tile can reuse their storage.
+    #pragma unroll
+    for (unsigned c = 0; c < warp_tiles; ++c) {
+        #pragma unroll
+        for (unsigned i = 0; i < panels; ++i) {
+            const unsigned slot = first + i * routes_per_group + 2 * side;
+            #pragma unroll
+            for (unsigned j = 0; j < 2; ++j) {
+                const unsigned row = group.rows[slot + j];
+                if (row == UINT32_MAX) continue;
+                const float outer = expert < experts ? scale[row] : 1.0f;
+                const unsigned column = (first_tile + c) * output_tile + quad;
+                shared.published[slot + j][column] = __float2bfloat16_rn(sums[c][i][j] * outer);
+                shared.published[slot + j][column + 8] = __float2bfloat16_rn(sums[c][i][j + 2] * outer);
+            }
+        }
+    }
+    __syncthreads();
+    if constexpr (SwiGlu) {
+        constexpr unsigned half = wide_tile_columns / 2;
+        for (unsigned i = tid * 4; i < Routes * half; i += warps * warp_size * 4) {
+            const unsigned slot = i / half;
+            const unsigned column = i % half;
+            const unsigned row = group.rows[slot];
+            if (row == UINT32_MAX) continue;
+            const float routing = route_weights[row];
+            __align__(8) __nv_bfloat16 values[4];
+            #pragma unroll
+            for (unsigned j = 0; j < 4; ++j) {
+                const unsigned pair = (column + j) * 2;
+                values[j] = antfly_routed_swiglu::weighted(shared.published[slot][pair], shared.published[slot][pair + 1],
+                                                          routing, gate_cap, up_cap);
+            }
+            auto* dst = reinterpret_cast<uint2*>(output + size_t(row) * (n / 2) + column_tile * half + column);
+            *dst = *reinterpret_cast<const uint2*>(values);
+        }
+    } else {
+        for (unsigned i = tid * 8; i < Routes * wide_tile_columns; i += warps * warp_size * 8) {
+            const unsigned row = group.rows[i / wide_tile_columns];
+            if (row == UINT32_MAX) continue;
+            auto* dst = reinterpret_cast<uint4*>(output + size_t(row) * n + column_tile * wide_tile_columns + i % wide_tile_columns);
+            *dst = *reinterpret_cast<const uint4*>(&shared.published[i / wide_tile_columns][i % wide_tile_columns]);
+        }
+    }
+}
 } // namespace antfly_routed_block_scaled_matvec_sm120
 
 extern "C" __global__ __launch_bounds__(256)
@@ -1289,6 +1451,26 @@ extern "C" __global__ void antfly_routed_e2m1_e4m3_pair_m16n8k64_bf16_sm120(
     const bool second = blockIdx.z != 0;
     project<true, true>(second ? out1 : out0, act, as, second ? w1 : w0, second ? ws1 : ws0,
                         ids, second ? scale1 : scale0, k, n, experts, repeat, global);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void antfly_routed_e2m1_e4m3_routes64_cols128_band16_bf16_sm120(
+    __nv_bfloat16* output, const uint8_t* act, const uint32_t* as,
+    const uint8_t* weights, const uint32_t* ws, const LargeRouteGroup* groups,
+    const float* scale, uint32_t k, uint32_t n, uint32_t experts, const uint32_t* count
+) {
+    project_nvfp4_wide_expert_tile<false, 16, routes_per_large_group>(output, act, as, weights, ws, groups, scale, k, n, experts, count);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void antfly_routed_e2m1_e4m3_routes64_cols128_compact8_swiglu_bf16_sm120(
+    __nv_bfloat16* output, const uint8_t* act, const uint32_t* as,
+    const uint8_t* weights, const uint32_t* ws, const LargeRouteGroup* groups,
+    const float* scale, uint32_t k, uint32_t n, uint32_t experts, const uint32_t* count,
+    const float* route_weights, float gate_cap, float up_cap
+) {
+    project_nvfp4_wide_expert_tile<true, 8, routes_per_large_group>(output, act, as, weights, ws, groups, scale, k, n, experts, count,
+                                                                   route_weights, gate_cap, up_cap);
 }
 
 // A calibrated scale is specific to the selected expert and projection.

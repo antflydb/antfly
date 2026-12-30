@@ -184,6 +184,8 @@ pub const DistributedEntitySink = struct {
 
     fn publishBatch(self: *DistributedEntitySink, allocator: std.mem.Allocator, entries: []const db_mod.EntityUpsert, owned_source: ?EntitySink.PromotionSource) !void {
         if (entries.len == 0) return;
+        const cancellation: db_mod.types.CancellationToken = if (owned_source) |source| source.cancellation else .none;
+        try cancellation.check();
         if (!self.atomic_batch_required) {
             if (owned_source != null) return error.EntityPromotionAtomicCommitUnavailable;
             for (entries) |e| {
@@ -234,7 +236,7 @@ pub const DistributedEntitySink = struct {
             const target_id = try promotionDocumentIdentityAlloc(a, new_physical, e.key);
             const move = try moves.getOrPut(a, target_id);
             if (!move.found_existing) {
-                var current = try reads.lookup(a, new_physical, e.key, .{ .include_primary_digest = true }, .read_index);
+                var current = try reads.lookup(a, new_physical, e.key, .{ .include_primary_digest = true, .cancellation = cancellation }, .read_index);
                 defer if (current) |*row| row.deinit(a);
                 move.value_ptr.* = .{
                     .physical = new_physical,
@@ -250,7 +252,7 @@ pub const DistributedEntitySink = struct {
                 continue;
             }
             try seen_old.put(a, old_id, target_id);
-            var old = try reads.lookup(a, old_physical, e.key, .{ .include_primary_digest = true }, .read_index);
+            var old = try reads.lookup(a, old_physical, e.key, .{ .include_primary_digest = true, .cancellation = cancellation }, .read_index);
             defer if (old) |*row| row.deinit(a);
             if (old) |row| {
                 var source = try parsePromotionDocument(a, row.json);
@@ -280,8 +282,8 @@ pub const DistributedEntitySink = struct {
             key: []const u8,
             row: ?table_reads.LookupResponse = null,
             failure: ?anyerror = null,
-            fn run(slot: *@This(), reads: table_reads.TableReadSource) void {
-                slot.row = reads.lookup(std.heap.smp_allocator, slot.physical, slot.key, .{ .include_primary_digest = true }, .read_index) catch |err| {
+            fn run(slot: *@This(), reads: table_reads.TableReadSource, cancel: db_mod.types.CancellationToken) void {
+                slot.row = reads.lookup(std.heap.smp_allocator, slot.physical, slot.key, .{ .include_primary_digest = true, .cancellation = cancel }, .read_index) catch |err| {
                     slot.failure = err;
                     return;
                 };
@@ -304,12 +306,13 @@ pub const DistributedEntitySink = struct {
         defer for (jobs.items) |*job| if (job.row) |*row| row.deinit(std.heap.smp_allocator);
         var start: usize = 0;
         while (start < jobs.items.len) {
+            try cancellation.check();
             const batch = jobs.items[start..@min(jobs.items.len, start + 16)];
             if (self.io) |io| {
                 var tasks: std.Io.Group = .init;
-                for (batch) |*job| tasks.async(io, Read.run, .{ job, self.reads.? });
+                for (batch) |*job| tasks.async(io, Read.run, .{ job, self.reads.?, cancellation });
                 tasks.await(io) catch return error.Canceled;
-            } else for (batch) |*job| Read.run(job, self.reads.?);
+            } else for (batch) |*job| Read.run(job, self.reads.?, cancellation);
             for (batch) |job| if (job.failure) |err| return err;
             start += batch.len;
         }
@@ -366,6 +369,7 @@ pub const DistributedEntitySink = struct {
         // document-level atomicity contract is unchanged.
         const outcome = if (owned_source) |authority| scoped: {
             const commit = self.owned_commit orelse return error.EntityPromotionAtomicCommitUnavailable;
+            try cancellation.check();
             break :scoped try commit.commit(commit.ptr, allocator, authority, reqs.items, self.sync_level);
         } else try self.writes.commitBatch(allocator, reqs.items, self.sync_level);
         if (outcome) |result| {
@@ -885,12 +889,18 @@ test "DistributedEntitySink deletes an old pinned copy while moving a key" {
         old_exists: bool = true,
         scalar_aliases: bool = false,
         invalid_aliases: bool = false,
+        retire_on_read: ?*std.atomic.Value(bool) = null,
 
         fn lookup(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, key: []const u8, opts: db_mod.types.LookupOptions, consistency: @import("../raft/read_gate.zig").ReadConsistency) anyerror!?table_reads.LookupResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try testing.expectEqualStrings("person/ada", key);
             try testing.expect(opts.include_primary_digest);
             try testing.expectEqual(@as(@TypeOf(consistency), .read_index), consistency);
+            if (self.retire_on_read) |paused| {
+                paused.store(true, .release);
+                try opts.cancellation.?.check();
+                return error.PromotionReadIgnoredRetirement;
+            }
             if (std.mem.eql(u8, table, "table:old")) {
                 self.old_reads += 1;
                 if (!self.old_exists) return null;
@@ -990,6 +1000,13 @@ test "DistributedEntitySink deletes an old pinned copy while moving a key" {
     defer invalid_fake.deinit();
     var invalid_sink = DistributedEntitySink{ .writes = invalid_fake.source(), .reads = invalid_reads.source(), .atomic_batch_required = true };
     try testing.expectError(error.InvalidEntityPromotionDocument, invalid_sink.entitySink().upsertBatch(alloc, move_entries));
+    try testing.expectEqual(@as(usize, 0), invalid_fake.commit_batch_calls);
+
+    var paused: std.atomic.Value(bool) = .init(false);
+    invalid_reads.retire_on_read = &paused;
+    const source: EntitySink.PromotionSource = .{ .key = "doc", .group = 7, .table = "docs", .work = @splat(1), .cancellation = .fromAtomic(&paused) };
+    try testing.expectError(error.Canceled, invalid_sink.publishBatch(alloc, move_entries, source));
+    try testing.expect(paused.load(.acquire));
     try testing.expectEqual(@as(usize, 0), invalid_fake.commit_batch_calls);
 }
 

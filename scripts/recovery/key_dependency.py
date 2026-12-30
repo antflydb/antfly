@@ -1014,6 +1014,7 @@ _RAFT_SNAPSHOT_FIELDS = frozenset(
 )
 _DIRECTORY_RECOVERY_FIELDS = frozenset(
     (
+        "managed_checkpoint_verification",
         "restore_spools",
         "quepaxa_generation",
         "quepaxa_history",

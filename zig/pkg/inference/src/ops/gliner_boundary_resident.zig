@@ -653,6 +653,7 @@ fn testPopulate(owner: *TestOwner, source: *const TestSource, ctx: *TestDevice.C
 }
 
 test "gliner boundary resident model owns exact weights derived slots and runtime generation" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const source = TestSource{};
     var ctx = TestDevice.Context{};
@@ -681,6 +682,7 @@ test "gliner boundary resident model owns exact weights derived slots and runtim
 }
 
 test "gliner boundary resident packs verified QKV rows into generation-owned storage" {
+    try built_architectures.skipUnless(.gliner);
     const Source = struct {
         const specs = [_]Spec{
             .{ .name = "encoder.encoder.layer.0.attention.self.query_proj.weight", .shape = &.{ 2, 2 }, .registration_order = 0 },
@@ -732,6 +734,7 @@ test "gliner boundary resident packs verified QKV rows into generation-owned sto
 }
 
 test "gliner boundary resident rejects partial wrong identity and nonfinite before allocation" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var source = TestSource{};
     var ctx = TestDevice.Context{};
@@ -756,6 +759,7 @@ test "gliner boundary resident rejects partial wrong identity and nonfinite befo
 }
 
 test "gliner boundary resident failed preparation frees prefix and retries without partial publication" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const source = TestSource{};
     var ctx = TestDevice.Context{ .fail_upload = 2 };
@@ -780,6 +784,7 @@ test "gliner boundary resident failed preparation frees prefix and retries witho
 }
 
 test "gliner boundary resident cancellation and external frame preserve empty owner" {
+    try built_architectures.skipUnless(.gliner);
     const Cancel = struct {
         fn checkControl(raw: ?*anyopaque) !void {
             const ctx: *const TestDevice.Context = @ptrCast(@alignCast(raw.?));
@@ -813,10 +818,12 @@ fn testAllocationFailures(a: std.mem.Allocator) !void {
 }
 
 test "gliner boundary resident allocation failures release every owned tensor and metadata" {
+    try built_architectures.skipUnless(.gliner);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, testAllocationFailures, .{});
 }
 
 test "gliner boundary resident model estimate includes constants and bounded upload staging" {
+    try built_architectures.skipUnless(.gliner);
     for ([_]model.Backbone{ .small, .base, .multi }) |backbone| {
         const result = try estimate(backbone);
         var exact: usize = 0;
@@ -832,3 +839,5 @@ test "gliner boundary resident model estimate includes constants and bounded upl
         try std.testing.expect(result.derived_preparation_device_bytes <= result.derived_bytes);
     }
 }
+
+const built_architectures = @import("../architectures/built.zig");

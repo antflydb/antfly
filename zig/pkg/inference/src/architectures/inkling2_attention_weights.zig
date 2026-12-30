@@ -137,6 +137,7 @@ pub fn quantizeQ8Blocks(bf16: []const u8, out: []u8) !void {
 }
 
 test "Inkling Q8 attention blocks take an F16 scale and clamp codes to 127" {
+    try built_architectures.skipUnless(.inkling2);
     var input: [64]u8 = undefined;
     // 127 * 0.5 / 127 makes the scale exactly 2^-1 / 127 in F16; 1.25 and
     // 0.75 multiples of half a step exercise both tie directions.
@@ -162,9 +163,12 @@ test "Inkling Q8 attention blocks take an F16 scale and clamp codes to 127" {
 }
 
 test "Inkling attention weights transpose BF16 without changing bits" {
+    try built_architectures.skipUnless(.inkling2);
     const input = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
     const got = try transposeRelative(std.testing.allocator, &input, 2, 3);
     defer std.testing.allocator.free(got);
     try std.testing.expectEqualSlices(u8, &.{ 1, 2, 7, 8, 3, 4, 9, 10, 5, 6, 11, 12 }, got);
     try std.testing.expectError(error.InvalidShape, transposeRelative(std.testing.allocator, &input, 3, 3));
 }
+
+const built_architectures = @import("built.zig");

@@ -70,8 +70,12 @@ __device__ Chunk chunk_range(const PagedRelativeAttentionParams& p, unsigned spl
     const unsigned prefix = position + 1;
     const unsigned local_first = antfly_relative_gqa_begin(prefix, p.window);
     const unsigned first = p.replay_position ? local_first : max(p.visible_start, local_first);
-    const unsigned splits = p.replay_position ? min(p.splits, (prefix - first - 1) / 128 + 1) : p.splits;
-    const unsigned tile = p.replay_position ? (prefix - first - 1) / splits + 1 : p.key_tile;
+    // A replay, or a launch with `key_tile` zero, splits each row's keys as
+    // that row's own one-row call does; otherwise every row shares the
+    // launch's tile.
+    const bool per_row = p.replay_position || p.key_tile == 0;
+    const unsigned splits = per_row ? min(p.splits, (prefix - first - 1) / 128 + 1) : p.splits;
+    const unsigned tile = per_row ? (prefix - first - 1) / splits + 1 : p.key_tile;
     const unsigned begin = split < splits ? first + split * tile : prefix;
     return {position, begin, min(prefix, begin + tile)};
 }
@@ -738,8 +742,8 @@ extern "C" __global__ void antfly_paged_relative_gqa_d128_bf16_parallel_chunks(
     const unsigned warp = threadIdx.x / 32;
     const unsigned split = blockIdx.x;
     const unsigned query_head = blockIdx.y;
-    const unsigned kv_head = query_head / (p.q_heads / p.kv_heads);
-    const Chunk chunk = chunk_range(p, split, 0);
+    const unsigned kv_head = (query_head % p.q_heads) / (p.q_heads / p.kv_heads);
+    const Chunk chunk = chunk_range(p, split, query_head / p.q_heads);
     const unsigned count = chunk.begin < chunk.end ? chunk.end - chunk.begin : 0;
     float* dst = p.partials + ((size_t)query_head * p.splits + split) * partial_width;
     float value[4] = {};

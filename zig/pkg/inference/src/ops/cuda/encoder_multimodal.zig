@@ -309,10 +309,7 @@ pub const Module = struct {
     training_rms_norm: driver.CUfunction,
     source_rms_norm: driver.CUfunction,
     source_rms_norm_values_f32: driver.CUfunction,
-    rms_norm_input_vjp: driver.CUfunction,
     training_rms_norm_input_vjp: driver.CUfunction,
-    rope: driver.CUfunction,
-    rope_vjp: driver.CUfunction,
     training_rope: driver.CUfunction,
     training_rope_vjp: driver.CUfunction,
     split_columns: driver.CUfunction,
@@ -343,10 +340,6 @@ pub const Module = struct {
     f32_to_bf16: driver.CUfunction,
     training_pack_bhsd_bf16: driver.CUfunction,
     training_unpack_bhsd_bf16: driver.CUfunction,
-    pack_bshd_bf16_f32: driver.CUfunction,
-    pack_bshd_f32: driver.CUfunction,
-    unpack_bhsd_f32: driver.CUfunction,
-    unpack_bhsd_f32_bf16: driver.CUfunction,
     scale: driver.CUfunction,
     scale_device: driver.CUfunction,
     scale_device_f32_bf16: driver.CUfunction,
@@ -354,9 +347,6 @@ pub const Module = struct {
     accumulate_bf16_boundary_f32: driver.CUfunction,
     residual: driver.CUfunction,
     residual_vjp: driver.CUfunction,
-    contrastive_prob: driver.CUfunction,
-    contrastive_query_vjp: driver.CUfunction,
-    contrastive_candidate_vjp: driver.CUfunction,
     training_contrastive_ce: driver.CUfunction,
     training_softmax: driver.CUfunction,
     training_softmax_vjp: driver.CUfunction,
@@ -376,79 +366,69 @@ pub const Module = struct {
         errdefer _ = ctx.driver.fns.cuModuleUnload(m);
         return .{
             .module = m,
-            .lookup = try function(ctx, m, "antfly_embedding_gemma2_lookup_bf16"),
-            .audio_attention = try function(ctx, m, "antfly_gemma4_audio_local_attention_f32"),
+            .lookup = try function(ctx, m, "antfly_embedding_lookup_scaled_bf16"),
+            .audio_attention = try function(ctx, m, "antfly_local_relative_attention_combined_f32"),
             .independent_local_attention = try function(ctx, m, "antfly_local_relative_attention_independent_f32"),
             .local_relative_source_pack = try function(ctx, m, "antfly_local_relative_source_pack_f32"),
             .local_relative_source_softmax = try function(ctx, m, "antfly_local_relative_source_softmax_f32"),
             .local_relative_source_publish = try function(ctx, m, "antfly_local_relative_source_publish_bf16_values_f32"),
-            .audio_clamp = try function(ctx, m, "antfly_gemma4_audio_clamp_f32"),
-            .audio_glu_rows = try function(ctx, m, "antfly_gemma4_audio_glu_rows_f32"),
+            .audio_clamp = try function(ctx, m, "antfly_clamp_ordered_f32"),
+            .audio_glu_rows = try function(ctx, m, "antfly_glu_rows_f32"),
             .audio_frontend = try function(ctx, m, "antfly_audio_frontend_f32"),
             .audio_logmel = try function(ctx, m, "antfly_audio_logmel_f32"),
             .audio_fft512 = try function(ctx, m, "antfly_audio_fft512_f32"),
             .audio_conv_tiled = try function(ctx, m, "antfly_audio_conv_tiled_f32"),
             .audio_conv_bf16 = try function(ctx, m, "antfly_audio_conv_bf16_wmma"),
             .audio_depthwise_conv = try function(ctx, m, "antfly_causal_depthwise_f32"),
-            .pillow_horizontal = try function(ctx, m, "antfly_embedding_gemma2_pillow_horizontal_rgb8"),
-            .pillow_vertical_patches = try function(ctx, m, "antfly_embedding_gemma2_pillow_vertical_patches_f32"),
-            .rms_norm = try function(ctx, m, "antfly_embedding_gemma2_rms_norm_bf16"),
-            .training_rms_norm = try function(ctx, m, "antfly_embedding_gemma2_training_rms_norm_bf16"),
+            .pillow_horizontal = try function(ctx, m, "antfly_bicubic_resize_horizontal_rgb8"),
+            .pillow_vertical_patches = try function(ctx, m, "antfly_bicubic_resize_vertical_patches_f32"),
+            .rms_norm = try function(ctx, m, "antfly_rms_norm_row256_bf16"),
+            .training_rms_norm = try function(ctx, m, "antfly_rms_norm_vector_fold_training_bf16"),
             .source_rms_norm = try function(ctx, m, "antfly_rms_contiguous_source_bf16"),
             .source_rms_norm_values_f32 = try function(ctx, m, "antfly_rms_contiguous_source_bf16_values_f32"),
-            .rms_norm_input_vjp = try function(ctx, m, "antfly_embedding_gemma2_rms_norm_input_vjp_f32"),
-            .training_rms_norm_input_vjp = try function(ctx, m, "antfly_embedding_gemma2_training_rms_norm_input_vjp_f32"),
-            .rope = try function(ctx, m, "antfly_embedding_gemma2_rope_bf16"),
-            .rope_vjp = try function(ctx, m, "antfly_embedding_gemma2_rope_vjp_f32"),
-            .training_rope = try function(ctx, m, "antfly_embedding_gemma2_training_rope_bf16"),
-            .training_rope_vjp = try function(ctx, m, "antfly_embedding_gemma2_training_rope_vjp_f32"),
-            .packed_heads = try function(ctx, m, "antfly_embedding_gemma2_packed_heads_bf16"),
-            .packed_gelu = try function(ctx, m, "antfly_embedding_gemma2_packed_gelu_bf16"),
-            .spatial_pool = try function(ctx, m, "antfly_embedding_gemma2_spatial_pool_f32"),
+            .training_rms_norm_input_vjp = try function(ctx, m, "antfly_rms_norm_input_vjp_training_f32"),
+            .training_rope = try function(ctx, m, "antfly_rope_training_bf16"),
+            .training_rope_vjp = try function(ctx, m, "antfly_rope_vjp_training_f32"),
+            .packed_heads = try function(ctx, m, "antfly_packed_qkv_head_rms_rope_bf16"),
+            .packed_gelu = try function(ctx, m, "antfly_packed_gelu_product_bf16"),
+            .spatial_pool = try function(ctx, m, "antfly_spatial_mean_pool_affine_f32"),
             .spatial_pool_gemm_phases = try function(ctx, m, "antfly_spatial_pool_gemm_f32_bf16_phases"),
-            .split_columns = try function(ctx, m, "antfly_embedding_gemma2_split_columns_bf16"),
-            .vision_rope_pack = try function(ctx, m, "antfly_embedding_gemma2_vision_rope_pack_bf16"),
+            .split_columns = try function(ctx, m, "antfly_split_packed_columns_bf16"),
+            .vision_rope_pack = try function(ctx, m, "antfly_rope_two_axis_scale_pack_bf16"),
             .source_vision_rope_pack = try function(ctx, m, "antfly_rotary_pair_i32_bf16_source"),
-            .audio_segment_conv = try function(ctx, m, "antfly_embedding_gemma2_audio_segment_conv_f32"),
-            .native_vision = try function(ctx, m, "antfly_embedding_gemma2_native_vision_bf16"),
+            .audio_segment_conv = try function(ctx, m, "antfly_segment_depthwise_conv_f32"),
+            .native_vision = try function(ctx, m, "antfly_bidirectional_attention_d64_online_bf16"),
             .source_native_vision = try function(ctx, m, "antfly_attention_bf16_bshd_native_masked_m32n16"),
-            .norm_residual = try function(ctx, m, "antfly_embedding_gemma2_norm_residual_bf16"),
-            .attention = try function(ctx, m, "antfly_embedding_gemma2_attention_bf16"),
-            .local_flash_attention = try function(ctx, m, "antfly_embedding_gemma2_attention_local_flash_bf16"),
+            .norm_residual = try function(ctx, m, "antfly_rms_norm_residual_row256_bf16"),
+            .attention = try function(ctx, m, "antfly_attention_warp_online_bf16"),
+            .local_flash_attention = try function(ctx, m, "antfly_local_flash_attention_bf16"),
             .efficient_attention_hd256 = try function(ctx, m, "antfly_attention_efficient_bf16_hd256"),
             .attention_split_merge = try function(ctx, m, "antfly_attention_split_merge_bf16"),
-            .attention_softmax = try function(ctx, m, "antfly_embedding_gemma2_attention_softmax_bf16"),
+            .attention_softmax = try function(ctx, m, "antfly_attention_masked_softmax_bf16"),
             .attention_softmax_narrow = try function(ctx, m, "antfly_score_softmax_rows_keys_legacy_bf16_warp256"),
             .source_attention_softmax = try function(ctx, m, "antfly_softmax_scores_bf16_prefix"),
             .source_attention_softmax_narrow = try function(ctx, m, "antfly_score_softmax_prefix_bf16_warp256"),
-            .attention_normalized_softmax = try function(ctx, m, "antfly_embedding_gemma2_attention_normalized_softmax_bf16"),
-            .matmul = try function(ctx, m, "antfly_embedding_gemma2_matmul_bf16"),
-            .gelu_product = try function(ctx, m, "antfly_embedding_gemma2_gelu_mul_bf16"),
-            .gelu_mul_vjp = try function(ctx, m, "antfly_embedding_gemma2_gelu_mul_vjp_f32"),
-            .bf16_to_f32 = try function(ctx, m, "antfly_embedding_gemma2_bf16_to_f32"),
-            .f32_to_bf16 = try function(ctx, m, "antfly_embedding_gemma2_f32_to_bf16"),
-            .training_pack_bhsd_bf16 = try function(ctx, m, "antfly_embedding_gemma2_training_pack_bhsd_bf16"),
-            .training_unpack_bhsd_bf16 = try function(ctx, m, "antfly_embedding_gemma2_training_unpack_bhsd_bf16"),
-            .pack_bshd_bf16_f32 = try function(ctx, m, "antfly_embedding_gemma2_pack_bshd_bf16_f32"),
-            .pack_bshd_f32 = try function(ctx, m, "antfly_embedding_gemma2_pack_bshd_f32"),
-            .unpack_bhsd_f32 = try function(ctx, m, "antfly_embedding_gemma2_unpack_bhsd_f32"),
-            .unpack_bhsd_f32_bf16 = try function(ctx, m, "antfly_embedding_gemma2_unpack_bhsd_f32_bf16"),
-            .scale = try function(ctx, m, "antfly_embedding_gemma2_scale_bf16"),
-            .scale_device = try function(ctx, m, "antfly_embedding_gemma2_scale_device_bf16"),
-            .scale_device_f32_bf16 = try function(ctx, m, "antfly_embedding_gemma2_scale_device_f32_bf16"),
-            .accumulate_f32 = try function(ctx, m, "antfly_embedding_gemma2_accumulate_f32"),
-            .accumulate_bf16_boundary_f32 = try function(ctx, m, "antfly_embedding_gemma2_accumulate_bf16_boundary_f32"),
-            .residual = try function(ctx, m, "antfly_embedding_gemma2_residual_bf16"),
-            .residual_vjp = try function(ctx, m, "antfly_embedding_gemma2_residual_vjp_f32"),
-            .contrastive_prob = try function(ctx, m, "antfly_embedding_gemma2_contrastive_prob_f32"),
-            .contrastive_query_vjp = try function(ctx, m, "antfly_embedding_gemma2_contrastive_query_vjp_f32"),
-            .contrastive_candidate_vjp = try function(ctx, m, "antfly_embedding_gemma2_contrastive_candidate_vjp_f32"),
-            .training_contrastive_ce = try function(ctx, m, "antfly_embedding_gemma2_training_contrastive_ce_f32"),
-            .training_softmax = try function(ctx, m, "antfly_embedding_gemma2_training_softmax_f32"),
-            .training_softmax_vjp = try function(ctx, m, "antfly_embedding_gemma2_training_softmax_vjp_f32"),
-            .mean_l2 = try function(ctx, m, "antfly_embedding_gemma2_mean_l2_f32"),
-            .training_mean_l2 = try function(ctx, m, "antfly_embedding_gemma2_training_mean_l2_f32"),
-            .mean_l2_vjp = try function(ctx, m, "antfly_embedding_gemma2_mean_l2_vjp_f32"),
+            .attention_normalized_softmax = try function(ctx, m, "antfly_attention_normalized_softmax_bf16"),
+            .matmul = try function(ctx, m, "antfly_matmul_rows_bf16"),
+            .gelu_product = try function(ctx, m, "antfly_gelu_product_bf16"),
+            .gelu_mul_vjp = try function(ctx, m, "antfly_gelu_product_vjp_f32"),
+            .bf16_to_f32 = try function(ctx, m, "antfly_widen_bf16_count_f32"),
+            .f32_to_bf16 = try function(ctx, m, "antfly_narrow_f32_count_bf16"),
+            .training_pack_bhsd_bf16 = try function(ctx, m, "antfly_pack_bhsd_repeat_kv_training_bf16"),
+            .training_unpack_bhsd_bf16 = try function(ctx, m, "antfly_unpack_bhsd_repeat_kv_training_bf16"),
+            .scale = try function(ctx, m, "antfly_scale_bf16"),
+            .scale_device = try function(ctx, m, "antfly_scale_device_bf16"),
+            .scale_device_f32_bf16 = try function(ctx, m, "antfly_scale_device_f32_bf16"),
+            .accumulate_f32 = try function(ctx, m, "antfly_accumulate_rows_f32"),
+            .accumulate_bf16_boundary_f32 = try function(ctx, m, "antfly_accumulate_bf16_boundary_f32"),
+            .residual = try function(ctx, m, "antfly_scaled_residual_bf16"),
+            .residual_vjp = try function(ctx, m, "antfly_scaled_residual_vjp_f32"),
+            .training_contrastive_ce = try function(ctx, m, "antfly_contrastive_cross_entropy_training_f32"),
+            .training_softmax = try function(ctx, m, "antfly_attention_softmax_training_f32"),
+            .training_softmax_vjp = try function(ctx, m, "antfly_attention_softmax_vjp_training_f32"),
+            .mean_l2 = try function(ctx, m, "antfly_masked_mean_l2_f32"),
+            .training_mean_l2 = try function(ctx, m, "antfly_masked_mean_l2_training_f32"),
+            .mean_l2_vjp = try function(ctx, m, "antfly_masked_mean_l2_vjp_f32"),
             .prefix_normalization = try @import("prefix_normalization.zig").Program.init(ctx, m),
         };
     }
@@ -1099,25 +1079,6 @@ pub const Module = struct {
         self.stats_.launches += 1;
     }
 
-    pub fn launchRmsNormInputVjp(self: *Module, ctx: *Context, dx: Buffer, dy: Buffer, input: Buffer, weight: ?Buffer, rows: u32, width: u32, eps: f32) !void {
-        if (rows == 0 or width == 0 or !std.math.isFinite(eps) or eps <= 0) return error.InvalidEmbeddingGemma2Shape;
-        const count = std.math.mul(usize, rows, width) catch return error.InvalidEmbeddingGemma2Shape;
-        try require(dx, try std.math.mul(usize, count, @sizeOf(f32)));
-        try require(dy, try std.math.mul(usize, count, @sizeOf(f32)));
-        try require(input, try std.math.mul(usize, count, @sizeOf(u16)));
-        if (weight) |wbuf| try require(wbuf, try std.math.mul(usize, width, @sizeOf(u16)));
-        var dxp = dx.ptr;
-        var dyp = dy.ptr;
-        var xp = input.ptr;
-        var wp = if (weight) |wbuf| wbuf.ptr else 0;
-        var r = rows;
-        var w = width;
-        var e = eps;
-        var args = [_]?*anyopaque{ @ptrCast(&dxp), @ptrCast(&dyp), @ptrCast(&xp), @ptrCast(&wp), @ptrCast(&r), @ptrCast(&w), @ptrCast(&e) };
-        try launch(ctx, self.rms_norm_input_vjp, &args, .{ rows, 1, 1 }, .{ 256, 1, 1 });
-        self.stats_.launches += 1;
-    }
-
     pub fn launchTrainingRmsNormInputVjp(self: *Module, ctx: *Context, dx: Buffer, dy: Buffer, input: Buffer, weight: ?Buffer, rows: u32, width: u32, eps: f32) !void {
         if (rows == 0 or (width != 256 and width != 512) or !std.math.isFinite(eps) or eps <= 0) return error.InvalidEmbeddingGemma2Shape;
         const count = try std.math.mul(usize, rows, width);
@@ -1136,54 +1097,6 @@ pub const Module = struct {
         var e = eps;
         var args = [_]?*anyopaque{ @ptrCast(&dxp), @ptrCast(&dyp), @ptrCast(&xp), @ptrCast(&wp), @ptrCast(&r), @ptrCast(&w), @ptrCast(&e) };
         try launch(ctx, self.training_rms_norm_input_vjp, &args, .{ std.math.divCeil(u32, rows, height) catch return error.InvalidEmbeddingGemma2Shape, 1, 1 }, .{ block_width, height, 1 });
-        self.stats_.launches += 1;
-    }
-
-    pub fn launchRope(self: *Module, ctx: *Context, q: Buffer, k: Buffer, mask: Buffer, shape: Attention, theta: f32, rope_scale: f32) !void {
-        try shape.validate();
-        if (!std.math.isFinite(theta) or theta <= 0 or !std.math.isFinite(rope_scale) or rope_scale <= 0) return error.InvalidEmbeddingGemma2Shape;
-        try require(q, @as(usize, shape.batch) * shape.seq * shape.q_heads * shape.head_dim * 2);
-        try require(k, @as(usize, shape.batch) * shape.seq * shape.kv_heads * shape.head_dim * 2);
-        if (mask.ptr != 0) try require(mask, @as(usize, shape.batch) * shape.seq * 8);
-        var qp = q.ptr;
-        var kp = k.ptr;
-        var mp = mask.ptr;
-        var b = shape.batch;
-        var s = shape.seq;
-        var qh = shape.q_heads;
-        var kh = shape.kv_heads;
-        var d = shape.head_dim;
-        var t = theta;
-        var rs = rope_scale;
-        var args = [_]?*anyopaque{ @ptrCast(&qp), @ptrCast(&kp), @ptrCast(&mp), @ptrCast(&b), @ptrCast(&s), @ptrCast(&qh), @ptrCast(&kh), @ptrCast(&d), @ptrCast(&t), @ptrCast(&rs) };
-        const token_rows = try std.math.mul(u32, shape.batch, shape.seq);
-        try launch(ctx, self.rope, &args, .{ token_rows, (shape.head_dim / 2 + 127) / 128, shape.q_heads }, .{ 128, 1, 1 });
-        self.stats_.launches += 1;
-    }
-
-    pub fn launchRopeVjp(self: *Module, ctx: *Context, dq: Buffer, dk: Buffer, dq_rotated: Buffer, dk_rotated: Buffer, mask: Buffer, shape: Attention, theta: f32, rope_scale: f32) !void {
-        try shape.validate();
-        if (!std.math.isFinite(theta) or theta <= 0 or !std.math.isFinite(rope_scale) or rope_scale <= 0) return error.InvalidEmbeddingGemma2Shape;
-        const q_count = std.math.mul(usize, try std.math.mul(usize, shape.batch, shape.seq), try std.math.mul(usize, shape.q_heads, shape.head_dim)) catch return error.InvalidEmbeddingGemma2Shape;
-        const kv_count = std.math.mul(usize, try std.math.mul(usize, shape.batch, shape.seq), try std.math.mul(usize, shape.kv_heads, shape.head_dim)) catch return error.InvalidEmbeddingGemma2Shape;
-        for ([_]Buffer{ dq, dq_rotated }) |buffer| try require(buffer, try std.math.mul(usize, q_count, @sizeOf(f32)));
-        for ([_]Buffer{ dk, dk_rotated }) |buffer| try require(buffer, try std.math.mul(usize, kv_count, @sizeOf(f32)));
-        if (mask.ptr != 0) try require(mask, try std.math.mul(usize, try std.math.mul(usize, shape.batch, shape.seq), @sizeOf(i64)));
-        var dqp = dq.ptr;
-        var dkp = dk.ptr;
-        var dqrp = dq_rotated.ptr;
-        var dkrp = dk_rotated.ptr;
-        var mp = mask.ptr;
-        var b = shape.batch;
-        var s = shape.seq;
-        var qh = shape.q_heads;
-        var kh = shape.kv_heads;
-        var d = shape.head_dim;
-        var t = theta;
-        var rs = rope_scale;
-        var args = [_]?*anyopaque{ @ptrCast(&dqp), @ptrCast(&dkp), @ptrCast(&dqrp), @ptrCast(&dkrp), @ptrCast(&mp), @ptrCast(&b), @ptrCast(&s), @ptrCast(&qh), @ptrCast(&kh), @ptrCast(&d), @ptrCast(&t), @ptrCast(&rs) };
-        const token_rows = try std.math.mul(u32, shape.batch, shape.seq);
-        try launch(ctx, self.rope_vjp, &args, .{ token_rows, (shape.head_dim / 2 + 127) / 128, shape.q_heads }, .{ 128, 1, 1 });
         self.stats_.launches += 1;
     }
 
@@ -1548,43 +1461,6 @@ pub const Module = struct {
         var args = [_]?*anyopaque{ @ptrCast(&drp), @ptrCast(&dbp), @ptrCast(&dop), @ptrCast(&pp), @ptrCast(&n), @ptrCast(&bs), @ptrCast(&ps) };
         try self.launch1d(ctx, self.residual_vjp, &args, count);
     }
-    pub fn launchContrastive(self: *Module, ctx: *Context, probabilities: Buffer, losses: Buffer, dqueries: Buffer, dcandidates: Buffer, queries: Buffer, candidates: Buffer, valid: Buffer, targets: Buffer, shape: Contrastive, loss_scale: f32) !void {
-        try shape.validate();
-        if (!std.math.isFinite(loss_scale) or loss_scale <= 0) return error.InvalidEmbeddingGemma2TrainingShape;
-        const probability_count = try std.math.mul(usize, shape.queries, shape.candidates);
-        const query_count = try std.math.mul(usize, shape.queries, shape.width);
-        const candidate_count = try std.math.mul(usize, shape.candidates, shape.width);
-        try require(probabilities, try std.math.mul(usize, probability_count, @sizeOf(f32)));
-        try require(losses, try std.math.mul(usize, shape.queries, @sizeOf(f32)));
-        try require(dqueries, try std.math.mul(usize, query_count, @sizeOf(f32)));
-        try require(dcandidates, try std.math.mul(usize, candidate_count, @sizeOf(f32)));
-        try require(queries, try std.math.mul(usize, query_count, @sizeOf(f32)));
-        try require(candidates, try std.math.mul(usize, candidate_count, @sizeOf(f32)));
-        if (valid.ptr != 0) try require(valid, probability_count);
-        try require(targets, try std.math.mul(usize, shape.queries, @sizeOf(u32)));
-        var pp = probabilities.ptr;
-        var lp = losses.ptr;
-        var dqp = dqueries.ptr;
-        var dcp = dcandidates.ptr;
-        var qp = queries.ptr;
-        var cp = candidates.ptr;
-        var vp = valid.ptr;
-        var tp = targets.ptr;
-        var q = shape.queries;
-        var c = shape.candidates;
-        var w = shape.width;
-        var inverse_temperature: f32 = 1.0 / shape.temperature;
-        var objective_weight = shape.objective_weight;
-        var probability_args = [_]?*anyopaque{ @ptrCast(&pp), @ptrCast(&lp), @ptrCast(&qp), @ptrCast(&cp), @ptrCast(&vp), @ptrCast(&tp), @ptrCast(&q), @ptrCast(&c), @ptrCast(&w), @ptrCast(&inverse_temperature), @ptrCast(&objective_weight) };
-        try launchShared(ctx, self.contrastive_prob, &probability_args, .{ q, 1, 1 }, .{ 256, 1, 1 }, 8 * @sizeOf(f32));
-        const gradient_scale = loss_scale * objective_weight * inverse_temperature / @as(f32, @floatFromInt(shape.queries));
-        var gs = gradient_scale;
-        var query_args = [_]?*anyopaque{ @ptrCast(&dqp), @ptrCast(&pp), @ptrCast(&cp), @ptrCast(&tp), @ptrCast(&q), @ptrCast(&c), @ptrCast(&w), @ptrCast(&gs) };
-        try launch(ctx, self.contrastive_query_vjp, &query_args, .{ (w + 255) / 256, q, 1 }, .{ 256, 1, 1 });
-        var candidate_args = [_]?*anyopaque{ @ptrCast(&dcp), @ptrCast(&pp), @ptrCast(&qp), @ptrCast(&tp), @ptrCast(&q), @ptrCast(&c), @ptrCast(&w), @ptrCast(&gs) };
-        try launch(ctx, self.contrastive_candidate_vjp, &candidate_args, .{ (w + 255) / 256, c, 1 }, .{ 256, 1, 1 });
-        self.stats_.launches += 3;
-    }
     pub fn launchContrastiveCoefficients(self: *Module, ctx: *Context, coefficients: Buffer, losses: Buffer, logits: Buffer, valid: Buffer, targets: Buffer, shape: Contrastive, loss_scale: f32) !void {
         try shape.validate();
         if (!std.math.isFinite(loss_scale) or loss_scale <= 0) return error.InvalidEmbeddingGemma2TrainingShape;
@@ -1741,19 +1617,6 @@ pub const Module = struct {
         var args = [_]?*anyopaque{ @ptrCast(&dp), @ptrCast(&sp), @ptrCast(&n) };
         try self.launch1d(ctx, self.accumulate_bf16_boundary_f32, &args, count32);
     }
-    pub fn launchPackBshdBf16F32(self: *Module, ctx: *Context, out: Buffer, input: Buffer, batch: u32, sequence: u32, heads: u32, dim: u32) !void {
-        const count = try attentionTensorCount(batch, sequence, heads, dim);
-        try require(out, try std.math.mul(usize, count, @sizeOf(f32)));
-        try require(input, try std.math.mul(usize, count, @sizeOf(u16)));
-        var op = out.ptr;
-        var ip = input.ptr;
-        var b = batch;
-        var s = sequence;
-        var h = heads;
-        var d = dim;
-        var args = [_]?*anyopaque{ @ptrCast(&op), @ptrCast(&ip), @ptrCast(&b), @ptrCast(&s), @ptrCast(&h), @ptrCast(&d) };
-        try self.launch1d(ctx, self.pack_bshd_bf16_f32, &args, count);
-    }
     pub fn launchTrainingPackBhsdBf16(self: *Module, ctx: *Context, out: Buffer, input: Buffer, batch: u32, sequence: u32, source_heads: u32, target_heads: u32, dim: u32, input_f32: bool) !void {
         if (source_heads == 0 or target_heads % source_heads != 0) return error.InvalidEmbeddingGemma2TrainingShape;
         const source_count = try attentionTensorCount(batch, sequence, source_heads, dim);
@@ -1790,33 +1653,6 @@ pub const Module = struct {
         try self.launch1d(ctx, self.training_unpack_bhsd_bf16, &args, count);
     }
 
-    pub fn launchPackBshdF32(self: *Module, ctx: *Context, out: Buffer, input: Buffer, batch: u32, sequence: u32, heads: u32, dim: u32) !void {
-        const count = try attentionTensorCount(batch, sequence, heads, dim);
-        const bytes = try std.math.mul(usize, count, @sizeOf(f32));
-        try require(out, bytes);
-        try require(input, bytes);
-        var op = out.ptr;
-        var ip = input.ptr;
-        var b = batch;
-        var s = sequence;
-        var h = heads;
-        var d = dim;
-        var args = [_]?*anyopaque{ @ptrCast(&op), @ptrCast(&ip), @ptrCast(&b), @ptrCast(&s), @ptrCast(&h), @ptrCast(&d) };
-        try self.launch1d(ctx, self.pack_bshd_f32, &args, count);
-    }
-    pub fn launchUnpackBhsdF32(self: *Module, ctx: *Context, out: Buffer, input: Buffer, batch: u32, sequence: u32, heads: u32, dim: u32, bf16: bool) !void {
-        const count = try attentionTensorCount(batch, sequence, heads, dim);
-        try require(out, try std.math.mul(usize, count, if (bf16) @sizeOf(u16) else @sizeOf(f32)));
-        try require(input, try std.math.mul(usize, count, @sizeOf(f32)));
-        var op = out.ptr;
-        var ip = input.ptr;
-        var b = batch;
-        var s = sequence;
-        var h = heads;
-        var d = dim;
-        var args = [_]?*anyopaque{ @ptrCast(&op), @ptrCast(&ip), @ptrCast(&b), @ptrCast(&s), @ptrCast(&h), @ptrCast(&d) };
-        try self.launch1d(ctx, if (bf16) self.unpack_bhsd_f32_bf16 else self.unpack_bhsd_f32, &args, count);
-    }
     pub fn launchMrlNormalize(self: *Module, ctx: *Context, out: Buffer, input: Buffer, rows: u32, width: u32) !void {
         if (rows == 0 or rows > 384 or width == 0 or width > 768) return error.InvalidEmbeddingGemma2TrainingShape;
         try self.launchPrefixNormalize(ctx, out, input, .{ .rows = rows, .width = width, .input_stride = 768 });
@@ -2225,212 +2061,6 @@ test "CUDA source score softmax preserves narrow dispatch boundary and padded ro
             }
             for (actual[base + valid ..][0 .. sequence - valid]) |v| try std.testing.expectEqual(@as(u16, 0), v);
         };
-    }
-}
-
-test "embeddinggemma2 CUDA contrastive shared reduction reuse preserves masked uniform objective and gradients" {
-    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
-    var ctx = Context.initDefault() catch |err| switch (err) {
-        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
-        else => return err,
-    };
-    defer ctx.deinit();
-    var module = try Module.init(&ctx);
-    defer module.deinit(&ctx);
-    const a = std.testing.allocator;
-    const queries = 64;
-    const capacity = 384;
-    const zeros: [capacity]f32 = @splat(0);
-    var targets: [queries]u32 = undefined;
-    const valid = try a.alloc(u8, queries * capacity);
-    defer a.free(valid);
-    const actual = try a.alloc(f32, queries * capacity);
-    defer a.free(actual);
-    const baseline = try a.alloc(f32, queries * capacity);
-    defer a.free(baseline);
-    var buffers: [8]Buffer = @splat(.{});
-    defer for (&buffers) |*buffer| buffer.free(&ctx);
-    const lengths = [_]usize{ queries * 4, capacity * 4, queries * 4, queries * capacity, queries * capacity * 4, queries * 4, queries * 4, capacity * 4 };
-    for (&buffers, lengths) |*buffer, bytes| buffer.* = try Buffer.alloc(&ctx, bytes);
-    errdefer ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-    try buffers[0].copyFromHost(&ctx, std.mem.sliceAsBytes(zeros[0..queries]));
-    try buffers[1].copyFromHost(&ctx, std.mem.sliceAsBytes(&zeros));
-    for ([_]bool{ false, true }) |masked| {
-        const candidates: usize = if (masked) capacity else 257;
-        var visible: [queries]usize = @splat(0);
-        for (0..queries) |row| {
-            // Targets cover other warps and candidate tails; lane0 cannot
-            // assume the owning thread has finished probability normalization.
-            targets[row] = @intCast((37 * row + 65) % candidates);
-            for (0..candidates) |c| {
-                const allowed = !masked or c % 7 != 6 or c == targets[row];
-                if (allowed) visible[row] += 1;
-                valid[row * candidates + c] = @intFromBool(allowed);
-            }
-        }
-        try buffers[2].copyFromHost(&ctx, std.mem.sliceAsBytes(&targets));
-        if (masked) try buffers[3].copyFromHost(&ctx, valid[0 .. queries * candidates]);
-        var loss_baseline: [queries]f32 = undefined;
-        for (0..32) |iteration| {
-            try module.launchContrastive(&ctx, buffers[4], buffers[5], buffers[6], buffers[7], buffers[0], buffers[1], if (masked) buffers[3] else .{}, buffers[2], .{ .queries = queries, .candidates = @intCast(candidates), .width = 1, .temperature = 1, .objective_weight = 1 }, 1);
-            try buffers[4].copyToHost(&ctx, std.mem.sliceAsBytes(actual[0 .. queries * candidates]));
-            var losses: [queries]f32 = undefined;
-            var dqueries: [queries]f32 = undefined;
-            var dcandidates: [capacity]f32 = undefined;
-            // Drain earlier D2H submissions before these loop-local stack
-            // arrays can unwind on a later SDK error; success keeps one wait.
-            errdefer ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-            try buffers[5].copyToHost(&ctx, std.mem.sliceAsBytes(&losses));
-            try buffers[6].copyToHost(&ctx, std.mem.sliceAsBytes(&dqueries));
-            try buffers[7].copyToHost(&ctx, std.mem.sliceAsBytes(dcandidates[0..candidates]));
-            try ctx.synchronize();
-            // Dot products are exactly0, exp(0)==1, integer sums exact: every
-            // visible F32 probability has an exact CPU division oracle.
-            for (0..queries) |row| {
-                const expected: f32 = 1.0 / @as(f32, @floatFromInt(visible[row]));
-                for (0..candidates) |c| try std.testing.expectEqual(if (valid[row * candidates + c] != 0) expected else @as(f32, 0), actual[row * candidates + c]);
-                // Match the actual loss boundary: F32 normalized probability,
-                // then logf/negation at objective_weight1, not log(N) fusion.
-                const expected_loss: f32 = -@log(expected);
-                // Existing F32 log-softmax/scalar-reference bound from
-                // backends/activations.zig; same-device repeats stay byte exact.
-                try std.testing.expect(@abs(expected_loss - losses[row]) < 1e-5);
-            }
-            for (dqueries) |value| try std.testing.expectEqual(@as(f32, 0), value);
-            for (dcandidates[0..candidates]) |value| try std.testing.expectEqual(@as(f32, 0), value);
-            for (losses) |value| try std.testing.expect(std.math.isFinite(value) and value > 0);
-            if (iteration == 0) {
-                @memcpy(baseline[0 .. queries * candidates], actual[0 .. queries * candidates]);
-                loss_baseline = losses;
-            } else {
-                try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(baseline[0 .. queries * candidates]), std.mem.sliceAsBytes(actual[0 .. queries * candidates]));
-                try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&loss_baseline), std.mem.sliceAsBytes(&losses));
-            }
-        }
-    }
-}
-
-test "embeddinggemma2 CUDA nonzero contrastive objective and both VJPs match independent CPU reference across masked tails" {
-    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
-    var ctx = Context.initDefault() catch |err| switch (err) {
-        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
-        else => return err,
-    };
-    defer ctx.deinit();
-    var module = try Module.init(&ctx);
-    defer module.deinit(&ctx);
-    const a = std.testing.allocator;
-    const queries = 9;
-    const capacity = 384;
-    const width = 17;
-    const temperature: f32 = 0.5;
-    const objective_weight: f32 = 0.75;
-    const loss_scale: f32 = 1.25;
-    var random = std.Random.DefaultPrng.init(0x133d_846_17);
-    var query_values: [queries * width]f32 = undefined;
-    var candidate_values: [capacity * width]f32 = undefined;
-    // Dyadic inputs make all17-term dots and inverse-temperature2 exact,
-    // independently of CPU/GPU FMA contraction. No host math from GPU output.
-    for (&query_values) |*value| value.* = @as(f32, @floatFromInt(random.random().intRangeLessThan(i32, -8, 9))) / 32;
-    for (&candidate_values) |*value| value.* = @as(f32, @floatFromInt(random.random().intRangeLessThan(i32, -8, 9))) / 32;
-    var targets: [queries]u32 = undefined;
-    var valid: [queries * capacity]u8 = undefined;
-    const offsets = [_]usize{ 0, queries * capacity, queries * capacity + queries, queries * capacity + queries + queries * width };
-    const host_elements = offsets[3] + capacity * width;
-    const actual = try a.alloc(f32, host_elements);
-    defer a.free(actual);
-    const baseline = try a.alloc(f32, host_elements);
-    defer a.free(baseline);
-    const reference = try a.alloc(f64, host_elements);
-    defer a.free(reference);
-    var buffers: [8]Buffer = @splat(.{});
-    defer for (&buffers) |*buffer| buffer.free(&ctx);
-    const allocation_bytes = [_]usize{ queries * width * 4, capacity * width * 4, queries * 4, queries * capacity, queries * capacity * 4, queries * 4, queries * width * 4, capacity * width * 4 };
-    for (&buffers, allocation_bytes) |*buffer, bytes| buffer.* = try Buffer.alloc(&ctx, bytes);
-    // All DMA destinations and input sources have function scope; this drain
-    // runs before any heap free or function-scope input lifetime can end.
-    errdefer ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-    try buffers[0].copyFromHost(&ctx, std.mem.sliceAsBytes(&query_values));
-    try buffers[1].copyFromHost(&ctx, std.mem.sliceAsBytes(&candidate_values));
-    const cases = [_]struct { candidates: usize, masked: bool }{
-        .{ .candidates = 257, .masked = false },
-        .{ .candidates = 257, .masked = true },
-        .{ .candidates = 384, .masked = true },
-    };
-    for (cases) |case| {
-        const candidates = case.candidates;
-        const lengths = [_]usize{ queries * candidates, queries, queries * width, candidates * width };
-        @memset(reference, 0);
-        for (0..queries) |row| {
-            targets[row] = @intCast(if (row + 1 == queries) candidates - 1 else (37 * row + 65) % candidates);
-            for (0..candidates) |column| valid[row * candidates + column] = @intFromBool(!case.masked or (row + column) % 11 != 0 or column == targets[row]);
-            // Independent stable F64 softmax; preserve the actual stored F32
-            // probability boundary before loss and derivative calculations.
-            var scores: [capacity]f64 = undefined;
-            var maximum: f64 = -std.math.inf(f64);
-            for (0..candidates) |column| {
-                var dot: f64 = 0;
-                for (0..width) |d| dot += @as(f64, query_values[row * width + d]) * @as(f64, candidate_values[column * width + d]);
-                const score = if (valid[row * candidates + column] != 0) dot / @as(f64, temperature) else -std.math.inf(f64);
-                scores[column] = score;
-                maximum = @max(maximum, score);
-            }
-            var total: f64 = 0;
-            for (0..candidates) |column| {
-                scores[column] = if (valid[row * candidates + column] != 0) @exp(scores[column] - maximum) else 0;
-                total += scores[column];
-            }
-            for (0..candidates) |column| {
-                const probability: f32 = @floatCast(scores[column] / total);
-                reference[row * candidates + column] = probability;
-            }
-            reference[offsets[1] + row] = -@log(reference[row * candidates + targets[row]]) * @as(f64, objective_weight);
-        }
-        // Per-row losses above are weighted but NOT averaged/loss-scaled.
-        // Actual VJPs differentiate the MEAN weighted objective, then apply
-        // loss_scale and inverse temperature exactly once at the final boundary.
-        const gradient_scale: f64 = @as(f64, loss_scale) * @as(f64, objective_weight) / @as(f64, temperature) / queries;
-        for (0..queries) |row| for (0..width) |d| {
-            var sum: f64 = 0;
-            for (0..candidates) |column| {
-                const coefficient = reference[row * candidates + column] - @as(f64, @floatFromInt(@intFromBool(column == targets[row])));
-                sum += coefficient * @as(f64, candidate_values[column * width + d]);
-            }
-            reference[offsets[2] + row * width + d] = sum * gradient_scale;
-        };
-        for (0..candidates) |column| for (0..width) |d| {
-            var sum: f64 = 0;
-            for (0..queries) |row| {
-                const coefficient = reference[row * candidates + column] - @as(f64, @floatFromInt(@intFromBool(column == targets[row])));
-                sum += coefficient * @as(f64, query_values[row * width + d]);
-            }
-            reference[offsets[3] + column * width + d] = sum * gradient_scale;
-        };
-        inline for (.{ 2, 3 }) |role| {
-            var nonzero = false;
-            for (reference[offsets[role]..][0..lengths[role]]) |value| if (@abs(value) > 0.0001) {
-                nonzero = true;
-            };
-            try std.testing.expect(nonzero); // Neither VJP oracle is trivial0.
-        }
-        try buffers[2].copyFromHost(&ctx, std.mem.sliceAsBytes(&targets));
-        if (case.masked) try buffers[3].copyFromHost(&ctx, valid[0 .. queries * candidates]);
-        for (0..16) |iteration| {
-            try module.launchContrastive(&ctx, buffers[4], buffers[5], buffers[6], buffers[7], buffers[0], buffers[1], if (case.masked) buffers[3] else .{}, buffers[2], .{ .queries = queries, .candidates = @intCast(candidates), .width = width, .temperature = temperature, .objective_weight = objective_weight }, loss_scale);
-            for (buffers[4..8], offsets, lengths) |buffer, offset, length| try buffer.copyToHost(&ctx, std.mem.sliceAsBytes(actual[offset..][0..length]));
-            try ctx.synchronize();
-            for (offsets, lengths, 0..) |offset, length, role| {
-                for (reference[offset..][0..length], actual[offset..][0..length], 0..) |expected, got, index| {
-                    if (!std.math.isFinite(got) or @abs(@as(f64, got) - expected) >= 1e-5) {
-                        std.debug.print("contrastive nonzero CPU mismatch C={} masked={} iteration={} role={} index={}\n", .{ candidates, case.masked, iteration, role, index });
-                        try std.testing.expectApproxEqAbs(@as(f32, @floatCast(expected)), got, 1e-5);
-                    }
-                }
-                if (iteration == 0) {
-                    @memcpy(baseline[offset..][0..length], actual[offset..][0..length]);
-                } else try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(baseline[offset..][0..length]), std.mem.sliceAsBytes(actual[offset..][0..length]));
-            }
-        }
     }
 }
 

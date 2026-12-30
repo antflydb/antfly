@@ -156,17 +156,13 @@ the user guide. Build a ReleaseFast inference test executable with Zig 0.17 and
 - `benchmark_vllm_metal.py` and `benchmark_vllm_offline.py` run actual installed
   reference engines. Use unique media IDs and disable prefix/processor caches.
 - `test_benchmark_vllm_metal.py` checks reference cache-capacity accounting.
-- `build_cuda_bf16_prefill.py` reproduces the optional SM12.1 native BF16
-  recurrent prefill library with pinned source and artifact fingerprints.
-  `check_cuda_bf16_prefill.py` checks its output/state against the independent
-  FlashInfer wrapper, short-prefix histories, read-only inputs, canaries and
-  insufficient scratch. Default F32 checks retain their original tolerances.
-- `build_cuda_prefill_attention.py` builds the optional SM12.1 F16-query,
-  F32-output paged prefill extension beside a selected recurrent library.
-  `check_cuda_prefill_attention.cpp` includes its native-only build command and
-  independently checks causal addressing, permuted physical pages, plan reuse,
-  overwritten CPU metadata, workspace bounds and input/output canaries. These
-  constructed checks do not constitute a general accuracy evaluation.
+- The optional SM12.1 FlashInfer BF16 recurrent prefill and paged prefill
+  attention DSO route (`build_cuda_bf16_prefill.py`,
+  `check_cuda_bf16_prefill.py`, `build_cuda_prefill_attention.py`,
+  `check_cuda_prefill_attention.cpp` and
+  `ANTFLY_CUDA_LIGHTON_PREFILL_LIBRARY`) was removed on 2026-12-29.
+  Production keeps one route, the built-in recurrent and attention kernels.
+  Result files that name these scripts or the library are historical.
 - `check_cuda_lighton_bf16_vision.py` invokes the actual serving vision block
   through the qualification-only C ABI below. Its PyTorch oracle uses original
   checkpoint weights and independent Transformers operators. It preserves the

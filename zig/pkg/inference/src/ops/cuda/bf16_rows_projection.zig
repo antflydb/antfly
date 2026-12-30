@@ -60,11 +60,14 @@ pub const Module = struct {
         var args = [_]?*anyopaque{ &dst, &x, &w, &bias_ptr, &row_count, &k, &n, &has_bias };
         const schedule = description.Schedule.choose(schedule_width);
         const blocks = std.math.divCeil(u32, n, schedule.outputsPerBlock()) catch unreachable;
-        const entry: Program.Entry = if (schedule.split == 32)
-            (if (f32_output) .f32_split32 else .bf16_split32)
-        else if (schedule.tiles == 4)
-            (if (f32_output) .f32_split8_tiles4 else .bf16_split8_tiles4)
-        else if (f32_output) .f32_split8 else .bf16_split8;
+        // Column groups by row count; the schedule (and so every output's
+        // summation order) is the same at every width.
+        const entries = [3][2]Program.Entry{
+            .{ .f32_split32, .bf16_split32 },
+            .{ .f32_split32_rows16, .bf16_split32_rows16 },
+            .{ .f32_split32_rows24, .bf16_split32_rows24 },
+        };
+        const entry = entries[description.groups(rows) - 1][@intFromBool(!f32_output)];
         try self.program.launch(ctx, entry, blocks, 1, schedule.threads(), &args);
     }
 
@@ -77,7 +80,7 @@ fn testBits(prng: *std.Random.DefaultPrng, values: []u16, scale: f32) void {
     for (values) |*v| v.* = @truncate(@as(u32, @bitCast((prng.random().float(f32) - 0.5) * scale)) >> 16);
 }
 
-test "BF16 rows projection gives every row the bits of its one-row projection and of the host order" {
+test "BF16 rows projection gives every row the bits of its one-row projection at every row count up to 24" {
     const build_options = @import("build_options");
     if (comptime !build_options.enable_cuda) return error.SkipZigTest;
     const allocator = std.testing.allocator;
@@ -86,12 +89,12 @@ test "BF16 rows projection gives every row the bits of its one-row projection an
     var module: Module = .{};
     defer module.deinit(&ctx);
     const k = 2304;
-    for ([_]usize{ 1027, 200 }) |n| try checkRows(allocator, &ctx, &module, k, n);
+    for ([_]usize{ 1027, 200, 9000 }) |n| try checkRows(allocator, &ctx, &module, k, n);
 }
 
 fn checkRows(allocator: std.mem.Allocator, ctx: *Context, module: *Module, k: usize, n: usize) !void {
     var prng = std.Random.DefaultPrng.init(7);
-    const x = try allocator.alloc(u16, 8 * k);
+    const x = try allocator.alloc(u16, description.max_rows * k);
     defer allocator.free(x);
     const w = try allocator.alloc(u16, n * k);
     defer allocator.free(w);
@@ -109,15 +112,15 @@ fn checkRows(allocator: std.mem.Allocator, ctx: *Context, module: *Module, k: us
     try dx.copyFromHost(ctx, std.mem.sliceAsBytes(x));
     try dw.copyFromHost(ctx, std.mem.sliceAsBytes(w));
     try db.copyFromHost(ctx, std.mem.sliceAsBytes(bias));
-    var many = try DeviceBuffer.allocWithPurpose(ctx, 8 * n * 4, .command_workspace);
+    var many = try DeviceBuffer.allocWithPurpose(ctx, description.max_rows * n * 4, .command_workspace);
     defer many.free(ctx);
     var one = try DeviceBuffer.allocWithPurpose(ctx, n * 4, .command_workspace);
     defer one.free(ctx);
-    const got_many = try allocator.alloc(f32, 8 * n);
+    const got_many = try allocator.alloc(f32, description.max_rows * n);
     defer allocator.free(got_many);
     const got_one = try allocator.alloc(f32, n);
     defer allocator.free(got_one);
-    for (1..9) |rows| {
+    for (1..description.max_rows + 1) |rows| {
         try module.project(ctx, many, dx, dw, db, rows, k, n, true, n);
         try many.copyToHost(ctx, std.mem.sliceAsBytes(got_many[0 .. rows * n]));
         for (0..rows) |r| {
@@ -158,22 +161,24 @@ test "BF16 rows projection at one row against cuBLASLt on decode shapes" {
     for (shapes) |shape| {
         const k = shape[0];
         const n = shape[1];
-        var x = try DeviceBuffer.allocWithPurpose(&ctx, 8 * k * 2, .command_workspace);
+        var x = try DeviceBuffer.allocWithPurpose(&ctx, description.max_rows * k * 2, .command_workspace);
         defer x.free(&ctx);
         var w = try DeviceBuffer.allocWithPurpose(&ctx, n * k * 2, .command_workspace);
         defer w.free(&ctx);
-        var out = try DeviceBuffer.allocWithPurpose(&ctx, 8 * n * 4, .command_workspace);
+        var out = try DeviceBuffer.allocWithPurpose(&ctx, description.max_rows * n * 4, .command_workspace);
         defer out.free(&ctx);
         const fill = try allocator.alloc(u16, n * k);
         defer allocator.free(fill);
         var prng = std.Random.DefaultPrng.init(3);
         testBits(&prng, fill, 0.1);
         try w.copyFromHost(&ctx, std.mem.sliceAsBytes(fill));
-        try x.copyFromHost(&ctx, std.mem.sliceAsBytes(fill[0 .. 8 * k]));
+        try x.copyFromHost(&ctx, std.mem.sliceAsBytes(fill[0 .. description.max_rows * k]));
         const reps = 200;
-        var times: [4]f64 = undefined;
+        // Speculative verify widths: one row, a full group, and 9 to 17 rows.
+        const row_counts = [_]usize{ 1, 8, 9, 12, 16, 17, 24 };
+        var times: [2 * row_counts.len]f64 = undefined;
         for (&times, 0..) |*t, arm| {
-            const rows: usize = if (arm < 2) 1 else 8;
+            const rows = row_counts[arm / 2];
             for (0..5) |_| try runArm(&module, &blas, &ctx, arm, out, x, w, workspace, rows, k, n);
             try ctx.synchronize();
             const started = platform.time.monotonicNs();
@@ -181,7 +186,7 @@ test "BF16 rows projection at one row against cuBLASLt on decode shapes" {
             try ctx.synchronize();
             t.* = @as(f64, @floatFromInt(platform.time.monotonicNs() - started)) / reps / 1000.0;
         }
-        std.debug.print("bf16-rows bench k={d} n={d}: rows1 ours={d:.2}us cublas={d:.2}us; rows8 ours={d:.2}us cublas={d:.2}us\n", .{ k, n, times[0], times[1], times[2], times[3] });
+        for (row_counts, 0..) |rows, i| std.debug.print("bf16-rows bench k={d} n={d} rows={d}: ours={d:.2}us cublas={d:.2}us\n", .{ k, n, rows, times[2 * i], times[2 * i + 1] });
     }
 }
 

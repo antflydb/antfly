@@ -71,6 +71,7 @@ pub fn soundtrack(bytes: []const u8, file: *const @import("../gguf/format.zig").
 }
 
 test "video soundtrack uses the model audio projector and the first supported container track" {
+    try built_architectures.skipUnless(.gpt);
     const gguf = @import("../gguf/format.zig");
     var metadata = [_]gguf.MetadataEntry{.{ .key = "clip.audio.projector_type", .value = .{ .string = "gemma4a" } }};
     var file = gguf.File{ .header = .{ .version = 3, .tensor_count = 0, .metadata_count = 1 }, .metadata = &metadata, .tensors = &.{}, .alignment = 32, .data_region_offset = 0 };
@@ -288,6 +289,7 @@ fn admitPortableFallback(session: Session, explicit_scratch_limit: usize) !@impo
 }
 
 test "gemma4 video portable fallback fits beside a run's scratch unless the operator capped it" {
+    try built_architectures.skipUnless(.gpt);
     var controller = memory.AdmissionController{};
     defer controller.deinit();
     const cap = portable_host_bytes + 1024;
@@ -306,6 +308,7 @@ test "gemma4 video portable fallback fits beside a run's scratch unless the oper
 }
 
 test "gemma4 video portable admission enforces CLI host combined and scratch limits without session admission" {
+    try built_architectures.skipUnless(.gpt);
     const cases = [_]memory.Limits{
         .{ .host_limit_bytes = portable_host_bytes - 1 },
         .{ .combined_limit_bytes = portable_host_bytes - 1 },
@@ -322,6 +325,7 @@ test "gemma4 video portable admission enforces CLI host combined and scratch lim
 }
 
 test "gemma4 video portable admission refunds both owners and restores automatic scratch floors on failure" {
+    try built_architectures.skipUnless(.gpt);
     var controller = memory.AdmissionController{};
     defer controller.deinit();
     const session = Session{
@@ -349,6 +353,7 @@ test "gemma4 video portable admission refunds both owners and restores automatic
 }
 
 test "gemma4 video portable admission rolls back local capacity on shared denial and reuses prepaid serving memory" {
+    try built_architectures.skipUnless(.gpt);
     var controller = memory.AdmissionController{};
     defer controller.deinit();
     const session = Session{
@@ -373,6 +378,7 @@ test "gemma4 video portable admission rolls back local capacity on shared denial
 }
 
 test "gemma4 video portable encode admits before parsing and refunds malformed input" {
+    try built_architectures.skipUnless(.gpt);
     const Probe = struct {
         fn kind(_: *anyopaque) @import("../ops/ops.zig").BackendKind {
             return .native;
@@ -459,6 +465,7 @@ fn inputError(err: anyerror) anyerror {
 }
 
 test "gemma4 video timestamps follow presentation order on every portable container" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     inline for (.{ "mjpeg.mov", "bframes.mp4", "closed.mp4", "vp9.webm", "av1.webm" }) |name| {
         const times = try embedding_video.selectedPresentationUs(a, @embedFile("../testdata/video/" ++ name), .{}, sampling, null);
@@ -470,6 +477,7 @@ test "gemma4 video timestamps follow presentation order on every portable contai
 }
 
 test "gemma4 video timestamps match the frames delivered to the observer" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     inline for (.{ "mjpeg.mov", "bframes.mp4", "vp9.webm" }) |name| {
         const bytes = @embedFile("../testdata/video/" ++ name);
@@ -497,6 +505,7 @@ test "gemma4 video timestamps match the frames delivered to the observer" {
 }
 
 test "gemma4 video timestamps honor request cancellation before indexing and decoding" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const Cancelled = struct {
         fn cancelled(_: ?*anyopaque) bool {
@@ -519,6 +528,7 @@ test "gemma4 video timestamps honor request cancellation before indexing and dec
 }
 
 test "gemma4 video corrupt input is a client error while cancellation and capacity keep their identity" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const truncated = @embedFile("../testdata/video/bframes.mp4")[0..64];
     inline for (.{ "not a video at all", truncated }) |bytes| {
@@ -534,6 +544,7 @@ test "gemma4 video corrupt input is a client error while cancellation and capaci
 }
 
 test "gemma4 video indexing and decoding share one bounded pool" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const bytes = @embedFile("../testdata/video/av1.webm");
     var tiny = media.admission.Pool{ .limits = .{ .host_bytes = 1 } };
@@ -546,6 +557,7 @@ test "gemma4 video indexing and decoding share one bounded pool" {
 }
 
 test "gemma4 video reserves portable memory through generation admission" {
+    try built_architectures.skipUnless(.gpt);
     const generation = @import("generation.zig");
     const messages = [_]generation.Message{.{ .role = "user", .content = "describe", .video_bytes = "clip" }};
     const portable = try generation.nativeGenerationMediaAdmissionForBackend(std.testing.allocator, "", &messages, .{ .family = .gemma }, .generic, null);
@@ -558,6 +570,7 @@ test "gemma4 video reserves portable memory through generation admission" {
 }
 
 test "gemma4 video decodes AV1 in MP4 like its WebM route" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const bytes = @embedFile("../testdata/video/codecs/av1.mp4");
     var pool = media.admission.Pool{ .limits = .{ .host_bytes = portable_pool_bytes } };
@@ -582,6 +595,7 @@ test "gemma4 video decodes AV1 in MP4 like its WebM route" {
 }
 
 test "gemma4 video decodes HEVC in MP4 at FFmpeg's timestamps" {
+    try built_architectures.skipUnless(.gpt);
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     const a = std.testing.allocator;
     const bytes = @embedFile("../testdata/video/codecs/hevc-hvc1.mp4");
@@ -607,6 +621,7 @@ test "gemma4 video decodes HEVC in MP4 at FFmpeg's timestamps" {
 }
 
 test "gemma4 video prepays HEVC inspection and admits surfaces after activation" {
+    try built_architectures.skipUnless(.gpt);
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     const a = std.testing.allocator;
     const bytes = @embedFile("../testdata/video/codecs/hevc-10bit.mp4");
@@ -633,6 +648,7 @@ test "gemma4 video prepays HEVC inspection and admits surfaces after activation"
 }
 
 test "gemma4 video surface reservations honor an explicit scratch cap and release cleanly" {
+    try built_architectures.skipUnless(.gpt);
     const reserved = Reservation{ .host_bytes = 1024, .surface_bytes = 4096 };
     var capped = memory.RunBudget.init(.{ .scratch_limit_bytes = 2048 });
     const refused = Admission{ .run_budget = &capped, .explicit_scratch_limit = 2048 };
@@ -651,6 +667,7 @@ test "gemma4 video surface reservations honor an explicit scratch cap and releas
 }
 
 test "gemma4 video decodes in-band HEVC parameter sets through VideoToolbox" {
+    try built_architectures.skipUnless(.gpt);
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     const a = std.testing.allocator;
     const bytes = @embedFile("../testdata/video/codecs/hevc-hev1-inband.mp4");
@@ -669,6 +686,7 @@ test "gemma4 video decodes in-band HEVC parameter sets through VideoToolbox" {
 }
 
 test "gemma4 video names the missing HEVC route instead of calling the clip corrupt" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const Reject = struct {
         fn accept(_: *anyopaque, _: usize, _: video.preparation.BorrowedFrame, _: video.preparation.Options, _: media.source.Control) anyerror!void {
@@ -686,6 +704,7 @@ test "gemma4 video names the missing HEVC route instead of calling the clip corr
 }
 
 test "gemma4 video tone maps HEVC whose HDR signal is only in the bitstream" {
+    try built_architectures.skipUnless(.gpt);
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     const a = std.testing.allocator;
     const Tone = struct {
@@ -709,6 +728,7 @@ test "gemma4 video tone maps HEVC whose HDR signal is only in the bitstream" {
 }
 
 test "gemma4 video reports presentation size for anamorphic containers" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     inline for (.{ "anamorphic-2x1.mp4", "anamorphic-2x1.webm", "bframes.mp4" }, .{ true, true, false }) |name, anamorphic| {
         const Record = struct {
@@ -740,6 +760,7 @@ test "gemma4 video reports presentation size for anamorphic containers" {
 }
 
 test "HEVC inband SAR agrees across admission planning and decoded presentation" {
+    try built_architectures.skipUnless(.gpt);
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     const a = std.testing.allocator;
     inline for (.{ "hevc-sar-inband.mp4", "hevc-multi-sps.mp4" }) |name| {
@@ -786,6 +807,7 @@ test "HEVC inband SAR agrees across admission planning and decoded presentation"
 }
 
 test "HEVC admission probes metadata without allocations or sample inspection" {
+    try built_architectures.skipUnless(.gpt);
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     const a = std.testing.allocator;
     var denied = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
@@ -811,6 +833,7 @@ test "HEVC admission probes metadata without allocations or sample inspection" {
 }
 
 test "HEVC inband surface upgrades enforce both ledgers and roll back denial" {
+    try built_architectures.skipUnless(.gpt);
     var controller = memory.AdmissionController{};
     defer controller.deinit();
     const session = Session{ .ptr = undefined, .vtable = undefined, .run_admission = .{ .controller = &controller, .backend_class = .gpu, .limits = .{ .backend_limit_bytes = 8192, .scratch_limit_bytes = 2048 }, .static_workspace_bytes = 0, .check_live_memory = false } };
@@ -847,6 +870,7 @@ test "HEVC inband surface upgrades enforce both ledgers and roll back denial" {
 }
 
 test "HEVC cropped reference admission is coded sized before and after inband activation" {
+    try built_architectures.skipUnless(.gpt);
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     const a = std.testing.allocator;
     inline for (.{ "hevc-cropped4k-8.mp4", "hevc-cropped4k-10.mp4", "hevc-cropped4k-inband.mp4" }) |name| {
@@ -876,6 +900,7 @@ test "HEVC cropped reference admission is coded sized before and after inband ac
 }
 
 test "gemma4 video plans multi-PPS AVC once and uses the current request control on cache hits" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const bytes = @embedFile("../testdata/video/h264-two-pps.mp4");
     var inspection = embedding_video.InspectionScope{ .allocator = a };
@@ -894,6 +919,7 @@ test "gemma4 video plans multi-PPS AVC once and uses the current request control
 }
 
 test "gemma4 video split picture keeps its earliest presentation time" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     var source = media.source.Source{ .allocator = a, .storage = .{ .borrowed = @embedFile("../testdata/video/h264-paff-adaptive-packets-8-1.mp4") }, .identity = "fields" };
     var reader = try media.mp4.Reader.init(a, &source, .{});
@@ -919,6 +945,7 @@ test "gemma4 video split picture keeps its earliest presentation time" {
 }
 
 test "gemma4 video bicubic cache survives pixel and geometry changes" {
+    try built_architectures.skipUnless(.gpt);
     const image = @import("antfly_image");
     const a = std.testing.allocator;
     var cache = image.processing.PillowResizeCache{};
@@ -939,6 +966,7 @@ test "gemma4 video bicubic cache survives pixel and geometry changes" {
 }
 
 test "gemma4 video portable decoder delivers the planned slots across NVDEC limits" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const Counter = struct {
         slots: std.StaticBitSet(32) = .empty,
@@ -967,6 +995,7 @@ test "gemma4 video portable decoder delivers the planned slots across NVDEC limi
 }
 
 test "gemma4 video AV1 MP4 preserves the edit across portable selection and decoder preroll" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const bytes = try a.dupe(u8, @embedFile("../testdata/video/codecs/av1.mp4"));
     defer a.free(bytes);
@@ -1003,6 +1032,7 @@ test "gemma4 video AV1 MP4 preserves the edit across portable selection and deco
 }
 
 test "gemma4 video multi-PPS supports embedding sampling and sparse long-clip decode" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const bytes = @embedFile("../testdata/video/h264-two-pps.mp4");
     var source = media.source.Source{ .allocator = a, .identity = "multi-PPS", .storage = .{ .borrowed = bytes } };
@@ -1050,6 +1080,7 @@ test "gemma4 video multi-PPS supports embedding sampling and sparse long-clip de
 }
 
 test "gemma4 video admission propagates cancellation during container scanning" {
+    try built_architectures.skipUnless(.gpt);
     const State = struct {
         calls: u32 = 0,
         fn check(raw: ?*anyopaque) !void {
@@ -1064,6 +1095,7 @@ test "gemma4 video admission propagates cancellation during container scanning" 
 }
 
 test "gemma4 video NVDEC plan ignores AV1 samples without visible output" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const file = @embedFile("../testdata/video/codecs/av1.mp4");
     var input = media.source.Source{ .allocator = a, .identity = "av1-header", .storage = .{ .borrowed = file } };
@@ -1089,3 +1121,5 @@ test "gemma4 video NVDEC plan ignores AV1 samples without visible output" {
     try std.testing.expectEqualSlices(i64, expected.timestamps(), actual.timestamps());
     for (expected.ids(), actual.ids()) |id, tagged| try std.testing.expectEqual(id + 1, tagged);
 }
+
+const built_architectures = @import("../architectures/built.zig");

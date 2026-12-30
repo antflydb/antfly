@@ -584,6 +584,7 @@ pub fn layerAdapterIndex(layer: u32, target: training.Target) !usize {
 pub const embedding_projection_adapter_index: usize = 24 * 7;
 
 test "EmbeddingGemma2 resident encoder validates padded batches" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const plan = training.TrainingPlan{};
     const valid = PaddedInput{
         .token_ids = &.{ 2, 9, 1, 0, 2, 8, 1, 0 },
@@ -601,6 +602,7 @@ test "EmbeddingGemma2 resident encoder validates padded batches" {
 }
 
 test "EmbeddingGemma2 resident encoder adapter ordering is exact" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectEqual(@as(usize, 0), try layerAdapterIndex(0, .q_proj));
     try std.testing.expectEqual(@as(usize, 6), try layerAdapterIndex(0, .down_proj));
     try std.testing.expectEqual(@as(usize, 167), try layerAdapterIndex(23, .down_proj));
@@ -621,5 +623,8 @@ pub fn compileProbe() !void {
 }
 
 test "EmbeddingGemma2 resident encoder public methods remain fully instantiated" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try compileProbe();
 }
+
+const built_architectures = @import("../architectures/built.zig");

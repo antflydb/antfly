@@ -135,9 +135,9 @@ fn fingerprint(a: Allocator, io: std.Io, opts: Options) ![32]u8 {
     const name = std.fs.path.basename(args[0]);
     const qwen = eq(u8, name, "antfly-inference-qwen4-train-cuda");
     const inkling = eq(u8, name, "antfly-inference-inkling2-train-cuda");
-    const glide = eq(u8, name, "train-glide") or eq(u8, name, "train-decider");
+    const decider = eq(u8, name, "train-decider");
     const gliner = eq(u8, name, "train-gliner25");
-    const json = glide or gliner or eq(u8, name, "train-embeddinggemma2") or eq(u8, name, "train-gemma4-head");
+    const json = decider or gliner or eq(u8, name, "train-embeddinggemma2") or eq(u8, name, "train-gemma4-head");
     if (!json and !qwen and !inkling and !eq(u8, name, "cuda-collective-smoke")) return error.UnsupportedCudaTrainer;
     var hash = Hash.init(.{});
     field(&hash, "antfly-nccl-launch-v1");
@@ -163,7 +163,7 @@ fn fingerprint(a: Allocator, io: std.Io, opts: Options) ![32]u8 {
         const raw = try std.Io.Dir.cwd().readFileAlloc(io, args[1], a, .limited(1 << 20));
         defer a.free(raw);
         hash.update(raw);
-        if (gliner or glide) {
+        if (gliner or decider) {
             const job = try std.json.parseFromSlice(struct {
                 target: []const u8 = "decision",
                 execution: []const u8 = "",
@@ -172,8 +172,8 @@ fn fingerprint(a: Allocator, io: std.Io, opts: Options) ![32]u8 {
             }, a, raw, .{ .ignore_unknown_fields = true });
             defer job.deinit();
             if (gliner and !eq(u8, job.value.execution, "resident_cuda")) return error.ExpectedResidentCuda;
-            if (glide) {
-                if (!eq(u8, job.value.target, "decision") and !eq(u8, job.value.target, "vision")) return error.InvalidGlideTarget;
+            if (decider) {
+                if (!eq(u8, job.value.target, "decision") and !eq(u8, job.value.target, "vision")) return error.InvalidDeciderTarget;
                 try hashFile(io, &hash, job.value.train_file orelse return error.MissingTrainFile);
                 try hashFile(io, &hash, job.value.eval_file orelse return error.MissingEvalFile);
             }
@@ -316,7 +316,7 @@ test "native training requires complete host configuration and an explicit worke
     try std.testing.expectError(error.InvalidTrainingLaunch, Options.parse(&.{ "--nodes", "2", "--node-rank", "2", "--", "trainer" }));
     try std.testing.expectError(error.InvalidTrainingLaunch, Options.parse(&.{ "--timeout", "0", "--", "trainer" }));
     try std.testing.expectError(error.InvalidTrainingLaunch, Options.parse(&.{ "--gpus", "4" }));
-    const opts = try Options.parse(&.{ "--nodes", "2", "--node-rank", "1", "--gpus", "4", "--master-addr", "host", "--master-port", "2030", "--job-id", "run", "--", "train-glide", "file" });
+    const opts = try Options.parse(&.{ "--nodes", "2", "--node-rank", "1", "--gpus", "4", "--master-addr", "host", "--master-port", "2030", "--job-id", "run", "--", "train-decider", "file" });
     try std.testing.expectEqual(8, opts.size());
     try std.testing.expectEqualStrings("file", opts.command[1]);
 }
@@ -370,12 +370,12 @@ test "native launcher accepts vision jobs and checks their inputs before loading
     const root = try tmp.dir.realPathFileAlloc(io, ".", a);
     const job = try std.fs.path.join(a, &.{ root, "config" });
     try tmp.dir.writeFile(io, .{ .sub_path = "config", .data = "{\"target\":\"vision\"}" });
-    inline for (.{ "train-glide", "train-decider", "train-gliner25" }, .{ error.MissingTrainFile, error.MissingTrainFile, error.ExpectedResidentCuda }) |name, err| {
+    inline for (.{ "train-decider", "train-gliner25" }, .{ error.MissingTrainFile, error.ExpectedResidentCuda }) |name, err| {
         try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "trainer" });
         const binary = try std.fs.path.join(a, &.{ root, name });
         try std.testing.expectError(err, fingerprint(a, io, .{ .command = &.{ binary, job } }));
     }
-    const binary = try std.fs.path.join(a, &.{ root, "train-glide" });
+    const binary = try std.fs.path.join(a, &.{ root, "train-decider" });
     const split = try std.fs.path.join(a, &.{ root, "rows" });
     const bytes = try std.json.Stringify.valueAlloc(a, .{ .target = "vision", .train_file = split, .eval_file = split }, .{});
     try tmp.dir.writeFile(io, .{ .sub_path = "config", .data = bytes });

@@ -87,8 +87,8 @@ const train_eval_reranker_lora_surrogate_cached = @import("../train/train_eval_r
 const train_eval_reranker_lora_top_layer_cached_surrogate = @import("../train/train_eval_reranker_lora_top_layer_cached_surrogate.zig");
 const train_gliner2_autodiff = @import("../train/train_gliner2_autodiff.zig");
 const train_gliner25 = @import("../train/train_gliner25.zig");
-const merge_glide = @import("../tools/merge_glide.zig");
-const train_glide = @import("../train/train_glide.zig");
+const merge_decider = @import("../tools/merge_decider.zig");
+const train_decider = @import("../train/train_decider.zig");
 const train_laya = @import("../train/train_laya.zig");
 
 test {
@@ -113,10 +113,10 @@ const commands = [_]Command{
     .{ .domain = "adapter", .action = "export", .subject = "embeddinggemma2-lora", .adapter_argv0 = "export-embeddinggemma2-lora", .main_fn = export_embedding_gemma2_lora.main },
     .{ .domain = "eval", .action = "run", .subject = "embeddinggemma2-retrieval", .adapter_argv0 = "eval-embeddinggemma2-retrieval", .main_fn = eval_embedding_gemma2_retrieval.main },
     .{ .domain = "dataset", .action = "prepare", .subject = "embeddinggemma2-lora", .adapter_argv0 = "prepare-embeddinggemma2-lora-inputs", .main_fn = prepare_embedding_gemma2_lora_inputs.main },
-    .{ .domain = "adapter", .action = "merge", .subject = "decider", .adapter_argv0 = "merge-decider", .main_fn = merge_glide.main },
-    .{ .domain = "adapter", .action = "merge", .subject = "glide", .adapter_argv0 = "merge-glide", .main_fn = merge_glide.main },
-    .{ .domain = "train", .action = "run", .subject = "decider", .adapter_argv0 = "train-decider", .main_fn = train_glide.main },
-    .{ .domain = "train", .action = "run", .subject = "glide", .adapter_argv0 = "train-glide", .main_fn = train_glide.main },
+    .{ .domain = "adapter", .action = "merge", .subject = "decider", .adapter_argv0 = "merge-decider", .main_fn = merge_decider.main },
+    .{ .domain = "adapter", .action = "merge", .subject = "decider", .adapter_argv0 = "merge-decider", .main_fn = merge_decider.main },
+    .{ .domain = "train", .action = "run", .subject = "decider", .adapter_argv0 = "train-decider", .main_fn = train_decider.main },
+    .{ .domain = "train", .action = "run", .subject = "decider", .adapter_argv0 = "train-decider", .main_fn = train_decider.main },
     .{ .domain = "train", .action = "run", .subject = "laya", .adapter_argv0 = "train-laya", .main_fn = train_laya.main },
     .{ .domain = "train", .action = "run", .subject = "gliner25", .adapter_argv0 = "train-gliner25", .main_fn = train_gliner25.main },
     .{ .domain = "dataset", .action = "generate", .subject = "gemma4-pilot", .adapter_argv0 = "generate-gemma4-pilot-dataset", .main_fn = generate_gemma4_pilot_dataset.main },
@@ -410,7 +410,7 @@ fn usage() void {
         \\examples:
         \\  antfly inference finetune train decider /tmp/decider-job.json
         \\  antfly inference finetune train decider --teacher <decider-dir> <input.jsonl> <output-dir>
-        \\  The glide name remains available for training and adapter merge.
+        \\  The decider name remains available for training and adapter merge.
         \\  antfly inference finetune train laya /tmp/laya-job.json
         \\  antfly inference finetune run /tmp/recipe.json
         \\  antfly inference finetune dataset generate gemma4-pilot /tmp/pilot.jsonl --count 1000 --split train

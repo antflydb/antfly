@@ -522,6 +522,7 @@ const tiny_replay = encoder.Replay{ .seed = 0xfedcba9876543210, .micro_batch = 0
 const tiny_identity = seeded.StepIdentity{ .binding = @splat(7), .optimizer_step = 0x300000004, .microbatch = tiny_replay.micro_batch };
 
 test "boundary regional replay recipes use encoder ordinary and alternate closure with copied identities" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var tiny = try Tiny.init(a);
     defer tiny.graph.deinit();
@@ -546,6 +547,7 @@ test "boundary regional replay recipes use encoder ordinary and alternate closur
 }
 
 test "boundary regional replay refuses missing duplicate cyclic and over-budget recipes" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var tiny = try Tiny.init(a);
     defer tiny.graph.deinit();
@@ -602,10 +604,12 @@ fn exerciseGenerated(a: Allocator) !void {
 }
 
 test "boundary regional replay generated masks preserve all counter bits and free host staging before return" {
+    try built_architectures.skipUnless(.gliner);
     try exerciseGenerated(std.testing.allocator);
 }
 
 test "boundary regional replay generated setup and materialization unwind every allocation failure" {
+    try built_architectures.skipUnless(.gliner);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, exerciseGenerated, .{});
 }
 
@@ -671,14 +675,17 @@ fn invalidMaskSet(a: Allocator, recipes: *const Recipes, masks: []const Mask, io
 }
 
 test "boundary regional replay explicit mask pins reject mutation cancellation missing and duplicate names" {
+    try built_architectures.skipUnless(.gliner);
     try exerciseSupplied(std.testing.allocator);
 }
 
 test "boundary regional replay explicit mask metadata unwinds every allocation failure" {
+    try built_architectures.skipUnless(.gliner);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, exerciseSupplied, .{});
 }
 
 test "boundary regional replay cached recipes forget construction control and honor current request cancellation" {
+    try built_architectures.skipUnless(.gliner);
     const Gate = struct {
         calls: usize = 0,
         failure: ?anyerror = null,
@@ -725,6 +732,7 @@ test "boundary regional replay cached recipes forget construction control and ho
 }
 
 test "boundary regional replay terminal backing OOM is independent of earlier resize limit miss" {
+    try built_architectures.skipUnless(.gliner);
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     var owner = HostOwner{ .budget = .{ .backing = failing.allocator(), .limit = 32 } };
     owner.budget.failure_context = &owner;
@@ -743,3 +751,5 @@ test "boundary regional replay terminal backing OOM is independent of earlier re
     try std.testing.expectEqual(error.BoundaryReplayLimitExceeded, owner.translate(error.OutOfMemory));
     try std.testing.expectEqual(.declared_limit, owner.failure.?.kind);
 }
+
+const built_architectures = @import("../../architectures/built.zig");

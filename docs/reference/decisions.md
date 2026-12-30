@@ -7,11 +7,10 @@ predicate `probability` follow the [OpenAI Decisions conventions](https://develo
 Antfly adds embedding similarity answers, multi-choice selection and text
 batches. Supported hosted providers also accept multimodal evidence; see the
 [gateway decision contract](inference-gateway.md#public-contracts)
-for provider and method restrictions. The CUDA inference node accepts inline still
-images for Perplexity Decider v1.2 (Flash and 27B) and GLiDE-27B through the
-same decision endpoint and CLI. Other native
-trained checkpoints, embedding decisions and the browser use text.
-[Inline image requests](../guides/models/glide.mdx#run-glide-27b-on-cuda)
+for provider and method restrictions. Direct Perplexity Decider v1.2 on CUDA accepts ordered user messages
+with text and up to eight inline still images per item when the checkpoint
+includes vision weights. Other native trained checkpoints, embedding
+decisions and the browser use text.
 
 Choice values are strings and
 every question needs a unique name. See the [decision schema](../../specs/openapi/ai/decision.yaml).
@@ -24,7 +23,7 @@ Keep tracking IDs in the caller and map them to question names. Recheck
 thresholds on representative data whenever you rename a task.
 
 `/extract` retains entities, relations, attributes, structured records and
-ordinary classification. Standalone Perplexity Decider, GLiDE, Laya, OpenDecider and EmbeddingGemma
+ordinary classification. Standalone Perplexity Decider, Laya, OpenDecider and EmbeddingGemma
 workflows use `/decisions`. The unreleased extraction decision output and
 Boolean and ordinal decision modes have been removed.
 
@@ -216,8 +215,7 @@ predicates require trained deciders. A database handle alone does not configure
 SQL providers.
 
 Validate quality, thresholds and resource limits on your workload before
-deployment. Preparation and limits are in [Perplexity Decider and GLiDE](../guides/models/glide.mdx),
-[Laya](../guides/models/laya.mdx) and
+deployment. Preparation and limits are in [Laya](../guides/models/laya.mdx) and
 [EmbeddingGemma 2](../guides/models/embeddinggemma2.mdx).
 
 ## Decider cascades

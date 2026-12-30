@@ -746,6 +746,7 @@ fn verifyPrefillAdmission(model: *decoder.Decoder) !void {
 }
 
 test "CUDA Inkling 2 runs the fixed loop with all released text weights" {
+    try built_architectures.skipUnless(.inkling2);
     const allocator = std.testing.allocator;
     const dir = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.Inkling2FixtureRequired;
     var source = try checkpoint.Checkpoint.open(allocator, dir);
@@ -867,6 +868,7 @@ test "CUDA Inkling 2 runs the fixed loop with all released text weights" {
 const dense_matvec = @import("ops/cuda/dense_bf16_matvec.zig");
 
 test {
+    try built_architectures.skipUnless(.inkling2);
     _ = @import("ops/cuda/paged_relative_attention.zig");
 }
 
@@ -900,6 +902,7 @@ fn q8Reference(weights: []const u16, restored: []u16, products: []f64) void {
 }
 
 test "CUDA Q8 block attention projections restore, project, segment and batch" {
+    try built_architectures.skipUnless(.inkling2);
     const allocator = std.testing.allocator;
     var ctx = Context.initDefault() catch return error.SkipZigTest;
     defer ctx.deinit();
@@ -1014,6 +1017,7 @@ test "CUDA Q8 block attention projections restore, project, segment and batch" {
 }
 
 test "CUDA Inkling 2 Q8 block attention keeps one weight copy and follows the BF16 logits" {
+    try built_architectures.skipUnless(.inkling2);
     const allocator = std.testing.allocator;
     const dir = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.Inkling2FixtureRequired;
     var source = try checkpoint.Checkpoint.open(allocator, dir);
@@ -1081,3 +1085,5 @@ test "CUDA Inkling 2 Q8 block attention keeps one weight copy and follows the BF
         try std.testing.expect(resident[0] - resident[1] > 1 << 30);
     }
 }
+
+const built_architectures = @import("architectures/built.zig");

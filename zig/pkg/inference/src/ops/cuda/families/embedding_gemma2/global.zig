@@ -130,6 +130,7 @@ pub fn execute(ctx: *Context, module: *Encoder.Module, blas: *Blas, output: Buff
 }
 
 test "global MQA tile scratch is bounded and aligned for odd lengths" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const largest = try Layout.init(8192, 256);
     try std.testing.expectEqual(@as(usize, 50 * 1024 * 1024), largest.total_bytes);
     for ([_]usize{ 1, 17, 31, 32, 65, 257, 513, 8191, 8192 }) |n| {
@@ -145,6 +146,7 @@ test "global MQA tile scratch is bounded and aligned for odd lengths" {
 }
 
 test "global MQA qualified tiles cap scratch below 26 MiB" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     for (1..8193) |sequence| {
         const layout = try Layout.init(sequence, queryTile(sequence));
         try std.testing.expect(layout.total_bytes <= 26 * 1024 * 1024);
@@ -155,12 +157,14 @@ test "global MQA qualified tiles cap scratch below 26 MiB" {
 }
 
 test "global MQA rejects overlap and pointer overflow before GPU execution" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expect(disjoint(.{ .ptr = 0x1000, .len = 16 }, .{ .ptr = 0x1010, .len = 16 }));
     try std.testing.expect(!disjoint(.{ .ptr = 0x1000, .len = 32 }, .{ .ptr = 0x1010, .len = 16 }));
     try std.testing.expect(!disjoint(.{ .ptr = std.math.maxInt(u64) - 1, .len = 32 }, .{ .ptr = 0x1010, .len = 16 }));
 }
 
 test "global MQA retained scratch shares admission and releases failed growth" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Mock = struct {
         var next: usize = 256;
         fn current(_: @import("../../driver.zig").CUcontext) callconv(.c) c_int {
@@ -204,6 +208,7 @@ test "global MQA retained scratch shares admission and releases failed growth" {
 }
 
 test "global MQA failed growth and reused address invalidate captured workspace" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Mock = struct {
         fn current(_: @import("../../driver.zig").CUcontext) callconv(.c) c_int {
             return 0;
@@ -255,6 +260,7 @@ test "global MQA failed growth and reused address invalidate captured workspace"
 }
 
 test "global MQA failed physical free retains allocation and admission until retry" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Mock = struct {
         var fail_free = true;
         fn current(_: @import("../../driver.zig").CUcontext) callconv(.c) c_int {
@@ -297,3 +303,5 @@ test "global MQA failed physical free retains allocation and admission until ret
     try std.testing.expectEqual(@as(usize, 0), controller.snapshot().backend_scratch_bytes);
     try std.testing.expectEqual(@as(usize, 0), ctx.device_allocations.snapshot().live);
 }
+
+const built_architectures = @import("../../../../architectures/built.zig");

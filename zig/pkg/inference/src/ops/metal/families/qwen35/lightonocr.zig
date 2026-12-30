@@ -304,17 +304,20 @@ pub fn lightOnPackedCore(cb: *const ops.ComputeBackend, states: []const *MetalRe
 }
 
 test "LightOnOCR3 decoder weight descriptors retain only cached backing and release idle host mirrors" {
+    try built_architectures.skipUnless(.gpt);
     try checkLightOnWeightDescriptors(std.testing.allocator, true);
     try checkLightOnWeightDescriptors(std.testing.allocator, false);
 }
 
 test "LightOnOCR3 decoder weight descriptor allocation failures unwind owners and aliases" {
+    try built_architectures.skipUnless(.gpt);
     if (!build_options.enable_metal) return error.SkipZigTest;
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, checkLightOnWeightDescriptors, .{true});
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, checkLightOnWeightDescriptors, .{false});
 }
 
 test "LightOnOCR3 row reporting covers sixty-four cohorts without shift overflow" {
+    try built_architectures.skipUnless(.gpt);
     var seen: u64 = 0;
     for (1..65) |rows| {
         const bit = lightOnReportedRowBit(rows);
@@ -372,3 +375,5 @@ fn lightOnReportedRowBit(rows: usize) u64 {
     if (rows == 0 or rows > 64) return 0;
     return @as(u64, 1) << @as(u6, @intCast(rows - 1));
 }
+
+const built_architectures = @import("../../../../architectures/built.zig");

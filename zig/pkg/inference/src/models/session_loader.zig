@@ -66,17 +66,18 @@ pub const Host = struct {
 /// No numerical submission, environment mutation or budget widening occurs.
 fn reserveLoadPlan(host: Host, path: []const u8, backend: backends.BackendRuntime, limits: runtime.tier.memory.Limits, plan: *load_plan.ModelLoadAdmissionPlan, allow_automatic: *bool, failure: ?*runtime.tier.memory.AdmissionFailure) !Reservation {
     if (plan.bf16_source_bytes != 0) {
-        const mapped = try plan.mappedBf16Plan();
-        // Reserve the complete selected placement atomically before model
-        // construction. A host-cap denial leaves the ordinary GPU plan intact.
-        if (host.reserve_fn(host.context, path, backend, limits, mapped, host.required_residency, null)) |reservation| {
-            plan.* = mapped;
-            allow_automatic.* = false;
+        // Uploaded BF16 banks first. Where admission cannot fund them, the
+        // coherent device reads the same banks from the file's pages: the
+        // mapped placement, reserved atomically before model construction.
+        if (host.reserve_fn(host.context, path, backend, limits, plan.*, host.required_residency, null)) |reservation| {
+            allow_automatic.* = plan.optional_cuda_peak_weight_bytes != 0 or plan.optional_cuda_resident_weight_bytes != 0 or plan.automatic_cuda_plan_unfunded;
             return reservation;
         } else |err| switch (err) {
             error.ResourceLimitExceeded, error.ResourceTemporarilyUnavailable, error.MemoryBudgetExceeded => {},
             else => return err,
         }
+        plan.* = try plan.mappedBf16Plan();
+        allow_automatic.* = false;
     }
     var capture = runtime.tier.memory.AdmissionFailure.Capture.init(failure);
     const optional = plan.optional_cuda_peak_weight_bytes != 0 or plan.optional_cuda_resident_weight_bytes != 0;
@@ -307,7 +308,7 @@ fn loadPreferredWithArtifactsImpl(
     // MissingRequiredWeights, and callers were being told the file did not exist.
     var first_err: ?anyerror = null;
     var laya_resident_attempted = false;
-    const laya_candidate = man.hasCapability("typed_decisions") and !man.glide_declared;
+    const laya_candidate = man.hasCapability("typed_decisions") and !man.decider_declared;
     const laya_packed = laya_candidate and session_factory.isPackedLayaModel(allocator, construction_root);
     for (effective_backends) |backend| {
         if (source_session_manager.gliner_cuda_precision != null and backend != .cuda) continue;
@@ -334,18 +335,10 @@ fn loadPreferredWithArtifactsImpl(
             rememberPreferredLoadError(&first_err, error.A4bRequiresGpu);
             continue;
         }
-        // GLiDE decoders require Metal or CUDA. Skip CPU backends before artifact
+        // Decider requires Metal or CUDA. Skip CPU backends before artifact
         // verification and load admission reserve their weights.
-        if (man.decider_joint and backend != .cuda and backend != .metal) {
-            rememberPreferredLoadError(&first_err, error.UnsupportedGlideBackend);
-            continue;
-        }
-        if (man.glide_midloop and backend != .cuda) {
-            rememberPreferredLoadError(&first_err, error.UnsupportedGlideLoopedCheckpoint);
-            continue;
-        }
-        if (man.glide_declared and man.glide_backbone == .decoder and backend != .metal and backend != .cuda) {
-            rememberPreferredLoadError(&first_err, error.GlideDecoderRequiresGpu);
+        if (man.decider_declared and backend != .metal and backend != .cuda) {
+            rememberPreferredLoadError(&first_err, error.DeciderRequiresGpu);
             continue;
         }
         if (source_session_manager.kernel_jit.mode.failClosed() and
@@ -791,10 +784,9 @@ pub const ComponentConstruction = struct {
         }
         if (man.nativeCompanionPath()) |path| try self.artifacts().verifyPath(path);
         if (adapter) |selected| try self.artifacts().verifyPath(selected.weights);
-        if (man.glide_declared) if (man.config_path) |config| if (std.fs.path.dirname(config)) |root| {
-            const glide_mod = @import("glide.zig");
-            const files = [_][]const u8{ glide_mod.readout_file, glide_mod.decision_config_file, glide_mod.joint_config_file };
-            for (files[0..if (man.decider_joint) @as(usize, 3) else 2]) |name| {
+        if (man.decider_declared) if (man.config_path) |config| if (std.fs.path.dirname(config)) |root| {
+            const decider_mod = @import("decider.zig");
+            for ([_][]const u8{ decider_mod.readout_file, decider_mod.decision_config_file, decider_mod.joint_config_file }) |name| {
                 const path = try std.fs.path.join(self.artifacts().allocator, &.{ root, name });
                 defer self.artifacts().allocator.free(path);
                 try self.artifacts().verifyPath(path);
@@ -1161,7 +1153,7 @@ const TestLoadAdmissionProbe = struct {
     }
 };
 
-test "CUDA read-only BF16 bank managed admission chooses a funded placement before loading" {
+test "CUDA read-only BF16 bank managed admission uploads the banks where funded and maps them otherwise" {
     const plan_base = load_plan.ModelLoadAdmissionPlan{
         .peak = .{ .host_weight_bytes = 10, .backend_weight_bytes = 100 },
         .resident = .{ .host_weight_bytes = 8, .backend_weight_bytes = 90 },
@@ -1179,7 +1171,8 @@ test "CUDA read-only BF16 bank managed admission chooses a funded placement befo
             .{ .host_limit_bytes = 10, .backend_limit_bytes = 100, .combined_limit_bytes = 110 };
         var reserved = try reserveLoadPlan(probe.host(), "unused", .{ .backend = .cuda }, limits, &plan, &automatic, null);
         try std.testing.expectEqual(mapped, plan.bf16_host_funded);
-        try std.testing.expectEqual(@as(usize, if (mapped) 1 else 2), probe.calls);
+        // The uploaded placement is tried first.
+        try std.testing.expectEqual(@as(usize, if (mapped) 2 else 1), probe.calls);
         try reserved.lease.retain(plan.resident);
         try std.testing.expectEqual(@as(usize, if (mapped) 78 else 8), probe.controller.snapshot().host_weight_bytes);
         try std.testing.expectEqual(@as(usize, if (mapped) 26 else 90), probe.controller.snapshot().backend_weight_bytes);

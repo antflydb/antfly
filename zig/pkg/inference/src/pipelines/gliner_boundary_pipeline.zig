@@ -1293,6 +1293,7 @@ pub const ExpectedValue = struct {
     attributes: []const struct { name: []const u8, labels: []const Label },
 };
 test "gliner boundary record cardinality remains distinct from scalar presentation" {
+    try built_architectures.skipUnless(.gliner);
     const scalar: schema_mod.Field = .{ .name = "organization", .dtype = .str };
     try std.testing.expectEqual(schema_mod.Cardinality.zero_or_more, Work.fieldCardinality(scalar, false));
     try std.testing.expectEqual(schema_mod.Cardinality.required_one, Work.fieldCardinality(scalar, true));
@@ -2165,54 +2166,71 @@ fn publishedCheckpointParity(comptime variant: []const u8, comptime environment:
 }
 
 test "gliner boundary pipeline Python parity pinned small checkpoint all inference tasks" {
+    try built_architectures.skipUnless(.gliner);
     try publishedCheckpointParity("small", "ANTFLY_GLINER25_SMALL_MODEL_DIR", "pipeline_cases.json", false);
 }
 test "gliner boundary pipeline Python parity pinned base checkpoint all inference tasks" {
+    try built_architectures.skipUnless(.gliner);
     try publishedCheckpointParity("base", "ANTFLY_GLINER25_BASE_MODEL_DIR", "pipeline_cases_base.json", false);
 }
 test "gliner boundary pipeline Python parity pinned multi checkpoint all inference tasks" {
+    try built_architectures.skipUnless(.gliner);
     try publishedCheckpointParity("multi", "ANTFLY_GLINER25_MULTI_MODEL_DIR", "pipeline_cases_multi.json", false);
 }
 test "gliner boundary pipeline pinned multilingual v1 family reference" {
+    try built_architectures.skipUnless(.gliner);
     try familyCheckpointParity(multilingual_family_checkpoints[0]);
 }
 test "gliner boundary pipeline pinned multilingual Decide family reference" {
+    try built_architectures.skipUnless(.gliner);
     try familyCheckpointParity(multilingual_family_checkpoints[1]);
 }
 test "gliner boundary pipeline pinned multilingual v1 endpoint bounds" {
+    try built_architectures.skipUnless(.gliner);
     try familyCheckpointParity(multilingual_endpoint_checkpoints[0]);
 }
 test "gliner boundary pipeline pinned multilingual Decide endpoint bounds" {
+    try built_architectures.skipUnless(.gliner);
     try familyCheckpointParity(multilingual_endpoint_checkpoints[1]);
 }
 test "gliner boundary pipeline pinned multilingual v1 classification floor" {
+    try built_architectures.skipUnless(.gliner);
     try familyCheckpointParity(multilingual_classification_floor_checkpoints[0]);
 }
 test "gliner boundary pipeline pinned multilingual Decide classification floor" {
+    try built_architectures.skipUnless(.gliner);
     try familyCheckpointParity(multilingual_classification_floor_checkpoints[1]);
 }
 test "gliner boundary pipeline pinned multilingual v1 general classification bounds" {
+    try built_architectures.skipUnless(.gliner);
     try familyCheckpointParity(multilingual_general_classification_checkpoints[0]);
 }
 test "gliner boundary pipeline pinned multilingual Decide general classification bounds" {
+    try built_architectures.skipUnless(.gliner);
     try familyCheckpointParity(multilingual_general_classification_checkpoints[1]);
 }
 test "gliner boundary pipeline pinned multilingual v1 general entity bounds" {
+    try built_architectures.skipUnless(.gliner);
     try familyCheckpointParity(multilingual_general_entity_checkpoints[0]);
 }
 test "gliner boundary pipeline pinned multilingual Decide general entity bounds" {
+    try built_architectures.skipUnless(.gliner);
     try familyCheckpointParity(multilingual_general_entity_checkpoints[1]);
 }
 test "gliner boundary pipeline pinned multilingual v1 clean entity short bound" {
+    try built_architectures.skipUnless(.gliner);
     try familyCheckpointParity(multilingual_clean_entity_short_checkpoints[0]);
 }
 test "gliner boundary pipeline pinned multilingual Decide clean entity short bound" {
+    try built_architectures.skipUnless(.gliner);
     try familyCheckpointParity(multilingual_clean_entity_short_checkpoints[1]);
 }
 test "gliner boundary pipeline pinned multilingual v1 source word floor" {
+    try built_architectures.skipUnless(.gliner);
     try familyCheckpointParity(multilingual_source_word_floor_checkpoints[0]);
 }
 test "gliner boundary pipeline pinned multilingual Decide source word floor" {
+    try built_architectures.skipUnless(.gliner);
     try familyCheckpointParity(multilingual_source_word_floor_checkpoints[1]);
 }
 
@@ -2338,9 +2356,11 @@ fn convertedCheckpointParity(comptime variant: []const u8, comptime environment:
 }
 
 test "gliner boundary pipeline Python parity converted fp16 encoder base checkpoint all inference tasks native" {
+    try built_architectures.skipUnless(.gliner);
     try convertedCheckpointParity("base", "ANTFLY_GLINER25_BASE_FP16_MODEL_DIR", "pipeline_cases_base.json", .native);
 }
 test "gliner boundary pipeline Python parity converted fp16 encoder base checkpoint all inference tasks metal" {
+    try built_architectures.skipUnless(.gliner);
     try convertedCheckpointParity("base", "ANTFLY_GLINER25_BASE_FP16_MODEL_DIR", "pipeline_cases_base.json", .metal);
 }
 
@@ -2397,6 +2417,7 @@ fn classificationTestBatch(a: Allocator, schemas: []const *const schema_mod.Comp
 }
 
 test "gliner microbatch decoding isolates row budgets cancellation and preserves shared scorer failures" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const fixtures = @import("../architectures/gliner/boundary_parity_test.zig");
     const config_bytes = try fixtures.fixtureBytes(a, "models/base/config.json");
@@ -2491,6 +2512,7 @@ test "gliner microbatch decoding isolates row budgets cancellation and preserves
 }
 
 test "gliner boundary pipeline enum validators cover source free fallback required fields and literal override" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const regex = @import("extraction_regex.zig");
     const fixtures = @import("../architectures/gliner/boundary_parity_test.zig");
@@ -2611,6 +2633,7 @@ test "gliner boundary pipeline enum validators cover source free fallback requir
 }
 
 test "gliner boundary classification presentation shares temperature fallback precision and limits" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var ordinary = try schema_mod.compile(a,
         \\{"classifications":[{"name":"pick","labels":["first","second","third"],"top_k":2},{"name":"tags","labels":["a","b"],"multi_label":true,"threshold":0.99}]}
@@ -2656,6 +2679,7 @@ test "gliner boundary classification presentation shares temperature fallback pr
 }
 
 test "ordinary classification threshold endpoints include exact sigmoid probabilities" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var compiled = try schema_mod.compile(a,
         \\{"classifications":[{"name":"all","labels":["zero","one"],"multi_label":true,"activation":"sigmoid","threshold":0},{"name":"exact_one","labels":["zero","one"],"multi_label":true,"activation":"sigmoid","threshold":1},{"name":"fallback","labels":["zero","also_zero"],"multi_label":true,"activation":"sigmoid","threshold":0.99}]}
@@ -2688,6 +2712,7 @@ test "ordinary classification threshold endpoints include exact sigmoid probabil
 }
 
 test "gliner boundary classification top_k preserves ordinary and structured presentation" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var ordinary = try schema_mod.compile(a,
         \\{"classifications":[{"name":"pick","labels":["a","b","c"],"top_k":2},{"name":"one","labels":["x","y"],"top_k":1},{"name":"tags","labels":["left","right"],"multi_label":true,"top_k":1}]}
@@ -2750,6 +2775,7 @@ test "gliner boundary classification top_k preserves ordinary and structured pre
 }
 
 test "gliner boundary pipeline attribute labels consume the shared value budget" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const fixtures = @import("../architectures/gliner/boundary_parity_test.zig");
     const config_bytes = try fixtures.fixtureBytes(a, "models/base/config.json");
@@ -2810,10 +2836,12 @@ test "gliner boundary pipeline attribute labels consume the shared value budget"
 }
 
 test "gliner boundary pipeline Python parity Transformers base wrapper all inference tasks" {
+    try built_architectures.skipUnless(.gliner);
     try publishedCheckpointParity("base", "ANTFLY_GLINER25_BASE_MODEL_DIR", "pipeline_cases_base.json", true);
 }
 
 test "gliner microbatch record row shape rejection preserves healthy peer" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const fixtures = @import("../architectures/gliner/boundary_parity_test.zig");
     const config_bytes = try fixtures.fixtureBytes(a, "models/base/config.json");
@@ -2898,6 +2926,7 @@ fn restrictLiteralChoices(a: Allocator, text: []const u8, choices: []const []con
 }
 
 test "gliner boundary literal choice fields abstain without a mention" {
+    try built_architectures.skipUnless(.gliner);
     var allowed: [2]bool = undefined;
     const choices = &.{ "customer", "pilot" };
     try restrictLiteralChoices(std.testing.allocator, "Which export format?", choices, &allowed, .{});
@@ -2905,3 +2934,5 @@ test "gliner boundary literal choice fields abstain without a mention" {
     try restrictLiteralChoices(std.testing.allocator, "The pilot is live.", choices, &allowed, .{});
     try std.testing.expectEqualSlices(bool, &.{ false, true }, &allowed);
 }
+
+const built_architectures = @import("../architectures/built.zig");

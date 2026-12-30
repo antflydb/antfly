@@ -530,6 +530,7 @@ fn upload(a: std.mem.Allocator, runtime: *metal.RawMetalDecodeRuntime, bytes: []
 }
 
 test "Inkling Metal attention weights preserve packed offsets and local/global layout" {
+    try built_architectures.skipUnless(.inkling2);
     if (!@import("build_options").enable_metal or !metal.metalDeviceAvailable()) return error.SkipZigTest;
     var provider = try @import("../backends/metal_native_provider.zig").MetalNativeProvider.create();
     defer provider.deinitOwned();
@@ -645,6 +646,7 @@ test "Inkling Metal attention weights preserve packed offsets and local/global l
 }
 
 test "Inkling Metal attention weights drive local and global visits across committed pages" {
+    try built_architectures.skipUnless(.inkling2);
     if (!@import("build_options").enable_metal or !metal.metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
     const kv = @import("../runtime/kv/hybrid_paged.zig");
@@ -744,6 +746,7 @@ test "Inkling Metal attention weights drive local and global visits across commi
 }
 
 test "Inkling Metal grouped decoder projections match separate released weights" {
+    try built_architectures.skipUnless(.inkling2);
     if (!@import("build_options").enable_metal or !metal.metalDeviceAvailable()) return error.SkipZigTest;
     const dir = @import("antfly_platform").env.getenv("ANTFLY_INKLING2_METAL_MODEL_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -826,3 +829,5 @@ test "Inkling Metal grouped decoder projections match separate released weights"
         }
     };
 }
+
+const built_architectures = @import("built.zig");

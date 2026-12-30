@@ -353,7 +353,8 @@ fn readItem(a: A, value: V, allow_images: bool, serialized_bytes: *usize) !Item 
     return .{ .input = try std.mem.join(a, "\n", parts.items), .images = images, .from_messages = true };
 }
 
-/// Typed runtime parser. Only the GLiDE execution route consumes image evidence.
+/// Typed runtime parser that keeps message and image evidence; the runtime
+/// decides whether the selected model can consume it.
 pub fn parseValueWithImageEvidence(a: A, value: V) !Request {
     return parseValueImpl(a, value, true);
 }
@@ -760,12 +761,12 @@ test "decisions native batches reject message evidence after the public hosted s
     ));
 }
 
-test "native GLiDE image evidence retains ordered images and text" {
+test "native typed decisions image evidence retains ordered images and text" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const value = try std.json.parseFromSliceLeaky(V, a,
-        \\{"model":"glide","inputs":[{"input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AA=="},{"type":"input_text","text":"first line"},{"type":"input_image","image_url":"data:image/png;base64,AQ=="},{"type":"input_text","text":"second line"}]}]},{"input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AQ=="}]}]}],"questions":[{"name":"are_red","type":"predicate","instructions":"Are both images red?"}]}
+        \\{"model":"native","inputs":[{"input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AA=="},{"type":"input_text","text":"first line"},{"type":"input_image","image_url":"data:image/png;base64,AQ=="},{"type":"input_text","text":"second line"}]}]},{"input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AQ=="}]}]}],"questions":[{"name":"are_red","type":"predicate","instructions":"Are both images red?"}]}
     , .{});
     const parsed = try parseValueWithImageEvidence(a, value);
     try std.testing.expectEqualStrings("first line\nsecond line", parsed.items[0].input);
@@ -777,12 +778,12 @@ test "native GLiDE image evidence retains ordered images and text" {
     try std.testing.expectError(error.InvalidDecideRequest, parseValue(a, value));
 }
 
-test "native GLiDE accepts text messages in a uniform mixed evidence batch" {
+test "native typed decisions accepts text messages in a uniform mixed evidence batch" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const value = try std.json.parseFromSliceLeaky(V, a,
-        \\{"model":"glide","inputs":[{"input":[{"role":"user","content":"first"},{"role":"user","content":[{"type":"input_text","text":"second"}]}]},{"input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]}]},{"input":"plain"}],"questions":[{"name":"yes","type":"predicate","instructions":"Yes?"}]}
+        \\{"model":"native","inputs":[{"input":[{"role":"user","content":"first"},{"role":"user","content":[{"type":"input_text","text":"second"}]}]},{"input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]}]},{"input":"plain"}],"questions":[{"name":"yes","type":"predicate","instructions":"Yes?"}]}
     , .{});
     const parsed = try parseValueWithImageEvidence(a, value);
     try std.testing.expectEqualStrings("first\nsecond", parsed.items[0].input);
@@ -793,12 +794,12 @@ test "native GLiDE accepts text messages in a uniform mixed evidence batch" {
     try std.testing.expectError(error.InvalidDecideRequest, parseValue(a, value));
 }
 
-test "native GLiDE charges serialized image messages and repeated shared context" {
+test "native typed decisions charges serialized image messages and repeated shared context" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var request = try std.json.parseFromSliceLeaky(V, a,
-        \\{"model":"glide","context_version":1,"contexts":["x"],"inputs":[{"context_index":0,"input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]}]}],"questions":[{"name":"red","type":"predicate","instructions":"Red?"}]}
+        \\{"model":"native","context_version":1,"contexts":["x"],"inputs":[{"context_index":0,"input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]}]}],"questions":[{"name":"red","type":"predicate","instructions":"Red?"}]}
     , .{});
     const entries = &request.object.getPtr("inputs").?.array;
     const item = entries.items[0];

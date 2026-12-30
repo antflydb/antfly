@@ -56,7 +56,17 @@ pub fn Peer(comptime Log: type) type {
 
         const VoterSnapshotTransfer = struct {
             mutex: std.Io.Mutex = .init,
-            image: ?struct { file: std.Io.File, index: u64, expires_ns: i96 } = null,
+            image: ?struct { file: std.Io.File, index: u64, expires_ns: i96, sent_until: u64 = 0 } = null,
+
+            // An active transfer can take longer than a minute. Only a new
+            // high-water mark extends the pin, so duplicate requests and
+            // probes for a different image cannot retain an old generation.
+            fn sent(self: *VoterSnapshotTransfer, io: std.Io, through: u64) void {
+                const image = &self.image.?;
+                if (through <= image.sent_until) return;
+                image.sent_until = through;
+                image.expires_ns = std.Io.Clock.now(.awake, io).nanoseconds + std.time.ns_per_min;
+            }
 
             fn close(self: *VoterSnapshotTransfer, io: std.Io) void {
                 if (self.image) |image| image.file.close(io);
@@ -133,6 +143,22 @@ pub fn Peer(comptime Log: type) type {
         pub const VoterSnapshotDonor = struct {
             history: VoterHistoryClient,
             snapshot: @FieldType(Log.Compaction, "snapshot"),
+
+            pub fn stageSnapshot(self: *const VoterSnapshotDonor, a: std.mem.Allocator, io: std.Io, root: std.Io.Dir, generation: std.Io.Dir) !void {
+                if (self.snapshot.index != self.history.upper) return error.WrongApplicationHistory;
+                var receiver = self.history.config;
+                receiver.node = self.history.transfer.receiver;
+                try self.history.transfer.stageVoterSnapshot(
+                    a,
+                    io,
+                    root,
+                    generation,
+                    compaction_snapshot_name,
+                    try receiver.enrollmentIdentity(),
+                    self.snapshot.index,
+                    self.snapshot.hash,
+                );
+            }
         };
 
         pub fn voterSnapshotDonor(self: *const Self, a: std.mem.Allocator, node: u64, context: operation.RequestContext) !?VoterSnapshotDonor {
@@ -215,6 +241,8 @@ pub fn Peer(comptime Log: type) type {
             through: u64 = 0,
             upper: ?u64 = null,
             rounds: u64 = 0,
+            // Scheduling hint under mutex. Never contains read evidence.
+            preferred: [n]bool = @splat(false),
         };
 
         pub fn executor(self: *Self) http.RequestExecutor {
@@ -445,7 +473,7 @@ pub fn Peer(comptime Log: type) type {
                 };
             };
             defer transfer.file.close(self.io);
-            return self.encodeSnapshotChunk(a, transfer.request, &transfer.key, try Wire.tag(bytes), transfer.request.message.learner_snapshot_chunk, transfer.file);
+            return self.encodeSnapshotChunk(a, transfer.request, &transfer.key, try Wire.tag(bytes), transfer.request.message.learner_snapshot_chunk, transfer.file, null);
         }
 
         // Called with the peer mutex held, including for archived pieces.
@@ -563,7 +591,7 @@ pub fn Peer(comptime Log: type) type {
         fn handleHandoffChunk(self: *Self, a: std.mem.Allocator, req: Wire.Frame, key: *const [32]u8, correlation: @TypeOf(@as(Wire.Frame, undefined).correlation), inherited: bool) ![]u8 {
             const file = try self.handoffArchive(a, req, inherited);
             defer if (file) |archive| archive.close(self.io);
-            return self.encodeSnapshotChunk(a, req, key, correlation, req.message.handoff_snapshot_chunk, file);
+            return self.encodeSnapshotChunk(a, req, key, correlation, req.message.handoff_snapshot_chunk, file, null);
         }
 
         fn voterSnapshotAnchor(self: *Self) !?@FieldType(Log.Compaction, "snapshot") {
@@ -586,7 +614,7 @@ pub fn Peer(comptime Log: type) type {
             const now = std.Io.Clock.now(.awake, self.io).nanoseconds;
             if (transfer.image) |image| if (image.expires_ns <= now) transfer.close(self.io);
             const file = try self.openVoterSnapshot(transfer, req.slot.index, now);
-            return self.encodeSnapshotChunk(a, req, key, correlation, req.message.voter_snapshot_chunk, file);
+            return self.encodeSnapshotChunk(a, req, key, correlation, req.message.voter_snapshot_chunk, file, transfer);
         }
 
         /// Pin one immutable image per requesting voter. The open file
@@ -622,7 +650,7 @@ pub fn Peer(comptime Log: type) type {
             for (&self.voter_snapshot_transfers) |*transfer| transfer.close(self.io);
         }
 
-        fn encodeSnapshotChunk(self: *Self, a: std.mem.Allocator, req: Wire.Frame, key: *const [32]u8, correlation: @TypeOf(@as(Wire.Frame, undefined).correlation), chunk: Wire.SnapshotChunk, archive: ?std.Io.File) ![]u8 {
+        fn encodeSnapshotChunk(self: *Self, a: std.mem.Allocator, req: Wire.Frame, key: *const [32]u8, correlation: @TypeOf(@as(Wire.Frame, undefined).correlation), chunk: Wire.SnapshotChunk, archive: ?std.Io.File, transfer: ?*VoterSnapshotTransfer) ![]u8 {
             var owned: ?[]u8 = null;
             defer if (owned) |bytes| a.free(bytes);
             const message: Wire.Message = piece: {
@@ -640,13 +668,17 @@ pub fn Peer(comptime Log: type) type {
                     return error.InvalidApplicationSnapshot;
                 break :piece .{ .handoff_snapshot_piece = .{ .image_id = id, .total = total, .offset = chunk.offset, .bytes = bytes } };
             };
-            return Wire.encode(a, key, self.config.max_frame_bytes, .{
+            const encoded = try Wire.encode(a, key, self.config.max_frame_bytes, .{
                 .from = req.to,
                 .to = req.from,
                 .slot = req.slot,
                 .correlation = correlation,
                 .message = message,
             });
+            if (transfer) |pin| if (message == .handoff_snapshot_piece) {
+                pin.sent(self.io, chunk.offset + message.handoff_snapshot_piece.bytes.len);
+            };
+            return encoded;
         }
 
         fn historyRange(self: *Self, a: std.mem.Allocator, first: u64, upper: u64, range: Wire.RangeRequest, out: *std.Io.Writer.Allocating) !Wire.Message {
@@ -1662,6 +1694,13 @@ pub fn Peer(comptime Log: type) type {
             _ = try self.readQuorumWithLocal(null, required, true);
         }
 
+        /// A storage callback may hold a lease needed by local apply. Never
+        /// wait on the replica mutex or apply a prefix from this path.
+        pub fn requireStorageReaders(self: *Self, required: u64) !void {
+            if (required == 0) return error.ReadCapabilityUnavailable;
+            _ = try self.runReadProbes(null, required, true, null, .storage);
+        }
+
         /// Query one member using the normal authenticated read probe. Its
         /// response is a liveness hint, never a quorum proof.
         pub fn probeVoter(self: *Self, node: u64) !u64 {
@@ -1672,8 +1711,9 @@ pub fn Peer(comptime Log: type) type {
         }
 
         const ProbePurpose = enum { capability, maintenance };
+        pub const DecoderSupport = enum { supported, incompatible, unavailable };
 
-        fn decoderReady(self: *Self, voter: usize, required: u16, purpose: ProbePurpose) !bool {
+        fn probeDecoder(self: *Self, voter: usize, required: u16, purpose: ProbePurpose) !DecoderSupport {
             var nonce: [32]u8 = undefined;
             try self.io.randomSecure(&nonce);
             const message: Wire.Message = switch (purpose) {
@@ -1682,10 +1722,36 @@ pub fn Peer(comptime Log: type) type {
             };
             var got = self.call(voter, try self.log.slot(1), message) catch |err| switch (err) {
                 error.Canceled, error.OutOfMemory => return err,
-                else => return false,
+                else => return .unavailable,
             };
             defer got.response.deinit(self.alloc);
-            return got.message.decoder_version >= required;
+            return if (got.message.decoder_version >= required) .supported else .incompatible;
+        }
+
+        /// A failed RPC provides no version evidence. Catalog operations
+        /// negotiating a decoder floor may fall back only after a voter
+        /// actually advertises an incompatible version.
+        pub fn decoderSupport(self: *Self, required: u16) !DecoderSupport {
+            if (required == 0) return .incompatible;
+            const Calls = RemoteCalls(probeDecoder);
+            var events: [n]Calls.Event = undefined;
+            var calls = Calls.init(self.io, &events);
+            defer calls.selected.cancelDiscard();
+            for (0..n) |voter| {
+                if (voter != self.log.local) calls.start(.{ self, voter, required, .capability });
+            }
+            // An explicit negative is conclusive. A timeout must neither
+            // mask an incompatible peer nor count as a positive reply.
+            var evidence = try self.probeDecoder(self.log.local, required, .capability);
+            if (evidence == .incompatible) return .incompatible;
+            for (1..n) |_| {
+                switch (try (try calls.next()).reply) {
+                    .incompatible => return .incompatible,
+                    .unavailable => evidence = .unavailable,
+                    .supported => {},
+                }
+            }
+            return evidence;
         }
 
         /// The local decoder ceiling is fixed for this process. Waiting for
@@ -1698,10 +1764,7 @@ pub fn Peer(comptime Log: type) type {
         /// Callers still have to commit the activation in this configuration.
         /// An older binary, an unavailable member or a sealed log fails closed.
         pub fn requireDecoderVersion(self: *Self, required: u16) !void {
-            try self.requireLocalDecoderVersion(required);
-            for (0..n) |voter| {
-                if (!try self.decoderReady(voter, required, .capability)) return error.ApplicationDecoderUnavailable;
-            }
+            if (try self.decoderSupport(required) != .supported) return error.ApplicationDecoderUnavailable;
         }
 
         /// A capability already activated by all voters can keep operating
@@ -1713,12 +1776,20 @@ pub fn Peer(comptime Log: type) type {
         /// Confirm a majority of the current configuration using only the
         /// supplied voters. Reconfiguration can exclude retiring voters.
         pub fn requireDecoderQuorumAmong(self: *Self, required: u16, eligible: []const u64) !void {
-            return self.requireProbeQuorum(required, eligible, .capability);
+            if (try self.decoderQuorumSupportAmong(required, eligible) != .supported)
+                return error.ApplicationDecoderUnavailable;
         }
 
-        fn requireProbeQuorum(self: *Self, required: u16, eligible: []const u64, purpose: ProbePurpose) !void {
+        /// A live quorum takes precedence over negative replies from a
+        /// minority. Without a quorum, distinguish a known decoder mismatch
+        /// from a missing vote so callers can require independent evidence.
+        pub fn decoderQuorumSupportAmong(self: *Self, required: u16, eligible: []const u64) !DecoderSupport {
+            return self.probeQuorum(required, eligible, .capability);
+        }
+
+        fn probeQuorum(self: *Self, required: u16, eligible: []const u64, purpose: ProbePurpose) !DecoderSupport {
             try self.requireLocalDecoderVersion(required);
-            const Calls = RemoteCalls(decoderReady);
+            const Calls = RemoteCalls(probeDecoder);
             var events: [n]Calls.Event = undefined;
             var calls = Calls.init(self.io, &events);
             defer calls.selected.cancelDiscard();
@@ -1728,13 +1799,19 @@ pub fn Peer(comptime Log: type) type {
                 calls.start(.{ self, voter, required, purpose });
                 probes += 1;
             }
-            if (!try self.decoderReady(self.log.local, required, .capability)) return error.ApplicationDecoderUnavailable;
+            if (try self.probeDecoder(self.log.local, required, .capability) != .supported)
+                return error.ApplicationDecoderUnavailable;
             var ready: usize = @intFromBool(std.mem.indexOfScalar(u64, eligible, self.log.config.node) != null);
+            var missing: DecoderSupport = .unavailable;
             for (0..probes) |_| {
-                if (ready > n / 2) return;
-                if (try (try calls.next()).reply) ready += 1;
+                if (ready > n / 2) return .supported;
+                switch (try (try calls.next()).reply) {
+                    .supported => ready += 1,
+                    .incompatible => missing = .incompatible,
+                    .unavailable => {},
+                }
             }
-            if (ready <= n / 2) return error.ApplicationDecoderUnavailable;
+            return if (ready > n / 2) .supported else missing;
         }
 
         /// A draining voter keeps serving but stops counting toward other
@@ -1773,7 +1850,8 @@ pub fn Peer(comptime Log: type) type {
                 others[count] = node;
                 count += 1;
             }
-            try self.requireProbeQuorum(self.config.maintenance_decoder_version orelse self.config.decoder_version, &others, .maintenance);
+            if (try self.probeQuorum(self.config.maintenance_decoder_version orelse self.config.decoder_version, &others, .maintenance) != .supported)
+                return error.ApplicationDecoderUnavailable;
         }
 
         fn readQuorum(self: *Self, required: u64, all: bool) !u64 {
@@ -1798,9 +1876,11 @@ pub fn Peer(comptime Log: type) type {
             // and captures its own snapshot under the replica mutex.
             const through = batch.registered.load(.seq_cst);
             batch.rounds +|= 1;
-            const upper: ?u64 = self.readQuorumWithLocal(null, required, all) catch |err| blk: {
+            const preferred: ?*[n]bool = if (!all and required == 0 and n > 1) &batch.preferred else null;
+            const upper: ?u64 = self.runReadProbes(null, required, all, preferred, .normal) catch |err| blk: {
                 // Cancellation and resource failures belong to the caller.
                 if (err != unavailable) return err;
+                if (preferred) |hint| hint.* = @splat(false);
                 break :blk null;
             };
             batch.required = required;
@@ -1813,30 +1893,83 @@ pub fn Peer(comptime Log: type) type {
         // Even a reachable majority cannot speak for an older voter. Reuse
         // the normal parallel probes so there is no second round or cache.
         fn readQuorumWithLocal(self: *Self, local_bound: ?u64, required: u64, all: bool) !u64 {
+            return self.runReadProbes(local_bound, required, all, null, .normal);
+        }
+
+        const ReadReply = struct { voter: usize, upper: u64 };
+
+        // Most reads can finish on the same warm connections. Launching
+        // and then canceling a redundant HTTP request on every read tears
+        // down those peers' TLS connections. Start the remaining probes
+        // immediately on a failure, or after at most one short delay.
+        const FirstProbes = struct {
+            ready: std.Io.Event = .unset,
+            pending: std.atomic.Value(usize) = .init(n / 2),
+        };
+
+        fn remoteReadProbe(self: *Self, voter: usize, nonce: [32]u8, required: u64, first: ?*FirstProbes) anyerror!ReadReply {
+            const bound = self.probe(voter, nonce, required) catch |err| {
+                if (first) |signal| signal.ready.set(self.io);
+                return err;
+            };
+            if (first) |signal| {
+                if (signal.pending.fetchSub(1, .release) == 1) signal.ready.set(self.io);
+            }
+            return .{ .voter = voter, .upper = bound };
+        }
+
+        fn runReadProbes(self: *Self, local_bound: ?u64, required: u64, all: bool, preferred: ?*[n]bool, caller: enum { normal, storage }) !u64 {
             if (required != 0 and (local_bound != null or self.config.read_capabilities & required != required))
                 return error.ReadCapabilityUnavailable;
+            const local = if (caller == .storage) blk: {
+                if (!self.mutex.tryLock()) return error.ReadUnavailable;
+                defer self.mutex.unlock(self.io);
+                if (self.log.sealed != null) return error.ConfigurationSealed;
+                break :blk try self.log.readUpperBound();
+            } else local_bound;
             const needed: usize = if (all) n else n / 2 + 1;
             var nonce: [32]u8 = undefined;
             try self.io.randomSecure(&nonce);
-            const Calls = RemoteCalls(probe);
+            const Calls = RemoteCalls(remoteReadProbe);
             var events: [n]Calls.Event = undefined;
+            var first: FirstProbes = .{};
             var calls = Calls.init(self.io, &events);
             defer calls.selected.cancelDiscard();
-            for (0..n) |voter| {
-                if (voter != self.log.local) calls.start(.{ self, voter, nonce, required });
+            const early: [n]bool = if (preferred) |hint| hint.* else @splat(false);
+            std.debug.assert(!early[self.log.local]);
+            for (early, 0..) |preferred_voter, voter| {
+                if (preferred_voter) calls.start(.{ self, voter, nonce, required, &first });
             }
-            var upper = local_bound orelse try self.probe(self.log.local, nonce, required);
+            // Under executor pressure a queued probe only runs in next().
+            // Never park waiting for work that needs this thread to run.
+            const wait_ms = @min(self.config.request_timeout_ms / 8, 4);
+            if (calls.running == needed - 1 and calls.running != 0 and wait_ms != 0) {
+                first.ready.waitTimeout(self.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(wait_ms) } }) catch |err| switch (err) {
+                    error.Canceled => return err,
+                    error.Timeout => {},
+                };
+            }
+            if (preferred == null or first.pending.load(.acquire) != 0) {
+                for (0..n) |voter| {
+                    if (voter == self.log.local or early[voter]) continue;
+                    calls.start(.{ self, voter, nonce, required, null });
+                }
+            }
+            var upper = local orelse try self.probe(self.log.local, nonce, required);
             var replies: usize = 1;
-            for (1..n) |_| {
+            var responders: [n]bool = @splat(false);
+            for (0..calls.running + calls.count) |_| {
                 if (replies >= needed) break;
-                const bound = (try calls.next()).reply catch |err| switch (err) {
+                const reply = (try calls.next()).reply catch |err| switch (err) {
                     error.OutOfMemory, error.Canceled => return err,
                     else => if (all) return error.ReadCapabilityUnavailable else continue,
                 };
-                upper = @max(upper, bound);
+                upper = @max(upper, reply.upper);
+                responders[reply.voter] = true;
                 replies += 1;
             }
             if (replies < needed) return if (required == 0) error.QuorumUnavailable else error.ReadCapabilityUnavailable;
+            if (preferred) |hint| hint.* = responders;
             return upper;
         }
 
@@ -2015,6 +2148,10 @@ pub fn Peer(comptime Log: type) type {
         fn readPrefix(self: *Self, sink: anytype, random: std.Random, max_entries: usize, max_rounds: usize, capture: anytype, required: u64, all: bool, comptime wait_for_writer: bool, prefix: ?*[32]u8) !u64 {
             const upper = try self.readQuorum(required, all);
             var entries = max_entries;
+            // A cold follower can yield the native writer between consecutive
+            // entries. Keep the quorum bound and repair budget across those
+            // yields. A busy writer must not start an unbounded apply loop.
+            var writer_retries = @min(max_entries, 32);
             var repair: ReadRepair = .{ .rounds = max_rounds };
             defer if (repair.retained) |frame| frame.deinit();
             defer if (repair.batch) |*pending| pending.response.deinit(self.alloc);
@@ -2022,7 +2159,7 @@ pub fn Peer(comptime Log: type) type {
             while (true) {
                 if (wait_for_writer and retry_ms != 0)
                     try self.io.sleep(.fromMilliseconds(retry_ms), .awake);
-                const progress = blk: {
+                const progress: ?ApplyProgress = blk: {
                     try self.io.checkCancel();
                     try self.mutex.lock(self.io);
                     defer self.mutex.unlock(self.io);
@@ -2032,12 +2169,18 @@ pub fn Peer(comptime Log: type) type {
                     const target = if (@TypeOf(capture) == @TypeOf(null)) upper else @max(upper, self.log.committed);
                     if (self.log.raftReturnCut() != null) return error.ConfigurationSealed;
                     const progress = self.advanceApplicationLocked(sink, target, &entries, if (repair.retained) |*frame| frame else null) catch |err| {
-                        if (!wait_for_writer or (err != error.RaftApplyWriterUnavailable and err != error.StorageOwnerAdmissionPending))
-                            return err;
-                        // Continue unwinds the mutex before the cancellable
-                        // sleep. Recheck the seal and current commit on wake.
-                        retry_ms = @min(20, @max(1, retry_ms * 2));
-                        continue;
+                        if (err != error.RaftApplyWriterUnavailable and err != error.StorageOwnerAdmissionPending) return err;
+                        if (wait_for_writer) {
+                            // Work discovery has a cancellation deadline. The
+                            // mutex unwinds before sleeping at the loop head.
+                            retry_ms = @min(20, @max(1, retry_ms * 2));
+                            continue;
+                        }
+                        const Sink = @typeInfo(@TypeOf(sink)).pointer.child;
+                        if (comptime !@hasDecl(Sink, "isApplyRetryable")) return err;
+                        if (writer_retries == 0 or !sink.isApplyRetryable(err)) return err;
+                        writer_retries -= 1;
+                        break :blk null;
                     };
                     if (repair.retained) |frame| {
                         frame.deinit();
@@ -2052,7 +2195,12 @@ pub fn Peer(comptime Log: type) type {
                     }
                     break :blk progress;
                 };
-                switch (progress) {
+                // Let the writer and inbound peers run without the replica
+                // lock. Cancellation remains observable between entries.
+                switch (progress orelse {
+                    try self.io.sleep(.fromMilliseconds(1), .awake);
+                    continue;
+                }) {
                     .ready => unreachable,
                     .advanced => continue,
                     .missing => |slot| {

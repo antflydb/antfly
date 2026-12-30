@@ -382,7 +382,18 @@ func TestCandidateEvidence(t *testing.T) {
 		text string
 		ok   bool
 	}{
-		{"heading\nEFTA00004931", true}, {"![Image Description: generated] EFTA00004931", false}, {"![label](generated) EFTA00004931", false}, {"EFTA0004931", false}, {"EFTA000049310", false}, {"EFT A00004931", false}, {"<FiGuRe>description</figure> EFTA00004931", false}, {"", false},
+		{"heading\nEFTA00004931", true},
+		{"ordinary punctuation![aside] EFTA00004931", true},
+		{"  ![A camera outdoors]\nEFTA00004931", false},
+		{"EFTA00004931\r\n\t![Top Image: generated]", false},
+		{"![Two people\nby a door]\nEFTA00004931", false},
+		{"![Image Description: generated] EFTA00004931", false},
+		{"![label](generated) EFTA00004931", false},
+		{"EFTA0004931", false},
+		{"EFTA000049310", false},
+		{"EFT A00004931", false},
+		{"<FiGuRe>description</figure> EFTA00004931", false},
+		{"", false},
 	} {
 		if err := candidateEvidence(id, 9, tc.text); (err == nil) != tc.ok {
 			t.Errorf("%q: %v", tc.text, err)

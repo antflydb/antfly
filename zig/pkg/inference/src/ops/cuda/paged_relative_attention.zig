@@ -30,6 +30,10 @@ const Program = embedded.EmbeddedModule(struct {
 const head_dim = 128;
 const partial_width = head_dim + 2;
 const keys_per_split = 128;
+/// Two to this many rows without a replay position split each row's keys
+/// as the row's own one-row call does (`key_tile` zero tells the kernel),
+/// so a speculative verifier's rows equal one-row decode steps bit for bit.
+const per_row_max_rows = 8;
 /// One block per KV head shares each key with its three query heads; the
 /// per-head `parallel_chunks` reads it three times. Both give the same
 /// partial bits, and on a GB10 the shared program is level at 136 keys and
@@ -62,6 +66,8 @@ const page_rows_min_queries = 16;
 const page_rows_min_position = 1024;
 
 pub const Query = @import("../paged_relative_attention.zig").Query;
+pub const Range = @import("../../runtime/kv/hybrid_paged.zig").StagedRange;
+pub const Replayed = struct { query: Query, range: Range };
 
 pub const relative_width = 16;
 pub const wide_query_rows = 128;
@@ -100,7 +106,8 @@ fn plan(query: Query, visible_start: usize, visible_end: usize) !Plan {
     const coverage = try query.coverage(visible_start, visible_end);
     const row_heads = coverage.row_heads;
     const live = coverage.live_keys;
-    const splits = @min(if (query.rows >= 8) @as(u32, 16) else 64, (live - 1) / keys_per_split + 1);
+    // Up to `per_row_max_rows` rows split like a one-row call (see `run`).
+    const splits = @min(if (query.rows > per_row_max_rows) @as(u32, 16) else 64, (live - 1) / keys_per_split + 1);
     const records = try std.math.mul(usize, row_heads, splits);
     return .{
         .rows_by_heads = row_heads,
@@ -114,13 +121,13 @@ pub fn scratchBytes(query: Query, visible_start: usize, visible_end: usize) !usi
     return (try plan(query, visible_start, visible_end)).scratch_bytes;
 }
 
-/// The most scratch a call of under eight rows can need at any visible
-/// range: every head of every row at the most splits such a row takes. A
-/// planned forward asks for this, so its recorded layout fits every later
-/// step (`cuda_compute.takeOpScratch`); wider calls split at most 16 ways
-/// and are sized from their range.
+/// The most scratch a call of up to `per_row_max_rows` rows can need at any
+/// visible range: every head of every row at the most splits such a row
+/// takes. A planned forward asks for this, so its recorded layout fits every
+/// later step (`cuda_compute.takeOpScratch`); wider calls split at most 16
+/// ways and are sized from their range.
 pub fn narrowScratchBound(query: Query) usize {
-    if (query.rows >= 8) return 0;
+    if (query.rows > per_row_max_rows) return 0;
     return @as(usize, query.rows) * query.q_heads * 64 * partial_width * @sizeOf(f32);
 }
 
@@ -169,6 +176,37 @@ pub const Module = struct {
         self.relative_shared_memory = false;
         self.pipeline_relative_shared_memory = false;
         self.global_relative_shared_memory = false;
+    }
+
+    /// The geometry and range a one-row decode step at `q.start` records
+    /// with when the kernels read its position from the device (`run` and
+    /// `appendReplay` with a `replay_position`): planned from the end of
+    /// the page table, `table_pages` long, as
+    /// `hybrid_paged_kv.Cache.replayBinding` plans from its capture bound,
+    /// so every step reading the same table launches the same grid, splits
+    /// and scratch. Past the window the shared program derives the first
+    /// page from the position too. Null where `run` would refuse a replayed
+    /// launch.
+    pub fn replayPlan(self: *const Module, ctx: *const Context, q: Query, range: Range, table_pages: usize) ?Replayed {
+        if (q.rows != 1 or q.start < 3 or range.page_tokens == 0 or range.visible_end != @as(usize, q.start) + 1) return null;
+        if (q.window == 0 and range.first_page != 0) return null;
+        if (table_pages < range.page_count) return null;
+        const end = std.math.mul(usize, range.first_page + table_pages, range.page_tokens) catch return null;
+        if (end < range.visible_end or end > std.math.maxInt(u32)) return null;
+        var query = q;
+        query.start = @intCast(end - 1);
+        var replay = range;
+        replay.visible_end = end;
+        replay.page_count = table_pages;
+        if (range.visible_start != 0) {
+            // Past the window only the shared program takes a replayed
+            // position (`run`).
+            const tuned = !self.use_serial_chunks and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1;
+            if (!tuned or !sharedDecodePosition(query.start, true) or range.page_tokens != 16 or
+                q.q_heads / q.kv_heads != 3 or (q.window != 0 and q.window != shared_decode_window)) return null;
+        }
+        _ = plan(query, replay.visible_start, replay.visible_end) catch return null;
+        return .{ .query = query, .range = replay };
     }
 
     pub fn appendReplay(self: *Module, ctx: *Context, binding: cache.StagedView, positions: DeviceBuffer, ids: DeviceBuffer, source: cache.Planes, kv_heads: u32, window: u32) !void {
@@ -311,6 +349,13 @@ pub const Module = struct {
         };
         var args = [_]?*anyopaque{&params};
         const tuned = !self.use_serial_chunks and ctx.info.compute_major == 12 and ctx.info.compute_minor <= 1;
+        const per_row = replay_bytes == 0 and !fuse_relative and q.rows > 1 and q.rows <= per_row_max_rows;
+        if (per_row) {
+            params.key_tile = 0;
+            const parallel_rows = tuned and g.key_tile <= keys_per_split;
+            try self.program.launch(ctx, if (parallel_rows) .parallel_chunks else .chunks, g.splits, g.rows_by_heads, if (parallel_rows) 256 else 32, &args);
+            return self.program.launch(ctx, .combine, g.rows_by_heads, 1, 32, &args);
+        }
         const parallel = tuned and q.rows == 1 and g.key_tile <= keys_per_split;
         const eager_sm121 = tuned and ctx.info.compute_minor == 1 and replay_bytes == 0;
         // Initial-window capture plans from the window bound. At replay the

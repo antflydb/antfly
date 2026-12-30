@@ -34,6 +34,7 @@ from conftest import internal_service_headers, setting_authority_header
 from helpers import (
     PhaseTimings,
     ddl_publication_pending,
+    ddl_statement_not_applied,
     execute_distributed_sql,
     retryable_precommit_read,
     wait_for_ddl_restore,
@@ -95,6 +96,9 @@ def test_precommit_read_retry_requires_idle_statement_without_receipt():
     for change in (
         {"rows": []},
         {"rows_affected": 1},
+        {"mutation_outcome": "unknown"},
+        {"admission_outcome": "admitted"},
+        {"status": "committed"},
         {"catalog_receipt": {}},
         {"ddl_receipt": {}},
         {"code": "57014"},
@@ -198,60 +202,83 @@ def _exercise_published_policy(cluster, *, spread=False, storage_mode="relationa
                 cluster.debug_logs(),
             )
 
-        def observed_policy(*, enabled=True):
+        def require_policy(*, enabled=True, after_restart=False):
             readable = visible if enabled else visible | hidden
-            for endpoint in cluster.data_api_urls:
-                for key in (*visible, *hidden, "z:denied"):
-                    response = user.get(
-                        f"{endpoint}/tables/{table}/documents/{key}",
-                        params={"consistency": "read_index"},
-                        timeout=5,
-                    )
-                    assert response.status_code in (200, 404, 409, 503, 504), (
-                        response.text
-                    )
-                    if key in readable:
-                        if (
-                            response.status_code != 200
-                            or response.json() != readable[key]
-                        ):
-                            return False
-                    elif response.status_code != 404:
-                        return False
-                # Every gateway must forward the same principal to remote
-                # shards. Check the complete projection before accepting it.
-                relational = storage_mode == "relational"
-                route = "rows/query" if relational else "documents"
-                params = {"fields": ["tenant"], "limit": 10}
-                page = user.post(
-                    f"{endpoint}/tables/{table}/{route}", json=params, timeout=10
-                )
-                if page.status_code in (409, 503, 504):
-                    return False
-                assert page.status_code == 200, page.status_code
-                documents = [
-                    json.loads(line) for line in page.text.splitlines() if line
-                ]
-                if relational:
-                    documents = [
-                        {"_id": item["_id"], **item["row"]} for item in documents
-                    ]
-                assert documents == [
-                    {"_id": key, **readable[key]} for key in sorted(readable)
-                ]
-                if enabled and relational:
-                    # Document scans cannot evaluate a relational policy.
-                    # An unsupported projection must fail before HTTP success.
-                    denied_page = user.post(
-                        f"{endpoint}/tables/{table}/documents", json=params, timeout=10
-                    )
-                    assert denied_page.status_code == 409, denied_page.status_code
-                    assert "tenant" not in denied_page.text
-            return True
+            deadline = time.monotonic() + 60
 
-        assert wait_until(observed_policy, timeout_s=60, interval_s=0.25), (
-            cluster.debug_logs()
-        )
+            def observed_policy():
+                for endpoint in cluster.data_api_urls:
+                    for key in (*visible, *hidden, "z:denied"):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return False
+                        response = _poll_visibility_read(
+                            user,
+                            f"{endpoint}/tables/{table}/documents/{key}",
+                            params={"consistency": "read_index"},
+                            timeout=min(5, remaining),
+                        )
+                        if response is None or response.status_code == 409:
+                            return False
+                        assert response.status_code in (200, 404), response.text
+                        if key in readable:
+                            if response.status_code != 200:
+                                return False
+                            assert response.json() == readable[key]
+                        elif response.status_code != 404:
+                            # Once enforcement has been observed on every
+                            # shard, even one stale disclosure is a failure.
+                            assert not after_restart and key != "z:denied", (
+                                endpoint,
+                                key,
+                            )
+                            return False
+                    # Every gateway must forward the same principal to remote
+                    # shards. Check the complete projection before accepting it.
+                    relational = storage_mode == "relational"
+                    route = "rows/query" if relational else "documents"
+                    params = {"fields": ["tenant"], "limit": 10}
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    page = user.post(
+                        f"{endpoint}/tables/{table}/{route}",
+                        json=params,
+                        timeout=min(10, remaining),
+                    )
+                    if page.status_code in (409, 503, 504):
+                        return False
+                    assert page.status_code == 200, page.status_code
+                    documents = [
+                        json.loads(line) for line in page.text.splitlines() if line
+                    ]
+                    if relational:
+                        documents = [
+                            {"_id": item["_id"], **item["row"]} for item in documents
+                        ]
+                    assert documents == [
+                        {"_id": key, **readable[key]} for key in sorted(readable)
+                    ]
+                    if enabled and relational:
+                        # Document scans cannot evaluate a relational policy.
+                        # An unsupported projection must fail before HTTP success.
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return False
+                        denied_page = user.post(
+                            f"{endpoint}/tables/{table}/documents",
+                            json=params,
+                            timeout=min(10, remaining),
+                        )
+                        assert denied_page.status_code == 409, denied_page.status_code
+                        assert "tenant" not in denied_page.text
+                return True
+
+            assert wait_until(observed_policy, timeout_s=60, interval_s=0.25), (
+                cluster.debug_logs()
+            )
+
+        require_policy()
         created = user.post(
             f"{base}/tables/{table}/batch",
             json={"inserts": {"z:new": {"tenant": "visible"}}, "sync_level": "write"},
@@ -271,18 +298,14 @@ def _exercise_published_policy(cluster, *, spread=False, storage_mode="relationa
             process.wait(timeout=10)
         for index in range(len(cluster.data_procs)):
             cluster.restart_crashed_node(metadata=False, index=index)
-        assert wait_until(observed_policy, timeout_s=60, interval_s=0.25), (
-            cluster.debug_logs()
-        )
+        require_policy(after_restart=True)
         response = user.post(
             f"{base}/sql",
             json={"statement": f"ALTER TABLE {table} DISABLE ROW LEVEL SECURITY"},
             timeout=30,
         )
         assert response.status_code in (200, 202), (response.text, cluster.debug_logs())
-        assert wait_until(
-            lambda: observed_policy(enabled=False), timeout_s=60, interval_s=0.25
-        ), cluster.debug_logs()
+        require_policy(enabled=False)
 
 
 @pytest.mark.parametrize(
@@ -444,7 +467,7 @@ def test_constraint_probe_honors_precommit_backoff_and_original_deadline(
 
     cluster = SimpleNamespace(
         data_api_urls=["http://fixture"],
-        assert_processes_alive=lambda: None,
+        assert_processes_alive=lambda *, offline_data: None,
         debug_logs=lambda: "fixture logs",
     )
 
@@ -479,8 +502,8 @@ def test_constraint_probe_does_not_replay_lost_responses(failure):
         data_api_urls = ("http://unused.invalid",)
 
         @staticmethod
-        def assert_processes_alive():
-            pass
+        def assert_processes_alive(*, offline_data):
+            assert not offline_data
 
         @staticmethod
         def debug_logs():
@@ -1260,6 +1283,46 @@ def _assert_coordinated_ttl(cluster, *, gate=None, return_to_owner=False):
             )
 
 
+def _poll_visibility_read(session, path, *, params=None, timeout=5):
+    """One GET within a caller's existing visibility wait. Preserve a real 404."""
+    try:
+        response = session.get(path, params=params, timeout=timeout)
+    except requests.exceptions.SSLError:
+        raise
+    except (requests.Timeout, requests.ConnectionError):
+        return None
+    if response.status_code in (503, 504):
+        return None
+    return response
+
+
+def test_fk_visibility_timeout_never_proves_absence():
+    attempts = []
+
+    class Observer:
+        @staticmethod
+        def get(path, *, params, timeout):
+            attempts.append((path, params, timeout))
+            if len(attempts) == 1:
+                raise requests.ReadTimeout()
+            if len(attempts) == 2:
+                raise requests.ConnectionError()
+            response = requests.Response()
+            response.status_code = [503, 504, 404, 403][len(attempts) - 3]
+            return response
+
+    def read():
+        return _poll_visibility_read(
+            Observer(), "/child", params={"consistency": "read_index"}
+        )
+
+    for _ in range(4):
+        assert read() is None
+    assert read().status_code == 404
+    assert read().status_code == 403
+    assert attempts == [("/child", {"consistency": "read_index"}, 5)] * 6
+
+
 @pytest.mark.parametrize(
     "three_by_three_backup_cluster",
     [
@@ -1309,10 +1372,10 @@ def test_initial_not_valid_fk_enforces_new_rows_after_cold_restart(
         )
 
         def child_schema_visible():
-            response = session.get(
-                f"{cluster.data_api_urls[0]}/tables/{child}", timeout=5
+            response = _poll_visibility_read(
+                session, f"{cluster.data_api_urls[0]}/tables/{child}"
             )
-            if response.status_code in (404, 503, 504):
+            if response is None or response.status_code == 404:
                 return False
             schema = backups._check_response(response)["schema"]
             assert schema["foreign_keys"][0]["not_valid"] is True
@@ -1322,15 +1385,12 @@ def test_initial_not_valid_fk_enforces_new_rows_after_cold_restart(
 
         def original_rows_recovered():
             for table, key in ((parent, "0:parent"), (child, "z:child")):
-                try:
-                    observed = session.get(
-                        f"{cluster.data_api_urls[0]}/tables/{table}/documents/{key}",
-                        params={"consistency": "read_index"},
-                        timeout=5,
-                    )
-                except requests.Timeout:
-                    return False
-                if observed.status_code in (404, 503, 504):
+                observed = _poll_visibility_read(
+                    session,
+                    f"{cluster.data_api_urls[0]}/tables/{table}/documents/{key}",
+                    params={"consistency": "read_index"},
+                )
+                if observed is None or observed.status_code == 404:
                     return False
                 assert backups._check_response(observed) == {"id": 17}
             return True
@@ -1357,13 +1417,22 @@ def test_initial_not_valid_fk_enforces_new_rows_after_cold_restart(
             f"ALTER TABLE {child} VALIDATE CONSTRAINT parent_fk",
         )
         assert validation is not None, cluster.debug_logs()
-        assert validation.status_code in (200, 202), (
-            validation.text,
-            cluster.debug_logs(),
-        )
-
+        # A lost admission response may still have submitted the DDL.
+        # Accept only its exact recovery identity for observation. The
+        # terminal proof and the public schema below are still required.
+        if validation.status_code == 409:
+            pending = validation.json()
+            assert pending["command_tag"] == "DDL PENDING", pending
+            assert pending["ddl_receipt"]["state"] == "admission_unknown", pending
+        else:
+            assert validation.status_code in (200, 202), (
+                validation.text,
+                cluster.debug_logs(),
+            )
         receipt = validation.json()["ddl_receipt"]
+        assert receipt["table"] == child
         assert int(receipt["table_id"]) == cluster.table_ids[child]
+        assert receipt["schema_validation_token"]
         wait_for_schema_validation(
             session,
             f"{cluster.data_api_urls[0]}/tables/{child}",
@@ -1372,10 +1441,10 @@ def test_initial_not_valid_fk_enforces_new_rows_after_cold_restart(
         )
 
         def validated():
-            response = session.get(
-                f"{cluster.data_api_urls[0]}/tables/{child}", timeout=5
+            response = _poll_visibility_read(
+                session, f"{cluster.data_api_urls[0]}/tables/{child}"
             )
-            if response.status_code in (503, 504):
+            if response is None:
                 return False
             keys = backups._check_response(response)["schema"]["foreign_keys"]
             assert len(keys) == 1 and keys[0]["name"] == "parent_fk"
@@ -1388,12 +1457,14 @@ def test_initial_not_valid_fk_enforces_new_rows_after_cold_restart(
 
         def children_absent():
             for key in ("z:child", "8:new-child"):
-                response = session.get(
+                response = _poll_visibility_read(
+                    session,
                     f"{cluster.data_api_urls[0]}/tables/{child}/documents/{key}",
                     params={"consistency": "read_index"},
-                    timeout=5,
                 )
-                assert response.status_code in (200, 404, 503, 504), response.text
+                if response is None:
+                    return False
+                assert response.status_code in (200, 404), response.text
                 if response.status_code != 404:
                     return False
             return True
@@ -1448,8 +1519,8 @@ def test_initial_partial_fk_builds_parent_support_before_publishing(
         child_path = f"{cluster.data_api_urls[0]}/tables/{child}"
 
         def child_published():
-            response = session.get(child_path, timeout=5)
-            if response.status_code in (404, 503, 504):
+            response = _poll_visibility_read(session, child_path)
+            if response is None or response.status_code == 404:
                 return False
             schema = backups._check_response(response)["schema"]
             return any(
@@ -1467,6 +1538,119 @@ def test_initial_partial_fk_builds_parent_support_before_publishing(
             {"0:orphan": {"id": 999}},
             "ForeignKeyParentMissing",
         )
+
+
+@pytest.mark.parametrize(
+    "three_by_three_backup_cluster",
+    [
+        pytest.param(
+            {
+                "backend": "raft",
+                "auth_enabled": True,
+                "enroll_store_roots": True,
+                "protect_primary": True,
+                "protect_raft_transfer": True,
+                "protect_raft_wal": True,
+                "owner_volume": True,
+            },
+            id="raft",
+        ),
+        backups._quepaxa_backend(
+            auth_enabled=True,
+            enroll_store_roots=True,
+            protect_quepaxa_replica=True,
+            owner_volume=True,
+        ),
+    ],
+    indirect=True,
+)
+def test_encrypted_unique_index_reads_cold_owners_from_metadata(
+    three_by_three_backup_cluster,
+):
+    cluster = three_by_three_backup_cluster
+    table, index = "cold_owners", "cold_owners_serial_idx"
+    schema = _schema()
+    row = schema["document_schemas"]["row"]["schema"]
+    row["properties"]["serial_number"] = {"type": "integer"}
+    row["required"].append("serial_number")
+    with requests.Session() as session:
+        session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+        base = cluster.data_api_urls[0]
+        backups._create_cluster_table_when_admitted(
+            cluster, session, table, {"num_shards": 3, "schema": schema}
+        )
+        topology = wait_until(
+            lambda: cluster.fully_replicated_topology(table), timeout_s=90
+        )
+        assert topology, cluster.debug_logs()
+        assert backups._wait_for_constraints_enforced(session, base, table)
+        backups._seed_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            {
+                prefix: {"id": n, "serial_number": n + 100}
+                for n, prefix in enumerate(("0:row", "8:row", "z:row"), 1)
+            },
+        )
+
+        def verify_owners():
+            ring = cluster.process_env[
+                f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"
+            ]
+            for node in cluster.data_node_ids:
+                root = cluster.root / f"data-{node}-replicas"
+                identity = (root / "root_identity.checkpoint").read_bytes()
+                for group in topology[1]:
+                    primary, _ = backups._table_directory_stores(
+                        root, group, identity, cluster.backend
+                    )
+                    backups._verify_directory_key(
+                        cluster.cli_binary, *primary, ring, expected_id="test"
+                    )
+
+        # Restore every voter before admitting an index decoder. Only the
+        # encrypted data replicas can answer the prepare cut's owner reads.
+        cluster.restart_cold_majority(metadata=True, voters=(0, 1, 2))
+        cluster.restart_cold_majority(
+            metadata=False, voters=(0, 1, 2), inspect_stopped=verify_owners
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table) == topology, timeout_s=90
+        ), cluster.debug_logs()
+        origin = (
+            cluster.metadata_leader_public_url()
+            if cluster.backend == "raft"
+            else cluster.metadata_public_urls[0]
+        )
+        ddl = execute_distributed_sql(
+            cluster,
+            session,
+            origin,
+            f"CREATE UNIQUE INDEX {index} ON {table} (serial_number)",
+            timeout_s=60,
+        )
+        assert backups._wait_for_relational_index_publication(
+            session,
+            base,
+            table,
+            index,
+            ("serial_number",),
+            ddl["ddl_receipt"],
+            cluster=cluster,
+        )
+        # A distinct primary key must collide with an existing row only
+        # through the newly backfilled index.
+        backups._assert_constraint_rejected(
+            cluster,
+            session,
+            table,
+            {"z:duplicate": {"id": 4, "serial_number": 101}},
+            "UniqueConstraintViolation",
+        )
+        for node in range(1, 4):
+            root = cluster.root / f"metadata-{node}-replicas"
+            assert root.is_dir() and not list(root.glob("group-*/table-db"))
 
 
 @backups._replication_backends(auth_enabled=True, enroll_store_roots=True)
@@ -1517,7 +1701,10 @@ def test_initial_fk_publishes_sql_identity_counter(
             )
 
         def child_published():
-            response = session.get(f"{base}/tables/{child}", timeout=5)
+            response = _poll_visibility_read(session, f"{base}/tables/{child}")
+            if response is None:
+                return False
+            assert response.status_code in (200, 404), response.text
             return response.status_code == 200
 
         assert wait_until(child_published, timeout_s=90), cluster.debug_logs()
@@ -1596,8 +1783,10 @@ def _submit_ddl_when_admitted(session, base, statement):
         )
         if response.status_code == 503:
             diagnostic = response.json()
-            if ddl_publication_pending(diagnostic) or retryable_precommit_read(
-                diagnostic
+            if (
+                ddl_publication_pending(diagnostic)
+                or retryable_precommit_read(diagnostic)
+                or ddl_statement_not_applied(diagnostic)
             ):
                 return None
         return response
@@ -1605,6 +1794,57 @@ def _submit_ddl_when_admitted(session, base, statement):
     return wait_until(
         submit, timeout_s=45, ready_when=lambda response: response is not None
     )
+
+
+def test_ddl_retries_only_explicit_idle_rejection_after_contention(monkeypatch):
+    from unittest.mock import Mock
+
+    statement = "CREATE TABLE child (parent_id bigint REFERENCES parent (id))"
+    refusal = {
+        "code": "55P03",
+        "retryable": True,
+        "transaction_status": "idle",
+        "message": (
+            "The database was busy with competing work; the statement was not applied. "
+            "Retry the complete statement after a bounded delay."
+        ),
+    }
+
+    def twice(fn, **kwargs):
+        first = fn()
+        return fn() if first is None else first
+
+    monkeypatch.setattr(f"{__name__}.wait_until", twice)
+    for change in (
+        {},
+        {"code": "40003"},
+        {"message": "The requested SQL lock is held by another transaction."},
+        {"retryable": False},
+        {"transaction_status": "active"},
+        {"transaction_id": "recorded"},
+        {"admission_outcome": "admitted"},
+        {"mutation_outcome": "unknown"},
+        {"ddl_receipt": {}},
+        {"catalog_receipt": {}},
+        {"rows_affected": 0},
+        {"rows": []},
+        {"status": "committed"},
+    ):
+        rejected = Mock(status_code=503)
+        rejected.json.return_value = refusal | change
+        accepted = Mock(status_code=202)
+        session = Mock()
+        session.post.side_effect = [rejected, accepted]
+        response = _submit_ddl_when_admitted(
+            session, "http://example.invalid", statement
+        )
+        if change:
+            assert response is rejected, change
+            assert session.post.call_count == 1
+        else:
+            assert response is accepted
+            first, second = session.post.call_args_list
+            assert first == second
 
 
 @backups._replication_backends(
@@ -1876,7 +2116,38 @@ def _exercise_foreign_key_drain(cluster, *, expect_refusal=False):
 def test_initial_fk_is_enforced_through_a_new_partition(
     three_by_three_backup_cluster,
 ):
-    cluster = three_by_three_backup_cluster
+    _exercise_fk_partition(three_by_three_backup_cluster)
+
+
+@backups._replication_backends(auth_enabled=True)
+@pytest.mark.usefixtures("policy_credentials")
+@pytest.mark.parametrize("native_parent", [True, False], ids=["native", "replicated"])
+def test_unlogged_partition_enforces_initial_foreign_keys(
+    three_by_three_backup_cluster, native_parent
+):
+    _exercise_fk_partition(
+        three_by_three_backup_cluster, native_parent=native_parent, native_child=True
+    )
+
+
+@pytest.mark.parametrize("owner_link_fault", ["partition_child_receipt"], indirect=True)
+@backups._replication_backends(auth_enabled=True)
+@pytest.mark.usefixtures("policy_credentials")
+@pytest.mark.parametrize("native_parent", [True, False], ids=["native", "replicated"])
+def test_unlogged_partition_recovers_inflight_child(
+    owner_link_fault, three_by_three_backup_cluster, native_parent
+):
+    _exercise_fk_partition(
+        three_by_three_backup_cluster,
+        native_parent=native_parent,
+        native_child=True,
+        interrupt=owner_link_fault,
+    )
+
+
+def _exercise_fk_partition(
+    cluster, *, native_parent=False, native_child=False, interrupt=None
+):
     if cluster.backend == "quepaxa":
         cluster._enroll_store_roots()
     target, parent, child = (
@@ -1887,6 +2158,16 @@ def test_initial_fk_is_enforced_through_a_new_partition(
     base = cluster.data_api_urls[0]
     with requests.Session() as session:
         session.auth = ("admin", backups.AUTH_BOOTSTRAP_PASSWORD)
+
+        if native_child:
+            assert wait_until(
+                lambda: backups._native_relation_boot(
+                    cluster, session, cluster.data_node_ids[0]
+                ),
+                timeout_s=40,
+            ), cluster.debug_logs()
+
+        table_ids = {}
 
         def sql(statement):
             return session.post(
@@ -1900,6 +2181,18 @@ def test_initial_fk_is_enforced_through_a_new_partition(
                 response.text if response is not None else None,
                 cluster.debug_logs(),
             )
+            if native_child:
+                table_ids[name] = int(response.json()["ddl_receipt"]["table_id"])
+            if interrupt is not None and name == child:
+                # The DDL is already admitted. Keep the provisioned image on
+                # the data store while replacing the entire catalog process set.
+                try:
+                    assert wait_until(
+                        lambda: interrupt.held(table_ids[child]), timeout_s=60
+                    ), cluster.debug_logs()
+                    cluster.restart_cold_majority(metadata=True)
+                finally:
+                    interrupt.heal()
             # The declaration has been accepted. Only poll its visibility,
             # including when a single GET times out during owner startup.
             deadline = time.monotonic() + 90
@@ -1927,23 +2220,41 @@ def test_initial_fk_is_enforced_through_a_new_partition(
                 cluster.debug_logs(),
             )
 
-        create(f"CREATE TABLE {target} (id bigint PRIMARY KEY)", target)
+        parent_ddl = "CREATE UNLOGGED TABLE" if native_parent else "CREATE TABLE"
+        child_ddl = "CREATE UNLOGGED TABLE" if native_child else "CREATE TABLE"
+        create(f"{parent_ddl} {target} (id bigint PRIMARY KEY)", target)
         assert backups._wait_for_constraints_enforced(session, base, target), (
             cluster.debug_logs()
         )
         create(
-            f"CREATE TABLE {parent} (id bigint REFERENCES {target} (id), "
+            f"{parent_ddl} {parent} (id bigint REFERENCES {target} (id), "
             "created_at timestamptz, PRIMARY KEY (id, created_at)) PARTITION BY RANGE (created_at)",
             parent,
         )
+        if interrupt is not None:
+            interrupt.hold_next_child(table_ids.values())
         create(
-            f"CREATE TABLE {child} PARTITION OF {parent} "
+            f"{child_ddl} {child} PARTITION OF {parent} "
             "FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')",
             child,
         )
         assert backups._wait_for_constraints_enforced(session, base, child), (
             cluster.debug_logs()
         )
+        if native_child:
+            # SQL names can differ from physical catalog keys. Verify each
+            # generation through the identity returned at DDL admission.
+            records = {
+                int(table["table_id"]): table
+                for table in cluster.metadata_snapshot(1 if interrupt else 0)["tables"]
+            }
+            for name, table_id in table_ids.items():
+                descriptor = records[table_id].get("sql_persistence")
+                if name == child or native_parent:
+                    assert descriptor and descriptor["kind"] == "unlogged", name
+                else:
+                    assert descriptor is None, name
+
         for statement in (
             f"INSERT INTO {target} VALUES (17)",
             f"INSERT INTO {target} VALUES (18)",
@@ -1957,7 +2268,10 @@ def test_initial_fk_is_enforced_through_a_new_partition(
             )
 
         cluster.restart_cold_majority(metadata=True)
-        cluster.restart_cold_majority(metadata=False)
+        # A catalog restart must keep the active native image. Unlogged
+        # rows have a different durability contract on data-owner loss.
+        if not native_child:
+            cluster.restart_cold_majority(metadata=False)
         base = cluster.data_api_urls[1]
         # Resolve the recovered constraint through its qualified catalog
         # address before exercising the same table via unqualified SQL.
@@ -2081,8 +2395,8 @@ def test_publish_not_valid_fk_with_existing_rows(
             assert accepted["fk_generation_publication_id"]
 
         def published():
-            observed = session.get(child_url, timeout=5)
-            if observed.status_code in (503, 504):
+            observed = _poll_visibility_read(session, child_url)
+            if observed is None:
                 return False
             schema = backups._check_response(observed)["schema"]
             if schema.get("version", 0) != accepted["schema_version"]:
@@ -2185,7 +2499,6 @@ def test_publish_not_valid_fk_with_existing_rows(
 @pytest.mark.parametrize(
     "owner_link_fault,offline_mode",
     [
-        pytest.param("initial_fk_parent_receipt", "active_decoder", id="provisioned"),
         pytest.param("initial_fk_child_provision", "lagging", id="unprovisioned"),
         pytest.param(
             "initial_fk_child_provision", "missing_root", id="missing-local-root"
@@ -2207,7 +2520,26 @@ def test_publish_not_valid_fk_with_existing_rows(
 def test_canceled_initial_fk_unlinks_an_offline_quepaxa_replica(
     owner_link_fault, three_by_three_backup_cluster, offline_mode
 ):
-    cluster = three_by_three_backup_cluster
+    _cancel_initial_fk_with_offline_replica(
+        owner_link_fault, three_by_three_backup_cluster, offline_mode
+    )
+
+
+@pytest.mark.parametrize(
+    "owner_link_fault",
+    ["initial_fk_parent_receipt", "initial_fk_child_provision"],
+    indirect=True,
+)
+@backups._replication_backends(auth_enabled=True)
+def test_cancel_initial_fk_with_offline_replica(
+    owner_link_fault, three_by_three_backup_cluster
+):
+    _cancel_initial_fk_with_offline_replica(
+        owner_link_fault, three_by_three_backup_cluster, "active_decoder"
+    )
+
+
+def _cancel_initial_fk_with_offline_replica(owner_link_fault, cluster, offline_mode):
     cluster._enroll_store_roots()
     writer = cluster.data_api_urls[0]
     with requests.Session() as session:
@@ -2228,6 +2560,12 @@ def test_canceled_initial_fk_unlinks_an_offline_quepaxa_replica(
         child = int(response.json()["table_id"])
         assert wait_until(owner_link_fault.observed, timeout_s=60), cluster.debug_logs()
 
+        target = 0
+        if cluster.backend == "raft":
+            leader = cluster.metadata_stable_leader_id(timeout_s=30)
+            assert leader is not None, cluster.debug_logs()
+            target = leader - 1
+
         def catalog_call(command, *, admin=False):
             body = json.dumps(command, separators=(",", ":")).encode()
             headers = {
@@ -2239,7 +2577,7 @@ def test_canceled_initial_fk_unlinks_an_offline_quepaxa_replica(
                 "X-Antfly-Raft-Mutation-Campaign-Allowed": "false",
             }
             return session.post(
-                cluster.metadata_admin_urls[0] + "/internal/v1/system-catalog",
+                cluster.metadata_admin_urls[target] + "/internal/v1/system-catalog",
                 data=body,
                 headers=headers,
                 timeout=6,
@@ -2271,7 +2609,10 @@ def test_canceled_initial_fk_unlinks_an_offline_quepaxa_replica(
         assert wait_until(
             lambda: all(
                 (path / "table-db").is_dir()
-                and any(path.glob(".antfly-quepaxa-initial-fk-v1-*"))
+                and (
+                    cluster.backend == "raft"
+                    or any(path.glob(".antfly-quepaxa-initial-fk-v1-*"))
+                )
                 for path in group_dirs
             ),
             timeout_s=20,
@@ -2308,11 +2649,15 @@ def test_canceled_initial_fk_unlinks_an_offline_quepaxa_replica(
         backups._check_response(canceled)
         terminal = wait_until(lambda: publication_at("canceled"), timeout_s=60)
         assert terminal, cluster.debug_logs()
-        assert terminal.get("unpublished_cancellation", False) == (
-            phase == "provisioning_child"
-        )
-        if phase == "provisioning_child":
+        if terminal.get("unpublished_cancellation", False):
+            assert phase == "provisioning_child"
             assert terminal["parent_canceled"] == terminal["child_canceled"] == []
+        else:
+            assert phase != "provisioning_child" or cluster.backend == "raft"
+            (receipt,) = terminal["child_canceled"]
+            assert int(receipt["group_id"]) == group
+            assert any(receipt["digest"])
+            assert terminal["parent_canceled"]
         # The catalog may become terminal while physical cleanup still owes
         # exact acknowledgements from individual store roots.
         if offline_mode in ("missing_decoder", "hidden_child"):

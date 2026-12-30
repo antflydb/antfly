@@ -18,7 +18,7 @@
 // quant_*.wgsl) in Chromium on WebGPU against the independent GGUF block
 // decoder. Emit the fixtures first:
 //
-//   zig build quant-kernel-codegen -- --emit-wgsl-fixtures /tmp/quant_fixtures.bin
+//   antfly-inference-dev wgsl-quant-fixtures /tmp/quant_fixtures.bin
 //   QUANT_FIXTURES=/tmp/quant_fixtures.bin PLAYWRIGHT_CHANNEL=chrome node web/test-webgpu-quant-conformance.mjs
 
 import { createServer } from 'node:http';
@@ -29,7 +29,7 @@ import { fileURLToPath } from 'node:url';
 
 const { QUANT_FIXTURES } = process.env;
 if (!QUANT_FIXTURES) {
-  console.log('skip: set QUANT_FIXTURES (zig build quant-kernel-codegen -- --emit-wgsl-fixtures <path>)');
+  console.log('skip: set QUANT_FIXTURES (antfly-inference-dev wgsl-quant-fixtures <path>)');
   process.exit(0);
 }
 const here = fileURLToPath(new URL('./', import.meta.url));

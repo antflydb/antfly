@@ -119,9 +119,9 @@ test "native index owner adapter rejects cancellation deadline and foreign group
         try std.testing.expectError(expected, source.applyNativeIndexOwnerClaimsAtRoot(std.testing.allocator, 7, "rows", undefined, context));
         try std.testing.expectError(expected, source.consumeNativeIndexSourceAtRoot(std.testing.allocator, 7, "rows", undefined, context));
         try std.testing.expectError(expected, source.stepNativeIndexOwnerInstallationAtRoot(std.testing.allocator, 7, "rows", undefined, 1, context));
-        try std.testing.expectError(expected, source.applyNativeIndexOwnerReleaseAtRoot(std.testing.allocator, 7, "rows", undefined, 1, 1, context));
+        try std.testing.expectError(expected, source.applyNativeIndexOwnerReleaseAtRoot(std.testing.allocator, 7, "rows", undefined, 1, 1, null, context));
         try std.testing.expectError(expected, source.completeNativeIndexOwnerCancellationAtRoot(std.testing.allocator, 7, "rows", identity, 1, context));
-        try std.testing.expectError(expected, source.applyNativeIndexOwnerCancellationReleaseAtRoot(std.testing.allocator, 7, "rows", undefined, 1, 1, context));
+        try std.testing.expectError(expected, source.applyNativeIndexOwnerCancellationReleaseAtRoot(std.testing.allocator, 7, "rows", undefined, 1, 1, null, context));
         try std.testing.expectError(expected, source.cancelNativeIndexOwnerIntent(std.testing.allocator, 7, "rows", undefined, context));
         try std.testing.expectError(expected, source.cleanupNativeIndexOwner(std.testing.allocator, 7, "rows", identity, context));
         try std.testing.expectError(expected, source.collectNativeIndexOwnerGarbage(std.testing.allocator, 7, "rows", identity, context));
@@ -2053,8 +2053,10 @@ pub const ProvisionedKernelOwnerSource = struct {
     replica_root_dir: []const u8,
     catalog: table_catalog.CatalogSource,
     read_safety_barrier: read_gate.ReadSafetyBarrier,
-    /// Catalog and coordinator progress can precede local voter replay.
-    require_local_replay: bool = false,
+    /// Catalog publication can precede an individual voter's ordered apply.
+    require_schema_replay: bool = false,
+    /// A backup coordinator may observe the drained fence on another voter.
+    require_backup_seal_replay: bool = false,
     /// True only when ordinary tables are served by a single local owner.
     standalone_snapshot_owner: bool = false,
     /// Selected once by the hosting runtime before any owner is opened.
@@ -2316,6 +2318,34 @@ pub const ProvisionedKernelOwnerSource = struct {
         // Opening and closing both prevent ordered apply from borrowing the
         // owner. Keep the signal alive until the kernel joins its workers.
         proposals_paused: std.atomic.Value(bool) = .init(true),
+        // A worker can re-enter the registry (even through a parallel lookup)
+        // and discover that its own owner needs replacing. Joining that owner
+        // from the callback would wait for the caller itself. Count the whole
+        // call, including the time before and after its short storage leases.
+        in_flight: std.atomic.Value(usize) = .init(0),
+
+        fn beginProposal(self: *ContextCallback) bool {
+            if (self.proposals_paused.load(.acquire)) return false;
+            // Pair the increment and recheck with pauseAndDrain's store and
+            // load. Either retirement sees this user or the user sees pause.
+            _ = self.in_flight.fetchAdd(1, .seq_cst);
+            if (!self.proposals_paused.load(.seq_cst)) return true;
+            self.endProposal();
+            return false;
+        }
+
+        fn endProposal(self: *ContextCallback) void {
+            if (self.in_flight.fetchSub(1, .seq_cst) != 1 or !self.proposals_paused.load(.seq_cst)) return;
+            // The kernel joins its workers before freeing this callback.
+            // Only notify the control worker here, never close inline.
+            if (self.source.apply_control_started.load(.acquire))
+                self.source.apply_control_wake.set(self.source.apply_control_io.?);
+        }
+
+        fn pauseAndDrain(self: *ContextCallback) bool {
+            self.proposals_paused.store(true, .seq_cst);
+            return self.in_flight.load(.seq_cst) == 0;
+        }
 
         fn fromContext(ptr: ?*anyopaque) ?*ContextCallback {
             return @ptrCast(@alignCast(ptr orelse return null));
@@ -2605,6 +2635,8 @@ pub const ProvisionedKernelOwnerSource = struct {
             var next_close_retry_ns: ?u64 = null;
             const retired_index = for (self.entries.items, 0..) |entry, index| {
                 if (!entry.retired or entry.closing or entry.active_users != 0) continue;
+                if (entry.context_callback.proposals_paused.load(.acquire) and
+                    entry.context_callback.in_flight.load(.acquire) != 0) continue;
                 if (entry.close_retry_at_ns <= close_now) break index;
                 next_close_retry_ns = @min(next_close_retry_ns orelse entry.close_retry_at_ns, entry.close_retry_at_ns);
             } else null;
@@ -3117,6 +3149,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 .concurrent_document_batches = concurrentDocumentBatches,
                 .foreground_document_batch = foregroundDocumentBatch,
                 .batch_group_local = batchGroupLocal,
+                .batch_group_local_with_cancellation = batchGroupLocalWithCancellation,
                 .batch_group_local_routed = batchGroupLocalRouted,
                 .replicated_batch_group_local = replicatedBatchGroupLocal,
                 .backup_table_group_local = backupTableGroupLocal,
@@ -5538,21 +5571,20 @@ pub const ProvisionedKernelOwnerSource = struct {
         self: *ProvisionedKernelOwnerSource,
         alloc: std.mem.Allocator,
         group_path: []const u8,
-        expected: @import("antfly_local_sources").storage_db_doc_identity_namespace.Namespace,
+        ticket: @import("../metadata/fk_initial_retirement_contract.zig").Ticket,
     ) !@import("antfly_local_sources").storage_db_relational_initial_child_publication.ColdRetirementState {
         const publication = @import("antfly_local_sources").storage_db_relational_initial_child_publication;
         try self.ensureContextConfigured();
         const path = try std.fs.path.join(alloc, &.{ group_path, "table-db" });
         defer alloc.free(path);
-        const encoded = try std.json.Stringify.valueAlloc(alloc, expected, .{});
-        defer alloc.free(encoded);
+        const encoded = try ticket.encode();
         var output: abi.OwnedBytes = .{};
         try kernel_error_identity.statusToError(abi.antfly_storage_owner_hidden_restore_json(null, &.{
             .operation = .inspect_initial_child_retirement,
             .context = self.context.handle,
             .path = .fromSlice(path),
-            .table_id = expected.table_id,
-            .snapshot_token = .fromSlice(encoded),
+            .table_id = ticket.replica.child_table_id,
+            .snapshot_token = .fromSlice(&encoded),
         }, &output));
         defer abi.antfly_storage_owner_buffer_destroy(&output);
         // The cold ABI returns no payload only when the table root is absent.
@@ -5772,7 +5804,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         // The coordinator can observe a drained fence through a different
         // voter. Catch up the actual capture node before taking its lease.
         // Only retry the read proof, never an attempted native seal.
-        if (self.require_local_replay) {
+        if (self.require_backup_seal_replay) {
             var delay_ms: u32 = 1;
             while (true) {
                 self.read_safety_barrier.waitReadSafeControlled(group_id, "backup-seal", .{
@@ -6618,6 +6650,19 @@ pub const ProvisionedKernelOwnerSource = struct {
         // Configuration and its admission flags are published. Keep the pin
         // while reading status or advancing repair, but let queries share it.
         if (lease.exclusive) lease.downgrade();
+        if (advance_index_repair and result.state == .busy and repair_options.activation_check != null) {
+            // A backup freeze blocks structural reconciliation while its seal
+            // waits for already-admitted local repair. Only the physical owner
+            // can distinguish that fence from a conflicting catalog operation.
+            // Keep configuration busy even if the last repair retired. Never
+            // cache the descriptor or publish readiness from this drain.
+            report(trace_id, group_id, "backup_repair_probe");
+            result = try lease.owner().repairBackupProjection(table_name, target_index_name, controls.wire());
+            if (trace_id) |id| std.log.info("antfly_stall_owner_backup_repair id={d} group={d} state={s} attempted={d} repaired={d} remaining={d}", .{
+                id, group_id, @tagName(result.state), result.repair_attempted, result.repair_repaired, result.repair_remaining,
+            });
+            result.state = .busy;
+        }
         if (advance_repair) {
             report(trace_id, group_id, "advance_repair");
             const repair = try lease.owner().repairIndex(table_name, target_index_name, controls.wire());
@@ -6915,8 +6960,8 @@ pub const ProvisionedKernelOwnerSource = struct {
         std.debug.assert(entry.active_users == 0 and !entry.exclusive_active and !entry.closing);
         if (!force_abandon and entry.close_retry_at_ns > platform_time.monotonicNs()) return false;
         entry.retired = true;
+        if (!entry.context_callback.pauseAndDrain() and !force_abandon) return false;
         entry.closing = true;
-        entry.context_callback.proposals_paused.store(true, .release);
         // Keep the closing owner registered until all storage work has drained.
         // A concurrent open or cleanup must not mistake a removed pointer for
         // permission to reopen, move, or delete the same physical root.
@@ -8152,7 +8197,11 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn entityUpsertOwnedBatch(ptr: ?*anyopaque, group: u64, table: abi.BorrowedBytes, key: abi.BorrowedBytes, token: *const abi.ArtifactWorkToken, entries_ptr: ?[*]const abi.EntityUpsert, entry_count: u64) callconv(.c) abi.Status {
-        const self = (ContextCallback.fromContext(ptr) orelse return .invalid_argument).source;
+        const callback = ContextCallback.fromContext(ptr) orelse return .invalid_argument;
+        if (!callback.beginProposal()) return kernel_error_identity.statusFromError(error.Canceled);
+        defer callback.endProposal();
+        const cancellation = db_types.CancellationToken.fromAtomic(&callback.proposals_paused);
+        const self = callback.source;
         const sink = self.entity_sink orelse return .invalid_argument;
         const entries = self.decodeEntityUpserts(entries_ptr, entry_count) catch |err| return kernel_error_identity.statusFromError(err);
         defer self.alloc.free(entries);
@@ -8161,6 +8210,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .table = table.slice(),
             .key = key.slice(),
             .work = token.*,
+            .cancellation = cancellation,
         }) catch |err| return kernel_error_identity.statusFromError(err);
         return .ok;
     }
@@ -8290,6 +8340,8 @@ pub const ProvisionedKernelOwnerSource = struct {
         // Closing joins the producer while ordered replay needs this owner.
         // Cancel the quorum wait before joining, and don't issue a token if
         // the owner began draining while discovery was finishing.
+        if (!callback.beginProposal()) return .not_leader;
+        defer callback.endProposal();
         const paused = &callback.proposals_paused;
         const token = port.acquireWork(group_id, .fromAtomic(paused)) catch |err|
             return if (err == error.Canceled and paused.load(.acquire)) .not_leader else workerCallbackStatus(null, err);
@@ -10021,9 +10073,21 @@ pub const ProvisionedKernelOwnerSource = struct {
         }
     };
 
+    /// A warm owner may predate the current permission read. Rejoin its
+    /// actual image and execution instance under the same lease that will
+    /// apply (or observe the durable retry of) the terminal release.
+    fn requireAdoptedIndexLease(alloc: std.mem.Allocator, lease: *Lease, expected: @import("antfly_local_sources").common_topology_records.RelationPersistence.NativeBinding) !void {
+        const Pin = @import("antfly_local_sources").common_topology_records.RelationPersistence.PhysicalPin;
+        const native = lease.entry.sql_persistence orelse return error.IndexOwnerReceiptChanged;
+        if (native.kind != .unlogged or !native.eql(expected.descriptor)) return error.IndexOwnerReceiptChanged;
+        const current = try lease.owner().nativeRelationBinding(alloc, lease.entry.table_name);
+        if (!native.eql(current.descriptor) or !std.mem.eql(u8, &current.native_instance, &expected.native_instance) or
+            !(try Pin.fromBinding(current)).eql(try Pin.fromBinding(expected))) return error.IndexOwnerReceiptChanged;
+    }
+
     /// One applying lease binds both the terminal effect and its root evidence.
     /// Exact retries use the durable terminal record, not retired job state.
-    pub fn applyNativeIndexOwnerReleaseAtRoot(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, intent: @FieldType(native_index_control.ReleaseOutcome, "intent"), expected_root_generation: u64, signing_root_incarnation: u128, context: request_operation.RequestContext) !RootedNativeIndexOwnerRelease {
+    pub fn applyNativeIndexOwnerReleaseAtRoot(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, intent: @FieldType(native_index_control.ReleaseOutcome, "intent"), expected_root_generation: u64, signing_root_incarnation: u128, adopted: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.NativeBinding, context: request_operation.RequestContext) !RootedNativeIndexOwnerRelease {
         try context.ensureActive();
         try intent.validate();
         if (expected_root_generation == 0) return error.PrivateIndexRootRecoveryRequired;
@@ -10032,6 +10096,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         var lease = try self.acquireIndexOwner(group_id, table_name, identity, context);
         defer lease.deinit();
         try requireAcceptedNativeRootGeneration(lease.entry.generation, expected_root_generation);
+        if (adopted) |expected| try requireAdoptedIndexLease(alloc, &lease, expected);
         const encoded = try std.json.Stringify.valueAlloc(alloc, intent, .{});
         defer alloc.free(encoded);
         if (encoded.len > 32 * 1024) return error.TransactionTooLarge;
@@ -10073,7 +10138,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     /// A fresh metadata grant selects the expected physical generation. Check
     /// it on the SAME applying lease before invoking the irreversible effect;
     /// a post-effect signing check cannot protect a replacement root's fence.
-    pub fn applyNativeIndexOwnerCancellationReleaseAtRoot(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, intent: @FieldType(native_index_control.CancellationReleaseOutcome, "intent"), expected_root_generation: u64, signing_root_incarnation: u128, context: request_operation.RequestContext) !RootedNativeIndexOwnerCancellationRelease {
+    pub fn applyNativeIndexOwnerCancellationReleaseAtRoot(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, intent: @FieldType(native_index_control.CancellationReleaseOutcome, "intent"), expected_root_generation: u64, signing_root_incarnation: u128, adopted: ?@import("antfly_local_sources").common_topology_records.RelationPersistence.NativeBinding, context: request_operation.RequestContext) !RootedNativeIndexOwnerCancellationRelease {
         try context.ensureActive();
         try intent.validate();
         if (expected_root_generation == 0) return error.PrivateIndexRootRecoveryRequired;
@@ -10082,6 +10147,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         var lease = try self.acquireIndexOwner(group_id, table_name, identity, context);
         defer lease.deinit();
         try requireAcceptedNativeRootGeneration(lease.entry.generation, expected_root_generation);
+        if (adopted) |expected| try requireAdoptedIndexLease(alloc, &lease, expected);
         const encoded = try std.json.Stringify.valueAlloc(alloc, intent, .{});
         defer alloc.free(encoded);
         if (encoded.len > 32 * 1024) return error.TransactionTooLarge;
@@ -10715,6 +10781,220 @@ pub const ProvisionedKernelOwnerSource = struct {
             after.schema_version != binding.schema_version or after.catalog_generation != binding.catalog_generation or
             !std.mem.eql(u8, &after.schema_digest, &binding.schema_digest) or !std.mem.eql(u8, &after.catalog_fingerprint, &binding.catalog_fingerprint)) return error.PreparedGenerationChanged;
         return state;
+    }
+
+    const native_maintenance = @import("native_relation_maintenance.zig");
+    const RetirementPage = struct {
+        const local = @import("antfly_local_sources");
+        const txn = local.api_distributed_txn_contract;
+        const retirement = @import("../metadata/relational_retirement.zig");
+        const native = local.storage_db_relational_integrity_retirement_contract;
+        const persistence = local.common_topology_records.RelationPersistence;
+        const status_query = "{\"kind\":\"retirement\",\"mode\":\"status\"}";
+        const proof_query = "{\"kind\":\"retirement\",\"mode\":\"status\",\"include_catalog\":false}";
+
+        source: *ProvisionedKernelOwnerSource,
+        request: *const native_maintenance.Retirement,
+        job: retirement.Job,
+        context: request_operation.RequestContext,
+        descriptor: descriptor_contract.Descriptor,
+        proof: NativeGroupProof,
+        lease: *Lease,
+        binding: persistence.NativeBinding,
+
+        fn requireBoot(proof: NativeGroupProof, snapshot: metadata_api.CatalogRoutingSnapshot) !void {
+            if (proof.boot.phase != .ready or proof.metadata_group_id != snapshot.metadata_group_id or
+                !std.mem.eql(u8, &proof.boot.identity.metadata_incarnation, &(snapshot.metadata_incarnation orelse return error.SqlRelationOwnerChanged))) return error.SqlRelationOwnerChanged;
+        }
+
+        /// The committed job outlives the initiating SQL session. Keep the
+        /// same kernel lease and rejoin its signed initialization, live Boot,
+        /// physical root and exact job, including phase and retry generation.
+        fn recheck(self: *RetirementPage, a: std.mem.Allocator) !void {
+            try self.context.ensureActive();
+            const current = try self.source.nativeProofForDescriptor(self.descriptor, .{ .execution_deadline_ns = self.context.deadline_ns, .cancellation = self.context.cancellation });
+            if (current.metadata_group_id != self.proof.metadata_group_id or !std.meta.eql(current.boot, self.proof.boot) or
+                !std.meta.eql(current.initialized, self.proof.initialized)) return error.SqlRelationOwnerChanged;
+            const name = self.request.table.name;
+            const physical = try self.lease.owner().nativeRelationBinding(a, name);
+            if (!physical.descriptor.eql(self.binding.descriptor) or !std.mem.eql(u8, &physical.native_instance, &self.binding.native_instance) or
+                !(try persistence.PhysicalPin.fromBinding(physical)).eql(try persistence.PhysicalPin.fromBinding(self.binding))) return error.SqlRelationOwnerChanged;
+            if (physical.schema_version != self.binding.schema_version or physical.catalog_generation != self.binding.catalog_generation or
+                !std.mem.eql(u8, &physical.schema_digest, &self.binding.schema_digest) or
+                !std.mem.eql(u8, &physical.catalog_fingerprint, &self.binding.catalog_fingerprint)) return error.PreparedGenerationChanged;
+            var snapshot = try table_catalog.captureOwnerTable(self.source.catalog, name, self.source.catalog.requestBudget(self.context));
+            defer snapshot.deinit();
+            try requireBoot(self.proof, snapshot.value);
+            try self.request.requireCurrent(snapshot.value);
+            try self.context.ensureActive();
+        }
+
+        // The shared planner gets a synchronous private adapter. Reconstruct
+        // each permitted control from scratch. Never forward lookup options,
+        // arbitrary keys, projections or a session's SQL owner capability.
+        fn lookup(raw: *anyopaque, a: std.mem.Allocator, name: []const u8, key: []const u8, opts: db_types.LookupOptions, consistency: read_gate.ReadConsistency) !?table_read_source.LookupResponse {
+            const self: *RetirementPage = @ptrCast(@alignCast(raw));
+            if (consistency != .read_index or key.len != 0 or !std.mem.eql(u8, name, self.request.table.name)) return error.Forbidden;
+            try self.context.ensureActive();
+            if (opts.cancellation) |cancellation| try cancellation.check();
+            var selected: db_types.LookupOptions = .{ .execution_deadline_ns = self.context.deadline_ns, .cancellation = self.context.cancellation };
+            const jobs = opts.relational_integrity_jobs_json;
+            var buffer: [64]u8 = undefined;
+            if (opts.relational_integrity_catalog and jobs.len == 0) {
+                selected.relational_integrity_catalog = true;
+            } else if (std.mem.eql(u8, jobs, status_query) or std.mem.eql(u8, jobs, proof_query)) {
+                selected.relational_integrity_jobs_json = jobs;
+            } else {
+                if (self.job.phase != .foreign_keys and self.job.phase != .unique) return error.Forbidden;
+                const prefix = "{\"kind\":\"retirement\",\"mode\":\"page\",\"max_rows\":";
+                if (jobs.len <= prefix.len + 1 or jobs.len > prefix.len + 4 or !std.mem.startsWith(u8, jobs, prefix)) return error.Forbidden;
+                const limit = std.fmt.parseUnsigned(u8, jobs[prefix.len .. jobs.len - 1], 10) catch return error.Forbidden;
+                if (limit == 0 or limit > 128) return error.Forbidden;
+                selected.relational_integrity_jobs_json = try std.fmt.bufPrint(&buffer, "{s}{d}}}", .{ prefix, limit });
+                if (!std.mem.eql(u8, selected.relational_integrity_jobs_json, jobs)) return error.Forbidden;
+            }
+            const encoded = try table_reads.encodeStorageKernelLookupRequest(a, "", selected);
+            defer a.free(encoded);
+            var response = self.lease.owner().lookupJson(name, encoded) catch |err| switch (err) {
+                error.NotFound => return null,
+                else => return err,
+            };
+            defer response.deinit();
+            return .{ .json = try a.dupe(u8, response.bytes()), .version = response.version() };
+        }
+
+        fn scan(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: []const u8, _: db_types.ScanOptions, _: read_gate.ReadConsistency) !?table_read_source.ScanResponse {
+            return error.Forbidden;
+        }
+        fn query(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_types.SearchRequest, _: read_gate.ReadConsistency) !?query_response.QueryResponse {
+            return error.Forbidden;
+        }
+        fn batch(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: db_types.BatchRequest) !?void {
+            return error.Forbidden;
+        }
+
+        fn requireProgress(self: *const RetirementPage, progress: native.Progress) !void {
+            if (!std.mem.eql(u8, &progress.job_id, &self.job.id) or !std.mem.eql(u8, &progress.generation_set, &self.job.generation_set) or
+                !std.mem.eql(u8, &progress.target_schema_digest, &self.job.target_schema_digest) or progress.schema_version != self.binding.schema_version or
+                !std.mem.eql(u8, std.mem.sliceAsBytes(progress.generations), std.mem.sliceAsBytes(self.job.generations))) return error.ConstraintRetirementChanged;
+        }
+
+        fn requireReady(self: *RetirementPage, a: std.mem.Allocator) !void {
+            var response = (try lookup(self, a, self.request.table.name, "", .{ .relational_integrity_jobs_json = proof_query }, .read_index)) orelse return error.ConstraintRetirementChanged;
+            defer response.deinit(a);
+            var parsed = try std.json.parseFromSlice(struct { progress: ?[]const u8, owner: [32]u8, range_start: []const u8, range_end: []const u8 }, a, response.json, .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            const progress = try native.Progress.decode(parsed.value.progress orelse return error.ConstraintRetirementChanged);
+            try self.requireProgress(progress);
+            if (progress.phase != .ready or parsed.value.range_start.len != 0 or parsed.value.range_end.len != 0 or
+                !std.mem.eql(u8, &progress.owner, &parsed.value.owner)) return error.ConstraintRetirementChanged;
+        }
+
+        fn commit(raw: *anyopaque, a: std.mem.Allocator, requests: []const txn.TableCommitRequest, sync: db_types.SyncLevel, cancellation: db_types.CancellationToken) !?txn.CommitOutcome {
+            const self: *RetirementPage = @ptrCast(@alignCast(raw));
+            try cancellation.check();
+            if (requests.len != 1 or sync != .write) return error.Forbidden;
+            const source = requests[0];
+            if (source.writes.len != 0 or source.deletes.len != 0 or source.transforms.len != 0 or source.graph_writes.len != 0 or
+                source.graph_deletes.len != 0 or source.integrity.len != 0 or source.relational_activation != null or
+                source.relational_index_maintenance != null or source.relational_repair) return error.Forbidden;
+            if (!std.mem.eql(u8, source.table_name, self.request.table.name) or source.relational_schema_version != self.binding.schema_version or
+                !std.mem.eql(u8, &(source.relational_integrity_generation_set orelse return error.ConstraintRetirementChanged), &self.job.generation_set)) return error.ConstraintRetirementChanged;
+            const command = source.relational_retirement orelse return error.Forbidden;
+            if (command.routing_key.len != 0) return error.TopologyChanged;
+            const next = try native.Progress.decode(command.next);
+            try self.requireProgress(next);
+            const phase = retirement.phaseForOwner(self.job.phase);
+            if (command.expected) |bytes| {
+                const prior = try native.Progress.decode(bytes);
+                try self.requireProgress(prior);
+                const allowed = switch (phase) {
+                    .fenced, .ready => false,
+                    .foreign_keys => (prior.phase == .fenced and next.phase == .foreign_keys) or
+                        (prior.phase == .foreign_keys and (next.phase == .foreign_keys or next.phase == .unique)),
+                    .unique => prior.phase == .unique and (next.phase == .unique or next.phase == .ready),
+                };
+                if (!allowed) return error.ConstraintRetirementChanged;
+            } else if (phase != .fenced or next.phase != .fenced) return error.ConstraintRetirementChanged;
+            for (source.integrity_commands) |item| {
+                if (!next.includes(item.address.generation) or phase != .unique) return error.Forbidden;
+                switch (item.operation) {
+                    .repair_release => |claim| if (!std.mem.eql(u8, claim.parent_table, source.table_name)) return error.Forbidden,
+                    .release_interval => |interval| if (!interval.repair or !std.mem.eql(u8, interval.claim.parent_table, source.table_name)) return error.Forbidden,
+                    else => return error.Forbidden,
+                }
+            }
+            // The native atomic endpoint validates the planner's exact row
+            // predicates and commits release intents with their cursor. Only
+            // these fields are copied, never writes or transaction authority.
+            const intent: db_types.TransactionIntentRequest = .{
+                .timestamp_ns = platform_time.realtimeNs(),
+                .relational_schema_version = self.binding.schema_version,
+                .relational_integrity_generation_set = self.job.generation_set,
+                .relational_retirement = command,
+                .predicates = source.predicates,
+                .integrity_commands = source.integrity_commands,
+            };
+            const encoded = try table_writes.encodeStorageKernelBatchRequest(a, try intent.asAtomicBatch());
+            defer a.free(encoded);
+            try self.recheck(a);
+            try cancellation.check();
+            var result = try self.lease.owner().batchJson(source.table_name, encoded);
+            defer result.deinit();
+            try self.recheck(a);
+            return .{ .committed = .{ .participant_count = 1 } };
+        }
+
+        fn advance(self: *RetirementPage, a: std.mem.Allocator) !?native_maintenance.Replacement {
+            const worker = @import("relational_retirement_worker.zig");
+            const table = self.request.table;
+            if (self.job.phase == .ready) try self.requireReady(a);
+            if (self.job.phase == .ready or self.job.phase == .published) return try worker.finalize(a, table);
+            const reader: table_read_source.TableReadSource = .{ .ptr = self, .vtable = &.{ .lookup = lookup, .scan = scan, .query = query } };
+            const writer: table_write_source.TableWriteSource = .{ .ptr = self, .vtable = &.{ .batch = batch, .commit_batch_with_cancellation = commit } };
+            return worker.runPage(a, reader, writer, &.{table}, table, self.request.owner.start_key);
+        }
+    };
+
+    /// Single-owner constraint retirement, distinct from table retirement and
+    /// TEMP activation. The incoming snapshot only selects the committed job.
+    pub fn advanceNativeRetirementPage(self: *ProvisionedKernelOwnerSource, a: std.mem.Allocator, request: *const native_maintenance.Retirement, input: request_operation.RequestContext) !?native_maintenance.Replacement {
+        try native_maintenance.requireAuthority(input);
+        var parsed = try request.parseJob(a);
+        defer parsed.deinit();
+        if (parsed.value.failure.len != 0 or (parsed.value.phase == .published and request.table.read_schema_json.len != 0)) return null;
+        // The last owner proof committed the drop barrier. Only an explicit
+        // table deletion may consume it. Never publish the stripped schema or
+        // reopen a potentially draining owner on subsequent maintenance ticks.
+        if (parsed.value.drop and parsed.value.phase == .ready) return null;
+        const table = request.table.name;
+        const group = request.owner.group_id;
+        var context = try platformDeadlineContext(input);
+        context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), platform_time.monotonicNs() +| 5 * std.time.ns_per_s);
+        context.deadline_io = null;
+        var snapshot = try table_catalog.captureOwnerTable(self.catalog, table, self.catalog.requestBudget(context));
+        defer snapshot.deinit();
+        try request.requireCurrent(snapshot.value);
+        var descriptor = try self.loadDescriptorFromRoutingSnapshot(a, group, table, snapshot.value);
+        defer descriptor.deinit(a);
+        const view = descriptor.view();
+        const selected = request.table.sql_persistence.?;
+        if (view.sql_persistence == null or !selected.eql(view.sql_persistence.?)) return error.SqlRelationOwnerChanged;
+        const proof = try self.nativeProofForDescriptor(view, .{ .execution_deadline_ns = context.deadline_ns, .cancellation = context.cancellation });
+        try RetirementPage.requireBoot(proof, snapshot.value);
+        var lease = try self.acquireDescriptorWithMode(group, table, descriptor.path, view, false, .resident, .{ .native_initialized = proof.initialized, .native_boot_observed = true, .execution_deadline_ns = context.deadline_ns, .cancellation = context.cancellation });
+        defer lease.deinit();
+        const binding = try lease.owner().nativeRelationBinding(a, table);
+        const pin = RetirementPage.persistence.PhysicalPin;
+        if (!binding.descriptor.eql(selected) or !(try pin.fromBinding(binding)).eql(try pin.fromBinding(proof.initialized)) or
+            !std.mem.eql(u8, &binding.native_instance, &proof.boot.instance) or
+            !std.mem.eql(u8, &binding.schema_digest, &try @import("../metadata/restore_staging.zig").runtimeSchemaDigestForTable(a, view.schema_json))) return error.SqlRelationOwnerChanged;
+        var page = RetirementPage{ .source = self, .request = request, .job = parsed.value, .descriptor = view, .context = context, .proof = proof, .lease = &lease, .binding = binding };
+        try page.recheck(a);
+        var result = try page.advance(a);
+        errdefer if (result) |*replacement| replacement.deinit();
+        if (result != null) try page.recheck(a);
+        return result;
     }
 
     /// Only fixed metadata-control observations are exposed, never arbitrary
@@ -11811,24 +12091,33 @@ pub const ProvisionedKernelOwnerSource = struct {
         var slot_retries: usize = 0;
         var polled_ns: u64 = 0;
         defer if (controls.trace_query_id) |id| std.log.info("antfly_stall_dense query={d} group={d} phase=owner_retry_summary initial={s} registry={d} transition={d} slot={d} poll_ns={d} elapsed_ns={d} at_ns={d}", .{ id, group_id, @errorName(initial_error), registry_retries, transition_retries, slot_retries, polled_ns, platform_time.monotonicNs() -| trace_start, platform_time.monotonicNs() });
-        errdefer if (controls.durable_catalog and platform_time.monotonicNs() -| started_ns >= 500 * std.time.ns_per_ms) {
+        const trace_wait = controls.durable_catalog or db_types.write_stall_trace.enabled();
+        errdefer if (trace_wait and platform_time.monotonicNs() -| started_ns >= 500 * std.time.ns_per_ms) {
             // Take a best-effort snapshot. Do not block or log while holding
             // the registry lock on this timeout path.
             var users: ?usize = null;
             var pending: usize = 0;
             var cause: []const u8 = "registry";
+            var historical = false;
+            var graph_prepared = false;
+            var awaiting_apply = false;
             if (self.mutex.state.tryLock()) {
                 defer self.mutex.unlock();
                 cause = if (self.mutex.reservations.forGroup(group_id) != null) "opening" else "absent";
+                awaiting_apply = self.apply_control_requests.contains(.{ .group_id = group_id, .table_name = table_name });
                 for (self.entries.items) |entry| {
                     if (entry.group_id != group_id or !std.mem.eql(u8, entry.table_name, table_name)) continue;
                     users = entry.active_users;
                     pending = entry.pending_apply_releases.load(.acquire);
+                    historical = entry.opened_for_historical_apply;
+                    graph_prepared = entry.graph_replay_indexes_prepared;
                     cause = if (entry.closing) "closing" else if (entry.retired) "retired" else if (entry.exclusive_active) "exclusive" else if (entry.exclusive_pending) "exclusive_pending" else if (entry.catalog_drain_pending) "drain" else "resident";
                     break;
                 }
             }
-            std.log.warn("durable catalog owner admission failed group={} initial={s} registry={} transition={} slot={} state={s} users={?} pending={}", .{ group_id, @errorName(initial_error), registry_retries, transition_retries, slot_retries, cause, users, pending });
+            std.log.warn("{s} owner admission failed group={} initial={s} registry={} transition={} slot={} state={s} users={?} pending={} historical={} graph_prepared={} awaiting_apply={} exclusive={}", .{
+                if (controls.durable_catalog) "durable catalog" else "storage", group_id, @errorName(initial_error), registry_retries, transition_retries, slot_retries, cause, users, pending, historical, graph_prepared, awaiting_apply, exclusive,
+            });
         };
         var reason = initial_error;
         if (controls.point_request) |point| point.initial_wait = initial_error;
@@ -11851,7 +12140,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 error.StorageKernelOwnerRegistryContended => !waiter.point_read and controls.joinsRecovery() and self.cold_open.subscribe(&waiter, group_id),
                 else => false,
             };
-            if (controls.trace_query_id != null or controls.durable_catalog) switch (reason) {
+            if (controls.trace_query_id != null or trace_wait) switch (reason) {
                 error.StorageKernelOwnerRegistryContended => registry_retries += 1,
                 error.StorageKernelOwnerTransitionRequired => transition_retries += 1,
                 error.StorageKernelColdSlotBusy => slot_retries += 1,
@@ -12237,18 +12526,36 @@ pub const ProvisionedKernelOwnerSource = struct {
             error.SchemaReplayRequired => {
                 // No registry lock or cold slot may be held here. Replay can
                 // itself require a cold writer with the old pinned descriptor.
-                const now = platform_time.monotonicNs();
-                const budget = if (controls.execution_deadline_ns) |end| end -| now else 5 * std.time.ns_per_s;
-                try self.read_safety_barrier.waitReadSafeControlled(group_id, "schema-open", .{
-                    .timeout_ms = @intCast(@min(5000, std.math.divCeil(u64, budget, std.time.ns_per_ms) catch unreachable)),
-                    .cancellation = controls.cancellation orelse .none,
-                });
+                if (try schemaRequiresReplay(self.alloc, raw_descriptor.schema_json)) {
+                    const now = platform_time.monotonicNs();
+                    const budget = if (controls.execution_deadline_ns) |end| end -| now else 5 * std.time.ns_per_s;
+                    try self.read_safety_barrier.waitReadSafeControlled(group_id, "schema-open", .{
+                        .timeout_ms = @intCast(@min(5000, std.math.divCeil(u64, budget, std.time.ns_per_ms) catch unreachable)),
+                        .cancellation = controls.cancellation orelse .none,
+                    });
+                }
                 // Recheck identity and catalog freshness after the wait. The
                 // proof is only for this descriptor and this open attempt.
                 return self.tryOpenProjectedDescriptor(group_id, table_name, path, raw_descriptor, physical, admission, residency, controls, true);
             },
             else => return err,
         };
+    }
+
+    /// Even at version zero, a public foreign key or partition can be the
+    /// result of ordered hidden-child provisioning. Installing its schema
+    /// on an empty replica would invalidate the earlier provision command.
+    /// Skip nested schema/index definitions and inspect only the root.
+    fn schemaRequiresReplay(alloc: std.mem.Allocator, bytes: []const u8) !bool {
+        const Shape = struct {
+            version: u32 = 0,
+            foreign_keys: ?[]const struct {} = null,
+            sql_partition: ?struct {} = null,
+        };
+        var shape = try std.json.parseFromSlice(Shape, alloc, bytes, .{ .ignore_unknown_fields = true });
+        defer shape.deinit();
+        if (shape.value.version != 0 or shape.value.sql_partition != null) return true;
+        return if (shape.value.foreign_keys) |keys| keys.len != 0 else false;
     }
 
     fn tryOpenProjectedDescriptor(
@@ -12261,7 +12568,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         admission: LeaseAdmission,
         residency: Residency,
         controls: ReadControls,
-        replay_proven: bool,
+        schema_replay_checked: bool,
     ) !Lease {
         var descriptor = raw_descriptor;
         descriptor.indexes_json = physical.bytes;
@@ -12484,7 +12791,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (stale_index) |index| {
             // This attempt returns after removing its tombstone. Unrelated
             // reservations may remain active while registry state is updated.
-            if (!self.closeEntryAtIndexLocked(index, false, .state)) return error.SqlRelationOwnerUnavailable;
+            const stale = self.entries.items[index];
+            if (!self.closeEntryAtIndexLocked(index, false, .state) and stale.close_failure_reported)
+                return error.SqlRelationOwnerUnavailable;
             // Closing releases the registry mutex. Recheck the descriptor on
             // retry in case another caller installed its replacement.
             return error.StorageKernelOwnerTransitionRequired;
@@ -12501,9 +12810,9 @@ pub const ProvisionedKernelOwnerSource = struct {
 
         // Only cold catalog-driven opens install a new schema. An ordered
         // apply uses its own logged descriptor and must never wait on itself.
-        if (self.require_local_replay and !replay_proven and !controls.historical_raft_apply and
+        if (self.require_schema_replay and !schema_replay_checked and !controls.historical_raft_apply and
             !controls.durable_catalog and controls.catalog_observation != null and
-            OpeningLookup.ordinary(raw_descriptor) and (schemaVersionFromJson(raw_descriptor.schema_json) orelse 0) != 0)
+            OpeningLookup.ordinary(raw_descriptor) and raw_descriptor.schema_json.len != 0)
             return error.SchemaReplayRequired;
 
         // A queued query gets one admission attempt before background work
@@ -14583,16 +14892,36 @@ pub const ProvisionedKernelOwnerSource = struct {
         table_name: []const u8,
         req: db_types.BatchRequest,
     ) !?void {
+        return batchGroupLocalWithCancellation(ptr, alloc, group_id, table_name, req, .none);
+    }
+
+    fn batchGroupLocalWithCancellation(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        req: db_types.BatchRequest,
+        cancellation: db_types.CancellationToken,
+    ) !?void {
+        try cancellation.check();
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
+        if (try req.validateLocalParticipantAcknowledgement()) {
+            // The document writer cannot execute transaction controls.
+            // Resolve the same owner as a typed ACK, including a retained
+            // participant, and recheck cancellation after acquiring it.
+            if (self.replication_write_gate) |gate| try gate.check();
+            try self.applyTransactionGroupLocalWithContext(alloc, group_id, table_name, req, .{ .cancellation = cancellation }, 0);
+            return {};
+        }
         if (req.sql_lock != null) {
             if (try self.applyNativeSqlLock(alloc, group_id, table_name, req)) return {};
         }
         if (req.restore_staging_scope) |scope| {
-            var descriptor = try self.resolveRestoreDescriptor(alloc, group_id, table_name, scope, req.restore_staging_plan_id, restoreDescriptorUseForBatch(req), .{});
+            var descriptor = try self.resolveRestoreDescriptor(alloc, group_id, table_name, scope, req.restore_staging_plan_id, restoreDescriptorUseForBatch(req), .{ .cancellation = cancellation });
             defer descriptor.deinit(alloc);
-            return self.batchGroupLocalWithDescriptor(alloc, group_id, table_name, req, descriptor.view());
+            return self.batchGroupLocalWithDescriptorAndControls(alloc, group_id, table_name, req, descriptor.view(), .{ .cancellation = cancellation });
         }
-        return self.batchGroupLocalWithDescriptor(alloc, group_id, table_name, req, null);
+        return self.batchGroupLocalWithDescriptorAndControls(alloc, group_id, table_name, req, null, .{ .cancellation = cancellation });
     }
 
     pub fn readArtifactUploadFormat(
@@ -14673,17 +15002,6 @@ pub const ProvisionedKernelOwnerSource = struct {
             .recovery = .join_write,
             .cancellation = cancellation,
         });
-    }
-
-    fn batchGroupLocalWithDescriptor(
-        self: *ProvisionedKernelOwnerSource,
-        alloc: std.mem.Allocator,
-        group_id: u64,
-        table_name: []const u8,
-        req: db_types.BatchRequest,
-        descriptor: ?descriptor_contract.Descriptor,
-    ) !?void {
-        return self.batchGroupLocalWithDescriptorAndControls(alloc, group_id, table_name, req, descriptor, .{});
     }
 
     fn batchGroupLocalWithDescriptorAndControls(
@@ -16382,6 +16700,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         var result = try table_reads.parseStorageKernelSearchResult(alloc, response.bytes());
         errdefer result.deinit();
         try table_reads.restoreDocumentAuthority(alloc, alloc, group_id, req.document_authority_mode, &result);
+        db_types.ProjectedAncestors.markWorkerOutput(req, result.hits);
         result.identity_read_generation = response.identityReadGeneration();
         if (req.identity_read_generation) |expected| {
             if (result.identity_read_generation != expected)
@@ -16722,9 +17041,9 @@ fn qualifyVolatileFailedClose(abandon_at_deadline: bool) !void {
     mutable_descriptor.initial_child_bootstrap_json = "not a bootstrap";
     mutable_descriptor.table_storage = .{ .dense_embeddings = .primary_lsm };
     mutable_descriptor.initial_range = .{ .start = "left", .end = "right" };
-    // Only the verified child plan supplies an identity proof during adoption.
-    // Reject malformed proof bytes, then check that the same bytes in the
-    // mutable descriptor alone do not affect ordinary root recovery.
+    // A private child needs an independently verified plan. Reject a
+    // malformed plan and a raw child hint without the matching proof.
+    // Other mutable discovery hints must stay out of ordinary root recovery.
     const adoption: ProvisionedKernelOwnerSource.ReadControls = .{
         .native_adoption = .{ .host = host, .boot = recovery_boot },
         .allow_deferred_catalog = true,
@@ -16732,6 +17051,8 @@ fn qualifyVolatileFailedClose(abandon_at_deadline: bool) !void {
     var malformed = adoption;
     malformed.native_adoption.?.verified_child_bootstrap = mutable_descriptor.initial_child_bootstrap_json;
     try std.testing.expectError(error.InvalidArgument, next_source.acquireDescriptorWithMode(172, "rows", path, mutable_descriptor, true, .transient, malformed));
+    try std.testing.expectError(error.InvalidArgument, next_source.acquireDescriptorWithMode(172, "rows", path, mutable_descriptor, true, .transient, adoption));
+    mutable_descriptor.initial_child_bootstrap_json = "";
     var recovery = try next_source.acquireDescriptorWithMode(172, "rows", path, mutable_descriptor, true, .transient, adoption);
     const adopted_binding = try recovery.owner().nativeRelationBinding(a, "rows");
     try std.testing.expect(adopted_binding.descriptor.eql(descriptor.sql_persistence.?));
@@ -16785,6 +17106,12 @@ fn qualifyVolatileFailedClose(abandon_at_deadline: bool) !void {
         defer first.deinit();
         try std.testing.expect(first.exclusive);
         try std.testing.expectEqual(initial_binding.physical_root_incarnation, (try first.owner().nativeRelationBinding(a, "rows")).physical_root_incarnation);
+        try ProvisionedKernelOwnerSource.requireAdoptedIndexLease(a, &first, adopted_binding);
+        try std.testing.expectError(error.IndexOwnerReceiptChanged, ProvisionedKernelOwnerSource.requireAdoptedIndexLease(a, &first, initial_binding));
+        var another_image = adopted_binding;
+        another_image.physical_root_incarnation ^= 1;
+        if (another_image.physical_root_incarnation == 0) another_image.physical_root_incarnation = 2;
+        try std.testing.expectError(error.IndexOwnerReceiptChanged, ProvisionedKernelOwnerSource.requireAdoptedIndexLease(a, &first, another_image));
         first.requestTransientRetirement();
     }
     try std.testing.expectEqual(@as(usize, 0), next_source.entries.items.len);
@@ -16953,6 +17280,73 @@ fn applyCommittedForTest(source: *ProvisionedKernelOwnerSource, alloc: std.mem.A
     }
 }
 
+test "committed owner retirement interrupts an artifact quorum wait and discards a late token" {
+    const Source = ProvisionedKernelOwnerSource;
+    const Probe = struct {
+        entered: std.Io.Event = .unset,
+        worker: ?std.Io.Future(abi.Status) = null,
+        result: ?abi.Status = null,
+        observed_stop: bool = false,
+        token: abi.ArtifactWorkToken = @splat(0),
+
+        fn enqueue(_: *anyopaque, _: u64, _: [24]u8, _: []const u8) !void {
+            return error.TestUnexpectedResult;
+        }
+
+        fn enqueueOwned(_: *anyopaque, _: u64, _: [24]u8, _: []const u8, _: abi.ArtifactWorkToken, _: *abi.ArtifactDispatchReceipt) !void {
+            return error.TestUnexpectedResult;
+        }
+
+        fn acquire(raw: *anyopaque, _: u64, cancellation: db_types.CancellationToken) !?abi.ArtifactWorkToken {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try cancellation.check();
+            self.entered.set(std.testing.io);
+            const end = platform_time.monotonicNs() +| 3 * std.time.ns_per_s;
+            while (!cancellation.isCancelled()) {
+                if (platform_time.monotonicNs() >= end) return error.Timeout;
+                try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+            }
+            self.observed_stop = true;
+            // Model a quorum response racing the retirement notification.
+            return @as(abi.ArtifactWorkToken, @splat(7));
+        }
+
+        fn run(self: *@This(), hooks: abi.RuntimeHooksConfig) abi.Status {
+            return hooks.artifact_work.acquire.?(hooks.artifact_publication_ctx, 1, &self.token);
+        }
+
+        fn join(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.worker) |*worker| self.result = worker.await(std.testing.io);
+            self.worker = null;
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    var probe: Probe = .{};
+    var source = Source.init(std.testing.allocator, path, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+    defer source.deinit();
+    _ = source.withArtifactPublications(.{ .ptr = &probe, .enqueue_fn = Probe.enqueue, .acquire_work_fn = Probe.acquire, .enqueue_owned_fn = Probe.enqueueOwned });
+    source.test_apply_control_hooks = .{ .ptr = &probe, .before_close = Probe.join };
+    var lease = try source.acquireDescriptor(1, "docs", path, .{
+        .lsm_root_generation = table_reads.backend_current_root_generation,
+        .identity = .{ .table_id = 1, .shard_id = 1, .range_id = 1 },
+        .schema_json = "{\"version\":0}",
+    });
+    const hooks = source.runtimeHooksConfig(&lease.entry.context_callback);
+    lease.deinit();
+    probe.worker = try std.testing.io.concurrent(Probe.run, .{ &probe, hooks });
+    defer Probe.join(&probe);
+    try probe.entered.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+    try source.quiesce(std.testing.io);
+    try std.testing.expect(probe.observed_stop);
+    try std.testing.expectEqual(kernel_error_identity.statusFromError(error.NotLeader), probe.result.?);
+    try std.testing.expect(std.mem.allEqual(u8, &probe.token, 0));
+    try std.testing.expectEqual(@as(usize, 0), source.entries.items.len);
+}
+
 const ContextOperation = @import("antfly_local_sources").storage_db_context_host_wire.Op;
 
 // Translate only after host routing, so an inbox can still be redirected
@@ -16964,8 +17358,10 @@ fn workerCallbackStatus(context_op: ?u32, err: anyerror) abi.Status {
     if (context_op) |raw| {
         const op = std.enums.fromInt(ContextOperation, raw) orelse return status;
         switch (op) {
-            .lookup, .query, .scan, .edges, .artifacts, .artifact_inputs, .artifact_input_row_evidence, .request, .topology => {
+            .lookup, .query, .scan, .edges, .artifacts, .artifact_inputs, .artifact_input_row_evidence, .statement_audience_ready, .request, .topology => {
                 const operational = @import("read_operational_errors.zig").normalizeDistributedQueryOperationalError(err);
+                if (op == .statement_audience_ready and (err == error.PreDispatchDecisionAdmissionUnavailable or err == error.ConfigurationSealed))
+                    return kernel_error_identity.statusFromError(error.StorageReadTemporarilyUnavailable);
                 if (operational == error.DistributedQueryUnavailable or err == error.CatalogRoutingUnavailable)
                     return kernel_error_identity.statusFromError(error.StorageReadTemporarilyUnavailable);
                 return status;
@@ -17075,6 +17471,10 @@ test "enrichment callback cancels owner waits and discards late artifact tokens"
 test "enrichment callback preserves work handoff across the storage owner ABI" {
     const begin = @backingInt(ContextOperation.begin_work);
     const lookup = @backingInt(ContextOperation.lookup);
+    const statements = @backingInt(ContextOperation.statement_audience_ready);
+    try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, kernel_error_identity.statusToError(workerCallbackStatus(statements, error.TableTopologyProtocolUpgradeRequired)));
+    for ([_]anyerror{ error.LeaderUnavailable, error.GroupLeaderUnavailable, error.PreDispatchDecisionAdmissionUnavailable, error.ConfigurationSealed }) |err|
+        try std.testing.expectError(error.StorageReadTemporarilyUnavailable, kernel_error_identity.statusToError(workerCallbackStatus(statements, err)));
     for ([_]anyerror{
         error.ShardWorkChanged,         error.TableNotMounted,                         error.PrefixChanged,
         error.GroupLeaderUnavailable,   error.PreDispatchDecisionAdmissionUnavailable, error.QuorumUnavailable,
@@ -18696,7 +19096,7 @@ test "backup seal retries local replay admission and refuses a changed topology 
     const Source = ProvisionedKernelOwnerSource;
     var source = Source.init(std.testing.allocator, "/unused", table_catalog.emptyCatalogSource(), .{ .ptr = &barrier, .vtable = &.{ .wait_read_safe = Barrier.wait } });
     defer source.deinit();
-    source.require_local_replay = true;
+    source.require_backup_seal_replay = true;
     try std.testing.expectError(error.TopologyChanged, Source.backupPinControl(&source, std.testing.allocator, "docs", 7, .{ .seal = .{
         .id = "capture",
         .fence = .{
@@ -18715,6 +19115,10 @@ test "backup seal retries local replay admission and refuses a changed topology 
 
 test "cold schema open waits outside admission and rechecks catalog after replay" {
     const Source = ProvisionedKernelOwnerSource;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/catalog", .{tmp.sub_path});
+    defer std.testing.allocator.free(root);
     const Barrier = struct {
         fn wait(ptr: *anyopaque, group: u64, _: []const u8) !void {
             const source: *Source = @ptrCast(@alignCast(ptr));
@@ -18725,17 +19129,28 @@ test "cold schema open waits outside admission and rechecks catalog after replay
             source.catalog_observations.getPtr(group).?.revision += 1;
         }
     };
-    var source = Source.init(std.testing.allocator, "/unused", table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+    var source = Source.init(std.testing.allocator, root, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
     defer source.deinit();
-    source.require_local_replay = true;
+    source.require_schema_replay = true;
+    try std.testing.expect(!try Source.schemaRequiresReplay(std.testing.allocator, "{\"version\":0,\"foreign_keys\":[],\"sql_partition\":null}"));
+    try std.testing.expect(!try Source.schemaRequiresReplay(std.testing.allocator, "{\"types\":{\"foreign_keys\":[{}],\"version\":1}}"));
+    try std.testing.expect(try Source.schemaRequiresReplay(std.testing.allocator, "{\"version\":0,\"foreign\\u005fkeys\":[{}]}"));
     source.read_safety_barrier = .{ .ptr = &source, .vtable = &.{ .wait_read_safe = Barrier.wait } };
-    try std.testing.expectError(error.StorageKernelOwnerStaleDescriptor, source.acquireDescriptorOnce(1, "docs", "/unused", .{
-        .lsm_root_generation = 7,
-        .identity = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
-        .schema_json = "{\"version\":1}",
-    }, .exclusive_if_idle, .resident, .{ .catalog_observation = .{ .metadata_group_id = 11, .revision = 42 } }));
-    try std.testing.expectEqual(@as(u64, 43), source.catalog_observations.get(1).?.revision);
-    try std.testing.expectEqual(@as(usize, 0), source.entries.items.len);
+    // A new voter can see a published child before replay reaches the
+    // ordered provision and release. Both commands use schema version zero.
+    for ([_][]const u8{
+        "{\"version\":1}",
+        "{\"version\":0,\"foreign_keys\":[{\"name\":\"child_parent\"}]}",
+        "{\"sql_partition\":{\"parent\":{}},\"version\":0}",
+    }, 1..) |schema, group| {
+        try std.testing.expectError(error.StorageKernelOwnerStaleDescriptor, source.acquireDescriptorOnce(group, "docs", root, .{
+            .lsm_root_generation = 7,
+            .identity = .{ .table_id = 1, .shard_id = group, .range_id = group },
+            .schema_json = schema,
+        }, .exclusive_if_idle, .resident, .{ .catalog_observation = .{ .metadata_group_id = 11, .revision = 42 } }));
+        try std.testing.expectEqual(@as(u64, 43), source.catalog_observations.get(group).?.revision);
+        try std.testing.expectEqual(@as(usize, 0), source.entries.items.len);
+    }
 }
 
 test "owner descriptor catalog watermark advances model replay only for an installed projection" {
@@ -19583,10 +19998,68 @@ test "candidate callback bridge retains batch binding bulk reads and release own
     try std.testing.expectEqual(@as(usize, 0), fixture.releases);
 }
 
+test "storage owner entity sink bridge defers self retirement through the last callback" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const path = try std.fmt.allocPrint(alloc, "{s}/group-1/table-db", .{root});
+    defer alloc.free(path);
+    var source = ProvisionedKernelOwnerSource.init(alloc, root, table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
+    defer source.deinit();
+    try source.startApplyControl(io);
+    var descriptor: descriptor_contract.Descriptor = .{
+        .lsm_root_generation = table_reads.backend_current_root_generation,
+        .identity = .{ .table_id = 1, .shard_id = 1, .range_id = 1 },
+        .initial_range = .{ .start = "", .end = "" },
+        .schema_json = "{\"version\":0}",
+        .indexes_json = "{}",
+    };
+    var lease = try source.acquireDescriptor(1, "docs", path, descriptor);
+    const callback = &lease.entry.context_callback;
+    lease.deinit();
+    {
+        try std.testing.expect(callback.beginProposal());
+        defer callback.endProposal();
+        {
+            try std.testing.expect(callback.beginProposal());
+            defer callback.endProposal();
+            // Promotion re-reads the source after the schema changes. Closing
+            // inline here would synchronously await that very promotion.
+            descriptor.schema_json = "{\"version\":1}";
+            try std.testing.expectError(error.StorageKernelOwnerTransitionRequired, source.acquireDescriptorOnce(1, "docs", path, descriptor, .shared, .resident, .{}));
+            try std.testing.expectEqual(1, source.ownerCountForTest());
+            try std.testing.expect(callback.proposals_paused.load(.acquire));
+            try std.testing.expect(!callback.beginProposal());
+        }
+        try std.testing.expectEqual(1, source.ownerCountForTest());
+    }
+    const deadline = platform_time.monotonicNs() + 5 * std.time.ns_per_s;
+    while (source.ownerCountForTest() != 0 and platform_time.monotonicNs() < deadline) try io.sleep(.fromMilliseconds(1), .awake);
+    try std.testing.expectEqual(0, source.ownerCountForTest());
+    var current = try source.acquireDescriptor(1, "docs", path, descriptor);
+    defer current.deinit();
+    try std.testing.expect(!current.entry.context_callback.proposals_paused.load(.acquire));
+}
+
 test "storage owner entity sink bridge preserves curation capability and missing-row policy" {
     const Fixture = struct {
         supported: bool = true,
         seen: bool = false,
+        pause: ?*std.atomic.Value(bool) = null,
+        owned_calls: usize = 0,
+
+        fn owned(ptr: *anyopaque, _: std.mem.Allocator, _: []const runtime_callbacks.EntityUpsert, source: runtime_callbacks.EntitySink.PromotionSource) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.owned_calls += 1;
+            try source.cancellation.check();
+            self.pause.?.store(true, .release);
+            try source.cancellation.check();
+            return error.ExpectedOwnerCancellation;
+        }
+
         fn supports(ptr: *anyopaque) anyerror!bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return self.supported;
@@ -19603,7 +20076,7 @@ test "storage owner entity sink bridge preserves curation capability and missing
     var fixture: Fixture = .{};
     var source = ProvisionedKernelOwnerSource.init(std.testing.allocator, "/unused", table_catalog.emptyCatalogSource(), read_gate.alreadyReadSafeBarrier());
     defer source.deinit();
-    _ = source.withRuntimeHooks(null, .{ .ptr = &fixture, .vtable = &.{ .upsert = Fixture.upsert, .upsert_batch = Fixture.batch, .supports_curation = Fixture.supports } }, null);
+    _ = source.withRuntimeHooks(null, .{ .ptr = &fixture, .vtable = &.{ .upsert = Fixture.upsert, .upsert_batch = Fixture.batch, .supports_curation = Fixture.supports, .upsert_owned_batch = Fixture.owned } }, null);
     var callback: ProvisionedKernelOwnerSource.ContextCallback = .{ .source = &source };
     const hooks = source.runtimeHooksConfig(&callback);
     var supported: u8 = 0;
@@ -19615,6 +20088,16 @@ test "storage owner entity sink bridge preserves curation capability and missing
     const entries = [_]abi.EntityUpsert{.{ .table = .fromSlice("entities"), .storage_table = .fromSlice("table:7"), .key = .fromSlice("entity/retired"), .doc_json = .fromSlice("{}"), .skip_if_missing = 1 }};
     try std.testing.expectEqual(abi.Status.ok, hooks.entity_sink.upsert_batch_fn.?(hooks.entity_sink.callback_ctx, &entries, entries.len));
     try std.testing.expect(fixture.seen);
+    // Retirement during a source read interrupts the call. A second
+    // publication from the same retired owner cannot enter the sink.
+    fixture.pause = &callback.proposals_paused;
+    callback.proposals_paused.store(false, .release);
+    const work: abi.ArtifactWorkToken = @splat(1);
+    for (0..2) |_| {
+        const result = hooks.entity_sink.upsert_owned_batch_fn.?(hooks.entity_sink.callback_ctx, 7, .fromSlice("docs"), .fromSlice("doc"), &work, &entries, entries.len);
+        try std.testing.expectEqual(kernel_error_identity.statusFromError(error.Canceled), result);
+    }
+    try std.testing.expectEqual(@as(usize, 1), fixture.owned_calls);
 }
 
 test "raft batch round trips external transaction recovery authority through native callback statuses" {
@@ -21272,6 +21755,23 @@ test "native initial FK provisions an empty physical owner before signing its bi
 }
 
 test "SQL relation lifetime native retirement preparation captures only exact initialized image and catalog across cold owner reopen" {
+    try exerciseNativeRetirement(.table);
+}
+
+test "SQL relation lifetime TEMP unique retirement survives disconnect and cold reopen only on the committed owner" {
+    try exerciseNativeRetirement(.temporary);
+}
+
+test "SQL relation lifetime UNLOGGED unique retirement fences the committed owner before work and publication" {
+    try exerciseNativeRetirement(.unlogged);
+}
+
+test "SQL relation lifetime UNLOGGED whole-table UNIQUE retirement retries after cold reopen and stops at ready" {
+    try exerciseNativeRetirement(.unlogged_drop);
+}
+
+fn exerciseNativeRetirement(comptime mode: enum { table, temporary, unlogged, unlogged_drop }) !void {
+    if (!@import("builtin").is_test) @compileError("native retirement fixture is test-only");
     const local = @import("antfly_local_sources");
     const P = local.common_topology_records.RelationPersistence;
     const boots = @import("../metadata/sql/relation_lifecycle/boots.zig");
@@ -21291,7 +21791,8 @@ test "SQL relation lifetime native retirement preparation captures only exact in
     try std.testing.expectEqual(abi.Status.ok, services.antfly_storage_context_create_with_runtime(&.{ .io = &borrow }, &context.handle));
     defer context.deinit();
     const instance = (try context.metrics()).execution_instance;
-    const native: P.Descriptor = .{ .kind = .temporary, .owner_node_id = 9, .owner_store_id = 11, .generation_instance = instance, .data_generation = 1, .owner = .{ .issuer_node_id = 9, .connection_id = @splat(1), .wire_epoch = @splat(2), .execution_instance = instance, .connection_generation = 1, .principal_digest = @splat(3) } };
+    const unlogged = mode == .unlogged or mode == .unlogged_drop;
+    const native: P.Descriptor = .{ .kind = if (unlogged) .unlogged else .temporary, .owner_node_id = 9, .owner_store_id = 11, .generation_instance = instance, .data_generation = 1, .owner = if (unlogged) null else .{ .issuer_node_id = 9, .connection_id = @splat(1), .wire_epoch = @splat(2), .execution_instance = instance, .connection_generation = 1, .principal_digest = @splat(3) } };
     const Fixture = struct {
         tables: [1]@import("../metadata/table_manager.zig").TableRecord,
         ranges: [1]@import("../metadata/table_manager.zig").RangeRecord = .{.{ .table_id = 7, .group_id = 72, .range_id = 272, .doc_identity_shard_id = 172, .doc_identity_range_id = 272, .start_key = "", .end_key = null }},
@@ -21302,6 +21803,8 @@ test "SQL relation lifetime native retirement preparation captures only exact in
         maintenance_foreign: bool = false,
         maintenance_expires_ms: u64 = std.math.maxInt(u64),
         change_boot_on_read: ?usize = null,
+        points: usize = 0,
+        remove_job_on_point: ?usize = null,
         fn admin(raw: *anyopaque) !metadata_api.AdminSnapshot {
             const self: *@This() = @ptrCast(@alignCast(raw));
             return .{ .status = .{ .metadata_group_id = 1, .metrics = .{} }, .tables = &self.tables, .ranges = &self.ranges, .stores = &.{}, .placement_intents = &.{}, .split_transitions = &.{}, .merge_transitions = &.{} };
@@ -21328,13 +21831,25 @@ test "SQL relation lifetime native retirement preparation captures only exact in
             if (self.fail_point) return error.CatalogRoutingSnapshotTimeout;
             if (deadline_ns) |at| if (platform_time.monotonicNs() >= at) return error.CatalogRoutingSnapshotTimeout;
             if (!std.mem.eql(u8, table, self.tables[0].name)) return error.TableNotFound;
-            // A bounded descriptor capture uses the same honest complete
-            // table/range cut, rather than the unbounded diagnostic fallback.
-            return .{ .metadata_group_id = 1, .catalog_revision = 1, .tables = &self.tables, .ranges = &self.ranges };
+            self.points += 1;
+            if (self.points == self.remove_job_on_point) self.tables[0].relational_retirement_json = "";
+            return .{ .metadata_group_id = 1, .metadata_incarnation = @as([32]u8, @splat('b')), .catalog_revision = 1, .tables = &self.tables, .ranges = &self.ranges };
         }
         fn freePoint(_: *anyopaque, _: *metadata_api.CatalogRoutingSnapshot) void {}
         fn catalog(self: *@This()) table_catalog.CatalogSource {
-            return .{ .ptr = self, .vtable = &.{ .admin_snapshot = admin, .free_admin_snapshot = free, .sql_relation_boot = boot, .table_routing_snapshot = point, .free_routing_snapshot = freePoint } };
+            return .{ .ptr = self, .vtable = &.{ .admin_snapshot = admin, .free_admin_snapshot = free, .sql_relation_boot = boot, .table_routing_snapshot = point, .linearizable_table_routing_snapshot = if (mode == .table) null else point, .free_routing_snapshot = freePoint } };
+        }
+        fn admissionStatus(raw: *anyopaque, alloc: std.mem.Allocator, name: []const u8, key: []const u8, opts: db_types.LookupOptions, consistency: read_gate.ReadConsistency) !?table_read_source.LookupResponse {
+            if (!std.mem.eql(u8, name, "rows") or key.len != 0 or consistency != .read_index or
+                !std.mem.eql(u8, opts.relational_integrity_jobs_json, ProvisionedKernelOwnerSource.RetirementPage.status_query)) return error.UnexpectedRowAccess;
+            const src: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(raw));
+            var lease = try src.acquireControlWithControls(72, name, .{ .allow_deferred_catalog = true });
+            defer lease.deinit();
+            const encoded = try table_reads.encodeStorageKernelLookupRequest(alloc, key, opts);
+            defer alloc.free(encoded);
+            var result = try lease.owner().lookupJson(name, encoded);
+            defer result.deinit();
+            return .{ .json = try alloc.dupe(u8, result.bytes()), .version = result.version() };
         }
         fn attach(self: *@This(), source: *ProvisionedKernelOwnerSource, handle: *anyopaque, process: [16]u8) !void {
             _ = self;
@@ -21363,6 +21878,194 @@ test "SQL relation lifetime native retirement preparation captures only exact in
     try std.testing.expectError(error.Forbidden, source.captureNativeRetirementPreparation(a, 72, "rows", selected, expected, .{}));
     try std.testing.expectError(error.SqlRelationRecoveryIncomplete, source.captureNativeRetirementPreparation(a, 72, "rows", selected, expected, request_context));
     fixture.observation.initialized = try attestation.SignedBinding.sign(.{ .kind = .initialized, .metadata_group_id = 1, .boot_generation = 1, .identity = identity, .reporter_incarnation = 1, .binding = binding }, root);
+    if (comptime mode != .table) {
+        const maintenance = @import("native_relation_maintenance.zig");
+        const worker = @import("relational_retirement_worker.zig");
+        const Page = ProvisionedKernelOwnerSource.RetirementPage;
+        {
+            // Seed a real row and its claim on the freshly initialized image.
+            // The retirement must drain a nonempty unique page after reopen.
+            var seed = try local.api_relational_integrity_commit.preparePrivateSessionStatement(a, &fixture.tables, &.{}, &.{.{
+                .table_name = "rows",
+                .writes = &.{.{ .key = "one", .value = "{\"id\":\"value\"}" }},
+            }}, .{}, &.{});
+            defer seed.deinit();
+            try std.testing.expectEqual(@as(usize, 1), seed.tables.len);
+            const row = seed.tables[0];
+            try std.testing.expect(row.integrity_commands.len != 0);
+            const initial: db_types.TransactionIntentRequest = .{
+                .timestamp_ns = platform_time.realtimeNs(),
+                .relational_schema_version = row.relational_schema_version,
+                .relational_integrity_generation_set = row.relational_integrity_generation_set,
+                .writes = row.writes,
+                .predicates = row.predicates,
+                .integrity_commands = row.integrity_commands,
+            };
+            const payload = try table_writes.encodeStorageKernelBatchRequest(a, try initial.asAtomicBatch());
+            defer a.free(payload);
+            var seeded = try source.acquireControlWithControls(72, "rows", .{ .allow_deferred_catalog = true });
+            defer seeded.deinit();
+            var applied = try seeded.owner().batchJson("rows", payload);
+            defer applied.deinit();
+        }
+        const target = "{\"version\":2,\"storage_mode\":\"relational\",\"default_type\":\"row\",\"enforce_types\":true,\"document_schemas\":{\"row\":{\"schema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"keyword\"}},\"additionalProperties\":false}}}}";
+        const reader: table_read_source.TableReadSource = .{ .ptr = &source, .vtable = &.{ .lookup = Fixture.admissionStatus, .scan = Page.scan, .query = Page.query } };
+        var admitted = try worker.begin(a, reader, &fixture.tables, &fixture.ranges, "rows", target, mode == .unlogged_drop);
+        defer admitted.deinit();
+        const scheduled = maintenance.Retirement{ .table = admitted.table, .owner = fixture.ranges[0] };
+        try std.testing.expectError(error.Forbidden, source.advanceNativeRetirementPage(a, &scheduled, .{}));
+        try std.testing.expectError(error.ConstraintRetirementChanged, source.advanceNativeRetirementPage(a, &scheduled, request_context));
+        fixture.tables[0] = admitted.table;
+        fixture.maintenance_live = false;
+        if (mode == .temporary) {
+            var disguised = request_context;
+            disguised.sql_relation_owner = native.owner;
+            try std.testing.expectError(error.Forbidden, source.advanceNativeRetirementPage(a, &scheduled, disguised));
+            const activation = try maintenance.requestFor(scheduled.table, scheduled.owner);
+            try std.testing.expectError(error.SqlTemporaryRelationNotOwned, source.advanceNativeTemporaryMaintenance(a, "rows", activation, request_context));
+            var drop = try scheduled.parseJob(a);
+            defer drop.deinit();
+            drop.value.drop = true;
+            var rejected = scheduled;
+            rejected.table.relational_retirement_json = try std.json.Stringify.valueAlloc(a, drop.value, .{});
+            defer a.free(rejected.table.relational_retirement_json);
+            try std.testing.expectError(error.InvalidConstraintRetirement, source.advanceNativeRetirementPage(a, &rejected, request_context));
+        }
+        var wrong = scheduled;
+        wrong.owner.range_id += 1;
+        try std.testing.expectError(error.TopologyChanged, source.advanceNativeRetirementPage(a, &wrong, request_context));
+        {
+            // A matching job ID and intact generation-set digest do not
+            // entitle the worker to retire a different selected generation.
+            var stale = try scheduled.parseJob(a);
+            defer stale.deinit();
+            var generation = stale.value.generations[0];
+            generation[0] ^= 1;
+            stale.value.generations = &.{generation};
+            const bytes = try std.json.Stringify.valueAlloc(a, stale.value, .{});
+            defer a.free(bytes);
+            fixture.tables[0].relational_retirement_json = bytes;
+            defer fixture.tables[0] = admitted.table;
+            const stale_request = maintenance.Retirement{ .table = fixture.tables[0], .owner = scheduled.owner };
+            try std.testing.expectError(error.InvalidConstraintRetirement, source.advanceNativeRetirementPage(a, &stale_request, request_context));
+        }
+        fixture.change_boot_on_read = fixture.boot_reads + 2;
+        try std.testing.expectError(error.SqlRelationOwnerChanged, source.advanceNativeRetirementPage(a, &scheduled, request_context));
+        fixture.change_boot_on_read = null;
+        fixture.observation.record.?.generation = 1;
+        // Withdrawal after the initial status read must prevent even the
+        // first native fence. A fresh page can retry from the empty cursor.
+        fixture.remove_job_on_point = fixture.points + 3;
+        try std.testing.expect(try source.advanceNativeRetirementPage(a, &scheduled, request_context) == null);
+        try std.testing.expectEqualStrings("", fixture.tables[0].relational_retirement_json);
+        fixture.remove_job_on_point = null;
+        fixture.tables[0] = admitted.table;
+        {
+            var status = (try Fixture.admissionStatus(&source, a, "rows", "", .{ .relational_integrity_jobs_json = Page.status_query }, .read_index)).?;
+            defer status.deinit(a);
+            var current = try std.json.parseFromSlice(struct { progress: ?[]const u8, catalog: []const u8 }, a, status.json, .{ .ignore_unknown_fields = true });
+            defer current.deinit();
+            try std.testing.expect(current.value.progress == null);
+            if (mode == .unlogged_drop) {
+                // A matching physical generation alone cannot confer FK
+                // authority on this single-owner path. Replicated retirement
+                // still permits the same selection with its full participant set.
+                var catalog = try local.storage_db_relational_integrity_catalog.decode(a, current.value.catalog);
+                defer catalog.deinit();
+                var job = try scheduled.parseJob(a);
+                defer job.deinit();
+                try maintenance.requireSelectedGenerations(a, catalog, job.value);
+                var foreign = catalog.find(.unique, "pk") orelse return error.TestUnexpectedResult;
+                foreign.definition.kind = .foreign_key;
+                catalog.bindings = &.{foreign};
+                try std.testing.expectError(error.InvalidConstraintRetirement, maintenance.requireSelectedGenerations(a, catalog, job.value));
+                var scratch = std.heap.ArenaAllocator.init(a);
+                defer scratch.deinit();
+                const ordinary = try worker.selectedGenerations(scratch.allocator(), catalog, &.{}, false);
+                try std.testing.expectEqualSlices([16]u8, job.value.generations, ordinary);
+            }
+        }
+        try std.testing.expect(try source.advanceNativeRetirementPage(a, &scheduled, request_context) == null);
+        source.deinit();
+        live = false;
+        source = ProvisionedKernelOwnerSource.init(a, root_path, fixture.catalog(), read_gate.alreadyReadSafeBarrier());
+        live = true;
+        try fixture.attach(&source, context.handle.?, instance);
+        var updates: std.ArrayList(maintenance.Replacement) = .empty;
+        defer {
+            for (updates.items) |*update| update.deinit();
+            updates.deinit(a);
+        }
+        if (mode == .unlogged_drop) {
+            // An administrative retry keeps the same physical fence, but the
+            // failed attempt and every captured pre-retry cut are stale.
+            const retirement = @import("../metadata/relational_retirement.zig");
+            var failure = try scheduled.parseJob(a);
+            defer failure.deinit();
+            failure.value.failure = "TransactionTooLarge";
+            var failed = scheduled;
+            failed.table.relational_retirement_json = try std.json.Stringify.valueAlloc(a, failure.value, .{});
+            defer a.free(failed.table.relational_retirement_json);
+            try std.testing.expect(try retirement.transitionAllowed(a, scheduled.table, failed.table));
+            fixture.tables[0] = failed.table;
+            try std.testing.expect(try source.advanceNativeRetirementPage(a, &failed, request_context) == null);
+            try std.testing.expect(!try retirement.permitsDrop(a, failed.table));
+            try updates.append(a, try worker.retry(a, failed.table));
+            fixture.tables[0] = updates.items[0].table;
+            try std.testing.expect(try retirement.transitionAllowed(a, failed.table, fixture.tables[0]));
+            try std.testing.expectError(error.ConstraintRetirementChanged, source.advanceNativeRetirementPage(a, &scheduled, request_context));
+        }
+        for (0..16) |_| {
+            const request = maintenance.Retirement{ .table = fixture.tables[0], .owner = fixture.ranges[0] };
+            var job = try request.parseJob(a);
+            defer job.deinit();
+            try std.testing.expectEqual(@as(usize, 0), job.value.failure.len);
+            if (job.value.phase == .ready) {
+                var status = (try Fixture.admissionStatus(&source, a, "rows", "", .{ .relational_integrity_jobs_json = Page.status_query }, .read_index)).?;
+                defer status.deinit(a);
+                var current = try std.json.parseFromSlice(struct { progress: []const u8 }, a, status.json, .{ .ignore_unknown_fields = true });
+                defer current.deinit();
+                const progress = try Page.native.Progress.decode(current.value.progress);
+                try std.testing.expectEqual(Page.native.Phase.ready, progress.phase);
+                try std.testing.expect(progress.rows_scanned > 0);
+                if (mode == .unlogged_drop) {
+                    const retirement = @import("../metadata/relational_retirement.zig");
+                    try std.testing.expect(try retirement.permitsDrop(a, request.table));
+                    try std.testing.expectEqual(@as(u64, 1), job.value.retry_generation);
+                    try std.testing.expectEqualStrings(schema_json, request.table.schema_json);
+                    try std.testing.expectError(error.ConstraintRetirementInProgress, worker.finalize(a, request.table));
+                    // A repeat tick cannot reopen the owner or turn the drop
+                    // into a schema publication while deletion is pending.
+                    fixture.fail_point = true;
+                    for (0..2) |_| try std.testing.expect(try source.advanceNativeRetirementPage(a, &request, request_context) == null);
+                    var invalid = request;
+                    job.value.phase = .published;
+                    invalid.table.relational_retirement_json = try std.json.Stringify.valueAlloc(a, job.value, .{});
+                    defer a.free(invalid.table.relational_retirement_json);
+                    try std.testing.expectError(error.InvalidConstraintRetirement, source.advanceNativeRetirementPage(a, &invalid, request_context));
+                    return;
+                }
+                // Change the committed job after the native ready proof,
+                // immediately before returning the publication candidate.
+                fixture.remove_job_on_point = fixture.points + 3;
+                try std.testing.expectError(error.ConstraintRetirementChanged, source.advanceNativeRetirementPage(a, &request, request_context));
+                fixture.tables[0] = request.table;
+                fixture.remove_job_on_point = null;
+                var published = (try source.advanceNativeRetirementPage(a, &request, request_context)) orelse return error.TestUnexpectedResult;
+                defer published.deinit();
+                var final = try @import("../metadata/relational_retirement.zig").parse(a, published.table.relational_retirement_json);
+                defer final.deinit();
+                try std.testing.expectEqual(@import("../metadata/relational_retirement.zig").Phase.published, final.value.phase);
+                try std.testing.expectEqualStrings(job.value.target_schema_json, published.table.schema_json);
+                return;
+            }
+            if (try source.advanceNativeRetirementPage(a, &request, request_context)) |replacement| {
+                try updates.append(a, replacement);
+                fixture.tables[0] = replacement.table;
+            }
+        }
+        return error.TestUnexpectedResult;
+    }
     // Current Boot recovery and the local host-ready gate are availability;
     // current registration/process and exact TEMP ownership remain mandatory.
     const route: metadata_api.CatalogRouteFence = .{ .metadata_group_id = 1, .metadata_incarnation = identity.metadata_incarnation, .catalog_revision = 1, .table_id = 7, .topology_epoch = 1, .route = .{ .group_id = 72, .range_id = 272, .identity_namespace = .{ .table_id = expected.namespace.table_id, .shard_id = expected.namespace.shard_id, .range_id = expected.namespace.range_id }, .execution = .{ .native_local = native } }, .native_participant = try P.PhysicalPin.fromBinding(binding), .admission_sql_relation_owner = native.owner };

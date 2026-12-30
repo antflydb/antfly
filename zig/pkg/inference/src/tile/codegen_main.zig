@@ -17,6 +17,9 @@
 //! the checked-in sources rendered from tile kernels. Paths are relative to
 //! the inference package root.
 //!
+//! `-- --emit-cuda-attention <kind> <path>` writes one rendered CUDA attention
+//! artifact (an `AttentionKernelKind` tag) for candidate cubin builds.
+//!
 //! `-- --emit-opencl <path>` writes the OpenCL test dialect of the Whisper
 //! model kernels (not checked in) for scripts/tile/run_whisper_opencl.py.
 
@@ -29,9 +32,11 @@ const web_attention = @import("attention_web.zig");
 const fexpr = @import("antfly_tile").fexpr;
 const whisper_model = @import("whisper_model.zig");
 
-const File = struct { path: []const u8, data: []const u8 };
+pub const File = struct { path: []const u8, data: []const u8 };
 
 pub const files = [_]File{
+    .{ .path = "../../lib/tile/src/templates/metal_projection_native.metal", .data = @import("antfly_tile").quant_metal_small_batch.projection_native },
+    .{ .path = "../../lib/tile/src/templates/cuda_q4_q8_projection.cuh", .data = @import("antfly_tile").q4_0_projection_rows.ffn_schedules },
     .{ .path = "src/ops/cuda/prototypes/memorilla_tiled_prefill.cu", .data = gpu.license_header ++ @import("families/dense_gqa_d128.zig").source ++ @import("families/lora_up_add_f32.zig").source },
     .{ .path = "src/ops/cuda/prototypes/relative_score_softmax_f32.cu", .data = gpu.license_header ++ @import("families/native/relative_score_softmax.zig").cuda_source },
     .{ .path = "src/backends/generated_kernel_contracts.h", .data = gpu.license_header ++ @import("antfly_tile").native_layout.transpose_contract_header ++ @import("antfly_tile").native_attention.RelativeRow64.header ++ @import("antfly_tile").native_attention.PackedVisionQkv.header ++ @import("antfly_tile").native_audio.Fft512.header ++ @import("antfly_tile").native_convolution.Stencil3x3Stride2Tile16.header ++ @import("antfly_tile").native_statistics.Bf16ScoreSoftmax.header ++ @import("antfly_tile").native_layout.frame_copy_contract_header ++ @import("antfly_tile").quant_matmul.grouping_contract_header ++ @import("antfly_tile").norm.RowRmsSchedule.contract_header ++ @import("antfly_tile").row_gemv.batch_contract_header },
@@ -60,7 +65,7 @@ pub const files = [_]File{
     .{ .path = "src/ops/cuda/prototypes/paged_causal_prefill_f16_m128n64.cu", .data = gpu.license_header ++ @import("antfly_tile").prefill_attention.renderCudaPagedCausalSource(&.{ .{ .name = @import("cuda_standalone.zig").paged_causal_tiles_entries.d128, .head_dim = 128 }, .{ .name = @import("cuda_standalone.zig").paged_causal_tiles_entries.d256, .head_dim = 256 } }) },
     .{ .path = "src/ops/cuda/prototypes/quant_plane_f16.cu", .data = gpu.license_header ++ @import("families/native/cuda_projection_quant_matmul.zig").plane_source },
     .{ .path = "src/ops/cuda/prototypes/grouped_bf16_matmul.cu", .data = gpu.license_header ++ @import("families/native/cuda_projection_quant_matmul.zig").grouped_bf16_source },
-    .{ .path = "src/ops/cuda/prototypes/bf16_logit_heads.cu", .data = gpu.license_header ++ @import("antfly_tile").route_select.renderCudaBf16LogitsSelect(@import("cuda_standalone.zig").bf16_logit_heads_entries.route_select) ++ @import("antfly_tile").logit_softcap.renderCuda(@import("cuda_standalone.zig").bf16_logit_heads_entries.softcap) },
+    .{ .path = "src/ops/cuda/prototypes/bf16_logit_heads.cu", .data = gpu.license_header ++ @import("antfly_tile").logit_softcap.renderCuda(@import("cuda_standalone.zig").bf16_logit_heads_entries.softcap) },
     .{ .path = "src/ops/cuda/prototypes/dense_bf16_projection_k16.cu", .data = gpu.license_header ++ @import("antfly_tile").dense_bf16_projection.cuda_k16_source },
     .{ .path = "src/ops/cuda/prototypes/dense_q4_0_i8_projection.cu", .data = gpu.license_header ++ @import("antfly_tile").dense_q4_0_i8_projection.cuda_source },
     .{ .path = "src/ops/cuda/prototypes/pooled_key_selection.cu", .data = gpu.license_header ++ @import("families/pooled_key_selection.zig").source },
@@ -100,14 +105,25 @@ pub const files = [_]File{
     .{ .path = "web/shaders/generated/tile_cached_attention_turbo3.wgsl", .data = web_attention.source(web_attention.cached_turbo3) },
 };
 
-/// Generated regions inside hand-maintained files, by family.
-const regions = @import("families.zig").regions;
+/// Whole files rendered at run time (formerly quant-kernel-codegen outputs):
+/// the WebGPU quant shaders and the scalar Metal parameter ABI header. The
+/// caller owns the slice and each file's data.
+pub fn renderedFiles(allocator: std.mem.Allocator) ![]File {
+    const tile = @import("antfly_tile");
+    const shaders = try tile.quant_wgsl.renderAll(allocator);
+    const result = try allocator.alloc(File, shaders.len + 1);
+    for (shaders, result[0..shaders.len]) |shader, *file| file.* = .{ .path = shader.path, .data = shader.data };
+    result[shaders.len] = .{ .path = tile.metal_param_abi.header_path, .data = try tile.metal_param_abi.renderHeader(allocator) };
+    return result;
+}
 
 const opencl_source = gpu_model.renderModule(whisper_model.kernels, .opencl, "src/tile/whisper_model.zig");
 
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const allocator = init.arena.allocator();
+    // Generated regions inside hand-maintained files, by family.
+    const regions = try @import("families.zig").allRegions(allocator);
     const args = try init.minimal.args.toSlice(allocator);
     var write = false;
     const cwd = std.Io.Dir.cwd();
@@ -131,7 +147,18 @@ pub fn main(init: std.process.Init) !void {
             return;
         } else if (std.mem.eql(u8, arg, "--inventory") and i + 1 < args.len) {
             i += 1;
-            const data = try @import("inventory.zig").render(allocator, &regions, &.{});
+            // Whole files this generator writes, then its regions: the one
+            // native ownership inventory check-kernel-ownership verifies.
+            const inventory = @import("inventory.zig");
+            const rendered = try renderedFiles(allocator);
+            var extra = std.ArrayListUnmanaged(inventory.Entry).empty;
+            for ([_][]const File{ &files, rendered }) |group| for (group) |file| {
+                var digest: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(file.data, &digest, .{});
+                const hex = std.fmt.bytesToHex(digest, .lower);
+                try extra.append(allocator, .{ .family_region = file.path, .output = file.path, .bytes = file.data.len, .sha256 = try allocator.dupe(u8, &hex), .owner = .generated_file });
+            };
+            const data = try inventory.render(allocator, regions, extra.items);
             try cwd.writeFile(io, .{ .sub_path = args[i], .data = data });
             return;
         } else if (std.mem.eql(u8, arg, "--emit-portable") and i + 1 < args.len) {
@@ -147,13 +174,21 @@ pub fn main(init: std.process.Init) !void {
                 return error.InvalidArguments;
             try cwd.writeFile(io, .{ .sub_path = args[i], .data = data });
             return;
+        } else if (std.mem.eql(u8, arg, "--emit-cuda-attention") and i + 2 < args.len) {
+            // One CUDA attention artifact rendered in memory, for tools that
+            // compile a candidate cubin (no checked-in copy).
+            const cuda = @import("antfly_tile").quant_cuda_renderer;
+            const kind = std.meta.stringToEnum(cuda.AttentionKernelKind, args[i + 1]) orelse return error.InvalidArguments;
+            const data = try cuda.renderAttentionKernel(allocator, cuda.attentionPlanFor(kind));
+            try cwd.writeFile(io, .{ .sub_path = args[i + 2], .data = data });
+            return;
         } else if (std.mem.eql(u8, arg, "--emit-opencl") and i + 1 < args.len) {
             i += 1;
             try cwd.writeFile(io, .{ .sub_path = args[i], .data = opencl_source });
             std.debug.print("wrote {s}\n", .{args[i]});
             return;
         } else if (!std.mem.eql(u8, arg, "--check")) {
-            std.debug.print("usage: tile-kernel-codegen [--check|--write|--inventory <path>|--dump-regions <dir>|--emit-opencl <path>|--emit-portable <path.metal|cu|cl>]\n", .{});
+            std.debug.print("usage: tile-kernel-codegen [--check|--write|--inventory <path>|--dump-regions <dir>|--emit-cuda-attention <kind> <path>|--emit-opencl <path>|--emit-portable <path.metal|cu|cl>]\n", .{});
             return error.InvalidArguments;
         }
     }
@@ -245,7 +280,11 @@ pub fn main(init: std.process.Init) !void {
             stale += 1;
         }
     }
-    for (files) |f| {
+    const rendered = try renderedFiles(allocator);
+    const all_files = try allocator.alloc(File, files.len + rendered.len);
+    @memcpy(all_files[0..files.len], &files);
+    @memcpy(all_files[files.len..], rendered);
+    for (all_files) |f| {
         if (write) {
             try cwd.writeFile(io, .{ .sub_path = f.path, .data = f.data });
             std.debug.print("wrote {s}\n", .{f.path});

@@ -94,12 +94,11 @@ def sync_detailed(
 
      Execute text or multimodal evidence through named deciders, or an ordered batch of evidence items.
     Hosted typed deciders and qualified constrained generators accept text and images per batch item.
-    Generated native models must support both images and constrained output. On CUDA, Perplexity Decider
-    v1.2 (Flash and 27B) and GLiDE-27B accept text strings and ordered user messages with text or up to
-    eight inline still images per item. Other native trained and embedding deciders require text
-    strings. Embedding similarity supports choice and multi_choice; trained decision models support
-    choice, score and predicate. Answer variants distinguish trained probabilities from raw cosine
-    similarities.
+    Generated native models must support both images and constrained output. On CUDA, Perplexity
+    Decider v1.2 with vision weights accepts text or user messages with up to eight inline still
+    images per item. Other native trained and embedding deciders require text strings. Embedding
+    similarity supports choice and multi_choice; trained decision models support choice, score and
+    predicate. Answer variants distinguish trained probabilities from raw cosine similarities.
 
     Args:
         body (GeneratedDecideRequest | InferenceDecideRequest): A trained decider request or a
@@ -133,12 +132,11 @@ def sync(
 
      Execute text or multimodal evidence through named deciders, or an ordered batch of evidence items.
     Hosted typed deciders and qualified constrained generators accept text and images per batch item.
-    Generated native models must support both images and constrained output. On CUDA, Perplexity Decider
-    v1.2 (Flash and 27B) and GLiDE-27B accept text strings and ordered user messages with text or up to
-    eight inline still images per item. Other native trained and embedding deciders require text
-    strings. Embedding similarity supports choice and multi_choice; trained decision models support
-    choice, score and predicate. Answer variants distinguish trained probabilities from raw cosine
-    similarities.
+    Generated native models must support both images and constrained output. On CUDA, Perplexity
+    Decider v1.2 with vision weights accepts text or user messages with up to eight inline still
+    images per item. Other native trained and embedding deciders require text strings. Embedding
+    similarity supports choice and multi_choice; trained decision models support choice, score and
+    predicate. Answer variants distinguish trained probabilities from raw cosine similarities.
 
     Args:
         body (GeneratedDecideRequest | InferenceDecideRequest): A trained decider request or a
@@ -167,12 +165,11 @@ async def asyncio_detailed(
 
      Execute text or multimodal evidence through named deciders, or an ordered batch of evidence items.
     Hosted typed deciders and qualified constrained generators accept text and images per batch item.
-    Generated native models must support both images and constrained output. On CUDA, Perplexity Decider
-    v1.2 (Flash and 27B) and GLiDE-27B accept text strings and ordered user messages with text or up to
-    eight inline still images per item. Other native trained and embedding deciders require text
-    strings. Embedding similarity supports choice and multi_choice; trained decision models support
-    choice, score and predicate. Answer variants distinguish trained probabilities from raw cosine
-    similarities.
+    Generated native models must support both images and constrained output. On CUDA, Perplexity
+    Decider v1.2 with vision weights accepts text or user messages with up to eight inline still
+    images per item. Other native trained and embedding deciders require text strings. Embedding
+    similarity supports choice and multi_choice; trained decision models support choice, score and
+    predicate. Answer variants distinguish trained probabilities from raw cosine similarities.
 
     Args:
         body (GeneratedDecideRequest | InferenceDecideRequest): A trained decider request or a
@@ -204,12 +201,11 @@ async def asyncio(
 
      Execute text or multimodal evidence through named deciders, or an ordered batch of evidence items.
     Hosted typed deciders and qualified constrained generators accept text and images per batch item.
-    Generated native models must support both images and constrained output. On CUDA, Perplexity Decider
-    v1.2 (Flash and 27B) and GLiDE-27B accept text strings and ordered user messages with text or up to
-    eight inline still images per item. Other native trained and embedding deciders require text
-    strings. Embedding similarity supports choice and multi_choice; trained decision models support
-    choice, score and predicate. Answer variants distinguish trained probabilities from raw cosine
-    similarities.
+    Generated native models must support both images and constrained output. On CUDA, Perplexity
+    Decider v1.2 with vision weights accepts text or user messages with up to eight inline still
+    images per item. Other native trained and embedding deciders require text strings. Embedding
+    similarity supports choice and multi_choice; trained decision models support choice, score and
+    predicate. Answer variants distinguish trained probabilities from raw cosine similarities.
 
     Args:
         body (GeneratedDecideRequest | InferenceDecideRequest): A trained decider request or a

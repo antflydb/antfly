@@ -546,7 +546,7 @@ Use this layout:
 | `pkg/inference/src/ops/cuda/kernels.zig` | Embedded PTX/fatbin module loading and diagnostics |
 | `pkg/inference/src/ops/cuda/quant.zig` | GGUF format descriptors for CUDA |
 | `pkg/inference/src/ops/cuda/cuda_compute.zig` | `ComputeBackend` implementation |
-| `pkg/inference/src/ops/cuda/families/<family>/` | Model-family dispatch and `State`; Qwen3.5 checkpoints (LightOnOCR, GLiDE) under `families/qwen35/` |
+| `pkg/inference/src/ops/cuda/families/<family>/` | Model-family dispatch and `State`; Qwen3.5 checkpoints (LightOnOCR, Perplexity Decider) under `families/qwen35/` |
 | `pkg/inference/src/ops/cuda/gated_delta_core.zig` | Gated DeltaNet linear-attention core shared by Qwen3.5 models |
 | `pkg/inference/src/ops/cuda/kernels/*.cu` | Developer kernel sources |
 | `pkg/inference/src/ops/cuda/artifacts/*.ptx` | Checked-in portable PTX |
@@ -567,8 +567,7 @@ Build flags:
 
 Use `scripts/regen-cuda-artifacts.sh --check` to verify CUDA artifacts and
 `scripts/regen-cuda-artifacts.sh --write` to update them. Set `NVCC` or
-`CUDA_HOME` for CUDA 13.2.86. For `--all` (the default) and `--sm89`, also set
-`GLINER_NVCC` to the CUDA 13.2.78 compiler for the GLiNER cubins. The script
+`CUDA_HOME` for CUDA 13.2.86. The script
 verifies portable PTX ISA `9.2` and `.target sm_75`, supported SM targets in the
 fatbin, and required CUDA symbols before updating checked-in artifacts. CUDA-enabled CI may verify checked-in artifact freshness, but normal
 CI should not need CUDA.
@@ -594,12 +593,12 @@ Q2/Q3/Q4/Q5/Q6/Q8 families, plus opt-in generated RMSNorm, decode-1x paged
 attention, and flash-prefill attention. `QUANT_KERNEL_COMPILER.md` is the
 authoritative route and evidence inventory.
 
-Use `zig build quant-kernel-codegen -- --check` to verify generated sources and
-manifests, or `zig build quant-kernel-codegen -- --write` after intentionally
-changing the spec. Standalone generated CUDA source files are never direct
-artifact inputs. The canonical `artifacts/inference_cuda_kernels.cu` contains
+Use `zig build tile-kernel-codegen -- --check` to verify generated regions, or
+`zig build tile-kernel-codegen -- --write` after intentionally changing the
+spec. Generated artifacts have no standalone checked-in copies; they render in
+memory. The canonical `artifacts/inference_cuda_kernels.cu` contains
 both benchmark-qualified generated kernels and a compiler-managed region of
-default-off, runtime-wired dev candidates; the manifest records the distinction.
+default-off, runtime-wired dev candidates; the artifact registry records the distinction.
 Promotion requires correctness and sequential benchmark evidence, then CUDA
 13.2 artifact regeneration.
 
@@ -2227,12 +2226,6 @@ by ClipClap, GLiNER2, and DeBERTa reranker sessions:
   runtime-default-off behind positive per-kernel opt-ins, with per-kernel and
   master disable gates; see `QUANT_KERNEL_COMPILER.md` (Current CUDA State) for
   measured speedups, qualification evidence, and exact gate names
-- an opt-in generated GQA decode-attention candidate specialized for
-  `q_seq_len=1`, `head_dim=256`, and the nullable device-scalar ABI. Enable it
-  with `ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE=1`; module loading
-  fails closed if the generated symbol is missing. On an NVIDIA L4 it measured
-  modestly faster than the hand-written route with exact token parity; it
-  remains opt-in pending broader model, context-length, and masking coverage.
 - GLiNER-oriented DeBERTa attention/head helper kernels
 
 Required common kernels are loaded eagerly when the CUDA module is loaded. If a
@@ -2473,14 +2466,12 @@ CUDA-present tests:
 
 ## Generated Decode And Continuous Batching
 
-Gemma 4 CUDA decode can opt into the generated head-dimension-256 online
-softmax attention kernel with
-`ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE=1`. The generated Q4_0
-Q8_1 pair/down FFN kernels accept runtime row, input, and output dimensions,
-but the fused Q8_1 precompute route remains experimental because its long-run
-E2B throughput gate is slower than the established FFN route. Enable it with
-`ANTFLY_INFERENCE_CUDA_Q4_0_GATE_UP_ACTIVATION_Q8_1_PRECOMPUTE=1`; force it
-off with `ANTFLY_INFERENCE_CUDA_DISABLE_Q4_0_GATE_UP_ACTIVATION_Q8_1_PRECOMPUTE=1`.
+The generated serial/split-KV GQA decode-attention route
+(`ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE`) and the SM89 split-K
+online decode profile (`ANTFLY_INFERENCE_CUDA_GQA_DECODE_PROFILE`) were deleted
+on 2026-12-29: the generated route gave the same tokens and no gain on GB10
+Gemma 4 E2B/E4B decode through the plan path, and the split-K online route was
+never reached by the plan path.
 
 Server continuous batching is typed configuration and defaults off:
 

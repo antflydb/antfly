@@ -18,6 +18,7 @@ const std = @import("std");
 const ops = @import("managed_point_operations.zig");
 const birth = @import("../metadata/managed_table_birth.zig");
 const Context = @import("antfly_local_sources").api_operation.RequestContext;
+const LookupBudget = @import("../replication/read_admission.zig").LookupBudget;
 const http = @import("../raft/transport/http_common.zig");
 const auth = @import("internal_service_auth.zig");
 const outcome = @import("../metadata/http_routes.zig").Routes;
@@ -99,7 +100,7 @@ pub const Client = struct {
 
     pub fn read(self: Client, a: std.mem.Allocator, route: birth.PointRoute, request: ops.Request, context: Context) !?OwnedRow {
         if (request.operation != null) return error.InvalidCatalogMutation;
-        var response = try self.exchange(a, route, request, context, false);
+        var response = try self.exchange(a, route, request, context, false, .start(ops.exchange_timeout_ms));
         defer response.deinit(a);
         errdefer std.crypto.secureZero(u8, response.body);
         if (response.status == 404 and std.mem.eql(u8, response.body, "row not found")) return null;
@@ -113,7 +114,7 @@ pub const Client = struct {
 
     pub fn readOperation(self: Client, a: std.mem.Allocator, route: birth.PointRoute, request: ops.Request, context: Context) !@import("antfly_local_sources").storage_managed_operation.QualifiedObservation {
         const operation = request.operation orelse return error.InvalidCatalogMutation;
-        var response = try self.exchange(a, route, request, context, false);
+        var response = try self.exchange(a, route, request, context, false, .start(ops.exchange_timeout_ms));
         defer response.deinit(a);
         if (response.status != 200) return responseFailure(response.status);
         const result = try @import("antfly_local_sources").storage_managed_operation.QualifiedObservation.decode(response.body);
@@ -123,18 +124,9 @@ pub const Client = struct {
     }
 
     pub fn write(self: Client, a: std.mem.Allocator, route: birth.PointRoute, request: ops.WriteRequest, context: Context) !ops.WriteReceipt {
-        // exchange converts every unconfirmed delivery to an unknown
-        // result. An internal deadline can escape only before delivery or
-        // after a voter explicitly proved that it did not propose.
-        var response = self.exchange(a, route, request, context, true) catch |err| switch (err) {
-            error.Timeout, error.DeadlineExceeded => {
-                try context.ensureActive();
-                return error.ReadUnavailable;
-            },
-            else => return err,
-        };
+        var response = try self.exchange(a, route, request, context, true, .start(ops.exchange_timeout_ms));
         defer response.deinit(a);
-        const status = response.header(outcome.raft_mutation_outcome_header) orelse return error.ManagedWriteOutcomeUnknown;
+        const status = (response.singleHeader(outcome.raft_mutation_outcome_header) catch return error.ManagedWriteOutcomeUnknown) orelse return error.ManagedWriteOutcomeUnknown;
         if (response.status != 200) {
             if (request.condition != null and response.status == 413 and std.mem.eql(u8, status, outcome.raft_mutation_outcome_committed) and
                 std.mem.eql(u8, response.body, @errorName(error.ManagedPrivateValueTooLarge)))
@@ -163,13 +155,17 @@ pub const Client = struct {
         return decoded.value;
     }
 
-    fn exchange(self: Client, a: std.mem.Allocator, route: birth.PointRoute, request: anytype, input: Context, comptime is_write: bool) !http.HttpResponse {
+    fn exchange(self: Client, a: std.mem.Allocator, route: birth.PointRoute, request: anytype, input: Context, comptime is_write: bool, admission: LookupBudget) !http.HttpResponse {
         if (!std.meta.eql(route.range, request.expected) or route.data_urls.len != route.replicas.len) return error.CatalogGenerationChanged;
         const caller = try input.platformDeadline();
-        var context = caller;
-        const now = @import("antfly_platform").time.monotonicNs();
-        context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), now +| ops.exchange_timeout_ms * std.time.ns_per_ms);
-        context.deadline_io = null;
+        const context = try admission.bind(caller);
+        // The last probe can consume the exchange budget before the next
+        // voter or backoff. This is not a cancellation of the SQL statement.
+        // probeVoters always reports uncertain write delivery as unknown.
+        return self.probeVoters(a, route, request, caller, context, is_write) catch |err| return admission.failure(caller, err);
+    }
+
+    fn probeVoters(self: Client, a: std.mem.Allocator, route: birth.PointRoute, request: anytype, caller: Context, context: Context, comptime is_write: bool) !http.HttpResponse {
         try context.ensureActive();
         var outgoing = request;
         outgoing.lookup.include_data_urls = false;
@@ -221,9 +217,12 @@ pub const Client = struct {
             // A slow voter can consume its whole admission slice. Spending
             // just the reply reserve on another POST turns a known refusal
             // into an ambiguous write if that reply races the timeout.
-            if (is_write and attempted and remaining <= ops.max_write_reply_reserve_ms) break;
+            if (is_write and attempted and remaining <= ops.max_reply_reserve_ms) break;
+            const budget = if (is_write)
+                try ops.WriteBudget.init(remaining, try caller.remainingTimeoutMs())
+            else
+                ops.ReadBudget.init(remaining, !attempted and request.operation != null) catch break;
             attempted = true;
-            const budget = if (is_write) try ops.WriteBudget.init(remaining, try caller.remainingTimeoutMs()) else {};
             var delivery: http.RequestDeliveryTracker = .{};
             var ms_buffer: [10]u8 = undefined;
             var observation_buffer: [10]u8 = undefined;
@@ -232,14 +231,17 @@ pub const Client = struct {
                 credential,
                 .{ .name = ops.write_remaining_ms_header, .value = try std.fmt.bufPrint(&ms_buffer, "{d}", .{budget.voter_ms}) },
                 .{ .name = ops.write_observation_ms_header, .value = try std.fmt.bufPrint(&observation_buffer, "{d}", .{budget.observationMs()}) },
-            } else &.{credential};
+            } else &.{
+                credential,
+                .{ .name = ops.read_remaining_ms_header, .value = try std.fmt.bufPrint(&ms_buffer, "{d}", .{budget.voter_ms}) },
+            };
             var response = self.executor.execute(a, .{
                 .method = .POST,
                 .uri = uri,
                 .content_type = "application/json",
                 .headers = headers,
                 .body = body,
-                .timeout_ms = if (is_write) budget.response_ms else @min(remaining, 1100),
+                .timeout_ms = budget.response_ms,
                 .max_response_bytes = if (is_write) 256 else ops.max_response_bytes,
                 .cancellation = &cancellation,
                 .delivery_tracker = if (is_write) &delivery else null,
@@ -259,7 +261,7 @@ pub const Client = struct {
                     else => continue,
                 }
             };
-            const not_proposed = if (response.header(outcome.raft_mutation_outcome_header)) |value|
+            const not_proposed = if (response.singleHeader(outcome.raft_mutation_outcome_header) catch null) |value|
                 std.mem.eql(u8, value, outcome.raft_mutation_outcome_not_proposed)
             else
                 false;
@@ -300,7 +302,7 @@ fn responseFailure(status: u16) anyerror {
 test "managed coordinator retries only definitely unsubmitted writes" {
     const a = std.testing.allocator;
     const Fixture = struct {
-        const Scenario = enum { not_sent, rejected_by_follower, preproposal_timeout, ambiguous_timeout, lost_reply, no_outcome, proxy_offline, invalid_commit, denied, stale, duplicate, upgrade, read, read_handoff, read_unavailable, read_forbidden };
+        const Scenario = enum { not_sent, rejected_by_follower, preproposal_timeout, ambiguous_timeout, conflicting_outcomes, lost_reply, no_outcome, proxy_offline, invalid_commit, denied, stale, duplicate, upgrade, read, read_handoff, read_unavailable, read_forbidden, read_receipt };
         mode: Scenario,
         calls: usize = 0,
         timeout_ms: u32 = 0,
@@ -312,9 +314,26 @@ test "managed coordinator retries only definitely unsubmitted writes" {
             const token = request.header(auth.header_name) orelse return error.TestUnexpectedResult;
             try auth.verifyToken(alloc, token, .{ .secret = "0123456789abcdef0123456789abcdef", .issuer = "managed-tests" }, 41);
             try std.testing.expectEqual(.POST, request.method);
+            if (self.mode == .read_receipt) {
+                try std.testing.expect(request.delivery_tracker == null);
+                try std.testing.expect(std.mem.endsWith(u8, request.uri, ops.read_path));
+                const budget = try ops.readIngressBudget(request.header(ops.read_remaining_ms_header));
+                try std.testing.expect(budget < self.timeout_ms);
+                if (self.calls == 1) {
+                    try std.testing.expect(budget > ops.read_timeout_ms and self.timeout_ms <= ops.max_receipt_read_ms);
+                    return .{ .status = 504 };
+                }
+                try std.testing.expect(budget <= ops.read_timeout_ms);
+                const Observation = @import("antfly_local_sources").storage_managed_operation.QualifiedObservation;
+                const result: Observation = .{ .observation = .unknown, .applied_index = 77 };
+                const body = try alloc.alloc(u8, Observation.wire_len);
+                result.encode(body[0..Observation.wire_len]);
+                return .{ .status = 200, .body = body };
+            }
             if (self.mode == .read or self.mode == .read_handoff or self.mode == .read_unavailable or self.mode == .read_forbidden) {
                 try std.testing.expect(request.delivery_tracker == null);
                 try std.testing.expect(self.timeout_ms <= 1100);
+                try std.testing.expect(try ops.readIngressBudget(request.header(ops.read_remaining_ms_header)) < self.timeout_ms);
                 try std.testing.expect(request.header(ops.write_remaining_ms_header) == null);
                 try std.testing.expect(std.mem.endsWith(u8, request.uri, ops.read_path));
                 if (self.mode == .read_forbidden) return .{ .status = 403 };
@@ -352,6 +371,10 @@ test "managed coordinator retries only definitely unsubmitted writes" {
                     .proxy_offline => if (!std.mem.startsWith(u8, request.uri, "https://leader.invalid/")) return .{ .status = 503 },
                     .preproposal_timeout => return reply(alloc, 504, outcome.raft_mutation_outcome_not_proposed, "DeadlineExceeded"),
                     .ambiguous_timeout => return reply(alloc, 504, outcome.raft_mutation_outcome_unknown, "ManagedWriteOutcomeUnknown"),
+                    .conflicting_outcomes => return @import("http_route_helpers.zig").textResponseWithHeaders(alloc, 503, "", &.{
+                        .{ .name = outcome.raft_mutation_outcome_header, .value = outcome.raft_mutation_outcome_not_proposed },
+                        .{ .name = outcome.raft_mutation_outcome_header, .value = outcome.raft_mutation_outcome_unknown },
+                    }),
                     .invalid_commit => return reply(alloc, 200, outcome.raft_mutation_outcome_committed, "{}"),
                     .denied => return reply(alloc, 403, outcome.raft_mutation_outcome_not_proposed, ""),
                     .stale => {
@@ -364,7 +387,7 @@ test "managed coordinator retries only definitely unsubmitted writes" {
                     },
                     .upgrade => return reply(alloc, 409, outcome.raft_mutation_outcome_not_proposed, "TableTopologyProtocolUpgradeRequired"),
                     .rejected_by_follower => return reply(alloc, 503, outcome.raft_mutation_outcome_not_proposed, ""),
-                    .read, .read_handoff, .read_unavailable, .read_forbidden => unreachable,
+                    .read, .read_handoff, .read_unavailable, .read_forbidden, .read_receipt => unreachable,
                 }
             }
             try std.testing.expect(std.mem.startsWith(u8, request.uri, "https://leader.invalid/"));
@@ -446,7 +469,7 @@ test "managed coordinator retries only definitely unsubmitted writes" {
     fixture = .{ .mode = .proxy_offline };
     _ = try client.write(a, fresh, put, .{});
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
-    for ([_]Fixture.Scenario{ .lost_reply, .no_outcome, .invalid_commit, .ambiguous_timeout }) |mode| {
+    for ([_]Fixture.Scenario{ .lost_reply, .no_outcome, .invalid_commit, .ambiguous_timeout, .conflicting_outcomes }) |mode| {
         api.managed_voters = .{};
         fixture = .{ .mode = mode };
         try std.testing.expectError(error.ManagedWriteOutcomeUnknown, client.write(a, route, put, .{}));
@@ -462,7 +485,7 @@ test "managed coordinator retries only definitely unsubmitted writes" {
     try std.testing.expectError(error.DeadlineExceeded, client.write(a, route, put, .{ .deadline_ns = 0 }));
     try std.testing.expectEqual(0, fixture.calls);
     // Simulate starting with only the previous voter's response reserve.
-    const reserve_deadline = @import("antfly_platform").time.monotonicNs() + ops.max_write_reply_reserve_ms * std.time.ns_per_ms;
+    const reserve_deadline = @import("antfly_platform").time.monotonicNs() + ops.max_reply_reserve_ms * std.time.ns_per_ms;
     try std.testing.expectError(error.ReadUnavailable, client.write(a, route, put, .{ .deadline_ns = reserve_deadline }));
     try std.testing.expectEqual(1, fixture.calls);
     fixture = .{ .mode = .denied };
@@ -497,6 +520,20 @@ test "managed coordinator retries only definitely unsubmitted writes" {
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
 
     const lookup_request: ops.Request = .{ .lookup = lookup, .expected = binding, .grant = @constCast("grant"), .decrypt = true };
+    var tracked = lookup_request;
+    tracked.decrypt = false;
+    tracked.operation = .{ .observed_index = 77, .principal = @splat(1), .id = @splat(2), .intent_digest = @splat(3) };
+    fixture = .{ .mode = .read_receipt };
+    // A spent internal budget permits another observation only. The
+    // caller's own deadline still cancels the operation.
+    const spent: LookupBudget = .{ .cutoff = 0 };
+    try std.testing.expectError(error.ReadUnavailable, client.exchange(a, route, tracked, .{}, false, spent));
+    try std.testing.expectError(error.DeadlineExceeded, client.exchange(a, route, tracked, .{ .deadline_ns = 0 }, false, spent));
+    try std.testing.expectEqual(0, fixture.calls);
+    const observed = try client.readOperation(a, route, tracked, .{});
+    try std.testing.expectEqual(77, observed.applied_index);
+    try std.testing.expect(observed.observation == .unknown);
+    try std.testing.expectEqual(2, fixture.calls);
     fixture = .{ .mode = .read_handoff };
     try std.testing.expectError(error.DeadlineExceeded, client.read(a, route, lookup_request, .{ .deadline_ns = 0 }));
     try std.testing.expectEqual(0, fixture.calls);

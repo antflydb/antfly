@@ -20,7 +20,7 @@ const quant = @import("graph/quant_recipe.zig");
 const reference = @import("gguf/testing/quant_reference.zig");
 const blocks = @import("graph/testing/quant_blocks.zig");
 const math = @import("antfly_tile").native_math;
-const reduction = @import("ops/kernel_reduction.zig");
+const reduction = @import("antfly_tile").kernel_reduction;
 
 pub fn main(init: std.process.Init) !void {
     var args = std.process.Args.Iterator.init(init.minimal.args);

@@ -1857,54 +1857,6 @@ pub const Executor = struct {
             self.context.gpt_config.hasQwen35VisionArchitectureContract() and platform.env.getenvBool("ANTFLY_LIGHTONOCR3_PACKED_MIXED") and
             platform.env.getenvBool("ANTFLY_LIGHTONOCR3_PHYSICAL128");
     }
-    fn prepareExternalPrefill(self: *Executor, claimed: []const runtime.scheduler.native_generate.StepItem) !void {
-        if (comptime !build_options.enable_cuda) return;
-        const C = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
-        if (!C.externalPrefillEnabled(self.context.cb)) return;
-        const preparation = self.context.external_prefill_preparation orelse return;
-        if (claimed.len == 0 or claimed.len > 128) return;
-        const config = self.context.gpt_config;
-        var lengths: [128]usize = undefined;
-        var attention = false;
-        for (claimed, 0..) |item, index| {
-            if (item.phase == .waiting) return; // original dispatch owns invalid-claim errors
-            lengths[index] = item.query_sequence_len;
-            if (item.phase != .prefill) continue;
-            const work: *PendingPrefillBatchWork = @ptrCast(@alignCast(item.work_ptr));
-            const storage = work.decode_state.kv_storage orelse continue;
-            const pool = storage.storage.config;
-            const head_dim = config.headDim();
-            attention = attention or (@import("../ops/cuda/paged_prefill_attention.zig").Shape{
-                .batch = 1,
-                .rows = item.query_sequence_len,
-                .tokens = item.kv_sequence_len,
-                .total_tokens = item.total_sequence_len,
-                .kv_position_offset = item.kv_position_offset,
-                .sliding_window = config.sliding_window,
-                .mask_len = 0,
-                .bias_mode = 0,
-                .heads = config.num_attention_heads,
-                .kv_heads = config.effectiveKVHeads(),
-                .head_dim = head_dim,
-                .page_size = pool.page_size_tokens,
-                .key_f16 = pool.dtype == .f16,
-                .value_f16 = pool.dtype == .f16,
-                .key_row_bytes = std.math.mul(usize, pool.keyValuesPerToken(), 2) catch 0,
-                .base_key_row_bytes = std.math.mul(usize, pool.keyValuesPerToken(), 2) catch 0,
-                .value_row_bytes = std.math.mul(usize, pool.valueValuesPerToken(), 2) catch 0,
-            }).supported();
-        }
-        const recurrent = self.packedQwenStepSelected(claimed) and C.raggedRecurrentItemsSupported(self.context.cb, claimed.len) and config.recurrent_device_only_state and
-            @import("../ops/cuda/gated_delta.zig").packetGeometrySupported(config.qwen35_linear_num_key_heads, config.qwen35_linear_num_value_heads, config.qwen35_linear_key_head_dim, config.qwen35_linear_value_head_dim, config.qwen35_linear_conv_kernel_dim);
-        const F = @import("../ops/cuda/prefill_phase.zig");
-        var phase: F.Phase = undefined;
-        try phase.initInto(try F.Descriptor.init(config.qwen35_linear_num_key_heads, config.qwen35_linear_num_value_heads, lengths[0..claimed.len], recurrent, attention));
-        defer phase.close(.{ .boundary = self.context.cleanupEpoch() }) catch platform.inference_process_supervisor.restartWorker();
-        // Callback restores SAME step before returning and closes every cold
-        // token after actual first-birth SDK publication, before model math.
-        try preparation.prepare_fn(preparation.ptr, self.context.cb, &phase, self.context.execution_control orelse .{});
-    }
-
     /// A step of prefill rows alone runs as one command frame where the
     /// backend has frames: its per-layer dispatches otherwise commit and
     /// wait one command buffer each (1,156 for a 3,000-token Qwen3 prompt,
@@ -1971,10 +1923,6 @@ pub const Executor = struct {
                 }
             }
         }
-        // Invalid old graph backing dies under NOW B BEFORE the cold park;
-        // its refund is available before optional replacement reservation.
-        // Original matmul preparation remains after cold admission, before math.
-        try self.prepareExternalPrefill(claimed);
         if (comptime build_options.enable_cuda) if (prepare_cuda_matmul)
             try @import("../ops/cuda/cuda_compute.zig").CudaCompute.prepareLightOnMatmulFrame(self.context.cb);
         if (self.packedQwenStepSelected(claimed)) {

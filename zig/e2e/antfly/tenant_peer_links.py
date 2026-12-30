@@ -26,21 +26,32 @@ class _PeerLinks:
         self.urls = {}
         self.connections = {}
         self.isolated = set()
+        self.inbound_only = False
         self.rejected = set()
         self.delay = None
         self.delayed = 0
 
-    async def _set_partition(self, nodes):
-        affected = self.isolated.union(nodes)
+    def _blocked(self, edge):
+        source, target = edge
+        return target in self.isolated or (
+            not self.inbound_only and source in self.isolated
+        )
+
+    async def _set_partition(self, nodes, inbound_only):
+        blocked = {e for e in self.connections.values() if self._blocked(e)}
         self.isolated = set(nodes)
+        self.inbound_only = inbound_only
         for writer, edge in self.connections.items():
-            if affected.intersection(edge):
+            # Healing the ingress path must leave an outstanding pull
+            # initiated by the recovering voter intact.
+            if (edge in blocked) != self._blocked(edge):
                 writer.transport.abort()
 
-    def partition(self, *nodes):
-        asyncio.run_coroutine_threadsafe(self._set_partition(nodes), self.loop).result(
-            5
-        )
+    def partition(self, *nodes, inbound_only=False):
+        """Drop requests to the selected voters and, by default, from them."""
+        asyncio.run_coroutine_threadsafe(
+            self._set_partition(nodes, inbound_only), self.loop
+        ).result(5)
 
     async def _forward(self, edge, port, reader, writer):
         self.connections[writer] = edge
@@ -57,7 +68,7 @@ class _PeerLinks:
                 await dst.drain()
 
         try:
-            if self.isolated.intersection(edge):
+            if self._blocked(edge):
                 # Drop bytes until the sender times out or the link heals.
                 # An immediate close can trigger a loop of reconnects.
                 while await reader.read(65536):

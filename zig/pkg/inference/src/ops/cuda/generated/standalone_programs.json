@@ -711,6 +711,8 @@
       "antfly_routed_e2m1_e4m3_routes64_cols64_band16_bf16_sm120",
       "antfly_routed_e4m3_e8m0_routes64_cols48_compact8_swiglu_bf16_sm120",
       "antfly_routed_e2m1_e4m3_routes64_cols64_compact8_swiglu_bf16_sm120",
+      "antfly_routed_e2m1_e4m3_routes64_cols128_band16_bf16_sm120",
+      "antfly_routed_e2m1_e4m3_routes64_cols128_compact8_swiglu_bf16_sm120",
       "antfly_routed_e2m1_e4m3_routes64_cols32_k64_bf16_sm120",
       "antfly_routed_e4m3_e8m0_routes64_cols32_k32_bf16_sm120"
     ],
@@ -813,15 +815,15 @@
   {
     "family": "bf16_rows_projection",
     "file": "bf16_rows_projection.ptx",
-    "entry": "antfly_bf16_rows_projection_f32_split8",
+    "entry": "antfly_bf16_rows_projection_f32_split32",
     "producer": "bf16_rows_projection.cu",
     "exports": [
-      "antfly_bf16_rows_projection_f32_split8",
-      "antfly_bf16_rows_projection_f32_split8_tiles4",
       "antfly_bf16_rows_projection_f32_split32",
-      "antfly_bf16_rows_projection_bf16_split8",
-      "antfly_bf16_rows_projection_bf16_split8_tiles4",
-      "antfly_bf16_rows_projection_bf16_split32"
+      "antfly_bf16_rows_projection_bf16_split32",
+      "antfly_bf16_rows_projection_f32_split32_rows16",
+      "antfly_bf16_rows_projection_f32_split32_rows24",
+      "antfly_bf16_rows_projection_bf16_split32_rows16",
+      "antfly_bf16_rows_projection_bf16_split32_rows24"
     ],
     "nvcc_flags": [
       "--fmad=false",
@@ -1077,7 +1079,8 @@
       "antfly_bf16_grouped_mm_staged",
       "antfly_bf16_grouped_gated_mm",
       "antfly_bf16_grouped_weighted_mm",
-      "antfly_bf16_route_sum"
+      "antfly_bf16_route_sum",
+      "antfly_bf16_grouped_mm_paired"
     ],
     "nvcc_flags": [
       "--fmad=false",
@@ -1093,10 +1096,9 @@
   {
     "family": "bf16_logit_heads",
     "file": "bf16_logit_heads.ptx",
-    "entry": "antfly_route_select_softmax_bf16_logits",
+    "entry": "antfly_softcap_bf16_logits_f32",
     "producer": "bf16_logit_heads.cu",
     "exports": [
-      "antfly_route_select_softmax_bf16_logits",
       "antfly_softcap_bf16_logits_f32"
     ],
     "nvcc_flags": [
@@ -1163,7 +1165,9 @@
       "antfly_dense_q4_0_i8_projection_m64n48",
       "antfly_dense_q4_0_i8_projection_m80n32",
       "antfly_gated_pair_q4_0_i8_row_tiles_m16",
-      "antfly_gated_pair_q4_0_i8_row_tiles_m64"
+      "antfly_gated_pair_q4_0_i8_row_tiles_m64",
+      "antfly_routed_q8_1_records",
+      "antfly_routed_q4_0_q8_1_records_m32n128"
     ],
     "nvcc_flags": [
       "--fmad=false",
@@ -1183,7 +1187,6 @@
     "producer": "memorilla_tiled_prefill.cu",
     "exports": [
       "memorilla_gqa_prefill_tiled_f32",
-      "memorilla_gqa_prefill_flash_bf16",
       "memorilla_lora_up_add_f32"
     ],
     "nvcc_flags": [
@@ -1208,7 +1211,10 @@
       "antfly_lstm_step_masked_f16w",
       "antfly_transducer_joint_input_f16w",
       "antfly_transducer_greedy_advance_f16t",
-      "antfly_transducer_joint_head_f16w"
+      "antfly_transducer_joint_head_f16w",
+      "antfly_transducer_biased_advance_f32",
+      "antfly_transducer_biased_advance_f16t",
+      "antfly_transducer_checkpoint_rows_f32"
     ],
     "nvcc_flags": [
       "--fmad=false",

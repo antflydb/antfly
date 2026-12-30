@@ -306,6 +306,7 @@ fn testSession(controller: *@import("../runtime/tier/memory.zig").AdmissionContr
     }.classify }, .run_admission = .{ .controller = controller, .backend_class = .cpu, .limits = .{ .host_limit_bytes = limit }, .static_workspace_bytes = 0, .check_live_memory = false } };
 }
 test "embeddinggemma2 video cache borrows survive eviction pressure and preserve exact ownership" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var controller = @import("../runtime/tier/memory.zig").AdmissionController{};
     var marker: u8 = 0;
@@ -332,6 +333,7 @@ test "embeddinggemma2 video cache borrows survive eviction pressure and preserve
     try std.testing.expectEqual(@as(usize, 0), controller.snapshot().host_scratch_bytes);
 }
 test "embeddinggemma2 video cache shared admission denies additional request owners" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var controller = @import("../runtime/tier/memory.zig").AdmissionController{};
     var marker: u8 = 0;
@@ -352,6 +354,7 @@ test "embeddinggemma2 video cache shared admission denies additional request own
     try std.testing.expectEqual(@as(usize, 2048), second.bytes);
 }
 test "embeddinggemma2 video cache allocation denial returns the retained lease" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var controller = @import("../runtime/tier/memory.zig").AdmissionController{};
     var marker: u8 = 0;
     for (0..2) |fail_index| {
@@ -367,6 +370,7 @@ test "embeddinggemma2 video cache allocation denial returns the retained lease" 
 }
 
 test "embeddinggemma2 Metal video cache survives compute wrappers without intermediate downloads" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     if (comptime !enabled) return error.SkipZigTest;
     const a = std.testing.allocator;
     const hosted = @import("../ops/gpu_hosted_store.zig");
@@ -485,6 +489,7 @@ test "embeddinggemma2 Metal video cache survives compute wrappers without interm
 }
 
 test "embeddinggemma2 video admission pins survive pressure and restore once after cancellation" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var controller = @import("../runtime/tier/memory.zig").AdmissionController{};
     var marker: u8 = 0;
@@ -508,3 +513,5 @@ test "embeddinggemma2 video admission pins survive pressure and restore once aft
     const restored = cache.take(key) orelse return error.TestUnexpectedResult;
     cache.restore(restored);
 }
+
+const built_architectures = @import("../architectures/built.zig");

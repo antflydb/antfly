@@ -56,6 +56,7 @@ pub fn eligible(name: []const u8, rows: u64, cols: u64, tensor_type: types.Tenso
 }
 
 test "Gemma4 CUDA host PLE placement excludes projections and unrelated tables" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expect(eligible("per_layer_token_embd.weight", 262144, 10752, .{ .known = .Q6_K }));
     try std.testing.expect(eligible("model.per_layer_input.per_layer_token_embd.weight", 2, 10752, .{ .known = .Q6_K }));
     try std.testing.expect(!eligible("model.per_layer_input.per_layer_model_proj.weight", 2560, 10752, .{ .known = .Q6_K }));
@@ -97,6 +98,7 @@ pub fn estimateParsedBytes(parsed: *const @import("../../../../gguf/format.zig")
 }
 
 test "Gemma4 CUDA host PLE admission sizes encoded rows and rejects truncation" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     try std.testing.expectEqual(@as(usize, 0), try estimateGgufBytesForPolicy(a, "/missing-model.gguf", false));
     var tmp = std.testing.tmpDir(.{});
@@ -123,6 +125,7 @@ test "Gemma4 CUDA host PLE admission sizes encoded rows and rejects truncation" 
 }
 
 test "Gemma4 CUDA host PLE model policy excludes experts assistant and other geometries" {
+    try built_architectures.skipUnless(.gpt);
     const dense = Config{ .family = .gemma, .gemma4_channel_protocol = true, .hidden_size = 2560, .num_hidden_layers = 42, .num_key_value_heads = 2 };
     try std.testing.expect(eligibleConfig(dense) and e4bConfig(dense));
     const e2b = Config{ .family = .gemma, .gemma4_channel_protocol = true, .hidden_size = 1536, .num_hidden_layers = 35, .num_key_value_heads = 1 };
@@ -141,3 +144,5 @@ test "Gemma4 CUDA host PLE model policy excludes experts assistant and other geo
     excluded.gemma4_channel_protocol = false;
     try std.testing.expect(!eligibleConfig(excluded));
 }
+
+const built_architectures = @import("../../../../architectures/built.zig");

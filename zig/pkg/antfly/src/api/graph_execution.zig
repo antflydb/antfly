@@ -68,6 +68,43 @@ pub const Delivery = struct {
 };
 
 pub fn executeForDelivery(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, identity: *?server_mod.AuthenticatedIdentity, context: operation.RequestContext, name: []const u8, body: []const u8, diagnostic: *cypher.compiler.Diagnostic, write_outcome: *WriteOutcome) !Delivery {
+    return executeBound(a, server, identity, context, name, body, diagnostic, write_outcome, null);
+}
+
+pub const ContextSource = struct { source_id: u64, source_name: []const u8 };
+pub const ContextFootprint = struct {
+    graph_id: u64,
+    graph_revision: u64,
+    sources: []const u64,
+    binding_digest: [32]u8,
+
+    fn validate(self: @This(), name: []const u8) !void {
+        if (!validGraphName(name) or self.graph_id == 0 or self.graph_revision == 0 or
+            self.sources.len == 0 or self.sources.len > 64 or std.mem.allEqual(u8, &self.binding_digest, 0)) return error.InvalidDependencyState;
+        var previous: u64 = 0;
+        for (self.sources) |id| {
+            if (id <= previous) return error.InvalidDependencyState;
+            previous = id;
+        }
+    }
+};
+pub const ContextResult = struct { body: []u8, footprint: ?ContextFootprint };
+const ContextCapture = struct { allocator: std.mem.Allocator, source: ContextSource, footprint: ?ContextFootprint = null };
+
+fn validGraphName(name: []const u8) bool {
+    return name.len != 0 and name.len <= 255 and std.unicode.utf8ValidateSlice(name);
+}
+
+/// The caller owns result bytes in scratch and the source IDs in a. A null
+/// footprint preserves the producer result without granting a later audience.
+pub fn executeForContext(a: std.mem.Allocator, scratch: std.mem.Allocator, server: *server_mod.ApiHttpServer, identity: *?server_mod.AuthenticatedIdentity, context: operation.RequestContext, name: []const u8, body: []const u8, source: ContextSource, diagnostic: *cypher.compiler.Diagnostic) !ContextResult {
+    var capture = ContextCapture{ .allocator = a, .source = source };
+    var outcome: WriteOutcome = .not_started;
+    const delivery = try executeBound(scratch, server, identity, context, name, body, diagnostic, &outcome, &capture);
+    return .{ .body = delivery.body, .footprint = capture.footprint };
+}
+
+fn executeBound(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, identity: *?server_mod.AuthenticatedIdentity, context: operation.RequestContext, name: []const u8, body: []const u8, diagnostic: *cypher.compiler.Diagnostic, write_outcome: *WriteOutcome, capture: ?*ContextCapture) !Delivery {
     try context.ensureActive();
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -77,6 +114,7 @@ pub fn executeForDelivery(a: std.mem.Allocator, server: *server_mod.ApiHttpServe
     var compiled = try cypher.compiler.compile(scratch, request.query, .{}, diagnostic);
     defer compiled.deinit();
     const writes = cypher.runtime.queryHasWrites(compiled.query);
+    if (capture != null and (writes or compiled.query.explain)) return error.UnsupportedContextPredicate;
     const role_revision = try captureRoleRevision(identity.*);
     if (identity.*) |principal| {
         if (!server_mod.permissionsAllow(principal.permissions, .graph, name, .read) or (writes and !compiled.query.explain and !server_mod.permissionsAllow(principal.permissions, .graph, name, .write))) return error.Forbidden;
@@ -93,39 +131,22 @@ pub fn executeForDelivery(a: std.mem.Allocator, server: *server_mod.ApiHttpServe
     };
     var execution = try server.acquireSqlExecution(writes and !compiled.query.explain);
     defer execution.release();
-    const bytes = try server.source.systemCatalog(scratch, context, .{ .read = .{ .kind = .graph, .name = name } });
-    const state = try std.json.parseFromSliceLeaky(domain.State, scratch, bytes, .{ .allocate = .alloc_always });
-    const record = state.find(.graph, 0, name) orelse return error.CatalogNotFound;
-    var graph = try domain.graphForExecution(scratch, record);
+    const selection = try GraphSelection.read(scratch, server, context, name);
+    const record = selection.record;
     var sql: @import("sql/execution/execution.zig").Adapter = .{ .server = server, .identity = identity, .context = context };
+    const eligible = capture != null and identity.* != null and validGraphName(name) and selection.targets.len <= 64 and primaryMatch(compiled.query);
+    if (eligible) {
+        if (sql.context.bound_catalog_incarnation == null)
+            sql.context.bound_catalog_incarnation = try selection.incarnation(scratch, server, context);
+        if (sql.context.bound_catalog_incarnation != null) sql.revision = selection.revision;
+    }
     var tables: std.ArrayList(port.GraphTable) = .empty;
-    var targets: std.ArrayList(domain.Target) = .empty;
-    const positions = try scratch.alloc(usize, graph.labels.len);
-    for (graph.labels, positions, 0..) |label, *position, label_index| {
-        var logical = label;
-        logical.table = label.logical_table;
-        const target = try domain.graphLabelTarget(state, record.graph_tables[label_index], logical);
-        position.* = for (targets.items, 0..) |existing, index| {
-            if (std.mem.eql(u8, existing.database, target.database) and std.mem.eql(u8, existing.namespace, target.namespace) and std.mem.eql(u8, existing.table, target.table)) break index;
-        } else append: {
-            const index = targets.items.len;
-            try targets.append(scratch, target);
-            break :append index;
-        };
-    }
-    const resolved = try sql.resolveMany(scratch, targets.items, if (writes and !compiled.query.explain) .read_write else .read);
-    const resolved_record = try @import("../system_catalog/graph_bindings.zig").resolveAliases(scratch, record, resolved);
-    graph = try domain.graphForExecution(scratch, resolved_record);
-    for (@constCast(graph.labels), positions) |*physical, position| {
-        const target = targets.items[position];
-        const table = resolved[position];
-        physical.logical_table = target.table;
-        physical.database = target.database;
-        physical.namespace = target.namespace;
-        if (table.id != physical.table_id or !std.mem.eql(u8, table.physical_name, physical.table)) return error.CatalogGenerationChanged;
-    }
+    const resolved = try sql.resolveMany(scratch, selection.targets, if (writes and !compiled.query.explain) .read_write else .read);
+    const binding = try selection.bind(scratch, resolved);
+    const graph = binding.graph;
+    const resolved_record = binding.record;
     var receipt_names: std.StringHashMapUnmanaged([]const u8) = .empty;
-    for (resolved, targets.items) |table, target| {
+    for (resolved, selection.targets) |table, target| {
         var duplicate = false;
         for (tables.items) |existing| if (existing.table_id == table.id) {
             duplicate = true;
@@ -141,7 +162,7 @@ pub fn executeForDelivery(a: std.mem.Allocator, server: *server_mod.ApiHttpServe
     var read: ?port.GraphRead = null;
     defer if (read) |value| value.deinit();
     var client: cypher.rpc.Client = undefined;
-    var channel: AuthorityChannel = .{ .read_owner = &read, .server = server, .identity = identity, .context = context, .name = name, .record_id = record.id, .index_catalogs = resolved, .tables = tables.items, .writes = writes and !compiled.query.explain, .role_revision = role_revision };
+    var channel: AuthorityChannel = .{ .read_owner = &read, .server = server, .identity = identity, .context = sql.context, .name = name, .record_id = record.id, .index_catalogs = resolved, .tables = tables.items, .writes = writes and !compiled.query.explain, .role_revision = role_revision };
     channel.attribution_allocator = scratch;
     const needed = try cypher.dependencies.required(scratch, compiled.query, graph);
     const domains = try readDomains(scratch, graph, compiled.query, request.parameters, context);
@@ -203,8 +224,324 @@ pub fn executeForDelivery(a: std.mem.Allocator, server: *server_mod.ApiHttpServe
     const encoded = try cypher.bounded_json.encode(a, result, cypher.runtime.max_response_bytes, .{ .ptr = &channel, .call = AuthorityChannel.checkpoint });
     errdefer a.free(encoded);
     if (!writes or compiled.query.explain) try channel.validateAuthority(true);
+    if (eligible and result.complete and sql.context.bound_catalog_incarnation != null and channel.resolved_search_indexes.count() == 0 and
+        primaryLabels(graph) and primaryRead(capture.?.source, resolved, read_tables.items))
+    {
+        // Capture the actual catalog and primary read, even on an empty
+        // result. A graph ID-only authority probe cannot detect alias changes.
+        var footprint = try selection.footprint(scratch, sql.context.bound_catalog_incarnation.?, binding.record, resolved);
+        try verifyContextFootprint(scratch, server, identity, sql.context, name, footprint);
+        footprint.sources = try capture.?.allocator.dupe(u64, footprint.sources);
+        capture.?.footprint = footprint;
+    }
     return .{ .body = encoded };
 }
+
+/// Only a single primary node may supply members. A nested path or procedure
+/// can read a second input even when no node from that input is returned.
+fn primaryMatch(query: cypher.ast.Query) bool {
+    if (query.explain or query.profile or query.unions.len != 0 or query.clauses.len != 2 or
+        query.clauses[0].operation != .match or query.clauses[1].operation != .project) return false;
+    const pattern = query.clauses[0].operation.match;
+    if (pattern.optional or pattern.paths.len != 1) return false;
+    const path = pattern.paths[0];
+    if (path.alias != null or path.selector != .all or path.nodes.len != 1 or path.edges.len != 0) return false;
+    const node = path.nodes[0];
+    const alias = node.alias orelse return false;
+    if (node.labels.len != 1) return false;
+    for (node.properties) |entry| {
+        if (!primaryProperty(entry.name) or !primaryScalar(entry.value, alias)) return false;
+    }
+    if (pattern.predicate) |expr| if (!primaryScalar(expr, alias)) return false;
+    const projection = query.clauses[1].operation.project;
+    const output = projection.value;
+    if (!projection.final or output.items.len != 1 or output.wildcard or output.predicate != null or
+        output.items[0].expression.value != .variable or !std.mem.eql(u8, alias, output.items[0].expression.value.variable)) return false;
+    for (output.order) |item| if (!primaryScalar(item.expression, alias)) return false;
+    if (output.skip) |expr| if (!primaryScalar(expr, alias)) return false;
+    if (output.limit) |expr| if (!primaryScalar(expr, alias)) return false;
+    return true;
+}
+
+fn primaryProperty(name: []const u8) bool {
+    return name.len != 0 and name[0] != '_';
+}
+
+fn primaryLabels(graph: cypher.catalog.Graph) bool {
+    for (graph.labels) |label| {
+        for (label.predicate) |entry| if (!primaryProperty(entry.name)) return false;
+    }
+    return true;
+}
+
+fn primaryScalar(expr: *const cypher.ast.Expr, alias: []const u8) bool {
+    return switch (expr.value) {
+        .literal, .parameter => true,
+        .property => |field| primaryProperty(field.name) and field.base.value == .variable and std.mem.eql(u8, field.base.value.variable, alias),
+        .unary => |op| primaryScalar(op.operand, alias),
+        .binary => |op| primaryScalar(op.left, alias) and primaryScalar(op.right, alias),
+        .comparison => |op| for (op.operands) |value| {
+            if (!primaryScalar(value, alias)) break false;
+        } else true,
+        else => false,
+    };
+}
+
+fn primaryRead(source: ContextSource, resolved: []const local.sql_catalog.Table, reads: []const port.GraphTable) bool {
+    if (reads.len != 1 or source.source_id == 0 or source.source_name.len == 0) return false;
+    const table = reads[0];
+    if (table.table_id != source.source_id or !std.mem.eql(u8, table.name, source.source_name) or
+        table.indexes == null or table.indexes.?.len != 0) return false;
+    var matched = false;
+    for (resolved) |input| {
+        if (input.managed_relational != null or input.sql_persistence != null or input.external_base_source != null or
+            input.is_partition_parent or input.partition_family != null or input.partition_route != null) return false;
+        if (input.id == source.source_id and std.mem.eql(u8, input.physical_name, source.source_name)) matched = true;
+    }
+    return matched;
+}
+
+/// Execution and later delivery must bind the same logical targets, label
+/// identities and concrete alias destinations. All slices live in the arena.
+const GraphSelection = struct {
+    record: domain.Resource,
+    revision: u64,
+    targets: []const domain.Target,
+    positions: []const usize,
+    const Bound = struct { record: domain.Resource, graph: cypher.catalog.Graph };
+
+    fn read(a: std.mem.Allocator, server: *server_mod.ApiHttpServer, context: operation.RequestContext, name: []const u8) !GraphSelection {
+        const bytes = try server.source.systemCatalog(a, context, .{ .read = .{ .kind = .graph, .name = name } });
+        const state = try std.json.parseFromSliceLeaky(domain.State, a, bytes, .{ .allocate = .alloc_always });
+        const record = state.find(.graph, 0, name) orelse return error.CatalogNotFound;
+        const graph = try domain.graphForExecution(a, record);
+        var targets: std.ArrayList(domain.Target) = .empty;
+        const positions = try a.alloc(usize, graph.labels.len);
+        for (graph.labels, positions, 0..) |label, *position, label_index| {
+            var logical = label;
+            logical.table = label.logical_table;
+            const target = try domain.graphLabelTarget(state, record.graph_tables[label_index], logical);
+            position.* = for (targets.items, 0..) |existing, index| {
+                if (std.mem.eql(u8, existing.database, target.database) and std.mem.eql(u8, existing.namespace, target.namespace) and std.mem.eql(u8, existing.table, target.table)) break index;
+            } else append: {
+                const index = targets.items.len;
+                try targets.append(a, target);
+                break :append index;
+            };
+        }
+        return .{ .record = record, .revision = state.revision, .targets = targets.items, .positions = positions };
+    }
+
+    fn bind(self: GraphSelection, a: std.mem.Allocator, resolved: anytype) !Bound {
+        if (resolved.len != self.targets.len) return error.CatalogGenerationChanged;
+        const record = try @import("../system_catalog/graph_bindings.zig").resolveAliases(a, self.record, resolved);
+        const graph = try domain.graphForExecution(a, record);
+        if (graph.labels.len != self.positions.len) return error.CatalogGenerationChanged;
+        for (@constCast(graph.labels), self.positions) |*physical, position| {
+            const target = self.targets[position];
+            const table = resolved[position];
+            physical.logical_table = target.table;
+            physical.database = target.database;
+            physical.namespace = target.namespace;
+            if (table.id != physical.table_id or !std.mem.eql(u8, table.physical_name, physical.table)) return error.CatalogGenerationChanged;
+        }
+        return .{ .record = record, .graph = graph };
+    }
+
+    fn resolve(self: GraphSelection, a: std.mem.Allocator, server: *server_mod.ApiHttpServer, context: operation.RequestContext, definitions: bool) !domain.ResolvedMany {
+        const request = domain.ResolveMany{ .targets = self.targets, .expected_revision = self.revision, .include_source_epoch = true, .include_query_definitions = definitions };
+        const bytes = try server.source.systemCatalog(a, context, .{ .resolve_many = request });
+        const result = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
+        try result.validateAuthority(a, request);
+        try context.checkCatalogIncarnation(result.source_epoch);
+        if (result.revision != self.revision or result.tables.len != self.targets.len) return error.CatalogGenerationChanged;
+        return result;
+    }
+
+    fn incarnation(self: GraphSelection, a: std.mem.Allocator, server: *server_mod.ApiHttpServer, context: operation.RequestContext) !?[16]u8 {
+        const epoch = (try self.resolve(a, server, context, false)).source_epoch orelse return null;
+        return epoch.incarnation;
+    }
+
+    fn footprint(self: GraphSelection, a: std.mem.Allocator, epoch: [16]u8, bound: domain.Resource, resolved: anytype) !ContextFootprint {
+        if (std.mem.allEqual(u8, &epoch, 0) or resolved.len == 0 or resolved.len > 64) return error.CatalogGenerationChanged;
+        const ids = try a.alloc(u64, resolved.len);
+        const schemas = try a.alloc([32]u8, resolved.len);
+        for (resolved, ids, schemas) |table, *id, *schema| {
+            id.* = table.id;
+            std.crypto.hash.sha2.Sha256.hash(table.schema_json, schema, .{});
+        }
+        std.mem.sort(u64, ids, {}, std.sort.asc(u64));
+        var count: usize = 0;
+        for (ids) |id| {
+            if (count != 0 and ids[count - 1] == id) continue;
+            ids[count] = id;
+            count += 1;
+        }
+        // Bind both the authored and resolved graph. An alias can be
+        // retargeted without changing the graph revision or its physical IDs.
+        const result: ContextFootprint = .{
+            .graph_id = self.record.id,
+            .graph_revision = self.record.graph_revision,
+            .sources = ids[0..count],
+            .binding_digest = try @import("../system_catalog/catalog_mutations.zig").canonicalDigest("antfly:cypher-context-binding:v1", .{
+                .incarnation = epoch,
+                .name = self.record.name,
+                .graph_id = self.record.id,
+                .revision = self.record.graph_revision,
+                .definition = self.record.source_json,
+                .tables = self.record.graph_tables,
+                .indexes = self.record.graph_indexes,
+                .targets = self.targets,
+                .schemas = schemas,
+                .resolved_definition = bound.source_json,
+                .resolved_indexes = bound.graph_indexes,
+            }),
+        };
+        try result.validate(self.record.name);
+        return result;
+    }
+};
+
+/// Borrow only the graph sources in a single document's policy cut. A larger
+/// union or an unadopted name can use a forward lookup at that same cut.
+pub const ContextDefinitions = struct {
+    pub const max_tables = 64;
+    const Entry = struct {
+        id: u64,
+        logical: ?[]const u8 = null,
+        table: ?*const domain.ResolvedTable = null,
+    };
+    entries: std.StringArrayHashMapUnmanaged(Entry) = .empty,
+    revision: ?u64 = null,
+    epoch: @FieldType(domain.ResolvedMany, "source_epoch") = null,
+
+    pub fn select(self: *@This(), a: std.mem.Allocator, physical: []const u8, id: u64) !void {
+        if (id == 0 or physical.len == 0) return error.InvalidDependencyState;
+        if (self.entries.get(physical)) |known| {
+            if (known.id != id) return error.CatalogGenerationChanged;
+            return;
+        }
+        if (self.entries.count() == max_tables) return;
+        for (self.entries.values()) |known| if (known.id == id) return error.CatalogGenerationChanged;
+        try self.entries.put(a, physical, .{ .id = id });
+    }
+
+    pub fn ids(self: *const @This(), names: []const []const u8, buffer: *[max_tables]u64) []const u64 {
+        if (self.entries.count() == 0) return &.{};
+        var len: usize = 0;
+        for (names) |name| if (self.entries.get(name)) |entry| {
+            if (std.mem.indexOfScalar(u64, buffer[0..len], entry.id) != null) continue;
+            buffer[len] = entry.id;
+            len += 1;
+        };
+        return buffer[0..len];
+    }
+
+    fn requireSameCut(self: *const @This(), reply: domain.ResolvedMany) !void {
+        const first = self.epoch orelse return error.CatalogGenerationChanged;
+        if (self.revision != reply.revision or !first.eql(reply.source_epoch orelse return error.CatalogGenerationChanged))
+            return error.CatalogGenerationChanged;
+    }
+
+    pub fn observe(self: *@This(), names: []const []const u8, reply: domain.ResolvedMany) !void {
+        if (names.len != reply.logical_names.len or names.len != reply.storage_tables.len) return error.InvalidSqlBackendResponse;
+        const epoch = reply.source_epoch orelse return error.CatalogGenerationChanged;
+        if (epoch.revision == 0 or std.mem.allEqual(u8, &epoch.incarnation, 0)) return error.CatalogGenerationChanged;
+        if (self.revision != null) try self.requireSameCut(reply);
+        self.revision = reply.revision;
+        self.epoch = epoch;
+        if (self.entries.count() == 0) return;
+        for (names, reply.logical_names, reply.storage_tables) |name, logical, *slot| {
+            const entry = self.entries.getPtr(name) orelse continue;
+            entry.logical = logical;
+            entry.table = if (slot.*) |*table| table else null;
+        }
+    }
+
+    fn resolve(self: *const @This(), a: std.mem.Allocator, selection: GraphSelection) !?domain.ResolvedMany {
+        const epoch = self.epoch orelse return error.CatalogGenerationChanged;
+        if (self.revision != selection.revision) return error.CatalogGenerationChanged;
+        const tables = try a.alloc(?domain.ResolvedTable, selection.targets.len);
+        @memset(tables, null);
+        for (selection.record.graph_tables, selection.positions) |label, position| {
+            const entry = self.entries.get(label.storage_name) orelse return null;
+            const table = entry.table orelse return error.CatalogGenerationChanged;
+            if (entry.id != label.table_id or table.table_id != label.table_id or
+                !std.mem.eql(u8, table.name, label.storage_name)) return error.CatalogGenerationChanged;
+            if (tables[position]) |prior| {
+                if (prior.table_id != table.table_id) return error.CatalogGenerationChanged;
+                continue;
+            }
+            // Unadopted physical names lack proof of their forward binding.
+            // A bare string match must not skip a possible logical shadow.
+            const logical = entry.logical orelse return null;
+            const target = try selection.targets[position].resourceNameAlloc(a);
+            if (!std.mem.eql(u8, target, logical)) return error.CatalogGenerationChanged;
+            if (table.query_definition == null) return error.InvalidSqlBackendResponse;
+            tables[position] = table.*;
+        }
+        return .{ .tables = tables, .revision = selection.revision, .source_epoch = epoch };
+    }
+};
+
+/// Rebind against current metadata without mutating the consumer's permissions
+/// or projecting any physical aliases from the original producing credential.
+pub fn verifyContextFootprint(alloc: std.mem.Allocator, server: *server_mod.ApiHttpServer, identity: *?server_mod.AuthenticatedIdentity, context: operation.RequestContext, name: []const u8, footprint: ContextFootprint) !void {
+    return verifyContextFootprintAt(alloc, server, identity, context, name, footprint, null);
+}
+
+pub fn verifyContextFootprintAt(alloc: std.mem.Allocator, server: *server_mod.ApiHttpServer, identity: *?server_mod.AuthenticatedIdentity, context: operation.RequestContext, name: []const u8, footprint: ContextFootprint, definitions: ?*const ContextDefinitions) !void {
+    try context.ensureActive();
+    try footprint.validate(name);
+    var caller = identity.* orelse return error.Forbidden;
+    caller.catalog_aliases = &.{};
+    if (!try server_mod.resourcePermissionCurrentlyAllowed(caller, .graph, name, .read)) return error.Forbidden;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bound = context;
+    if (definitions) |cut| {
+        const epoch = cut.epoch orelse return error.CatalogGenerationChanged;
+        if (epoch.revision == 0 or std.mem.allEqual(u8, &epoch.incarnation, 0)) return error.CatalogGenerationChanged;
+        try context.checkCatalogIncarnation(epoch);
+        bound.bound_catalog_incarnation = epoch.incarnation;
+    }
+    const selection = GraphSelection.read(a, server, bound, name) catch |err| switch (err) {
+        error.CatalogNotFound => return error.CatalogGenerationChanged,
+        else => return err,
+    };
+    if (selection.record.id != footprint.graph_id or selection.record.graph_revision != footprint.graph_revision)
+        return error.CatalogGenerationChanged;
+    const checks = try a.alloc(server_mod.GraphPermissionCheck, selection.targets.len + 1);
+    checks[0] = .{ .resource_type = .graph, .resource = name, .permission_type = .read };
+    for (selection.targets, checks[1..]) |target, *check| {
+        check.* = .{ .resource_type = .table, .resource = try target.resourceNameAlloc(a), .permission_type = .read };
+    }
+    const captured = if (definitions) |cut| try cut.resolve(a, selection) else null;
+    const snapshot = captured orelse try selection.resolve(a, server, bound, true);
+    // The forward fallback can observe a different physical revision even
+    // when graph identity, logical revision and schema bytes are unchanged.
+    if (definitions) |cut| try cut.requireSameCut(snapshot);
+    const epoch = snapshot.source_epoch orelse return error.CatalogGenerationChanged;
+    const Table = struct { id: u64, physical_name: []const u8, schema_json: []const u8, index_catalog_json: []const u8 };
+    const resolved = try a.alloc(Table, selection.targets.len);
+    for (resolved, snapshot.tables) |*out, candidate| {
+        const table = candidate orelse return error.CatalogGenerationChanged;
+        try table.requireRequestAccess(context.native_service, context.sql_relation_owner);
+        const definition = table.query_definition orelse return error.CatalogGenerationChanged;
+        if (table.table_id == 0 or table.table_id != definition.table_id or table.managed_relational != null or
+            table.sql_persistence != null or table.partition_family != null or definition.storage_engine != .local) return error.CatalogGenerationChanged;
+        out.* = .{ .id = table.table_id, .physical_name = table.name, .schema_json = definition.schema_json, .index_catalog_json = definition.indexes_json };
+    }
+    const binding = try selection.bind(a, resolved);
+    if (!primaryLabels(binding.graph)) return error.CatalogGenerationChanged;
+    const current = try selection.footprint(a, epoch.incarnation, binding.record, resolved);
+    if (!std.mem.eql(u64, current.sources, footprint.sources) or !std.mem.eql(u8, &current.binding_digest, &footprint.binding_digest)) return error.CatalogGenerationChanged;
+    if (!try server_mod.resourcePermissionsCurrentlyAllowed(a, caller, checks)) return error.Forbidden;
+    try context.ensureActive();
+}
+
 pub const AuthorityChannel = struct {
     pub fn rpcChannel(self: *AuthorityChannel) cypher.rpc.Channel {
         return .{ .ptr = self, .call = invoke, .typed = invokeTyped, .checkpoint = checkpoint, .owner_local = false };
@@ -517,6 +854,293 @@ test "graph admission batches distinct tables before resolving label aliases" {
     // Every alias still checks its captured immutable table identity.
     bindings[63].table_id = 99;
     try std.testing.expectError(error.CatalogGenerationChanged, execute(std.testing.allocator, &server, &identity, .{}, "g", "{\"query\":\"RETURN 1\"}", &diagnostic, &outcome));
+}
+
+test "Cypher context footprint admits only a primary node MATCH" {
+    const a = std.testing.allocator;
+    for ([_]struct { []const u8, bool }{
+        .{ "MATCH (o:Org) RETURN o", true },
+        .{ "MATCH (o:Org) WHERE o.org = $org RETURN o", true },
+        .{ "MATCH (o:Org) WHERE o._artifacts = $org RETURN o", false },
+        .{ "MATCH (o:Org) WHERE EXISTS { MATCH(p:Other) RETURN p } RETURN o", false },
+        .{ "MATCH (o:Org)-[:KNOWS]->(p:Org) RETURN p", false },
+        .{ "MATCH (o:Org), (p:Org) RETURN o", false },
+        .{ "MATCH (o) RETURN o", false },
+        .{ "MATCH (o:Org) RETURN o.org", false },
+        .{ "MATCH (o:Org) RETURN o UNION MATCH (o:Other) RETURN o", false },
+    }) |case| {
+        var diagnostic: cypher.compiler.Diagnostic = .{};
+        var compiled = try cypher.compiler.compile(a, case[0], .{}, &diagnostic);
+        defer compiled.deinit();
+        try std.testing.expectEqual(case[1], primaryMatch(compiled.query));
+    }
+    const table: local.sql_catalog.Table = .{ .id = 7, .physical_name = "docs", .schema_version = 1, .columns = &.{} };
+    const source: ContextSource = .{ .source_id = 7, .source_name = "docs" };
+    var read: port.GraphTable = .{ .table_id = 7, .name = "docs", .schema_version = 1 };
+    try std.testing.expect(!primaryRead(source, &.{table}, &.{read}));
+    read.indexes = &.{"generated"};
+    try std.testing.expect(!primaryRead(source, &.{table}, &.{read}));
+    read.indexes = &.{};
+    try std.testing.expect(primaryRead(source, &.{table}, &.{read}));
+    try std.testing.expect(!primaryRead(source, &.{table}, &.{ read, read }));
+    try std.testing.expect(!primaryRead(.{ .source_id = 99, .source_name = "docs" }, &.{table}, &.{read}));
+    try std.testing.expect(!primaryRead(.{ .source_id = 7, .source_name = "other" }, &.{table}, &.{read}));
+}
+
+test "Cypher context footprint requires bounded names, ordered sources and complete identities" {
+    const valid: ContextFootprint = .{ .graph_id = 1, .graph_revision = 2, .sources = &.{ 7, 8 }, .binding_digest = @splat(1) };
+    const name_bytes: [256]u8 = @splat('g');
+    try valid.validate(name_bytes[0..255]);
+    for ([_][]const u8{ "", "\xff", &name_bytes }) |name| try std.testing.expectError(error.InvalidDependencyState, valid.validate(name));
+    var invalid = valid;
+    var too_many: [65]u64 = undefined;
+    for (&too_many, 1..) |*id, index| id.* = index;
+    for ([_][]const u64{ &.{}, &.{0}, &.{ 2, 2 }, &.{ 7, 2 }, &too_many }) |sources| {
+        invalid.sources = sources;
+        try std.testing.expectError(error.InvalidDependencyState, invalid.validate("g"));
+    }
+    invalid = valid;
+    invalid.graph_revision = 0;
+    try std.testing.expectError(error.InvalidDependencyState, invalid.validate("g"));
+    invalid = valid;
+    invalid.graph_id = 0;
+    try std.testing.expectError(error.InvalidDependencyState, invalid.validate("g"));
+    invalid = valid;
+    invalid.binding_digest = @splat(0);
+    try std.testing.expectError(error.InvalidDependencyState, invalid.validate("g"));
+}
+
+test "Cypher context footprint rechecks empty reads, graph grants, aliases and table incarnations" {
+    const Fake = struct {
+        graph: domain.Resource,
+        indexes: []const u8,
+        revision: u64 = 7,
+        source_revision: ?u64 = null,
+        incarnation: ?[16]u8 = @as([16]u8, @splat(3)),
+        other_id: u64 = 2,
+        binding_reads: usize = 0,
+        opens: usize = 0,
+        releases: usize = 0,
+        scans: usize = 0,
+        fn call(ptr: *anyopaque, a: std.mem.Allocator, _: operation.RequestContext, request: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return switch (request) {
+                .read => std.json.Stringify.valueAlloc(a, domain.State{ .revision = self.revision, .resources = &.{self.graph} }, .{}),
+                .policy_publication_status => a.dupe(u8, "null"),
+                .resolve_many => |input| resolve: {
+                    self.binding_reads += 1;
+                    if (input.expected_revision) |expected| if (expected != self.revision) return error.CatalogGenerationChanged;
+                    try std.testing.expectEqual(@as(usize, 2), input.targets.len);
+                    const tables = try a.alloc(?domain.ResolvedTable, input.targets.len);
+                    for (input.targets, tables) |target, *out| {
+                        const docs = std.mem.eql(u8, target.table, "docs");
+                        const id: u64 = if (docs) 42 else self.other_id;
+                        out.* = .{ .table_id = id, .name = target.table, .query_definition = if (input.include_query_definitions) .{
+                            .table_id = id,
+                            .schema_json = "{\"version\":1,\"storage_mode\":\"document\",\"default_type\":\"Document\",\"document_schemas\":{\"Document\":{\"schema\":{\"type\":\"object\",\"properties\":{\"org\":{\"type\":\"string\"}}}}}}",
+                            .read_schema_json = "",
+                            .indexes_json = if (docs) self.indexes else "{}",
+                        } else null };
+                    }
+                    var reply: domain.ResolvedMany = .{ .revision = self.revision, .tables = tables };
+                    if (input.include_source_epoch) {
+                        if (self.incarnation) |epoch| reply.source_epoch = .{ .incarnation = epoch, .revision = self.source_revision orelse self.revision };
+                    }
+                    break :resolve std.json.Stringify.valueAlloc(a, reply, .{});
+                },
+                else => error.TestUnexpectedResult,
+            };
+        }
+        fn open(ptr: *anyopaque, _: std.mem.Allocator, input: port.GraphStatement) !port.GraphRead {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqual(@as(usize, 1), input.tables.len);
+            try std.testing.expectEqualStrings("docs", input.tables[0].name);
+            try std.testing.expectEqual(@as(usize, 0), input.tables[0].indexes.?.len);
+            self.opens += 1;
+            return .{ .ptr = self, .vtable = &.{ .invoke = undefined, .invoke_typed = invoke, .release = release } };
+        }
+        fn invoke(ptr: *anyopaque, _: std.mem.Allocator, _: std.mem.Allocator, request: cypher.rpc.Request) !cypher.rpc.Reply {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (request.operation == .scan) {
+                try std.testing.expectEqualStrings("docs", request.table);
+                self.scans += 1;
+            }
+            return .{};
+        }
+        fn release(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.releases += 1;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const aliases = local.api_index_metadata.aliases;
+    const base = "{\"g1\":{\"type\":\"graph\",\"_index_incarnation\":41},\"g2\":{\"type\":\"graph\",\"_index_incarnation\":42}}";
+    const ready = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"complete\":true}", .{});
+    const first = try aliases.put(a, base, "live", .{ .index = "g1", .idempotency_key = "1" }, ready, 1);
+    const second = try aliases.put(a, first, "live", .{ .index = "g2", .expected_index = "g1", .idempotency_key = "2" }, ready, 2);
+    var fake: Fake = .{
+        .graph = .{
+            .kind = .graph,
+            .id = 7,
+            .graph_revision = 5,
+            .name = "knowledge",
+            .source_json = "{\"labels\":[{\"name\":\"Org\",\"table\":\"docs\"},{\"name\":\"Other\",\"table\":\"other\"},{\"name\":\"Same\",\"table\":\"docs\"}],\"relationships\":[{\"name\":\"KNOWS\",\"index\":\"live\",\"source_label\":\"Org\",\"target_label\":\"Org\",\"stored_type\":\"knows\"}]}",
+            .graph_tables = &.{
+                .{ .label_index = 0, .table_id = 42, .storage_name = "docs" },
+                .{ .label_index = 1, .table_id = 2, .storage_name = "other" },
+                .{ .label_index = 2, .table_id = 42, .storage_name = "docs" },
+            },
+            .graph_indexes = &.{.{ .mapping_index = 0, .identity = (try @import("../system_catalog/graph_bindings.zig").indexIdentity(a, first, "live")).? }},
+        },
+        .indexes = first,
+    };
+    const alloc = std.testing.allocator;
+    var server = server_mod.ApiHttpServer.init(alloc, .{}, .{ .ptr = &fake, .vtable = &.{ .status = undefined, .system_catalog = Fake.call, .supports_query_definitions = true } }, .{ .ptr = &fake, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined, .open_cypher_statement = Fake.open } }, null);
+    defer server.deinit();
+    var identity: ?server_mod.AuthenticatedIdentity = try server_mod.cloneAuthenticatedIdentity(alloc, "writer", "", &.{
+        .{ .resource_type = .graph, .resource = @constCast("knowledge"), .type = .read },
+        .{ .resource_type = .table, .resource = @constCast("docs"), .type = .read },
+        .{ .resource_type = .table, .resource = @constCast("other"), .type = .read },
+    }, &.{}, "{}", &.{});
+    defer identity.?.deinit(alloc);
+    var diagnostic: cypher.compiler.Diagnostic = .{};
+    const query = "{\"query\":\"MATCH (o:Org) RETURN o\"}";
+    const source: ContextSource = .{ .source_id = 42, .source_name = "docs" };
+    const result = try executeForContext(alloc, alloc, &server, &identity, .{}, "knowledge", query, source, &diagnostic);
+    defer alloc.free(result.body);
+    const proof = result.footprint orelse return error.TestUnexpectedResult;
+    defer alloc.free(proof.sources);
+    try std.testing.expectEqual(@as(u64, 7), proof.graph_id);
+    try std.testing.expectEqual(@as(u64, 5), proof.graph_revision);
+    try std.testing.expectEqualSlices(u64, &.{ 2, 42 }, proof.sources);
+    try std.testing.expect(fake.scans > 0 and fake.opens == fake.releases);
+    // An independent consumer is allowed after an unrelated catalog edit.
+    fake.revision += 1;
+    var consumer = identity;
+    try verifyContextFootprint(alloc, &server, &consumer, .{}, "knowledge", proof);
+    {
+        // A document can contain unrelated SQL selectors and repeat a graph
+        // label. Request definitions for just the unique graph sources and
+        // consume the reverse bindings in graph order, not storage order.
+        const t = std.testing;
+        const selection = try GraphSelection.read(a, &server, .{}, "knowledge");
+        const forward = try selection.resolve(a, &server, .{}, true);
+        var definitions: ContextDefinitions = .{};
+        try definitions.select(a, "docs", 42);
+        try definitions.select(a, "other", 2);
+        try definitions.select(a, "docs", 42);
+        var ids: [ContextDefinitions.max_tables]u64 = undefined;
+        try t.expectEqualSlices(u64, &.{}, definitions.ids(&.{"memberships"}, &ids));
+        try t.expectEqualSlices(u64, &.{ 2, 42 }, definitions.ids(&.{ "other", "memberships", "docs" }, &ids));
+        const names: []const []const u8 = &.{ "other", "docs" };
+        var storage = [_]?domain.ResolvedTable{ forward.tables[1], forward.tables[0] };
+        // The reverse catalog uses scoped resource keys, including in the
+        // default namespace. A raw physical name cannot prove that binding.
+        const docs_resource = try selection.targets[0].resourceNameAlloc(a);
+        const other_resource = try selection.targets[1].resourceNameAlloc(a);
+        var reverse: domain.ResolvedMany = .{
+            .revision = forward.revision,
+            .source_epoch = forward.source_epoch,
+            .tables = &.{},
+            .logical_names = &.{ other_resource, docs_resource },
+            .storage_tables = &storage,
+        };
+        try definitions.observe(names, reverse);
+        const before = fake.binding_reads;
+        try verifyContextFootprintAt(alloc, &server, &consumer, .{}, "knowledge", proof, &definitions);
+        consumer.?.permissions = identity.?.permissions[0..2];
+        try t.expectError(error.Forbidden, verifyContextFootprintAt(alloc, &server, &consumer, .{}, "knowledge", proof, &definitions));
+        consumer = identity;
+        try t.expectError(error.CatalogGenerationChanged, verifyContextFootprintAt(alloc, &server, &consumer, .{ .bound_catalog_incarnation = @as([16]u8, @splat(4)) }, "knowledge", proof, &definitions));
+        storage[1].?.query_definition.?.indexes_json = second;
+        try t.expectError(error.CatalogGenerationChanged, verifyContextFootprintAt(alloc, &server, &consumer, .{}, "knowledge", proof, &definitions));
+        storage[1] = forward.tables[0];
+        storage[1].?.table_id += 1;
+        try t.expectError(error.CatalogGenerationChanged, verifyContextFootprintAt(alloc, &server, &consumer, .{}, "knowledge", proof, &definitions));
+        storage[1] = forward.tables[0];
+        const entry = definitions.entries.getPtr("docs").?;
+        entry.logical = "docs";
+        try t.expectError(error.CatalogGenerationChanged, verifyContextFootprintAt(alloc, &server, &consumer, .{}, "knowledge", proof, &definitions));
+        entry.logical = try (domain.Target{ .table = "rebound" }).resourceNameAlloc(a);
+        try t.expectError(error.CatalogGenerationChanged, verifyContextFootprintAt(alloc, &server, &consumer, .{}, "knowledge", proof, &definitions));
+        reverse.source_epoch.?.revision += 1;
+        try t.expectError(error.CatalogGenerationChanged, definitions.observe(names, reverse));
+        try t.expectEqual(before, fake.binding_reads);
+        // An unadopted reverse name needs a forward check. A changed source
+        // epoch invalidates even byte-identical tables in the same catalog.
+        entry.logical = null;
+        try verifyContextFootprintAt(alloc, &server, &consumer, .{}, "knowledge", proof, &definitions);
+        fake.source_revision = fake.revision + 1;
+        try t.expectError(error.CatalogGenerationChanged, verifyContextFootprintAt(alloc, &server, &consumer, .{}, "knowledge", proof, &definitions));
+        fake.source_revision = null;
+        // A newer graph lookup cannot borrow an older policy decision.
+        // Reject before attempting an unrestricted forward refresh.
+        entry.logical = docs_resource;
+        fake.revision += 1;
+        try t.expectError(error.CatalogGenerationChanged, verifyContextFootprintAt(alloc, &server, &consumer, .{}, "knowledge", proof, &definitions));
+        try t.expectEqual(before + 2, fake.binding_reads);
+        // A separate document may establish a fresh policy cut after that
+        // edit. Its first page need not have projected any graph definitions.
+        var fresh: ContextDefinitions = .{};
+        var page: domain.ResolvedMany = .{
+            .revision = fake.revision,
+            .tables = &.{},
+            .logical_names = &.{null},
+            .storage_tables = &.{.{ .table_id = 11, .name = "memberships" }},
+        };
+        try t.expectError(error.CatalogGenerationChanged, fresh.observe(&.{"memberships"}, page));
+        try t.expectError(error.CatalogGenerationChanged, verifyContextFootprintAt(alloc, &server, &consumer, .{}, "knowledge", proof, &fresh));
+        page.source_epoch = .{ .incarnation = fake.incarnation.?, .revision = fake.revision };
+        try fresh.observe(&.{"memberships"}, page);
+        try verifyContextFootprintAt(alloc, &server, &consumer, .{}, "knowledge", proof, &fresh);
+        fake.source_revision = fake.revision + 1;
+        try t.expectError(error.CatalogGenerationChanged, verifyContextFootprintAt(alloc, &server, &consumer, .{}, "knowledge", proof, &fresh));
+        fake.source_revision = null;
+        try t.expectEqual(before + 4, fake.binding_reads);
+    }
+    var incomplete = proof;
+    incomplete.sources = &.{42};
+    try std.testing.expectError(error.CatalogGenerationChanged, verifyContextFootprint(alloc, &server, &consumer, .{}, "knowledge", incomplete));
+    incomplete = proof;
+    incomplete.binding_digest[0] ^= 1;
+    try std.testing.expectError(error.CatalogGenerationChanged, verifyContextFootprint(alloc, &server, &consumer, .{}, "knowledge", incomplete));
+    consumer.?.permissions = identity.?.permissions[1..];
+    try std.testing.expectError(error.Forbidden, verifyContextFootprint(alloc, &server, &consumer, .{}, "knowledge", proof));
+    consumer.?.permissions = identity.?.permissions[0..2];
+    try std.testing.expectError(error.Forbidden, verifyContextFootprint(alloc, &server, &consumer, .{}, "knowledge", proof));
+    consumer = null;
+    try std.testing.expectError(error.Forbidden, verifyContextFootprint(alloc, &server, &consumer, .{}, "knowledge", proof));
+    // Auth-disabled generation remains available even when the catalog can
+    // attest the source. It cannot grant any authenticated reader access.
+    const prior_scans = fake.scans;
+    const anonymous = try executeForContext(alloc, alloc, &server, &consumer, .{}, "knowledge", query, source, &diagnostic);
+    defer alloc.free(anonymous.body);
+    try std.testing.expect(anonymous.body.len != 0 and fake.scans > prior_scans);
+    try std.testing.expect(anonymous.footprint == null);
+    fake.indexes = second;
+    try std.testing.expectError(error.CatalogGenerationChanged, verifyContextFootprint(alloc, &server, &identity, .{}, "knowledge", proof));
+    fake.indexes = first;
+    fake.graph.id += 1;
+    try std.testing.expectError(error.CatalogGenerationChanged, verifyContextFootprint(alloc, &server, &identity, .{}, "knowledge", proof));
+    fake.graph.id -= 1;
+    fake.graph.graph_revision += 1;
+    try std.testing.expectError(error.CatalogGenerationChanged, verifyContextFootprint(alloc, &server, &identity, .{}, "knowledge", proof));
+    fake.graph.graph_revision -= 1;
+    fake.other_id += 1;
+    try std.testing.expectError(error.CatalogGenerationChanged, verifyContextFootprint(alloc, &server, &identity, .{}, "knowledge", proof));
+    fake.other_id -= 1;
+    fake.incarnation = @as([16]u8, @splat(4));
+    try std.testing.expectError(error.CatalogGenerationChanged, verifyContextFootprint(alloc, &server, &identity, .{}, "knowledge", proof));
+    try std.testing.expectError(error.CatalogGenerationChanged, executeForContext(alloc, alloc, &server, &identity, .{ .bound_catalog_incarnation = @as([16]u8, @splat(3)) }, "knowledge", query, source, &diagnostic));
+    // An older metadata reader cannot prove the original catalog incarnation.
+    fake.incarnation = null;
+    try std.testing.expectError(error.CatalogGenerationChanged, verifyContextFootprint(alloc, &server, &identity, .{}, "knowledge", proof));
+    const unsupported = try executeForContext(alloc, alloc, &server, &identity, .{}, "knowledge", query, source, &diagnostic);
+    defer alloc.free(unsupported.body);
+    try std.testing.expect(unsupported.footprint == null);
+    try std.testing.expectEqual(fake.opens, fake.releases);
 }
 
 test "graph admission batches SQL operation guards from completed authority checks" {

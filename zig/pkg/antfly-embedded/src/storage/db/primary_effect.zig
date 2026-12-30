@@ -20,6 +20,7 @@ const std = @import("std");
 const journal = @import("derived/change_journal.zig");
 const magic = "HPE1";
 const retirement_magic = "HPE2";
+const statement_magic = "HPE3";
 const expiration = @import("graph_edge_ttl_expiration.zig");
 pub const GraphRetirement = struct { candidate: expiration.Candidate, source_digest: [32]u8 };
 const header_len = 16;
@@ -47,7 +48,35 @@ pub const Decoded = struct {
     }
 };
 pub fn isPrimaryEffect(raw: []const u8) bool {
-    return raw.len >= 4 and (std.mem.eql(u8, raw[0..4], magic) or std.mem.eql(u8, raw[0..4], retirement_magic));
+    return raw.len >= 4 and (std.mem.eql(u8, raw[0..4], magic) or std.mem.eql(u8, raw[0..4], retirement_magic) or isStatementEffect(raw));
+}
+pub fn isStatementEffect(raw: []const u8) bool {
+    return std.mem.startsWith(u8, raw, statement_magic);
+}
+
+// The cumulative audience key is only inserted once. Subsequent publications
+// still carry their own manifest. Its inherited selector is authoritative
+// even if the producer's declared table and projected bytes did not change.
+fn needsStatementReader(alloc: std.mem.Allocator, writes: anytype, deletes: []const []const u8, coverage: bool) !bool {
+    const store = @import("enrichment/context_dependency_store.zig");
+    var required = false;
+    var history = false;
+    for (writes) |write| {
+        const marked = store.statementPublicationEffect(alloc, write.key, write.value) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidPrimaryEffect,
+        };
+        required = required or marked;
+        if (coverage and !required and store.docScopedKind(write.key) == store.history_kind) history = true;
+    }
+    for (deletes) |key| if (store.statementAudienceKey(key) catch return error.InvalidPrimaryEffect) {
+        required = true;
+    };
+    // A repeated, covered ordinary document publication has neither an
+    // inserted key nor a statement in its manifest. The writer must carry
+    // the negotiated requirement from the resolution in this case.
+    if (coverage and !required and !history) return error.InvalidPrimaryEffect;
+    return required or coverage;
 }
 fn appendBytes(alloc: std.mem.Allocator, out: *std.ArrayList(u8), bytes: []const u8) !void {
     const len = std.math.cast(u32, bytes.len) orelse return error.PrimaryEffectTooLarge;
@@ -57,11 +86,15 @@ fn appendBytes(alloc: std.mem.Allocator, out: *std.ArrayList(u8), bytes: []const
     try out.appendSlice(alloc, bytes);
 }
 pub fn encodeAlloc(alloc: std.mem.Allocator, writes: anytype, deletes: []const []const u8, replay: []const u8) ![]u8 {
+    return encodeWithCoverageAlloc(alloc, writes, deletes, replay, false);
+}
+pub fn encodeWithCoverageAlloc(alloc: std.mem.Allocator, writes: anytype, deletes: []const []const u8, replay: []const u8, coverage: bool) ![]u8 {
     if (!journal.looksLikeBinaryRecord(replay)) return error.UnsupportedDerivedEffectPayload;
+    const marked = try needsStatementReader(alloc, writes, deletes, coverage);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     var header: [header_len]u8 = undefined;
-    @memcpy(header[0..4], magic);
+    @memcpy(header[0..4], if (marked) statement_magic else magic);
     std.mem.writeInt(u32, header[4..8], std.math.cast(u32, writes.len) orelse return error.PrimaryEffectTooLarge, .little);
     std.mem.writeInt(u32, header[8..12], std.math.cast(u32, deletes.len) orelse return error.PrimaryEffectTooLarge, .little);
     std.mem.writeInt(u32, header[12..16], std.math.cast(u32, replay.len) orelse return error.PrimaryEffectTooLarge, .little);
@@ -131,6 +164,8 @@ pub fn decode(alloc: std.mem.Allocator, raw: []const u8) !Decoded {
     for (writes) |*write| write.* = .{ .key = try take(raw, &offset), .value = try take(raw, &offset) };
     for (deletes) |*key| key.* = try take(raw, &offset);
     if (raw.len - offset != replay_len or !journal.looksLikeBinaryRecord(raw[offset..])) return error.InvalidPrimaryEffect;
+    const marked = isStatementEffect(raw);
+    if (try needsStatementReader(alloc, writes, deletes, marked) != marked) return error.InvalidPrimaryEffect;
     return .{ .alloc = alloc, .writes = writes, .deletes = deletes, .replay = raw[offset..] };
 }
 
@@ -151,6 +186,68 @@ test "primary effect preserves binary writes and rejects truncated effects" {
     // Previous standbys must fail closed on the new envelope.
     try std.testing.expect(!journal.looksLikeBinaryRecord(raw));
     try std.testing.expectError(error.InvalidPrimaryEffect, decode(alloc, "HPE2"));
+}
+
+test "statement audience primary effects bind new keys and repeated covered publications" {
+    const t = std.testing;
+    const a = t.allocator;
+    const store = @import("enrichment/context_dependency_store.zig");
+    const replay = try journal.encodeRecord(a, .{ .sequence = 7, .changed_artifact_keys = &.{"summary"} });
+    defer a.free(replay);
+    const history = try store.historyKeyAlloc(a, "document", "summary", 1);
+    defer a.free(history);
+    const selector = try (store.StatementAudience{ .source_id = 11, .sql_table_id = 7 }).encode(a);
+    defer a.free(selector);
+    const membership = try std.mem.concat(a, u8, &.{ store.publication_audience_prefix ++ "summary\x00\x00", selector });
+    defer a.free(membership);
+    const covered = store.publication_audience_prefix ++ "summary\x00\x00covered:v1:srv:11";
+    var manifest: store.Manifest = .{
+        .version = 1,
+        .generation = 1,
+        .input_fingerprint = @splat(1),
+        .config_digest = @splat(2),
+        .output_digest = @splat(3),
+        .frontier = "{\"srv:11\":\"\"}",
+    };
+    const ordinary = try store.encodeManifestAlloc(a, manifest);
+    defer a.free(ordinary);
+    const previous = [_]Write{.{ .key = history, .value = ordinary }};
+    const original = try encodeAlloc(a, &previous, &.{}, replay);
+    defer a.free(original);
+    try t.expect(!isStatementEffect(original));
+    var unmarked = try decode(a, original);
+    defer unmarked.deinit();
+    const repeated = try encodeWithCoverageAlloc(a, &previous, &.{}, replay, true);
+    defer a.free(repeated);
+    try t.expect(isStatementEffect(repeated));
+    var current = try decode(a, repeated);
+    defer current.deinit();
+    try t.expectEqualDeep(unmarked.writes, current.writes);
+
+    manifest.inherited_source_table_ids = &.{ "srv:11", selector };
+    const inherited = try store.encodeManifestAlloc(a, manifest);
+    defer a.free(inherited);
+    for ([_]Write{
+        .{ .key = membership, .value = "" },
+        .{ .key = covered, .value = "" },
+        .{ .key = history, .value = inherited },
+    }) |write| {
+        const raw = try encodeAlloc(a, &[_]Write{write}, &.{}, replay);
+        defer a.free(raw);
+        try t.expect(isStatementEffect(raw));
+        try t.expect(!journal.looksLikeBinaryRecord(raw));
+        var result = try decode(a, raw);
+        defer result.deinit();
+        try t.expectEqualDeep(write, result.writes[0]);
+        @memcpy(raw[0..4], magic);
+        try t.expectError(error.InvalidPrimaryEffect, decode(a, raw));
+    }
+    const removed = try encodeAlloc(a, &[_]Write{}, &.{covered}, replay);
+    defer a.free(removed);
+    try t.expect(isStatementEffect(removed));
+    @memcpy(removed[0..4], magic);
+    try t.expectError(error.InvalidPrimaryEffect, decode(a, removed));
+    try t.expectError(error.InvalidPrimaryEffect, encodeWithCoverageAlloc(a, &[_]Write{}, &.{}, replay, true));
 }
 
 test "primary effect graph retirement round trips without copying derived state" {

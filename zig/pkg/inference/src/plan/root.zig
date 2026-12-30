@@ -1120,7 +1120,6 @@ test "plan compute hands a pipelined frame over before its predecessor is waited
     const plan = try PlanCompute.create(a, capable, .{ .frames = true, .fuse = false });
     defer plan.destroy();
     try plan.setPipelined(true);
-    plan.stream_ahead = true;
     const cb = plan.backend();
     plan.begin(1);
     const out = try tinyForward(&cb, a, &input, true);
@@ -1803,6 +1802,67 @@ test "plan compute runs backend rewrites of chains and branching subgraphs" {
     }
 }
 
+/// A rewrite with an exported intermediate: `h = linear(x)` stays read after
+/// the pattern (as a residual stream does), `relu(h)` is the output. A
+/// reader of `h` between the two nodes keeps the pattern from matching.
+const TestExportRewrite = struct {
+    var applied: usize = 0;
+
+    fn apply(match: *const compute.Match) anyerror!?ops.CT {
+        applied += 1;
+        const cb = match.backend();
+        const args = try match.args(.linear, 0);
+        const h = try cb.linear(args[1], args[2], args[3], args[4], args[5], args[6]);
+        match.exportResult(0, h);
+        return try cb.relu(h);
+    }
+
+    const rules = [_]compute.Rewrite{.{ .name = "test-export", .apply = apply, .pattern = &.{
+        .{ .op = .linear, .exported = true },
+        .{ .op = .relu, .inputs = &.{.{ .from = 0 }} },
+    } }};
+
+    fn forward(cb: *const ops.ComputeBackend, a: std.mem.Allocator, reader_between: bool) ![]f32 {
+        const x = try cb.fromFloat32Shape(&.{ 0.5, -1, 2, 3, 0.25, -0.75 }, &.{ 2, 3 });
+        defer cb.free(x);
+        const w = try cb.fromFloat32Shape(&.{ 1, -1, 0.5, -2, 0.25, 1, 0, 1, -1 }, &.{ 3, 3 });
+        defer cb.free(w);
+        const b = try cb.fromFloat32Shape(&.{ 0.1, -0.2, 0.3 }, &.{3});
+        defer cb.free(b);
+        const h = try cb.linear(x, w, b, 2, 3, 3);
+        defer cb.free(h);
+        const early: ?ops.CT = if (reader_between) try cb.add(h, x) else null;
+        defer if (early) |t| cb.free(t);
+        const n = try cb.relu(h);
+        defer cb.free(n);
+        const sum = try cb.add(n, h);
+        defer cb.free(sum);
+        const out = if (early) |t| try cb.add(sum, t) else try cb.add(sum, x);
+        defer cb.free(out);
+        return cb.toFloat32(out, a);
+    }
+};
+
+test "plan compute rewrites with an exported intermediate keep it readable after the pattern" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    for ([_]bool{ false, true }) |between| {
+        const expected = try TestExportRewrite.forward(&native.cb, a, between);
+        defer a.free(expected);
+        TestExportRewrite.applied = 0;
+        const plan = try PlanCompute.create(a, native.cb, .{ .rewrites = &TestExportRewrite.rules });
+        defer plan.destroy();
+        const cb = plan.backend();
+        plan.begin(11);
+        const out = try TestExportRewrite.forward(&cb, a, between);
+        defer a.free(out);
+        try plan.end();
+        try std.testing.expectEqualSlices(f32, expected, out);
+        try std.testing.expectEqual(@as(usize, if (between) 0 else 1), TestExportRewrite.applied);
+    }
+}
+
 /// A rewrite over a multi-output root (`linearTriple`'s Q/K/V): the one
 /// case `Node.extra` matters to a rewrite's `apply`, which must fill it in
 /// (`resident-linear-triple` over Metal's resident slots does the same).
@@ -2331,7 +2391,7 @@ test "plan compute CUDA dispatches segmented attention with changing ranges and 
     const a = std.testing.allocator;
     try @import("../graph/resident_training_fixture.zig").CudaDevice.requireAvailable();
     const device = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.create(a);
-    device.glide.cuda = true;
+    device.decider.cuda = true;
     const eager = device.computeBackend();
     defer eager.deinit();
     const planner = try PlanCompute.create(a, eager, .{ .capture_listing = true });
@@ -2342,9 +2402,11 @@ test "plan compute CUDA dispatches segmented attention with changing ranges and 
         planner.begin(99);
         const first: u32 = @intCast(i % 2);
         const ranges = [_]u32{ first, first + 1, 0, 0, 0, 0 };
-        for ([_]usize{ 64, 256 }) |dim| {
-            const grouped = dim == 256;
-            const heads: usize = if (grouped) 2 else 1;
+        // CUDA serves segment attention through the grouped entry only (Decider,
+        // EmbeddingGemma 2); its ungrouped entry went with GLiDE's encoder.
+        try std.testing.expect(cb.vtable.segmentAttention == null);
+        for ([_]usize{256}) |dim| {
+            const heads: usize = 2;
             var values: [512]f32 = undefined;
             @memset(values[0..dim], 1);
             @memset(values[dim .. 2 * dim], -2);
@@ -2355,9 +2417,9 @@ test "plan compute CUDA dispatches segmented attention with changing ranges and 
             const v = try cb.fromFloat32Shape(values[0 .. dim * 2], &.{ 2, @intCast(dim) });
             defer cb.free(v);
             const visibility = ops.SegmentAttention{ .ranges = &ranges, .query_positions = &.{0}, .key_positions = &.{ 0, 0 }, .queries = 1, .keys = 2, .num_heads = heads, .head_dim = dim };
-            // Require both device entries to accept. The public ungrouped
-            // call also supports host fallback, which would mask a decline.
-            const out = (if (grouped) try cb.vtable.segmentAttentionGrouped.?(cb.ptr, q, k, v, &.{ .visibility = visibility, .num_kv_heads = 1, .score_scale = 0.0625, .bf16_probability = i >= 2 }) else try cb.vtable.segmentAttention.?(cb.ptr, q, k, v, &visibility)) orelse return error.UnsupportedBackendOp;
+            // Require the device entry to accept; the public call has a host
+            // fallback that would mask a decline.
+            const out = (try cb.vtable.segmentAttentionGrouped.?(cb.ptr, q, k, v, &.{ .visibility = visibility, .num_kv_heads = 1, .score_scale = 0.0625, .bf16_probability = i >= 2 })) orelse return error.UnsupportedBackendOp;
             defer cb.free(out);
             const actual = try cb.toFloat32(out, a);
             defer a.free(actual);
@@ -2366,7 +2428,7 @@ test "plan compute CUDA dispatches segmented attention with changing ranges and 
         }
         try planner.end();
     }
-    try std.testing.expectEqual(8, planner.stats.ir_tensor_calls);
+    try std.testing.expectEqual(4, planner.stats.ir_tensor_calls);
     try std.testing.expect(planner.stats.ir_reuses > 0);
 }
 
@@ -2375,7 +2437,7 @@ test "plan compute CUDA defers packed gated delta and head norm M-RoPE with the 
     const a = std.testing.allocator;
     try @import("../graph/resident_training_fixture.zig").CudaDevice.requireAvailable();
     const device = try @import("../ops/cuda/cuda_compute.zig").CudaCompute.create(a);
-    device.glide.cuda = true;
+    device.decider.cuda = true;
     device.lighton.cached_recurrent_gates = true;
     const eager = device.computeBackend();
     defer eager.deinit();

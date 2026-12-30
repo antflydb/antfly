@@ -274,8 +274,6 @@ pub const PacketScratch = struct {
 
 pub const Module = struct {
     program: Program = .{},
-    bf16_prefill: ?@import("recurrent_prefill.zig").Module = null,
-    bf16_prefill_configured: bool = false,
 
     prefix_shared_qk_calls: usize = 0,
     ragged_batch_calls: usize = 0,
@@ -297,31 +295,13 @@ pub const Module = struct {
         try self.program.launch(ctx, .split_projections, (count + 255) / 256, 1, 256, &args);
     }
 
-    /// Resolve the opt-in library once per compute owner, before any claim
-    /// can mutate histories. An invalid requested library is a hard error.
-    pub fn configureBf16Prefill(self: *Module, ctx: *context.CudaContext, path: ?[]const u8) !void {
-        if (self.bf16_prefill_configured) return;
-        if (path) |name| {
-            if (ctx.info.compute_major != 12 or ctx.info.compute_minor != 1) return error.LightOnPrefillUnsupportedDevice;
-            self.bf16_prefill = try @import("recurrent_prefill.zig").Module.init(name);
-        }
-        self.bf16_prefill_configured = true;
-    }
-
     pub fn deinit(self: *Module, ctx: *context.CudaContext) void {
-        if (self.bf16_prefill) |*prefill| {
-            prefill.deinitChecked(ctx) catch return;
-            self.bf16_prefill = null;
-        }
         self.program.deinitChecked(ctx) catch return;
         self.* = .{};
     }
 
     pub fn deinitWithCleanup(self: *Module, ctx: *context.CudaContext, current: @import("../../execution/cleanup_context.zig").Context) !void {
-        if (self.bf16_prefill) |*prefill| {
-            try prefill.deinitWithCleanup(ctx, current);
-            self.bf16_prefill = null;
-        }
+        _ = current;
         try self.program.deinitChecked(ctx);
         self.* = .{};
     }
@@ -419,22 +399,13 @@ pub const Module = struct {
     }
 
     pub fn runRaggedWithDecodeFusion(self: *Module, ctx: *context.CudaContext, params: *RaggedParams, rows: u32, fused_decode: bool) !void {
-        return self.runRaggedWithPrefill(ctx, params, rows, fused_decode, 0, 0);
-    }
-
-    pub fn runRaggedWithPrefill(self: *Module, ctx: *context.CudaContext, params: *RaggedParams, rows: u32, fused_decode: bool, scratch: driver.CUdeviceptr, scratch_bytes: usize) !void {
         var packet = [_]?*anyopaque{@ptrCast(params)};
         const channels: usize = (2 * params.base.key_heads + params.base.value_heads) * 128;
         var decode_pages: usize = 0;
         if (fused_decode) for (params.lengths[0..params.base.items]) |n| {
             decode_pages += @intFromBool(n == 1);
         };
-        if (scratch_bytes != 0) {
-            const prefill = if (self.bf16_prefill) |*value| value else return error.LightOnPrefillUnavailable;
-            try prefill.run(params, scratch, scratch_bytes, ctx.info.selected_device, ctx.stream);
-            try self.launch(ctx, .ragged_prefix_gated_norm, rows * params.base.value_heads, 1, &packet);
-            if (decode_pages > 0) try self.launchFusedDecode(ctx, params, &packet, decode_pages);
-        } else if (decode_pages > 0) {
+        if (decode_pages > 0) {
             if (decode_pages < params.base.items) {
                 try self.launch(ctx, .ragged_prefix_conv, channels / 128, rows, &packet);
                 try self.launch(ctx, .ragged_recurrent_prefix_only, 4, params.base.items * params.base.value_heads, &packet);
@@ -485,9 +456,9 @@ pub const Module = struct {
         try self.launch(ctx, .gated_norm, params.items * params.value_heads, 1, &gate);
     }
 
-    /// GLiDE starts each row from zero state. Prepare the same normalized
+    /// Decider starts each row from zero state. Prepare the same normalized
     /// convolution and gate values consumed by the exact recurrent kernel.
-    pub fn prepareGlide(self: *Module, ctx: *context.CudaContext, pointers: [14]driver.CUdeviceptr, seq: usize, key_heads: usize, value_heads: usize) !void {
+    pub fn prepareDecider(self: *Module, ctx: *context.CudaContext, pointers: [14]driver.CUdeviceptr, seq: usize, key_heads: usize, value_heads: usize) !void {
         var p = pointers;
         var n: i32 = @intCast(seq);
         const channel_heads = 2 * key_heads + value_heads;
@@ -497,7 +468,7 @@ pub const Module = struct {
         var args = [_]?*anyopaque{ &p[0], &p[1], &p[2], &p[3], &p[4], &n, &channels, &valid, &p[5], &p[6], &p[7], &p[8], &p[13], &vh };
         try self.launchPrefixConv(ctx, channel_heads, seq, &args);
     }
-    pub fn finishGlide(self: *Module, ctx: *context.CudaContext, pointers: [14]driver.CUdeviceptr, seq: usize, heads: usize, eps: f32) !void {
+    pub fn finishDecider(self: *Module, ctx: *context.CudaContext, pointers: [14]driver.CUdeviceptr, seq: usize, heads: usize, eps: f32) !void {
         var p = pointers;
         var vh: i32 = @intCast(heads);
         var epsilon = eps;

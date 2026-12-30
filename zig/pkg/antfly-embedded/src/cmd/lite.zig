@@ -101,10 +101,11 @@ pub fn runFromIterator(init: std.process.Init, argv0: []const u8, args: *std.pro
         return;
     }
 
-    return try dispatchSubcommand(if (keyring) |*ring| ring.provider() else null, init, argv0, subcommand, args);
+    return try dispatchSubcommand(if (keyring) |*ring| ring else null, init, argv0, subcommand, args);
 }
 
-fn dispatchSubcommand(file_key: ?FileKeyProvider, init: std.process.Init, argv0: []const u8, subcommand: []const u8, args: *std.process.Args.Iterator) !void {
+fn dispatchSubcommand(file_ring: ?*Keyring, init: std.process.Init, argv0: []const u8, subcommand: []const u8, args: *std.process.Args.Iterator) !void {
+    const file_key = if (file_ring) |ring| ring.provider() else null;
     const allocator = init.gpa;
     const io = init.io;
     if (std.mem.eql(u8, subcommand, "init")) return try initLite(file_key, allocator, io, args);
@@ -117,7 +118,7 @@ fn dispatchSubcommand(file_key: ?FileKeyProvider, init: std.process.Init, argv0:
     if (std.mem.eql(u8, subcommand, "enrichment")) return try enrichmentCommand(file_key, allocator, io, args);
     if (std.mem.eql(u8, subcommand, "schema")) return try schemaCommand(file_key, allocator, io, args);
     if (std.mem.eql(u8, subcommand, "run-until-idle")) return try runUntilIdle(file_key, allocator, io, args);
-    if (std.mem.eql(u8, subcommand, "backup") or std.mem.eql(u8, subcommand, "export")) return try backupWithFileKey(file_key, allocator, io, args);
+    if (std.mem.eql(u8, subcommand, "backup") or std.mem.eql(u8, subcommand, "export")) return try backupWithFileKey(file_ring, allocator, io, args);
     inline for (std.meta.tags(antfly.lite.native.FileKeyRotation)) |mode| {
         if (std.mem.eql(u8, subcommand, @tagName(mode))) return rotateFileKey(file_key, allocator, io, args, mode);
     }
@@ -489,7 +490,8 @@ pub fn backup(allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator
     return backupWithFileKey(null, allocator, io, args);
 }
 
-fn backupWithFileKey(file_key: ?FileKeyProvider, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+fn backupWithFileKey(file_ring: ?*Keyring, allocator: Allocator, io: std.Io, args: *std.process.Args.Iterator) !void {
+    const file_key = if (file_ring) |ring| ring.provider() else null;
     const path = args.next() orelse cli.fatal("database path is required", .{});
     try requireAflitePath(path);
     const options = try parseArchiveOptions(args, .backup);
@@ -498,6 +500,7 @@ fn backupWithFileKey(file_key: ?FileKeyProvider, allocator: Allocator, io: std.I
     if (options.keyring != null) {
         if (!std.mem.endsWith(u8, out_path, ".afe")) return error.InvalidArguments;
     } else try requireAfbPath(out_path);
+    const inputs = [_]?[]const u8{ path, if (file_ring) |ring| ring.path else null };
 
     var lite = try LiteDb.openWithOptions(allocator, path, .query_readonly, .{ .file_key_provider = file_key });
     defer lite.close();
@@ -523,11 +526,22 @@ fn backupWithFileKey(file_key: ?FileKeyProvider, allocator: Allocator, io: std.I
         try staged.publish(io);
         cli.writeStdout(io, "{\"format\":\"afe\",\"path\":");
     } else {
-        var out = std.Io.Writer.Allocating.init(allocator);
-        defer out.deinit();
-        try exportSingleTableArchive(allocator, &lite, &out.writer);
-        try portable_backup.validatePortable(allocator, out.written());
-        try writeFileAtomically(allocator, io, out_path, out.written());
+        var staged = try backup_files.StagedOutput.createReplacement(allocator, io, out_path, &inputs, .{ .make_path = true, .read = true });
+        defer staged.deinit(allocator, io);
+        var buffer: [8192]u8 = undefined;
+        defer std.crypto.secureZero(u8, &buffer);
+        var writer = staged.file.writer(io, &buffer);
+        var limited = lite_restore_staging.LimitedWriter.init(&writer.interface, lite_restore_staging.max_afb_file_bytes);
+        exportSingleTableArchive(allocator, &lite, &limited.interface) catch |err| {
+            if (limited.exceeded) return error.BackupExpansionLimitExceeded;
+            return err;
+        };
+        try writer.end();
+        const generation = try staged.file.stat(io);
+        try portable_backup.validatePortableFileWithLimits(allocator, io, staged.file, .{
+            .max_input_bytes = lite_restore_staging.max_afb_file_bytes,
+        });
+        try staged.replaceVerified(io, generation);
         cli.writeStdout(io, "{\"format\":\"afb\",\"path\":");
     }
     try writeJsonString(allocator, io, out_path);
@@ -1918,6 +1932,102 @@ test "lite backup writer handles absolute output paths" {
     try std.testing.expectEqualStrings("portable-backup", body);
 }
 
+test "lite backup changed staging file cannot replace the earlier archive" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/prev.afb", .{tmp.sub_path});
+    defer a.free(path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "prev.afb", .data = "earlier" });
+    {
+        var stage = try backup_files.StagedOutput.createReplacement(a, io, path, &.{}, .{ .read = true });
+        defer stage.deinit(a, io);
+        try backup_files.Publication.writeAndSync(io, stage.file, "checked", .none);
+        const verified = try stage.file.stat(io);
+        try stage.file.setLength(io, 1);
+        try std.testing.expectError(error.SourceFileChanged, stage.replaceVerified(io, verified));
+    }
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("earlier", try tmp.dir.readFile(io, "prev.afb", &buf));
+    var entries = tmp.dir.iterate();
+    try std.testing.expectEqualStrings("prev.afb", (try entries.next(io)).?.name);
+    try std.testing.expect(try entries.next(io) == null);
+}
+
+test "lite backup cleanup leaves an unrelated file at a replaced stage name" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/prev.afb", .{tmp.sub_path});
+    defer a.free(path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "prev.afb", .data = "earlier" });
+    var buf: [32]u8 = undefined;
+    for ([_]bool{ true, false }) |replace| {
+        const name = blk: {
+            var stage = if (replace)
+                try backup_files.StagedOutput.createReplacement(a, io, path, &.{}, .{})
+            else
+                try backup_files.StagedOutput.create(a, io, path);
+            defer stage.deinit(a, io);
+            try backup_files.Publication.writeAndSync(io, stage.file, "checked", .none);
+            const verified = try stage.file.stat(io);
+            const name = std.fs.path.basename(stage.path);
+            try tmp.dir.rename(name, tmp.dir, "moved", io);
+            try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "other writer" });
+            if (replace) {
+                try std.testing.expectError(error.SourceFileChanged, stage.replaceVerified(io, verified));
+            } else {
+                try std.testing.expectError(error.SourceFileChanged, stage.publish(io));
+            }
+            break :blk try a.dupe(u8, name);
+        };
+        defer a.free(name);
+        try std.testing.expectEqualStrings("other writer", try tmp.dir.readFile(io, name, &buf));
+        try std.testing.expectEqualStrings("earlier", try tmp.dir.readFile(io, "prev.afb", &buf));
+        try std.testing.expectEqualStrings("checked", try tmp.dir.readFile(io, "moved", &buf));
+        try tmp.dir.deleteFile(io, "moved");
+    }
+}
+
+test "lite backup preserves an input database and keyring aliased by the output" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const source = try std.fmt.allocPrintSentinel(a, "{s}/data.aflite", .{root}, 0);
+    defer a.free(source);
+    const ring_path = try std.fmt.allocPrint(a, "{s}/keys", .{root});
+    defer a.free(ring_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "keys.afb", .data =
+        \\{"active":"test","keys":[{"id":"test","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]}
+    });
+    try tmp.dir.symLink(io, "keys.afb", "keys", .{});
+    var ring = Keyring{ .alloc = a, .io = io, .path = ring_path };
+    {
+        var writer = try LiteDb.createWithOptions(a, source, true, .{ .file_key_provider = ring.provider() });
+        defer writer.close();
+    }
+    try tmp.dir.rename("data.aflite", tmp.dir, "data.afb", io);
+    try tmp.dir.symLink(io, "data.afb", "data.aflite", .{});
+    for ([_][]const u8{ "data.afb", "keys.afb" }) |name| {
+        const out = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ root, name }, 0);
+        defer a.free(out);
+        const initial = try tmp.dir.statFile(io, name, .{});
+        const argv = [_][*:0]const u8{ source.ptr, "--out", out.ptr };
+        var args = std.process.Args.Iterator.init(.{ .vector = &argv });
+        try std.testing.expectError(error.InvalidArgument, backupWithFileKey(&ring, a, io, &args));
+        try backup_files.verifySourcePath(io, out, initial);
+    }
+    var reader = try LiteDb.openWithOptions(a, source, .query_readonly, .{ .file_key_provider = ring.provider() });
+    defer reader.close();
+}
+
 test "lite backup command exports stable data while writer has open transaction" {
     const allocator = std.testing.allocator;
 
@@ -1939,6 +2049,8 @@ test "lite backup command exports stable data while writer has open transaction"
     const backup_path_z = try allocator.dupeSentinel(u8, backup_path, 0);
     defer allocator.free(backup_path_z);
 
+    try tmp.dir.writeFile(io, .{ .sub_path = "backup-active-writer.afb", .data = "old" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "backup-active-writer.afb.tmp", .data = "unrelated" });
     var writer = try LiteDb.create(allocator, path, true);
     defer writer.close();
 
@@ -1960,6 +2072,12 @@ test "lite backup command exports stable data while writer has open transaction"
 
     try writer.db.abortTransaction(txn_id, 0);
 
+    var marker: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("unrelated", try tmp.dir.readFile(io, "backup-active-writer.afb.tmp", &marker));
+    if (@import("builtin").os.tag != .windows) {
+        const stat = try tmp.dir.statFile(io, "backup-active-writer.afb", .{});
+        try std.testing.expect(stat.permissions.toMode() & 0o077 == 0);
+    }
     const body = try std.Io.Dir.cwd().readFileAlloc(io, backup_path, allocator, .limited(lite_restore_staging.max_afb_file_bytes));
     defer allocator.free(body);
     try portable_backup.validatePortable(allocator, body);

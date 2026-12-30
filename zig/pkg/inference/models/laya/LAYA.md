@@ -172,7 +172,7 @@ notes are in
 - **Decoders cost more.** Clef and Amazon Strands Decider 2B show the decoder
   route works, at 2–6× Jev's price per token. An open decoder baseline
   already exists, so building one is not a priority.
-- **Confidence-gated escalation** (GLiDE, Jeeves' `nothink_threshold`) fits
+- **Confidence-gated escalation** (Jeeves' `nothink_threshold`) fits
   Laya as a fast path in front of a reasoning model.
 
 **Inference (ours).** On the ModernBERT encoder every question-blind layout

@@ -2,7 +2,7 @@
   "schema": "antfly.quant_kernel_q4_0_benchmark_evidence.v1",
   "kernel_id": "antfly_q4_0_down_q8_1_mmv_v1",
   "generated_source_path": "src/ops/cuda/generated/quant_kernel_q4_0_down_q8_1.cu",
-  "generated_source_fingerprint": 9213949913063500676,
+  "generated_source_fingerprint": 14036337510112112073,
   "generated_ptx_path": "/tmp/antfly_q4_0_down_q8_1_mmv_v1.fatbin",
   "generated_ptx_command": "nvcc -fatbin -gencode=arch=compute_75,code=sm_75 -gencode=arch=compute_80,code=sm_80 -gencode=arch=compute_89,code=sm_89 -gencode=arch=compute_90,code=sm_90 -gencode=arch=compute_75,code=compute_75 src/ops/cuda/generated/quant_kernel_q4_0_down_q8_1.cu -o /tmp/antfly_q4_0_down_q8_1_mmv_v1.fatbin",
   "benchmark_command": "zig-out/bin/antfly-inference bench-cuda --warmup-iters 5 --measure-iters 50 --quant-compiler-q4-0-down-q8-ptx /tmp/antfly_q4_0_down_q8_1_mmv_v1.fatbin --quant-compiler-repeat-runs 3 --quant-compiler-evidence-out src/ops/cuda/generated/evidence/q4_0_down_q8_benchmark.json",
@@ -41,27 +41,27 @@
     "schema": "antfly.native_source_refactor_equivalence.v1",
     "baseline_commit": "adc9e4d78d",
     "baseline_source_fingerprint": 2264268847281079657,
-    "candidate_source_fingerprint": 9213949913063500676,
-    "candidate_expanded_source_sha256": "5048e5bcfc5176eaac732ceb6c0317f99a42d600030e354cf61153fad9007dd8",
+    "candidate_source_fingerprint": 14036337510112112073,
+    "candidate_expanded_source_sha256": "07e5767ab5b74790e696f21280783398356daa900a94069604dd27882941fd71",
     "target": "sm_89",
     "baseline_image_sha256": "0cc41e211289f4415649458aa8fd5322221f8b567e98b682212f02eedd77850d",
     "candidate_image_path": "src/ops/cuda/artifacts/inference_cuda_kernels_sm89.cubin",
-    "candidate_image_sha256": "1e107dec1d0c0b43e031f0fd141d67e1c5a54652bc973cedd8abb5c199a735b3",
+    "candidate_image_sha256": "6c7916141485b3bf0c7a0ee4b4dc0467dd5fc9ccdc1634dcd21561a6d9e494de",
     "image_byte_identical": false,
-    "compiler": "NVCC 13.2.86, native Linux ARM",
+    "compiler": "NVCC 13.5.79 native code (toolkit policy), native Linux ARM",
     "all_seven_targets_native_instructions_and_resources_identical": true,
-    "note": "Original benchmark timings are preserved, not remeasured. The generated source changed only by the antfly_ rename and shared-helper refactors; the module bytes differ because other kernels changed. Per-program SASS instructions and resources match the qualified baseline image on all seven native architectures (native_source_q8_1_fatbin.json) and on sm_89 (receipt).",
+    "note": "Original L4 (sm_89) benchmark timings against the then-production tile4_w8 E4B down leaf are preserved, not remeasured. The generated source changed only in its header (production_baseline now names the rows=1 production route antfly_linear_q4_0_q8_1_f32_row_w8) and the toolkit moved to CUDA 13.5.79; the per-program SASS instructions and resources match the qualified adc9e4d78d image on all seven native architectures (native_source_q8_1_fatbin.json) and on sm_89 (native_source_q8_1_sm89.json). sm_121, absent from the baseline image, is requalified by measurement against row_w8 on GB10 (bit-identical, 1.37x).",
     "current_image_binding": {
-      "image_sha256": "1e107dec1d0c0b43e031f0fd141d67e1c5a54652bc973cedd8abb5c199a735b3",
+      "image_sha256": "6c7916141485b3bf0c7a0ee4b4dc0467dd5fc9ccdc1634dcd21561a6d9e494de",
       "receipt_path": "src/ops/cuda/generated/evidence/native_source_q8_1_sm89.json",
-      "receipt_sha256": "f2118c629e84b81ddeb4808c86a572653a3a70b110ece4131731ac0e2db1c621"
+      "receipt_sha256": "ca4db06898165f49f8175438a85406f201e71114cce6644138852360b824e170"
     },
     "seven_target_binding": {
       "image_path": "src/ops/cuda/artifacts/inference_cuda_kernels.fatbin",
-      "image_sha256": "7c55807f96c17f7c25aa5f714e279ecc3e158dc42a67f021c55077caf4a671cc",
+      "image_sha256": "15e7f22c0e5c1c182b1478a7a241677e3984865392162c637f3fc72b6a1a7b11",
       "baseline_image_sha256": "09ea2626191cf7f2f2f785ba816a4bc7c4e8da605ace4b82d78277b5919282ea",
       "receipt_path": "src/ops/cuda/generated/evidence/native_source_q8_1_fatbin.json",
-      "receipt_sha256": "5b861e9755325f5f555d6f1eb5cfbcd461f91a19364119c00b11be31263bfa74"
+      "receipt_sha256": "b6e184e5d9d6db298f427b396e40f79d42af895f2ac8455133cc67b640ced3dd"
     }
   }
 }

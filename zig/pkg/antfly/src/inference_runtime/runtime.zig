@@ -251,8 +251,8 @@ pub fn runFromIterator(
         return try (if (engine.enabled) engine.runCommand(.rerank, init, try collectArgs(alloc, args), "") else inference.native_rerank.main(alloc, io, try collectArgs(alloc, args)));
     } else if (std.mem.eql(u8, command, "decisions")) {
         return try (if (engine.enabled) engine.runCommand(.decisions, init, try collectArgs(alloc, args), "") else inference.native_decide.main(alloc, io, try collectArgs(alloc, args), false));
-    } else if (std.mem.eql(u8, command, "metal-info")) {
-        return if (engine.enabled) engine.runCommand(.metal_info, init, &.{}, "") else inference.printMetalInfo();
+    } else if (std.mem.eql(u8, command, "a4b-pack")) {
+        return try (if (engine.enabled) engine.runCommand(.a4b_pack, init, try collectArgs(alloc, args), "") else inference.native_a4b_pack.main(alloc, io, try collectArgs(alloc, args)));
     } else if (std.mem.eql(u8, command, "version")) {
         std.debug.print("antfly inference {s}\n", .{@import("build_info").version()});
     } else if (std.mem.eql(u8, command, "classify")) {
@@ -275,14 +275,10 @@ pub fn runFromIterator(
         return;
     } else if (std.mem.eql(u8, command, "chat")) {
         return try (if (engine.enabled) engine.runCommand(.chat, init, try collectArgs(alloc, args), "") else inference.native_chat.main(alloc, io, try collectArgs(alloc, args)));
-    } else if (std.mem.eql(u8, command, "compile-artifact")) {
-        return try (if (engine.enabled) engine.runCommand(.compile_artifact, init, try collectArgs(alloc, args), "") else inference.native_compile.main(alloc, io, try collectArgs(alloc, args)));
     } else if (std.mem.eql(u8, command, "export")) {
         return try (if (engine.enabled) engine.runCommand(.export_model, init, try collectArgs(alloc, args), "") else inference.native_export.main(alloc, io, try collectArgs(alloc, args)));
     } else if (std.mem.eql(u8, command, "quantize")) {
         return try (if (engine.enabled) engine.runCommand(.quantize, init, try collectArgs(alloc, args), "") else inference.native_quantize.main(alloc, io, try collectArgs(alloc, args)));
-    } else if (std.mem.eql(u8, command, "run-artifact")) {
-        return try (if (engine.enabled) engine.runCommand(.run_artifact, init, try collectArgs(alloc, args), "") else inference.native_run_artifact.main(alloc, io, try collectArgs(alloc, args)));
     } else if (std.mem.eql(u8, command, "transcribe")) {
         return try (if (engine.enabled) engine.runCommand(.transcribe, init, try collectArgs(alloc, args), "") else inference.native_transcribe.main(alloc, io, try collectArgs(alloc, args)));
     } else if (std.mem.eql(u8, command, "read")) {
@@ -293,14 +289,10 @@ pub fn runFromIterator(
             return try (if (engine.enabled) engine.runCommand(.extract_v2, init, command_args, "") else inference.native_decide.main(alloc, io, command_args, true));
         }
         return try (if (engine.enabled) engine.runCommand(.extract, init, command_args, "") else inference.native_extract.main(alloc, io, command_args));
-    } else if (std.mem.eql(u8, command, "compare")) {
-        return try (if (engine.enabled) engine.runCommand(.compare, init, try collectArgs(alloc, args), "") else inference.compare_generate.main(alloc, io, try collectArgs(alloc, args)));
     } else if (std.mem.eql(u8, command, "finetune")) {
         return try (if (engine.enabled) engine.runCommand(.finetune, init, try collectArgs(alloc, args), "") else inference.finetune_cli.main(init, try collectArgs(alloc, args)));
     } else if (std.mem.eql(u8, command, "cuda-info")) {
         return try (if (engine.enabled) engine.runCommand(.cuda_info, init, try collectArgs(alloc, args), "") else inference.cuda_info.main(alloc, io, try collectArgs(alloc, args)));
-    } else if (std.mem.eql(u8, command, "smoke")) {
-        return try (if (engine.enabled) engine.runCommand(.smoke, init, try collectArgs(alloc, args), "") else inference.native_smoke.main(alloc, io, try collectArgs(alloc, args)));
     } else if (std.mem.eql(u8, command, "list")) {
         return try listModels(alloc, io, args, .auto);
     } else if (std.mem.eql(u8, command, "pull")) {
@@ -1284,22 +1276,18 @@ fn printUsage() void {
         \\  embed       Run text/image/audio embedding
         \\  rerank      Run native text reranking
         \\  decisions   Run structured choice decisions from a JSON request
-        \\  metal-info  Inspect Metal build and device availability
+        \\  a4b-pack    Create a pre-sharded Gemma 4 A4B CUDA expert pack
         \\  version     Print version information
         \\  classify    Run native text classification
         \\  generate    Run text generation
         \\  chat        Interactive chat with a local model (pulls known models on first use)
-        \\  compile-artifact Compile traced generation artifacts
         \\  export      Export model data
         \\  quantize    Create a quantized model variant
-        \\  run-artifact Run or validate compiled artifacts
         \\  transcribe  Run audio transcription
         \\  read        Run image/document reading
         \\  extract     Run entity extraction or version 2 extraction with --request
-        \\  compare     Compare generation outputs
         \\  finetune    Run LoRA finetuning
         \\  cuda-info   Inspect the compiled CUDA artifact or validate a CUDA device
-        \\  smoke       Run a model smoke test
         \\  list        List available models
         \\  pull        Download a HuggingFace model, or pull a hosted tabular_model.json predictor URL
         \\  rm          Remove a downloaded model installation (owner/name[:variant][@revision])

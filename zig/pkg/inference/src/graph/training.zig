@@ -1464,6 +1464,7 @@ pub const CompiledTrainSession = struct {
         cb: *const ComputeBackend,
         plan: *partition_mod.PartitionPlan,
     ) !void {
+        if (comptime !build_options.enable_metal) return;
         for (plan.partitions) |*part| {
             if (part.backend != .metal or part.executor != null) continue;
             const exec = try metal_partition_executor.MetalPartitionExecutor.create(self.allocator, &self.graph, cb);

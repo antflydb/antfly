@@ -315,6 +315,7 @@ fn assertPiiWireCase(a: Allocator, body: []const u8, case: Value) !void {
 }
 
 test "GLiNER specialty per-label thresholds use public entity definitions" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var case = try std.json.parseFromSlice(Value, a,
         \\{"id":"thresholds","text":"Ada works at Antfly","labels":["person","organization"],"entity_thresholds":{"person":0.75}}
@@ -1593,6 +1594,7 @@ fn qualifyCapacityEviction(a: Allocator, root: []const u8, pii_dir: []const u8, 
 }
 
 test "GLiNER specialty exact FP32 native oracle and forced Metal HTTP qualification" {
+    try built_architectures.skipUnless(.gliner);
     if (!try suiteEnabled()) return error.SkipZigTest;
     try requireMetalAvailable();
     const a = std.testing.allocator;
@@ -1617,6 +1619,7 @@ test "GLiNER specialty exact FP32 native oracle and forced Metal HTTP qualificat
 }
 
 test "GLiNER specialty exact FP32 native oracle and forced CUDA batch HTTP qualification" {
+    try built_architectures.skipUnless(.gliner);
     if (!platform.env.getenvBool("ANTFLY_RUN_GLINER_SPECIALTY_CUDA")) return error.SkipZigTest;
     if (!build_options.enable_cuda) return error.RequiredGlinerSpecialtyCudaUnavailable;
     const a = std.testing.allocator;
@@ -1637,3 +1640,5 @@ test "GLiNER specialty exact FP32 native oracle and forced CUDA batch HTTP quali
     var gpu = try runBackend(a, .cuda, root, pii_dir, guard_dir, &captures, expected);
     defer gpu.deinit(a);
 }
+
+const built_architectures = @import("../architectures/built.zig");

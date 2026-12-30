@@ -13,378 +13,509 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Perplexity's joint state is the unit of encoding. Individual marker
-//! rows are the unit of supervision, optimizer batching and sharding.
+//! CUDA decision training and distribution distillation for Perplexity Decider.
 const std = @import("std");
-const glide_images = @import("../pipelines/glide_images.zig");
-const train = @import("glide_training.zig");
-const glide = @import("../models/glide.zig");
-const pipeline = @import("../pipelines/glide.zig");
-const prompt = @import("../pipelines/glide_prompt.zig");
+const prompt = @import("../pipelines/decider_prompt.zig");
+const decider_images = @import("../pipelines/decider_images.zig");
+const Tensor = @import("../backends/tensor.zig").Tensor;
+const decider = @import("../models/decider.zig");
 const factory = @import("../architectures/session_factory.zig");
-const A = std.mem.Allocator;
 const Session = @import("../backends/session.zig").Session;
 const Tokenizer = @import("inference_tokenizer").Tokenizer;
+const hf = @import("inference_hf_tokenizer");
+const ops = @import("../ops/ops.zig");
+const Shape = @import("../ops/resident_program_ops.zig").Shape;
+const controller = @import("seeded_gradient_trainer.zig");
+const checkpoint = @import("safetensors_checkpoint.zig");
+const parallel = @import("../ops/cuda/data_parallel.zig");
+const Staging = @import("checkpoint_publication.zig").OwnedStagingDir;
+const A = std.mem.Allocator;
+const platform = @import("antfly_platform");
 
-const Question = struct {
-    kind: prompt.Kind = .choice,
-    instruction: []const u8,
-    options: []const prompt.Option,
-    target: ?usize = null,
-    teacher_probs: ?[]const f64 = null,
+pub const max_split_bytes = 64 << 20;
 
-    /// Accept probabilities in API option order. Convert once to the
-    /// checkpoint's false/true order for predicates, including hard labels.
-    fn label(q: Question, arena: A, weight: f64) !train.Label {
-        const n = q.options.len;
-        const hard = if (q.target) |i| if (q.kind == .noul) 1 - i else i else null;
-        const teacher = q.teacher_probs orelse return .{ .options = n, .target = hard orelse return error.MissingDecisionTarget };
-        if (teacher.len != n) return error.InvalidTeacherDistribution;
-        var sum: f64 = 0;
-        for (teacher) |p| {
-            if (!std.math.isFinite(p) or p < 0 or p > 1) return error.InvalidTeacherDistribution;
-            sum += p;
+pub const Config = struct {
+    model_dir: []const u8,
+    train_file: []const u8,
+    eval_file: []const u8,
+    output_dir: []const u8,
+    method: enum { readout, lora, qlora } = .readout,
+    target: enum { decision, vision } = .decision,
+    vision_layers: enum { last, all } = .last,
+    vision_modules: []const []const u8 = &.{},
+    /// Optional activation cache per GPU, separate from decoder replay workspace.
+    vision_cache_mib: u32 = 0,
+    /// Score the complete training split before and after vision LoRA.
+    /// Held-out evaluation and optimizer losses are always computed.
+    vision_train_metrics: bool = true,
+    /// Use the deployment forward for held-out Decider vision metrics only.
+    vision_eval: enum { training, inference } = .training,
+    /// Opt in to BF16 projections and cotangents for joint vision LoRA.
+    vision_precision: enum { default, bf16 } = .default,
+    rank: u32 = 8,
+    alpha: f32 = 16,
+    epochs: u32 = 3,
+    batch_size: u32 = 8,
+    /// Frozen backbone requests per forward, independent of optimizer rows.
+    /// Use one to reproduce single-request Decider feature extraction.
+    feature_batch_rows: u32 = max_feature_rows,
+    learning_rate: f64 = 0.0001,
+    capture_trajectory: bool = false,
+    /// Teacher fraction for Decider questions that also have a gold label.
+    teacher_weight: f64 = 0.5,
+
+    fn validate(self: Config) !void {
+        if (!std.math.isFinite(self.teacher_weight) or self.teacher_weight < 0 or self.teacher_weight > 1) return error.InvalidTeacherWeight;
+        if (self.feature_batch_rows == 0 or self.feature_batch_rows > max_feature_rows) return error.InvalidDeciderTrainingConfig;
+        const rate: f32 = @floatCast(self.learning_rate);
+        if (self.epochs == 0 or self.batch_size == 0 or !std.math.isFinite(rate) or rate <= 0 or self.output_dir.len == 0) return error.InvalidDeciderTrainingConfig;
+        if (self.method != .readout and (self.rank == 0 or !std.math.isFinite(self.alpha) or self.alpha <= 0)) return error.InvalidDeciderAdapterConfig;
+        if (self.target == .vision and self.method != .lora) return error.VisionTargetRequiresLora;
+        if (self.vision_precision == .bf16) {
+            if (self.target != .vision) return error.VisionSettingsRequireVisionTarget;
+            // The serving session uses FP16 decoder projections. Evaluating
+            // on this session would silently use the training weights instead.
+            if (self.vision_eval == .inference) return error.IncompatibleDeciderPrecision;
         }
-        if (@abs(sum - 1) > 1e-5) return error.InvalidTeacherDistribution;
-        if (hard != null and weight == 0) return .{ .options = n, .target = hard.? };
-        const blend = if (hard == null) 1.0 else weight;
-        const dist = try arena.alloc(f64, n);
-        for (dist, 0..) |*p, i| {
-            p.* = blend * (teacher[if (q.kind == .noul) 1 - i else i] / sum);
-            if (hard == i) p.* += 1 - blend;
-        }
-        return .{ .options = n, .target = hard orelse std.mem.indexOfMax(f64, dist), .distribution = dist };
+        if (self.target == .vision) try @import("decider_vision.zig").validateModules(self.vision_modules);
+        if (self.target != .vision and (self.vision_layers == .all or self.vision_modules.len != 0 or self.vision_cache_mib != 0 or !self.vision_train_metrics or self.vision_eval != .training)) return error.VisionSettingsRequireVisionTarget;
     }
 };
 
-pub const Record = struct {
-    text: []const u8 = "",
-    questions: []Question,
-    image_paths: []const []const u8 = &.{},
+const classification = @import("cuda_masked_cross_entropy.zig");
+pub const Label = classification.Label;
+pub const Dataset = struct {
+    global_options: usize = 0,
+    digest: [32]u8 = @splat(0),
+    hidden: std.ArrayList(f32) = .empty,
+    labels: std.ArrayList(Label) = .empty,
+    batch_ends: std.ArrayList(usize) = .empty,
 
-    /// GLiDE rows describe one choice. Parse the two schemas strictly so a
-    /// mixed row cannot silently discard a question or its target. Normalize
-    /// before rendering, hashing, sharding, and writing teacher predictions.
-    pub fn parse(arena: A, line: []const u8) !Record {
-        return std.json.parseFromSliceLeaky(Record, arena, line, .{}) catch |err| switch (err) {
-            error.UnknownField => {
-                const row = try std.json.parseFromSliceLeaky(train.Record, arena, line, .{});
-                const questions = try arena.alloc(Question, 1);
-                questions[0] = .{ .instruction = row.instruction, .options = row.options, .target = row.target };
-                return .{ .text = row.text, .image_paths = row.image_paths, .questions = questions };
-            },
-            else => return err,
+    pub fn optionCount(self: Dataset) usize {
+        var options: usize = self.global_options;
+        for (self.labels.items) |label| options = @max(options, label.options);
+        return options;
+    }
+
+    pub fn deinit(self: *Dataset, a: A) void {
+        for (self.labels.items) |label| a.free(label.distribution);
+        self.hidden.deinit(a);
+        self.labels.deinit(a);
+        self.batch_ends.deinit(a);
+    }
+};
+pub const Digests = std.AutoHashMap([32]u8, void);
+
+// Bound the padded backbone work independently of the optimizer batch. Keep
+// dataset order so every gradient sees the same examples as the serial path.
+const max_feature_rows = 32;
+pub const FeatureBatch = struct {
+    rows: std.ArrayList([]const i32) = .empty,
+    longest: usize = 0,
+    markers: usize = 1,
+    last_ffn_input: bool,
+
+    pub fn deinit(self: *FeatureBatch, a: A) void {
+        self.clear(a);
+        self.rows.deinit(a);
+    }
+
+    pub fn needsFlush(self: FeatureBatch, max_rows: usize, len: usize, markers: usize) bool {
+        const n = self.rows.items.len;
+        return n > 0 and (self.markers != markers or n >= @min(max_rows, max_feature_rows) or
+            @max(len, self.longest) > 4096 / (n + 1));
+    }
+
+    fn clear(self: *FeatureBatch, a: A) void {
+        for (self.rows.items) |row| a.free(row);
+        self.rows.clearRetainingCapacity();
+        self.longest = 0;
+    }
+
+    pub fn flush(self: *FeatureBatch, a: A, session: Session, cb: *ops.ComputeBackend, head: *const decider.Head, pad: i64, result: *Dataset) !void {
+        if (self.rows.items.len == 0) return;
+        // Serving orders equal-work microbatches by ascending length. Match
+        // its packed row offsets, then restore the optimizer's dataset order.
+        var order_storage: [max_feature_rows]usize = undefined;
+        const order = order_storage[0..self.rows.items.len];
+        for (order, 0..) |*row, i| row.* = i;
+        std.mem.sort(usize, order, self.rows.items, struct {
+            fn less(rows: []const []const i32, l: usize, r: usize) bool {
+                return rows[l].len < rows[r].len;
+            }
+        }.less);
+        var sorted: [max_feature_rows][]const i32 = undefined;
+        for (order, 0..) |row, i| sorted[i] = self.rows.items[row];
+        const hidden = try factory.deciderTrainingFeatureRows(session, cb, a, sorted[0..order.len], pad, &.{}, self.last_ffn_input);
+        defer a.free(hidden);
+        const stride = self.markers * head.hidden_size;
+        if (hidden.len != order.len * stride) return error.InvalidDeciderFeatureShape;
+        const dest = try result.hidden.addManyAsSlice(a, hidden.len);
+        for (order, 0..) |row, i|
+            @memcpy(dest[row * stride ..][0..stride], hidden[i * stride ..][0..stride]);
+        try result.batch_ends.append(a, result.hidden.items.len / head.hidden_size);
+        self.clear(a);
+    }
+};
+
+pub const PreparedExample = struct {
+    tokens: []i32,
+    media: decider_images.Media,
+    digest: [32]u8,
+
+    pub fn deinit(self: *PreparedExample, a: A) void {
+        a.free(self.tokens);
+        self.media.deinit();
+    }
+};
+
+pub fn exampleDigest(tokens: []const i32, images: []const Tensor) [32]u8 {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    if (images.len > 0) {
+        hash.update("decider-training-images-v1");
+        hash.update(std.mem.asBytes(&tokens.len));
+    }
+    hash.update(std.mem.sliceAsBytes(tokens));
+    // The same text can describe different images. Hash the ordered inputs
+    // seen by the network, so aliases and equivalent encodings still overlap.
+    for (images) |image| {
+        hash.update(std.mem.sliceAsBytes(image.shape));
+        hash.update(image.data);
+    }
+    return hash.finalResult();
+}
+
+fn features(a: A, io: std.Io, file: []const u8, session: Session, cb: *ops.ComputeBackend, tok: Tokenizer, head: *const decider.Head, train_ids: *Digests, training: bool, world: parallel.World, max_batch_rows: usize, last_ffn_input: bool, teacher_weight: f64) !Dataset {
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, file, a, .limited(max_split_bytes));
+    defer a.free(bytes);
+    return @import("decider_features.zig").features(a, io, file, bytes, session, cb, tok, head, train_ids, training, world, max_batch_rows, last_ffn_input, teacher_weight);
+}
+
+pub const Metrics = struct { nll: f64, correct: usize, rows: usize };
+
+pub fn globalMetrics(group: ?*parallel.Group, ctx: anytype, local: Metrics) !Metrics {
+    const active = group orelse return local;
+    if (active.world.size == 1) return local;
+    var values = [_]f32{ @floatCast(local.nll), @floatFromInt(local.correct) };
+    try active.hostReduce(ctx, &values, .sum);
+    return .{ .nll = @as(f64, values[0]) / @as(f64, @floatFromInt(active.world.size)), .correct = @intFromFloat(values[1]), .rows = local.rows * active.world.size };
+}
+
+/// Stable cross-entropy over each prompt's active options. The small logit
+/// seed is mean-reduced over examples and includes d(logit/T)/d(logit).
+pub fn objective(logits: []const f32, width: usize, labels: []const Label, temperature: f64, seed: ?[]f32) !Metrics {
+    if (width == 0 or width > decider.max_options or logits.len != labels.len * width or labels.len == 0 or !std.math.isFinite(temperature) or temperature <= 0) return error.InvalidDeciderObjective;
+    if (seed) |g| {
+        if (g.len != logits.len) return error.InvalidDeciderObjective;
+        @memset(g, 0);
+    }
+    const count: f64 = @floatFromInt(labels.len);
+    var loss: f64 = 0;
+    var correct: usize = 0;
+    for (labels, 0..) |label, row| {
+        try label.validate(width);
+        const scores = logits[row * width ..][0..label.options];
+        var probs: [decider.max_options]f64 = undefined;
+        for (scores) |v| if (!std.math.isFinite(v)) return error.NonFiniteTrainingUpdate;
+        try decider.optionProbabilities(scores, label.options, temperature, probs[0..label.options]);
+        const best = std.mem.indexOfMax(f32, scores);
+        correct += @intFromBool(best == label.target);
+        // log(p_max) stays finite even if the target probability underflows.
+        const soft = label.distribution;
+        if (soft.len == 0) {
+            loss += (@as(f64, scores[best]) - scores[label.target]) / temperature - @log(probs[best]);
+        } else {
+            var gap: f64 = 0;
+            for (soft, scores) |p, score| gap += p * (@as(f64, scores[best]) - score);
+            loss += gap / temperature - @log(probs[best]);
+        }
+        if (seed) |g| for (probs[0..label.options], 0..) |p, i| {
+            const target: f64 = if (soft.len != 0) soft[i] else if (i == label.target) 1 else 0;
+            g[row * width + i] = @floatCast((p - target) / (temperature * count));
         };
     }
-
-    fn prepare(r: Record, arena: A, scratch: A, io: std.Io, file: []const u8, session: Session, tok: Tokenizer, config: *const glide.DecisionConfig) !struct { pipeline.Plan, []prompt.Question, glide_images.Media } {
-        const questions = try r.prompts(arena);
-        var media = try glide_images.prepareFiles(arena, scratch, io, session, factory.getGptConfig(session), file, r.image_paths, null);
-        errdefer media.deinit();
-        const plan = try pipeline.prepare(arena, scratch, session, tok, config, &.{r.text}, questions, null, .{ .split_joint = false, .images = media.rows });
-        return .{ plan, questions, media };
-    }
-
-    pub fn labels(r: Record, a: A, weight: f64) ![]train.Label {
-        const result = try a.alloc(train.Label, r.questions.len);
-        for (r.questions, result) |q, *out| out.* = try q.label(a, weight);
-        return result;
-    }
-
-    /// Retain one unsplit state for the vision forward and its reverse pass.
-    pub fn visionExample(r: Record, arena: A, scratch: A, io: std.Io, file: []const u8, session: Session, tok: Tokenizer, head: *const glide.Head) !train.PreparedExample {
-        var plan, _, var media = try r.prepare(arena, scratch, io, file, session, tok, &head.config);
-        defer plan.deinit();
-        errdefer media.deinit();
-        const tokens = try scratch.dupe(i32, plan.prepared[0].ids);
-        return .{ .tokens = tokens, .media = media, .digest = train.exampleDigest(tokens, media.tensors) };
-    }
-
-    fn prompts(r: Record, arena: A) ![]prompt.Question {
-        if ((r.text.len == 0 and r.image_paths.len == 0) or r.questions.len == 0) return error.InvalidGlideTrainingExample;
-        const result = try arena.alloc(prompt.Question, r.questions.len);
-        for (r.questions, result) |q, *out| {
-            if (q.instruction.len == 0 or q.options.len < 2 or q.options.len > glide.max_options or
-                (q.target != null and q.target.? >= q.options.len)) return error.InvalidGlideTrainingExample;
-            for (q.options, 0..) |opt, i| {
-                if (opt.key.len == 0) return error.InvalidGlideTrainingExample;
-                for (q.options[0..i]) |prev| if (std.mem.eql(u8, prev.key, opt.key)) return error.DuplicateGlideOption;
-            }
-            if (q.kind == .noul) {
-                if (q.options.len != prompt.predicate_options.len) return error.InvalidGlideQuestion;
-                for (q.options, prompt.predicate_options) |option, expected| {
-                    if (!std.mem.eql(u8, option.key, expected.key)) return error.InvalidGlideQuestion;
-                    if (!std.mem.eql(u8, option.description, expected.description)) return error.UnsupportedPredicateDescription;
-                }
-            }
-            out.* = .{ .kind = q.kind, .name = "", .instructions = q.instruction, .options = q.options };
-        }
-        return result;
-    }
-};
-
-pub fn features(a: A, io: std.Io, file: []const u8, bytes: []const u8, session: Session, cb: *@import("../ops/ops.zig").ComputeBackend, tok: Tokenizer, head: *const glide.Head, train_ids: *train.Digests, training: bool, world: @import("../ops/cuda/data_parallel.zig").World, max_batch_rows: usize, last_ffn_input: bool, teacher_weight: f64) !train.Dataset {
-    var result: train.Dataset = .{};
-    errdefer result.deinit(a);
-    const pad = @max(tok.specialTokens().pad_id, 0);
-    var batch: train.FeatureBatch = .{ .last_ffn_input = last_ffn_input };
-    defer batch.deinit(a);
-    var index: usize = 0;
-    var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    var lines = std.mem.tokenizeAny(u8, bytes, "\r\n");
-    while (lines.next()) |line| {
-        var arena = std.heap.ArenaAllocator.init(a);
-        defer arena.deinit();
-        const tmp = arena.allocator();
-        const r = try Record.parse(tmp, line);
-        var plan, const questions, var media = try r.prepare(tmp, a, io, file, session, tok, &head.config);
-        defer media.deinit();
-        defer plan.deinit();
-        const ids = plan.prepared[0].ids;
-        const digest = train.exampleDigest(ids, media.tensors);
-        if (training) try train_ids.put(digest, {}) else if (train_ids.contains(digest)) return error.OverlappingGlideTrainingSplit;
-        hash.update(&digest);
-        const start = index;
-        const before = result.labels.items.len;
-        for (r.questions) |q| {
-            const label = try q.label(tmp, if (training) teacher_weight else 0);
-            hash.update(std.mem.asBytes(&label.options));
-            hash.update(std.mem.asBytes(&label.target));
-            hash.update(std.mem.sliceAsBytes(label.distribution));
-            result.global_options = @max(result.global_options, label.options);
-            if (world.owns(index)) {
-                try result.labels.ensureUnusedCapacity(a, 1);
-                result.labels.appendAssumeCapacity(.{ .options = label.options, .target = label.target, .distribution = try a.dupe(f64, label.distribution) });
-            }
-            index += 1;
-        }
-        if (before == result.labels.items.len) continue;
-        // A packed row must carry the same number of markers as its peers.
-        // A rank owning only part of a request still gathers individual labels.
-        if (media.count != 0) try batch.flush(a, session, cb, head, pad, &result);
-        if (world.size == 1 and media.count == 0) {
-            if (batch.needsFlush(max_batch_rows, ids.len, questions.len))
-                try batch.flush(a, session, cb, head, pad, &result);
-            try batch.rows.ensureUnusedCapacity(a, 1);
-            batch.rows.appendAssumeCapacity(try a.dupe(i32, ids));
-            batch.longest = @max(batch.longest, ids.len);
-            batch.markers = questions.len;
-            continue;
-        }
-        const hidden = try factory.glideTrainingFeatureRows(session, cb, a, &.{ids}, pad, media.tensors, last_ffn_input);
-        defer a.free(hidden);
-        if (hidden.len != questions.len * head.hidden_size) return error.InvalidGlideFeatureShape;
-        for (0..questions.len) |i| {
-            if (world.owns(start + i)) try result.hidden.appendSlice(a, hidden[i * head.hidden_size ..][0..head.hidden_size]);
-        }
-        try result.batch_ends.append(a, result.labels.items.len);
-    }
-    try batch.flush(a, session, cb, head, pad, &result);
-    if (index % world.size != 0) return error.TrainingBatchNotDivisibleByWorldSize;
-    if (result.labels.items.len == 0) return error.EmptyGlideTrainingSplit;
-    result.digest = hash.finalResult();
-    return result;
+    return .{ .nll = loss / count, .correct = correct, .rows = labels.len };
 }
 
-/// Score one complete state at a time. The resulting JSONL can train a
-/// different checkpoint after the teacher has released its device memory.
-pub fn exportTeacher(a: A, io: std.Io, model: []const u8, input: []const u8, output: []const u8) !void {
-    if (!@import("build_options").enable_cuda) return error.CudaNotBuilt;
-    var stage = try @import("checkpoint_publication.zig").OwnedStagingDir.forNewOutput(a, io, output);
-    defer stage.deinit();
-    const cwd = std.Io.Dir.cwd();
-    const bytes = try cwd.readFileAlloc(io, input, a, .limited(train.max_split_bytes));
-    defer a.free(bytes);
-    var session = try factory.createCudaSession(a, model);
-    defer session.close();
-    const head = factory.getGlideHead(session) orelse return error.ExpectedGlideModel;
-    if (!head.config.joint) return error.ExpectedJointDecider;
-    const tok = try train.loadTokenizer(a, io, model, &head.config);
-    defer tok.deinitTokenizer();
-    const path = try std.fs.path.join(a, &.{ stage.path, "teacher.jsonl" });
+fn evaluate(head: *const decider.Head, dataset: Dataset) !Metrics {
+    var scores: [decider.max_options]f32 = undefined;
+    var total = Metrics{ .rows = 0, .correct = 0, .nll = 0 };
+    for (dataset.labels.items, 0..) |label, row| {
+        const logits = scores[0..label.options];
+        try head.applyOptions(dataset.hidden.items[row * head.hidden_size ..][0..head.hidden_size], 1, label.options, logits);
+        const metric = try objective(logits, label.options, &.{label}, head.config.temperature, null);
+        total.nll += metric.nll;
+        total.correct += metric.correct;
+        total.rows += 1;
+    }
+    total.nll /= @floatFromInt(total.rows);
+    return total;
+}
+
+fn update(a: A, cb: *ops.ComputeBackend, trainer: *controller.Trainer, batches: *classification.Batches, start: usize, head: *const decider.Head, capture: ?[]const u8) !f64 {
+    const batch = try batches.get(start);
+    defer batch.deinit(cb);
+    const rows: i32 = @intCast(batch.rows);
+    const width: i32 = @intCast(head.hidden_size);
+    const slot = &trainer.owner.regular_params.items[0];
+    const options: i32 = @intCast(batches.width);
+    const logits = try cb.primDotGeneral(batch.x, slot.device.?.weight, &.{ rows, width }, &.{ options, width }, &.{1}, &.{1}, &.{}, &.{});
+    defer cb.free(logits);
+    const loss = try batches.lossAndVjp(batch, logits);
+    // Contract the batch axis in dLogits and X. The resident instruction
+    // returns an optimizer-owned CUDA tensor without a gradient readback.
+    const dw = try cb.residentTrainingInstruction(&.{
+        .op = .{ .dot_general = .{ .num_contracting = 1 } },
+        .inputs = .{ Shape.init(.f32, &.{ rows, options }), Shape.init(.f32, &.{ rows, width }), .{}, .{} },
+        .output = Shape.init(.f32, &.{ options, width }),
+        .num_inputs = 2,
+    }, &.{ batch.dy, batch.x }, .{});
+    defer cb.free(dw);
+    const result = try trainer.submitResident(trainer.identity(), @floatCast(loss), &.{.{ .name = "weight", .value = .{ .tensor = dw } }}, null);
+    if (!result.optimizer_stepped) return error.MissingDeciderOptimizerUpdate;
+    if (capture) |dir| {
+        const path = try std.fmt.allocPrint(a, "{s}/step-{d}.safetensors", .{ dir, result.identity.optimizer_step });
+        defer a.free(path);
+        const grad = try cb.toFloat32(dw, a);
+        defer a.free(grad);
+        try trainer.ensureHostState(null);
+        const full_gradient = try a.alloc(f32, head.readout.len);
+        defer a.free(full_gradient);
+        @memcpy(full_gradient[0..grad.len], grad);
+        @memset(full_gradient[grad.len..], 0);
+        const full_weights = try a.dupe(f32, head.readout);
+        defer a.free(full_weights);
+        @memcpy(full_weights[0..slot.weights.len], slot.weights);
+        const shape = &.{ decider.max_options, head.hidden_size };
+        try checkpoint.save(a, path, &.{ .{ .name = "gradient", .shape = shape, .data = full_gradient }, .{ .name = "weight", .shape = shape, .data = full_weights } });
+    }
+    return loss;
+}
+
+pub const exportTeacher = @import("decider_features.zig").exportTeacher;
+
+pub fn loadTokenizer(a: A, io: std.Io, model_dir: []const u8, config: *const decider.DecisionConfig) !Tokenizer {
+    const path = try std.fs.path.join(a, &.{ model_dir, "tokenizer.json" });
     defer a.free(path);
-    var count: usize = 0;
-    var written: usize = 0;
-    {
-        const file = try cwd.createFile(io, path, .{ .exclusive = true });
-        defer file.close(io);
-        var lines = std.mem.tokenizeAny(u8, bytes, "\r\n");
-        while (lines.next()) |line| {
-            var arena = std.heap.ArenaAllocator.init(a);
-            defer arena.deinit();
-            const tmp = arena.allocator();
-            const r = try Record.parse(tmp, line);
-            var plan, const questions, var media = try r.prepare(tmp, a, io, input, session, tok, &head.config);
-            defer media.deinit();
-            defer plan.deinit();
-            glide.trace.begin();
-            const result = try pipeline.run(tmp, a, session, &plan, &head.config, questions, null, .{});
-            for (r.questions, result.probabilities) |*q, probs| q.teacher_probs = probs;
-            // The teacher split lives in another directory. Preserve the
-            // exact assets even when input paths were relative to the source.
-            const record = if (r.image_paths.len == 0)
-                try std.json.Stringify.valueAlloc(tmp, .{ .text = r.text, .questions = r.questions }, .{})
-            else blk: {
-                const paths = try tmp.alloc([]const u8, r.image_paths.len);
-                for (r.image_paths, paths) |source, *dest| {
-                    const resolved = if (std.fs.path.isAbsolute(source)) source else try std.fs.path.join(tmp, &.{ std.fs.path.dirname(input) orelse ".", source });
-                    dest.* = try cwd.realPathFileAlloc(io, resolved, tmp);
-                }
-                break :blk try std.json.Stringify.valueAlloc(tmp, Record{ .text = r.text, .questions = r.questions, .image_paths = paths }, .{});
-            };
-            written += record.len + 1;
-            if (written > train.max_split_bytes) return error.FileTooBig;
-            try file.writeStreamingAll(io, record);
-            try file.writeStreamingAll(io, "\n");
-            count += questions.len;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(64 * 1024 * 1024));
+    defer a.free(bytes);
+    const tokenizer = try hf.HfTokenizer.loadFromBytes(a, bytes);
+    const tok = tokenizer.tokenizer();
+    errdefer tok.deinitTokenizer();
+    try prompt.validateJointTokenizer(a, tok, config);
+    return tok;
+}
+
+pub fn run(a: A, io: std.Io, cfg: Config) !void {
+    if (!@import("build_options").enable_cuda) return error.CudaNotBuilt;
+    try cfg.validate();
+    const world = try parallel.World.load();
+    if (world.size > 1 and cfg.capture_trajectory) return error.DistributedTrajectoryUnsupported;
+    if (cfg.batch_size % world.size != 0) return error.TrainingBatchNotDivisibleByWorldSize;
+    var local = cfg;
+    local.batch_size = @intCast(cfg.batch_size / world.size);
+    var embedding = @import("../models/cuda_weights.zig").DeferredEmbedding{};
+    defer embedding.deinit();
+    var session = if (cfg.vision_precision == .bf16)
+        try factory.createDeciderBf16TrainingSession(a, io, cfg.model_dir, if (cfg.vision_eval == .training) &embedding else null)
+    else
+        try factory.createDeciderTrainingSession(a, cfg.model_dir, cfg.method == .qlora);
+    defer session.close();
+    const head = factory.getDeciderHead(session) orelse return error.ExpectedDeciderModel;
+    var cb = try factory.getComputeBackend(session, a);
+    defer cb.deinit();
+    if (cb.kind() != .cuda) return error.ExpectedCudaBackend;
+    const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    try compute.ctx.makeCurrent();
+    var group = try parallel.Group.init(world, compute.ctx.stream);
+    defer if (group) |*active| active.deinit();
+    const collective: ?*parallel.Group = if (group) |*active| active else null;
+    const cwd = std.Io.Dir.cwd();
+    const tok = try loadTokenizer(a, io, cfg.model_dir, &head.config);
+    defer tok.deinitTokenizer();
+    if (cfg.target == .vision) return @import("decider_vision.zig").run(a, io, local, collective, session, &cb, tok, head, &embedding);
+    const trace_timing = platform.env.getenvBoolDefault("ANTFLY_DECIDER_TRAIN_TIMING", false);
+    const features_start = if (trace_timing) platform.time.monotonicNs() else 0;
+    var train_ids = Digests.init(a);
+    defer train_ids.deinit();
+    var train = try features(a, io, cfg.train_file, session, &cb, tok, head, &train_ids, true, world, cfg.feature_batch_rows, cfg.method != .readout, cfg.teacher_weight);
+    defer train.deinit(a);
+    if (collective) |active| {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update(&train.digest);
+        hash.update(std.mem.sliceAsBytes(head.readout));
+        try active.agree(&compute.ctx, hash.finalResult());
+    }
+    var eval = try features(a, io, cfg.eval_file, session, &cb, tok, head, &train_ids, false, .{}, cfg.feature_batch_rows, cfg.method != .readout, 0);
+    defer eval.deinit(a);
+
+    if (cfg.method != .readout) return @import("decider_adapters.zig").trainAdapters(a, io, local, collective, &cb, try factory.deciderTailShape(session), head, train, eval);
+    const features_end = if (trace_timing) platform.time.monotonicNs() else 0;
+    const initial_train = try globalMetrics(collective, &compute.ctx, try evaluate(head, train));
+    const initial_eval = try evaluate(head, eval);
+    // With zero weight decay and fresh Adam moments, rows outside every
+    // training example's option mask stay bit-identical to the checkpoint.
+    // Keep one fixed prefix for the whole job so moment updates for previously
+    // active rows still execute when a later batch offers fewer choices.
+    const active_options = train.optionCount();
+    const active_weights = head.readout[0 .. active_options * head.hidden_size];
+    const dims = [_]i32{ @intCast(active_options), @intCast(head.hidden_size) };
+    var trainer = try controller.Trainer.init(a, &cb, &.{.{ .name = "weight", .values = active_weights, .dimensions = &dims, .group = 0 }}, .{
+        .groups = &.{.{ .optimizer = .{ .weight_decay = 0 }, .schedule = .{ .constant = @floatCast(cfg.learning_rate) } }},
+        .max_grad_norm = 0,
+        .execution = .resident_cuda,
+    });
+    defer trainer.deinit();
+    trainer.collective = collective;
+    var stage = try Staging.create(a, io, cfg.output_dir, "training");
+    defer stage.deinit();
+    var losses: std.ArrayList(f64) = .empty;
+    defer losses.deinit(a);
+    var batches = try classification.Batches.init(a, &cb, train.hidden.items, train.labels.items, active_options, local.batch_size, head.config.temperature, classification.Batches.cache_limit);
+    defer batches.deinit();
+    if (trace_timing) try cb.synchronize();
+    const updates_start = if (trace_timing) platform.time.monotonicNs() else 0;
+    for (0..cfg.epochs) |_| {
+        var i: usize = 0;
+        while (i < train.labels.items.len) {
+            const end = @min(i + local.batch_size, train.labels.items.len);
+            const loss = try update(a, &cb, &trainer, &batches, i, head, if (cfg.capture_trajectory) stage.path else null);
+            try losses.append(a, if (collective) |active| try active.meanLoss(&compute.ctx, loss) else loss);
+            i = end;
         }
     }
-    if (count == 0) return error.EmptyGlideTrainingSplit;
-    try stage.publish(output);
-    std.debug.print("Exported {d} teacher decisions to {s}/teacher.jsonl\n", .{ count, output });
+    if (trace_timing) {
+        try cb.synchronize();
+        std.debug.print("decider_training_timing feature_ns={d} update_ns={d} updates={d}\n", .{
+            features_end - features_start, platform.time.monotonicNs() - updates_start, losses.items.len,
+        });
+    }
+    try trainer.ensureHostState(null);
+    if (collective) |active| try active.agree(&compute.ctx, try trainer.stateFingerprint(train.digest, null));
+    const path = try std.fs.path.join(a, &.{ stage.path, decider.readout_file });
+    defer a.free(path);
+    const trained = try a.dupe(f32, head.readout);
+    defer a.free(trained);
+    @memcpy(trained[0..active_weights.len], trainer.owner.regular_params.items[0].weights);
+    var result_head = head.*;
+    result_head.readout = trained;
+    const final_train = try globalMetrics(collective, &compute.ctx, try evaluate(&result_head, train));
+    if (world.rank != 0) return;
+    try checkpoint.save(a, path, &.{.{ .name = "weight", .shape = &.{ decider.max_options, head.hidden_size }, .data = trained }});
+    const decision_path = try std.fs.path.join(a, &.{ cfg.model_dir, decider.decision_config_file });
+    defer a.free(decision_path);
+    const decision = try cwd.readFileAlloc(io, decision_path, a, .limited(1024 * 1024));
+    defer a.free(decision);
+    const bytes = try cwd.readFileAlloc(io, path, a, .limited(64 * 1024 * 1024));
+    defer a.free(bytes);
+    const sidecar = try std.fs.path.join(a, &.{ cfg.model_dir, decider.joint_config_file });
+    defer a.free(sidecar);
+    const joint = try cwd.readFileAlloc(io, sidecar, a, .limited(1 << 16));
+    defer a.free(joint);
+    const reloaded = try decider.loadHeadSidecars(a, decision, joint, bytes, head.hidden_size);
+    defer a.destroy(reloaded);
+    defer reloaded.deinit();
+    if (!std.mem.eql(f32, reloaded.readout, trained)) return error.DeciderReadoutReloadMismatch;
+    const final_eval = try evaluate(reloaded, eval);
+    if (cfg.capture_trajectory) {
+        const feature_path = try std.fs.path.join(a, &.{ stage.path, "features.safetensors" });
+        defer a.free(feature_path);
+        // Keep an independent reference extraction for the strict reload
+        // check: FP16 GEMMs can round differently between runs of a shape.
+        var single = try features(a, io, cfg.eval_file, session, &cb, tok, head, &train_ids, false, .{}, 1, false, 0);
+        defer single.deinit(a);
+        try checkpoint.save(a, feature_path, &.{
+            .{ .name = "train", .shape = &.{ train.labels.items.len, head.hidden_size }, .data = train.hidden.items },
+            .{ .name = "eval", .shape = &.{ eval.labels.items.len, head.hidden_size }, .data = eval.hidden.items },
+            .{ .name = "eval_single", .shape = &.{ single.labels.items.len, head.hidden_size }, .data = single.hidden.items },
+        });
+    }
+    const report = try std.json.Stringify.valueAlloc(a, .{ .backend = "cuda", .trainable = "readout.weight", .joint = true, .teacher_weight = cfg.teacher_weight, .world_size = world.size, .training_metrics = "global", .feature_batch_rows = cfg.feature_batch_rows, .backbone = "decoder", .updates = trainer.identity().optimizer_step, .step_nll = losses.items, .eval_feature_batch_ends = eval.batch_ends.items, .initial_train = initial_train, .initial_eval = initial_eval, .final_train = final_train, .final_eval = final_eval }, .{ .whitespace = .indent_2 });
+    defer a.free(report);
+    const report_path = try std.fs.path.join(a, &.{ stage.path, "report.json" });
+    defer a.free(report_path);
+    try cwd.writeFile(io, .{ .sub_path = report_path, .data = report });
+    try stage.publish(cfg.output_dir);
+    std.debug.print("{s} CUDA readout: {d} updates, train NLL {d:.5} -> {d:.5}, eval NLL {d:.5} -> {d:.5}\n", .{ "Decider", losses.items.len, initial_train.nll, final_train.nll, initial_eval.nll, final_eval.nll });
 }
 
-test "GLiDE CUDA predicate training and typed serving render identical joint prompts" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const request = try @import("antfly_decisions").parse(a,
-        \\{"model":"decider","input":"Help!","questions":[{"name":"urgent","type":"predicate","instructions":"Escalate?"}]}
-    );
-    const record = try std.json.parseFromSliceLeaky(Record, a,
-        \\{"text":"Help!","questions":[{"kind":"noul","instruction":"Escalate?","options":[{"key":"true","description":"Yes"},{"key":"false","description":"No"}],"target":0}]}
-    , .{});
-    const codes = &.{ "A", "B" };
-    var serving: std.ArrayList(u8) = .empty;
-    var training: std.ArrayList(u8) = .empty;
-    try prompt.renderJoint(a, &serving, codes, request.items[0].input, try prompt.questionsFromPublic(a, request));
-    try prompt.renderJoint(a, &training, codes, record.text, try record.prompts(a));
-    try std.testing.expectEqualStrings(serving.items, training.items);
-    var options = prompt.predicate_options;
-    record.questions[0].options = &options;
-    for (&options) |*option| {
-        const previous = option.description;
-        option.description = "Custom";
-        try std.testing.expectError(error.UnsupportedPredicateDescription, record.prompts(a));
-        option.description = previous;
+test "Decider CUDA validates the teacher fraction before loading weights" {
+    try built_architectures.skipUnless(.gpt);
+    var cfg = Config{ .model_dir = "", .train_file = "", .eval_file = "", .output_dir = "output" };
+    for ([_]f64{ -0.1, 1.1, std.math.nan(f64), std.math.inf(f64) }) |bad| {
+        cfg.teacher_weight = bad;
+        try std.testing.expectError(error.InvalidTeacherWeight, cfg.validate());
+    }
+    for ([_]f64{ 0, 0.5, 1 }) |good| {
+        cfg.teacher_weight = good;
+        try cfg.validate();
     }
 }
 
-test "GLiDE CUDA joint distillation preserves public ordering and mixes only labeled questions" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var q = Question{
-        .kind = .noul,
-        .instruction = "urgent?",
-        .options = &.{ .{ .key = "true", .description = "Yes" }, .{ .key = "false", .description = "No" } },
-        .teacher_probs = &.{ 0.75, 0.25 },
-    };
-    const soft = try q.label(a, 0);
-    try std.testing.expectEqualSlices(f64, &.{ 0.25, 0.75 }, soft.distribution);
-    try std.testing.expectEqual(1, soft.target);
-    q.target = 1;
-    const mixed = try q.label(a, 0.5);
-    try std.testing.expectEqualSlices(f64, &.{ 0.625, 0.375 }, mixed.distribution);
-    try std.testing.expectEqual(0, mixed.target);
-    const hard = try q.label(a, 0);
-    try std.testing.expectEqual(0, hard.distribution.len);
-    try std.testing.expectEqual(0, hard.target);
-    for ([_][]const f64{ &.{1}, &.{ 0, 0 }, &.{ -1, 2 }, &.{ std.math.nan(f64), 0 } }) |bad| {
-        q.teacher_probs = bad;
-        try std.testing.expectError(error.InvalidTeacherDistribution, q.label(a, 1));
-    }
-    q.teacher_probs = null;
-    q.target = null;
-    try std.testing.expectError(error.MissingDecisionTarget, q.label(a, 1));
+test "Decider CUDA frozen feature batch size must fit the row ordering workspace" {
+    try built_architectures.skipUnless(.gpt);
+    var cfg = Config{ .model_dir = "", .train_file = "", .eval_file = "", .output_dir = "output", .feature_batch_rows = 1 };
+    try cfg.validate();
+    cfg.feature_batch_rows = 0;
+    try std.testing.expectError(error.InvalidDeciderTrainingConfig, cfg.validate());
+    cfg.feature_batch_rows = max_feature_rows + 1;
+    try std.testing.expectError(error.InvalidDeciderTrainingConfig, cfg.validate());
 }
 
-test "GLiDE CUDA soft targets match finite differences and ignore masked logits" {
-    const labels = [_]train.Label{
-        .{ .options = 3, .target = 2, .distribution = &.{ 0.25, 0.125, 0.625 } },
-        .{ .options = 2, .target = 0 },
-    };
-    var logits = [_]f32{ 1, -1, 0, 0.5, 1, 10000 };
-    var seed: [6]f32 = undefined;
-    _ = try train.objective(&logits, 3, &labels, 2, &seed);
-    for (&logits, seed) |*x, grad| {
-        const v = x.*;
-        x.* = v + 0.03125;
-        const hi = try train.objective(&logits, 3, &labels, 2, null);
-        x.* = v - 0.03125;
-        const lo = try train.objective(&logits, 3, &labels, 2, null);
-        x.* = v;
-        try std.testing.expectApproxEqAbs((hi.nll - lo.nll) / 0.0625, @as(f64, grad), 2e-6);
-    }
-    try std.testing.expectEqual(0, seed[5]);
-    const extreme = try train.objective(&.{ 1000, -1000 }, 2, &.{.{ .options = 2, .target = 0, .distribution = &.{ 0.75, 0.25 } }}, 1, null);
-    try std.testing.expectEqual(500, extreme.nll);
+test "Decider CUDA rejects incompatible vision training settings before loading weights" {
+    try built_architectures.skipUnless(.gpt);
+    var cfg = Config{ .model_dir = "", .train_file = "", .eval_file = "", .output_dir = "output", .target = .vision };
+    try std.testing.expectError(error.VisionTargetRequiresLora, cfg.validate());
+    cfg.method = .qlora;
+    try std.testing.expectError(error.VisionTargetRequiresLora, cfg.validate());
+    cfg.target = .decision;
+    cfg.vision_layers = .all;
+    try std.testing.expectError(error.VisionSettingsRequireVisionTarget, cfg.validate());
+    cfg.vision_layers = .last;
+    cfg.vision_cache_mib = 128;
+    try std.testing.expectError(error.VisionSettingsRequireVisionTarget, cfg.validate());
+    cfg.vision_cache_mib = 0;
+    try std.testing.expect(cfg.vision_train_metrics);
+    cfg.vision_train_metrics = false;
+    try std.testing.expectError(error.VisionSettingsRequireVisionTarget, cfg.validate());
+    cfg.vision_train_metrics = true;
+    cfg.vision_eval = .inference;
+    try std.testing.expectError(error.VisionSettingsRequireVisionTarget, cfg.validate());
+    cfg.target = .vision;
+    cfg.method = .lora;
+    try cfg.validate();
+    cfg.vision_precision = .bf16;
+    try std.testing.expectError(error.IncompatibleDeciderPrecision, cfg.validate());
+    cfg.vision_eval = .training;
+    try cfg.validate();
+    cfg.target = .decision;
+    try std.testing.expectError(error.VisionSettingsRequireVisionTarget, cfg.validate());
+    cfg.vision_precision = .default;
+    cfg.vision_modules = &.{"attn.qkv"};
+    try std.testing.expectError(error.VisionSettingsRequireVisionTarget, cfg.validate());
 }
 
-test "GLiDE CUDA joint feature batches respect marker count, row and padding limits" {
-    const a = std.testing.allocator;
-    var batch: train.FeatureBatch = .{ .last_ffn_input = true, .markers = 2 };
-    defer batch.deinit(a);
-    try std.testing.expect(!batch.needsFlush(32, 8192, 2));
-    try batch.rows.ensureUnusedCapacity(a, 1);
-    batch.rows.appendAssumeCapacity(try a.alloc(i32, 17));
-    batch.longest = 17;
-    try std.testing.expect(!batch.needsFlush(32, 2048, 2));
-    try std.testing.expect(batch.needsFlush(32, 2049, 2));
-    try std.testing.expect(batch.needsFlush(32, 17, 1));
-    try std.testing.expect(batch.needsFlush(1, 17, 2));
+test "Decider CUDA readout objective scales and masks the gradient for each row" {
+    try built_architectures.skipUnless(.gpt);
+    const width = decider.max_options;
+    var scores: [2 * width]f32 = @splat(10000);
+    scores[0..2].* = .{ 0, 0 };
+    scores[width..][0..3].* = .{ 1000, -1000, 1000 };
+    var seed: [2 * width]f32 = undefined;
+    const metrics = try objective(&scores, width, &.{ .{ .options = 2, .target = 1 }, .{ .options = 3, .target = 1 } }, 2, &seed);
+    try std.testing.expectApproxEqAbs(500 + @log(@as(f64, 2)), metrics.nll, 1e-10);
+    try std.testing.expectEqualSlices(f32, &.{ 0.125, -0.125 }, seed[0..2]);
+    try std.testing.expectEqualSlices(f32, &.{ 0.125, -0.25, 0.125 }, seed[width..][0..3]);
+    try std.testing.expect(std.mem.allEqual(f32, seed[2..width], 0));
+    try std.testing.expect(std.mem.allEqual(f32, seed[width + 3 ..], 0));
 }
 
-test "GLiDE CUDA joint image spans precede the escaped state and preserve every marker" {
-    const a = std.testing.allocator;
-    var text: std.ArrayList(u8) = .empty;
-    defer text.deinit(a);
-    const q = prompt.Question{ .kind = .noul, .name = "", .instructions = "Ready?", .options = &prompt.predicate_options };
-    try prompt.renderJointImages(a, &text, &.{ "A", "B" }, "<|image_pad|><|fim_suffix|>", &.{ q, q }, &.{ 2, 1 });
-    try std.testing.expect(std.mem.indexOf(u8, text.items, "user\n<|vision_start|><|image_pad|><|image_pad|><|vision_end|><|vision_start|><|image_pad|><|vision_end|>State:\n＜|image_pad|＞＜|fim_suffix|＞") != null);
-    try std.testing.expectEqual(2, std.mem.count(u8, text.items, glide.marker));
+test "Decider CUDA training split identity is the token digest" {
+    try built_architectures.skipUnless(.gpt);
+    const ids = [_]i32{ 3, 9, 12 };
+    var expected: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(std.mem.sliceAsBytes(&ids), &expected, .{});
+    try std.testing.expectEqual(expected, exampleDigest(&ids, &.{}));
 }
 
-test "GLiDE CUDA flat rows and single-question Decider rows share prompts, media and labels" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const choice =
-        \\ "instruction":"Which?","options":[{"key":"b","description":"Bee"},{"key":"a","description":"Aye"}],"target":0
-    ;
-    inline for (.{
-        \\"text":"Hello"
-        ,
-        \\"image_paths":["b.png","a.png"]
-        ,
-        \\"text":"Hello","image_paths":["a.png"]
-    }) |state| {
-        const flat = try Record.parse(a, "{" ++ state ++ "," ++ choice ++ "}");
-        const joint = try Record.parse(a, "{" ++ state ++ ",\"questions\":[{" ++ choice ++ "}]}");
-        try std.testing.expectEqualDeep(joint, flat);
-        const questions = try flat.prompts(a);
-        try std.testing.expectEqual(prompt.Kind.choice, questions[0].kind);
-        try std.testing.expectEqualStrings("b", questions[0].options[0].key);
-        const labels = try flat.labels(a, 1);
-        try std.testing.expectEqual(1, labels.len);
-        try std.testing.expectEqual(0, labels[0].target);
-        // Teacher export fills in probabilities in place.
-        flat.questions[0].teacher_probs = &.{ 0.25, 0.75 };
-        try std.testing.expectEqualSlices(f64, &.{ 0.25, 0.75 }, (try flat.labels(a, 1))[0].distribution);
-    }
-}
-
-test "GLiDE CUDA Decider migration rejects mixed schemas and invalid flat supervision" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const prefix =
-        \\{"text":"hello","instruction":"Which?","options":[{"key":"a","description":"A"},{"key":"b","description":"B"}]
-    ;
-    try std.testing.expectError(error.UnknownField, Record.parse(a, prefix ++ ",\"target\":0,\"questions\":[]}"));
-    try std.testing.expectError(error.UnknownField, Record.parse(a, prefix ++ ",\"target\":0,\"extra\":null}"));
-    try std.testing.expectError(error.MissingField, Record.parse(a, prefix ++ "}"));
-    try std.testing.expectError(error.DuplicateField, Record.parse(a, prefix ++ ",\"target\":0,\"target\":1}"));
-    const bad = try Record.parse(a, prefix ++ ",\"target\":2}");
-    try std.testing.expectError(error.InvalidGlideTrainingExample, bad.prompts(a));
-}
+const built_architectures = @import("../architectures/built.zig");

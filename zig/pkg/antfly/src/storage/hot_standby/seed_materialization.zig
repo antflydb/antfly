@@ -100,6 +100,9 @@ pub const MaterializedReceipt = struct {
     target_local_node_id: u64,
     target_replica_id: u64,
     topology_sha256: []const u8,
+    // A crash can leave a live tree ready to activate without materializing
+    // it again. Older receivers strictly decode this receipt on that path.
+    minimum_artifact_journal_reader: ?u32 = null,
     metadata_authority: ?MetadataAuthority = null,
     aggregate_sha256: []const u8,
     file_count: usize,
@@ -137,9 +140,7 @@ pub fn materialize(alloc: Allocator, request: MaterializeRequest) !MaterializeRe
     try fs_paths.createDirPathPortable(io, request.live_installing_root);
     errdefer std.Io.Dir.cwd().deleteTree(io, request.live_installing_root) catch {};
 
-    const topology_path = try std.fs.path.join(alloc, &.{ request.raw_generation_root, topology_name });
-    defer alloc.free(topology_path);
-    const topology_json = try readFileAlloc(io, alloc, topology_path, max_topology_bytes);
+    const topology_json = try readTopologyJson(alloc, io, request.raw_generation_root);
     defer alloc.free(topology_json);
     var parsed = std.json.parseFromSlice(Topology, alloc, topology_json, .{
         .allocate = .alloc_always,
@@ -347,6 +348,7 @@ pub fn materialize(alloc: Allocator, request: MaterializeRequest) !MaterializeRe
         .target_local_node_id = request.target_local_node_id,
         .target_replica_id = request.target_replica_id,
         .topology_sha256 = &topology_sha256,
+        .minimum_artifact_journal_reader = parsed.value.minimum_artifact_journal_reader,
         .metadata_authority = metadata_authority,
         .aggregate_sha256 = &aggregate_sha256,
         .file_count = files.len,
@@ -400,7 +402,31 @@ pub fn validatePublishedBeforeRuntime(
     }
 }
 
-pub fn loadPublishedEvidence(alloc: Allocator, live_root: []const u8, expected_generation: []const u8) !PublishedEvidence {
+fn readTopologyJson(alloc: Allocator, io: std.Io, raw_generation_root: []const u8) ![]u8 {
+    const topology_path = try std.fs.path.join(alloc, &.{ raw_generation_root, topology_name });
+    defer alloc.free(topology_path);
+    return readFileAlloc(io, alloc, topology_path, max_topology_bytes);
+}
+
+fn parseBoundTopology(
+    alloc: Allocator,
+    topology_json: []const u8,
+    receipt: MaterializedReceipt,
+    metadata_keys: ?[]const u8,
+) !std.json.Parsed(Topology) {
+    try expectSha256(topology_json, receipt.topology_sha256, error.MaterializedTopologyMismatch);
+    var topology = std.json.parseFromSlice(Topology, alloc, topology_json, .{ .ignore_unknown_fields = false }) catch
+        return error.InvalidSeedTopology;
+    errdefer topology.deinit();
+    try seed_topology.requireMetadataCheckpoint(topology.value, metadata_keys);
+    if (!std.mem.eql(u8, topology.value.generation, receipt.generation) or
+        topology.value.minimum_artifact_journal_reader != receipt.minimum_artifact_journal_reader)
+        return error.MaterializedTopologyMismatch;
+    if ((metadata_keys != null) != (receipt.metadata_authority != null)) return error.InvalidMaterializedReceipt;
+    return topology;
+}
+
+pub fn loadPublishedEvidence(alloc: Allocator, raw_generation_root: []const u8, live_root: []const u8, expected_generation: []const u8) !PublishedEvidence {
     var io_impl = std.Io.Threaded.init(alloc, .{});
     defer io_impl.deinit();
     const receipt_path = try std.fs.path.join(alloc, &.{ live_root, materialized_receipt_name });
@@ -412,6 +438,10 @@ pub fn loadPublishedEvidence(alloc: Allocator, live_root: []const u8, expected_g
     defer parsed.deinit();
     if (parsed.value.format_version != 1 or !std.mem.eql(u8, parsed.value.generation, expected_generation) or
         !isCanonicalSha256(parsed.value.aggregate_sha256)) return error.InvalidMaterializedReceipt;
+    const topology_json = try readTopologyJson(alloc, io_impl.io(), raw_generation_root);
+    defer alloc.free(topology_json);
+    var topology = try parseBoundTopology(alloc, topology_json, parsed.value, try seed_topology.metadataKeyring());
+    defer topology.deinit();
     var receipt_digest: [Sha256.digest_length]u8 = undefined;
     Sha256.hash(receipt_json, &receipt_digest, .{});
     var receipt_sha256: [Sha256.digest_length * 2]u8 = undefined;
@@ -459,20 +489,10 @@ fn validateRuntimeIdentityWithMetadataKeyring(
     if (receipt.value.format_version != 1 or !std.mem.eql(u8, receipt.value.generation, expected_generation))
         return error.InvalidMaterializedReceipt;
 
-    const topology_path = try std.fs.path.join(alloc, &.{ raw_generation_root, topology_name });
-    defer alloc.free(topology_path);
-    const topology_json = try readFileAlloc(io_impl.io(), alloc, topology_path, max_topology_bytes);
+    const topology_json = try readTopologyJson(alloc, io_impl.io(), raw_generation_root);
     defer alloc.free(topology_json);
-    var topology_digest: [Sha256.digest_length]u8 = undefined;
-    Sha256.hash(topology_json, &topology_digest, .{});
-    var topology_sha256: [Sha256.digest_length * 2]u8 = undefined;
-    encodeHex(&topology_sha256, &topology_digest);
-    if (!std.mem.eql(u8, &topology_sha256, receipt.value.topology_sha256)) return error.MaterializedTopologyMismatch;
-    var topology = std.json.parseFromSlice(Topology, alloc, topology_json, .{ .ignore_unknown_fields = false }) catch
-        return error.InvalidSeedTopology;
+    var topology = try parseBoundTopology(alloc, topology_json, receipt.value, metadata_keys);
     defer topology.deinit();
-    try seed_topology.requireMetadataCheckpoint(topology.value, metadata_keys);
-    if ((metadata_keys != null) != (receipt.value.metadata_authority != null)) return error.InvalidMaterializedReceipt;
     if (topology.value.auth_enabled) {
         const auth_root = try std.fs.path.join(alloc, &.{ live_root, "metadata/auth" });
         defer alloc.free(auth_root);
@@ -1129,6 +1149,8 @@ test "standby metadata protection binds the restarted pointer to the installed d
     const logical = try std.json.parseFromSliceLeaky(@import("../../system_catalog/projection.zig").Export, scratch, captured.catalog_json, .{});
     const digest = std.fmt.bytesToHex(captured.checkpoint.sha256, .lower);
     const topology_json = try std.json.Stringify.valueAlloc(scratch, Topology{
+        .format_version = topology_format_version,
+        .minimum_artifact_journal_reader = seed_topology.minimum_artifact_journal_reader,
         .generation = generation,
         .catalog = LogicalCatalog.fromExport(logical),
         .replicas = &.{},
@@ -1159,8 +1181,11 @@ test "standby metadata protection binds the restarted pointer to the installed d
     };
     const historical = try std.json.Stringify.valueAlloc(scratch, receipt, .{ .emit_null_optional_fields = false });
     try t.expect(std.mem.indexOf(u8, historical, "metadata_authority") == null);
+    try t.expect(std.mem.indexOf(u8, historical, "minimum_artifact_journal_reader") == null);
     try t.expect((try std.json.parseFromSliceLeaky(MaterializedReceipt, scratch, historical, .{})).metadata_authority == null);
     receipt.metadata_authority = authority;
+    try t.expectError(error.MaterializedTopologyMismatch, parseBoundTopology(a, topology_json, receipt, ring));
+    receipt.minimum_artifact_journal_reader = seed_topology.minimum_artifact_journal_reader;
     const encoded = try std.json.Stringify.valueAlloc(scratch, receipt, .{});
     try tmp.dir.writeFile(io, .{ .sub_path = "live/" ++ materialized_receipt_name, .data = encoded });
     Sha256.hash(encoded, &hash, .{});
@@ -1200,7 +1225,12 @@ test "standby metadata protection fixes the seed format and requires its catalog
     const missing = error.InvalidStandaloneMetadataCheckpoint;
     const checkpoint: @import("../../system_catalog/projection.zig").Export.NativeCheckpoint = .{ .size_bytes = 1234, .sha256 = @splat(7) };
     const hex = std.fmt.bytesToHex(checkpoint.sha256, .lower);
-    var topology: Topology = .{ .generation = "keyed-cut", .catalog = .{ .epoch = 1, .tables = &.{}, .ranges = &.{}, .system_catalog = .{} }, .replicas = &.{} };
+    var topology: Topology = .{
+        .format_version = 4,
+        .generation = "keyed-cut",
+        .catalog = .{ .epoch = 1, .tables = &.{}, .ranges = &.{}, .system_catalog = .{} },
+        .replicas = &.{},
+    };
     try seed_topology.requireMetadataCheckpoint(topology, null);
     try std.testing.expectError(missing, seed_topology.requireMetadataCheckpoint(topology, "keys"));
     topology.standalone_metadata = .{ .path = seed_topology.protected_metadata_name, .size_bytes = checkpoint.size_bytes, .sha256 = &hex };
@@ -1210,6 +1240,9 @@ test "standby metadata protection fixes the seed format and requires its catalog
     topology.format_version = 3;
     try std.testing.expectError(missing, seed_topology.requireMetadataCheckpoint(topology, "keys"));
     topology.format_version = seed_topology.topology_format_version;
+    try std.testing.expectError(error.InvalidSeedTopology, seed_topology.requireMetadataCheckpoint(topology, "keys"));
+    topology.minimum_artifact_journal_reader = seed_topology.minimum_artifact_journal_reader;
+    try seed_topology.requireMetadataCheckpoint(topology, "keys");
     try std.testing.expectError(missing, seed_topology.requireMetadataCheckpoint(topology, null));
     topology.standalone_metadata.?.path = standalone_metadata_name;
     try seed_topology.requireMetadataCheckpoint(topology, null);
@@ -1222,7 +1255,7 @@ test "sequence catalog seed projection requires the exact native artifact even w
     const a = std.testing.allocator;
     const checkpoint: @import("../../system_catalog/projection.zig").Export.NativeCheckpoint = .{ .size_bytes = 1234, .sha256 = @splat(7) };
     const hex = std.fmt.bytesToHex(checkpoint.sha256, .lower);
-    var topology: Topology = .{ .generation = "sequence-cut", .catalog = .{ .epoch = 1, .tables = &.{}, .ranges = &.{}, .system_catalog = .{}, .native_checkpoint = checkpoint }, .replicas = &.{} };
+    var topology: Topology = .{ .format_version = 4, .generation = "sequence-cut", .catalog = .{ .epoch = 1, .tables = &.{}, .ranges = &.{}, .system_catalog = .{}, .native_checkpoint = checkpoint }, .replicas = &.{} };
     try std.testing.expectError(error.InvalidStandaloneMetadataCheckpoint, seed_topology.validateCatalogCheckpoint(topology));
     topology.standalone_metadata = .{ .path = standalone_metadata_name, .size_bytes = checkpoint.size_bytes, .sha256 = &hex };
     try seed_topology.validateCatalogCheckpoint(topology);

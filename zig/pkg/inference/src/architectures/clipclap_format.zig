@@ -612,6 +612,7 @@ fn addTestClapTensors(tensors: *TestTensors) !void {
 }
 
 test "ClipClap GGUF contract validates paired encoder fixtures" {
+    try built_architectures.skipUnless(.clip);
     const allocator = std.testing.allocator;
     var patch_stride = [_]gguf_format.MetadataValue{ .{ .u32 = 2 }, .{ .u32 = 2 } };
     var depths = [_]gguf_format.MetadataValue{ .{ .u32 = 1 }, .{ .u32 = 1 }, .{ .u32 = 1 }, .{ .u32 = 1 } };
@@ -734,6 +735,7 @@ test "ClipClap GGUF contract validates paired encoder fixtures" {
 }
 
 test "ClipClap GGUF contract validates published artifacts when configured" {
+    try built_architectures.skipUnless(.clip);
     const allocator = std.testing.allocator;
     const clip_env = std.c.getenv("ANTFLY_TEST_CLIPCLAP_CLIP_GGUF") orelse return error.SkipZigTest;
     const clip_path = try allocator.dupe(u8, std.mem.span(clip_env));
@@ -756,3 +758,5 @@ test "ClipClap GGUF contract validates published artifacts when configured" {
     const contract = try inspectFilePair(&clip_file, &clap_file);
     try std.testing.expect(contract.projection_dim > 0);
 }
+
+const built_architectures = @import("built.zig");

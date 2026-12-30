@@ -116,7 +116,18 @@ pub const Observation = struct {
 pub const Port = struct {
     ptr: *anyopaque,
     ready: ?*const fn (*anyopaque, u64, Readiness) bool = null,
-    capture: *const fn (*anyopaque, std.mem.Allocator, u64, Request, @import("antfly_local_sources").api_operation.RequestContext) anyerror!Observation,
+    capture_fn: @FieldType(VTable, "capture"),
+    boundary_dispatch: Boundary.Dispatch = Boundary.local_dispatch,
+
+    const Context = @import("antfly_local_sources").api_operation.RequestContext;
+    const VTable = struct {
+        capture: *const fn (*anyopaque, std.mem.Allocator, u64, Request, Context) anyerror!Observation,
+    };
+    const Boundary = @import("antfly_local_sources").runtime_callback_abi.Boundary(VTable);
+
+    pub fn capture(self: Port, alloc: std.mem.Allocator, group: u64, request: Request, context: Context) !Observation {
+        return Boundary.call("capture", self.boundary_dispatch, self.capture_fn, .{ self.ptr, alloc, group, request, context });
+    }
 };
 
 pub const Receipt = struct {

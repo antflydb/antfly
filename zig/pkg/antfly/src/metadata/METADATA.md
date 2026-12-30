@@ -101,9 +101,19 @@ workers. A gateway can stop probing at the first suitable endpoint. The hint
 grants no authority. The destination still checks the current assignment
 before accepting worker commands. Privacy policy writes and scan creation
 require this worker because both can stage private scan data.
-An endpoint exposing only Raft topology
-retains the elected-leader preference.
-A request that never reached admission can try another endpoint. A rejected
+An endpoint exposing only Raft topology retains the elected-leader preference.
+After a cold restart, a voter can answer topology probes before it can
+accept writes. Direct requests can repeat discovery while the assignment or
+election settles. Each additional pass leaves at least a quarter of the
+original budget for delivery. Forwarded requests keep their original hop
+and campaign limits.
+
+An unsent request or an explicit rejection before admission can try
+another endpoint. A 503 alone supplies no such proof. The
+[shared schema recovery test](../../../../e2e/antfly/test_metadata_mutation_discovery.py)
+first rejects an attempt before admission, then substitutes a second 503
+for a committed reply. The gateway reports an unknown outcome, and cold
+recovery must observe exactly one schema version. A rejected
 conditional proposal can be rebuilt only when the next attempt carries
 the same precondition. A coordinator must consult its own durable step.
 Losing a response or failing to copy an applied result invalidates the
@@ -116,6 +126,25 @@ routers, catalog sessions, authentication, the public handler and the
 background runtime. The attached session journal determines whether the
 host can advertise SQL command ownership. The local API, restore validation
 and capability negotiation all use the same restricted source.
+
+An authenticated SQL issuer can outlive its assignment as catalog worker.
+`catalog_sessions.zig` selects a journal when each issuer transaction opens.
+Local and routed compares share the issuer's write gate. The remote protocol
+uses a consistent read cut and a conditional compare bound to the group
+incarnation. Work carrying a metadata assignment stays local and must match
+the current assignment at admission. An ownership change never transfers an
+open compare to another worker.
+
+The public SQL endpoint admits ordinary statements, prepared execution and
+managed receipt lookups on the issuing gateway. Schema rewrites, type
+retirement and population jobs acquire the restore assignment when they
+need the local job queue. The queue checks the captured generation and
+incarnation under its lock before returning a retained result or accepting
+new work. Table and cluster restores retain that same assignment across
+manifest reads and pinning. Ownership reads that need quorum repair can
+be retried before admission. A lost response after submission still
+requires observation.
+
 A dedicated PostgreSQL replication spool belongs to the host. The public
 handler and replication source worker borrow the same opened store. Both
 hosts size their HTTP executors for routed index replies and use the host
@@ -238,6 +267,15 @@ The cold recovery test uses unique keys and checks both public and decrypted
 values of every uncertain row after restart. This proof is specific to the
 fixture, which has no concurrent writer for those keys.
 
+For an identified relational write, the SQL client keeps the original
+`MANAGED WRITE PREPARE` ticket and bound parameters through `EXECUTE`
+and `OBSERVE`. A lost completion needs a fresh, authorized quorum read
+of that operation. A failed read supplies no retry evidence. After a
+successful execution, the client waits for its exact receipt. The
+[checkpoint fixture](../../../../e2e/antfly/test_managed_enrollment.py)
+uses the same ticket for an unresolved submission and checks the receipt's
+term, index and outcome. An expired or conflicting identity is terminal.
+
 The [range progress relay](../data/managed_range_progress.zig) wakes the
 same driver as ordinary data groups on proposal, inbound peer traffic
 and WAL completion. A checkpoint replacement attaches the incoming host
@@ -250,6 +288,16 @@ The donor increments `antfly_raft_managed_checkpoint_compactions_total`
 after completing compaction. The restart fixture checks both the new
 counter value and the snapshot index on the serving voter before killing
 it. The managed native range uses Raft data voters with either catalog.
+
+For each [checkpoint transfer](../raft/transport/managed_snapshot_peer.zig)
+the catalog authenticates the bootstrap ticket and checks the file plan,
+ordered cohort, proof policy and both peers' pins in one read transaction.
+The [authority response](managed_checkpoint_policy.zig) carries the digest
+of the exact reservation, including the expected file and installation
+digest. The receiver checks this against its mount and rechecks the local
+owner epoch, reporter, donor term and voter set before using the identities
+in the mounted cohort. A temporary loss of read authority returns HTTP 503.
+An invalid peer proof still fails with HTTP 403.
 
 [Table creation](../api/catalog_create.zig) prepares the stored request once
 for REST and MCP. An initial foreign key reserves the hidden child and parent
@@ -272,6 +320,15 @@ retired table ID to leave the projection. The name may already belong to
 a new table. Even after a request timeout, HTTP and MCP pass storage the
 exact cleanup contract. Only a fresh ownership proof permits physical
 cleanup. Direct stores without a table ID still wait for name absence.
+
+Restore can reserve a missing table before it writes any rows. If restore
+fails before storage commits, cleanup uses the ID and generation from the
+[creation receipt](topology_protocol.zig). Physical creates return the table
+transition generation. Scoped creates return the committed catalog revision.
+The catalog checks this fence before proposing a drop, even when recreating
+a physical name would produce the same ID. Without a matching receipt,
+cleanup leaves the table in place for reconciliation.
+
 An extension that committed before
 observation failed returns a pending result. Dry runs skip observation.
 

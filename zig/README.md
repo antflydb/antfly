@@ -7,15 +7,20 @@ same checked-in source tree.
 
 ## Reusing local build outputs
 
-On macOS and Linux with Zig 0.17.0, `make -C zig build`, `make -C zig test`
-and other one-shot Antfly builds through `tools/run_bounded_zig_build.py`
-enable [compiler output records](build_support/antfly/cache_records.zig).
-The first successful build establishes a baseline for each target in
-`.zig-cache/antfly-outputs-v9.json`. Older indexes and journals are ignored.
+With Zig 0.17.0 on macOS and Linux, plain `zig build` automatically
+maintains its own local cache in both `zig/` and `zig/pkg/inference/`.
+The [build graph](build_support/antfly/cache_records.zig) records completed
+compilations. The next build processes those records before compiling.
+For example, after building revision A and then B, the next build can
+retire A. Each cache has its own index and budget.
+
+The memory-bounded launcher (`make -C zig build`, `make -C zig test`, or
+`python3 tools/run_bounded_zig_build.py -- build <step>`) continues to
+collect immediately after a successful build. Both paths share
+`.zig-cache/antfly-outputs-v9.json`. Older index versions are ignored.
 A cache hit can bring an existing output under management when its manifest
-is unique. The standalone inference graph uses the same recorder when
-launched from `zig/pkg/inference/` with
-`python3 ../../tools/run_bounded_zig_build.py -- build <step>`.
+is unique.
+
 The recorder identifies symbolic paths by their Zig base and subpath,
 so an SDK include path no longer excludes the target or its dependents.
 
@@ -45,8 +50,8 @@ The graph skips ambiguous profiles and steps that don't emit binaries.
 Each tracked step records its output directory and compiler inputs, including
 on cache hits. If a library compiles before a later step fails, its record
 survives in the local cache.
-Failed and overlapping builds contribute their observed inputs. Only a
-successful build of the same target can replace that input list. A
+Failed and overlapping launcher builds contribute their observed inputs.
+Only a successful rebuild of the same target replaces that input list. A
 superseded output keeps its dependencies while another consumer still
 needs it, even when the dependencies appear only in the build graph.
 When several profiles share an output, each keeps its own pending inputs.
@@ -73,30 +78,32 @@ After partial cache cleanup, a missing consumer stops retaining its inputs
 only when its output directory and manifest are both gone. A dangling
 symlink or an inconclusive filesystem check keeps the inputs protected.
 
-**Why cleanup runs after Zig exits**
+**Direct builds and concurrency**
 
-Zig 0.17 configures the graph before its Maker executes the steps. A step
-depending on the final target can be skipped after a failure, and one
-target finishing doesn't mean other selected targets have finished. The
-launcher sees the process exit status and owns the lock across that whole
-interval. A standalone Zig collector would still need a launcher or a custom
-runner to coordinate builds. The existing Python launcher handles that
-boundary without adding a second tool to bootstrap.
+Zig 0.17 can run several requested targets at once. A single shared step
+runs before compilation so finishing one target cannot trigger deletion
+while another is running. It uses Python 3.9+ and the repository’s process
+activity check, excluding only its own Maker process. It skips cleanup if
+it cannot verify the cache is private and idle. Watch and server modes
+skip collection. Use `-Drecord-compiler-outputs=false` to omit the steps.
 
-Direct `zig build` invocations do not participate in the lock. Avoid running
-them concurrently in the same cache. Watch mode, custom runners and
-alternate build files skip collection.
+Each successful compiler step publishes a record under
+`antfly-direct-v9-<pid>` in the local cache, even if a later test fails.
+A failed compile never publishes a replacement. An interrupted record is
+ignored. The next uncontested build consumes the records. The launcher
+also consumes preceding direct records when switching between workflows.
 
-The wrapper also accepts a private cache inside this worktree selected with
-`--cache-dir` or `ZIG_LOCAL_CACHE_DIR`. It keeps the index in that cache.
-It skips redirected paths, other worktrees and disposable `zig-local`
+Both paths accept a private cache inside this worktree selected with
+`--cache-dir` or `ZIG_LOCAL_CACHE_DIR`. They keep the index in that cache.
+They skip redirected paths, other worktrees and disposable `zig-local`
 caches. If the selected global directory exactly matches the private local
-directory, the launcher puts global entries under its `global/` child.
+directory, direct collection skips the mixed cache. The launcher puts
+global entries under its `global/` child.
 It leaves separate global caches and `zig-out` alone.
 
 **Unmanaged compiler outputs**
 
-After an uncontested successful build with records, the launcher reports
+When processing compiler records, the collector reports
 managed and unmanaged allocated bytes before cleanup and the bytes retired.
 These counts cover flat object directories with compiler artifacts and
 exclude multiply linked files. Filesystem compression or shared blocks can
@@ -224,6 +231,27 @@ make test
 zig build antfly
 ./zig-out/bin/antfly --help
 ```
+
+Native builds include the local model runtime by default. To build a server
+and C library for remote inference or caller-supplied vectors, run from `zig/`
+
+```sh
+python3 tools/run_bounded_zig_build.py -- build antfly capi -Dlocal-inference=false
+```
+
+This omits the local engine and its worker. Set `inference.api_url` to use
+a separate Antfly inference service. Storage, distributed roles, search,
+remote providers and caller-supplied vectors remain available. Local
+`antfly inference` commands and C API inference handles require the default
+build. Standalone rejects embedded model flags and configured preloads
+before opening storage, and ignores the local engine's JIT environment
+setting. The option applies to native products, independently of the WASM
+bundle and standalone inference package.
+
+With Zig 0.17.0, use `-Dstrip=true -j6` for the remote-only Debug server
+on Apple Silicon or x86-64 GNU/Linux. On Linux, also pass `-Dcpu=baseline`.
+The bounded wrapper permits overlapping storage compiles when the memory
+budget allows. See [compiler reservations](COMPILATION.md#stripped-remote-only-builds).
 
 The inference runtime also has a package-local build file. From the repository root, use the
 delegated root steps when possible:

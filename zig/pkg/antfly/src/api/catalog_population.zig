@@ -21,7 +21,7 @@ const api_operation = @import("antfly_local_sources").api_operation;
 const restore_jobs = @import("restore_jobs.zig");
 
 pub fn execute(self: anytype, a: std.mem.Allocator, context: api_operation.RequestContext, request: @import("../metadata/query_population_job.zig").Request) anyerror![]u8 {
-    const control: restore_jobs.Control = .{ .owner = context.restore_work, .submitted = context.sql_completion_submission };
+    const control = restore_jobs.Control.fromRequest(context);
     switch (request) {
         .admit => |req| {
             try self.requireGenerationAuthority(req.destination_authorization_principal, req.table_names.?, true);

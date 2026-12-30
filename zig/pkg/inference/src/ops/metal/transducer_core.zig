@@ -14,7 +14,8 @@
 // limitations under the License.
 
 //! Greedy transducer decoding (`lib/tile` `transducer_step`) on Metal:
-//! `lstmStepMasked`, `transducerJointInput` and `transducerGreedyAdvance`.
+//! `lstmStepMasked`, `transducerJointInput`, `transducerGreedyAdvance`,
+//! `transducerBiasedAdvance` and `transducerCheckpointRows`.
 //! Weights and written state (decode state, label log, LSTM state, next
 //! input) must be device tensors the caller keeps; activations may be any
 //! F32 tensor. Inside a frame the programs share the planned encoder, with
@@ -31,7 +32,7 @@ const MetalTensor = metal_compute_mod.MetalTensor;
 const toBuf = MetalCompute.toBuf;
 
 /// Program indices of `antfly_metal_decode_runtime_transducer_step`.
-const Kernel = enum(u32) { step = 0, joint = 1, advance = 2, step_f16 = 3, joint_f16 = 4, advance_f16 = 5, head_f16 = 6 };
+const Kernel = enum(u32) { step = 0, joint = 1, advance = 2, step_f16 = 3, joint_f16 = 4, advance_f16 = 5, head_f16 = 6, biased = 7, biased_f16 = 8, checkpoint = 9 };
 
 /// A buffer the kernel reads or writes, and how many of its elements (F32,
 /// or F16 for the F16 programs' weights).
@@ -173,6 +174,66 @@ pub fn greedyAdvanceOp(ctx: *anyopaque, request: *const ops.TransducerAdvanceReq
         .{ .tensor = state, .floats = batch * transducer_step.State.len, .write = true },
         .{ .tensor = log, .floats = batch * request.log_capacity * transducer_step.log_stride, .write = true },
         .{ .tensor = input, .floats = batch * request.width, .write = true },
+    }, &params, batch, transducer_step.advance_threads);
+    return true;
+}
+
+pub fn biasedAdvanceOp(ctx: *anyopaque, request: *const ops.TransducerBiasedAdvanceRequest) anyerror!bool {
+    const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+    const batch = request.batch;
+    const capacity = request.phrase_capacity;
+    const D = transducer_step.Dictionary;
+    if (request.duration_count == 0 or request.duration_count > transducer_step.max_durations or request.outputs != request.vocab + request.duration_count or
+        batch == 0 or batch > transducer_step.max_batch or capacity == 0 or capacity > D.max_phrases) return error.InvalidTensorShape;
+    var logits = try self.ownedDeviceMetalTensorFromCt(request.logits);
+    defer logits.deinit();
+    if (logits.elemCount() < batch * request.window * request.outputs) return error.InvalidTensorShape;
+    const half = halfTensor(request.table);
+    const table = try keptTyped(request.table, request.vocab * request.width, false, if (half) .f16 else .f32);
+    const state = try kept(request.state, batch * transducer_step.State.len, true);
+    const log = try kept(request.log, batch * request.log_capacity * transducer_step.log_stride, true);
+    const input = try kept(request.input, batch * request.width, true);
+    const phrases = try kept(request.phrases, batch * capacity * D.stride, false);
+    const block = try kept(request.block, batch * D.blockLen(capacity), true);
+    const params = transducer_step.BiasedAdvanceParams{ .advance = .{
+        .window = @intCast(request.window),
+        .vocab = @intCast(request.vocab),
+        .outputs = @intCast(request.outputs),
+        .blank = @intCast(request.blank),
+        .max_symbols = @intCast(request.max_symbols),
+        .duration_count = @intCast(request.duration_count),
+        .width = @intCast(request.width),
+        .log_capacity = @intCast(request.log_capacity),
+        .batch = @intCast(batch),
+        .durations = request.durations,
+    }, .phrase_capacity = @intCast(capacity) };
+    try dispatch(self, if (half) .biased_f16 else .biased, &.{
+        .{ .tensor = &logits, .floats = batch * request.window * request.outputs },
+        .{ .tensor = table, .floats = request.vocab * request.width },
+        .{ .tensor = state, .floats = batch * transducer_step.State.len, .write = true },
+        .{ .tensor = log, .floats = batch * request.log_capacity * transducer_step.log_stride, .write = true },
+        .{ .tensor = input, .floats = batch * request.width, .write = true },
+        .{ .tensor = phrases, .floats = batch * capacity * D.stride },
+        .{ .tensor = block, .floats = batch * D.blockLen(capacity), .write = true },
+    }, &params, batch, transducer_step.advance_threads);
+    return true;
+}
+
+pub fn checkpointRowsOp(ctx: *anyopaque, request: *const ops.TransducerCheckpointRowsRequest) anyerror!bool {
+    const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+    const w = request.width;
+    const batch = request.batch;
+    if (w == 0 or batch == 0 or batch > transducer_step.max_batch) return error.InvalidTensorShape;
+    const hidden = try kept(request.hidden, batch * w, true);
+    const cell = try kept(request.cell, batch * w, true);
+    const saved = try kept(request.saved, batch * 2 * w, true);
+    const state = try kept(request.state, batch * transducer_step.State.len, false);
+    const params = transducer_step.CheckpointParams{ .width = @intCast(w), .batch = @intCast(batch) };
+    try dispatch(self, .checkpoint, &.{
+        .{ .tensor = hidden, .floats = batch * w, .write = true },
+        .{ .tensor = cell, .floats = batch * w, .write = true },
+        .{ .tensor = saved, .floats = batch * 2 * w, .write = true },
+        .{ .tensor = state, .floats = batch * transducer_step.State.len },
     }, &params, batch, transducer_step.advance_threads);
     return true;
 }

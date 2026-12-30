@@ -1272,6 +1272,11 @@ from .inference_kv_cache_policy_version import InferenceKvCachePolicyVersion
 from .inference_media_content_part import InferenceMediaContentPart
 from .inference_media_content_part_type import InferenceMediaContentPartType
 from .inference_memory_config import InferenceMemoryConfig
+from .inference_memory_module_diagnostics import InferenceMemoryModuleDiagnostics
+from .inference_memory_module_options import InferenceMemoryModuleOptions
+from .inference_memory_module_options_read_mode import InferenceMemoryModuleOptionsReadMode
+from .inference_memory_module_passage import InferenceMemoryModulePassage
+from .inference_memory_module_span import InferenceMemoryModuleSpan
 from .inference_model_backend import InferenceModelBackend
 from .inference_model_info import InferenceModelInfo
 from .inference_model_info_chunking_limits import InferenceModelInfoChunkingLimits
@@ -1297,6 +1302,7 @@ from .inference_models_response_deciders import InferenceModelsResponseDeciders
 from .inference_models_response_embedders import InferenceModelsResponseEmbedders
 from .inference_models_response_extractors import InferenceModelsResponseExtractors
 from .inference_models_response_generators import InferenceModelsResponseGenerators
+from .inference_models_response_memory_modules import InferenceModelsResponseMemoryModules
 from .inference_models_response_object import InferenceModelsResponseObject
 from .inference_models_response_readers import InferenceModelsResponseReaders
 from .inference_models_response_rerankers import InferenceModelsResponseRerankers
@@ -1835,6 +1841,9 @@ from .memory_lineage_fork_visibility import MemoryLineageForkVisibility
 from .memory_lineage_head import MemoryLineageHead
 from .memory_lineage_head_visibility import MemoryLineageHeadVisibility
 from .memory_lineage_revert import MemoryLineageRevert
+from .memory_module_citation import MemoryModuleCitation
+from .memory_module_config import MemoryModuleConfig
+from .memory_module_config_read_mode import MemoryModuleConfigReadMode
 from .memory_observation_request import MemoryObservationRequest
 from .memory_observation_request_entities_item import MemoryObservationRequestEntitiesItem
 from .memory_observation_request_entities_item_evidence_item import MemoryObservationRequestEntitiesItemEvidenceItem
@@ -4228,6 +4237,11 @@ __all__ = (
     "InferenceMediaContentPart",
     "InferenceMediaContentPartType",
     "InferenceMemoryConfig",
+    "InferenceMemoryModuleDiagnostics",
+    "InferenceMemoryModuleOptions",
+    "InferenceMemoryModuleOptionsReadMode",
+    "InferenceMemoryModulePassage",
+    "InferenceMemoryModuleSpan",
     "InferenceModelBackend",
     "InferenceModelInfo",
     "InferenceModelInfoChunkingLimits",
@@ -4253,6 +4267,7 @@ __all__ = (
     "InferenceModelsResponseEmbedders",
     "InferenceModelsResponseExtractors",
     "InferenceModelsResponseGenerators",
+    "InferenceModelsResponseMemoryModules",
     "InferenceModelsResponseObject",
     "InferenceModelsResponseReaders",
     "InferenceModelsResponseRerankers",
@@ -4703,6 +4718,9 @@ __all__ = (
     "MemoryLineageHead",
     "MemoryLineageHeadVisibility",
     "MemoryLineageRevert",
+    "MemoryModuleCitation",
+    "MemoryModuleConfig",
+    "MemoryModuleConfigReadMode",
     "MemoryObservationRequest",
     "MemoryObservationRequestEntitiesItem",
     "MemoryObservationRequestEntitiesItemEvidenceItem",

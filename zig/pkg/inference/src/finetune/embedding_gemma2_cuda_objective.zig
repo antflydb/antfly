@@ -302,6 +302,7 @@ fn mul(a: anytype, b: anytype) !usize {
 }
 
 test "EmbeddingGemma2 objective rejects invalid positives and MRL dimensions" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const buffer = DeviceBuffer{ .ptr = 1, .len = 3 * 768 * 4 };
     try (Request{ .embeddings = buffer, .query_count = 1, .candidate_count = 2, .valid = &.{ 1, 0 }, .targets = &.{0}, .dimensions = &.{ 128, 256, 512, 768 }, .temperature = 0.05 }).validate();
     try std.testing.expectError(error.InvalidEmbeddingGemma2Objective, (Request{ .embeddings = buffer, .query_count = 1, .candidate_count = 2, .valid = &.{ 1, 0 }, .targets = &.{1}, .dimensions = &.{768}, .temperature = 0.05 }).validate());
@@ -309,3 +310,5 @@ test "EmbeddingGemma2 objective rejects invalid positives and MRL dimensions" {
     try std.testing.expectError(error.InvalidEmbeddingGemma2Objective, (Request{ .embeddings = buffer, .query_count = 1, .candidate_count = 2, .valid = &.{ 1, 0 }, .targets = &.{0}, .dimensions = &.{127}, .temperature = 0.05 }).validate());
     try std.testing.expectError(error.InvalidEmbeddingGemma2Objective, (Request{ .embeddings = buffer, .query_count = 1, .candidate_count = 2, .valid = &.{ 1, 0 }, .targets = &.{0}, .dimensions = &.{768}, .temperature = 1e-40 }).validate());
 }
+
+const built_architectures = @import("../architectures/built.zig");

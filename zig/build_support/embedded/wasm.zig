@@ -158,7 +158,7 @@ pub fn add(b: *std.Build, sentencepiece_proto_source: std.Build.LazyPath) Result
     reranking_mod.addImport("antfly_reranking_openapi", api.reranking);
     const embedded_wasm_deps = .{
         build_options,
-        storage_build.createLiteOptions(b, false),
+        storage_build.createBuildCapabilities(b, false),
         json_mod,
         api.public,
         api.query,

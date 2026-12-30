@@ -38,7 +38,7 @@ const gguf_metadata = @import("../gguf/metadata.zig");
 const managed_receipt = @import("../registry/managed_receipt.zig");
 const build_options = @import("build_options");
 const jinja = @import("jinja");
-const glide = @import("glide.zig");
+const decider = @import("decider.zig");
 const safetensors = @import("safetensors.zig");
 
 pub const qwen3_vl_gguf_bundle_family = "qwen3_vl_gguf_bundle/v1";
@@ -121,6 +121,7 @@ pub const ModelType = enum {
     rewriter,
     classifier,
     reader,
+    memory_module,
     transcriber,
 };
 
@@ -307,11 +308,11 @@ pub const listing_compatibility_sidecars = [_][]const u8{
     "config_sentence_transformers.json",
     "processor_config.json",
     "tokenizer_config.json",
-    // GLiDE detection: the readout's presence, the decision config, and the
+    // Decider detection: the readout's presence, the decision configs, and the
     // NVFP4 marker that makes a checkpoint unsupported.
-    glide.decision_config_file,
-    glide.joint_config_file,
-    glide.readout_file,
+    decider.decision_config_file,
+    decider.joint_config_file,
+    decider.readout_file,
     "quant_config.json",
 };
 
@@ -448,18 +449,15 @@ pub const ModelManifest = struct {
     gliner_span_special_tokens_digest: ?boundary_bundle.Digest = null,
     /// The config declares a valid ModernBERT Laya decision head.
     laya_declared: bool = false,
-    /// Decision checkpoint with a separate 255-way readout. Format 1 is
-    /// GLiDE. Format 2 additionally requires Decider's joint_config.json.
-    glide_declared: bool = false,
-    glide_backbone: glide.Backbone = .decoder,
-    glide_vision: bool = false,
-    glide_midloop: bool = false,
-    decider_joint: bool = false,
-    /// GLiDE sidecars are present but the variant is not servable (looped,
-    /// NVFP4, unknown prompt format/pooling/attention mode, or a backbone that
-    /// does not match the declaration). Such checkpoints stay decide-only and
-    /// are reported incompatible rather than served as a plain backbone.
-    glide_unsupported: bool = false,
+    /// Decision checkpoint with a separate 255-way readout (Perplexity
+    /// Decider: decision_config.json format 2 plus joint_config.json).
+    decider_declared: bool = false,
+    decider_vision: bool = false,
+    /// Decision sidecars are present but the variant is not servable (no or
+    /// an unknown joint protocol, NVFP4, unknown attention mode, or a
+    /// non-Qwen3.5 backbone). Such checkpoints stay decide-only and are
+    /// reported incompatible rather than served as a plain backbone.
+    decider_unsupported: bool = false,
     gliner_default_labels: [][]const u8 = &.{},
     gliner_relation_labels: [][]const u8 = &.{},
     gliner_relation_threshold: f32 = 0.0,
@@ -1726,7 +1724,7 @@ fn loadFromCatalog(allocator: std.mem.Allocator, catalog: *const ArtifactCatalog
             try parseSpanEncoderConfigFromCatalog(&manifest, allocator, catalog, config_bytes);
         }
     }
-    try detectGlideFromCatalog(&manifest, allocator, catalog);
+    try detectDeciderFromCatalog(&manifest, allocator, catalog);
     if (manifest.gliner_architecture != .boundary and manifest.native_arch_hint == .none and manifest.max_position_embeddings == 512 and manifest.hidden_size == 768) {
         if (try catalog.readOptional("clip_config.json")) |config_bytes| {
             defer allocator.free(config_bytes);
@@ -1915,7 +1913,7 @@ pub fn loadListingFromDir(allocator: std.mem.Allocator, model_dir_path: []const 
             try parseSpanEncoderConfigFromCatalog(&manifest, allocator, &catalog, config_bytes);
         }
     }
-    try detectGlideFromCatalog(&manifest, allocator, &catalog);
+    try detectDeciderFromCatalog(&manifest, allocator, &catalog);
     if (manifest.native_arch_hint == .none and manifest.config_model_arch.len == 0) {
         if (try catalog.readOptional("clip_config.json")) |config_bytes| {
             defer allocator.free(config_bytes);
@@ -2255,33 +2253,31 @@ fn applySentenceTransformersPrompts(
     }
 }
 
-/// GLiDE is recognised from its decision sidecars alone; the backbone config
-/// must agree with the declared backbone (ModernBERT encoder or Qwen3.5).
-fn detectGlideFromCatalog(manifest: *ModelManifest, allocator: std.mem.Allocator, catalog: anytype) !void {
-    if (!try catalog.exists(glide.readout_file)) return;
-    const bytes = (try catalog.readOptional(glide.decision_config_file)) orelse return;
+/// Decider is recognised from its decision sidecars alone; the backbone config
+/// must be Qwen3.5. A readout checkpoint without the joint protocol sidecar
+/// (or with an unsupported one) is a decision checkpoint this runtime refuses.
+fn detectDeciderFromCatalog(manifest: *ModelManifest, allocator: std.mem.Allocator, catalog: anytype) !void {
+    if (!try catalog.exists(decider.readout_file)) return;
+    const bytes = (try catalog.readOptional(decider.decision_config_file)) orelse return;
     defer allocator.free(bytes);
-    // Both decision sidecars exist: this is a GLiDE checkpoint whether or not
-    // this runtime can serve the variant.
-    manifest.glide_declared = true;
-    const joint = try catalog.readOptional(glide.joint_config_file);
-    defer if (joint) |data| allocator.free(data);
-    var config = glide.parseDecisionSidecars(allocator, bytes, joint) catch |err| switch (err) {
+    // Both decision sidecars exist: this is a decision checkpoint whether or
+    // not this runtime can serve the variant.
+    manifest.decider_declared = true;
+    const joint = (try catalog.readOptional(decider.joint_config_file)) orelse {
+        manifest.decider_unsupported = true;
+        return;
+    };
+    defer allocator.free(joint);
+    var config = decider.parseDecisionSidecars(allocator, bytes, joint) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            manifest.glide_unsupported = true;
+            manifest.decider_unsupported = true;
             return;
         },
     };
     defer config.deinit(allocator);
-    manifest.glide_backbone = config.backbone;
-    manifest.glide_midloop = config.midloop;
-    manifest.decider_joint = config.joint;
     const arch = manifest.config_model_arch;
-    const backbone_ok = switch (config.backbone) {
-        .encoder => std.mem.eql(u8, arch, "modernbert"),
-        .decoder => std.mem.eql(u8, arch, "qwen3_5") or std.mem.eql(u8, arch, "qwen3_5_text"),
-    };
+    const backbone_ok = std.mem.eql(u8, arch, "qwen3_5") or std.mem.eql(u8, arch, "qwen3_5_text");
     // NVFP4 checkpoints: ModelOpt `quantization_config` in config.json, or the
     // earlier `quant_config.json` layout. Only bf16 weights are served.
     const quantized = blk: {
@@ -2295,18 +2291,17 @@ fn detectGlideFromCatalog(manifest: *ModelManifest, allocator: std.mem.Allocator
             else => false,
         };
     };
-    if (!backbone_ok or quantized) manifest.glide_unsupported = true;
-    if (!manifest.glide_unsupported and (config.midloop or config.joint))
-        manifest.glide_vision = try glideCatalogHasVision(allocator, catalog, config.joint);
+    if (!backbone_ok or quantized) manifest.decider_unsupported = true;
+    if (!manifest.decider_unsupported) manifest.decider_vision = try deciderCatalogHasVision(allocator, catalog);
 }
 
-fn glideCatalogHasVision(allocator: std.mem.Allocator, catalog: *const ArtifactCatalog, joint: bool) !bool {
-    const patch_weight: []const u8 = if (joint) "visual.patch_embed.proj.weight" else "model.visual.patch_embed.proj.weight";
+fn deciderCatalogHasVision(allocator: std.mem.Allocator, catalog: *const ArtifactCatalog) !bool {
+    const patch_weight: []const u8 = "visual.patch_embed.proj.weight";
     // Match nativeWeightArtifactKind: a consolidated file takes precedence
     // over any index left in the same directory.
     if (try findFileInSubdirs(allocator, catalog, &safetensors_candidates, &.{""})) |path| {
         defer allocator.free(path);
-        var budget = safetensors.MetadataBudget{ .bytes = glide.metadata_budget_bytes, .tensors = glide.metadata_budget_tensors };
+        var budget = safetensors.MetadataBudget{ .bytes = decider.metadata_budget_bytes, .tensors = decider.metadata_budget_tensors };
         var reader = budget.openReader(allocator, path) catch |err| switch (err) {
             error.OutOfMemory => return err,
             error.MetadataBudgetExceeded => return error.ResourceLimitExceeded,
@@ -2319,13 +2314,13 @@ fn glideCatalogHasVision(allocator: std.mem.Allocator, catalog: *const ArtifactC
     for (safetensors_index_candidates) |name| {
         const path = (try catalog.resolve(name)) orelse continue;
         defer allocator.free(path);
-        const bytes = c_file.readFileMax(allocator, path, glide.metadata_budget_bytes) catch |err| switch (err) {
+        const bytes = c_file.readFileMax(allocator, path, decider.metadata_budget_bytes) catch |err| switch (err) {
             error.FileTooLarge => return error.ResourceLimitExceeded,
             else => return err,
         };
         defer allocator.free(bytes);
         if (catalog.find(name)) |artifact| try managed_receipt.verifyArtifactBytes(artifact, bytes);
-        var index = safetensors.ShardedIndex.loadLimited(allocator, bytes, glide.metadata_budget_tensors) catch |err| switch (err) {
+        var index = safetensors.ShardedIndex.loadLimited(allocator, bytes, decider.metadata_budget_tensors) catch |err| switch (err) {
             error.OutOfMemory => return err,
             error.MetadataBudgetExceeded => return error.ResourceLimitExceeded,
             else => return false,
@@ -2337,7 +2332,7 @@ fn glideCatalogHasVision(allocator: std.mem.Allocator, catalog: *const ArtifactC
     return false;
 }
 
-test "GLiDE CUDA discovers image weights in the selected consolidated or indexed checkpoint" {
+test "Decider CUDA discovers image weights in the selected consolidated or indexed checkpoint" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -2350,47 +2345,45 @@ test "GLiDE CUDA discovers image weights in the selected consolidated or indexed
     const index_name = "model.safetensors.index.json";
     const index = "{\"weight_map\":{\"model.visual.patch_embed.proj.weight\":\"shard.safetensors\"}}";
     try tmp.dir.writeFile(io, .{ .sub_path = index_name, .data = index });
-    try std.testing.expect(!try glideCatalogHasVision(a, &catalog, false));
+    try std.testing.expect(!try deciderCatalogHasVision(a, &catalog));
     try tmp.dir.writeFile(io, .{ .sub_path = "shard.safetensors", .data = "" });
-    try std.testing.expect(try glideCatalogHasVision(a, &catalog, false));
-    try std.testing.expect(!try glideCatalogHasVision(a, &catalog, true));
+    try std.testing.expect(!try deciderCatalogHasVision(a, &catalog));
     const joint_index =
         \\{"weight_map":{"visual.patch_embed.proj.weight":"shard.safetensors"}}
     ;
     try tmp.dir.writeFile(io, .{ .sub_path = index_name, .data = joint_index });
-    try std.testing.expect(try glideCatalogHasVision(a, &catalog, true));
-    try std.testing.expect(!try glideCatalogHasVision(a, &catalog, false));
-    const header = "{\"model.visual.patch_embed.proj.weight\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}";
+    try std.testing.expect(try deciderCatalogHasVision(a, &catalog));
+    const header = "{\"visual.patch_embed.proj.weight\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[0,2]}}";
     const prefix = std.mem.toBytes(std.mem.nativeToLittle(u64, header.len));
     try tmp.dir.writeFile(io, .{ .sub_path = name, .data = &prefix ++ header ++ "\x01\x02" });
     try tmp.dir.deleteFile(io, index_name);
-    try std.testing.expect(try glideCatalogHasVision(a, &catalog, false));
+    try std.testing.expect(try deciderCatalogHasVision(a, &catalog));
     try tmp.dir.writeFile(io, .{ .sub_path = index_name, .data = index });
     try tmp.dir.writeFile(io, .{ .sub_path = name, .data = &prefix ++ header });
-    try std.testing.expect(!try glideCatalogHasVision(a, &catalog, false));
+    try std.testing.expect(!try deciderCatalogHasVision(a, &catalog));
     try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "\x02\x00\x00\x00\x00\x00\x00\x00{}" });
-    try std.testing.expect(!try glideCatalogHasVision(a, &catalog, false));
-    const overlong = std.mem.toBytes(std.mem.nativeToLittle(u64, glide.metadata_budget_bytes));
+    try std.testing.expect(!try deciderCatalogHasVision(a, &catalog));
+    const overlong = std.mem.toBytes(std.mem.nativeToLittle(u64, decider.metadata_budget_bytes));
     try tmp.dir.writeFile(io, .{ .sub_path = name, .data = &overlong });
-    try std.testing.expectError(error.ResourceLimitExceeded, glideCatalogHasVision(a, &catalog, false));
+    try std.testing.expectError(error.ResourceLimitExceeded, deciderCatalogHasVision(a, &catalog));
     try tmp.dir.deleteFile(io, name);
-    const oversized = try a.alloc(u8, glide.metadata_budget_bytes + 1);
+    const oversized = try a.alloc(u8, decider.metadata_budget_bytes + 1);
     defer a.free(oversized);
     @memset(oversized, ' ');
     @memcpy(oversized[0..index.len], index);
     try tmp.dir.writeFile(io, .{ .sub_path = index_name, .data = oversized });
-    try std.testing.expectError(error.ResourceLimitExceeded, glideCatalogHasVision(a, &catalog, false));
+    try std.testing.expectError(error.ResourceLimitExceeded, deciderCatalogHasVision(a, &catalog));
 }
 
 fn applyImplicitModelTypeHints(manifest: *ModelManifest, model_dir_path: []const u8) !void {
-    if (manifest.glide_declared) {
-        // A GLiDE checkpoint only answers decisions: its backbone is never
+    if (manifest.decider_declared) {
+        // A Decider checkpoint only answers decisions: its backbone is never
         // served for generation, embedding, or extraction.
         try removeManifestStrings(manifest.allocator, &manifest.tasks, &.{ "generate", "chat", "embed", "extract", "classify", "rerank" });
         try removeManifestStrings(manifest.allocator, &manifest.capabilities, &.{ "classification", "extraction", "embedding_similarity", "vision" });
         try appendManifestStrings(manifest.allocator, &manifest.tasks, &.{"decide"});
         try appendManifestStrings(manifest.allocator, &manifest.capabilities, &.{"typed_decisions"});
-        try setManifestInputs(manifest.allocator, manifest, if (manifest.glide_vision) &.{ "text", "image" } else &.{"text"});
+        try setManifestInputs(manifest.allocator, manifest, if (manifest.decider_vision) &.{ "text", "image" } else &.{"text"});
         manifest.model_type = .classifier;
         manifest.model_type_origin = .config;
         return;

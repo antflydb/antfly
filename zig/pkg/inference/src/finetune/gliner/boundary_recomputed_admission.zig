@@ -187,6 +187,7 @@ fn fixture(a: A, execution: seeded.Execution) !void {
 }
 
 test "boundary recomputed head admission accounts staged programs bindings gradients and pending sums" {
+    try built_architectures.skipUnless(.gliner);
     try fixture(std.testing.allocator, .native);
     // Pure resident compilation/admission, no backend or GPU is constructed.
     try fixture(std.testing.allocator, .resident_metal);
@@ -196,6 +197,7 @@ fn ownership(a: A) !void {
     try fixture(a, .native);
 }
 test "boundary recomputed head admission compilation unwinds every allocation failure" {
+    try built_architectures.skipUnless(.gliner);
     // Keep leak checks and failure injection; allocation backtraces are opt-in.
     var allocator_state: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{ .stack_trace_frames = 0 });
     defer std.debug.assert(allocator_state.deinit() == 0);
@@ -204,6 +206,7 @@ test "boundary recomputed head admission compilation unwinds every allocation fa
 }
 
 test "boundary recomputed head admission handles direct no-gradient sessions and compile denials" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var graph = ml.Graph.init(a);
     defer graph.deinit();
@@ -223,3 +226,5 @@ test "boundary recomputed head admission handles direct no-gradient sessions and
     try std.testing.expectError(error.InvalidRecomputeAdmission, headAdmission(a, &session, null, 1024));
     session.active_tape = false;
 }
+
+const built_architectures = @import("../../architectures/built.zig");

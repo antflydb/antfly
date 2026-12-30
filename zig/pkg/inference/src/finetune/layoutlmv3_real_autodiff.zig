@@ -602,6 +602,7 @@ fn tinyConfig() layoutlmv3_graph.Config {
 }
 
 test "LayoutLMv3AutodiffCtx: init constructs context with both task kinds" {
+    try built_architectures.skipUnless(.layoutlmv3);
     const cfg_seq = LayoutLMv3AutodiffConfig{
         .graph_config = tinyConfig(),
         .task = .sequence_classification,
@@ -625,6 +626,7 @@ test "LayoutLMv3AutodiffCtx: init constructs context with both task kinds" {
 }
 
 test "makeTrainerInput populates the expected fields for sequence classification" {
+    try built_architectures.skipUnless(.layoutlmv3);
     var ctx = LayoutLMv3AutodiffCtx.init(.{
         .graph_config = tinyConfig(),
         .task = .sequence_classification,
@@ -676,6 +678,7 @@ test "makeTrainerInput populates the expected fields for sequence classification
 }
 
 test "makeTrainerInput populates the expected fields for token classification" {
+    try built_architectures.skipUnless(.layoutlmv3);
     var ctx = LayoutLMv3AutodiffCtx.init(.{
         .graph_config = tinyConfig(),
         .task = .token_classification,
@@ -715,6 +718,7 @@ test "makeTrainerInput populates the expected fields for token classification" {
 }
 
 test "sequenceTargetsShape / tokenTargetsShape return the expected ranks" {
+    try built_architectures.skipUnless(.layoutlmv3);
     const s2 = sequenceTargetsShape(3, 5);
     try testing.expectEqual(@as(u8, 2), s2.rank());
     try testing.expectEqual(@as(i64, 3), s2.dim(0));
@@ -726,3 +730,5 @@ test "sequenceTargetsShape / tokenTargetsShape return the expected ranks" {
     try testing.expectEqual(@as(i64, 11), s3.dim(1));
     try testing.expectEqual(@as(i64, 9), s3.dim(2));
 }
+
+const built_architectures = @import("../architectures/built.zig");

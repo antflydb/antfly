@@ -412,7 +412,7 @@ CONFIGURATION_IMPORTS = {
     "apple_native_options",
     "apple_reader_options",
     "standalone_runtime_options",
-    "antfly_lite_options",
+    "antfly_build_capabilities",
     "build_options",
     "grep_cache_options",
     "capi_build_options",

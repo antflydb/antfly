@@ -153,11 +153,13 @@ fn sourceVisionAttentionBytes(request: prepared.Arena) !usize {
 }
 
 test "embeddinggemma2 execution cache bounds cohort graph buckets and packed retention" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectEqual(@as(usize, 8), @as(Cache, .{}).arenas.len);
     try std.testing.expect(arena_limit * 4 + packed_limit <= 1024 * 1024 * 1024);
 }
 
 test "embeddinggemma2 execution cache retains shared admission and releases graphs before storage" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Mock = struct {
         var next: usize = 256;
         var frees: usize = 0;
@@ -270,6 +272,7 @@ test "embeddinggemma2 execution cache retains shared admission and releases grap
 }
 
 test "embeddinggemma2 graph cancellation keeps capture retryable" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var entry = Arena{ .warm = true };
     entry.captureFailed(error.Cancelled);
     try std.testing.expect(!entry.disabled and !entry.warm);
@@ -281,6 +284,7 @@ test "embeddinggemma2 graph cancellation keeps capture retryable" {
 }
 
 test "embeddinggemma2 execution cache releases admission after a lost context is destroyed" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var controller = memory.AdmissionController{};
     const lease = try controller.tryAcquire(.gpu, .{}, .{ .backend_scratch_bytes = 8 }, false);
     var cache = Cache{};
@@ -294,6 +298,7 @@ test "embeddinggemma2 execution cache releases admission after a lost context is
 }
 
 test "embeddinggemma2 graph selection measures completed warm routes with bounded exploration" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var entry = Arena{};
     try std.testing.expect(entry.preferReplay());
     entry.recordCompleted(true, 100);
@@ -313,6 +318,7 @@ test "embeddinggemma2 graph selection measures completed warm routes with bounde
 }
 
 test "embeddinggemma2 graph retention keeps mixed stages and fences only replaced arenas" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Mock = struct {
         var next: usize = 256;
         var barriers: usize = 0;
@@ -388,6 +394,7 @@ test "embeddinggemma2 graph retention keeps mixed stages and fences only replace
 }
 
 test "arena cold chronology uses same selector for full and partial batches without mutating original cache" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const cache: Cache = .{};
     var cursor = ArenaPreview.fromCache(&cache);
     const full: prepared.Arena = .{ .kind = .vision, .batch = 4, .sequence = 16, .grid_x = 4, .grid_y = 4, .sizes = .{ 1024, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 } };
@@ -413,6 +420,7 @@ test "arena cold chronology uses same selector for full and partial batches with
 }
 
 test "arena cold chronology preserves hot-shape aging and exact aggregate victims" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var cache: Cache = .{ .clock = 100 };
     for (&cache.arenas, 0..) |*entry, index| {
         entry.kind = .vision;
@@ -457,6 +465,7 @@ test "arena cold chronology preserves hot-shape aging and exact aggregate victim
 }
 
 test "CUDA retained cache purposes reach uniform report across checked free failure and warm replay ownership" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const roots = @import("../execution/device_allocation_registry.zig");
     const Purpose = @import("../ops/cuda/allocation_budget.zig").OwnedPurpose;
     const Mock = struct {
@@ -550,6 +559,7 @@ test "CUDA retained cache purposes reach uniform report across checked free fail
 }
 
 test "encoder logical attention signatures do not alter physical bank selection" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     // Actual selector metadata only; no fake device allocation or graph handle.
     var cache: Cache = .{};
     var request: prepared.Arena = .{ .kind = .encoder, .batch = 1, .sequence = 192, .mask_kind = 1, .sizes = @splat(0) };
@@ -576,6 +586,7 @@ test "encoder logical attention signatures do not alter physical bank selection"
 }
 
 test "CUDA encoder graph refresh preserves physical banks across logical source transitions" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     var ctx = Context.initDefault() catch |err| switch (err) {
         error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
@@ -757,6 +768,7 @@ test "CUDA encoder graph refresh preserves physical banks across logical source 
 }
 
 test "encoder retained logical metadata rejects topology changes without borrowing configuration" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     // Only the null-graph pure metadata receiver runs here; no CUDA calls.
     var ctx: Context = undefined;
     ctx.info.multiprocessor_count = 17;
@@ -803,6 +815,7 @@ test "encoder retained logical metadata rejects topology changes without borrowi
 }
 
 test "encoder logical metadata public receivers reject malformed geometry before SDK or mutation" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var ctx: Context = undefined; // no field may be read on these rejection paths
     const config = std.mem.zeroes(EncoderConfig);
     const source: AttentionSource = .{ .sequence = 177, .all_valid = true };
@@ -837,6 +850,7 @@ test "encoder logical metadata public receivers reject malformed geometry before
 }
 
 test "encoder graph source reuse requires exact source RMS launch geometry" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var config = std.mem.zeroes(EncoderConfig);
     config.hidden_size = 512;
     config.num_hidden_layers = 24;
@@ -852,6 +866,7 @@ test "encoder graph source reuse requires exact source RMS launch geometry" {
 }
 
 test "encoder whole PLE allowance funds exact source bank without expanding other arena or total limits" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var preview: ArenaPreview = .{};
     var request: prepared.Arena = .{ .kind = .encoder, .batch = 1, .sequence = 4096, .mask_kind = 0, .sizes = @splat(0) };
     request.sizes[0] = arena_limit;
@@ -874,6 +889,7 @@ test "encoder whole PLE allowance funds exact source bank without expanding othe
 }
 
 test "source vision fixed attention plane extends only its entry and preserves total retained ceiling" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var preview: ArenaPreview = .{};
     var request: prepared.Arena = .{ .kind = .vision, .batch = 1, .sequence = 2520, .grid_x = 60, .grid_y = 39, .mask_kind = 1, .sizes = @splat(0) };
     const fixed = (try @import("../ops/cuda/bf16_tiled_attention.zig").WorkspaceLayout.resolve(2520, 12, 0)).bytes;
@@ -903,6 +919,7 @@ test "source vision fixed attention plane extends only its entry and preserves t
 }
 
 test "encoder replay invalidates when attention or BLAS workspace moves" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var arena = Arena{};
     arena.setAttentionWorkspaces(11, 22, 7, 33);
     try std.testing.expect(arena.attentionWorkspacesMatch(11, 22, 7, 33));
@@ -912,16 +929,9 @@ test "encoder replay invalidates when attention or BLAS workspace moves" {
     try std.testing.expect(!arena.attentionWorkspacesMatch(11, 22, 7, 34));
 }
 
-/// Optional, single-request BF16 token rows widened into caller-owned F32 buffers.
-pub const TokenStates = union(enum) {
-    projected: []f32,
-    dual: struct { layer: usize, intermediate: []f32, final: []f32 },
-};
-
 /// Statically bound model composition; tuned kernels and prepared buffer
 /// ownership remain in the CUDA provider. This adds no runtime dispatch.
 pub const EncoderInvocation = struct {
-    states: ?TokenStates = null,
     policy: EncoderPolicy,
     config: EncoderConfig,
     batch: usize,
@@ -1025,14 +1035,11 @@ pub const EncoderInvocation = struct {
                 try module.launchResidual(&self.ctx, hidden_buf, hidden_buf, bbuf, null, @intCast(rows * hidden), 1, 0);
                 try module.launchScaleDevice(&self.ctx, hidden_buf, hidden_buf, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "layer_scalar")), @intCast(rows * hidden));
             }
-            if (job.states) |out| if (out == .dual and out.dual.layer == layer_index + 1) try Operations.readTokenRows(self, hidden_buf, out.dual.intermediate);
         }
         try module.launchRmsNormScheduled(&self.ctx, a, hidden_buf, try weight(self, @import("../architectures/embedding_gemma2_reference.zig").WeightNames.final_norm), @intCast(rows), @intCast(reference_rows), @intCast(hidden), config.rms_norm_eps, .contiguous_four_lane);
         try Operations.matmul(self, module, bbuf, a, try weight(self, @import("../architectures/embedding_gemma2_reference.zig").WeightNames.output_projection), rows, hidden, config.outputDim(), .{ .arithmetic = policy.matmul_arithmetic, .workspace = attention_workspace });
-        if (job.states) |out| switch (out) {
-            .dual => |v| try Operations.readTokenRows(self, a, v.final),
-            .projected => |v| try Operations.readTokenRows(self, bbuf, v),
-        };
         try module.launchMeanL2(&self.ctx, full, bbuf, mask, @intCast(batch), @intCast(encoder_sequence), config.outputDim());
     }
 };
+
+const built_architectures = @import("../architectures/built.zig");

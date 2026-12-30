@@ -140,11 +140,9 @@ The tuned profile currently uses these conservative defaults:
 
 - Q4_0 x Q8_1 generated LM-head argmax: on.
 - Generated Q6_K x Q8_1 LM-head argmax: off.
-- Generated decode attention: off.
 - Generated paged score-prework attention: evidence-bound automatic selection
   on qualified SM89 Gemma 4 F16 routes; explicit off remains the rollback.
-- Generated E2B FFN coupled pair/down, exact-F32, and pair-only kernels: off.
-- SM89 GGML-Q8_1 E2B FFN and BF16 cuBLASLt first-use tuning profiles: off.
+- BF16 cuBLASLt first-use tuning profile: off.
 - GQA prefill: typed `required-fast` profile; an unavailable or ineligible fast
   route fails the performance run instead of silently falling back. Set
   `ANTFLY_GQA_PREFILL_USE_RUNTIME_DEFAULT=1` (with no explicit profile) to keep
@@ -260,9 +258,6 @@ Flash prefill kernel uses the compile-time `kThreads == 256` stride in its
 hot cooperative K/V-load loops, which lets ptxas unroll those loads without
 changing launch geometry, shared-memory layout, or occupancy.
 
-`ANTFLY_INFERENCE_CUDA_SM89_Q4_0_Q8_1=ggml-ffn-v1` selects the experimental
-single-row E2B GGML-Q8_1 FFN route. Its default is `off`, and qualification is
-scoped to SM89. Likewise,
 `ANTFLY_INFERENCE_CUDA_CUBLASLT_BF16_TUNING_PROFILE=sm89-prefill` is an
 experimental SM89-only BF16 prefill profile. That typed profile is fixed at 8
 algorithm candidates, 3 warmups, 10 timed iterations, and a minimum of 32
@@ -307,32 +302,8 @@ its CI floor and promotion threshold are under Server Batching.
 ## Model-Neutral Kernel Catalog
 
 The checked-in AOT catalog selects kernels by semantic operation signature,
-runtime shape, and target, not by model name or layer index. Inspect a GGUF from
-the inference package directory:
-
-```sh
-cd zig/pkg/inference
-ZIG=../../../.tools/zig-x86_64-linux-0.17.0/zig
-MODEL=../../../path/to/model.gguf
-
-$ZIG build quant-kernel-codegen -- --inspect-model "$MODEL"
-$ZIG build quant-kernel-codegen -- --check-model "$MODEL"
-```
-
-Both model commands are read-only and emit
-`antfly.quant_kernel.model_inventory.v1` JSON. `--inspect-model` always reports
-the inventory. `--check-model` also exits nonzero when `coverage.complete` is
-false, meaning a required quantized operation or attention topology is not
-represented by the compiler's semantic catalog. Backend route fields are
-reported separately.
-
-Exact AOT status is intentionally a second dimension. `aot_resolutions` records
-target-specific `aot_resolved`, `aot_missing`, or `semantic_unsupported` status,
-the kernel and source fingerprints, and `production_enabled`. An exact AOT miss
-is an optimization gap and does not fail the semantic model check. The
-`aot_targets` summary counts exact hits and misses; `all_signatures_resolved`
-means every emitted signature probe resolved, not that every possible runtime
-route is promoted.
+runtime shape, and target, not by model name or layer index. (The GGUF model
+inventory, `--inspect-model`/`--check-model`, went with quant-kernel-codegen.)
 
 The checked-in catalog currently records CUDA `sm_89` benchmark evidence. Its scope is
 selected Q4_0 and Q4_K row-1 matmuls, Q4_0 x Q8_1 fused FFN shapes, Q6_K x
@@ -351,26 +322,23 @@ of execution compatibility.
 `production_enabled` records benchmark qualification; it does not imply
 runtime-default dispatch. The five qualified Q4_0 routes require their positive
 runtime opt-ins, and the master disable gate remains authoritative. The
-1536-wide FFN, Q4_K, Q6_K argmax, and generated-attention entries remain
+1536-wide FFN, Q4_K, and Q6_K argmax entries remain
 candidates; the 2560 x 10240 FFN pair/down entries are production-qualified but
 runtime-default-off. Q4_K candidates are not runtime-wired. The Q6_K argmax
 stage-1 candidates are runtime-wired behind a disabled opt-in and must pass
-device parity and target-specific performance gates before promotion. The dense split-KV attention route remains dev-only
-because its reordered partial-softmax merge does not satisfy the long-output
-parity contract. The paged score-prework route instead parallelizes only QK
-scores and retains the production chronological softmax recurrence.
+device parity and target-specific performance gates before promotion. The
+paged score-prework route parallelizes only QK scores and retains the
+production chronological softmax recurrence.
 
-Generated attention remains opt-in through
-`ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE=1`; the standard server and
-tuned CLI profile leave that gate off. Its default split-KV threshold is 512,
-and `ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SPLIT_KV_MIN_TOKENS` can select
-another threshold for an explicit experiment. Set
-`ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SPLIT_KV_SPLITS` to `2`, `4`, or `8`
-to select a dev-only reduction schedule; it defaults to `8`. Each split count
-uses a distinct CUDA graph replay key, and none is production-enabled. Do not
-enable split-KV in a production profile or promote the dense split-KV
-generated-attention catalog entries until a long-output, multi-model parity
-corpus passes; only the exact score-prework composites carry promotion.
+The generated serial/split-KV decode-attention route
+(`ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE`, with its
+`ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SPLIT_KV_MIN_TOKENS` and
+`ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SPLIT_KV_SPLITS` knobs) was deleted
+on 2026-12-29: it gave the same tokens and no gain on GB10 Gemma 4 E2B/E4B
+decode through the plan path. The SM89 split-K online decode profile
+(`ANTFLY_INFERENCE_CUDA_GQA_DECODE_PROFILE=splitk-online-sm89`) was deleted the
+same day; the plan path never reached it. The `quant-kernel-cuda-attention-diff`
+harness, which covered only the split-KV candidates, went with them.
 
 The paged TurboQuant candidate uses a typed, fail-closed selector. With
 `ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK` unset, automatic
@@ -395,44 +363,17 @@ chronological alpha/beta sequence in bounded shared memory, one block barrier
 publishes it, and every output lane replays the original value recurrence. This
 replaces two whole-block barriers per visible key with one barrier per head
 without reordering any floating-point operation that contributes to the result.
-The module-level buffer remains the larger legacy split-workspace reservation
-so enabling a candidate cannot perturb allocation/graph topology; each exact
-launch validates and exposes only its typed 16/128-KiB active score slice.
-The split-K score/counter workspace is currently module-owned, which is valid
-only for batch one with continuous batching disabled and a serialized stream;
-a genuinely concurrent runtime must make that workspace request- or
-stream-owned instead before split-K decode can be promoted.
+The module-level score workspace is allocated once at load so enabling the
+route cannot perturb allocation/graph topology; each exact launch validates and
+exposes only its typed 16/128-KiB active score slice.
 
-Exact score-prework takes precedence over the numerically divergent
-split-summary experiment. CUDA graph replay keys aggregate a route bit for
-every observed attention policy (fallback, explicit F32 control, Gemma 4 F16
-local, and Gemma 4 F16 global). The split schedule remains in the key whenever
-any policy still uses it and is normalized away only when every policy uses
-score-prework. This makes the 511-to-512 automatic crossover, F16/F32 storage
+CUDA graph replay keys aggregate a route bit for every observed attention
+policy (fallback, explicit F32 control, Gemma 4 F16 local, and Gemma 4 F16
+global). This makes the 511-to-512 automatic crossover, F16/F32 storage
 change, local/global workspace topology, and mixed local/global models explicit
 replay boundaries. The shared tuning wrapper leaves the variable absent so the
 qualified automatic selector remains authoritative; release controls can pin
 it to `0`, and explicit candidate qualification can pin it to `1`.
-
-For raw numerical diagnosis, use the differential harness. It bypasses runtime
-routing and graph replay, launches the handwritten fast decode kernel alongside
-generated serial and split-KV kernels directly, and reports bitwise mismatches,
-maximum absolute/relative error, and maximum F32 ULP distance. The default
-corpus covers head dimensions 256 and 512 with random, near-tie softmax, and
-cancellation-heavy inputs:
-
-```sh
-cd zig/pkg/inference
-../../../.tools/zig-x86_64-linux-0.17.0/zig build \
-  quant-kernel-cuda-attention-diff -Dcuda=true -Dmetal=false \
-  -Dcuda-artifacts=sm89 -Doptimize=fast -- --kv-len 1024
-```
-
-Use `--head-dim`, `--heads`, `--kv-heads`, `--pattern`, and
-`--split-count 2|4|8|all` to isolate a dense topology and reduction schedule.
-`--query-position` and `--sliding-window` isolate individual split boundaries.
-`--max-abs`, `--max-ulp`, and `--require-bitwise` turn the report into a
-failure gate; `--json` emits `antfly.cuda_attention_diff.v2` for automation.
 
 For the production paged-KV ABI, use the score-prework differential. The build
 step compiles both generated candidates with the pinned CUDA 13.2 toolkit,
@@ -501,13 +442,6 @@ python3 scripts/gemma4/validate_gemma4_cuda_candidate.py \
 > Durable decisions from it are in Model-Neutral Kernel Catalog (the generated
 > attention / split-KV promotion policy) in this document.
 
-The raw harness isolates the source of dense split-KV drift: generated serial
-matches the handwritten fast kernel bitwise, and each split partition's local
-recurrence is also bitwise. The first mismatch occurs when stage 2 merges a
-multi-token partition summary into the preceding online-softmax state. The
-paged score-prework route avoids that merge by parallelizing only score
-calculation, then applying the canonical chronological softmax/value recurrence.
-
 Inventory `coverage.complete`, `cuda_route_complete`, and
 `metal_route_complete` describe semantic/runtime-route availability, not exact
 AOT promotion. The legacy `*_catalog_complete` fields are compatibility aliases
@@ -518,70 +452,24 @@ model tensors; `quantized_operation_count` counts active decode operations after
 shared-KV and omitted-V rules. Every numeric fingerprint also has a canonical
 16-digit `*_fingerprint_hex` field for lossless JSON consumers.
 
-Enable catalog FFN candidates with the model-neutral gate:
+With JSON timing enabled, the top-level `quant_kernel_plan` object reports
+`planned`, `handwritten_production`, `generated_production`,
+`generated_candidates`, `unsupported_routes`, `fast_path_misses`, and granular
+fallback reasons.
 
-```sh
-ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_CATALOG_FFN_CANDIDATES=1
-```
+The generated Q6_K x Q8_1 LM-head stage-1 candidates
+(`antfly_q6_k_q8_1_argmax_rows1_k{2560,3840}_tile8_v1`) were deleted on
+2026-12-29 with their switch. They were bitwise-equal to the hand-written
+stage 1 but only marginally faster on a Gemma 4 12B Q4_K_M run, and none of
+the Gemma 4 QAT checkpoints (Q4_0 heads) reached them.
 
-`ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN` is the legacy alias. It supplies
-the default only when the catalog gate is unset, so the catalog gate takes
-precedence. Keep candidates disabled in production until parity and repeated
-full-model performance gates pass.
-
-With JSON timing enabled, use
-`cuda.generated_kernel_catalog_resolve_attempts`,
-`cuda.generated_kernel_catalog_resolve_misses`,
-`cuda.generated_kernel_catalog_hits`, and
-`cuda.generated_kernel_catalog_fallbacks`. Resolve misses identify unsupported
-shapes or targets; fallbacks identify a resolved kernel that failed to launch.
-The top-level
-`quant_kernel_plan` object reports `planned`, `handwritten_production`,
-`generated_production`, `generated_candidates`, `unsupported_routes`,
-`fast_path_misses`, and granular fallback reasons. The E2B-named pair/down hit
-and fallback counters remain compatibility telemetry.
-
-The generated Q6_K x Q8_1 LM-head stage-1 candidates are guarded by:
-
-```sh
-ANTFLY_INFERENCE_CUDA_GENERATED_Q6_K_Q8_1_LM_HEAD_ARGMAX=1
-```
-
-They are deliberately limited to greedy, unsuppressed `rows=1`,
-`out_dim=262144` LM heads with `in_dim=2560` or `3840`. The route retains the
-existing Q8_1 quantizer, partial workspace, shared argmax reducer, token
-handoff, and graph-replay behavior; only stage 1 is generated. The standard
-tuning profile leaves this gate at `0`. The candidate validator requires an
-explicit `--model` because the default E2B QAT fixture has a Q4_0 LM head and
-cannot exercise this Q6_K route. Use a GGUF whose output tensor is Q6_K, then
-validate exact tokens, replay, and route telemetry before comparing throughput:
-
-```sh
-zig/pkg/inference/scripts/gemma4/validate_gemma4_cuda_candidate.py \
-  --candidate q6-k-q8-1-lm-head-argmax \
-  --model .models/google/gemma-4-12B-it-q4_k/gemma-4-12B-it-Q4_K_M.gguf \
-  --config-label l4-sm89-q6-lm-head \
-  --lengths 64 128 256 512 --repeats 5 \
-  --min-candidate-ratio 1.00 --max-cv 0.02 \
-  --output-dir /tmp/antfly-q6-lm-argmax-validation
-```
-
-The current generated body specializes Q6 sub-layout unpacking while
-preserving the four dependent DP4A operations and the complete floating-point
-reduction order, uses substantially fewer registers with no local memory
-versus the handwritten Q6 stage-1 baseline, and is bitwise-equal at every
-stage-1 partial value and index. This has not cleared the production gate: a
-full Gemma 4 12B Q4_K_M graph-replay run had exact token IDs, required route
-hits, and zero fallbacks, but only a marginal paired throughput ratio. Keep
-the gate off until a larger end-to-end improvement is demonstrated.
-
-Regenerate owned sources only after changing compiler or catalog inputs, then
+Regenerate owned regions only after changing compiler or catalog inputs, then
 check the result:
 
 ```sh
-$ZIG build quant-kernel-codegen -- --write
-$ZIG build quant-kernel-codegen -- --check
-$ZIG build quant-kernel-codegen -- --check-metal  # Requires the Metal toolchain.
+$ZIG build tile-kernel-codegen -- --write
+$ZIG build tile-kernel-codegen -- --check
+$ZIG build quant-kernel-metal-check  # Requires the Metal toolchain.
 ```
 
 ## Paired Comparison
@@ -599,11 +487,8 @@ WARMUPS=1 REPEATS=3 PROMPT='Here is a sentence about ants:' \
 ANTFLY_TOKENS=255 LLAMA_TOKENS=256 \
 ANTFLY_CACHE_DTYPE=f32 LLAMA_CACHE_TYPE_K=f32 LLAMA_CACHE_TYPE_V=f32 \
 ANTFLY_DECODE_GRAPH_REPLAY=required REQUIRE_GRAPH_REPLAY=1 \
-ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE=0 \
 ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX=1 \
-ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN=0 \
-REQUIRE_GENERATED_ATTENTION=0 REQUIRE_LM_HEAD_ARGMAX=1 \
-REQUIRE_GENERATED_E2B_FFN=0 \
+REQUIRE_LM_HEAD_ARGMAX=1 \
 MIN_LLAMA_THROUGHPUT_RATIO=0 MIN_COMPARABLE_THROUGHPUT_RATIO=0 \
 MIN_ANTFLY_TOK_S=0 MAX_ANTFLY_TOK_S_CV=0.02 \
   zig/pkg/inference/scripts/gemma4/gemma4_qat_llamacpp_pair_benchmark.sh
@@ -626,24 +511,19 @@ targets:
 zig/pkg/inference/scripts/gemma4/benchmark_gemma4_cuda_matrix.py \
   --lengths 64 128 256 512 --target-length 256 \
   --min-antfly-tok-s 0 --min-comparable-ratio 0 --max-cv 1 \
-  --no-require-generated-attention --collect-only
+  --collect-only
 ```
 
 The matrix still evaluates healthy persistent graph replay by default;
-`--collect-only` records a failed check without exiting nonzero. Generated
-attention is not required because the production profile keeps it off.
+`--collect-only` records a failed check without exiting nonzero.
 
 The following are aspirational gates, not current achieved values:
 
 ```sh
 zig/pkg/inference/scripts/gemma4/benchmark_gemma4_cuda_matrix.py \
   --lengths 64 128 256 512 --target-length 256 \
-  --min-antfly-tok-s 120 --min-comparable-ratio 0.95 --max-cv 0.02 \
-  --no-require-generated-attention
+  --min-antfly-tok-s 120 --min-comparable-ratio 0.95 --max-cv 0.02
 ```
-
-Use `--require-generated-attention` only for an explicit attention candidate
-run after exact-token parity has passed.
 
 ## Candidate Validation
 
@@ -692,7 +572,6 @@ all fixed comparison settings in evidence:
 | `cuda.attention.gqa.prefill.tiled_f16_warp` | `required-fast` | `required-tiled-f16-warp` | Exactly 140 HD256 and 35 HD512 warp-route launches on the locked workload |
 | `cuda.attention.gqa.prefill.flash_f16_sm89` | `required-fast` | `required-flash-f16-sm89` | Exact HD256/HD512 × q512/q3 route counts (112/28/28/7) and zero eligibility/symbol fallback |
 | `cuda.attention.gqa.decode.score_prework.tiled64` | `serial` | `required-tiled64` | Serial HD256/HD512 baseline routes; tiled64 HD256/HD512 candidate routes; no serial, fast, or fallback candidate routes |
-| `cuda.decode.q4_0.ggml_q8_1_e2b_ffn` | `off` | `ggml-ffn-v1` | E2B FFN hit and zero aggregate fallback |
 | `cuda.cublaslt.bf16.prefill.sm89` | `off` | `sm89-prefill` | Tuned-plan hit and zero tuning-API fallback |
 
 For cuBLASLt, `bf16_cublaslt_tuning_heuristic_calls` is diagnostic rather than
@@ -744,10 +623,10 @@ unexpected process fail the qualification. The resulting guards are retained
 in `runtime_guards.json`, each raw pair, and the content-addressed summary
 provenance.
 
-The same preflight hashes the generated manifest, CUDA renderer and compiler
+The same preflight hashes the CUDA renderer, its templates and compiler
 sources, canonical runtime CU, PTX, fatbin, and SM89 cubin. It then runs exactly
 one untimed generated-source check
-(`zig build quant-kernel-codegen -- --check`) and one canonical CUDA artifact check
+(`zig build tile-kernel-codegen -- --check`) and one canonical CUDA artifact check
 (`regen-cuda-artifacts.sh --check --all`) before any benchmark pair. Hashes are
 compared before and after those checks and again after the complete
 qualification. This establishes freshness without recompiling inside measured
@@ -805,8 +684,7 @@ Each case must observe its dedicated HD256 and HD512 timing counters; one
 model-wide aggregate hit is insufficient. The same prefill profile qualifies
 `cuda.cublaslt.bf16.prefill.sm89`; its catalog contract enables hybrid BF16
 prefill mirrors identically in both arms, then changes only the typed tuning
-gate. Use the ordinary decode `screening`/`promotion` profiles for
-`cuda.decode.q4_0.ggml_q8_1_e2b_ffn`.
+gate.
 
 All five candidates in the table remain experimental and default-off. Candidate evidence
 does not modify or substitute for the locked E2B llama.cpp superiority gate,
@@ -834,72 +712,6 @@ exact token parity and is throughput-neutral; split-KV remains opt-in because
 its long-output parity gate still fails despite its material throughput
 advantage.
 
-The isolated E2B FFN chain kernels show a throughput edge in isolation that
-does not carry over to the full-model gate: the isolated harness synchronizes
-after each chain, while production replays a CUDA graph, so launch savings do
-not translate directly. These kernels remain dev-only. Require repeated
-full-model evidence before changing the profile default:
-
-```sh
-zig/pkg/inference/scripts/gemma4/validate_gemma4_cuda_candidate.py \
-  --candidate q4-0-q8-1-e2b-ffn \
-  --lengths 64 128 256 512 --repeats 5 \
-  --min-candidate-ratio 1.00 --max-cv 0.02 \
-  --output-dir /tmp/antfly-e2b-ffn-validation
-```
-
-The generated E2B pair-only candidate isolates the numerically safe portion of
-that chain. For rows=1, hidden width 1536, and intermediate widths 6144 or
-12288, its gate/up kernel writes the Q8_1 activation directly. The isolated
-microbenchmark compares every output byte with the existing F32
-pair-activation followed by `quantize_f32_q8_1_rows`; that boundary is exact.
-Runtime dispatch then unconditionally uses the existing handwritten Q8_1 down
-projection, preserving its established reduction order. This removes the F32
-activation intermediate and one quantization launch without inheriting the
-coupled candidate's down-projection drift.
-
-The route remains off by default until repeated full-model evidence shows both
-exact token parity and a stable end-to-end win under persistent graph replay.
-Its dedicated hit/fallback counters distinguish it from the coupled catalog
-candidate, and the validator locks the coupled and exact-F32 routes off in both
-arms:
-
-```sh
-zig/pkg/inference/scripts/gemma4/validate_gemma4_cuda_candidate.py \
-  --candidate q4-0-q8-1-e2b-ffn-pair-only \
-  --lengths 64 128 256 512 --repeats 5 \
-  --min-candidate-ratio 1.00 --max-cv 0.02 \
-  --output-dir /tmp/antfly-e2b-ffn-pair-only-validation
-```
-
-Direct experiments enable it with
-`ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_PAIR_ONLY=1`. The shared tuning
-wrapper rejects simultaneous pair-only, coupled-catalog, and exact-F32 E2B FFN
-candidates so a qualification run cannot silently measure a different route.
-
-The exact F32 E2B FFN candidate is a separate default-off route. It preserves
-the production F32 pair-activation boundary and reduction topology instead of
-the Q8-intermediate contract above. Its validator pins both arms to raw-Q4_0
-F32 pair activation and the handwritten tile4 down path: it disables the Q8
-pair/down and Q8 precompute routes, catalog E2B FFN candidates, generated Q4_0
-MMV, alternate F32 tile shapes, and Q4_0 dequant-on-upload. The resolved locks
-are recorded in `candidate_summary.json`. It then requires exact token IDs,
-persistent replay, nonzero exact pair and down hits only in the candidate, and
-zero exact-route fallbacks:
-
-The semantic AOT catalog records these as optional, production-disabled F32
-entries for model inventory and validation. Runtime dispatch remains the
-separate `ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_E2B_FFN_EXACT` direct gate;
-cataloging the artifacts does not enable that route.
-
-```sh
-zig/pkg/inference/scripts/gemma4/validate_gemma4_cuda_candidate.py \
-  --candidate q4-0-e2b-ffn-exact \
-  --lengths 64 256 --repeats 3 --capture-kv-capacity 2048 \
-  --min-candidate-ratio 1.00 --max-cv 0.02 \
-  --output-dir /tmp/antfly-e2b-ffn-exact-validation
-```
-
 ## L4 Release Evidence
 
 `zig/e2e/inference/test_cuda_gemma4_l4.py` is the explicitly flagged GPU
@@ -925,16 +737,12 @@ The runner accepts local environment inputs rather than repository variables:
 The gate refuses a device other than a single NVIDIA L4 / SM89, checks generated
 sources and checked-in CUDA artifacts, builds ReleaseFast, and runs
 `cuda-info --smoke`. It then records the fixed 255/256-token E2B f32 paired
-benchmark with persistent graph replay and candidate attention, Q6 LM-head,
-Q8-intermediate E2B FFN, pair-only E2B FFN, and exact-F32 E2B FFN routes
-disabled. It also runs
+benchmark with persistent graph replay and candidate attention and Q6 LM-head
+routes disabled. It also runs
 the 12B Q4_K_M f32 replay case twice and
 requires identical token IDs, healthy replay, and zero disabled-candidate
 counters. Every measured sample must hit the production Q8_1 DP4A linear and
-pair prefill routes and report zero hits or fallbacks from the generated Q4_0
-MMV/MM/pair/pair-Q8/down-Q8 routes. Generated-route hit and promotion evidence
-remains a separate exact-token kernel-candidate gate because the fixed release
-prompt does not exercise every generated row bucket.
+pair prefill routes.
 
 The qualification also runs the fixed five-pair score-prework screening profile
 with the checked-in long-context fixture, F16 KV, and 300 output tokens. The
@@ -945,13 +753,6 @@ and its raw samples, summary, logs, timing files, and content-addressed manifest
 are written with the other L4 evidence. Release mode also uses the stronger locked
 E2B warm-server lane below; the candidate screen is diagnostic kernel
 qualification and does not substitute for the end-to-end comparator.
-
-Those five generated Q4_0 routes therefore remain runtime opt-ins despite the
-checked-in isolated-kernel benchmarks. Enable them individually with
-`ANTFLY_INFERENCE_CUDA_GENERATED_Q4_0_{MMV,MM,PAIR,PAIR_Q8,DOWN_Q8}=1` only for
-a model-level validation run. Per-route `DISABLE_` variables override the
-matching opt-in, and `ANTFLY_INFERENCE_CUDA_DISABLE_GENERATED_Q4_0=1` is the
-single emergency rollback for all generated Q4_0 routes and candidates.
 
 Run the release lane on a dedicated NVIDIA L4 for the commit intended for release:
 

@@ -17,6 +17,8 @@ from antfly.client_generated.models import (
     InferenceContextPrepareRequest,
     InferenceGenerateChatTemplateKwargs,
     InferenceGenerateRequest,
+    InferenceMemoryModuleOptions,
+    InferenceMemoryModulePassage,
     InferenceReadRequest,
     InferenceRole,
     InferenceTextRegion,
@@ -61,6 +63,44 @@ def test_reasoning_fields_preserve_positional_arguments(effort: str | float) -> 
         "reasoning_content": "previous",
     }
     assert InferenceGenerateRequest.from_dict(body).reasoning_effort == effort
+
+
+def test_generate_memory_module_preserves_evidence_and_omits_incompatible_defaults() -> None:
+    module = InferenceMemoryModuleOptions(
+        model="lab/m", embedder="lab/e", passages=[InferenceMemoryModulePassage(id="p1", text="Berlin")]
+    )
+    request = InferenceGenerateRequest("lab/g", generation_request().messages, memory_module=module)
+    assert InferenceGenerateRequest("lab/g", request.messages).max_tokens == 256
+    assert InferenceGenerateRequest("lab/g", request.messages, memory_module=module, max_tokens=32).max_tokens == 32
+
+    def handle(req: httpx.Request) -> httpx.Response:
+        assert req.url.path == "/ai/v1/generate"
+        body = json.loads(req.content)
+        assert body["memory_module"] == module.to_dict()
+        assert set(body) <= {"memory_module", "messages", "model", "temperature", "logprobs", "stream", "ignore_eos"}
+        return httpx.Response(
+            200,
+            json={
+                "model": "lab/g",
+                "id": "1",
+                "created": 1,
+                "object": "chat.completion",
+                "choices": [],
+                "memory_diagnostics": {
+                    "model": "lab/m",
+                    "embedder": "lab/e",
+                    "abstained": False,
+                    "context_source": "supplied_documents",
+                },
+                "citations": [{"passage_id": "p1", "text": "Berlin", "start_byte": 0, "end_byte": 6}],
+            },
+        )
+
+    client = AntflyClient("http://test")
+    install_transport(client, httpx.MockTransport(handle))
+    result = client.generate(request)
+    assert result.citations and result.citations[0].passage_id == "p1"
+    assert result.memory_diagnostics and not result.memory_diagnostics.abstained
 
 
 def test_generate_request_preserves_explicit_thinking_false() -> None:

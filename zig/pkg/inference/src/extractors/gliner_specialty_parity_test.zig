@@ -60,6 +60,7 @@ pub fn verifyCapture(profile: qualification.Profile, bytes: []const u8) !void {
 }
 
 test "gliner specialty frozen PII oracle rejects drift" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const capture = platform.env.getenv("ANTFLY_GLINER_PII_CAPTURE") orelse return error.SkipZigTest;
     const bytes = try @import("../util/c_file.zig").readFileMax(a, capture, 64 * 1024 * 1024);
@@ -71,6 +72,7 @@ test "gliner specialty frozen PII oracle rejects drift" {
 }
 
 test "gliner specialty frozen GLiGuard oracle rejects drift" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const capture = platform.env.getenv("ANTFLY_GLIGUARD_CAPTURE") orelse return error.SkipZigTest;
     const bytes = try @import("../util/c_file.zig").readFileMax(a, capture, 64 * 1024 * 1024);
@@ -148,6 +150,7 @@ fn selectCaseIndices(a: std.mem.Allocator, cases: anytype, selector: ?[]const u8
 }
 
 test "gliner specialty sanitizer case selector is explicit ordered and fail closed" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const cases = [_]struct { id: []const u8 }{ .{ .id = "one" }, .{ .id = "two" } };
     const all = try selectCaseIndices(a, &cases, null);
@@ -364,20 +367,28 @@ fn parity(profile: qualification.Profile, backend: Backend) !void {
 }
 
 test "gliner specialty PII pinned native head oracle" {
+    try built_architectures.skipUnless(.gliner);
     try parity(.pii, .native);
 }
 test "gliner specialty PII pinned CUDA head oracle" {
+    try built_architectures.skipUnless(.gliner);
     try parity(.pii, .cuda);
 }
 test "gliner specialty PII pinned Metal head oracle" {
+    try built_architectures.skipUnless(.gliner);
     try parity(.pii, .metal);
 }
 test "gliner specialty GLiGuard pinned native classifier oracle" {
+    try built_architectures.skipUnless(.gliner);
     try parity(.gliguard, .native);
 }
 test "gliner specialty GLiGuard pinned CUDA classifier oracle" {
+    try built_architectures.skipUnless(.gliner);
     try parity(.gliguard, .cuda);
 }
 test "gliner specialty GLiGuard pinned Metal classifier oracle" {
+    try built_architectures.skipUnless(.gliner);
     try parity(.gliguard, .metal);
 }
+
+const built_architectures = @import("../architectures/built.zig");

@@ -116,7 +116,7 @@ fn configureNativeTool(
 
 pub fn build(b: *std.Build) void {
     const support = b.lazyImport(@This(), "cache_records") orelse return;
-    defer support.cache_records.add(b);
+    defer support.cache_records.automatic(b, "../../tools/zig_cache_gc.py");
     const product_licenses = b.lazyImport(@This(), "product_licenses") orelse return;
     b.getInstallStep().dependOn(product_licenses.installApache(b, b.path("../../.."), "antfly-inference", "share/licenses/antfly-inference"));
     defer @import("antfly_platform").finalizeMacosSdk(b);
@@ -209,6 +209,7 @@ pub fn build(b: *std.Build) void {
 
     const openapi_build = b.lazyImport(@This(), "openapi") orelse return;
     const inference_api_source = runtime_build.addInferenceApiOverride(b, openapi_build, b.path(b.pathJoin(&.{ shared_lib_root, "../scripts" })), null);
+    const architecture_selection = architectureSelection(b);
     const runtime_config: runtime_build.Config = .{
         .shared = .{
             .build_info_mod = build_info.module,
@@ -248,7 +249,8 @@ pub fn build(b: *std.Build) void {
             .link_libc = link_libc,
             .skip_openapi = skip_openapi,
             .enable_native_quant_dispatch_stats = enable_native_quant_dispatch_stats,
-            .dev_architectures = b.option([]const u8, "dev-architectures", "Development only: comma-separated architecture families compiled into antfly-inference-dev (default all; tests ignore it)") orelse "all",
+            .dev_architectures = architecture_selection.dev,
+            .test_architectures = architecture_selection.@"test",
         },
     };
     const runtime_graph = runtime_build.create(runtime_config);
@@ -352,12 +354,8 @@ pub fn build(b: *std.Build) void {
     kernel_jit_package_step.dependOn(&run_kernel_jit_package.step);
 
     const codegen = workflows_checks.createCodegen(workflow_ctx);
-    const quant_kernel_codegen_exe = codegen.quant_kernel_codegen_exe;
-    const quant_kernel_codegen_check = codegen.quant_kernel_codegen_check;
-    const quant_kernel_codegen_test_check = codegen.quant_kernel_codegen_test_check;
-
-    const quant_kernel_codegen_step = b.step("quant-kernel-codegen", "Verify dev-generated quant kernel sources are fresh");
-    quant_kernel_codegen_step.dependOn(&quant_kernel_codegen_check.step);
+    const tile_kernel_codegen_exe = codegen.tile_kernel_codegen_exe;
+    const tile_kernel_codegen_check = codegen.tile_kernel_codegen_check;
 
     // Shared Tile kernels (lib/tile), with inference adapters in src/tile:
     // one Zig description lowered to
@@ -382,27 +380,15 @@ pub fn build(b: *std.Build) void {
     const tile_tests_step = b.step("test-tile-kernels", "Check tile kernel lowerings against the scalar reference");
     tile_tests_step.dependOn(&b.addRunArtifact(tile_kernel_tests).step);
     tile_tests_step.dependOn(&shared_tile_tests_run.step);
-    const tile_kernel_codegen_exe = b.addExecutable(.{
-        .name = "antfly-tile-kernel-codegen",
-        .root_module = b.createModule(.{
-            .root_source_file = workflow_ctx.path("src/tile/codegen_main.zig"),
-            .target = b.graph.host,
-            .optimize = .debug,
-        }),
-    });
-    tile_kernel_codegen_exe.root_module.addImport("antfly_tile", tileModule(b, tile_source, b.graph.host, .debug));
     const tile_kernel_codegen_run = workflow_ctx.addRunArtifact(tile_kernel_codegen_exe);
     tile_kernel_codegen_run.addPassthruArgs();
     b.step("tile-kernel-codegen", "Verify (or --write) sources rendered from tile kernels").dependOn(&tile_kernel_codegen_run.step);
     // Keep ownership reporting a consumed contract, using the same registries
     // and the source freshness checks rather than another dispatch list.
-    const ownership_inventory = workflow_ctx.addRunArtifact(quant_kernel_codegen_exe);
+    const ownership_inventory = workflow_ctx.addRunArtifact(tile_kernel_codegen_exe);
     ownership_inventory.addArg("--inventory");
     const ownership_input = ownership_inventory.addOutputFileArg("kernel-ownership-inputs.json");
-    ownership_inventory.step.dependOn(&quant_kernel_codegen_test_check.step);
-    const ownership_tile_check = workflow_ctx.addRunArtifact(tile_kernel_codegen_exe);
-    ownership_tile_check.addArg("--check");
-    ownership_inventory.step.dependOn(&ownership_tile_check.step);
+    ownership_inventory.step.dependOn(&tile_kernel_codegen_check.step);
     const ownership_verify = b.addSystemCommand(&.{ "python3", "-B" });
     ownership_verify.addFileArg(workflow_ctx.path("scripts/kernel_ownership_inventory.py"));
     ownership_verify.addArgs(&.{ "--root", "../../..", "--inventory" });
@@ -446,13 +432,9 @@ pub fn build(b: *std.Build) void {
     const quant_kernel_metal_check_step = b.step("quant-kernel-metal-check", "Compile generated and promoted Metal quant kernels");
     var quant_kernel_metal_artifact_check_step: ?*std.Build.Step = null;
     var quant_kernel_metal_unavailable_step: ?*std.Build.Step = null;
-    if (target.result.os.tag == .macos) {
-        const quant_kernel_metal_artifact_check = b.addRunArtifact(quant_kernel_codegen_exe);
-        quant_kernel_metal_artifact_check.addArg("--check-metal");
-        quant_kernel_metal_artifact_check.step.dependOn(&quant_kernel_codegen_test_check.step);
-        quant_kernel_metal_artifact_check_step = &quant_kernel_metal_artifact_check.step;
-        quant_kernel_metal_check_step.dependOn(&quant_kernel_metal_artifact_check.step);
-    } else {
+    // The macOS offline compile check is attached where the Metal runtime
+    // check executable is defined.
+    if (target.result.os.tag != .macos) {
         const quant_kernel_metal_unavailable = b.addFail(metal_unavailable_message);
         quant_kernel_metal_unavailable_step = &quant_kernel_metal_unavailable.step;
         quant_kernel_metal_check_step.dependOn(&quant_kernel_metal_unavailable.step);
@@ -633,6 +615,11 @@ pub fn build(b: *std.Build) void {
         quant_kernel_metal_runtime_check_exe.root_module.addImport("antfly_tile", workflow_ctx.graph.tile_mod);
         configureMetal(b, quant_kernel_metal_runtime_check_exe.root_module, target, true);
         quant_kernel_metal_runtime_check_exe.root_module.link_libc = true;
+        // Offline xcrun compile of every generated Metal artifact, rendered in memory.
+        const quant_kernel_metal_artifact_check = b.addRunArtifact(quant_kernel_metal_runtime_check_exe);
+        quant_kernel_metal_artifact_check.addArg("--offline-compile");
+        quant_kernel_metal_artifact_check_step = &quant_kernel_metal_artifact_check.step;
+        quant_kernel_metal_check_step.dependOn(&quant_kernel_metal_artifact_check.step);
         const run_quant_kernel_metal_runtime_check = b.addRunArtifact(quant_kernel_metal_runtime_check_exe);
         run_quant_kernel_metal_runtime_check.addPassthruArgs();
         if (quant_kernel_metal_artifact_check_step) |metal_artifact_check_step| {
@@ -659,7 +646,6 @@ pub fn build(b: *std.Build) void {
         // exposing an independently reproducible device conformance target.
         const run_quant_recipe_runtime = b.addRunArtifact(quant_kernel_metal_runtime_check_exe);
         run_quant_recipe_runtime.addArg("--v2-conformance");
-        run_quant_recipe_runtime.step.dependOn(&quant_kernel_codegen_test_check.step);
         b.step("quant-kernel-metal-runtime-conformance", "Run generated Metal device conformance using runtime compilation").dependOn(&run_quant_recipe_runtime.step);
 
         const run_quant_kernel_metal_sweep = b.addRunArtifact(quant_kernel_metal_runtime_check_exe);
@@ -794,33 +780,6 @@ pub fn build(b: *std.Build) void {
     metal_artifacts_inputs_check.has_side_effects = true;
     b.step("metal-artifacts-inputs-check", "Verify precompiled Metal libraries match their runtime inputs (no GPU)").dependOn(&metal_artifacts_inputs_check.step);
 
-    const quant_kernel_cuda_attention_diff_step = b.step(
-        "quant-kernel-cuda-attention-diff",
-        "Run raw handwritten-vs-generated CUDA decode-attention differential checks",
-    );
-    if (enable_cuda and targetRunsOnBuildHost(b, target)) {
-        const quant_kernel_cuda_attention_diff_exe = b.addExecutable(.{
-            .name = "antfly-quant-kernel-cuda-attention-diff",
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("src/quant_kernel_cuda_attention_diff.zig"),
-                .target = target,
-                .optimize = optimize,
-            }),
-        });
-        quant_kernel_cuda_attention_diff_exe.root_module.addImport("build_options", runtime_graph.qualification_build_options_mod);
-        runtime_graph.identities.addImports(quant_kernel_cuda_attention_diff_exe.root_module);
-        quant_kernel_cuda_attention_diff_exe.root_module.link_libc = true;
-        const run_quant_kernel_cuda_attention_diff = b.addRunArtifact(quant_kernel_cuda_attention_diff_exe);
-        run_quant_kernel_cuda_attention_diff.addPassthruArgs();
-        run_quant_kernel_cuda_attention_diff.step.dependOn(&cuda_artifact_source_policy_check.step);
-        quant_kernel_cuda_attention_diff_step.dependOn(&run_quant_kernel_cuda_attention_diff.step);
-    } else {
-        const cuda_attention_diff_unavailable = b.addFail(
-            "quant-kernel-cuda-attention-diff requires a host CUDA build; pass -Dcuda=true",
-        );
-        quant_kernel_cuda_attention_diff_step.dependOn(&cuda_attention_diff_unavailable.step);
-    }
-
     const quant_kernel_cuda_paged_attention_diff_step = b.step(
         "quant-kernel-cuda-paged-attention-diff",
         "Run raw production-vs-generated paged CUDA decode-attention differential checks",
@@ -830,14 +789,18 @@ pub fn build(b: *std.Build) void {
             "bash",
             "scripts/compile-generated-cuda-candidate.sh",
         });
-        compile_score_prework_hd256.addFileArg2(b.path("src/ops/cuda/generated/attention_decode_score_prework_hd256.cu"), .{ .make_absolute = true });
+        const emit_score_prework_hd256 = workflow_ctx.addRunArtifact(tile_kernel_codegen_exe);
+        emit_score_prework_hd256.addArgs(&.{ "--emit-cuda-attention", "gqa_decode_score_prework_hd256_f32" });
+        compile_score_prework_hd256.addFileArg2(emit_score_prework_hd256.addOutputFileArg("attention_decode_score_prework_hd256.cu"), .{ .make_absolute = true });
         const score_prework_hd256_cubin = compile_score_prework_hd256.addOutputFileArg2("attention_decode_score_prework_hd256.sm89.cubin", .{ .make_absolute = true });
 
         const compile_score_prework_hd512 = b.addSystemCommand(&.{
             "bash",
             "scripts/compile-generated-cuda-candidate.sh",
         });
-        compile_score_prework_hd512.addFileArg2(b.path("src/ops/cuda/generated/attention_decode_score_prework_hd512.cu"), .{ .make_absolute = true });
+        const emit_score_prework_hd512 = workflow_ctx.addRunArtifact(tile_kernel_codegen_exe);
+        emit_score_prework_hd512.addArgs(&.{ "--emit-cuda-attention", "gqa_decode_score_prework_hd512_f32" });
+        compile_score_prework_hd512.addFileArg2(emit_score_prework_hd512.addOutputFileArg("attention_decode_score_prework_hd512.cu"), .{ .make_absolute = true });
         const score_prework_hd512_cubin = compile_score_prework_hd512.addOutputFileArg2("attention_decode_score_prework_hd512.sm89.cubin", .{ .make_absolute = true });
 
         const quant_kernel_cuda_paged_attention_diff_exe = b.addExecutable(.{
@@ -929,33 +892,6 @@ pub fn build(b: *std.Build) void {
         quant_kernel_cuda_paged_prefill_diff_step.dependOn(&cuda_paged_prefill_diff_unavailable.step);
     }
 
-    const quant_kernel_cuda_ffn_diff_step = b.step(
-        "quant-kernel-cuda-ffn-diff",
-        "Run raw handwritten-vs-generated CUDA exact F32 E2B FFN differential checks",
-    );
-    if (enable_cuda and targetRunsOnBuildHost(b, target)) {
-        const quant_kernel_cuda_ffn_diff_exe = b.addExecutable(.{
-            .name = "antfly-quant-kernel-cuda-ffn-diff",
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("src/quant_kernel_cuda_ffn_diff.zig"),
-                .target = target,
-                .optimize = optimize,
-            }),
-        });
-        quant_kernel_cuda_ffn_diff_exe.root_module.addImport("build_options", runtime_graph.qualification_build_options_mod);
-        runtime_graph.identities.addImports(quant_kernel_cuda_ffn_diff_exe.root_module);
-        quant_kernel_cuda_ffn_diff_exe.root_module.link_libc = true;
-        const run_quant_kernel_cuda_ffn_diff = b.addRunArtifact(quant_kernel_cuda_ffn_diff_exe);
-        run_quant_kernel_cuda_ffn_diff.addPassthruArgs();
-        run_quant_kernel_cuda_ffn_diff.step.dependOn(&cuda_artifact_source_policy_check.step);
-        quant_kernel_cuda_ffn_diff_step.dependOn(&run_quant_kernel_cuda_ffn_diff.step);
-    } else {
-        const cuda_ffn_diff_unavailable = b.addFail(
-            "quant-kernel-cuda-ffn-diff requires a host CUDA build; pass -Dcuda=true",
-        );
-        quant_kernel_cuda_ffn_diff_step.dependOn(&cuda_ffn_diff_unavailable.step);
-    }
-
     const quant_kernel_local_check_step = b.step("quant-kernel-local-check", "Run local quant kernel compiler readiness checks");
     const quant_kernel_metal_local_check_step = b.step("quant-kernel-metal-local-check", "Run local Metal quant kernel compiler readiness checks");
     quant_kernel_metal_local_check_step.dependOn(quant_kernel_metal_check_step);
@@ -966,7 +902,7 @@ pub fn build(b: *std.Build) void {
     quant_kernel_metal_local_check_step.dependOn(quant_kernel_metal_production_regression_step);
     quant_kernel_metal_local_check_step.dependOn(quant_kernel_metal_blocker_evidence_step);
     quant_kernel_metal_local_check_step.dependOn(quant_kernel_metal_blocker_strict_step);
-    quant_kernel_local_check_step.dependOn(&quant_kernel_codegen_test_check.step);
+    quant_kernel_local_check_step.dependOn(&tile_kernel_codegen_check.step);
     quant_kernel_local_check_step.dependOn(&cuda_artifact_source_policy_check.step);
     if (enable_metal and target.result.os.tag == .macos and targetRunsOnBuildHost(b, target)) {
         quant_kernel_local_check_step.dependOn(quant_kernel_metal_local_check_step);
@@ -1619,7 +1555,6 @@ pub fn build(b: *std.Build) void {
     );
     e2b_prefill_route_check_step.dependOn(e2b_prefill_route_tail.?);
 
-    workflows_benches.addCudaFlashPrefill(workflow_ctx);
     workflows_benches.addPagedAttention(workflow_ctx);
     if (workflow_ctx.backend.enable_cuda) workflows_benches.addPlanInference(workflow_ctx);
 
@@ -1783,47 +1718,17 @@ pub fn build(b: *std.Build) void {
     const qwen3_embedding_e2e_bench_step = b.step("bench-qwen3-embedding-e2e", "Run pretokenized Qwen3-Embedding encoder E2E benchmarks");
     qwen3_embedding_e2e_bench_step.dependOn(&run_qwen3_embedding_e2e_bench.step);
 
-    const glide_bench_exe = b.addExecutable(.{
-        .name = "antfly-inference-glide-bench",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench/glide_bench.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    glide_bench_exe.root_module.addImport("build_options", build_options_mod);
-    glide_bench_exe.root_module.addImport("ml", ml_mod);
-    if (pjrt_mod) |pjrt| glide_bench_exe.root_module.addImport("pjrt", pjrt);
-    glide_bench_exe.root_module.addImport("inference_linalg", inference_linalg_mod);
-    glide_bench_exe.root_module.addImport("inference_hf_tokenizer", inference_hf_tokenizer_mod);
-    glide_bench_exe.root_module.addImport("antfly_image", antfly_image_mod);
-    glide_bench_exe.root_module.addImport("inference_audio", inference_audio_mod);
-    glide_bench_exe.root_module.addImport("protobuf", protobuf_mod);
-    glide_bench_exe.root_module.addImport("onnx_graph", onnx.graph);
-    glide_bench_exe.root_module.addImport("onnx_data", onnx.data);
-    glide_bench_exe.root_module.addImport("inference_internal", inference_internal_mod);
-    runtime_graph.identities.addImports(glide_bench_exe.root_module);
-    configureNativeTool(b, glide_bench_exe, target, enable_system_blas, blas_root, false);
-    const install_glide_bench = b.addInstallArtifact(glide_bench_exe, .{});
-    glide_bench_exe.root_module.strip = strip;
-    const glide_bench_install_step = b.step("glide-bench", "Build the GLiDE parity/throughput benchmark");
-    glide_bench_install_step.dependOn(&install_glide_bench.step);
-    const run_glide_bench = b.addRunArtifact(glide_bench_exe);
-    run_glide_bench.addPassthruArgs();
-    const glide_bench_step = b.step("bench-glide", "Run GLiDE decision backbone parity/throughput benchmark over a reference fixture");
-    glide_bench_step.dependOn(&run_glide_bench.step);
     // The real-checkpoint parity test links the complete session loader.
     // Keep it out of the smaller operator regression test closure.
     inline for (.{
-        .{ "glide-cuda", "GLiDE CUDA", 9, "Run focused GLiDE CUDA qualification and operator regressions" },
-        .{ "decider-cuda", "Decider CUDA", 12, "Check Perplexity Decider CUDA against an upstream text fixture" },
+        .{ "decider-cuda", "Decider CUDA", 12, "Run focused Decider CUDA qualification, operator regressions and the upstream text fixture check" },
         .{ "decider-metal", "Decider Metal", 12, "Check Perplexity Decider on Metal against an upstream text fixture" },
         .{ "lightonocr3", "LightOnOCR3", 12, "Check the LightOnOCR-3 tower, reader and plan paths (build with install-test-lightonocr3, run under the GPU lock)" },
     }) |suite| {
         const cuda_tests = b.addTest(.{
             .name = suite[0] ++ "-tests",
             .max_rss = suite[2] * 1024 * 1024 * 1024,
-            .filters = if (std.mem.eql(u8, suite[0], "glide-cuda"))
+            .filters = if (std.mem.eql(u8, suite[0], "decider-cuda"))
                 &.{ suite[1], "CUDA gated projection", "cuDNN dense grouped text attention" }
             else if (std.mem.eql(u8, suite[0], "decider-metal"))
                 &.{ suite[1], "Metal packed depthwise gated delta" }
@@ -1832,7 +1737,7 @@ pub fn build(b: *std.Build) void {
             else
                 &.{suite[1]},
             .root_module = b.createModule(.{
-                .root_source_file = b.path("src/test_glide_cuda.zig"),
+                .root_source_file = b.path("src/test_decider_cuda.zig"),
                 .target = target,
                 .optimize = optimize,
                 .link_libc = true,
@@ -1847,25 +1752,26 @@ pub fn build(b: *std.Build) void {
         // Build without running, for a run under a host's GPU lock.
         b.step("install-test-" ++ suite[0], "Install the " ++ suite[1] ++ " test binary").dependOn(&b.addInstallArtifact(cuda_tests, .{}).step);
     }
-    // GLiDE config, prompt, token-wrap and public-contract tests without the
-    // model runtime. ANTFLY_GLIDE_REFERENCE enables reference prompt/id parity.
-    const glide_tests = b.addTest(.{
-        .filters = &.{ "models.glide.test.", "finetune.glide_merge.test.", "architectures.glide_residual.test.", "pipelines.glide_prompt.test.", "pipelines.glide_parity_test.test." },
+    // Decider config, prompt, token and public-contract tests without the
+    // model runtime.
+    const decider_tests = b.addTest(.{
+        .filters = &.{ "models.decider.test.", "finetune.decider_merge.test.", "architectures.decider_residual.test.", "pipelines.decider_prompt.test." },
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/test_glide.zig"),
+            .root_source_file = b.path("src/test_decider.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
         }),
     });
-    glide_tests.root_module.addImport("inference_tokenizer", inference_tokenizer_mod);
-    glide_tests.root_module.addImport("inference_hf_tokenizer", inference_hf_tokenizer_mod);
-    glide_tests.root_module.addImport("antfly_platform", configured_platform_mod);
-    glide_tests.root_module.addImport("antfly_tile", runtime_graph.tile_mod);
-    glide_tests.root_module.addImport("antfly_runtime_abi", runtime_graph.runtime_abi_mod);
-    glide_tests.root_module.addImport("antfly_document_runs", runtime_graph.document_runs_mod);
-    glide_tests.root_module.addImport("antfly_decisions", b.modules.get("antfly_decisions").?);
-    b.step("test-glide", "Run GLiDE prompt/token parity and decision contract tests").dependOn(&b.addRunArtifact(glide_tests).step);
+    decider_tests.root_module.addImport("inference_tokenizer", inference_tokenizer_mod);
+    decider_tests.root_module.addImport("inference_hf_tokenizer", inference_hf_tokenizer_mod);
+    decider_tests.root_module.addImport("antfly_tile", runtime_graph.tile_mod);
+    decider_tests.root_module.addImport("build_options", build_options_mod);
+    decider_tests.root_module.addImport("antfly_platform", configured_platform_mod);
+    decider_tests.root_module.addImport("antfly_runtime_abi", runtime_graph.runtime_abi_mod);
+    decider_tests.root_module.addImport("antfly_document_runs", runtime_graph.document_runs_mod);
+    decider_tests.root_module.addImport("antfly_decisions", b.modules.get("antfly_decisions").?);
+    b.step("test-decider", "Run Decider prompt/token parity and decision contract tests").dependOn(&b.addRunArtifact(decider_tests).step);
 
     const nomic_e2e_bench_exe = b.addExecutable(.{
         .name = "antfly-inference-nomic-e2e-bench",
@@ -1954,6 +1860,7 @@ pub fn build(b: *std.Build) void {
         .name = "antfly-quant-recipe-bench",
         .root_module = b.createModule(.{ .root_source_file = b.path("src/bench_quant_recipe.zig"), .target = target, .optimize = .ReleaseFast }),
     });
+    quant_recipe_bench.root_module.addImport("antfly_tile", tileModule(b, tile_source, target, .ReleaseFast));
     b.step("bench-quant-recipes", "Compare shared SIMD decoding with the frozen scalar decoder").dependOn(&b.addRunArtifact(quant_recipe_bench).step);
     const quant_recipe_fixtures = b.addExecutable(.{
         .name = "antfly-quant-recipe-fixtures",
@@ -2041,8 +1948,9 @@ pub fn build(b: *std.Build) void {
         .test_runner = .{ .path = b.path("src/test_runner_filter.zig"), .mode = .simple },
     });
     b.step("test-memory-admission", "Run memory-policy, contention and recovery contracts without server discovery").dependOn(&b.addRunArtifact(memory_admission_tests).step);
-    b.step("test-embeddinggemma2", "Run the filtered inference suite for EmbeddingGemma 2 qualification").dependOn(&suite.run_tests.step);
-    b.step("install-embeddinggemma2-tests", "Install the filtered EmbeddingGemma2 suite for execution on another host").dependOn(&b.addInstallArtifact(tests, .{ .dest_sub_path = "embeddinggemma2-tests" }).step);
+    // The main inference suite alone (no companion roots); `test-bin` installs
+    // the same binary as zig-out/bin/antfly-inference-tests for another host.
+    b.step("test-inference", "Run the main inference test binary (honors -Dtest-architectures and test filters)").dependOn(&suite.run_tests.step);
     const video_model_root = b.createModule(.{ .root_source_file = b.path("src/inference_internal.zig"), .target = target, .optimize = optimize });
     var video_imports = inference_internal_mod.import_table.iterator();
     while (video_imports.next()) |entry| video_model_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
@@ -2110,18 +2018,6 @@ pub fn build(b: *std.Build) void {
 
     const finetune_ctx = finetune_common.fromWorkflow(workflow_ctx);
     const training_commands = finetune_tools.register(finetune_ctx);
-    // Both spellings run the same checkpoint-aware tools. Share compilation
-    // and the run node, including passthrough arguments.
-    const decision_aliases = .{
-        .{ "train-glide", "train-decider", "Train Decider readouts, decoder adapters and vision LoRA on CUDA" },
-        .{ "merge-glide", "merge-decider", "Merge a Decider adapter into its base checkpoint on CPU" },
-    };
-    for (training_commands) |command| {
-        inline for (decision_aliases) |alias| {
-            if (std.mem.eql(u8, command.executable.name, alias[0]))
-                b.step(alias[1], alias[2]).dependOn(&command.run.step);
-        }
-    }
     if (enable_cuda) {
         const install = b.step("install-cuda-trainers", "Install resident CUDA training commands for distributed launches");
         if (target.result.os.tag == .linux) {
@@ -2140,13 +2036,8 @@ pub fn build(b: *std.Build) void {
         }
         for (training_commands) |command| {
             const name = command.executable.name;
-            inline for (decision_aliases) |alias| {
-                if (std.mem.eql(u8, name, alias[0])) {
-                    install.dependOn(&b.addInstallArtifact(command.executable, .{}).step);
-                    install.dependOn(&b.addInstallArtifact(command.executable, .{ .dest_sub_path = alias[1] }).step);
-                }
-            }
-            if (std.mem.eql(u8, name, "train-embeddinggemma2") or std.mem.eql(u8, name, "train-gliner25"))
+            if (std.mem.eql(u8, name, "train-decider") or std.mem.eql(u8, name, "merge-decider") or
+                std.mem.eql(u8, name, "train-embeddinggemma2") or std.mem.eql(u8, name, "train-gliner25"))
                 install.dependOn(&b.addInstallArtifact(command.executable, .{}).step);
         }
     }
@@ -2175,7 +2066,7 @@ pub fn build(b: *std.Build) void {
         quant_kernel_local_check_step.dependOn(&run_quant_kernel_cuda_microbench_tests.step);
     }
     const default_test_step = workflows_tests.addDefault(workflow_ctx, suite, .{
-        .codegen = quant_kernel_codegen_test_check,
+        .codegen = tile_kernel_codegen_check,
         .cuda_source = cuda_artifact_source_policy_check,
         .metal_runtime = run_quant_kernel_metal_runtime_check_tests,
         .bge_benchmark = run_bge_m3_e2e_bench_tests,
@@ -2187,7 +2078,7 @@ pub fn build(b: *std.Build) void {
     const install_tests = b.addInstallArtifact(tests, .{
         .dest_sub_path = "antfly-inference-tests",
     });
-    const test_bin_step = b.step("test-bin", "Build unit test binary without running");
+    const test_bin_step = b.step("test-bin", "Install the main inference test binary as zig-out/bin/antfly-inference-tests without running it (honors -Dtest-architectures)");
     test_bin_step.dependOn(&install_tests.step);
 
     const wasm_compute_tests = b.addTest(.{
@@ -2807,4 +2698,18 @@ fn buildArguments(b: *std.Build) ?[]const []const u8 {
         .list => |values| values.items,
         else => null,
     };
+}
+
+/// Development-only architecture narrowing. `-Ddev-architectures` prunes
+/// antfly-inference-dev; `-Dtest-architectures` prunes the test binaries
+/// (see src/architectures/built.zig). Gates and CI must build every family:
+/// with `CI` or `ANTFLY_GATE` set in the environment, either option fails
+/// the build, and a pruned test binary refuses to run under ANTFLY_GATE=1.
+fn architectureSelection(b: *std.Build) struct { dev: []const u8, @"test": []const u8 } {
+    const dev = b.option([]const u8, "dev-architectures", "Development only: comma-separated architecture families compiled into antfly-inference-dev (default all; tests ignore it)") orelse "all";
+    const tests = b.option([]const u8, "test-architectures", "Development only: comma-separated architecture families compiled into the test binaries (default all; independent of -Ddev-architectures)") orelse "all";
+    const gate = b.graph.environ_map.get("ANTFLY_GATE") != null or b.graph.environ_map.get("CI") != null;
+    if (gate and !(std.mem.eql(u8, dev, "all") and std.mem.eql(u8, tests, "all")))
+        std.debug.panic("-Ddev-architectures / -Dtest-architectures are development-only; a gate or CI build (CI or ANTFLY_GATE set) must build every family (got dev={s} test={s})", .{ dev, tests });
+    return .{ .dev = dev, .@"test" = tests };
 }

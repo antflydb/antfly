@@ -386,6 +386,27 @@ pub const NativeDecodeState = struct {
         try storage.reserveDeviceTokenCapacity(self.sequence_id.?, token_capacity, token_limit);
     }
 
+    /// Reserve, before the first prompt row is written, the pages a replayed
+    /// request reaches by its last step: its replay capacity, or the planned
+    /// steps' reserve ahead of the last row where that is more. A device
+    /// layer then takes its whole request in one allocation
+    /// (`CudaKvDeviceStorage.ensureLayer`) instead of doubling through the
+    /// prompt and keeping every retired plane until the sequence ends.
+    /// Returns the reserved tokens, 0 when the request does not replay.
+    pub fn reserveFreshReplayKvCapacity(self: *NativeDecodeState, last_total_tokens: usize) !usize {
+        self.kv_block_ids_synchronized = false;
+        const lock = self.lockPagedKv();
+        defer if (lock) |mutex| mutex.unlock();
+        if (!self.isPaged() or self.total_tokens != 0 or self.sequence_id != null) return 0;
+        if (self.cudaPagedKvReplayCapacityTokens() == null) return 0;
+        const token_capacity = self.reserveCapacityTokens(last_total_tokens);
+        if (token_capacity == 0) return 0;
+        try self.ensureAttachedUnlocked();
+        try self.kv_manager.?.reserveTokenCapacity(self.sequence_id.?, token_capacity);
+        if (self.kv_storage) |storage| try storage.reserveTokenCapacity(self.sequence_id.?, token_capacity);
+        return token_capacity;
+    }
+
     pub fn prepareSelectedGlobalDonors(self: *NativeDecodeState, config: gpt_mod.Config) !void {
         const lock = self.lockPagedKv();
         defer if (lock) |mutex| mutex.unlock();

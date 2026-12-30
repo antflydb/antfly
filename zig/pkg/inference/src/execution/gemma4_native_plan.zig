@@ -147,7 +147,7 @@ pub const Plan = struct {
     /// apply operator overrides last, and retain physical/process admission.
     pub fn generationBudgetFloor(self: Plan, config: Config, backend_residency_bytes: usize, auxiliary: @import("../runtime/tier/memory.zig").Limits) !@import("../runtime/tier/memory.zig").Limits {
         const memory = @import("../runtime/tier/memory.zig");
-        const context_tokens = @min(@as(usize, config.max_position_embeddings), @import("../graph/quant_kernel_cuda_renderer.zig").FlashPrefillQueryLengthPolicy.paged_f16_q2_to_8192_128k_v2.maxContextTokens());
+        const context_tokens = @min(@as(usize, config.max_position_embeddings), @import("antfly_tile").quant_cuda_renderer.FlashPrefillQueryLengthPolicy.paged_f16_q2_to_8192_128k_v2.maxContextTokens());
         if (context_tokens < 2) return error.InvalidModelConfig;
         const component = memory.GptGenerationBudgetComponent{
             .backend = .cuda,
@@ -201,7 +201,7 @@ pub const Geometry = struct {
     /// Bound standalone execution by the installed physical query schedule.
     /// Explicit chunks and scheduler admission remain authoritative.
     pub fn prefillQueryLimit(_: Geometry) usize {
-        return @import("../graph/quant_kernel_cuda_renderer.zig").FlashPrefillQueryLengthPolicy.paged_f16_q2_to_8192_128k_v2.maxQueryRows();
+        return @import("antfly_tile").quant_cuda_renderer.FlashPrefillQueryLengthPolicy.paged_f16_q2_to_8192_128k_v2.maxQueryRows();
     }
 
     /// Rows an idle scheduler gives one prefill chunk. Activations are
@@ -269,6 +269,7 @@ pub const Geometry = struct {
 };
 
 test "native Gemma4 donor mirror inventory excludes the shared suffix and non-projections" {
+    try built_architectures.skipUnless(.gpt);
     const geometry: Geometry = .{ .donor_layers = 24 };
     try std.testing.expect(geometry.mirrorsWeight("blk.23.ffn_gate.weight"));
     try std.testing.expect(geometry.mirrorsWeight("model.layers.0.self_attn.q_proj.weight"));
@@ -279,6 +280,7 @@ test "native Gemma4 donor mirror inventory excludes the shared suffix and non-pr
 }
 
 test "Gemma4 CUDA bounded prefill scratch retains explicit chunks" {
+    try built_architectures.skipUnless(.gpt);
     const geometry: Geometry = .{ .donor_layers = 24 };
     try std.testing.expectEqual(@as(usize, 1024), geometry.idlePrefillRows());
     try std.testing.expectEqual(@as(usize, 8192), geometry.prefillChunkRows(8192, 0));
@@ -290,6 +292,7 @@ test "Gemma4 CUDA bounded prefill scratch retains explicit chunks" {
 }
 
 test "Gemma4 CUDA full window budget floor preserves explicit limits" {
+    try built_architectures.skipUnless(.gpt);
     const memory = @import("../runtime/tier/memory.zig");
     const config = Config{ .family = .gemma, .hidden_size = 2560, .num_hidden_layers = 42, .num_attention_heads = 8, .num_key_value_heads = 2, .attention_head_dim = 256, .global_head_dim = 512, .intermediate_size = 10240, .num_kv_shared_layers = 18, .sliding_window = 512, .sliding_window_pattern = 6, .ple_hidden_size = 256, .vocab_size = 262144, .max_position_embeddings = 131072 };
     const plan = Plan{ .projection = .bf16_donors, .geometry = .{ .donor_layers = 24 } };
@@ -324,12 +327,14 @@ test "Gemma4 CUDA full window budget floor preserves explicit limits" {
 }
 
 test "native plan automatic projection is restricted to the qualified CUDA target" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expectEqual(@as(?Projection, .bf16_donors), automaticProjection(12, 1));
     for ([_][2]i32{ .{ 8, 0 }, .{ 8, 9 }, .{ 9, 0 }, .{ 12, 0 }, .{ 0, 0 } }) |device|
         try std.testing.expectEqual(@as(?Projection, null), automaticProjection(device[0], device[1]));
 }
 
 test "native plan automatic artifact requires complete unique Q4 donors and exact geometry" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const gguf = @import("../gguf/format.zig");
     const variants = [_]Config{
@@ -373,3 +378,5 @@ test "native plan automatic artifact requires complete unique Q4 donors and exac
         try std.testing.expect(automaticArtifact(cfg, &file));
     }
 }
+
+const built_architectures = @import("../architectures/built.zig");

@@ -126,6 +126,7 @@ pub fn execute(
 }
 
 test "Decide V2 rejects unsupported heads before model execution" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = std.testing.allocator;
     var valid = try wire.parseJson(allocator,
         \\{"schema_version":2,"model":"fastino/GLiNER2.5-Decide","schema":{"classifications":[{"name":"intent","labels":["sales","support"]}]},"inputs":[{"content":"Please help"}]}
@@ -139,3 +140,5 @@ test "Decide V2 rejects unsupported heads before model execution" {
     defer invalid.deinit();
     try std.testing.expectError(error.UnsupportedDecisionSchema, preflight(&invalid));
 }
+
+const built_architectures = @import("../architectures/built.zig");

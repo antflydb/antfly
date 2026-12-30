@@ -586,6 +586,7 @@ fn testExecute(a: Allocator, output: []const u8, dora: bool, control: ?Control) 
 }
 
 test "boundary immutable merge streams LoRA DoRA preserves frozen bytes and never overwrites" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const io = std.testing.io;
     const safetensors = @import("../../models/safetensors.zig");
@@ -651,6 +652,7 @@ fn testAllocationFailures(a: Allocator, output: []const u8) !void {
 }
 
 test "boundary immutable merge cleans every allocation failure and cancelled publication" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const io = std.testing.io;
     var temporary = std.testing.tmpDir(.{ .iterate = true });
@@ -684,6 +686,7 @@ test "boundary immutable merge cleans every allocation failure and cancelled pub
 }
 
 test "boundary immutable merge rejects mutated tensors sidecars header and declared scratch" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const io = std.testing.io;
     var temporary = std.testing.tmpDir(.{});
@@ -722,6 +725,7 @@ test "boundary immutable merge rejects mutated tensors sidecars header and decla
 }
 
 test "boundary immutable merge protects private cleanup from pending Io cancellation" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var temporary = std.testing.tmpDir(.{ .iterate = true });
     defer temporary.cleanup();
@@ -782,3 +786,5 @@ test "boundary immutable merge protects private cleanup from pending Io cancella
     var iterator = temporary.dir.iterate();
     try std.testing.expect((try iterator.next(std.testing.io)) == null);
 }
+
+const built_architectures = @import("../../architectures/built.zig");

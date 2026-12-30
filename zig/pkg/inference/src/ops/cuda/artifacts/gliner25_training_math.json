@@ -1,5 +1,5 @@
 {
-  "compiler": "Cuda compilation tools, release 12.8, V12.8.93",
+  "compiler": "Cuda compilation tools, release 13.0, V13.0.88",
   "options": [
     "--gpu-architecture=compute_75",
     "--std=c++17",
@@ -8,7 +8,7 @@
     "--prec-div=true",
     "--prec-sqrt=true"
   ],
-  "profile": "gliner25_training_norm_cuda128_v15",
-  "ptx_sha256": "a5a44a8cb012c39dfcb801038043f31b93b3376cd2c2442821636e07b56c76ac",
-  "source_sha256": "a416f9b23b970c77a864effee2a6a63c011241a7114b8febc8b2b9827cdee704"
+  "profile": "gliner25_training_norm_v16",
+  "ptx_sha256": "eb46afdb4667d1a43c7fd2478ea0cb2f8de7bfbaf88f2f4df1095130b570cc78",
+  "source_sha256": "962ef7947d18e0f05a1c0af49e3e55ec9bf207907cc0d4a577096d432068b28e"
 }

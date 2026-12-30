@@ -742,6 +742,7 @@ pub fn layoutFor(kind: Kind, d: [8]u32, scalars: [4]f32) !Layout {
 }
 
 test "boundary device layouts reject overflow and bound attention memory" {
+    try built_architectures.skipUnless(.gliner);
     const small = try layoutFor(.banded_attention, .{ 2, 7, 4, 4, 128, 0, 0, 0 }, @splat(0));
     try std.testing.expectEqual(@as(usize, 2 * 7 * 16), small.output_elements);
     const long = try layoutFor(.banded_attention, .{ 1, 8193, 4, 32, 128, 0, 0, 0 }, @splat(0));
@@ -762,6 +763,7 @@ test "boundary device layouts reject overflow and bound attention memory" {
 }
 
 test "boundary device precision sizes preserve packed row blocks" {
+    try built_architectures.skipUnless(.gliner);
     try std.testing.expectEqual(@as(usize, 256 * 384 * 4), try WeightPrecision.f32.byteLen(384, 256));
     try std.testing.expectEqual(@as(usize, 256 * 384 * 2), try WeightPrecision.f16.byteLen(384, 256));
     try std.testing.expectEqual(@as(usize, 8 * 384 * 34), try WeightPrecision.q8_0.byteLen(384, 256));
@@ -771,3 +773,5 @@ test "boundary device precision sizes preserve packed row blocks" {
     try std.testing.expectError(error.InvalidBoundaryDeviceShape, WeightPrecision.f16.byteLen(0, 256));
     try std.testing.expectError(error.ResourceLimitExceeded, WeightPrecision.f32.byteLen(std.math.maxInt(i32), 2));
 }
+
+const built_architectures = @import("../architectures/built.zig");

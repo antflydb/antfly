@@ -144,7 +144,7 @@ const Bf16TrainingPlan = struct {
     }
 };
 
-test "GLiDE CUDA BF16 training plans isolate forward and require unsplit algorithms" {
+test "Decider CUDA BF16 training plans isolate forward and require unsplit algorithms" {
     const Fake = struct {
         fn read(algo: *const MatmulAlgo, attr: c_int, out: *anyopaque, size: usize, written: *usize) callconv(.c) Status {
             const value: *c_int = @ptrCast(@alignCast(out));
