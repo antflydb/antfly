@@ -202187,15 +202187,55 @@ test "db ordered artifact inventory row reconciliation publishes envelopes and p
     try Check.ready(&reopened, committed.?);
 }
 
+test "db ordered graph reuse can reclaim a withdrawn generation before producer activation" {
+    const a = std.testing.allocator;
+    const inventory = @import("artifact_inventory.zig");
+    var tmp = try TestDirectory.init("ordered-graph-withdrawal");
+    defer tmp.cleanup();
+    var db = try DB.open(a, tmp.path(), .{ .start_index_workers = false, .start_optional_runtimes = false });
+    defer db.close();
+    var txn = try db.core.store.beginWriteTxn();
+    defer txn.abort();
+    const ns: [24]u8 = @splat(7);
+    const indexes = try index_manager_mod.catalogWithGraphDeclaration(a, "", .{
+        .name = "network",
+        .kind = .graph,
+        .coverage_generation = 42,
+        .config_json = "{}",
+    });
+    defer a.free(indexes);
+    const catalogs = inventory.Catalogs{ .indexes = indexes };
+    const first: inventory.Command = .{
+        .namespace = ns,
+        .binding = .{ .epoch = 1, .digest = catalogs.digest(), .semantic_digest = try catalogs.semanticDigest(a), .effect_protocol = 16 },
+        .catalogs = catalogs,
+    };
+    try inventory.stageOrdered(a, &txn, first, 1);
+    var next = first;
+    next.previous = first.binding;
+    next.binding.epoch = 2;
+    next.catalogs = .{};
+    next.binding.digest = next.catalogs.digest();
+    next.binding.semantic_digest = try next.catalogs.semanticDigest(a);
+    try inventory.stageOrdered(a, &txn, next, 2);
+    const retired = try inventory.requireRetiredGraph(a, &txn, .{ .namespace = ns, .epoch = 1, .catalog_digest = first.binding.digest }, "network", 42);
+    try std.testing.expectEqual(next.binding, retired.ordered);
+    try std.testing.expect(retired.intent == null);
+}
+
 test "db ordered graph reuse retains the exact intent until local retirement completes" {
-    try checkCatalogRetirementOwnership(false);
+    try checkCatalogRetirementOwnership(false, false);
 }
 
 test "statement repair does not terminalize an ordered graph retirement owned by another term" {
-    try checkCatalogRetirementOwnership(true);
+    try checkCatalogRetirementOwnership(true, false);
 }
 
-fn checkCatalogRetirementOwnership(stamped: bool) !void {
+test "db ordered graph reuse with identical configuration still retires the prior generation" {
+    try checkCatalogRetirementOwnership(true, true);
+}
+
+fn checkCatalogRetirementOwnership(stamped: bool, identical_config: bool) !void {
     const a = std.testing.allocator;
     const Fixture = struct {
         timeline: bool,
@@ -202251,7 +202291,7 @@ fn checkCatalogRetirementOwnership(stamped: bool) !void {
     replacement.indexes = try index_manager_mod.catalogWithGraphDeclaration(a, original.indexes, .{
         .name = "network",
         .kind = .graph,
-        .config_json = "{ }",
+        .config_json = if (identical_config) "{}" else "{ }",
         .coverage_generation = 43,
     });
     defer a.free(replacement.indexes);
@@ -202309,6 +202349,19 @@ fn checkCatalogRetirementOwnership(stamped: bool) !void {
         defer read.abort();
         try intents.requireContext(a, &read, context);
         try std.testing.expect(try inventory.pendingGraphRetirement(a, &read, second) == null);
+        const active = @import("artifact_publication.zig").Authority{
+            .namespace = ns,
+            .epoch = first.binding.epoch,
+            .catalog_digest = first.binding.digest,
+        };
+        const withdrawal = try inventory.requireRetiredGraph(a, &read, active, "network", 42);
+        try std.testing.expectEqual(first.binding, withdrawal.ordered);
+        try std.testing.expectEqual(context, withdrawal.intent.?);
+        var divergent = active;
+        divergent.catalog_digest[0] ^= 1;
+        try std.testing.expectError(error.IndexArtifactCleanupPending, inventory.requireRetiredGraph(a, &read, divergent, "network", 42));
+        divergent.epoch += 1;
+        try std.testing.expectError(error.IndexArtifactCleanupPending, inventory.requireRetiredGraph(a, &read, divergent, "network", 42));
     }
     try fixture.apply(req, receipt);
     try fixture.apply(req, receipt);

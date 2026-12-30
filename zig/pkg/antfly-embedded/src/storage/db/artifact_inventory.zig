@@ -319,14 +319,23 @@ fn declaredGraphGeneration(indexes: []const u8, name: []const u8) !?u64 {
 
 /// The cleanup tombstone reserves the physical name. Reclamation requires
 /// an installed withdrawal or its exact ordered reconciliation intent.
-pub fn requireRetiredGraph(scratch: std.mem.Allocator, txn: anytype, active: @import("artifact_publication.zig").Authority, name: []const u8, generation: u64) !?@import("artifact_reconcile_intent.zig").Context {
+pub const GraphWithdrawal = struct {
+    ordered: Binding,
+    intent: ?@import("artifact_reconcile_intent.zig").Context = null,
+};
+
+pub fn requireRetiredGraph(scratch: std.mem.Allocator, txn: anytype, active: @import("artifact_publication.zig").Authority, name: []const u8, generation: u64) !GraphWithdrawal {
     if (try findIndex(try get(txn, index_key), name) != null) return error.IndexArtifactCleanupPending;
     const catalog = (try load(scratch, txn)) orelse return error.IndexArtifactCleanupPending;
     defer catalog.deinit();
     const command = catalog.value.command;
-    if (!std.meta.eql(command.namespace, active.namespace) or command.binding.epoch != active.epoch or
-        !std.meta.eql(command.binding.digest, active.catalog_digest)) return error.IndexArtifactCleanupPending;
-    const previous = (try findIndex(command.catalogs.indexes, name)) orelse return null;
+    // Publication activation follows local materialization. Waiting for that
+    // activation here deadlocks name reuse. The ordered binding already
+    // fences older producers at apply. Pin both authorities across the scan.
+    if (!std.meta.eql(command.namespace, active.namespace) or command.binding.epoch < active.epoch or
+        (command.binding.epoch == active.epoch and !std.meta.eql(command.binding.digest, active.catalog_digest)))
+        return error.IndexArtifactCleanupPending;
+    const previous = (try findIndex(command.catalogs.indexes, name)) orelse return .{ .ordered = command.binding };
 
     // Compound admissions publish the catalog only after local materialization.
     // Their durable intent fences writes and producer publication during that
@@ -342,7 +351,7 @@ pub fn requireRetiredGraph(scratch: std.mem.Allocator, txn: anytype, active: @im
         if (replacement.kind == 3 and (replacement.generation == generation or
             (previous.kind == 3 and replacement.generation == previous.generation))) return error.IndexArtifactCleanupPending;
     }
-    return .{ .token = intent.value.token };
+    return .{ .ordered = command.binding, .intent = .{ .token = intent.value.token } };
 }
 
 fn findIndex(indexes: []const u8, name: []const u8) !?@import("artifact_catalog_view.zig").Entry {
@@ -899,8 +908,11 @@ pub fn pendingGraphRetirement(alloc: std.mem.Allocator, txn: anytype, command: C
         if (entry.kind != 3) continue;
         const local_index = try findIndex(try get(txn, index_key), entry.name);
         if (local_index) |installed| {
-            if (installed.kind != 3 or installed.generation == entry.generation or
-                std.mem.eql(u8, installed.config, entry.config)) continue;
+            // A drop followed by a create can reuse the exact descriptor.
+            // A different generation still retires name-scoped graph keys.
+            // Publishing the replacement first would leave its own authority
+            // blocking cleanup of those keys indefinitely.
+            if (installed.kind != 3 or installed.generation == entry.generation) continue;
         } else {
             const prefix = try @import("../internal_keys.zig").indexArtifactCleanupIndexPrefixAlloc(alloc, entry.name);
             defer alloc.free(prefix);

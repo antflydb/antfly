@@ -3308,7 +3308,7 @@ pub const DocStore = struct {
 
     pub const GraphReclamationAuthority = ?struct {
         publication: @import("db/artifact_publication.zig").Authority,
-        intent: ?@import("db/artifact_reconcile_intent.zig").Context,
+        withdrawal: @import("db/artifact_inventory.zig").GraphWithdrawal,
     };
 
     fn graphReclamationAuthority(txn: anytype, alloc: Allocator, name: []const u8, tombstone: []const u8) !GraphReclamationAuthority {
@@ -3319,7 +3319,7 @@ pub const DocStore = struct {
         const generation = try internal_keys.indexArtifactCleanupCoverageGeneration(tombstone);
         return .{
             .publication = active,
-            .intent = try @import("db/artifact_inventory.zig").requireRetiredGraph(alloc, txn, active, name, generation),
+            .withdrawal = try @import("db/artifact_inventory.zig").requireRetiredGraph(alloc, txn, active, name, generation),
         };
     }
 
