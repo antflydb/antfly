@@ -40369,6 +40369,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .embeddingHeadPrepare = &@import("compact_rows_ops.zig").embeddingHeadPrepareOp,
     .embeddingModelLinear = &embeddingModelLinearOp,
     .maskedMeanSegments = &@import("compact_rows_ops.zig").maskedMeanSegmentsOp,
+    .maskedMeanSegmentsDevice = &@import("compact_rows_ops.zig").maskedMeanSegmentsDeviceOp,
     .maskedMeanBatch = &@import("compact_rows_ops.zig").maskedMeanBatchOp,
     .embeddingLookupScaled = &embeddingLookupScaled,
     .embeddingLookupTensor = &embeddingLookupTensor,
