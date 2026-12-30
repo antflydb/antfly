@@ -1711,8 +1711,9 @@ pub const IndexManager = struct {
     retired_lsm_owner_labels_collapsed: [2]u64 = .{ 0, 0 },
     sparse_indexes: std.ArrayListUnmanaged(SparseIndex),
     graph_indexes: std.ArrayListUnmanaged(GraphIndex),
-    graph_read_owners_mutex: std.atomic.Mutex = .unlocked,
-    retired_graph_read_owners: ?*GraphReadOwner = null,
+    graph_read_owners_mutex: std.Io.Mutex = .init,
+    graph_read_owners_drained: std.Io.Condition = .init,
+    graph_read_owners: ?*GraphReadOwner = null,
     /// The DB-owned lazy metric runtime is notified only after a graph metric
     /// configuration is installed. The callback must not take catalog_mutex.
     graph_metric_notify: ?GraphMetricNotify = null,
@@ -4161,19 +4162,21 @@ pub const IndexManager = struct {
             if (self.retired) |*entry| manager.deinitGraphIndexEntry(entry, self.abandon);
             // Keep the namespace fenced through physical close, including its
             // deferred flushes. Cleanup/recreation can proceed only afterward.
-            manager.lockAtomicWithBackoff(&manager.graph_read_owners_mutex);
-            var link = &manager.retired_graph_read_owners;
+            const io = manager.checkpointIo();
+            manager.graph_read_owners_mutex.lockUncancelable(io);
+            defer manager.graph_read_owners_mutex.unlock(io);
+            var link = &manager.graph_read_owners;
             while (link.*) |owner| {
                 if (owner == self) {
                     link.* = owner.next;
                     break;
                 }
                 link = &owner.next;
-            }
-            manager.graph_read_owners_mutex.unlock();
+            } else unreachable;
             manager.alloc.free(self.path);
             manager.alloc.free(self.name);
             manager.alloc.destroy(self);
+            if (manager.graph_read_owners == null) manager.graph_read_owners_drained.broadcast(io);
         }
     };
 
@@ -4187,6 +4190,14 @@ pub const IndexManager = struct {
                 const owned_name = try self.alloc.dupe(u8, name);
                 errdefer self.alloc.free(owned_name);
                 owner.* = .{ .manager = self, .name = owned_name, .path = try self.alloc.dupe(u8, entry.rebuild_root_path) };
+                // Register before exposing the first reader. Pointer publication
+                // can detach this entry and release the catalog long before the
+                // predecessor reaches deinitGraphIndexEntry.
+                const io = self.checkpointIo();
+                self.graph_read_owners_mutex.lockUncancelable(io);
+                defer self.graph_read_owners_mutex.unlock(io);
+                owner.next = self.graph_read_owners;
+                self.graph_read_owners = owner;
                 entry.read_owner = owner;
             }
             const owner = entry.read_owner.?;
@@ -4198,9 +4209,10 @@ pub const IndexManager = struct {
 
     fn graphRootRetained(self: *const IndexManager, path: []const u8) bool {
         const manager = @constCast(self);
-        manager.lockAtomicWithBackoff(&manager.graph_read_owners_mutex);
-        defer manager.graph_read_owners_mutex.unlock();
-        var owner = manager.retired_graph_read_owners;
+        const io = manager.checkpointIo();
+        manager.graph_read_owners_mutex.lockUncancelable(io);
+        defer manager.graph_read_owners_mutex.unlock(io);
+        var owner = manager.graph_read_owners;
         while (owner) |retained| : (owner = retained.next) {
             if (std.mem.eql(u8, retained.path, path) or
                 (retained.path.len > path.len and std.mem.startsWith(u8, retained.path, path) and retained.path[path.len] == '/')) return true;
@@ -9284,12 +9296,11 @@ pub const IndexManager = struct {
     fn deinitGraphIndexEntry(self: *IndexManager, entry: *GraphIndex, abandon_after_crash: bool) void {
         if (entry.read_owner) |owner| {
             entry.read_owner = null;
-            self.lockAtomicWithBackoff(&self.graph_read_owners_mutex);
+            std.debug.assert(owner.manager == self);
+            // The catalog reference keeps the owner alive until both fields
+            // are published by the release below.
             owner.retired = entry.*;
             owner.abandon = abandon_after_crash;
-            owner.next = self.retired_graph_read_owners;
-            self.retired_graph_read_owners = owner;
-            self.graph_read_owners_mutex.unlock();
             owner.release();
             return;
         }
@@ -9310,6 +9321,26 @@ pub const IndexManager = struct {
         if (entry.artifact_sources.len > 0) self.alloc.free(entry.artifact_sources);
         self.alloc.free(entry.rebuild_root_path);
         entry.config.deinit(self.alloc);
+    }
+
+    /// Only final manager shutdown waits for retired roots. A normal logical
+    /// drop or repair never waits under the catalog or apply lock. The last
+    /// reader may still need the manager to close stores and clear their keys.
+    fn waitForGraphReadOwners(self: *IndexManager) void {
+        const io = self.checkpointIo();
+        self.graph_read_owners_mutex.lockUncancelable(io);
+        defer self.graph_read_owners_mutex.unlock(io);
+        while (self.graph_read_owners != null) {
+            if (comptime builtin.os.tag == .freestanding or builtin.single_threaded)
+                @panic("cannot close index manager with outstanding graph readers");
+            if (self.io != null) {
+                self.graph_read_owners_drained.waitUncancelable(io, &self.graph_read_owners_mutex);
+            } else {
+                self.graph_read_owners_mutex.unlock(io);
+                @import("antfly_platform").time.yieldNow();
+                self.graph_read_owners_mutex.lockUncancelable(io);
+            }
+        }
     }
 
     fn waitForGraphMetricSchedulePins(self: *IndexManager) void {
@@ -9399,6 +9430,7 @@ pub const IndexManager = struct {
         for (self.graph_indexes.items) |*entry| {
             if (abandon_after_crash) self.abandonGraphIndexEntryAfterCrash(entry) else self.freeGraphIndexEntry(entry);
         }
+        self.waitForGraphReadOwners();
         for (self.algebraic_indexes.items) |*entry| {
             self.freeAlgebraicIndexEntry(entry);
         }
@@ -17711,16 +17743,17 @@ pub const IndexManager = struct {
             self.catalog_mutex.unlockExclusive();
             return error.IndexGenerationStillActive;
         }
-        self.lockAtomicWithBackoff(&self.graph_read_owners_mutex);
-        var owner = self.retired_graph_read_owners;
+        const graph_io = self.checkpointIo();
+        self.graph_read_owners_mutex.lockUncancelable(graph_io);
+        var owner = self.graph_read_owners;
         while (owner) |retained| : (owner = retained.next) {
             if (std.mem.eql(u8, retained.name, name)) {
-                self.graph_read_owners_mutex.unlock();
+                self.graph_read_owners_mutex.unlock(graph_io);
                 self.catalog_mutex.unlockExclusive();
                 return error.IndexGenerationStillActive;
             }
         }
-        self.graph_read_owners_mutex.unlock();
+        self.graph_read_owners_mutex.unlock(graph_io);
         if (active_path) |path| self.invalidateIndexPathCaches(path);
         self.invalidateIndexPathCaches(canonical_path);
         self.catalog_mutex.unlockExclusive();
@@ -17948,6 +17981,15 @@ pub const IndexManager = struct {
     pub fn detachReplacementIndex(self: *IndexManager, name: []const u8) !DetachedIndex {
         self.catalog_mutex.lockExclusive();
         defer self.catalog_mutex.unlockExclusive();
+        // A private replacement can be adopted by a different manager. Never
+        // move its old manager's registration, or any reader that borrows it.
+        if (self.graphIndex(name)) |entry| {
+            if (entry.read_owner) |owner| {
+                if (owner.references.load(.acquire) != 1) return error.IndexGenerationStillActive;
+                entry.read_owner = null;
+                owner.release();
+            }
+        }
         const detached = self.detachInMemoryNoLock(name) orelse return error.IndexNotFound;
         self.invalidateWritePlanSnapshot();
         return detached;
@@ -64855,6 +64897,70 @@ test "detached posting input pins native references across source replacement an
     try std.testing.expect(prepared.input == null);
     const result = try manager.publishPreparedDensePostingRefresh(prepared);
     try std.testing.expectEqual(@as(usize, 0), result.repaired);
+}
+
+test "graph read ownership fences detached encrypted roots through final storage close" {
+    const a = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = indexManagerTmpPathWithSuffix(&path_buf, "graph-retained-repair-root");
+    defer cleanupIndexManagerDir(path);
+    var store = try docstore_mod.DocStore.open(a, path, .{});
+    defer store.close();
+    var protection = lsm_backend_mod.WalProtection.initForDirectory(std.testing.io, &@splat(73), @splat(5));
+    defer protection.deinit();
+    protection.index_format = .graph;
+    var manager = try IndexManager.initWithOptions(a, std.mem.span(path), .{ .protection = .{ .directory = &protection } });
+    defer manager.deinit();
+    manager.setIo(std.testing.io);
+    manager.updateRange(.{ .start = "", .end = "" });
+    try manager.addAllNoBackfill(&store, &.{.{ .name = "g", .kind = .graph, .config_json = "{}" }});
+    const root = try a.dupe(u8, manager.graphIndex("g").?.rebuild_root_path);
+    defer a.free(root);
+    {
+        const owner = try manager.retainGraphReadOwner("g");
+        defer owner.release();
+        var cut = try manager.graphIndex("g").?.index.beginEdgeReadContext(.both);
+        defer cut.deinit();
+        // A private candidate cannot transfer an outstanding reader to
+        // another manager. A serving predecessor can still be displaced.
+        try std.testing.expectError(error.IndexGenerationStillActive, manager.detachReplacementIndex("g"));
+        {
+            var predecessor = manager.detachInMemoryNoLock("g") orelse return error.TestUnexpectedResult;
+            defer manager.destroyDetachedReplacementIndex(&predecessor);
+            try std.testing.expect(manager.graphRootRetained(root));
+        }
+        try std.testing.expect(manager.graphRootRetained(root));
+        const rows = try cut.boundedAt(a, "absent", &.{}, .out, 8, 4096, 1);
+        defer graph_mod.GraphIndex.freeEdges(a, rows);
+        try std.testing.expectEqual(0, rows.len);
+    }
+    try std.testing.expect(!manager.graphRootRetained(root));
+}
+
+test "graph read ownership drains before the manager and its resource budget disappear" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = indexManagerTmpPathWithSuffix(&path_buf, "graph-retained-manager-close");
+    defer cleanupIndexManagerDir(path);
+    var store = try docstore_mod.DocStore.open(a, path, .{});
+    defer store.close();
+    var manager = try IndexManager.init(a, std.mem.span(path));
+    var local_close = true;
+    defer if (local_close) manager.deinit();
+    manager.setIo(std.testing.io);
+    manager.updateRange(.{ .start = "", .end = "" });
+    try manager.addAllNoBackfill(&store, &.{.{ .name = "g", .kind = .graph, .config_json = "{}" }});
+    const owner = try manager.retainGraphReadOwner("g");
+    defer if (local_close) owner.release();
+    const thread = try std.Thread.spawn(.{}, IndexManager.deinit, .{&manager});
+    local_close = false;
+    defer thread.join();
+    defer owner.release();
+    // The manager has relinquished its catalog reference. Only this reader
+    // can now close the index and signal the teardown waiter.
+    while (owner.references.load(.acquire) != 1) @import("antfly_platform").time.yieldNow();
+    try std.testing.expect(manager.graphRootRetained(owner.path));
 }
 
 test "graph artifact rebuild lease drains scheduler pins and excludes new snapshots" {
