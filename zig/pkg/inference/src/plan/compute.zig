@@ -582,6 +582,12 @@ pub const Options = struct {
     /// default: then a tensor that is not the plan's is an error, which
     /// also catches tensors of a destroyed plan.
     adopt_foreign: bool = false,
+    /// With `adopt_foreign`: name each adopted tensor by the order the
+    /// forward first reads it, not by its address. A forward that takes new
+    /// tensors of the wrapped backend every request (its input rows, weights
+    /// a request loads) then reads the same calls each time, so one recorded
+    /// plan guides them all and its frames can relaunch.
+    foreign_by_order: bool = false,
     /// Defer an optional entry nothing has answered yet as if it will answer
     /// (instead of ending the segment to ask it), and plan the device memory
     /// of a key's first forward. The first forward then makes the calls and
@@ -2832,8 +2838,9 @@ pub const PlanCompute = struct {
             if (self.foreign.get(address)) |handle| return handle;
             const handle = try self.allocator.create(Handle);
             errdefer self.allocator.destroy(handle);
+            const name: usize = if (self.options.foreign_by_order) self.foreign.count() else address;
             handle.* = .{
-                .id = (std.hash.Wyhash.hash(0x61646f7074, std.mem.asBytes(&address)) >> 2) | (@as(u64, 1) << 62),
+                .id = (std.hash.Wyhash.hash(if (self.options.foreign_by_order) 0x6f72646572 else 0x61646f7074, std.mem.asBytes(&name)) >> 2) | (@as(u64, 1) << 62),
                 .inner = tensor,
                 .external = true,
                 .fixed_identity = true,

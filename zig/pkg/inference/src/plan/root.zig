@@ -2612,6 +2612,43 @@ test "plan compute takes the wrapped backend's tensors with adopt_foreign" {
     }
 }
 
+test "plan compute names adopted tensors by first use with foreign_by_order" {
+    const a = std.testing.allocator;
+    var native = try TestBackend.init(a);
+    defer native.deinit(a);
+    const Forward = struct {
+        fn run(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, x: ops.CT, w: ops.CT) ![]f32 {
+            const sum = try cb.add(x, w);
+            defer cb.free(sum);
+            const product = try cb.multiply(sum, w);
+            defer cb.free(product);
+            return cb.toFloat32(product, allocator);
+        }
+    };
+    // Each request brings new tensors (new addresses) under one key. Named by
+    // address, every forward diverges from the recorded one; named by first
+    // use, the second and third follow it.
+    for ([_]bool{ false, true }) |by_order| {
+        const plan = try PlanCompute.create(a, native.cb, .{ .adopt_foreign = true, .foreign_by_order = by_order });
+        defer plan.destroy();
+        const cb = plan.backend();
+        for (0..3) |request| {
+            const base: f32 = @floatFromInt(request + 1);
+            const x = try native.cb.fromFloat32Shape(&.{ base, base + 1, base + 2, base + 3 }, &.{ 2, 2 });
+            defer native.cb.free(x);
+            const w = try native.cb.fromFloat32Shape(&.{ 2, 2, 2, 2 }, &.{ 2, 2 });
+            defer native.cb.free(w);
+            plan.begin(key("foreign-order", &.{}));
+            const got = try Forward.run(&cb, a, x, w);
+            defer a.free(got);
+            try plan.end();
+            plan.unbind();
+            try std.testing.expectEqualSlices(f32, &.{ (base + 2) * 2, (base + 3) * 2, (base + 4) * 2, (base + 5) * 2 }, got);
+        }
+        try std.testing.expectEqual(@as(u64, if (by_order) 2 else 0), plan.stats.guided_forwards);
+    }
+}
+
 test "plan compute guides decode steps whose position is a dynamic input" {
     const a = std.testing.allocator;
     var native = try TestBackend.init(a);

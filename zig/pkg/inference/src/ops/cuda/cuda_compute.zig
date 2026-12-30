@@ -63384,7 +63384,7 @@ test "CUDA tiled F32 unmasked attention preserves frozen and F64 outputs with li
     compute.cublaslt.?.attention_plan_cache_enabled = true;
     const cb = compute.computeBackend();
     const Case = struct { batch: usize, sequence: usize, heads: usize, dim: usize };
-    for ([_]Case{ .{ .batch = 2, .sequence = 129, .heads = 2, .dim = 64 }, .{ .batch = 1, .sequence = 513, .heads = 3, .dim = 128 }, .{ .batch = 1, .sequence = 1024, .heads = 2, .dim = 64 }, .{ .batch = 1, .sequence = 2340, .heads = 6, .dim = 64 }, .{ .batch = 1, .sequence = 513, .heads = 16, .dim = 72 } }) |c| {
+    for ([_]Case{ .{ .batch = 2, .sequence = 129, .heads = 2, .dim = 64 }, .{ .batch = 1, .sequence = 513, .heads = 3, .dim = 128 }, .{ .batch = 1, .sequence = 1024, .heads = 2, .dim = 64 }, .{ .batch = 1, .sequence = 2340, .heads = 6, .dim = 64 }, .{ .batch = 1, .sequence = 513, .heads = 16, .dim = 72 }, .{ .batch = 2, .sequence = 513, .heads = 16, .dim = 72 } }) |c| {
         const hidden = c.heads * c.dim;
         const count = c.batch * c.sequence * hidden;
         const q_data = try a.alloc(f32, count);
@@ -63423,7 +63423,11 @@ test "CUDA tiled F32 unmasked attention preserves frozen and F64 outputs with li
             defer cb.free(frozen);
             const original = try cb.toFloat32(frozen, a);
             defer a.free(original);
-            if (c.dim == 72) try std.testing.expectEqualSlices(f32, original, actual);
+            // A batch of 72-wide heads keeps the ordered tiles, the scalar
+            // schedule's association bit for bit. One image takes the vendor
+            // GEMM (`tryUnmaskedTiledF32Attention`), held to the F64
+            // reference below like the other widths.
+            if (c.dim == 72 and c.batch != 1) try std.testing.expectEqualSlices(f32, original, actual);
             for (original, actual) |expected, got| try std.testing.expectApproxEqAbs(expected, got, 0.00002);
             const scores = try a.alloc(f64, c.sequence);
             defer a.free(scores);
@@ -63445,7 +63449,7 @@ test "CUDA tiled F32 unmasked attention preserves frozen and F64 outputs with li
             };
         }
     }
-    try std.testing.expectEqual(@as(usize, 10), compute.stats.f32_tiled_attention_calls);
+    try std.testing.expectEqual(@as(usize, 12), compute.stats.f32_tiled_attention_calls);
 }
 
 test "Gemma4 CUDA raw Q4 upload avoids mirrors and preserves prefill and decode" {
