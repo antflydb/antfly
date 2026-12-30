@@ -68724,6 +68724,12 @@ pub const DB = struct {
     }
 
     const TextStatement = struct {
+        const PostingFilters = struct {
+            snapshot: *const index_mod.IndexSnapshot,
+            entries: [2]?Entry = .{ null, null },
+
+            const Entry = struct { json: []const u8, filter: @import("../../search/query.zig").Filter };
+        };
         const Reservation = union(enum) {
             pending: *index_manager_mod.IndexManager.TextIndex.PendingCut,
             published: *index_manager_mod.IndexManager.TextCut,
@@ -68766,6 +68772,7 @@ pub const DB = struct {
         txn: docstore_mod.DocStore.Txn,
         schema: ?schema_registry_mod.SchemaView,
         source: ?db_query_search.PinnedTextSource = null,
+        posting_filters: ?*const PostingFilters = null,
         peers: []TextStatement = &.{},
         parent_source: ?db_query_search.PinnedTextSource = null,
         asset: ?[]const u8 = null,
@@ -69087,6 +69094,13 @@ pub const DB = struct {
                 return error.UnsupportedQueryRequest;
             }
             if (statement.parent_source != null or statement.mixed_members) return error.UnsupportedQueryRequest;
+            if (statement.posting_filters) |plan| {
+                if (view == plan.snapshot) for (plan.entries) |entry| {
+                    const candidate = entry orelse continue;
+                    if (std.mem.eql(u8, candidate.json, json))
+                        return .{ .bitmap = try view.executeFilterBitmap(alloc, candidate.filter) };
+                };
+            }
             return try db_query_search.pinnedTextPredicate(alloc, statement.request, &statement.source.?, json);
         }
         fn all(ctx: ?*anyopaque, gen: ?u64) anyerror!bool {
@@ -70296,6 +70310,25 @@ pub const DB = struct {
             return component;
         }
 
+        // Only skip ordinal resolution if *both* predicates can run against
+        // these postings. Keep the compiled filters in the statement arena
+        // so the index callback need not parse or check coverage again.
+        fn preparePostingFilters(reader: *TextStatement, a: Allocator) !bool {
+            const request = reader.request;
+            if (request.filter_query_json.len == 0 and request.exclusion_query_json.len == 0) return true;
+            const source = if (reader.source) |*pinned| pinned else return false;
+            if (reader.posting_filters) |plan| return plan.snapshot == source.snapshot;
+            const plan = try a.create(TextStatement.PostingFilters);
+            plan.* = .{ .snapshot = source.snapshot };
+            for ([_][]const u8{ request.filter_query_json, request.exclusion_query_json }, &plan.entries) |json, *entry| {
+                if (json.len == 0) continue;
+                const filter = try db_query_search.exactTextFilter(a, request, source.snapshot, source.text_analysis, source.runtime_schema, json, .require_postings) orelse return false;
+                entry.* = .{ .json = json, .filter = filter };
+            }
+            reader.posting_filters = plan;
+            return true;
+        }
+
         /// Resolve the statement's visibility after releasing capture fences.
         /// Both coordinator passes use this same ordinal domain. In particular
         /// the latest identity summary cannot describe an older replay cut.
@@ -70319,8 +70352,13 @@ pub const DB = struct {
                 const filter_json = request.filter_query_json;
                 const exclude_json = request.exclusion_query_json;
                 const keys = request.filter_doc_ids_positive or request.filter_doc_ids.len > 0;
-                if (request.list_filters.len == 0 and request.doc_filter_bindings.len == 0 and !statement.scope_bound and statement.owner_range.start.len == 0 and statement.owner_range.end.len == 0 and !reader.needs_visibility and ((reader.asset == null and !reader.mixed_members and !background and statement.policy == null and statement.vectors.len == 0 and reader.peers.len == 0) or
-                    (filter_json.len == 0 and exclude_json.len == 0 and !keys and request.exclude_doc_ids.len == 0))) return request;
+                if (request.list_filters.len == 0 and request.doc_filter_bindings.len == 0 and !statement.scope_bound and
+                    statement.owner_range.start.len == 0 and statement.owner_range.end.len == 0 and !reader.needs_visibility)
+                {
+                    if (filter_json.len == 0 and exclude_json.len == 0 and !keys and request.exclude_doc_ids.len == 0) return request;
+                    if (reader.asset == null and !reader.mixed_members and !background and statement.policy == null and
+                        statement.vectors.len == 0 and reader.peers.len == 0 and try preparePostingFilters(reader, arena)) return request;
+                }
                 if (request.resolved_doc_filter != null or !try reader.source.?.snapshot.hasDocOrdinalCoverage()) return error.UnsupportedQueryRequest;
                 for (reader.peers) |*peer| {
                     try db_query_search.checkSearchRequestDeadline(request);
@@ -70330,7 +70368,12 @@ pub const DB = struct {
                 const list_reader: ?*TextStatement = if (reader.peers.len == 0 or hasBackgroundAnchor(request)) reader.primaryReader() else null;
                 const source = if (reader.mixed_members) null else if (named.count() == 0) reader.primaryReader() else list_reader;
                 const shared = resolveFilter(arena, reader.db, &reader.txn, request, reader.generation, reader.needs_visibility, source, statement.owner_range, statement.scope_bound, named) catch |err| switch (err) {
-                    error.UnsupportedQueryRequest => if (reader.mixed_members) try statement.storedRowScope(arena, request) else return err,
+                    error.UnsupportedQueryRequest => if (reader.mixed_members or
+                        (reader.asset == null and reader.member_source == null and reader.peers.len == 0 and
+                            statement.vectors.len == 0 and request.list_filters.len == 0 and PrimaryScan.canMatchRows(request)))
+                        try statement.storedRowScope(arena, request)
+                    else
+                        return err,
                     else => return err,
                 };
                 statement.list_scopes = try resolveLists(arena, &reader.txn, request, list_reader, shared, named, null);
@@ -214942,6 +214985,73 @@ test "db tenant native candidates bind both primary visibility and the signed te
         defer empty.deinit();
         try std.testing.expectEqual(0, empty.rows.len);
     }
+}
+
+test "ranked text predicates use the pinned primary for exact raw terms and document ids" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("statement-text-primary");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    try db.setSchemaJson(a,
+        \\{"version":1,"default_type":"row","document_schemas":{"row":{"schema":{"type":"object","properties":{"body":{"type":"text"},"title":{"type":"text"}}}}}}
+    );
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{
+        .{ .key = "a", .value = "{\"title\":\"red car\",\"body\":\"shared\"}" },
+        .{ .key = "b", .value = "{\"title\":\"red\",\"body\":\"shared\"}" },
+        .{ .key = "c", .value = "{\"title\":\"red\",\"body\":\"other\"}" },
+    } });
+
+    const base = types.SearchRequest{
+        .index_name = "text",
+        .full_text = .{ .match = .{ .field = "body", .text = "shared" } },
+        .include_stored = true,
+        .include_all_fields = true,
+        .limit = 1,
+    };
+    const term =
+        \\{"term":{"path":"title","term":"red"}}
+    ;
+    const ids =
+        \\{"doc_id":["b","c","absent"]}
+    ;
+    for ([_][]const u8{ ids, term }) |json| {
+        var req = base;
+        req.filter_query_json = json;
+        var selected = try db.search(a, req);
+        defer selected.deinit();
+        try std.testing.expectEqual(1, selected.total_hits);
+        try std.testing.expectEqualStrings("b", selected.hits[0].id);
+        req.filter_query_json = "";
+        req.exclusion_query_json = json;
+        var excluded = try db.search(a, req);
+        defer excluded.deinit();
+        try std.testing.expectEqual(1, excluded.total_hits);
+        try std.testing.expectEqualStrings("a", excluded.hits[0].id);
+    }
+
+    var req = base;
+    req.filter_query_json = ids;
+    req.exclusion_query_json = term;
+    var pin = blk: {
+        var fence = (try db.tryStatementReadFence()) orelse return error.TestExpectedStatementFence;
+        defer fence.release();
+        break :blk try db.captureRankedStatementAtFence(a, req, &fence);
+    };
+    defer pin.deinit();
+    try db.batch(.{ .sync_level = .full_index, .writes = &.{
+        .{ .key = "b", .value = "{\"title\":\"blue\",\"body\":\"shared\"}" },
+    } });
+    const stats = try pin.textStats(a);
+    defer @import("../../search/distributed_stats.zig").deinitTextFieldStats(a, stats);
+    var old = try pin.search(a, stats);
+    defer old.result.deinit();
+    try std.testing.expectEqual(0, old.result.total_hits);
+    var fresh = try db.search(a, req);
+    defer fresh.deinit();
+    try std.testing.expectEqual(1, fresh.total_hits);
+    try std.testing.expectEqualStrings("b", fresh.hits[0].id);
 }
 
 test "db document join text membership is pinned across replacement and repeated scans" {
