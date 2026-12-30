@@ -59,6 +59,30 @@ def return_mib(arm):
     return int(arm.removeprefix("return")) if arm.startswith("return") else 0
 
 
+def check_pages(pages, want, label):
+    if [(r["phase"], r["quarter"]) for r in pages] != [("start", 0), *want]:
+        raise ValueError(f"missing {label} page samples")
+    total = pressure.integer(pages[0]["pages"], 1)
+    if pressure.integer(pages[0]["resident"]) * 100 > total:
+        raise ValueError(f"{label} files still warm before start")
+    previous = absent_seen = 0
+    for p in pages:
+        resident = pressure.integer(p["resident"])
+        evicted = pressure.integer(p["evicted"])
+        returned = pressure.integer(p["returned"])
+        arrivals = resident - previous + evicted
+        if (
+            pressure.integer(p["pages"]) != total
+            or resident > total
+            or evicted > previous
+            or returned > min(arrivals, absent_seen)
+            or arrivals > total - previous - absent_seen + returned
+        ):
+            raise ValueError(f"invalid {label} page transitions")
+        absent_seen += evicted - returned
+        previous = resident
+
+
 def parse(lines, setup, seed):
     events = {}
     for line in lines:
@@ -104,27 +128,15 @@ def parse(lines, setup, seed):
         pressure.integer(prime[k])
     (opened,) = events["reopen"]
     (quiet,) = events["quiet"]
-    pages = events["pages"]
-    if [(r["phase"], r["quarter"]) for r in pages] != [("start", 0), *want]:
-        raise ValueError("missing posting page samples")
-    total = pressure.integer(pages[0]["pages"], 1)
-    if pages[0]["resident"] * 100 > total:
-        raise ValueError("posting files still warm before start")
-    previous = 0
-    for p in pages:
-        resident = pressure.integer(p["resident"])
-        evicted = pressure.integer(p["evicted"])
-        returned = pressure.integer(p["returned"])
-        arrivals = resident - previous + evicted
-        if (
-            p["pages"] != total
-            or resident > total
-            or evicted > previous
-            or returned > arrivals
-            or arrivals > total - previous
-        ):
-            raise ValueError("invalid posting page transitions")
-        previous = resident
+    check_pages(events.get("pages", []), want, "posting")
+    check_pages(events.get("vectors", []), want, "exact vector")
+    rss = events.get("rss", [])
+    if [(r["phase"], r["quarter"]) for r in rss] != want:
+        raise ValueError("missing DB RSS samples")
+    for r in rss:
+        if r["anon"] is None and (r["phase"], r["quarter"]) == want[-1]:
+            continue
+        pressure.integer(r["anon"], 1)
     cache = events["cache"]
     if [r["phase"] for r in cache] != ["idle", *phases]:
         raise ValueError("missing cache samples")
@@ -135,7 +147,9 @@ def parse(lines, setup, seed):
         setup=setup,
         prime=prime,
         cache={r["phase"]: r for r in cache},
-        posting_pages=pages,
+        posting_pages=events["pages"],
+        vector_pages=events["vectors"],
+        child_rss=rss,
         config=seed["config"],
         io=io,
         ordered=passes[0]["ordered"],

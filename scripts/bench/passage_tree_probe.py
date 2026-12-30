@@ -52,7 +52,7 @@ def inventory(root, postings_only=False):
     )
 
 
-def posting_pages(paths):
+def file_pages(paths):
     # Sample only our own generated files. A private mapping lets mincore
     # query cache residency without fetching payloads or retaining pages.
     mincore = ctypes.CDLL(None, use_errno=True).mincore
@@ -73,6 +73,23 @@ def posting_pages(paths):
                 raise OSError(ctypes.get_errno(), "mincore")
             masks.extend(bytes(bits).translate(LOW_BIT))
     return len(masks), int.from_bytes(masks, "little")
+
+
+def child_anon(pid):
+    # This is the synthetic DB we spawned. The cgroup also contains the
+    # observer and its large pressure allocation. Only export the byte count.
+    try:
+        with Path(f"/proc/{pid}/status").open() as status:
+            for line in status:
+                if line.startswith("RssAnon:"):
+                    _, value, unit = line.split()
+                    if unit != "kB":
+                        raise ValueError("unexpected RssAnon unit")
+                    return int(value) * 1024
+    except (FileNotFoundError, ProcessLookupError):
+        pass
+    # Our child can already have exited at the last marker.
+    return None
 
 
 LOW_BIT = bytes(i & 1 for i in range(256))
@@ -107,6 +124,7 @@ def run(root, args):
         if hashlib.file_digest(f, "sha256").hexdigest() != os.environ["EXPECTED"]:
             raise ValueError("executable changed")
     paths = sorted(root.rglob("*.afps"))
+    vectors = sorted(root.rglob("*.afvb"))
     for path in root.rglob("*"):
         if path.is_file() and not path.is_symlink():
             with path.open("rb") as f:
@@ -121,7 +139,9 @@ def run(root, args):
             returning[i] = 1
     for i in range(0, len(held), 4096):
         held[i] = 1
-    samples = [("start", 0, *posting_pages(paths))]
+    samples = [("start", 0, *file_pages(paths))]
+    vector_samples = [("start", 0, *file_pages(vectors))]
+    rss = []
     # The observer sees the existing markers asynchronously. It never
     # stalls a worker at the boundary or reads payloads to count pages.
     with subprocess.Popen(
@@ -141,7 +161,12 @@ def run(root, args):
                     # its next request, so retain all repeat latencies.
                     returning.close()
                     returning = None
-                samples.append((part["phase"], part["quarter"], *posting_pages(paths)))
+                key = (part["phase"], part["quarter"])
+                rss.append(
+                    dict(phase=key[0], quarter=key[1], anon=child_anon(proc.pid))
+                )
+                samples.append((*key, *file_pages(paths)))
+                vector_samples.append((*key, *file_pages(vectors)))
         if proc.wait():
             raise RuntimeError(f"benchmark failed with status {proc.returncode}")
     if returning is not None:
@@ -152,6 +177,10 @@ def run(root, args):
         raise ValueError("immutable files changed during measurement")
     for record in transitions(samples):
         print("passage_pages", json.dumps(record))
+    for record in transitions(vector_samples):
+        print("passage_vectors", json.dumps(record))
+    for record in rss:
+        print("passage_rss", json.dumps(record))
 
 
 if __name__ == "__main__":
