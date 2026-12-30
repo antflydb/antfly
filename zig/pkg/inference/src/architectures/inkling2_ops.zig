@@ -502,10 +502,10 @@ fn uploadDense(cb: *const ComputeBackend, allocator: std.mem.Allocator, bytes: [
     }
 }
 
-/// `weights.quantizeQ8Blocks` over row ranges on several threads (each
+/// `weights.quantizeQ8Blocks` over row ranges on up to 16 threads (each
 /// block's codes depend on that block alone, so the bytes are the same).
 fn quantizeQ8Parallel(bf16: []const u8, blocks: []u8, rows: usize, cols: usize) !void {
-    const thread_count = @min(8, @max(1, std.Thread.getCpuCount() catch 1), rows);
+    const thread_count = @min(16, @max(1, std.Thread.getCpuCount() catch 1), rows);
     if (thread_count <= 1) return weights.quantizeQ8Blocks(bf16, blocks);
     const Work = struct {
         fn run(input: []const u8, output: []u8, failed: *std.atomic.Value(bool)) void {
@@ -515,7 +515,7 @@ fn quantizeQ8Parallel(bf16: []const u8, blocks: []u8, rows: usize, cols: usize) 
     const in_row = cols * 2;
     const out_row = cols / weights.q8_block_values * weights.q8_block_bytes;
     var failed: std.atomic.Value(bool) = .init(false);
-    var threads: [8]std.Thread = undefined;
+    var threads: [16]std.Thread = undefined;
     var started: usize = 0;
     const per = (rows + thread_count - 1) / thread_count;
     var first: usize = 0;
