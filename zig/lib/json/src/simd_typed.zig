@@ -160,7 +160,7 @@ pub noinline fn decodeOwnedRecord(layout: *const record.Layout, dest: [*]u8, all
     return arena;
 }
 
-noinline fn decodeRecord(layout: *const record.Layout, dest: [*]u8, allocator: Allocator, input: []const u8, options: json.ParseOptions) json.ParseError(json.Scanner)!void {
+fn decodeRecord(layout: *const record.Layout, dest: [*]u8, allocator: Allocator, input: []const u8, options: json.ParseOptions) json.ParseError(json.Scanner)!void {
     var parser = try recordParser(allocator, input, options);
     defer parser.releaseScanner();
     try parser.readRecord(layout, dest);
