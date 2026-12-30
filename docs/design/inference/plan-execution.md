@@ -20220,3 +20220,103 @@ Not done:
 - Metal declines both new entries and runs the generic ops. No Metal-specific kernel was added, because nothing measured needs one. Metal per-pass timing was not taken: wolfspider streams the 50 GB checkpoint from a USB drive.
 - The one-off `CudaGraphCaptureUnsafeTempAlloc at logitSoftcap` per process is untouched. The plan-memory owner attributes it to a module loaded lazily inside the first capture.
 - The served A/B and the vLLM text comparison were not run for this change.
+
+## Gemma 4 vision tower and audio layers on plans, 2026-12-30
+
+Branch `plan-2106-gemma4-vision`. The Gemma 4 GGUF vision tower (E2B, E4B,
+A4B images and video frames) runs on the shared vision encoder block's RMS
+sandwich layers (`vision_encoder_ops.zig`: clipped projections, per-head RMS
+norm with two-axis rotary positions, unmasked attention with an F32,
+reduced-storage or video-batch schedule, gated MLP) through a plan on Metal
+and CUDA and eagerly on native, one layer's converted weights at a time. It
+is the default. The source tower survives only as `antfly-inference-dev gpt
+gemma4-vision --tower source` until it is deleted. The audio conformer's
+layers (`runAudioLayers`, already an ops forward) can run as one planned
+forward (`--tower planned`), but that stays off by default until it
+qualifies (below).
+
+**Identity.** Projected rows were compared by SHA-256 against the source tower
+in the same process:
+- Native E2B: identical.
+- CUDA (GB10): identical for E2B at 70, 280 and 1120 tokens and a batch of
+  three, E4B at 280, A4B at 280 and two images at 1120, and video (NVDEC
+  `fragmented.mp4`, `video-audio.mp4`) on E2B and A4B.
+- Metal: identical once the source path's two runtime policies were applied
+  and the plan ran without backend rewrites.
+- Native audio: identical.
+
+**What failed first.**
+- On Metal the planned rows differed between passes. The source path's
+  tower lead frame stayed open under the planned tower and was cancelled
+  afterwards, so the rows came from a cancelled frame. The planned tower now
+  takes no lead frame.
+- Planned Metal audio crashed at the end of a request (a freed "PLANHDLE").
+  Projector weight caches built derived weights on the forward's backend, so
+  a plan tensor stayed in the store. Every cached weight now loads on the
+  store's backend.
+
+**The Metal policies** (stinkbug, M4 Max, ReleaseFast, invoice.png, medians,
+n=20):
+
+| Case | source | sandwich, both policies, no rewrites | MPP only | row norm only | neither | both + rewrites |
+|---|---|---|---|---|---|---|
+| E2B 280 | 152.9 ms | 153.4 (identical) | 153.4 | 182.2 | 182.1 | 153.4 |
+| E2B 1120 | 1269.3 | 1210.2 (identical) | 1211.5 | 1397.1 | 1396.8 | 1209.3 |
+| E4B 280 | 153.0 | 153.4 (identical) | 153.6 | 182.2 | 182.4 | 153.7 |
+| E4B 1120 | 1271.0 | 1213.4 (identical) | 1212.5 | 1397.2 | 1397.5 | 1212.7 |
+
+What the table shows:
+- The MPP tensor-op tiles pay 13–16%. They are now a general rule of the
+  dense BF16 dispatcher, not a scope a caller sets: a BF16 slot,
+  32 <= rows <= 16384, and in/out widths that are multiples of 16.
+- The SIMD-group row-norm policy buys nothing. It is deleted
+  (`setVisionRowNorm`, `vision_row_norm_model_enabled`).
+- Backend rewrites (Metal's norm and residual fusions) buy nothing and
+  change the bits, so both plans run without them.
+
+Deleted switches: `ANTFLY_METAL_GEMMA4_VISION_MPP`,
+`ANTFLY_METAL_GEMMA4_AUDIO_MPP`, `ANTFLY_METAL_DISABLE_MPP_H1152_VISION_SHAPES`.
+
+**After the vision flip** (same host, base = source tower with both policies
+at 1ec2471530, new = fe3c9adbbe):
+
+| Case | base source | new planned |
+|---|---|---|
+| E2B 280 | 152.6 ms | 153.0 |
+| E2B 1120 | 1268.4 | 1209.9 |
+| E2B 4 x 280 | 608.9 | 606.4 |
+| E4B 280 | 152.6 | 153.2 |
+| E4B 1120 | 1272.3 | 1210.9 |
+| E4B 4 x 280 | 607.7 | 607.4 |
+
+Peak RSS is within 10 MiB. Greedy `gpt generate` text for E2B and E4B
+image and audio prompts (96 tokens) is identical between base and new.
+Without the row-norm policy, small-image embedding bits moved but no tokens
+did.
+
+**Audio is not flipped.** For E2B, 63 tokens: planned 17.05 ms against
+15.55 ms for the source route's retained Metal schedules, and the bits
+differed while the audio plan still ran Metal's rewrites.
+
+**CUDA re-keying.** The A4B-derived choices keyed on a loaded resident A4B
+runtime, and SM12.1 stood in for where they were tuned. They now key on
+shape alone:
+- single-image hd72 vendor-GEMM attention
+- exact video tiles
+- spatial RMS rope hd72
+- compact BF16 projector weights
+- the 24-frame video batch
+
+The temporary-cache slack comes from the Gemma 4 profile. Deleted:
+`ANTFLY_INFERENCE_CUDA_HD72_GEMM_ATTENTION`, `_HD72_EXACT_VIDEO_TILES`,
+`_SPATIAL_RMS_ROPE_HD72`.
+
+**Not done yet:**
+- The MPP rule's effect on other BF16 models on Metal (EmbeddingGemma 2
+  text and vision, LightOnOCR-3, other dispatcher callers). This gates
+  landing.
+- Planned audio speed and identity on Metal, and CUDA audio identity.
+- Timing against llama.cpp's mmproj.
+- A4B on Metal.
+- Deleting the source tower and the remaining casts.
+- DiffusionGemma (D1/D2/D3) and EmbeddingGemma 2 (E1/E2).
