@@ -20311,10 +20311,32 @@ The temporary-cache slack comes from the Gemma 4 profile. Deleted:
 `ANTFLY_INFERENCE_CUDA_HD72_GEMM_ATTENTION`, `_HD72_EXACT_VIDEO_TILES`,
 `_SPATIAL_RMS_ROPE_HD72`.
 
+**The MPP rule on other models** (stinkbug, ReleaseFast; base = b5f5b253d1,
+new = 27c11dc2c9). The dense-linear trace (`ANTFLY_METAL_TRACE_DENSE_LINEAR_SHAPES`)
+shows the same variant at every shape in both builds for the models below.
+EmbeddingGemma 2 takes its own `f32_encoder_mpp` and MPS routes, and
+LightOnOCR-3 already took the tiles through its fast-projection flag.
+
+| Case | base | new |
+|---|---|---|
+| EmbeddingGemma 2 text, 4 x 512 tokens | 80.6 ms | 80.6, identical |
+| EmbeddingGemma 2 text, short | 6.45 | 6.39, identical |
+| EmbeddingGemma 2 image | 169.8 | 169.5, identical |
+| LightOnOCR-3 tower, 418 tokens | 52.6 | 52.6, identical |
+
+The LightOnOCR-3 decoder and GLiNER2.5 issue no dense-linear dispatches in
+either build. Their end-to-end output comparison was queued.
+
+**Planned audio, rewrites off.** Still different bits from the source route
+(E2B 1438cc3a against bc0c9732) and slower: 17.0 against 15.1 ms at 63
+tokens, 22.0 against 19.9 ms at 100 tokens. The greedy transcripts were
+identical. The suspect is the source route's retained schedules, which run
+inside the audio reuse scope where Metal's clippedLinear tunes to its fused
+kernel. The plan never enters that scope.
+
 **Not done yet:**
-- The MPP rule's effect on other BF16 models on Metal (EmbeddingGemma 2
-  text and vision, LightOnOCR-3, other dispatcher callers). This gates
-  landing.
+- LightOnOCR-3 generate and GLiNER2.5 output comparison under the MPP rule
+  (queued).
 - Planned audio speed and identity on Metal, and CUDA audio identity.
 - Timing against llama.cpp's mmproj.
 - A4B on Metal.
