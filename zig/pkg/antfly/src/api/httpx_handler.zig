@@ -9014,10 +9014,6 @@ pub const AntflyApiHandler = struct {
                 };
             },
             error.PreDecisionDeadlineExceeded => return textResponse(ctx, 504, "request deadline exceeded before commit"),
-            error.CommitDecisionUnknown, error.AbortDecisionNotDurable, error.RaftBatchWriteOutcomeUnknown, error.DeadlineExceeded, error.Canceled, error.Cancelled => {
-                _ = ctx.status(500);
-                return ctx.text("transaction outcome is unknown; do not retry this stateless request because it may already have committed; use a transaction session for retryable commits");
-            },
             error.RowPolicyDenied, error.RowPolicyAuthenticationRequired => return self.transactionPreparationError(ctx, err),
             error.GraphCycle, error.TransactionPrepareAbortedGraphCycle => return ctx.status(409).json(.{ .status = "aborted", .@"error" = "graph_cycle", .code = "graph_cycle", .message = "The relationship changes would create a cycle.", .retryable = false }),
             error.GraphConstraintCapacity, error.TransactionPrepareAbortedGraphCapacity => return ctx.status(503).json(.{ .status = "aborted", .@"error" = "graph_constraint_capacity", .code = "graph_constraint_capacity", .message = "Graph validation exceeded its work budget.", .retryable = true }),
@@ -9036,7 +9032,13 @@ pub const AntflyApiHandler = struct {
                 _ = ctx.status(404);
                 return ctx.text("not found");
             },
-            else => return err,
+            else => {
+                // Once the writer has run, only its explicit outcome can
+                // justify a retry. A failed read may be a receipt lookup.
+                if (@import("../replication/write_outcome.zig").classifyBatchFailure(err) != .unknown) return err;
+                _ = ctx.status(500);
+                return ctx.text("transaction outcome is unknown; do not retry this stateless request because it may already have committed; use a transaction session for retryable commits");
+            },
         }) orelse {
             _ = ctx.status(404);
             return ctx.text("not found");
@@ -18808,8 +18810,9 @@ test "internal routed batch preserves typed validation across the HTTP forwardin
         wire.unknown = true;
         try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, client.fetchGroupBatchWithForwarding("http://127.0.0.1", 7, "docs", body, 1000, forwarding, null, null));
         wire.unknown = false;
+        // A contradictory HTTP status cannot prove rejection after forwarding.
         wire.status = 500;
-        try std.testing.expectError(error.UnexpectedHttpStatus, client.fetchGroupBatchWithForwarding("http://127.0.0.1", 7, "docs", body, 1000, forwarding, null, null));
+        try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, client.fetchGroupBatchWithForwarding("http://127.0.0.1", 7, "docs", body, 1000, forwarding, null, null));
     }
 }
 
@@ -19523,7 +19526,7 @@ test "httpx multi batch route uses the batch commit hook and public response con
     try std.testing.expectEqual(@as(usize, 3), writes.batch_commit_calls);
 
     writes.fail_batch_commit = false;
-    for ([_]anyerror{ error.CommitDecisionUnknown, error.AbortDecisionNotDurable }) |err| {
+    for ([_]anyerror{ error.CommitDecisionUnknown, error.AbortDecisionNotDurable, error.HttpConnectionClosing, error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.DurabilityOutcomeUnknown, error.CatalogOccupancyNotReady }) |err| {
         const before = writes.batch_commit_calls;
         writes.unknown_batch_commit = err;
         var unknown = try requestWithRetry(

@@ -205,7 +205,16 @@ pub fn retryStatementObservation(err: anyerror) bool {
 /// storage error after proposal is ambiguous and must never enter here.
 pub fn beforeMountedProposal(err: anyerror) anyerror {
     return switch (err) {
-        error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.StorageOwnerAdmissionPending, error.UnknownGroup, error.TableNotMounted, error.ReadSlotUnavailable, error.PayloadUnavailable, error.ReadApplyBudgetExhausted => error.MountedOwnerPending,
+        error.QuorumUnavailable,
+        error.ReadUnavailable,
+        error.StorageReadTemporarilyUnavailable,
+        error.StorageOwnerAdmissionPending,
+        error.UnknownGroup,
+        error.TableNotMounted,
+        error.ReadSlotUnavailable,
+        error.PayloadUnavailable,
+        error.ReadApplyBudgetExhausted,
+        => error.MountedOwnerPending,
         else => err,
     };
 }
@@ -322,10 +331,15 @@ test "retained read client search cohort bounds cold admission without retrying 
     for ([_]anyerror{ error.RaftBatchWriteOutcomeUnknown, error.Canceled, error.TopologyChanged, error.RowPolicyDenied, error.ConnectionResetByPeer }) |failure| {
         try std.testing.expectError(failure, budget.delay(beforeMountedProposal(failure), 0));
     }
+    // Only a quorum read known to precede the proposal may wait for
+    // admission. At delivery the same failure cannot exclude dispatch.
+    try std.testing.expectError(error.QuorumUnavailable, budget.delay(error.QuorumUnavailable, 0));
+    try std.testing.expectError(error.QuorumUnavailable, mountedDelivery(error.QuorumUnavailable));
     try std.testing.expectError(error.StorageReadTemporarilyUnavailable, budget.delay(error.StorageReadTemporarilyUnavailable, 0));
     var now: u64 = 0;
     for ([_]u64{ 1, 2, 4, 8, 16, 25, 25 }) |pause| {
-        try std.testing.expectEqual(pause * ms, try budget.delay(beforeMountedProposal(error.StorageReadTemporarilyUnavailable), now));
+        const failure = if (now == 0) error.QuorumUnavailable else error.StorageReadTemporarilyUnavailable;
+        try std.testing.expectEqual(pause * ms, try budget.delay(beforeMountedProposal(failure), now));
         now += pause * ms;
     }
     // Owner recovery cannot consume the independent prefix-conflict
@@ -333,6 +347,7 @@ test "retained read client search cohort bounds cold admission without retrying 
     try std.testing.expectEqual(ms, try budget.delay(error.ReadUnavailable, now));
     now += ms;
     try std.testing.expectError(error.StorageReadTemporarilyUnavailable, budget.delay(beforeMountedProposal(error.UnknownGroup), now));
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, budget.delay(beforeMountedProposal(error.QuorumUnavailable), now));
 }
 
 // Recovery has at most three passes over a validated, fixed-size roster.

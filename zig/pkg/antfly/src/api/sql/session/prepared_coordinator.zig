@@ -1469,6 +1469,7 @@ test "distributed txn fresh graph admission reuses one cut and reconciles a lost
         const realm: [16]u8 = @splat(4);
         retained: bool,
         records: []const registry.Record = &.{},
+        unavailable: ?registry.Read = null,
         reads: usize = 0,
         mutations: usize = 0,
         observations: usize = 0,
@@ -1482,8 +1483,12 @@ test "distributed txn fresh graph admission reuses one cut and reconciles a lost
             const self: *@This() = @ptrCast(@alignCast(raw));
             switch (call) {
                 .sql_prepared_read => |lookup| {
-                    try std.testing.expect(lookup == .operation and std.mem.eql(u8, &id, &lookup.operation));
                     self.reads += 1;
+                    if (self.unavailable) |expected| {
+                        try std.testing.expectEqualDeep(expected, lookup);
+                        return error.ReadUnavailable;
+                    }
+                    try std.testing.expect(lookup == .operation and std.mem.eql(u8, &id, &lookup.operation));
                     if (self.reads != 1) return error.ReadUnavailable;
                     return std.json.Stringify.valueAlloc(alloc, registry.Snapshot{ .incarnation = realm, .head = 7, .active = @intCast(self.records.len), .records = self.records }, .{});
                 },
@@ -1538,6 +1543,30 @@ test "distributed txn fresh graph admission reuses one cut and reconciles a lost
         .plan_digest = try registry.planDigest("[]"),
         .manifest_digest = try registry.manifestDigest(a, &parts, hex),
     };
+    // An unavailable initial registry read precedes admission on this
+    // invocation. An earlier attempt may already own a stable request.
+    for ([_]bool{ false, true }) |identified| {
+        var participants: local.api_local_table_writes.ParticipantPlan = .{};
+        const request: registry.GraphRequest = .{ .shard_group = 7, .request_id = 42, .fingerprint = @splat(3) };
+        const id = if (identified) request.operationId() else Probe.id;
+        const plan: constraints.Plan = .{ .dag = .{
+            .participants = &participants,
+            .reservation = if (identified) .{ .request = request, .name = "docs", .table_id = 3 } else null,
+        } };
+        var probe: Probe = .{
+            .retained = false,
+            .unavailable = if (identified) .{ .graph_request = id } else .{ .operation = id },
+        };
+        server.source = .{ .ptr = &probe, .vtable = &.{ .status = Probe.status, .system_catalog = Probe.catalog } };
+        var source: Registry = .{ .server = server, .context = .{}, .database_id = 1 };
+        var members = parts;
+        var cohort: distributed.ExternalPreparation = .{ .manifest = &members, .participant_ids = &.{}, .participants = .empty };
+        const expected = if (identified) error.StorageReadTemporarilyUnavailable else error.PreDispatchDecisionAdmissionUnavailable;
+        try std.testing.expectError(expected, commitStateless(&source, a, &.{}, .write, id, &cohort, plan));
+        try std.testing.expectEqual(1, probe.reads);
+        try std.testing.expectEqual(0, probe.mutations);
+        try std.testing.expect(source.stateless_admission == null);
+    }
     // Reuse of the operation ID is insufficient at both recovery sites.
     // A response lost during delivery must be fenced exactly like PREPARE.
     {

@@ -18019,10 +18019,9 @@ pub const ApiHttpServer = struct {
             // the exact catalog incarnation is installed instead of leaking a
             // storage-layer IndexNotFound as an internal 500.
             error.IndexNotFound => return error.WriteUnavailable,
-            // A fresh read could not be pinned across a generation transition
-            // (the retry wrapper's form of GenerationTransitionActive), as when
-            // an owner is still opening after DDL.
-            error.StorageBusy, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.GenerationTransitionActive, error.StorageReadTemporarilyUnavailable => return error.WriteUnavailable,
+            // A read failure at commit might be a receipt lookup. Only
+            // pre-dispatch markers establish that it is safe to resubmit.
+            error.StorageBusy, error.LeaderUnavailable, error.GroupLeaderUnavailable, error.GenerationTransitionActive => return error.WriteUnavailable,
             error.HASyncCommitWouldBlock,
             error.HASyncCommitWaitLimitExceeded,
             error.HASyncCommitWaitMissingContext,
@@ -54215,7 +54214,20 @@ test "api http server routes table batches through the batch commit hook" {
         try std.testing.expect(expired.header("Retry-After") == null);
         try std.testing.expectEqual(@as(usize, 2), writes.batch_commit_calls);
     }
-    const unknown_causes = [_]anyerror{ error.Timeout, error.DeadlineExceeded, error.ReadUnavailable, error.CatalogOccupancyNotReady, error.AddressUnavailable, error.ClientShuttingDown, error.RaftBatchWriteOutcomeUnknown, error.RaftBatchWritePartialOutcome };
+    const unknown_causes = [_]anyerror{
+        error.QuorumUnavailable,
+        error.Timeout,
+        error.DeadlineExceeded,
+        error.ReadUnavailable,
+        error.StorageReadTemporarilyUnavailable,
+        error.HttpConnectionClosing,
+        error.DurabilityOutcomeUnknown,
+        error.CatalogOccupancyNotReady,
+        error.AddressUnavailable,
+        error.ClientShuttingDown,
+        error.RaftBatchWriteOutcomeUnknown,
+        error.RaftBatchWritePartialOutcome,
+    };
     for (unknown_causes) |unknown_err| {
         writes.commit_error = unknown_err;
         const calls_before = writes.batch_commit_calls;
@@ -65280,6 +65292,7 @@ test "api http server serves table metadata routes against real metadata service
         defer svc.freeAdminSnapshot(&derived_snapshot);
         const derived_table = tables_api.findTableByName(&derived_snapshot, "derived_orders") orelse
             return error.MissingDerivedTable;
+        try std.testing.expect(derived_table.requires_statement_timeline);
         try std.testing.expect(std.mem.indexOf(u8, derived_table.indexes_json, "\"derive_from_schema\"") == null);
         try std.testing.expect(std.mem.indexOf(u8, derived_table.indexes_json, "\"capability_fingerprint\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, derived_table.indexes_json, "\"group_fields\"") != null);

@@ -2497,8 +2497,9 @@ pub const HostedParticipantWorker = struct {
     }
 
     fn decisionRouteUnavailable(err: anyerror) bool {
+        if (write_outcome.isPeerConnectionFailure(err)) return true;
         return switch (err) {
-            error.ConnectionRefused, error.ConnectionFailed, error.ConnectionReset, error.ConnectionResetByPeer, error.ConnectionClosed, error.HostUnreachable, error.NetworkUnreachable, error.GroupLeaderUnavailable, error.NotLeader, error.LeaderUnavailable, error.StorageReadTemporarilyUnavailable => true,
+            error.GroupLeaderUnavailable, error.NotLeader, error.LeaderUnavailable, error.StorageReadTemporarilyUnavailable => true,
             else => false,
         };
     }
@@ -2603,18 +2604,12 @@ fn retainedBeginOutcomeUnknown(err: anyerror) bool {
 }
 
 fn isPreDecisionTransportUnavailable(err: anyerror) bool {
+    if (write_outcome.isPeerConnectionFailure(err)) return true;
     return switch (err) {
         error.Timeout,
         error.ConnectionTimeout,
         error.ConnectionTimedOut,
-        error.ConnectionFailed,
-        error.ConnectionRefused,
-        error.ConnectionReset,
-        error.ConnectionResetByPeer,
-        error.ConnectionClosed,
-        error.NetworkUnreachable,
         error.NetworkDown,
-        error.HostUnreachable,
         error.DnsResolutionFailed,
         error.TemporaryNameServerFailure,
         error.NameServerFailure,
@@ -6955,6 +6950,9 @@ fn admittedCachedRoutes(authority: table_catalog.CatalogSource, names: []const [
 /// Only call after the decision authority confirmed the abort. A participant
 /// may have voted before losing its routing view, even on a read error.
 pub fn prepareFailureAfterAbort(err: anyerror) anyerror {
+    // The decision authority established non-commit, even if delivery of
+    // that abort to a participant still needs recovery.
+    if (write_outcome.isPeerConnectionFailure(err)) return error.TransactionPrepareAbortedUnavailable;
     return switch (err) {
         error.RowPolicyDenied => error.TransactionPrepareAbortedRowPolicyDenied,
         error.StorageReadTemporarilyUnavailable,
@@ -6973,6 +6971,16 @@ pub fn prepareFailureAfterAbort(err: anyerror) anyerror {
 }
 
 test "distributed txn routing failures need pre-dispatch or durable abort evidence" {
+    for ([_]anyerror{ error.HttpConnectionClosing, error.EndOfStream, error.UpstreamResponseTruncated, error.ConnectionResetByPeer, error.BrokenPipe }) |err| {
+        // Neither a broken stream nor an unavailable response establishes
+        // whether the remote BEGIN reached the participant.
+        try std.testing.expect(retainedBeginOutcomeUnknown(err));
+        try std.testing.expect(!beginDefinitelyCreatedNoState(err));
+        try std.testing.expect(!write_outcome.transportFailure(.may_have_been_sent, err).mayResubmit());
+        try std.testing.expectEqual(@as(?write_outcome.Outcome, .unknown), write_outcome.classifyBatchFailure(err));
+        try std.testing.expect(HostedParticipantWorker.decisionRouteUnavailable(err));
+        try std.testing.expectEqual(error.TransactionPrepareAbortedUnavailable, prepareFailureAfterAbort(err));
+    }
     for ([_]anyerror{ error.ReadUnavailable, error.StorageReadTemporarilyUnavailable, error.GroupLeaderUnavailable }) |err| {
         try std.testing.expect(!write_outcome.batchFailure(err).mayResubmit());
         try std.testing.expectEqual(error.PreDispatchDecisionAdmissionUnavailable, preDispatchRoutingError(err, .{}));
