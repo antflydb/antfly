@@ -19280,7 +19280,7 @@ Identity, chat-template prompt, 512 tokens (two blocks), seed 17. Per-pass hashe
 | Unqualified, vendor F32 GEMM (final) | block 0 pass 2 argmax differs | 1 of 512 differs: position 11 is `<end_of_turn>` (106) instead of `<eos>` (1) after "The capital of France is Paris." | 6 / 5 |
 | Metal (wolfspider, banks streamed from the file) | argmax and sampled identical every pass; entropies of conditioned passes differ (one 256-row product instead of 16-row tiles) | identical, and equal to the CUDA ids | 6 / 6 |
 
-The unqualified arm was free to change arithmetic. Its answer text is unchanged, and the one changed token ends the chat turn, as the template expects.
+The unqualified arm was free to change arithmetic. Its answer text is unchanged, and the one changed token ends the chat turn, as the template expects. It was checked against today's text only, not against vLLM.
 
 Timing: GB10, exclusive priority lane, quiet GPU before each run, no gate window, ReleaseFast pruned dev CLI, base and new interleaved. Full 256-token loop on the chat prompt (3 passes; prefill and block encode included), runs 1–3 after the recording run. All rows run the planned forward. Base's conditioning ran eager, outside the plan.
 
