@@ -1400,16 +1400,31 @@ def test_statement_inventory_matches_pytest_collection():
     assert cases <= local.VOLUME_ONLY_CASES
 
 
-@pytest.mark.parametrize("change", ["missing", "duplicate", "foreign", "unmounted"])
-def test_statement_evidence_is_bound_to_the_mounted_backend(tmp_path, change):
+@pytest.mark.parametrize(
+    ("test", "previous"),
+    [
+        (local.STATEMENT_TEST, "raft:checkpoint-install-directory-rewrap"),
+        (local.STATEMENT_TEST, "quepaxa:compaction-transfer-rotation"),
+        (local.STATEMENT_TEST, "hot_standby:seed-metadata-rewrap-promotion"),
+        (local.PENDING_TEST, "hot_standby:original-electorate-retry-promotion"),
+    ],
+)
+@pytest.mark.parametrize(
+    "change", ["missing", "duplicate", "foreign", "unmounted", "previous"]
+)
+def test_statement_evidence_is_bound_to_the_mounted_backend(
+    tmp_path, change, test, previous
+):
     matrix = local.FOCUSED[local.STATEMENT_FOCUS]
-    case = next(iter(local.STATEMENT_CASES))
+    case = f"test_replication_conformance.py::{test}[{previous.partition(':')[0]}]"
     path = tmp_path / "result.xml"
     results(path, [case], volume=change != "unmounted")
     tree = ET.parse(path)
     props = tree.find(".//testcase/properties")
     fact = props.find("property[@name='statement_recovery']")
-    if change == "missing":
+    if change == "previous":
+        fact.set("value", previous)
+    elif change == "missing":
         props.remove(fact)
     elif change == "duplicate":
         props.append(fact)

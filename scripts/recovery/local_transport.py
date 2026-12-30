@@ -159,16 +159,16 @@ STATEMENT_FOCUS = "encrypted-statement-recovery"
 STATEMENT_TEST = "test_encrypted_statement_recovery_preserves_superseded_receipt"
 PENDING_TEST = "test_encrypted_pending_increment_retains_original_acknowledgement"
 STATEMENT_PROFILES = {
-    "raft": "checkpoint-install-directory-rewrap",
-    "quepaxa": "compaction-transfer-rotation",
-    "hot_standby": "seed-metadata-rewrap-promotion",
+    "raft": "checkpoint-install-warm-leader-directory-rewrap",
+    "quepaxa": "compaction-donor-install-transfer-rotation",
+    "hot_standby": "seed-metadata-rewrap-catchup-promotion-restart",
 }
 STATEMENT_CASES = {
     f"test_replication_conformance.py::{STATEMENT_TEST}[{backend}]": f"{backend}:{profile}"
     for backend, profile in STATEMENT_PROFILES.items()
 }
 STATEMENT_CASES[f"test_replication_conformance.py::{PENDING_TEST}[hot_standby]"] = (
-    "hot_standby:original-electorate-retry-promotion"
+    "hot_standby:original-electorate-retry-promotion-restart"
 )
 RESTORE_DRAIN = "test_quepaxa_drain_after_encrypted_restore_takeover"
 RESTORE_DRAIN_CASE = f"test_backup_restore.py::{RESTORE_DRAIN}[quepaxa]"

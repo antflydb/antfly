@@ -28,7 +28,7 @@ import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 
@@ -927,6 +927,128 @@ def _rotate_standby_metadata(backend, monkeypatch):
     monkeypatch.setenv(setting, str(successor))
     standby.restart()
     ha._wait_for_standby_applied(cluster, lsn, require_live_replication=True)
+    return old, lsn
+
+
+def _restart_promoted_receipt(
+    backend, monkeypatch, lsn, key, batch, receipt, *, primary_ring=None
+):
+    """Recover the promotion with no upstream and neither role's in-memory state."""
+    cluster = backend.owner
+    primary, standby = cluster.primary, cluster.standby
+    request = ha._promotion_fence_request(cluster, lsn)
+    parent = request["identity"]
+    promoted = {
+        **parent,
+        "timeline_id": request["new_timeline_id"],
+        "epoch": request["new_epoch"],
+    }
+
+    def fence(node):
+        return check_receipt(node.admin_get("/fence/current"))
+
+    def check_receipt(held):
+        assert held["held"] is True
+        record = held["receipt"]
+        assert record["identity"] == promoted
+        assert record["parent_timeline_id"] == parent["timeline_id"]
+        assert record["parent_epoch"] == parent["epoch"]
+        for field in (
+            "old_primary_id",
+            "promoted_node_id",
+            "generation",
+            "new_timeline_id",
+            "new_epoch",
+            "required_lsn",
+            "observed_lsn",
+        ):
+            assert record[field] == request[field]
+        assert record["forced"] is False and record["token"]
+        return ha._canonical_json_sha256(record)
+
+    distributed._assert_archive_device(
+        cluster.root.parent,
+        primary.ha_root / "fence.wal",
+        standby.ha_root / "fence.wal",
+    )
+    agreed = fence(primary)
+    assert fence(standby) == agreed
+    assert standby.admin_get("/primary/status")["snapshot"]["current_lsn"] == lsn + 1
+    # Check the former primary while its listener still accepts requests.
+    # Recover the same fence from disk again below, without that listener.
+    fresh = f"fresh-{key}"
+    denied = primary.admin_post(
+        "/write/check", {"role": "primary", "expected_identity": parent}
+    )
+    assert denied["decision"]["action"] == "reject_fenced_primary"
+    former = replace(backend, api_url=primary.url + ha.DB_API_ROOT)
+    for identity in (key, fresh):
+        rejected = former.batch(batch, key=identity)
+        assert rejected.status_code == 409, rejected.text
+        assert rejected.text == "fenced primary rejects writes"
+    assert ha._primary_lsn(cluster) == lsn
+    for node in (primary, standby):
+        assert node.proc.poll() is None
+        node.proc.kill()
+    for node in (primary, standby):
+        node.proc.wait(timeout=10)
+        node.stop()  # Reserve the ports, keeping the upstream offline.
+
+    standby.start()
+    decision = ha._wait_for_promoted_write_check(
+        cluster, {"role": "standby", "expected_identity": promoted}
+    )["decision"]
+    assert decision["action"] == "open_promoted_primary"
+    assert decision["role"] == "promoted_standby"
+    assert decision["identity"] == promoted
+    assert decision["durable_lsn"] == lsn + 1
+    assert decision["next_lsn"] == lsn + 2
+    ha._wait_for_promoted_primary_missing_lookup(cluster, backend.table, "absent")
+    assert fence(standby) == agreed
+    replay = backend.batch(batch, key=key)
+    assert replay.status_code == 201, replay.text
+    assert replay.json() == receipt
+
+    # A recovered receipt needs no new mutation. A fresh ID still requires a
+    # replacement synchronous standby and must not advance the promoted log.
+    blocked = backend.batch(batch, key=fresh)
+    assert blocked.status_code == 503, blocked.text
+    assert blocked.json()["code"] == "ha_mutation_not_replicated"
+    assert blocked.json()["surface"] == "document_batch"
+    assert standby.admin_get("/primary/status")["snapshot"]["current_lsn"] == lsn + 1
+
+    with monkeypatch.context() as original:
+        # Only the standby directory was rewrapped.
+        if primary_ring is not None:
+            original.setenv("ANTFLY_STANDALONE_METADATA_KEYRING", str(primary_ring))
+        # The old role cannot reach readyz after recovering the fence.
+        # Restrict the diagnostic to this launch, never a previous refusal.
+        offset = primary.log_path.stat().st_size
+        with pytest.raises(RuntimeError, match="HA primary node failed to start"):
+            primary.start()
+        with primary.log_path.open("rb") as log:
+            log.seek(offset)
+            assert b"(error.HAFencedPrimary)" in log.read()
+        assert primary.proc is None
+        # A WAL reopen can roll segments or publish a new manifest. Read
+        # back the durable authority and the exact LSN through local handles.
+        original.delenv("ANTFLY_STANDBY_ADMIN_URL", raising=False)
+
+        def local(*args):
+            cmd = [
+                primary.binary,
+                "standby",
+                "--data-dir",
+                primary.node_root,
+                "--primary-node-id",
+                primary.node_id,
+                "--json",
+            ]
+            return json.loads(subprocess.check_output([*cmd, *args], timeout=20))
+
+        assert check_receipt(local("fence", "current")) == agreed
+        assert local("status", "primary")["snapshot"]["current_lsn"] == lsn
+    assert fence(standby) == agreed
 
 
 def _rotate_statement_replicas(backend, markers):
@@ -1018,6 +1140,10 @@ def test_encrypted_pending_increment_retains_original_acknowledgement(
         standby.restart()
         ha._wait_for_standby_applied(cluster, lsn, require_live_replication=True)
         ha._wait_for_primary_slot_applied(cluster, "standby-a", lsn)
+        assert (
+            ha._wait_for_standby_lookup(cluster, backend.table, "source")
+            == committed[0]
+        )
         assert ha._primary_lsn(cluster) == lsn
 
     # FIRST 1 is satisfied by standby-a under both lists. Show that the
@@ -1049,8 +1175,13 @@ def test_encrypted_pending_increment_retains_original_acknowledgement(
     backend.restart()
     assert backend.lookup("source", mounting=True) == committed
     _assert_replay(backend, key, receipt, committed[0])
+    _restart_promoted_receipt(backend, monkeypatch, lsn, key, batch, receipt)
+    assert backend.lookup("source") == committed
     request.node.user_properties.append(
-        ("statement_recovery", "hot_standby:original-electorate-retry-promotion")
+        (
+            "statement_recovery",
+            "hot_standby:original-electorate-retry-promotion-restart",
+        )
     )
 
 
@@ -1100,6 +1231,10 @@ def test_encrypted_statement_recovery_preserves_superseded_receipt(
     assert {k: value for k, (value, _) in previous.items()} == first
     if backend.name == "raft":
         _force_raft_statement_snapshots(backend, first)
+    elif backend.name == "hot_standby":
+        # Require the rewrapped standby to apply a later image over the live
+        # stream while retaining the earlier receipt and independent seed.
+        primary_ring, rotated_lsn = _rotate_standby_metadata(backend, monkeypatch)
     published = backend.batch({"sync_level": "full_index", "inserts": current})
     committed(published, current)
 
@@ -1133,7 +1268,11 @@ def test_encrypted_statement_recovery_preserves_superseded_receipt(
     expected = read_image(publishing=True)
     cluster = backend.owner
     if backend.name == "hot_standby":
-        _rotate_standby_metadata(backend, monkeypatch)
+        lsn = ha._primary_lsn(cluster)
+        assert lsn > rotated_lsn
+        ha._wait_for_standby_applied(cluster, lsn, require_live_replication=True)
+        for name, row in current.items():
+            assert ha._wait_for_standby_lookup(cluster, backend.table, name) == row
         backend.restart()
         distributed._assert_archive_device(
             cluster.root.parent,
@@ -1170,10 +1309,21 @@ def test_encrypted_statement_recovery_preserves_superseded_receipt(
         assert replay.json() == lost.json()
     _assert_payload_conflict(backend.batch({**batch, "inserts": current}, key=key))
     assert read_image() == expected
+    if backend.name == "hot_standby":
+        _restart_promoted_receipt(
+            backend,
+            monkeypatch,
+            lsn,
+            key,
+            batch,
+            replay.json(),
+            primary_ring=primary_ring,
+        )
+        assert read_image() == expected
     completed = {
-        "raft": "checkpoint-install-directory-rewrap",
-        "quepaxa": "compaction-transfer-rotation",
-        "hot_standby": "seed-metadata-rewrap-promotion",
+        "raft": "checkpoint-install-warm-leader-directory-rewrap",
+        "quepaxa": "compaction-donor-install-transfer-rotation",
+        "hot_standby": "seed-metadata-rewrap-catchup-promotion-restart",
     }[backend.name]
     request.node.user_properties.append(
         ("statement_recovery", f"{backend.name}:{completed}")
