@@ -371,6 +371,14 @@ check that measured storage/inference compilations fit together and that
 unmeasured hosts, CPU features, targets, modes, backend settings, and sanitizer
 settings retain conservative reservations.
 
+Use `-Dmemory-overrides=antfly-runtime-serverless=11392MiB,inference=25216MiB`
+to override individual compiler reservations. The archive builder accepts
+the same list via `--memory-overrides`. Use the compiler names in
+`--summary all`. The alias `inference` selects `antfly-inference-core`.
+Each name must resolve to exactly one compiler. Unknown, ambiguous and
+duplicate names fail during configuration. The total `--maxrss` budget
+still controls how many steps can run together.
+
 The release workflow links the server with symbols, preserves that exact
 binary for symbolication, and strips the distributed copy. The successful
 [ARM64 GNU/Linux retry](https://github.com/antflydb/antfly/actions/runs/51164809789/job/158235599728)
@@ -402,6 +410,15 @@ the CLI. Linux x86_64 hosts targeting macOS ARM64 reserve 35, 33 and
 48 GiB release pod. This keeps the two largest compilations separate
 and leaves 12 GiB for peaks and other processes. The SDK-specific
 stripped profile continues to use its own measurements.
+
+In [v0.3.13-rc.8](https://github.com/antflydb/antfly/actions/runs/52684445443/job/163049300556),
+the unstripped Linux x86_64 to macOS ARM64 serverless compiler reached
+10,750,623,744 bytes. The largest inference summary from RC.2 through RC.7
+was `23G`. Zig 0.17 truncates decimal GB, so budget from 24,000,000,000 bytes.
+Adding 10% and rounding up to 128 MiB gives 11.125 GiB for serverless and
+24.625 GiB for the SDK 26.1 Metal/Accelerate inference core. These can run
+together within 35.75 GiB. Distributed, serverless and CLI can also overlap
+within 34.125 GiB. Other unstripped Darwin SDKs retain 26 GiB for inference.
 
 The unstripped native Apple Silicon Zig 0.17.0 ReleaseFast API owner reached
 27,085,701,120 bytes during the logical-input commitment qualification

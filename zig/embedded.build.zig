@@ -26,6 +26,7 @@ pub fn build(b: *std.Build) void {
 pub fn buildDependency(b: *std.Build, comptime asking_build_zig: type) void {
     defer @import("antfly_platform").finalizeMacosSdk(b);
     const shared = dependencies.create(b, asking_build_zig) orelse return;
+    defer @import("build_support/compile_memory.zig").applyMemoryOverrides(b);
     defer {
         source_owner.finalize(b);
         // Shared providers and their callers must use the same debug/tracing

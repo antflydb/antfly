@@ -56,6 +56,7 @@ class CacheLifetime(unittest.TestCase):
             root = Path(root).resolve()
             for relative in (
                 "build_support/antfly/test_cache_lifetime.zig",
+                "build_support/compile_memory.zig",
                 "build_support/antfly/source_paths.zig",
                 "tools/release_test_artifact.py",
                 "tools/audit_unit_test_ownership.py",
@@ -116,6 +117,7 @@ pub fn build(b: *std.Build) void {
                     "--color",
                     "off",
                 ],
+                check=False,
                 cwd=root,
                 capture_output=True,
                 text=True,
@@ -132,6 +134,7 @@ pub fn build(b: *std.Build) void {
             shutil.rmtree(cache)
             result = subprocess.run(
                 ["zig", "build", "unit-test", "--cache-dir", str(cache)],
+                check=False,
                 cwd=root,
                 capture_output=True,
                 text=True,
@@ -155,6 +158,7 @@ pub fn build(b: *std.Build) void {
                     )
                 result = subprocess.run(
                     command,
+                    check=False,
                     cwd=root,
                     env=environment,
                     capture_output=True,
@@ -182,6 +186,7 @@ pub fn build(b: *std.Build) void {
                     "unit-test",
                     f'ZIG_BUILD_FLAGS=--cache-dir "{override_arg}" --maxrss 2147483648 -j2',
                 ],
+                check=False,
                 cwd=root,
                 env=environment,
                 capture_output=True,
@@ -195,6 +200,7 @@ pub fn build(b: *std.Build) void {
             self.assertEqual(sentinel.read_text(), "preserve")
             result = subprocess.run(
                 ["zig", "build", "unit-test", "--cache-dir", str(override)],
+                check=False,
                 cwd=root,
                 capture_output=True,
                 text=True,
@@ -209,6 +215,7 @@ pub fn build(b: *std.Build) void {
             link.symlink_to(override, target_is_directory=True)
             result = subprocess.run(
                 ["make", "unit-test", f"ZIG_BUILD_FLAGS=--cache-dir {link}"],
+                check=False,
                 cwd=root,
                 env=environment,
                 capture_output=True,

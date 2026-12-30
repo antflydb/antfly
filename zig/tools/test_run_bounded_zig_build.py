@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 # Copyright 2026 Antfly, Inc.
 # SPDX-License-Identifier: Apache-2.0
 #
@@ -25,7 +24,6 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-
 SCRIPT = Path(__file__).with_name("run_bounded_zig_build.py")
 SPEC = importlib.util.spec_from_file_location("run_bounded_zig_build", SCRIPT)
 assert SPEC and SPEC.loader
@@ -38,6 +36,7 @@ SPEC.loader.exec_module(launcher)
 class BoundedZigBuildTest(unittest.TestCase):
     def test_measured_build_persists_progress_and_failure_accounting(self):
         import json
+
         import check_storage_compilation as measurement
 
         with tempfile.TemporaryDirectory() as temporary:
@@ -87,6 +86,7 @@ class BoundedZigBuildTest(unittest.TestCase):
             sudo.chmod(0o755)
             result = subprocess.run(
                 ["bash", str(monitor), "0-1", "21474836480"],
+                check=False,
                 cwd=root,
                 env={
                     **os.environ,
@@ -117,6 +117,97 @@ class BoundedZigBuildTest(unittest.TestCase):
             cwd=SCRIPT.parents[1],
             check=True,
         )
+
+    def test_memory_override_changes_only_the_named_compiler(self):
+        root = SCRIPT.parents[1]
+        cache = root / ".zig-cache"
+        cache.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cache) as temp:
+            fixture = Path(temp)
+            (fixture / "compile_memory.zig").write_bytes(
+                (root / "build_support/compile_memory.zig").read_bytes()
+            )
+            (fixture / "lib.zig").write_text("")
+            (fixture / "build.zig").write_text("""
+const std = @import("std");
+pub fn build(b: *std.Build) void {
+    const module = b.createModule(.{ .root_source_file = b.path("lib.zig"), .target = b.graph.host });
+    const core = b.addLibrary(.{ .name = "antfly-inference-core", .root_module = module, .max_rss = 1024 });
+    const app = b.addLibrary(.{ .name = "consumer", .root_module = b.createModule(.{
+        .root_source_file = b.path("lib.zig"), .target = b.graph.host,
+    }), .max_rss = 4096 });
+    app.root_module.linkLibrary(core);
+    b.getInstallStep().dependOn(&app.step);
+    b.step("also-consumer", "Reach the same compiler twice").dependOn(&app.step);
+    for ([_][]const []const u8{ &.{ "routing", "cold" }, &.{"chaos"}, &.{ "routing", "warm" } }) |filters| {
+        const tests = b.addTest(.{ .root_module = module, .filters = filters });
+        b.getInstallStep().dependOn(&tests.step);
+    }
+    @import("compile_memory.zig").applyMemoryOverrides(b);
+}
+""")
+
+            def configure(*options):
+                return subprocess.run(
+                    [
+                        os.environ.get("ZIG", "zig"),
+                        "build",
+                        "--print-configuration",
+                        *options,
+                    ],
+                    check=False,
+                    cwd=fixture,
+                    text=True,
+                    capture_output=True,
+                )
+
+            for options, inference, consumer in (
+                ([], 1024, 4096),
+                (["-Dmemory-overrides=inference=36GiB"], 36 << 30, 4096),
+                (["-Dmemory-overrides=inference=513B"], 768, 4096),
+                (
+                    ["-Dmemory-overrides=antfly-inference-core=2MiB,consumer=8GiB"],
+                    2 << 20,
+                    8 << 30,
+                ),
+            ):
+                result = configure(*options)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                claims = re.findall(
+                    r'\.name = "compile lib (\S+) [^"]+",.*?\.max_rss = (\d+),',
+                    result.stdout,
+                    re.DOTALL,
+                )
+                self.assertEqual(
+                    {name: int(size) for name, size in claims},
+                    {"antfly-inference-core": inference, "consumer": consumer},
+                )
+            for value, diagnostic in (
+                ("absent=1GiB", "no compiler artifact named"),
+                ("inference=0", "positive size"),
+                ("inference=1TiB", "scheduler limit"),
+                ("inference=oops", "invalid memory reservation"),
+                (
+                    "inference=1GiB,antfly-inference-core=2GiB",
+                    "duplicate memory override",
+                ),
+            ):
+                result = configure(f"-Dmemory-overrides={value}")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(diagnostic, result.stderr)
+
+            result = configure("-Dmemory-overrides=test=3GiB")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(
+                "ambiguous -Dmemory-overrides name 'test' matches 3 compiler steps",
+                result.stderr,
+            )
+            rows = [
+                line.split("[lib.zig] ", 1)[1]
+                for line in result.stderr.splitlines()
+                if line.startswith("  compile ") and "[lib.zig] " in line
+            ]
+            self.assertEqual(rows, ["(filter: chaos)", "(filter: routing) (2 steps)"])
 
     def test_ci_unit_watchdog_leaves_runtime_after_cold_compilation(self):
         workflow = (SCRIPT.parents[2] / ".github/workflows/zig-tests.yml").read_text(
@@ -260,37 +351,43 @@ class BoundedZigBuildTest(unittest.TestCase):
             self.assertEqual(123456, launcher.detect_max_rss())
 
     def test_invalid_environment_override_is_rejected(self):
-        with mock.patch.dict(os.environ, {launcher.MAX_RSS_ENV: "not-bytes"}):
-            with self.assertRaisesRegex(RuntimeError, "positive byte count"):
-                launcher.detect_max_rss()
+        with (
+            mock.patch.dict(os.environ, {launcher.MAX_RSS_ENV: "not-bytes"}),
+            self.assertRaisesRegex(RuntimeError, "positive byte count"),
+        ):
+            launcher.detect_max_rss()
 
     def test_detected_memory_limit_reserves_twenty_percent_headroom(self):
-        with mock.patch.dict(os.environ, {}, clear=True):
-            with mock.patch.object(
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(
                 launcher,
                 "detect_memory_limit",
                 return_value=10_000,
-            ):
-                self.assertEqual(8_000, launcher.detect_max_rss())
+            ),
+        ):
+            self.assertEqual(8_000, launcher.detect_max_rss())
 
     def test_workload_cap_limits_a_large_host(self):
-        with mock.patch.dict(os.environ, {}, clear=True):
-            with mock.patch.object(
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(
                 launcher,
                 "detect_memory_limit",
                 return_value=64 * 1024 * 1024 * 1024,
-            ):
-                self.assertEqual(
-                    16 * 1024 * 1024 * 1024,
-                    launcher.detect_max_rss(16 * 1024 * 1024 * 1024),
-                )
+            ),
+        ):
+            self.assertEqual(
+                16 * 1024 * 1024 * 1024,
+                launcher.detect_max_rss(16 * 1024 * 1024 * 1024),
+            )
 
     def test_uncapped_build_uses_detected_host_budget(self):
-        with mock.patch.dict(os.environ, {}, clear=True):
-            with mock.patch.object(
-                launcher, "detect_memory_limit", return_value=40_000
-            ):
-                self.assertEqual(32_000, launcher.detect_max_rss())
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(launcher, "detect_memory_limit", return_value=40_000),
+        ):
+            self.assertEqual(32_000, launcher.detect_max_rss())
 
     def test_ci_cap_admits_storage_kernel_without_overriding_small_cgroup(self):
         cap = 22 * 1024 * 1024 * 1024
@@ -363,38 +460,40 @@ class BoundedZigBuildTest(unittest.TestCase):
         )
 
     def test_newer_unrecognized_zig_uses_stock_runner(self):
-        with mock.patch.object(launcher, "zig_lib_dir", return_value=Path("/zig/lib")):
-            with mock.patch.object(
+        with (
+            mock.patch.object(launcher, "zig_lib_dir", return_value=Path("/zig/lib")),
+            mock.patch.object(
                 launcher,
                 "patch_build_runner",
                 side_effect=RuntimeError("unknown runner"),
-            ):
-                with mock.patch.object(
-                    launcher, "zig_version", return_value=(0, 17, 0)
-                ):
-                    self.assertIsNone(
-                        launcher.prepare_build_runner("zig", Path("/tmp/patched.zig"))
-                    )
+            ),
+            mock.patch.object(launcher, "zig_version", return_value=(0, 17, 0)),
+        ):
+            self.assertIsNone(
+                launcher.prepare_build_runner("zig", Path("/tmp/patched.zig"))
+            )
 
     def test_unrecognized_zig_0_16_runner_fails_closed(self):
-        with mock.patch.object(launcher, "zig_lib_dir", return_value=Path("/zig/lib")):
-            with mock.patch.object(
+        with (
+            mock.patch.object(launcher, "zig_lib_dir", return_value=Path("/zig/lib")),
+            mock.patch.object(
                 launcher,
                 "patch_build_runner",
                 side_effect=RuntimeError("unknown runner"),
-            ):
-                with mock.patch.object(
-                    launcher, "zig_version", return_value=(0, 16, 0)
-                ):
-                    with self.assertRaisesRegex(RuntimeError, "unknown runner"):
-                        launcher.prepare_build_runner("zig", Path("/tmp/patched.zig"))
+            ),
+            mock.patch.object(launcher, "zig_version", return_value=(0, 16, 0)),
+            self.assertRaisesRegex(RuntimeError, "unknown runner"),
+        ):
+            launcher.prepare_build_runner("zig", Path("/tmp/patched.zig"))
 
     def test_print_max_rss_uses_shared_host_aware_detection(self):
-        with mock.patch.object(sys, "argv", [str(SCRIPT), "--print-max-rss"]):
-            with mock.patch.object(launcher, "detect_max_rss", return_value=123_456):
-                output = io.StringIO()
-                with mock.patch("sys.stdout", output):
-                    self.assertEqual(0, launcher.main())
+        output = io.StringIO()
+        with (
+            mock.patch.object(sys, "argv", [str(SCRIPT), "--print-max-rss"]),
+            mock.patch.object(launcher, "detect_max_rss", return_value=123_456),
+            mock.patch("sys.stdout", output),
+        ):
+            self.assertEqual(0, launcher.main())
         self.assertEqual("123456\n", output.getvalue())
 
 
