@@ -3772,7 +3772,9 @@ fn dispatchAtCut(svc: anytype, alloc: std.mem.Allocator, context: operation.Requ
             const reads = @import("replicated_reads.zig");
             try reads.authorize(context, input);
             if (@hasDecl(T, "projectCatalogRead")) break :blk svc.projectCatalogRead(alloc, context, input);
+            const admission = operation.CatalogTiming.begin(context.catalog_timing, "barrier_ns");
             try svc.ensureLinearizableReadWithContext(context);
+            admission.stop();
             const store = svc.projectedStore() orelse return error.MissingMetadataStore;
             const identity = if (input == .write_validation_revision) try svc.metadataIncarnation() else null;
             break :blk reads.project(store, alloc, svc.metadata_group_id, identity, context, input);

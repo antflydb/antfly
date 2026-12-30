@@ -29837,7 +29837,13 @@ pub const ApiHttpServer = struct {
             // Only the root HTTP binding owns this interval. Later graph
             // lookups and multi-query siblings may share the resolver.
             const started = if (resolver.query_started_ns != null and resolver.public_preparation.public_binding_ns == null) platform_time.monotonicNs() else null;
-            const bytes = try self.source.systemCatalog(a, context, .{ .resolve_many = .{ .targets = missing.items, .expected_revision = resolver.revision, .include_query_definitions = include_definitions and self.source.supports(.query_definitions) } });
+            var observed = context;
+            if (started != null and query_contract.operation_trace.measureCatalogReads()) {
+                if (resolver.public_preparation.catalog == null) resolver.public_preparation.catalog = .{};
+                observed.catalog_timing = &resolver.public_preparation.catalog.?;
+            }
+            const bytes = try self.source.systemCatalog(a, observed, .{ .resolve_many = .{ .targets = missing.items, .expected_revision = resolver.revision, .include_query_definitions = include_definitions and self.source.supports(.query_definitions) } });
+            const decode = api_operation.CatalogTiming.begin(observed.catalog_timing, "decode_ns");
             const result = try std.json.parseFromSliceLeaky(system_catalog.ResolvedMany, a, bytes, .{});
             if (result.tables.len != missing.items.len) return error.InvalidCatalogRecord;
             if (resolver.revision) |revision| if (revision != result.revision) return error.CatalogGenerationChanged;
@@ -29847,6 +29853,7 @@ pub const ApiHttpServer = struct {
                     try resolver.definitions.put(a, value.name, definition);
             }
             resolver.revision = result.revision;
+            decode.stop();
             if (started) |start| {
                 const ns = &resolver.public_preparation.catalog_resolve_ns;
                 ns.* = (ns.* orelse 0) +| (platform_time.monotonicNs() -| start);
@@ -73759,6 +73766,9 @@ test "system catalog NDJSON reuses one query definition without administrative s
     try std.testing.expectEqual(stages.public_binding_ns.?, stats.nanoseconds[binding]);
     try std.testing.expect(stages.ingress_policy_ns != null);
     try std.testing.expect(stages.catalog_resolve_ns.? <= stages.public_binding_ns.?);
+    const times = stages.catalog orelse return error.MissingCatalogTiming;
+    try std.testing.expectEqual(0, times.attempts);
+    try std.testing.expect(times.decode_ns + times.access_ns <= stages.catalog_resolve_ns.?);
     try std.testing.expect(stages.public_binding_ns.? + stages.authorization_ns.? <= stages.before_dispatch_ns.?);
 
     // Catalog binding wraps a typed consumer with first-page tracking.

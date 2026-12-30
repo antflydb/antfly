@@ -37,6 +37,7 @@ from conftest import comparison_progress, data_control_tick_ms, finish_create_ta
 from test_hourly_statement import (
     recovery_evidence,
     ADMISSION_MISS_FIELDS,
+    CATALOG_CLOCKS,
     COMMIT_FIELDS,
     ROUTE_FIELDS,
     acquisition_profile,
@@ -3601,6 +3602,10 @@ def record_client_partition(missed, row, client_ns, delivery_ns):
         ("public_binding", binding),
         ("authorization", auth),
         ("catalog_resolve", resolve),
+        *(
+            ("catalog_" + key, row.get("catalog_" + key + "_ns"))
+            for key in CATALOG_CLOCKS
+        ),
     ):
         if value is not None:
             missed[key + "_measured"] += 1
@@ -3783,6 +3788,7 @@ class NativePhases:
             "preparation_before_dispatch_ns",
             "preparation_public_binding_ns",
             "preparation_catalog_resolve_ns",
+            *("catalog_" + phase + "_ns" for phase in CATALOG_CLOCKS),
             "preparation_authorization_ns",
             "preparation_ingress_policy_ns",
             "preparation_routing_session_ns",
@@ -3940,6 +3946,70 @@ def test_route_observation_rejects_inconsistent_clocks(route, lookup, descriptor
     summary = phases.report()
     assert summary["samples"] == 1 and summary["complete"] == 0
     assert not summary["milliseconds"] and not summary["slow_admission"]
+
+
+def test_resolver_costs_are_nested_in_one_authenticated_lookup():
+    ms = 1_000_000
+    clocks = dict(
+        attempts=1,
+        observed=1,
+        rpc_ns=90 * ms,
+        access_ns=2 * ms,
+        decode_ns=ms,
+        owner_ns=85 * ms,
+        identity_ns=3 * ms,
+        barrier_ns=68 * ms,
+        projection_ns=10 * ms,
+        apply_wait_ns=9 * ms,
+        encode_ns=ms,
+        literal="private",
+    )
+    stats = dict(
+        shards=2,
+        worker_calls=2,
+        before_execution_ns=105 * ms,
+        preparation=dict(
+            before_dispatch_ns=100 * ms,
+            public_binding_ns=100 * ms,
+            catalog_resolve_ns=93 * ms,
+            catalog=clocks,
+        ),
+        admission=dict(elapsed_ns=5 * ms),
+        execution_ns=4 * ms,
+    )
+    result = dict(profile=dict(execution_stats=stats))
+    phases = NativePhases()
+    phases.observe(result, 110 * ms, 2, forced=False, delivery_ns=109 * ms)
+    report = phases.report()
+    times = report["milliseconds"]
+    assert times["catalog_owner_other"]["p99_ms"] == 3
+    assert times["catalog_projection_outside_wait"]["p99_ms"] == 1
+    assert times["catalog_rpc_outside_owner"]["p99_ms"] == 5
+    assert (
+        report["client_misses"]["normal"]["catalog_barrier_at_least_half_client"] == 1
+    )
+    assert "private" not in json.dumps(report)
+    clocks.update(attempts=2)
+    assert "catalog_rpc_outside_owner_ns" not in execution_timings(result)
+    for bad in (
+        dict(owner_ns=91 * ms),
+        dict(observed=3),
+        dict(attempts=2**32),
+        dict(attempts=0, observed=0),
+        dict(encode_ns=True),
+        dict(access_ns=3 * ms),
+        dict(apply_wait_ns=11 * ms),
+        dict(barrier_ns=100 * ms),
+    ):
+        stats["preparation"]["catalog"] = dict(clocks, **bad)
+        assert not any(k.startswith("catalog_") for k in execution_timings(result))
+    stats["preparation"]["catalog"] = dict(clocks, observed=0)
+    row = execution_timings(result)
+    assert row["catalog_rpc_ns"] == 90 * ms and "catalog_owner_ns" not in row
+    stats["preparation"]["catalog"] = dict(clocks, attempts=0, observed=0, rpc_ns=0)
+    row = execution_timings(result)
+    assert row["catalog_access_ns"] == 2 * ms and row["catalog_decode_ns"] == ms
+    assert "catalog_rpc_ns" not in row and "catalog_owner_ns" not in row
 
 
 def test_delivery_residual_pairs_disjoint_clocks_and_excludes_validation():

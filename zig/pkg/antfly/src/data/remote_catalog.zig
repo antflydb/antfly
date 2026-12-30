@@ -170,7 +170,7 @@ pub fn Client(comptime RemoteMetadataSource: type, comptime deps: anytype) type 
                         @max(1, remaining_ns / std.time.ns_per_ms),
                     ));
                     attempts += 1;
-                    const read = client.readSystemCatalog(self.base_uris[index], input, attempt_ms, &cancellation) catch |err| {
+                    const read = client.readSystemCatalogObserved(self.base_uris[index], input, attempt_ms, &cancellation, request.catalog_timing) catch |err| {
                         switch (input.readFailure(err, self.sql_snapshot_floor != 0)) {
                             .snapshot_unavailable => return error.SqlStatementReadUnavailable,
                             .propagate => return err,

@@ -115,8 +115,14 @@ pub fn serve(self: *const @import("http_server.zig").MetadataHttpServer, ctx: *h
         self.source.vtable.catalog_identity orelse return ctx.status(426).text("catalog identity upgrade required")
     else
         null;
+    var timing: operation.CatalogTiming = .{};
+    if (input == .resolve_many and std.mem.eql(u8, ctx.header(operation.CatalogTiming.header) orelse "", "1"))
+        context.catalog_timing = &timing;
+    const owner_span = operation.CatalogTiming.begin(context.catalog_timing, "owner_ns");
+    const first_identity = operation.CatalogTiming.begin(context.catalog_timing, "identity_ns");
     const read_identity = if (identity_reader) |read| read(self.source.ptr) catch |err|
         return ctx.status(system_catalog.httpStatus(err)).text(@errorName(err)) else null;
+    first_identity.stop();
     // Reject unsigned enrollment while the response still proves that
     // no catalog owner was invoked. Older commands remain replayable.
     if (input == .store_root_enroll and input.store_root_enroll.mldsa87 == null)
@@ -174,10 +180,18 @@ pub fn serve(self: *const @import("http_server.zig").MetadataHttpServer, ctx: *h
     };
     defer ctx.allocator.free(response);
     if (read_identity) |before| {
+        const second_identity = operation.CatalogTiming.begin(context.catalog_timing, "identity_ns");
         const after = identity_reader.?(self.source.ptr) catch |err|
             return ctx.status(system_catalog.httpStatus(err)).text(@errorName(err));
+        second_identity.stop();
         if (!std.meta.eql(before, after))
             return ctx.status(503).text("metadata identity changed during catalog read");
+        if (context.catalog_timing) |profile| {
+            owner_span.stop();
+            var buffer: operation.CatalogTiming.Buffer = undefined;
+            // Diagnostics cannot invalidate an otherwise complete read.
+            ctx.setHeader(operation.CatalogTiming.header, profile.encode(&buffer)) catch {};
+        }
         const incarnation = after.metadata_incarnation;
         // Header insertion owns its copy; avoid leaking temporary values
         // when the HTTP context uses a general-purpose allocator.

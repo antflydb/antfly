@@ -2606,6 +2606,67 @@ def test_temporal_coverage_counts_only_returned_contributions():
     assert temporal_coverage(result, 2)["pending_keys"] == 3
 
 
+CATALOG_CLIENT_CLOCKS = ("rpc", "access", "decode")
+CATALOG_OWNER_CLOCKS = (
+    "owner",
+    "identity",
+    "barrier",
+    "projection",
+    "apply_wait",
+    "encode",
+)
+CATALOG_CLOCKS = (
+    *CATALOG_CLIENT_CLOCKS,
+    *CATALOG_OWNER_CLOCKS,
+    "rpc_outside_owner",
+    "projection_outside_wait",
+    "owner_other",
+)
+
+
+def catalog_timings(preparation, resolve):
+    """Pair durations on the same request, including zeroes. Never join quantiles."""
+    clocks = preparation.get("catalog") if isinstance(preparation, dict) else None
+    if resolve is None or not isinstance(clocks, dict):
+        return {}
+    client = ("attempts", "observed", *(k + "_ns" for k in CATALOG_CLIENT_CLOCKS))
+    server = tuple(k + "_ns" for k in CATALOG_OWNER_CLOCKS)
+    if any(
+        type(clocks.get(k)) is not int or not 0 <= clocks[k] < 2**64
+        for k in (*client, *server)
+    ):
+        return {}
+    attempts, observed = clocks["attempts"], clocks["observed"]
+    rpc = clocks["rpc_ns"]
+    if (
+        attempts >= 2**32
+        or observed > attempts
+        or (not attempts and rpc)
+        or rpc + clocks["decode_ns"] + clocks["access_ns"] > resolve
+    ):
+        return {}
+    row = {"catalog_" + k: clocks[k] for k in client}
+    # A direct owner has no RPC clocks. A legacy owner may omit its header.
+    # Do not interpret either as a zero-duration quorum read.
+    if not attempts:
+        del row["catalog_rpc_ns"]
+    if not observed:
+        return row
+    owner = clocks["owner_ns"]
+    projection, wait = clocks["projection_ns"], clocks["apply_wait_ns"]
+    phases = (
+        clocks["identity_ns"] + clocks["barrier_ns"] + projection + clocks["encode_ns"]
+    )
+    if phases > owner or owner > rpc or wait > projection:
+        return {}
+    row.update({"catalog_" + k: clocks[k] for k in server})
+    row["catalog_projection_outside_wait_ns"] = projection - wait
+    row["catalog_owner_other_ns"] = owner - phases
+    if observed == attempts:
+        row["catalog_rpc_outside_owner_ns"] = rpc - owner
+    return row
+
+
 def execution_timings(result):
     # Never forward arbitrary profile keys or strings from a server.
     wrapper = result.get("profile")
@@ -2663,6 +2724,11 @@ def execution_timings(result):
             for key in keys:
                 if type(measured.get(key)) is int and 0 <= measured[key] < 2**64:
                     fields[phase + "_" + key] = measured[key]
+    fields.update(
+        catalog_timings(
+            profile.get("preparation"), fields.get("preparation_catalog_resolve_ns")
+        )
+    )
     admission = profile.get("admission")
     if isinstance(admission, dict):
         for key in (

@@ -157,6 +157,8 @@ pub const BatchFailure = struct {
     transaction_id: ?[32]u8 = null,
 };
 
+pub const CatalogTiming = @import("catalog_timing.zig");
+
 pub const RequestContext = struct {
     pub fn noteBatchFailure(self: RequestContext, err: anyerror) void {
         if (self.batch_failure) |failure| failure.error_name = @errorName(err);
@@ -181,6 +183,8 @@ pub const RequestContext = struct {
     }
     /// Local correlation only. No request pointers or client-supplied IDs.
     write_trace_id: u128 = 0,
+    /// Optional, borrowed only by the synchronous root catalog read.
+    catalog_timing: ?*CatalogTiming = null,
     /// Incarnation attested when a pgwire portal bound its physical targets.
     /// PUT enrichment with If-None-Match: * must not update a prior declaration.
     create_artifact_only: bool = false,

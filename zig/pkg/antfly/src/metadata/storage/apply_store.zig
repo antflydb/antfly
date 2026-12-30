@@ -44601,7 +44601,7 @@ pub const ApplyStore = struct {
             for (request.targets) |target| if (!std.mem.eql(u8, target.database, database)) return error.InvalidCatalogMutation;
         }
         for (request.relations) |target| try target.validate();
-        var txn = try self.beginQueryCatalogReadTxn(group_id);
+        var txn = try self.beginObservedCatalogReadTxn(group_id, context.catalog_timing);
         defer txn.abort();
         const meta = try system_catalog_storage.readMeta(alloc, &txn, group_id);
         if (request.expected_revision) |expected| if (expected != meta.revision) {
@@ -49777,8 +49777,14 @@ pub const ApplyStore = struct {
     }
 
     fn beginQueryCatalogReadTxn(self: *ApplyStore, group_id: u64) !docstore.DocStore.Txn {
+        return self.beginObservedCatalogReadTxn(group_id, null);
+    }
+
+    fn beginObservedCatalogReadTxn(self: *ApplyStore, group_id: u64, timing: ?*@import("antfly_local_sources").api_operation.CatalogTiming) !docstore.DocStore.Txn {
         const io = self.io_impl.io();
+        const waiting = @import("antfly_local_sources").api_operation.CatalogTiming.begin(timing, "apply_wait_ns");
         self.apply_mutex.lockUncancelable(io);
+        waiting.stop();
         defer self.apply_mutex.unlock(io);
         try self.ensureQueryCatalogIndexesLocked(group_id);
         // Capture the read snapshot before allowing snapshot install to
