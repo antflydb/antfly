@@ -18873,6 +18873,214 @@ native-skip cases). The other sub-binaries exit 1 because no test matched.
   memory bound on wolfspider (2.98 GB against 2.55 GB) in a filtered test
   build. Not from this work.
 
+## Qwen3-VL vision towers off the encoder block loop, 2026-12-30
+
+LightOnOCR-3's tower already ran as the planned ops forward (`towerForward`
+on the shared vision block) on Metal and CUDA, but only for resident
+weights. Four routes still took `encoderBlock`, a per-layer loop of
+backend calls:
+- the native backend (`towerOpsServes` was Metal and CUDA only);
+- GGUF projectors (`mmproj`, the documented native-CPU Q4_K_M bundle) and
+  session-shared GGUF projectors on every backend;
+- the qualification encode (`--qwen3vl-parity-json`,
+  `encodeProjectedImagesResidentForQualification`) and its
+  `ANTFLY_QWEN3VL_QUALIFICATION_TRACE_LAYER` digest, which the
+  `qualify_qwen3vl_{cuda,metal}.py` scripts use;
+- Qwen3-VL's DeepStack towers (Qwen4's GGUF vision goes through the same
+  entry).
+
+Shipped LightOnOCR-3 checkpoints are safetensors (resident), so served
+pages took the loop only on native, through GGUF bundles and in
+qualification.
+
+### What changed
+
+- Every route runs `towerForward`. The DeepStack features and the trace
+  layer are read between layers through `Encoder.capture` (`Taps` in
+  `qwen3vl_projector.zig`), on the eager ops forward. A forward without
+  taps runs through the tower's plan, as before.
+- On native the block loop called two BF16 matrix entries,
+  `tryBf16DenseProjection` and `tryBf16UnmaskedAttention`, and an in-place
+  tanh GELU. Native plan rewrites (`ops/native/families/qwen35_vision_rewrites.zig`)
+  put the plan's `linear`, `linear`+`gelu` and `scaledDotProductAttention`
+  nodes on the same entries, only for the Qwen 3.5 tower. The first
+  version had no in-place GELU and cost about 110 MB of RSS and about 8%
+  of the time on a 2,120-token page on the GB10's CPU. The
+  projection-then-GELU rule returns that.
+- The tower's plan key now includes the weight source, the backend and
+  the tower kind.
+- Deleted: `encoderBlock`, `visionAttention`, `visionLinear`'s native
+  branch, `towerOpsServes`, `mergeProjectedNamed`/`mergeProjectedRows` and
+  the loop in `encodePreparedSingleImage`. The patch-projector frontend
+  (`encodeNamedPatchTensorResident`) calls `towerForward` too.
+- `antfly-inference-dev gpt vision --image PATH [--mmproj PATH]
+  [--evidence]` times the tower and prints SHA-256 digests of its rows.
+
+### What failed, verified cause, fix
+
+- A new test cancels a two-layer tower at every checkpoint. Seven
+  allocations leaked. Cause:
+  - `towerForward` fetched the merger's six weights (each lookup checks
+    for cancellation) after the layers, so a cancel there dropped the
+    encoded rows.
+  - `Encoder.layers` dropped a finished layer's rows when the check
+    between layers failed.
+
+  Fixed in both places. While reading `layerBf16` (Inkling 2's BF16
+  rows), the vision block's owner found two more bugs with a consuming
+  layer: its input leaked on early errors, and the attention residual was
+  freed twice when the last residual failed. Fixed; a native test covers
+  the early-error path.
+
+### Equality, before (2ad8251590 plus the dev command) against after
+
+SHA-256 of the projected rows. Every pair was identical:
+
+| Backend | Route | invoice (418 tokens) | dense page (2,120 tokens) |
+|---|---|---|---|
+| native, GB10 CPU | resident | 93144aee... = | 6621581c... = |
+| native, GB10 CPU | GGUF Q4_K_M + F16 mmproj | b7380168... = | a10968ea... = |
+| native, GB10 CPU | qualification encode | | 6621581c... =, positioned 2d496191... = |
+| native, M4 Max | resident | e418be53... = | d9dc33ec... = |
+| Metal, M4 Max | resident (planned) | 241bc3d6... = | 9a441b04... = |
+| Metal, M4 Max | qualification encode, trace layer 5 | | 169bde37... =, trace a6a2d917... = |
+| CUDA, GB10 | resident (planned) | 1014a073... = | ed6f11b4... = |
+| CUDA, GB10 | GGUF Q4_K_M + F16 mmproj | | 702f9495... = |
+| CUDA, GB10 | qualification encode, trace layer 5 | | cf13cd4e... =, trace a2fec05d... = |
+
+### Time and memory (ReleaseFast pruned dev CLI, `gpt vision`, both arms the same build flags, interleaved)
+
+| Backend | Page | before (block loop; Metal planned tower) | after (planned) | peak RSS before / after |
+|---|---|---|---|---|
+| Metal, stinkbug | invoice | 52.4 ms | 52.4 ms | 2,017 / 2,018 MiB |
+| Metal, stinkbug | dense page | 454.8 ms | 454.8 ms | 2,128 / 2,128 MiB |
+| Metal, stinkbug | qualification encode, dense | 673 ms (block loop) | 566 ms | |
+| native, stinkbug | invoice | 2,046 ms | 2,060 ms | 893 / 909 MiB |
+| native, stinkbug | dense page | 44.1 to 45.9 s | 44.2 to 46.4 s | 1,195 / 1,253 MiB |
+| native, GB10 CPU (loaded, ~200 users) | dense page | 19.1 to 20.5 s | 20.5 to 22.7 s | 975 / 1,000 MiB |
+
+The GB10 CPU figures come from a host with a load average of 3 to 5
+from other users. They need a quiet rerun before they count either way.
+The Macs show no difference.
+
+CUDA (glowworm, exclusive priority lane, quiet GPU, no gate window,
+medians of passes 1 to 4 over three interleaved rounds):
+
+| Page | before | after | peak RSS before / after |
+|---|---|---|---|
+| invoice, resident (planned both) | 39.0 ms | 38.7 ms | 916 / 916 MiB |
+| dense page, resident (planned both) | 677.9 ms | 678.2 ms | 916 / 916 MiB |
+| dense page, GGUF mmproj (block loop before) | 1,894 ms | 1,901 ms | 880 / 885 MiB |
+| dense page, qualification encode, trace layer 5 (block loop before), one pass | 1,406 ms | 1,200 ms | |
+
+On CUDA the GGUF tower is 2.8 times slower than the resident one, before
+and after. The F16 mmproj projections do not take the resident BF16
+routes. LightOnOCR-3 GGUF bundles are refused on CUDA by
+`backend_compatibility` (native only), so no served path reaches this.
+
+Tests: filtered `Qwen3-VL`, `LightOnOCR3`, `Qwen 3.5 vision rewrites`,
+`consuming BF16 layer` and `media residency Qwen3`:
+- Metal Debug, stinkbug: 341 selected, 257 passed, 84 skipped.
+- CUDA Debug, glowworm, with the Q4_K_M bundle: 341 selected, 302 passed,
+  38 skipped, 1 failed. The failure is "LightOnOCR3 published Q4_K_M decoder
+  and F16 projector match the CPU contracts": `inspectFileContract`
+  accepts the Qwen 3.5 mmproj without a decoder config, and the test
+  expects `InvalidProjectorContract`. It is in `projector_format.zig`,
+  which this work does not touch, and runs only when
+  `ANTFLY_TEST_LIGHTONOCR3_GGUF_DIR` names a full bundle.
+
+`scripts/check_pruned_builds.sh --jobs 2`: 68 builds, 0 failed.
+
+### Not done
+
+- A quiet rerun of the GB10 CPU native rows.
+- The CUDA GGUF tower's speed (above), if GGUF bundles are ever admitted on
+  CUDA.
+- DeepStack towers have no checkpoint on these hosts (no Qwen3-VL GGUF).
+  The taps are covered only by type checks, and by the eager forward being
+  the same op chain as the deleted loop. "Qwen3-VL external CPU projector
+  publishes DeepStack" needs `ANTFLY_TEST_QWEN3VL_PROJECTOR_GGUF`.
+- The taps run the eager ops forward, not the plan. Under the CUDA plan's
+  rewrites the qualification digests can differ from the served rows
+  (resident ed6f11b4 served against cf13cd4e under qualification on CUDA;
+  9a441b04 against 169bde37 on Metal). This was also true before.
+
+## EmbeddingGemma 2 text on CUDA plans against the resident engine, 2026-12-30
+
+Follows "EmbeddingGemma 2 text on plans". The CUDA compact entries
+(`embeddingHeadPrepare`, `maskedMeanSegments`, `maskedMeanBatch`,
+`embeddingModelLinear`, d0daca8cd5 from plan-2106-eg2text) were not yet
+on plan-2106 and are now on this branch. The planned ops forward was then
+run on the GB10 for the first time.
+
+### What failed, verified cause, fix
+
+- Every cohort failed with `UnsupportedTensorType`
+  (`ANTFLY_INFERENCE_CUDA_DEBUG_TENSOR_TYPES=1`: expected f32, actual bf16,
+  shape 12288x512). Cause: CUDA `sliceRows2D` took F32 only, and the
+  encoder slices each layer's rows out of the BF16
+  `per_layer_model_projection`. Fix: `sliceRows2D` views dense F16 and BF16
+  rows too.
+- Cohorts without padding (any batch-1 text) failed with
+  `EmbeddingGemma2OperationUnavailable`. They took the dense forward, which
+  CUDA has no entries for. Fix: on CUDA they run the compact forward, as
+  padded cohorts do.
+- 8,192 x 2 (14,336 active rows) is above the compact forward's 8,192-row
+  bound (`InvalidEmbeddingInputLength`). The resident engine runs it as one
+  cohort. The serving switch below runs such cohorts per item.
+
+### Correctness and time (GB10, exclusive priority lane, `embedding_gemma2 embed --compare --repeat 7`, medians of passes 1 to 6)
+
+The resident engine (`runEmbeddingGemma2`, non-plan) against the planned
+ops forward, with PyTorch 2.14 (transformers 5.25.1) on the same token
+ids (`reference_ids.py`). Item `i` of a padded cohort keeps
+`N - i*N/(2B)` tokens.
+
+| cohort | resident (ms) | planned (ms) | planned, settled passes (ms) | PyTorch f32 / bf16 (ms) | cosine to PyTorch f32: resident / planned |
+|---|---|---|---|---|---|
+| 16 x 1 | 5.4 | 6.6 | 4.1 | 10.2 / 12.2 | 0.999966 / 0.999996 |
+| 16 x 8 | 4.9 | 6.7 | 4.5 to 5.1 | 14.1 / 14.0 | 0.999942 / 0.999992 |
+| 16 x 32 | 7.0 | 10.6 | 7.0 | 27.7 / 16.6 | 0.999927 / 0.999991 |
+| 128 x 8 | 12.1 | 18.4 | 11.8 | 47.5 / 24.6 | 0.999986 / 0.999998 |
+| 128 x 32 | 47.5 | 89.9 | 60.1 | 205 / 113 | 0.999986 / 0.999998 |
+| 512 x 1 | 11.3 | 14.7 | 9.2 | 30.4 / 17.3 | 0.999997 / 0.999999 |
+| 512 x 8 | 67.9 | 94.3 | 62.5 | 219 / 121 | 0.999995 / 0.999999 |
+| 2,048 x 1 | 62.0 | 62.3 | 40.6 | 146 / 73 | 0.999995 / 0.999999 |
+| 2,048 x 4 | 244 | 228 | 151 | 633 / 350 | 0.999995 / 0.999999 |
+| 8,192 x 1 | 611 | 373 | 250 | 1,258 / 631 | 0.999994 / 0.999999 |
+
+The planned rows are closer to PyTorch f32 than the resident engine's at
+every size. Against each other, cosine is at least 0.99993 and the largest
+difference is 1.7e-3 at 16 tokens. That is outside the 1e-3 bound of the
+CUDA mixed-cohort test, which compares with the resident engine; the
+PyTorch comparison above is the better arbiter. Peak process RSS is 700 to
+726 MiB in both arms. PyTorch allocates 1.5 to 4.3 GB on the device.
+
+Planned times are bimodal, in the same pass order at every size. Passes 1,
+5 and 6 are the "settled" column. Passes 2 to 4 are about twice as slow
+(2,048 x 1: 44.9, 86.1, 80.3, 79.6, 40.7, 40.6 ms). The resident engine is
+flat. Settled, the planned forward is faster than the resident engine
+everywhere except 128 x 32 (60.1 against 47.5 ms) and level at 16 x 32. The
+CUDA plan memory/replay owner is diagnosing the slow passes (re-recording
+and executable updates before the frame verifies, not confirmed).
+
+### Not done
+
+- The serving switch is on `plan-2106-nonplan-b-eg2switch` (1e02c17a27,
+  WIP). It moves CUDA text onto the ops forward in four places: the
+  embedding pipeline (cohorts over 8,192 active rows per item), the
+  session's token-id resident text embedding, `gemmarilla_service` and the
+  dev CLI's eager arm. It is held for two reasons: the slow passes, and the
+  plan key, which includes the active row count, so served cohorts often
+  meet a new plan. Plan-2106-qwen3-rerank's shared entry outcomes
+  (5172b6cddc, `Options.share_entry_outcomes`) remove the per-shape entry
+  asks and their segment breaks, and are the next thing to try with it.
+- The 128 x 32 gap.
+- The resident engine stays for media. Projected image, audio and video
+  rows (`inputs_embeds`, `runResidentEmbeddingEncoder`) still run
+  `runEmbeddingGemma2`, as do the vision tower entries the Gemma 4 tower
+  agent is moving.
+
 ## Not done
 
 - **Gemma 4 multimodal and short requests on Metal** (see Gemma 4 on

@@ -60,6 +60,9 @@ pub const regions = r.regions(&.{
     r.nativeFamily("src/ops/cuda/kernels/gliner25_attention_fp32.cuh", "", "attention.disentangled_rows_f32", struct {
         pub const sources = @import("../native_sources.zig").sources(@import("antfly_tile").disentangled_attention_rows.cuda_source, .cuda);
     }),
+    r.nativeFamily("src/ops/cuda/compact_rows.cu", "", "rows.compact", struct {
+        pub const sources = @import("../native_sources.zig").sources(@import("antfly_tile").compact_rows.cuda_source, .cuda);
+    }),
     r.nativeFamily("src/ops/cuda/unmasked_gqa_flash.cu", "", "attention.grouped_flash", struct {
         pub const sources = @import("../native_sources.zig").sources(@import("antfly_tile").grouped_flash_attention.cuda_source, .cuda);
     }),
