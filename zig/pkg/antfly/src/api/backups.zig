@@ -5649,6 +5649,7 @@ fn quarantineClusterBackupAttemptHeadIfOwnedWithRoot(
     location: *BackupLocation,
     attempt_id: []const u8,
     pinned_root: ?std.Io.Dir,
+    cancellation: CancellationToken,
 ) !bool {
     return transitionClusterBackupAttemptHeadIfOwnedWithRoot(
         alloc,
@@ -5658,7 +5659,7 @@ fn quarantineClusterBackupAttemptHeadIfOwnedWithRoot(
         .failed,
         true,
         pinned_root,
-        .none,
+        cancellation,
     );
 }
 
@@ -8114,7 +8115,7 @@ fn clusterReservationAttemptIdAtLocationWithRoot(
 
 const ObservedClusterReservation = struct {
     attempt_id: []u8,
-    cleanup_fence: bool,
+    owner: enum { writer, cleanup, legacy_cleanup },
     expires_at_unix_ns: u64,
 };
 
@@ -8163,7 +8164,12 @@ fn observeClusterReservation(
     const attempt_id = try resolveClusterReservationAttempt(alloc, io, location, lease, pinned_root, cancellation);
     return .{
         .attempt_id = try alloc.dupe(u8, attempt_id),
-        .cleanup_fence = !std.mem.eql(u8, attempt_id, lease.attempt_id),
+        .owner = if (std.mem.eql(u8, attempt_id, lease.attempt_id))
+            .writer
+        else if (std.mem.startsWith(u8, lease.attempt_id, backup_cleanup_lease_owner_prefix))
+            .cleanup
+        else
+            .legacy_cleanup,
         .expires_at_unix_ns = lease.expires_at_unix_ns,
     };
 }
@@ -8355,11 +8361,14 @@ fn retireUnjournaledClusterReservation(
     cancellation: CancellationToken,
 ) !bool {
     try cancellation.check();
-    // A delayed cleaner can fill the slot after a peer retires the
-    // marker. Only the reserved cleanup namespace proves that this is
-    // not a live writer. Legacy names still need an exact expired lease.
-    if (observed.cleanup_fence)
-        return releaseClusterCleanupFence(alloc, io, location, backup_id, observed.attempt_id, null, cancellation);
+    // A delayed cleaner can fill the slot after a peer retires the marker.
+    // An inferred legacy owner can locate its journal, but cannot authorize
+    // releasing a newer fence in the reserved cleanup namespace.
+    switch (observed.owner) {
+        .cleanup => return releaseClusterCleanupFence(alloc, io, location, backup_id, observed.attempt_id, null, cancellation),
+        .legacy_cleanup => return false,
+        .writer => {},
+    }
     const retired = try takeExpiredClusterReservationAtLocation(
         alloc,
         io,
@@ -8761,6 +8770,7 @@ fn quarantineClusterBackupAttemptMarker(
         now_unix_ns,
         object_budget,
         null,
+        .none,
     );
 }
 
@@ -8772,7 +8782,9 @@ fn quarantineClusterBackupAttemptMarkerWithRoot(
     now_unix_ns: u64,
     object_budget: *usize,
     pinned_root: ?std.Io.Dir,
+    cancellation: CancellationToken,
 ) !void {
+    try cancellation.check();
     if (object_budget.* < cluster_backup_attempt_quarantine_operation_cost)
         return error.BackupCleanupBudgetExceeded;
     object_budget.* -= cluster_backup_attempt_quarantine_operation_cost;
@@ -8800,16 +8812,18 @@ fn quarantineClusterBackupAttemptMarkerWithRoot(
             var root = try accessBackupRoot(io, backup_root, pinned_root, false);
             defer root.deinit(io);
             const backup_dir = root.dir;
+            try cancellation.check();
             try ensureBackupRelativeParentNoFollow(
                 io,
                 backup_dir,
                 trimLeftSlash(suffix),
             );
-            if (!try writeFileToBackupRootIfAbsent(
+            if (!try writeFileToBackupRootIfAbsentWithCancellation(
                 io,
                 backup_dir,
                 trimLeftSlash(suffix),
                 encoded,
+                cancellation,
             )) {
                 const existing = try readFileFromBackupRootAlloc(
                     alloc,
@@ -8826,22 +8840,24 @@ fn quarantineClusterBackupAttemptMarkerWithRoot(
                     marker_sha256[0..],
                 )) return error.BackupPublicationConflict;
             }
-            if (!try changeClusterReservationWithRoot(alloc, io, location, marker, .quarantine, backup_dir, .none))
+            if (!try changeClusterReservationWithRoot(alloc, io, location, marker, .quarantine, backup_dir, cancellation))
                 return error.BackupAttemptLeaseStillOwned;
             try deleteClusterBackupAttemptMarkerFromBackupRoot(
                 alloc,
                 io,
                 backup_dir,
                 marker,
-                .none,
+                cancellation,
             );
         },
         .remote => |*store| {
             const key = try store.keyAlloc(alloc, trimLeftSlash(suffix));
             defer alloc.free(key);
             var quarantine_exists = false;
+            try cancellation.check();
             if (store.client.compareAndPut(store.bucket, key, encoded, null, .{
                 .content_type = "application/json",
+                .cancellation = objectCancellationToken(cancellation),
             })) |result_value| {
                 var result = result_value;
                 result.deinit(store.client.allocator);
@@ -8850,10 +8866,11 @@ fn quarantineClusterBackupAttemptMarkerWithRoot(
                 else => return err,
             }
             if (quarantine_exists) {
-                const existing = try store.readBytesAllocLimited(
+                const existing = try store.readBytesAllocLimitedWithCancellation(
                     alloc,
                     trimLeftSlash(suffix),
                     max_backup_attempt_quarantine_bytes,
+                    cancellation,
                 );
                 defer alloc.free(existing);
                 if (!clusterBackupAttemptQuarantineMatches(
@@ -8863,7 +8880,7 @@ fn quarantineClusterBackupAttemptMarkerWithRoot(
                     marker_sha256[0..],
                 )) return error.BackupPublicationConflict;
             }
-            if (!try changeClusterReservationWithRoot(alloc, io, location, marker, .quarantine, pinned_root, .none))
+            if (!try changeClusterReservationWithRoot(alloc, io, location, marker, .quarantine, pinned_root, cancellation))
                 return error.BackupAttemptLeaseStillOwned;
             try deleteClusterBackupAttemptMarkerWithRoot(
                 alloc,
@@ -8871,7 +8888,7 @@ fn quarantineClusterBackupAttemptMarkerWithRoot(
                 location,
                 marker,
                 pinned_root,
-                .none,
+                cancellation,
             );
         },
     }
@@ -8943,7 +8960,7 @@ fn reconcileClusterBackupAttempt(
     if (!try clusterManifestMatchesAttemptMarker(alloc, &committed, marker)) {
         // Unlike a maintenance scan, foreground admission can encounter a
         // fresh attempt. Do not quarantine a writer with a live lease.
-        if (origin == .admission and !origin.admission.cleanup_fence and
+        if (origin == .admission and origin.admission.owner == .writer and
             !clusterBackupLeaseReclaimable(origin.admission.expires_at_unix_ns, now_unix_ns)) return false;
         // Any aggregate is a fail-closed payload retention boundary, but only
         // an exact aggregate proves this marker's writers finished. First
@@ -8961,6 +8978,7 @@ fn reconcileClusterBackupAttempt(
             location,
             marker.attempt_id,
             pinned_root,
+            cancellation,
         );
         quarantineClusterBackupAttemptMarkerWithRoot(
             alloc,
@@ -8970,13 +8988,18 @@ fn reconcileClusterBackupAttempt(
             now_unix_ns,
             object_budget,
             pinned_root,
+            cancellation,
         ) catch |err| switch (err) {
             error.BackupCleanupBudgetExceeded, error.BackupAttemptLeaseStillOwned => return false,
             else => return err,
         };
         // Once the quarantine is durable, retire only the reservation
         // that blocked this admission. A concurrent replacement wins.
-        if (origin == .admission) return retireUnjournaledClusterReservation(alloc, io, location, marker.cluster_backup_id, origin.admission, now_unix_ns, cancellation);
+        // Quarantine has already retired any matching cleanup fence under
+        // the publication lock or storage revision. Only a publisher lease
+        // needs an expiry check. A second release could hit a later claim.
+        if (origin == .admission and origin.admission.owner == .writer)
+            return retireUnjournaledClusterReservation(alloc, io, location, marker.cluster_backup_id, origin.admission, now_unix_ns, cancellation);
         return true;
     }
     return retireCommittedClusterAttempt(alloc, io, location, marker, object_budget, pinned_root, cancellation);
@@ -17492,7 +17515,7 @@ test "cluster reservation transitions distinguish public owners from nonexpiring
                 defer alloc.free(observed);
                 try std.testing.expectEqualStrings(legacy, observed);
             }
-            try deleteClusterReservationForTest(alloc, io, &location, marker.cluster_backup_id);
+            try std.testing.expect(try cleanupClusterReservationIfOwnedAtLocation(alloc, io, &location, marker.cluster_backup_id, legacy, .none));
             if (expiration == never) {
                 var public = marker;
                 public.attempt_id = legacy;
@@ -17500,7 +17523,14 @@ test "cluster reservation transitions distinguish public owners from nonexpiring
             }
         }
         try reserveClusterBackupAttemptLeaseAtLocation(alloc, io, &location, marker.cluster_backup_id, legacy, never);
+        const prior = (try observeClusterReservation(alloc, io, &location, marker.cluster_backup_id, null, .none)).?;
+        defer alloc.free(prior.attempt_id);
+        try std.testing.expectEqualStrings(marker.attempt_id, prior.attempt_id);
+
+        // A delayed admission saw the legacy name and no journal. A second
+        // cleaner installed a new fence while that admission was suspended.
         try std.testing.expect(try claimExpiredClusterReservationForCleanup(alloc, io, &location, &marker, 2));
+        try std.testing.expect(!try retireUnjournaledClusterReservation(alloc, io, &location, marker.cluster_backup_id, prior, 2, .none));
         try std.testing.expect((try clusterReservationOwnerMatchesAtLocation(alloc, io, &location, marker.cluster_backup_id, "antfly-cleanup:attempt")) == true);
         try std.testing.expect(try changeClusterReservationWithRoot(alloc, io, &location, &marker, .quarantine, null, .none));
         // A replacement is immediately admissible. Mismatch quarantine
@@ -17536,7 +17566,7 @@ test "cluster reservation transitions retry a quarantine CAS race without deleti
             const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
             if (self.changed or self.memory.operationCount() == 0) return;
             self.changed = true;
-            try deleteClusterReservationForTest(std.testing.allocator, std.testing.io, self.location, "reused");
+            try std.testing.expect(try releaseClusterCleanupFence(std.testing.allocator, std.testing.io, self.location, "reused", "old", null, .none));
             try reserveClusterBackupAttemptLeaseAtLocation(std.testing.allocator, std.testing.io, self.location, "reused", "winner", std.math.maxInt(u64));
         }
     };
@@ -18428,10 +18458,11 @@ fn checkCommittedMarkerRetirement(origin: TestClusterReconciliation) !void {
 
 test "committed cluster reconciliation quarantines a different marker generation" {
     try checkConflictingMarkerQuarantine(.maintenance);
-    try checkConflictingMarkerQuarantine(.admission);
+    try checkConflictingMarkerQuarantine(.admission_writer);
+    try checkConflictingMarkerQuarantine(.admission_cleanup);
 }
 
-fn checkConflictingMarkerQuarantine(origin: TestClusterReconciliation) !void {
+fn checkConflictingMarkerQuarantine(origin: enum { maintenance, admission_writer, admission_cleanup }) !void {
     const alloc = std.testing.allocator;
     var io_impl = std.Io.Threaded.init(alloc, .{});
     defer io_impl.deinit();
@@ -18473,7 +18504,11 @@ fn checkConflictingMarkerQuarantine(origin: TestClusterReconciliation) !void {
     );
     // A stopped cleanup left a non-expiring location fence before a
     // delayed aggregate from another generation became visible.
-    try std.testing.expect(try claimExpiredClusterReservationForCleanup(alloc, io, &location, &stale_marker, 1));
+    if (origin == .admission_writer) {
+        try reserveClusterBackupAttemptLeaseAtLocation(alloc, io, &location, stale_marker.cluster_backup_id, stale_marker.attempt_id, 1);
+    } else {
+        try std.testing.expect(try claimExpiredClusterReservationForCleanup(alloc, io, &location, &stale_marker, 1));
+    }
     const committed_tables = [_]ClusterTableBackupEntry{.{
         .name = "docs",
         .table_backup_id = "new-table",
@@ -18515,7 +18550,7 @@ fn checkConflictingMarkerQuarantine(origin: TestClusterReconciliation) !void {
         io,
         &location,
         stale_marker.cluster_backup_id,
-        "antfly-cleanup:stale-generation",
+        if (origin == .admission_writer) stale_marker.attempt_id else "antfly-cleanup:stale-generation",
     )) == true);
     var retained_marker = try readClusterBackupAttemptMarker(
         alloc,
@@ -18537,10 +18572,37 @@ fn checkConflictingMarkerQuarantine(origin: TestClusterReconciliation) !void {
     );
 
     const now = backup_attempt_reclaim_age_ns + 1;
+    if (origin == .admission_cleanup) {
+        // Stop after persisting the quarantine record. The next admission
+        // must resume with the original fence and marker still intact.
+        const AfterPublication = struct {
+            fn check(raw: *const anyopaque) !void {
+                const storage: *const object_storage.MemoryObjectStorage = @ptrCast(@alignCast(raw));
+                if (storage.operationCount() != 0) return error.DeadlineExceeded;
+            }
+        };
+        try std.testing.expect(try quarantineClusterBackupAttemptHeadIfOwnedWithRoot(alloc, io, &location, stale_marker.attempt_id, null, .none));
+        memory.resetOperationCount();
+        var budget: usize = cluster_backup_attempt_quarantine_operation_cost;
+        try std.testing.expectError(error.DeadlineExceeded, quarantineClusterBackupAttemptMarkerWithRoot(
+            alloc,
+            io,
+            &location,
+            &stale_marker,
+            now,
+            &budget,
+            null,
+            .{ .ptr = &memory, .check_fn = AfterPublication.check },
+        ));
+        try std.testing.expectEqual(@as(u64, 1), memory.operationCount());
+        try std.testing.expect((try clusterReservationOwnerMatchesAtLocation(alloc, io, &location, stale_marker.cluster_backup_id, "antfly-cleanup:stale-generation")) == true);
+        var interrupted = try readClusterBackupAttemptMarker(alloc, io, &location, stale_marker.attempt_id);
+        interrupted.deinit();
+    }
     switch (origin) {
         .maintenance => try std.testing.expectEqual(@as(usize, 1), try reclaimStaleClusterBackupAttempts(alloc, io, &location, now)),
-        .admission => {
-            try reserveClusterBackupAttemptLeaseAtLocation(alloc, io, &location, stale_marker.cluster_backup_id, stale_marker.attempt_id, 1);
+        .admission_cleanup => try std.testing.expect(try reclaimExpiredClusterBackupAttemptAtLocation(alloc, io, &location, "unrelated", now, .none)),
+        .admission_writer => {
             // Admission cannot quarantine the current owner while its
             // lease is live, even when the aggregate does not match.
             try std.testing.expect(!try reclaimExpiredClusterBackupAttemptAtLocation(alloc, io, &location, "unrelated", 1, .none));
