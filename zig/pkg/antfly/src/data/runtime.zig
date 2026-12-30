@@ -35663,7 +35663,11 @@ pub const DataServer = struct {
                     return err;
                 };
             }
-            const admission = self.sampleStatementAdmission(alloc, group, table, candidate, desc, req, .{
+            // No planning can intervene for ordinary rows. Observe the quorum
+            // once inside the pinned submission, as for a scheduled close.
+            const direct = authority == .ordinary and !delivered_projection and
+                @import("quepaxa_table.zig").TableHost.directStatementRows(req);
+            const admission: ?StatementAdmission = if (direct) null else self.sampleStatementAdmission(alloc, group, table, candidate, desc, req, .{
                 .discovery = .catalog,
                 .decision_receipt = decision_receipt,
                 .write_identity = client,
@@ -35680,14 +35684,15 @@ pub const DataServer = struct {
                 continue;
             };
             defer desc.deinit(alloc);
-            const input = switch (admission) {
+            const input: ?*const StatementWrite = if (admission) |*plan| switch (plan.*) {
                 .proposal => |*write| write,
                 .replayed => |target| break target,
-            };
-            const prefix = input.before.quepaxa orelse return no_mount;
+            } else null;
+            if (input) |sample| if (sample.before.quepaxa == null) return no_mount;
             if (recovery) |operation| {
                 // Decision fanout can overlap a remount. Validate the original
                 // coordinator cursor after sampling on every proposal attempt.
+                const prefix = (input orelse return no_mount).before.quepaxa orelse return no_mount;
                 const driver = operation.driver;
                 if (group == driver.job.decision.groups[0]) {
                     const prior = driver.proof.quepaxa orelse return error.SqlRelationOwnerChanged;
@@ -35702,7 +35707,7 @@ pub const DataServer = struct {
                 else => return no_mount,
             }
             const proposal_time = self.dataRaftRealtimeNs();
-            _ = mounted.submitStatement(.{
+            const root = mounted.submitMutation(.{
                 .batch_effects = batch_effects,
                 .owner = owner,
                 .table = table,
@@ -35717,16 +35722,16 @@ pub const DataServer = struct {
                 .work = if (work) |token| .{ .token = token, .receipt = null } else null,
                 .deadline_ns = budget.deadline,
                 .cancellation = cancellation,
-            }, .{ .proof = input.before, .observed = .{ .progress = input.probe, .participant = input.participant } }, .{ .mutation = .{
+            }, if (input) |sample| .{ .proof = sample.before, .observed = .{ .progress = sample.probe, .participant = sample.participant } } else null, .{
                 .rows = req,
                 .client = identity,
-                .decision = if (input.decision) |*plan| plan else null,
+                .decision = if (input != null and input.?.decision != null) &input.?.decision.? else null,
                 .clock = .{
                     .physical = proposal_time,
                     .lineage = timeline.lineage,
                     .history_commit_ns = if (@import("history_clock_entry.zig").eligible(req)) std.math.cast(i64, proposal_time) orelse return error.InvalidBatchRequest else null,
                 },
-            } }) catch |err| switch (err) {
+            }) catch |err| switch (err) {
                 // A producer-bound vote may be prepared once more only after
                 // a deterministic rejection in the chosen command result.
                 // A dispatch failure says nothing about the outcome.
@@ -35754,14 +35759,15 @@ pub const DataServer = struct {
                 if (self.data_raft_apply == null or self.data_raft_apply.?.statement_server != self)
                     self.statement_closes.changed(table);
             } else if (req.transaction.? == .resolve and req.transaction.?.resolve.status == .committed) {
-                const logical = if (input.decision) |*plan| resolved: {
+                const prepared = input.?;
+                const logical = if (prepared.decision) |*plan| resolved: {
                     if (plan.* != .resolve) break :resolved null;
-                    if (input.participant) |*observed| confirmDecisionReceipt(decision_receipt, candidate, req, observed, plan);
+                    if (prepared.participant) |*observed| confirmDecisionReceipt(decision_receipt, candidate, req, observed, plan);
                     break :resolved plan.resolve.logical;
                 } else null;
                 if (logical) |commit| self.statement_closes.committed(table, fence.table_id, commit, self.dataRaftRealtimeNs()) else self.statement_closes.changed(table);
             }
-            break .{ .root = input.probe.binding.root };
+            break .{ .root = root };
         };
         // Release descriptor and proposal admission before waiting on replay.
         try self.finishAppliedVisibility(alloc, group, table, req.sync_level, @import("visibility_wait.zig").VisibilityWait.afterApply(owner.catalog.budget(until), cancellation), visibility_target);

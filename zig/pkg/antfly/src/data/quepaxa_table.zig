@@ -826,6 +826,7 @@ pub const TableHost = struct {
 
     const Submission = union(enum) {
         prepared: *const StatementCut,
+        rows: struct { generation: u64, root: *u128 },
         scheduled: struct { generation: u64, observer: CloseObserver },
     };
 
@@ -865,6 +866,30 @@ pub const TableHost = struct {
         if (!acquired) return;
         defer queue.release(self.io);
         try queue.submit(alloc, table, waiter.work, entry.max_local_batch, context, submit);
+    }
+
+    pub fn directStatementRows(rows: types.BatchRequest) bool {
+        return rows.source_producer == .ordinary and rows.hasOnlyOrdinaryDocumentEffects();
+    }
+
+    /// A routed row mutation has no participant plan to build between
+    /// observation and ordering. Pin one mount across both steps and return
+    /// the very root used for admission, including on a receipt replay.
+    pub fn submitMutation(self: *TableHost, read: StatementRead, prepared: ?StatementCut, mutation: @FieldType(StatementAction, "mutation")) !u128 {
+        if (prepared) |cut| {
+            _ = try self.submitStatement(read, cut, .{ .mutation = mutation });
+            return cut.observed.progress.binding.root;
+        }
+        if (read.participant != null or read.work != null or read.control != null or read.sql_predecessor or
+            read.delivery_target != null or (read.evidence != .decision and read.evidence != .client) or mutation.decision != null or
+            !directStatementRows(mutation.rows)) return error.InvalidTimelineVote;
+
+        const entry = (try self.acquire(read.fence.route.group_id)) orelse return error.MountedOwnerPending;
+        defer self.release(entry);
+        const submit = entry.work.submit_statement orelse return error.ReadUnavailable;
+        var root: u128 = 0;
+        _ = (try submit(entry.work.ptr, self.alloc, &read, .{ .rows = .{ .generation = entry.generation, .root = &root } }, .{ .mutation = mutation })) orelse return error.ReadUnavailable;
+        return root;
     }
 
     pub fn submitStatement(self: *TableHost, read: StatementRead, expected: StatementCut, action: StatementAction) !u64 {
@@ -3056,11 +3081,25 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const group = read.fence.route.group_id;
             const quorum = try self.statementWait(read);
             var prefix: Peer.AppliedPrefix = undefined;
-            var current = captureMountedStatement(ptr, read, &prefix) catch |err| return @import("statement_recovery.zig").beforeMountedProposal(err);
+            var current = capture: {
+                // Prepared requests already measured their planning read.
+                // For direct rows this is the sole admission observation.
+                const timer = if (submission == .rows) local.api_query_contract.operation_trace.IoTimer.begin() else null;
+                defer if (timer) |sample| {
+                    sample.end(.admission_probe_ns);
+                    sample.end(.statement_admission_ns);
+                };
+                break :capture captureMountedStatement(ptr, read, &prefix) catch |err| return @import("statement_recovery.zig").beforeMountedProposal(err);
+            };
             const expected: *const TableHost.StatementCut = switch (submission) {
                 .prepared => |prior| blk: {
                     try requireSameStatementPrefix(current, prior);
                     break :blk prior;
+                },
+                .rows => |rows| blk: {
+                    try current.bindMount(rows.generation);
+                    rows.root.* = current.observed.progress.binding.root;
+                    break :blk &current;
                 },
                 .scheduled => |visit| blk: {
                     if (action != .close or read.participant != null) return error.InvalidTimelineVote;

@@ -6225,6 +6225,30 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expectEqual(written, try voter.replica.appliedIndex());
         try voter.expectRow(io, "{\"count\":2}");
 
+        // The direct path must honor both receipt namespaces without a
+        // separately sampled cut. Neither replay may advance the shard.
+        const previous_batching = peer.config.batch_read_probes;
+        peer.config.batch_read_probes = true;
+        defer peer.config.batch_read_probes = previous_batching;
+        for ([_]bool{ false, true }) |archived| {
+            var route = incoming[0];
+            var order = app.db.types.mutation_admission.Submission{ .id = if (archived) before_mount_id else first_order.id, .intent = .rows };
+            const operation = try identifiedAction(&route, if (archived) original.mutation.rows else action.mutation.rows, &order);
+            const rounds = peer.read_probes.rounds;
+            const applied_root = try host.submitMutation(route, null, operation.mutation);
+            try std.testing.expectEqual(rounds + 1, peer.read_probes.rounds);
+            try std.testing.expectEqual(advanced.observed.progress.binding.root, applied_root);
+            try order.requireRows();
+            try std.testing.expectEqual(written, try voter.replica.appliedIndex());
+        }
+        try std.testing.expectError(error.RequestConflict, host.submitMutation(earlier, null, changed.mutation));
+        try std.testing.expect(conflict.result == null);
+        var inappropriate = earlier;
+        inappropriate.participant = @splat(1);
+        try std.testing.expectError(error.InvalidTimelineVote, host.submitMutation(inappropriate, null, original.mutation));
+        try std.testing.expectEqual(written, try voter.replica.appliedIndex());
+        try voter.expectRow(io, "{\"count\":2}");
+
         // The losing attempt prepared against an absent receipt. Another
         // copy wins that exact slot, then DAG activation changes admission
         // before the loser reaches its conditional proposal.
