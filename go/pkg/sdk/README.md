@@ -190,15 +190,24 @@ The connection-pool policy adds no operation retry.
 projection and decryption opt-in together on the document client.
 
 ```go
+filter := `{"term":{"visits":7}}`
 doc, version, err := client.Antfly().LookupKeyWithVersionAndOptions(ctx, "records", "row-1", sdk.LookupKeyParams{
     Fields: "patient.*,-patient.notes",
     Decrypt: true,
+    FilterQuery: &filter,
 })
 ```
 
 Use `LookupKeyWithOptions` if you do not need the version. An empty
 `Fields` string requests every field your roles permit. A projected document
 can omit values required for a full replacement.
+
+Pass a pointer to raw JSON in `FilterQuery`, or leave it nil to omit the
+filter. The SDK handles URL encoding. A managed
+lookup can match up to 16 distinct public paths before decryption. A nonmatch
+returns HTTP 404. For an explicit database and namespace, use
+`LookupNamespaceTableDocument` or `LookupNamespaceTableDocumentWithVersion`
+with `sdk.LookupNamespaceTableDocumentParams`.
 
 ## Portable backups and encrypted document restore
 

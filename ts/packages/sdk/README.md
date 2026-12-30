@@ -133,6 +133,14 @@ const record = await client.tables.lookup('products', 'product:123');
 const projected = await client.tables.lookup('records', 'row-1', {
   fields: 'patient.*,-patient.notes',
   decrypt: true,
+  scope: { database: 'clinic', namespace: 'care' },
+  filterQuery: { term: { visits: 7 } },
+});
+
+// Managed filters match public fields before decryption. A nonmatch
+// returns HTTP 404. Use raw JSON text for exact 64-bit integers.
+const exact = await client.tables.lookup('records', 'row-1', {
+  filterQuery: '{"term":{"visitId":9007199254740993}}',
 });
 
 // Encrypted document tables require the portable archive format.

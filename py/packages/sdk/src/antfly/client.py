@@ -2185,21 +2185,48 @@ class AntflyClient:
         )
 
     @staticmethod
-    def _lookup_params(fields: list[str] | None, decrypt: bool) -> dict[str, str]:
+    def _lookup_path(table: str, key: str, database: str | None, namespace: str | None) -> str:
+        prefix = "/db/v1"
+        if database is not None or namespace is not None:
+            if not database or not namespace:
+                raise ValueError("database and namespace must be supplied together")
+            prefix += f"/databases/{quote(database, safe='')}/namespaces/{quote(namespace, safe='')}"
+        return f"{prefix}/tables/{quote(table, safe='')}/documents/{quote(key, safe='')}"
+
+    @staticmethod
+    def _lookup_params(
+        fields: list[str] | None, decrypt: bool, filter_query: dict[str, Any] | None = None
+    ) -> dict[str, str]:
         if not isinstance(decrypt, bool):
             raise TypeError("decrypt must be a boolean")
         params = {"consistency": "read_index"}
         if decrypt:
             params["decrypt"] = "true"
         if fields is not None:
-            if decrypt and (
+            if (decrypt or filter_query is not None) and (
                 not isinstance(fields, list) or not fields or any(not field.strip() or "," in field for field in fields)
             ):
-                raise ValueError("decrypted lookups require one nonempty path per field")
+                raise ValueError("managed lookups require one nonempty path per field")
             params["fields"] = ",".join(fields)
+        if filter_query is not None:
+            if not isinstance(filter_query, dict):
+                raise TypeError("filter_query must be a JSON object")
+            params["filter_query"] = json.dumps(
+                filter_query, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+            )
         return params
 
-    def get(self, table: str, key: str, *, fields: list[str] | None = None, decrypt: bool = False) -> dict[str, Any]:
+    def get(
+        self,
+        table: str,
+        key: str,
+        *,
+        fields: list[str] | None = None,
+        decrypt: bool = False,
+        filter_query: dict[str, Any] | None = None,
+        database: str | None = None,
+        namespace: str | None = None,
+    ) -> dict[str, Any]:
         """
         Get a single record by key.
 
@@ -2209,6 +2236,10 @@ class AntflyClient:
             fields: Optional projection with one path per list entry.
             decrypt: Request authorized protected fields on managed document tables.
                 Omitting fields requests every protected field allowed by your roles.
+            filter_query: Exact terms on public fields of a managed document.
+                A nonmatch raises AntflyNotFoundError.
+            database: Explicit database. Requires namespace.
+            namespace: Explicit namespace. Requires database.
 
         Returns:
             Record data
@@ -2218,19 +2249,27 @@ class AntflyClient:
         """
         return self._request(
             "GET",
-            f"/db/v1/tables/{quote(table, safe='')}/documents/{quote(key, safe='')}",
-            params=self._lookup_params(fields, decrypt),
+            self._lookup_path(table, key, database, namespace),
+            params=self._lookup_params(fields, decrypt, filter_query),
         )
 
     def get_with_version(
-        self, table: str, key: str, *, fields: list[str] | None = None, decrypt: bool = False
+        self,
+        table: str,
+        key: str,
+        *,
+        fields: list[str] | None = None,
+        decrypt: bool = False,
+        filter_query: dict[str, Any] | None = None,
+        database: str | None = None,
+        namespace: str | None = None,
     ) -> tuple[dict[str, Any], str]:
-        """Read a document and its exact OCC version token without coercion."""
+        """Use the same filter and scope as get and return the exact OCC version token."""
         headers: dict[str, str] = {}
         body = self._request(
             "GET",
-            f"/db/v1/tables/{quote(table, safe='')}/documents/{quote(key, safe='')}",
-            params=self._lookup_params(fields, decrypt),
+            self._lookup_path(table, key, database, namespace),
+            params=self._lookup_params(fields, decrypt, filter_query),
             _response_headers=headers,
         )
         version = headers.get("x-antfly-version")

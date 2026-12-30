@@ -331,6 +331,17 @@ to request authorized patient fields except notes. `get_with_version()`
 takes the same options. Omitting `fields` with `decrypt=True` requests
 every field your roles permit. Pass each path as a separate list entry.
 
+Pass a dictionary in `filter_query` to match public fields before decryption.
+Both lookup methods accept an explicit database and namespace together.
+Missing keys and filter nonmatches raise `AntflyNotFoundError`.
+
+```python
+record, version = client.get_with_version(
+    "records", "row-1", database="clinic", namespace="care",
+    filter_query={"term": {"visits": 7}}, fields=["notes"], decrypt=True,
+)
+```
+
 `embed()`, `rerank()`, and `models()` provide bounded public inference JSON
 access. `request()` is the public authenticated transport for other `/db/v1/`
 and `/ai/v1/` operations. Use `close()` or a context manager to release the

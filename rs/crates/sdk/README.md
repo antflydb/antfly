@@ -22,6 +22,24 @@ relationships that Progenitor can't express. The generated code lands in
 antfly-sdk = "0.3.0"
 ```
 
+## Managed document lookups
+
+`lookup_key` and `lookup_namespace_table_document` keep their existing
+arguments. Their `_with_filter_query` variants accept an optional final
+filter. Pass raw JSON for exact terms on public fields. A nonmatch returns
+HTTP 404 before decryption.
+
+```rust
+let filter: antfly_sdk::types::LookupKeyFilterQuery =
+    r#"{"term":{"visits":7}}"#.parse()?;
+let record = client.lookup_key_with_filter_query(
+    "records", "row-1", None, None, Some(true), Some("notes"), Some(&filter),
+).await?;
+```
+
+For an explicit scope, use `lookup_namespace_table_document_with_filter_query`
+with a `types::LookupNamespaceTableDocumentFilterQuery`.
+
 ## Encrypted document restores
 
 Use `restore_table` or `restore_namespace_table` with a `RestoreRequest`

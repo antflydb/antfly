@@ -39379,6 +39379,19 @@ export interface operations {
                  *     Ordinary document tables reject true.
                  */
                 decrypt?: boolean;
+                /**
+                 * @description Optional URL-encoded JSON filter for a managed document key.
+                 *     Use an exact term such as `{"term":{"visits":7}}` or
+                 *     `{"term":{"path":"patient.ward","value":14}}`.
+                 *     Combine up to 16 terms on distinct public paths with `conjuncts`.
+                 *     Values must be strings, booleans or signed 64-bit integers.
+                 *     The decoded JSON may contain at most 2048 bytes.
+                 *     The owner checks all paths before lookup and evaluates the filter
+                 *     before decryption. Protected paths and overlapping paths return
+                 *     403 even for missing keys. A nonmatch returns 404. Unsupported
+                 *     filters and lookups on other table types return 400.
+                 */
+                filter_query?: string;
             };
             header?: never;
             path: {
@@ -42249,6 +42262,19 @@ export interface operations {
                  *     Ordinary document tables reject true.
                  */
                 decrypt?: boolean;
+                /**
+                 * @description Optional URL-encoded JSON filter for a managed document key.
+                 *     Use an exact term such as `{"term":{"visits":7}}` or
+                 *     `{"term":{"path":"patient.ward","value":14}}`.
+                 *     Combine up to 16 terms on distinct public paths with `conjuncts`.
+                 *     Values must be strings, booleans or signed 64-bit integers.
+                 *     The decoded JSON may contain at most 2048 bytes.
+                 *     The owner checks all paths before lookup and evaluates the filter
+                 *     before decryption. Protected paths and overlapping paths return
+                 *     403 even for missing keys. A nonmatch returns 404. Unsupported
+                 *     filters and lookups on other table types return 400.
+                 */
+                filter_query?: string;
             };
             header?: never;
             path: {

@@ -382,6 +382,28 @@ export interface RestoreJobPage {
   next_cursor?: string;
 }
 
+type LookupFilter = Record<string, unknown> | string;
+
+function encodeLookupFilter(filter: LookupFilter | undefined): string | undefined {
+  if (filter === undefined) return undefined;
+  if (typeof filter === "string") {
+    if (!filter.trim()) throw new TypeError("A document filter cannot be empty");
+    return filter;
+  }
+  if (!filter || typeof filter !== "object" || Array.isArray(filter)) {
+    throw new TypeError("A document filter must be a JSON object or JSON text");
+  }
+  return JSON.stringify(filter, (_, value) => {
+    if (typeof value === "number" && !Number.isSafeInteger(value)) {
+      throw new RangeError("Use JSON text for document filter integers outside the safe range");
+    }
+    if (value === undefined || typeof value === "symbol" || typeof value === "function") {
+      throw new TypeError("Cannot omit a document filter operand");
+    }
+    return value;
+  });
+}
+
 export interface IndexOperations {
   list(tableName: string, scope?: { database: string; namespace: string }): Promise<IndexStatus[]>;
   get(tableName: string, indexName: string): Promise<IndexStatus>;
@@ -3748,32 +3770,65 @@ export class AntflyClient {
      * @param options.fields - Comma-separated list of fields to include (e.g., "title,author,metadata.tags")
      * @param options.decrypt - Request authorized protected fields on a managed document table.
      * Omit fields to request all protected fields allowed by the caller's roles.
+     * @param options.filterQuery - Public managed fields only. Pass an object or raw JSON text.
+     * @param options.scope - Explicit database and namespace for this read.
      */
     lookup: async (
       tableName: string,
       key: string,
-      options?: { fields?: string; decrypt?: boolean }
+      options?: {
+        fields?: string;
+        decrypt?: boolean;
+        filterQuery?: LookupFilter;
+        filter_query?: LookupFilter;
+        scope?: { database: string; namespace: string };
+      }
     ) => {
       const fields = options?.fields;
       const decrypt = options?.decrypt === true;
+      const scope = options?.scope;
+      if (scope !== undefined && (!scope?.database || !scope.namespace)) {
+        throw new TypeError("Document lookup requires both database and namespace");
+      }
+      if (options?.filterQuery !== undefined && options.filter_query !== undefined) {
+        throw new TypeError("Specify only one document filter");
+      }
+      const filter = encodeLookupFilter(
+        options?.filterQuery !== undefined ? options.filterQuery : options?.filter_query
+      );
       if (
-        decrypt &&
+        (decrypt || filter !== undefined) &&
         fields !== undefined &&
         (typeof fields !== "string" || fields.split(",").some((path) => !path.trim()))
       ) {
-        throw new TypeError("Decrypted lookups require nonempty field paths");
+        throw new TypeError("Managed lookups require nonempty field paths");
       }
       const query =
-        fields || decrypt ? { ...(fields && { fields }), ...(decrypt && { decrypt }) } : undefined;
-      const { data, error, response } = await this.client.GET(
-        "/db/v1/tables/{tableName}/documents/{key}",
-        {
-          params: {
-            path: { tableName, key },
-            query,
-          },
-        }
-      );
+        fields || decrypt || filter !== undefined
+          ? {
+              ...(fields && { fields }),
+              ...(decrypt && { decrypt }),
+              ...(filter !== undefined && { filter_query: filter }),
+            }
+          : undefined;
+      const { data, error, response } = scope
+        ? await this.client.GET(
+            "/db/v1/databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/documents/{key}",
+            {
+              params: {
+                path: {
+                  databaseName: scope.database,
+                  namespaceName: scope.namespace,
+                  tableName,
+                  key,
+                },
+                query,
+              },
+            }
+          )
+        : await this.client.GET("/db/v1/tables/{tableName}/documents/{key}", {
+            params: { path: { tableName, key }, query },
+          });
       if (!response.ok)
         throw new AntflyHTTPError(
           `Key lookup failed: ${apiErrorMessage(error)}`,

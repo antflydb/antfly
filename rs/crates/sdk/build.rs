@@ -48,6 +48,7 @@ fn main() {
     if native {
         inject_request_admission(&mut ast);
     }
+    preserve_lookup_signatures(&mut ast);
     let mut code = prettyplease::unparse(&ast);
     inject_create_index_validation(&mut code);
     inject_create_table_validation(&mut code);
@@ -66,6 +67,58 @@ fn main() {
     let out_dir = std::env::var("OUT_DIR").unwrap();
     let out_path = Path::new(&out_dir).join("client.rs");
     fs::write(&out_path, code).expect("failed to write generated client");
+}
+
+// Progenitor makes optional query parameters positional. Keep the previous
+// methods as thin delegates so both forms use one generated request and one
+// admission permit, including when a filter is denied.
+fn preserve_lookup_signatures(file: &mut syn::File) {
+    let mut count = 0;
+    for item in &mut file.items {
+        let syn::Item::Impl(client) = item else {
+            continue;
+        };
+        if client.trait_.is_some()
+            || !matches!(&*client.self_ty, syn::Type::Path(p) if p.path.is_ident("Client"))
+        {
+            continue;
+        }
+        let mut delegates = Vec::new();
+        for member in &mut client.items {
+            let syn::ImplItem::Fn(method) = member else {
+                continue;
+            };
+            if method.sig.ident != "lookup_key"
+                && method.sig.ident != "lookup_namespace_table_document"
+            {
+                continue;
+            }
+            let mut delegate = method.clone();
+            let filter = delegate.sig.inputs.pop().unwrap().into_value();
+            assert!(
+                matches!(filter, syn::FnArg::Typed(arg) if matches!(&*arg.pat, syn::Pat::Ident(p) if p.ident == "filter_query"))
+            );
+            let filtered = quote::format_ident!("{}_with_filter_query", method.sig.ident);
+            method.sig.ident = filtered.clone();
+            let args = delegate.sig.inputs.iter().skip(1).map(|arg| {
+                let syn::FnArg::Typed(arg) = arg else {
+                    panic!("unexpected lookup argument")
+                };
+                let syn::Pat::Ident(name) = &*arg.pat else {
+                    panic!("unnamed lookup argument")
+                };
+                &name.ident
+            });
+            delegate.block = syn::parse_quote!({ self.#filtered(#(#args,)* None).await });
+            delegate.attrs = vec![
+                syn::parse_quote!(#[doc = "Look up one document without a public field filter."]),
+            ];
+            delegates.push(syn::ImplItem::Fn(delegate));
+            count += 1;
+        }
+        client.items.extend(delegates);
+    }
+    assert_eq!(count, 2, "document lookup operations changed");
 }
 
 // Adapt the generator AST, never the generated output. Every request acquires
