@@ -59,6 +59,14 @@ pub const Probe = struct {
             one_pass = self.background;
         }
     };
+    /// Hint for a synchronous sweep. Preserve the allocation owner even
+    /// when the sweep is nested in a query or a maintenance operation.
+    pub fn enterOnePass() Scope {
+        const prev: Scope = .{ .origin = current, .background = one_pass };
+        one_pass = true;
+        return prev;
+    }
+
     pub fn enter(origin: Origin) Scope {
         const prev: Scope = .{ .origin = current, .background = one_pass };
         current = origin;

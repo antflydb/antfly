@@ -471,6 +471,8 @@ fn pass(db: anytype, manager: *Manager, rows: usize, answers: []Result, comptime
         }
     }
     const ordered = std.fmt.bytesToHex(digest.finalResult(), .lower);
+    if (platform.env.getenv("ANTFLY_BENCH_FIXED_TREE") != null)
+        emit("residency", .{ .phase = phase, .hot_bytes = @import("antfly_vectorindex").quantized_directory.hotLeafBytes() });
     if (study != .none) emit("probe", .{ .phase = phase, .study = study, .counters = probe });
     emit("pass", .{ .phase = phase, .ordered = @as([]const u8, &ordered), .latency = try distribution(times[0..answers.len]), .waves = try distribution(durations[0 .. answers.len / callers]), .work = work, .locality = manager.exact_meter.take() });
 }
@@ -668,7 +670,71 @@ pub fn checkAdaptiveRouting(comptime DB: type, path: []const u8) !void {
     }
 }
 
-pub fn run(comptime DB: type, path: []const u8, schedule: []const u8) !void {
+// The synthetic driver owns a disposable volume. Keep the tree there across
+// launches so changing a read policy cannot change replay or leaf placement.
+const fixed_path = "generated-pressure/index";
+const Fixed = enum { seed, probe };
+
+fn probeTree(comptime DB: type, a: std.mem.Allocator, rows: usize, answers: []Result) !void {
+    try std.Io.Dir.cwd().access(std.testing.io, fixed_path, .{});
+    const cache_mib = platform.env.getenvUsize("ANTFLY_BENCH_FIXED_LSM_MIB") orelse 64;
+    if (cache_mib == 0 or cache_mib > 64) return error.InvalidFixture;
+    var manager = Manager.init(.{});
+    defer manager.deinit(a);
+    var cache = Cache.init(a, cache_mib * 1024 * 1024);
+    cache.attachResourceManager(&manager);
+    defer cache.deinit();
+    const before = try Snapshot.sample();
+    const t = now();
+    const db = try DB.openOwned(a, fixed_path, .{
+        .resource_manager = &manager,
+        .lsm_cache = &cache,
+        .ttl_cleanup = .{ .enabled = false },
+        .table_storage = .{ .dense_embeddings = .vector_store },
+    });
+    defer db.closeOwned();
+    try db.waitForCurrentSyncLevel(.full_index);
+    emit("reopen", .{ .elapsed_us = (now() - t) / std.time.ns_per_us });
+    // primaryDocCount performs a full key sweep. Keep validation outside
+    // the latency sample unless deliberately simulating scan pollution.
+    const prime = platform.env.getenvBool("ANTFLY_BENCH_FIXED_PRIME");
+    const initial = cache.currentBytes();
+    const count_start = now();
+    if (prime) try std.testing.expectEqual(rows, try db.primaryDocCount(a));
+    emit("prime", .{ .enabled = prime, .initial = initial, .after = cache.currentBytes(), .elapsed_us = (now() - count_start) / std.time.ns_per_us });
+    const opened = try Snapshot.sample();
+    try opened.report(before, "open", 0);
+    const idle = now();
+    std.Io.sleep(std.testing.io, .fromMilliseconds(1000), .awake) catch return error.Canceled;
+    const settled = try Snapshot.sample();
+    try settled.report(opened, "idle", 0);
+    emit("quiet", .{ .elapsed_us = (now() - idle) / std.time.ns_per_us });
+    reportCache(&cache, &manager, "idle");
+    // The host checks each digest against the independently measured seed.
+    // The second pass uses the same process, verification bits and page cache.
+    try pass(db, &manager, rows, answers, "indexed");
+    reportCache(&cache, &manager, "indexed");
+    try pass(db, &manager, rows, answers, "repeat");
+    reportCache(&cache, &manager, "repeat");
+    if (!prime) try std.testing.expectEqual(rows, try db.primaryDocCount(a));
+}
+
+// Sample outside the timed windows. These charges overlap anonymous RSS.
+fn reportCache(cache: *const Cache, manager: *Manager, phase: []const u8) void {
+    const snapshot = manager.snapshot();
+    const stats = cache.snapshotStats();
+    emit("cache", .{
+        .bypassed = stats.run_table_block.policy_bypasses + stats.run_table_physical_block.policy_bypasses,
+        .phase = phase,
+        .capacity = cache.max_bytes,
+        .used = cache.currentBytes(),
+        .entries = cache.entryCount(),
+        .managed = snapshot.memory.used_bytes,
+        .reclaimed = snapshot.reclaimed_bytes,
+    });
+}
+
+pub fn run(comptime DB: type, temporary_path: []const u8, schedule: []const u8) !void {
     const controlled = std.mem.eql(u8, schedule, "controlled");
     if (!controlled and !std.mem.eql(u8, schedule, "live")) return error.InvalidSchedule;
     const rows = platform.env.getenvUsize("ANTFLY_BENCH_MEMORY_ROWS") orelse 65536;
@@ -685,7 +751,15 @@ pub fn run(comptime DB: type, path: []const u8, schedule: []const u8) !void {
     const answers = try std.heap.page_allocator.alloc(Result, queries);
     defer std.heap.page_allocator.free(answers);
     const a = platform.allocator.processAllocator(std.heap.page_allocator);
-    const active_path = try std.fmt.allocPrint(a, "{s}-active", .{path});
+    const fixed = if (platform.env.getenv("ANTFLY_BENCH_FIXED_TREE")) |v|
+        std.meta.stringToEnum(Fixed, v) orelse return error.InvalidFixture
+    else
+        null;
+    if (fixed != null and (!controlled or study != .none or !std.mem.eql(u8, route, "hbc"))) return error.InvalidFixture;
+    if (fixed == .probe) return probeTree(DB, a, rows, answers);
+    if (fixed == .seed) try std.Io.Dir.cwd().createDir(std.testing.io, "generated-pressure", .default_dir);
+    const path = if (fixed == .seed) fixed_path else temporary_path;
+    const active_path = try std.fmt.allocPrint(a, "{s}-active", .{temporary_path});
     defer a.free(active_path);
     {
         var manager = Manager.init(.{});

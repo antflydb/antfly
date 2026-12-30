@@ -1,0 +1,445 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Measure pressure on one synthetic HBC generation in an isolated Linux VM.
+
+No live database, host cache flush, or externally supplied document data.
+The anonymous ballast stands in for retained ingestion allocations. Releasing
+it measures the opportunity from freeing memory, not a production change.
+"""
+
+import argparse
+import hashlib
+import json
+import re
+import subprocess
+from pathlib import Path
+
+import passage_pressure as pressure
+
+
+POLICIES = {
+    "control": {},
+    "no-scan": {},
+    "guard": {"INGEST_CACHE_GUARD": 1},
+    "relief": {},
+    "return16": {},
+    "return32": {},
+    "return64": {},
+    "return128": {},
+    "resident16": {"HOT_POSTING_MIB": 16},
+    "selected": {"SELECTED_POSTING_READS": 1},
+    "adaptive": {"ADAPTIVE_POSTING_READS": 1},
+    "lsm32": {},
+    "lsm16": {},
+    "lsm8": {},
+    "lsm4": {},
+    "lsm16-adaptive": {"ADAPTIVE_POSTING_READS": 1},
+}
+PROBE = Path(__file__).with_name("passage_tree_probe.py").read_text()
+
+
+def cache_mib(arm):
+    return int(arm[3:].split("-")[0]) if arm.startswith("lsm") else 64
+
+
+def return_mib(arm):
+    return int(arm.removeprefix("return")) if arm.startswith("return") else 0
+
+
+def parse(lines, setup, seed):
+    events = {}
+    for line in lines:
+        m = re.search(r"passage_([a-z]+) (\{.*\})$", line)
+        if m:
+            events.setdefault(m[1], []).append(json.loads(m[2]))
+    if events.get("config") != [seed["config"]]:
+        raise ValueError("query settings changed")
+    phases = ("indexed", "repeat")
+    passes = events["pass"]
+    if tuple(p["phase"] for p in passes) != phases:
+        raise ValueError("missing probe pass")
+    for p in passes:
+        if p["ordered"] != seed["ordered"]:
+            raise ValueError("ordered ID or score mismatch")
+        for k in ("hbc_leaves_explored", "hbc_approx_vectors_scored"):
+            pressure.integer(p["work"][k], 1)
+        for sample in (p["latency"], p["waves"]):
+            values = [
+                pressure.integer(sample[k + "_us"], 1)
+                for k in ("p50", "p95", "p99", "max")
+            ]
+            if (
+                sorted(values) != values
+                or pressure.integer(sample["first_us"], 1) > values[-1]
+            ):
+                raise ValueError("invalid latency")
+    io = events["io"]
+    want = [("open", 0), ("idle", 0)] + [(p, i) for p in phases for i in range(1, 5)]
+    if [(r["phase"], r["quarter"]) for r in io] != want:
+        raise ValueError("incomplete intervals")
+    for r in io:
+        for k in ("reads", "writes", "bytes", "written"):
+            pressure.integer(r["device"][k])
+        for k in ("refaults", "major_faults", "anon", "file"):
+            pressure.integer(r[k])
+    if tuple(r["phase"] for r in events["residency"]) != phases:
+        raise ValueError("incomplete residency observations")
+    (prime,) = events["prime"]
+    if type(prime["enabled"]) is not bool:
+        raise ValueError("invalid scan flag")
+    for k in ("initial", "after", "elapsed_us"):
+        pressure.integer(prime[k])
+    (opened,) = events["reopen"]
+    (quiet,) = events["quiet"]
+    pages = events["pages"]
+    if [(r["phase"], r["quarter"]) for r in pages] != [("start", 0), *want]:
+        raise ValueError("missing posting page samples")
+    total = pressure.integer(pages[0]["pages"], 1)
+    if pages[0]["resident"] * 100 > total:
+        raise ValueError("posting files still warm before start")
+    previous = 0
+    for p in pages:
+        resident = pressure.integer(p["resident"])
+        evicted = pressure.integer(p["evicted"])
+        returned = pressure.integer(p["returned"])
+        arrivals = resident - previous + evicted
+        if (
+            p["pages"] != total
+            or resident > total
+            or evicted > previous
+            or returned > arrivals
+            or arrivals > total - previous
+        ):
+            raise ValueError("invalid posting page transitions")
+        previous = resident
+    cache = events["cache"]
+    if [r["phase"] for r in cache] != ["idle", *phases]:
+        raise ValueError("missing cache samples")
+    for r in cache:
+        for k in ("capacity", "entries", "used", "managed", "reclaimed", "bypassed"):
+            pressure.integer(r[k])
+    result = dict(
+        setup=setup,
+        prime=prime,
+        cache={r["phase"]: r for r in cache},
+        posting_pages=pages,
+        config=seed["config"],
+        io=io,
+        ordered=passes[0]["ordered"],
+        open_us=pressure.integer(opened["elapsed_us"]),
+        idle_us=pressure.integer(quiet["elapsed_us"], 1_000_000),
+        phases={p["phase"]: p["latency"] for p in passes},
+        waves={p["phase"]: p["waves"] for p in passes},
+        work={p["phase"]: p["work"] for p in passes},
+        hot={r["phase"]: pressure.integer(r["hot_bytes"]) for r in events["residency"]},
+        locality={p["phase"]: p["locality"] for p in passes},
+    )
+    # Logical request sizes only. Device counters include read-ahead and
+    # background activity. Keep those separate from explicit posting calls.
+    selected = [
+        int(m[1])
+        for line in lines
+        if (m := re.search(r"passage_selected_read bytes=(\d+)", line))
+    ]
+    ordered = [
+        tuple(map(int, m.groups()))
+        for line in lines
+        if (
+            m := re.search(
+                r"passage_ordered_reads calls=(\d+) bytes=(\d+) span=(\d+)", line
+            )
+        )
+    ]
+    result["posting_requests"] = dict(
+        selected_calls=len(selected),
+        selected_bytes=sum(selected),
+        ordered_calls=sum(item[0] for item in ordered),
+        ordered_bytes=sum(item[1] for item in ordered),
+        spans=sorted({item[2] for item in ordered}),
+    )
+    result["totals"] = {
+        k: pressure.phase_totals(result, k) for k in ("open", "idle", *phases)
+    }
+    result["pressure"] = pressure.pressure(result)
+    return result
+
+
+def docker(*cmd, stdin=None, log=None):
+    p = subprocess.run(
+        ["docker", *cmd], stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+    )
+    output = p.stdout.decode(errors="replace")
+    if log:
+        log.write_text(output)
+    if p.returncode:
+        raise RuntimeError(
+            f"docker {cmd[0]} failed with status {p.returncode}: {output[-1200:]}"
+        )
+    return output.strip()
+
+
+def execute(owner, env, cmd, log=None, stdin=None):
+    args = ["exec", "-i"]
+    for name, value in env.items():
+        args.extend(["--env", f"{name}={value}"])
+    return docker(*args, owner, "python3", "-c", *cmd, stdin=stdin, log=log)
+
+
+def save(root, name, result):
+    path = root / (name + ".json")
+    with path.open("x") as f:
+        json.dump(result, f, allow_nan=False)
+
+
+def exercised(row):
+    if row["prime"]["enabled"] != (row["setup"]["prime"] and row["arm"] != "no-scan"):
+        return False
+    if row["arm"] == "guard" and not row["cache"]["idle"]["bypassed"]:
+        return False
+    if released := return_mib(row["arm"]):
+        # The observer releases a private mapping after the indexed pass.
+        # Count the intervention only if the cgroup reflects that relief.
+        before = row["totals"]["indexed"]["last_anon"]
+        after = row["totals"]["repeat"]["last_anon"]
+        if before - after < released * 1024**2 * 3 // 4:
+            return False
+    if "ANTFLY_EXPERIMENT_HOT_POSTING_MIB" in row["flags"]:
+        limit = row["flags"]["ANTFLY_EXPERIMENT_HOT_POSTING_MIB"] * 1024**2
+        if not all(0 < value <= limit for value in row["hot"].values()):
+            return False
+    if any(
+        r["capacity"] != cache_mib(row["arm"]) * 1024**2 for r in row["cache"].values()
+    ):
+        return False
+    reads = row["posting_requests"]["selected_calls"] > 0
+    hot = any(row["hot"].values())
+    return reads == any("POSTING_READS" in k for k in row["flags"]) and hot == (
+        "ANTFLY_EXPERIMENT_HOT_POSTING_MIB" in row["flags"]
+    )
+
+
+def rejection_reasons(row):
+    reasons = list(row["pressure"]["rejected_by"])
+    if not row["totals"]["repeat"]["refaults"] or not row["totals"]["repeat"]["reads"]:
+        reasons.append("warm_repeat")
+    # Require sampled turnover equivalent to at least one tenth of the
+    # posting file on the second pass. A page can return more than once.
+    pages = row["posting_pages"]
+    if (
+        sum(p["returned"] for p in pages if p["phase"] == "repeat") * 10
+        < pages[0]["pages"]
+    ):
+        reasons.append("insufficient_posting_turnover")
+    return reasons
+
+
+def run(args):
+    if (
+        args.queries < 20
+        or args.queries > 512
+        or args.queries % (4 * args.callers)
+        or not 5120 <= args.rows <= 1_000_000
+    ):
+        raise ValueError("invalid population or wave")
+    if (
+        not 0 <= args.hold_mib <= args.limit_mib - 160
+        or any(return_mib(arm) > args.hold_mib for arm in args.arms)
+        or args.rate <= 0
+        or ("relief" in args.arms and not 0 < args.release_mib <= args.hold_mib)
+    ):
+        raise ValueError("invalid memory or disk cap")
+    if (
+        not any(a != "control" for a in args.arms)
+        or args.arms[0] != "control"
+        or args.arms[-1] != "control"
+    ):
+        raise ValueError("bracket the series with controls")
+    if not args.prime and {"guard", "no-scan"}.intersection(args.arms):
+        raise ValueError("guard and no-scan require --prime controls")
+    if docker("ps", "-q"):
+        raise RuntimeError("benchmark requires an idle VM")
+    image = docker("image", "inspect", "-f", "{{.Id}}", args.image)
+    setup = dict(
+        sha256=hashlib.sha256(args.binary.read_bytes()).hexdigest(),
+        probe_sha256=hashlib.sha256(PROBE.encode()).hexdigest(),
+        driver_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        image=image,
+        rows=args.rows,
+        queries=args.queries,
+        rate=args.rate,
+        device=args.device_id,
+        limit_mib=args.limit_mib,
+        prime=args.prime,
+        schedule="controlled",
+        callers=args.callers,
+        route="hbc",
+        profile_exact=True,
+    )
+    root = args.output
+    root.mkdir()
+    limit = f"{args.limit_mib}m"
+    env = {
+        "ANTFLY_BENCH_PASSAGE_SCHEDULE": "controlled",
+        "ANTFLY_BENCH_PASSAGE_ROUTE": "hbc",
+        "ANTFLY_BENCH_MEMORY_ROWS": args.rows,
+        "ANTFLY_BENCH_PASSAGE_QUERIES": args.queries,
+        "ANTFLY_BENCH_PASSAGE_CALLERS": args.callers,
+        "ANTFLY_BENCH_DENSE_IO_DEVICE": args.device_id,
+        "ANTFLY_EXPERIMENT_VECTOR_READ_PROFILE": 1,
+        "EXPECTED": setup["sha256"],
+    }
+    owner = docker(
+        "run",
+        "-d",
+        "--rm",
+        "--pull=never",
+        "--network=none",
+        "--volume",
+        "/fixture",
+        "--workdir",
+        "/fixture",
+        "--cpus",
+        "4",
+        "--memory",
+        limit,
+        "--memory-swap",
+        limit,
+        "--device-read-iops",
+        f"{args.device}:{args.rate}",
+        image,
+        "sleep",
+        "14400",
+    )
+    try:
+        with args.binary.open("rb") as binary:
+            lines = execute(
+                owner,
+                dict(
+                    env,
+                    ANTFLY_BENCH_FIXED_TREE="seed",
+                    LIMIT_MIB=args.limit_mib,
+                    RATE=args.rate,
+                    FLAGS=json.dumps({"ANTFLY_EXPERIMENT_VECTOR_READ_PROFILE": "1"}),
+                ),
+                [pressure.BOOT],
+                root / "seed.log",
+                binary,
+            )
+        seed = pressure.summary(lines.splitlines(), setup)
+        seed["setup"] = setup
+        seed["posting"] = json.loads(execute(owner, {}, [PROBE, "inventory"]))
+        save(root, "seed", seed)
+        if seed["load"]["skipped"]:
+            raise RuntimeError("skipped search during seed")
+        print("seed", seed["posting"], flush=True)
+        # Recovery may finish one last checkpoint on the first fresh
+        # process. Never count that process as a control. Reject changes
+        # to any posting or exact-vector files during the actual comparison.
+        warmup = execute(
+            owner,
+            dict(env, ANTFLY_BENCH_FIXED_TREE="probe"),
+            [PROBE, "settle", "0", seed["posting"]["digest"]],
+            root / "setup.log",
+        )
+        conditioning = parse(warmup.splitlines(), setup, seed)
+        frozen = json.loads(execute(owner, {}, [PROBE, "frozen"]))
+        conditioning["inventory"] = frozen
+        save(root, "setup", conditioning)
+        results = []
+        for i, arm in enumerate(args.arms):
+            name = f"{i:02d}-{arm}"
+            hold = args.hold_mib - (args.release_mib if arm == "relief" else 0)
+            flags = {"ANTFLY_EXPERIMENT_" + k: v for k, v in POLICIES[arm].items()}
+            lines = execute(
+                owner,
+                dict(
+                    env,
+                    ANTFLY_BENCH_FIXED_TREE="probe",
+                    ANTFLY_BENCH_MAINTENANCE_IO=1,
+                    ANTFLY_BENCH_FIXED_LSM_MIB=cache_mib(arm),
+                    ANTFLY_BENCH_FIXED_PRIME=int(args.prime and arm != "no-scan"),
+                    **flags,
+                ),
+                [PROBE, frozen["digest"], str(hold), str(return_mib(arm))],
+                root / (name + ".log"),
+            )
+            row = parse(lines.splitlines(), setup, seed)
+            row.update(
+                arm=arm,
+                hold_mib=hold,
+                return_mib=return_mib(arm),
+                flags=flags,
+                posting=seed["posting"],
+                inventory=frozen,
+            )
+            save(root, name, row)
+            print(name, row["pressure"], row["hot"], flush=True)
+            results.append(row)
+        failures = {
+            i: rejection_reasons(r)
+            for i, r in enumerate(results)
+            if r["arm"] == "control" and rejection_reasons(r)
+        }
+        bypass = [i for i, r in enumerate(results) if not exercised(r)]
+        save(root, "status", dict(pressure_rejected=failures, policy_bypassed=bypass))
+        if failures or bypass:
+            raise RuntimeError(
+                "diagnostic only, check control pressure and policy coverage"
+            )
+    finally:
+        # The container auto-removes if its owner exits during a failed probe.
+        if docker("ps", "--quiet", "--filter", f"id={owner}"):
+            docker("stop", "--time", "10", owner)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--rows", type=int, default=65536)
+    parser.add_argument("--queries", type=int, default=20)
+    parser.add_argument("--callers", type=int, choices=(1, 8), default=1)
+    parser.add_argument("--rate", type=int, default=300)
+    parser.add_argument("--limit-mib", type=int, default=1280)
+    parser.add_argument(
+        "--prime",
+        action="store_true",
+        help="scan primary keys before search to measure cache pollution",
+    )
+    parser.add_argument("--hold-mib", type=int, required=True)
+    parser.add_argument("--release-mib", type=int, default=128)
+    parser.add_argument("--image", default="python:3.12-alpine")
+    parser.add_argument("--device", default="/dev/vdb")
+    parser.add_argument("--device-id", default="253:16")
+    parser.add_argument(
+        "--arms",
+        nargs="+",
+        choices=POLICIES,
+        default=[
+            "control",
+            "relief",
+            "resident16",
+            "selected",
+            "adaptive",
+            "lsm16",
+            "control",
+        ],
+    )
+    run(parser.parse_args())
+
+
+if __name__ == "__main__":
+    main()

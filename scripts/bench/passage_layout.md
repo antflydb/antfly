@@ -774,6 +774,86 @@ python3 "$probe" "$binary" zig-out/controlled-metadata.json \
   --enable COMPACT_METADATA_READS
 ```
 
+#### Replaying a single tree under file-cache pressure
+
+Use `scripts/bench/passage_fixed_tree.py` to isolate serving on Linux. The
+driver needs an idle Docker context with cgroup v2 and a local Python
+3.12 Alpine image. Build the Linux `install-memory-cycle-bench` target for
+the VM. Supply the real backing device and parent ID for the direct volume.
+For example, from the repository root on the benchmark host, run
+
+```sh
+python3 scripts/bench/passage_fixed_tree.py zig/zig-out/bin/memory-cycle-bench \
+  run-fixed-01 --device /dev/vdb --device-id 253:16 --rate 3000 \
+  --limit-mib 1280 --hold-mib 1102 --queries 20 --prime \
+  --arms control no-scan guard lsm16 return64 lsm16 guard no-scan control
+```
+
+The driver creates a private, disposable volume. It checks the binary
+digest, CPU quota, memory and swap limits, read cap and device identity.
+It generates 65,536 rows by default using the controlled schedule above.
+It excludes one conditioning reopen to let recovery finish any last vector
+checkpoint. Each subsequent run opens the same tree in a fresh process.
+File identities, sizes and modification times must match for postings,
+vector blocks and vector metadata. Each pass must reproduce the seed's
+digest of ordered IDs and scores. Keep the seed receipt for recall,
+convergence and scheduled search counts.
+
+Normally the full primary document count runs **after** the two measured
+passes. Counting requires a key sweep that can fill the block cache.
+Use `--prime` to move the sweep before serving and measure that effect.
+The receipt separates DB reopen time from scan time. The device interval
+labelled `open` includes both when priming. In all cases a missing document
+or changed hit digest fails the trial.
+
+* With `--prime`, use `no-scan` to move just that check back to the end.
+  The `guard` arm keeps the sweep and enables
+  `ANTFLY_EXPERIMENT_INGEST_CACHE_GUARD`. The LSM cache can serve first-use
+  data blocks transiently after half its budget is occupied. Existing
+  hits and pinned handles remain valid. The driver requires actual cache
+  bypasses by the idle sample. An inactive guard is inconclusive.
+* The control uses the fixture's 64 MiB LSM cache. The `lsm32`, `lsm16`,
+  `lsm8` and `lsm4` arms change only its capacity in MiB. Compare actual
+  occupancy and charged memory at idle, after the first pass and after the
+  repeat. Charges overlap the cgroup gauges.
+* `resident16` enables a 16 MiB hot posting budget. `selected` reads
+  contiguous selected posting ranges. `adaptive` uses selection density
+  to limit those reads. `lsm16-adaptive` combines two treatments.
+* `--hold-mib` keeps touched anonymous pages in the observer during
+  measurement. `relief` holds 128 MiB less by default. This simulates
+  reclaiming memory before serving. The embedded DB does no extra
+  reclamation in this arm. Include the observer when interpreting
+  anonymous bytes. Set `--release-mib` to test smaller differences.
+* `return16`, `return32`, `return64` and `return128` start with the full
+  allocation. After the last first-pass marker, the observer unmaps
+  that many MiB while the database stays open. The first repeat request
+  can overlap the release. Keep it in the latency distribution. Reject
+  runs where the cgroup's anonymous memory drops by less than three
+  quarters of the requested change. This check guards against an
+  ineffective intervention. It does not identify a database allocator.
+
+The observer advises eviction of clean fixture files only. It samples
+posting residency with Linux `mincore` at the start and as the child
+reports each interval. It sees page returns when the same page was
+present, absent and present again. It can miss transitions between
+samples. Device I/O and file refaults include all work in the container.
+Logical request bytes, page returns and physical reads are distinct.
+
+The first and last arms must be controls. Both must pass the pressure
+screen above, show device reads and file refaults on the repeat, and
+show sampled posting returns equivalent to at least 10% of the file's
+pages during the repeat. This last threshold is a fixture guard. The
+same page can count more than once. Reject warm starts above 1% of
+posting pages and check that each requested treatment actually ran.
+Inspect `status.json` before comparing results. Preserve rejected
+calibrations separately. Only controls need to remain under pressure.
+
+A short run screens for large differences. Use more queries, reverse
+treatment order and repeat on independent runs before drawing conclusions.
+The synthetic filters exercise eligibility and projection, while tenant
+policies, ingestion memory retention and first-pass performance on
+OfficeQA require a separate server run.
+
 #### Four-bit scoring and filter selectivity
 
 The study controls below run in the test binary. Keep the 768-dimensional

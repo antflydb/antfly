@@ -2266,6 +2266,42 @@ test "lifetime pressure ingest guard protects demand blocks and admits repeated 
     try std.testing.expect(fresh.cache == &cache);
 }
 
+test "lifetime pressure count scan restores demand admission after an error" {
+    const Probe = resource_manager_mod.LinkedAllocationProbe;
+    const a = std.testing.allocator;
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(a);
+    manager.lifetimes.ingest_cache_guard = true;
+    manager.lifetimes.adaptive_blocks = false;
+    var cache = Cache.init(a, 4096);
+    cache.attachResourceManager(&manager);
+    defer cache.deinit();
+    const query = Probe.enter(.query);
+    defer query.leave();
+    var hot = try cache.putRunTablePhysicalBlock("hot", 1, 1, 0, 2048, try a.alloc(u8, 2048));
+    defer hot.release();
+    const Sweep = struct {
+        fn run(c: *Cache) !void {
+            const scan = Probe.enterOnePass();
+            defer scan.leave();
+            try std.testing.expect(Probe.current == .query);
+            const read = Probe.enter(.lsm_read);
+            defer read.leave();
+            var existing = c.retainRunTablePhysicalBlock("hot", 1, 1, 0, 2048) orelse return error.MissingBlock;
+            defer existing.release();
+            var cold = try c.putRunTablePhysicalBlock("cold", 1, 1, 0, 1, try std.testing.allocator.dupe(u8, "x"));
+            defer cold.release();
+            try std.testing.expect(cold.cache == null);
+            return error.Interrupted;
+        }
+    };
+    try std.testing.expectError(error.Interrupted, Sweep.run(&cache));
+    try std.testing.expect(!Probe.one_pass and Probe.current == .query);
+    var demand = try cache.putRunTablePhysicalBlock("new", 1, 1, 0, 1, try a.dupe(u8, "y"));
+    defer demand.release();
+    try std.testing.expect(demand.cache == &cache);
+}
+
 test "lifetime pressure transient scan leaves room for reused demand data and keeps hits" {
     const a = std.testing.allocator;
     var manager = resource_manager_mod.ResourceManager.init(.{});
