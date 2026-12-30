@@ -2128,6 +2128,14 @@ pub const PlanCompute = struct {
         var dying: std.ArrayList(bool) = .empty;
         var seen: std.AutoHashMapUnmanaged(*Handle, void) = .empty;
         var kept: std.ArrayList(*Handle) = .empty;
+        var staged: std.ArrayList(bool) = .empty;
+        // Operands of entries that mutate or depend on residency are never
+        // staged: their writes must land in the tensor itself.
+        var touched: std.AutoHashMapUnmanaged(*Handle, void) = .empty;
+        if (self.options.foreign_by_order) for (nodes) |node| {
+            if (node.done or !mutatesOperands(node.op)) continue;
+            for (node.inputs) |input| try touched.put(arena, input, {});
+        };
         for (nodes) |node| {
             if (node.done) continue;
             for (node.inputs) |input| {
@@ -2135,7 +2143,9 @@ pub const PlanCompute = struct {
                 if ((try seen.getOrPut(arena, input)).found_existing) continue;
                 const tensor = input.inner orelse return false;
                 try inputs.append(arena, tensor);
-                try dying.append(arena, input.freed and !input.external and !input.persistent);
+                const dies = input.freed and !input.external and !input.persistent;
+                try dying.append(arena, dies);
+                try staged.append(arena, self.options.foreign_by_order and input.external and !input.persistent and !dies and !touched.contains(input));
             }
             if (!node.out.freed) try kept.append(arena, node.out);
             for (node.extra) |other| if (!other.freed) try kept.append(arena, other);
@@ -2143,8 +2153,32 @@ pub const PlanCompute = struct {
         frame.relaunchable = true;
         frame.inputs = inputs.items;
         frame.dying = dying.items;
+        if (self.options.foreign_by_order) frame.staged = staged.items;
         survivors.* = kept.items;
         return true;
+    }
+
+    /// Whether `op` may write an operand or answers by its residency, so a
+    /// frame must read that operand in place (`PlanSegmentFrame.staged`).
+    fn mutatesOperands(op: Op) bool {
+        const table = comptime blk: {
+            @setEvalBranchQuota(400_000);
+            const all = std.enums.values(Op);
+            var flags: [all.len]bool = undefined;
+            for (all, 0..) |each, index| {
+                const name = @tagName(each);
+                const behavior = traits.entry(each).behavior;
+                // Entries that reuse or fill an operand's storage say so in
+                // their names.
+                const named = std.mem.indexOf(u8, name, "Consume") != null or std.mem.indexOf(u8, name, "InPlace") != null or
+                    std.mem.indexOf(u8, name, "Into") != null or std.mem.indexOf(u8, name, "Write") != null or
+                    std.mem.indexOf(u8, name, "write") != null or std.mem.indexOf(u8, name, "copy") != null or
+                    std.mem.indexOf(u8, name, "Copy") != null or std.mem.indexOf(u8, name, "Cache") != null;
+                flags[index] = (behavior != .pure and behavior != .ordinary) or named;
+            }
+            break :blk flags;
+        };
+        return table[@backingInt(op)];
     }
 
     /// The tensors of `survivors` after the segment ran, or null when one

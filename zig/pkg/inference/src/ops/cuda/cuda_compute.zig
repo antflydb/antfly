@@ -65590,3 +65590,80 @@ test "CUDA shared decode scratch covers a layer that grows after its step was ca
         try std.testing.expect(scratch.len >= kernels_mod.KernelModule.sharedDecodeScratchBytes(heads, head_dim, capacity));
     }
 }
+
+test "CUDA plan frames relaunch with staged inputs at new addresses and record again for a new size" {
+    const a = std.testing.allocator;
+    var owned = CudaCompute.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer owned.deinit();
+    const cb = owned.computeBackend();
+    const plan_mod = @import("../../plan/root.zig");
+    var options = plan_mod.optionsFor(&cb);
+    options.adopt_foreign = true;
+    options.foreign_by_order = true;
+    if (!options.frames) return error.SkipZigTest;
+    const plan = try plan_mod.PlanCompute.create(a, cb, options);
+    defer plan.destroy();
+    const forward = plan.backend();
+    const Forward = struct {
+        fn run(backend: *const ops.ComputeBackend, allocator: std.mem.Allocator, x: ops.CT, w: ops.CT) ![]f32 {
+            const sum = try backend.add(x, w);
+            defer backend.free(sum);
+            const product = try backend.multiply(sum, w);
+            defer backend.free(product);
+            return backend.toFloat32(product, allocator);
+        }
+        /// One request through the plan, rerun as `plan_mod.runDetachedWith`
+        /// reruns a forward that diverged or whose frame declined.
+        fn request(planned: *plan_mod.PlanCompute, backend: *const ops.ComputeBackend, allocator: std.mem.Allocator, key: u64, x: ops.CT, w: ops.CT) ![]f32 {
+            var attempt: usize = 0;
+            while (true) : (attempt += 1) {
+                planned.begin(key);
+                const failure: anyerror = blk: {
+                    const result = run(backend, allocator, x, w) catch |err| break :blk err;
+                    planned.end() catch |err| {
+                        allocator.free(result);
+                        break :blk err;
+                    };
+                    planned.unbind();
+                    return result;
+                };
+                planned.abandon();
+                if (attempt < 8 and (planned.takeFrameDeclined() or failure == error.PlanDiverged)) continue;
+                return failure;
+            }
+        }
+    };
+    const relaunched_before = owned.plan_frame.stats.relaunched;
+    // Each request's input is a new tensor of the same size, made while the
+    // last one is still held so it lands at another address.
+    var held: ?ops.CT = null;
+    defer if (held) |tensor| cb.free(tensor);
+    for (0..6) |request| {
+        const base: f32 = @floatFromInt(request + 1);
+        const values = [_]f32{ base, base + 1, base + 2, base + 3, base + 4, base + 5, base + 6, base + 7 };
+        const x = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&values, &.{ 2, 4 }));
+        const w = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&@as([8]f32, @splat(2)), &.{ 2, 4 }));
+        defer cb.free(w);
+        const got = try Forward.request(plan, &forward, a, plan_mod.key("staged-inputs", &.{8}), x, w);
+        defer a.free(got);
+        for (got, values) |value, input| try std.testing.expectEqual((input + 2) * 2, value);
+        if (held) |previous| cb.free(previous);
+        held = x;
+    }
+    const relaunched = owned.plan_frame.stats.relaunched;
+    try std.testing.expect(relaunched > relaunched_before);
+    // An input of another size records the frame again: no relaunch, the
+    // right result.
+    const wide_values = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    const wide = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&wide_values, &.{ 3, 4 }));
+    defer cb.free(wide);
+    const wide_w = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&@as([12]f32, @splat(2)), &.{ 3, 4 }));
+    defer cb.free(wide_w);
+    const got = try Forward.request(plan, &forward, a, plan_mod.key("staged-inputs", &.{8}), wide, wide_w);
+    defer a.free(got);
+    for (got, wide_values) |value, input| try std.testing.expectEqual((input + 2) * 2, value);
+    try std.testing.expectEqual(relaunched, owned.plan_frame.stats.relaunched);
+}

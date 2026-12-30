@@ -39,6 +39,12 @@
 //! their places, and the executable launched, with no call run on the
 //! host.
 //!
+//! A frame's staged inputs (`PlanSegmentFrame.staged`) are new tensors
+//! every run that the segment only reads: a one-shot encoder's rows. The
+//! frame records over its own copy of each (`Staging`), so a relaunch
+//! copies the new input into that copy and launches, where an input at a
+//! new address would otherwise refuse the relaunch.
+//!
 //! A decode step's frame (`PlanSegmentFrame.step`) is relaunched across
 //! steps. Its kernels that take the step's position or length read them
 //! from a small device buffer written before each launch, and get the same
@@ -69,6 +75,10 @@ const rope_words = 8;
 /// and rotary words, lane after lane.
 const lane_words = 2 * rope_words;
 const max_relaunchable = 64;
+/// Moved inputs of one frame larger than this together are read in place
+/// (and so refuse a relaunch): staging is for rows and masks, not weights,
+/// which must sit at stable addresses.
+const max_staged_bytes: usize = 16 << 20;
 
 pub const Stats = struct {
     /// Frames recorded and launched as a graph.
@@ -211,6 +221,22 @@ const Log = struct {
     }
 };
 
+/// A relaunchable frame's own copies of its staged inputs, one per input
+/// index (empty where an input is not staged), under its frame key.
+const Staging = struct {
+    buffers: []buffer_mod.DeviceBuffer = &.{},
+
+    fn deinit(self: *Staging, owner: *CudaCompute) void {
+        for (self.buffers) |*buffer| if (buffer.ptr != 0) buffer.free(&owner.ctx);
+        owner.allocator.free(self.buffers);
+        self.* = .{};
+    }
+};
+
+/// A staged input whose header reads its staging copy while the open frame
+/// records, and the address it is put back to.
+const Swap = struct { tensor: *CudaTensor, ptr: u64 };
+
 const Relaunchable = struct {
     log: Log,
     /// Its own executable once a second recording agreed.
@@ -251,6 +277,10 @@ pub const State = struct {
     /// The open frame's recording, when it is relaunchable.
     log: ?Log = null,
     relaunchable: std.AutoHashMapUnmanaged(u64, Relaunchable) = .empty,
+    /// Staged inputs' copies, by frame key (`Staging`).
+    staging: std.AutoHashMapUnmanaged(u64, Staging) = .empty,
+    /// The open frame's staged inputs, put back when it ends.
+    swapped: std.ArrayListUnmanaged(Swap) = .empty,
     /// The open frame's decode step, and the device words its kernels read
     /// it from: position, position, length, length, 0.
     step: ?ops.ComputeBackend.PlanStep = null,
@@ -386,7 +416,11 @@ pub fn beginFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegmentF
         // refuses.
         _ = settleStep(self, frame, current) catch return false;
     }
-    try graph_mod.beginCapture(&self.ctx);
+    if (relaunchable) try stageInputs(self, frame);
+    graph_mod.beginCapture(&self.ctx) catch |err| {
+        restoreInputs(self);
+        return err;
+    };
     self.plan_frame.library_misses_at_begin = libraryPlanMisses(self);
     self.debug_cuda_graph_capture_active = true;
     self.plan_frame.active = true;
@@ -397,6 +431,92 @@ pub fn beginFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegmentF
     // calls would bake their lanes' values in.
     if (step) |current| if (current.lane_count > 1) breakStepFor(self, "batched step lanes");
     return true;
+}
+
+/// Point each staged input of `frame` that moved at the frame's copy of it,
+/// filled from the input, so the recording reads the copy (`Staging`). An
+/// input moved when the last recording under this frame's key read it at
+/// another address, or it was staged before: a first recording stages
+/// nothing, and inputs that keep their address (weights) are read in place.
+/// Moved inputs larger than `max_staged_bytes` together are not staged.
+fn stageInputs(self: *CudaCompute, frame: *const ops.ComputeBackend.PlanSegmentFrame) !void {
+    const state = &self.plan_frame;
+    std.debug.assert(state.swapped.items.len == 0);
+    if (frame.staged.len != frame.inputs.len) return;
+    const arena_state = plan_arena.plannerState(self) orelse return;
+    const last: ?*const Log = if (state.relaunchable.getPtr(relaunchKey(frame.key, arena_state))) |entry| &entry.log else null;
+    const known = state.staging.getPtr(frame.key);
+    const moved = try self.allocator.alloc(bool, frame.inputs.len);
+    defer self.allocator.free(moved);
+    var total: usize = 0;
+    for (frame.inputs, frame.staged, moved, 0..) |ct, staged, *stage, index| {
+        const tensor = cuda_compute.tensorFromCt(ct);
+        const was_staged = if (known) |copies| index < copies.buffers.len and copies.buffers[index].len != 0 else false;
+        const elsewhere = if (last) |log| log.inputs.len == frame.inputs.len and log.inputs[index] != tensor.buffer.ptr else false;
+        stage.* = staged and tensor.buffer.len != 0 and (was_staged or elsewhere);
+        if (stage.*) total +|= tensor.buffer.len;
+    }
+    if (total > max_staged_bytes) {
+        noteUnstaged(moved, frame, total);
+        return;
+    }
+    if (total == 0) return;
+    const slot = try state.staging.getOrPut(self.allocator, frame.key);
+    if (!slot.found_existing) slot.value_ptr.* = .{};
+    const staging = slot.value_ptr;
+    if (staging.buffers.len != frame.inputs.len) {
+        staging.deinit(self);
+        staging.buffers = try self.allocator.alloc(buffer_mod.DeviceBuffer, frame.inputs.len);
+        @memset(staging.buffers, .{});
+    }
+    try state.swapped.ensureTotalCapacity(self.allocator, frame.inputs.len);
+    errdefer restoreInputs(self);
+    for (frame.inputs, moved, staging.buffers) |ct, stage, *copy| {
+        if (!stage) continue;
+        const tensor = cuda_compute.tensorFromCt(ct);
+        if (copy.len != tensor.buffer.len) {
+            if (copy.ptr != 0) copy.free(&self.ctx);
+            copy.* = .{};
+            copy.* = try buffer_mod.DeviceBuffer.alloc(&self.ctx, tensor.buffer.len);
+        }
+        try copy.copyFromDevice(&self.ctx, tensor.buffer, tensor.buffer.len);
+        state.swapped.appendAssumeCapacity(.{ .tensor = tensor, .ptr = tensor.buffer.ptr });
+        tensor.buffer.ptr = copy.ptr;
+    }
+}
+
+/// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, the first frames whose moved
+/// inputs were too large to stage: how many moved and the largest.
+var unstaged_logged: u8 = 0;
+fn noteUnstaged(moved: []const bool, frame: *const ops.ComputeBackend.PlanSegmentFrame, total: usize) void {
+    if (unstaged_logged >= 8) return;
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return;
+    if (!std.mem.eql(u8, value, "1")) return;
+    unstaged_logged += 1;
+    var count: usize = 0;
+    var largest: usize = 0;
+    for (moved, frame.inputs) |stage, ct| if (stage) {
+        count += 1;
+        largest = @max(largest, cuda_compute.tensorFromCt(ct).buffer.len);
+    };
+    std.log.info("cuda plan frame {x}: {d} of {d} inputs moved, {d} bytes (largest {d}), over the staging bound: read in place", .{ frame.key, count, frame.inputs.len, total, largest });
+}
+
+/// Put the open frame's staged inputs back at their own storage.
+fn restoreInputs(self: *CudaCompute) void {
+    for (self.plan_frame.swapped.items) |swap| swap.tensor.buffer.ptr = swap.ptr;
+    self.plan_frame.swapped.clearRetainingCapacity();
+}
+
+/// The frame's copy of staged input `index` when the recording read it at
+/// `address` and it has the input's length.
+fn stagedCopy(self: *CudaCompute, frame: *const ops.ComputeBackend.PlanSegmentFrame, index: usize, address: u64) ?buffer_mod.DeviceBuffer {
+    if (index >= frame.staged.len or !frame.staged[index]) return null;
+    const staging = self.plan_frame.staging.getPtr(frame.key) orelse return null;
+    if (index >= staging.buffers.len) return null;
+    const copy = staging.buffers[index];
+    if (copy.ptr != address or copy.len != cuda_compute.tensorFromCt(frame.inputs[index]).buffer.len) return null;
+    return copy;
 }
 
 fn libraryPlanMisses(self: *const CudaCompute) usize {
@@ -857,7 +977,16 @@ fn evictOne(self: *CudaCompute) void {
     if (oldest) |key| if (state.relaunchable.fetchRemove(key)) |removed| {
         var entry = removed.value;
         if (entry.exec != null) self.ctx.destroyGraphExec(entry.exec);
+        const frame_key = entry.log.key;
         entry.log.deinit(self.allocator);
+        var others = state.relaunchable.valueIterator();
+        const shared = while (others.next()) |other| {
+            if (other.log.key == frame_key) break true;
+        } else false;
+        if (!shared) if (state.staging.fetchRemove(frame_key)) |staged| {
+            var copies = staged.value;
+            copies.deinit(self);
+        };
     };
 }
 
@@ -882,7 +1011,12 @@ pub fn relaunchFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegme
     if (relaunchLimit()) |limit| if (state.stats.relaunched >= limit) return false;
     const log = &entry.log;
     if (frame.inputs.len != log.inputs.len or outputs.len != log.outputs.len or !std.mem.eql(bool, frame.dying, log.dying)) return false;
-    for (frame.inputs, log.inputs) |tensor, address| if (cuda_compute.tensorFromCt(tensor).buffer.ptr != address) return false;
+    var staged_inputs: usize = 0;
+    for (frame.inputs, log.inputs, 0..) |tensor, address, index| {
+        if (cuda_compute.tensorFromCt(tensor).buffer.ptr == address) continue;
+        if (stagedCopy(self, frame, index, address) == null) return false;
+        staged_inputs += 1;
+    }
     if (inputShapes(frame) != log.input_shapes) {
         // A kernel planned from an input's size (a page table that grew a
         // page) would launch as recorded: record again.
@@ -1003,6 +1137,13 @@ pub fn relaunchFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegme
         }
         made += 1;
     }
+    // The recording reads the staged inputs from the frame's copies.
+    if (staged_inputs != 0) for (frame.inputs, log.inputs, 0..) |tensor, address, index| {
+        const source = cuda_compute.tensorFromCt(tensor);
+        if (source.buffer.ptr == address) continue;
+        const copy = stagedCopy(self, frame, index, address).?;
+        try copy.copyFromDevice(&self.ctx, source.buffer, source.buffer.len);
+    };
     try self.ctx.launchGraph(entry.exec);
     done = true;
     // Freed in the arena; the plan frees the headers.
@@ -1071,9 +1212,13 @@ pub fn submitFrame(ctx: *anyopaque, outputs: ?[]const CT) anyerror!void {
     // the plan is found and cached for the next capture.
     const library_missed = libraryPlanMisses(self) != self.plan_frame.library_misses_at_begin;
     var graph = graph_mod.endRecording(&self.ctx) catch |err| {
+        restoreInputs(self);
         self.plan_frame.stats.failed += 1;
         return err;
     };
+    // The recording reads the staged copies; the inputs' own headers go
+    // back, so a result that views a staged input is not made again.
+    restoreInputs(self);
     defer self.ctx.destroyGraphChecked(&graph) catch {};
     if (library_missed) {
         self.plan_frame.stats.library_plan_misses += 1;
@@ -1116,6 +1261,7 @@ pub fn cancelFrame(ctx: *anyopaque) anyerror!void {
     self.plan_frame.step = null;
     self.debug_cuda_graph_capture_active = false;
     graph_mod.discardRecording(&self.ctx);
+    restoreInputs(self);
     self.plan_frame.stats.cancelled += 1;
 }
 
@@ -1408,6 +1554,10 @@ pub fn deinit(self: *CudaCompute) void {
         entry.log.deinit(self.allocator);
     }
     self.plan_frame.relaunchable.deinit(self.allocator);
+    var staged = self.plan_frame.staging.valueIterator();
+    while (staged.next()) |copies| copies.deinit(self);
+    self.plan_frame.staging.deinit(self.allocator);
+    self.plan_frame.swapped.deinit(self.allocator);
     for (&self.plan_frame.execs) |*cached| {
         if (cached.exec != null) self.ctx.destroyGraphExec(cached.exec);
         cached.* = .{};

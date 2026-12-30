@@ -3613,6 +3613,12 @@ pub const ComputeBackend = struct {
         /// order, and whether the plan frees each one inside the segment.
         inputs: []const CT = &.{},
         dying: []const bool = &.{},
+        /// Inputs that are new tensors every run (a one-shot encoder's rows,
+        /// `Options.foreign_by_order`) and that the segment only reads: it
+        /// neither frees nor writes them. A backend may record the frame
+        /// over its own copy of each and, to relaunch, copy the new one in.
+        /// Empty, or one flag per input.
+        staged: []const bool = &.{},
     };
 
     pub const PlanSegmentRegion = struct {
