@@ -4235,9 +4235,19 @@ pub const DB = struct {
     const GraphSourceCut = struct {
         sequence: u64,
         graph_sequence: u64,
+        shared_lane: bool = false,
+
+        const Projection = struct {
+            graph_sequence: u64,
+            applied_sequence: u64,
+            config_hash: u64,
+        };
 
         fn capture(database: *DB, read: *docstore_mod.DocStore.Txn) !@This() {
             const sequence = try database.core.store.lastReplaySequenceFromTxn(read, 0);
+            // Shared lanes only advance the producer head. A hint marker can
+            // be absent or left over from an earlier journal layout.
+            if (database.core.store.sharedReplayLane()) return .{ .sequence = sequence, .graph_sequence = sequence, .shared_lane = true };
             const key = @import("../internal_keys.zig").replayLatestSequenceKey(@intCast(@backingInt(@import("derived/change_journal.zig").TargetHint.graph)));
             const raw = read.get(&key) catch |err| switch (err) {
                 error.NotFound => return .{ .sequence = sequence, .graph_sequence = 0 },
@@ -4247,12 +4257,23 @@ pub const DB = struct {
             return .{ .sequence = sequence, .graph_sequence = std.mem.readInt(u64, raw[0..8], .little) };
         }
 
-        fn requireProjection(self: @This(), read: *docstore_mod.DocStore.Txn, entry: *const index_manager_mod.IndexManager.GraphIndex) !apply_state.ProjectionCheckpoint {
+        fn requireProjection(self: @This(), read: *docstore_mod.DocStore.Txn, entry: *const index_manager_mod.IndexManager.GraphIndex) !Projection {
             const checkpoint = try apply_state.loadProjectionCheckpointTxn(read, entry.config.name);
+            // Only a certified graph-free suffix in this same primary cut
+            // can lower the shared head. Unknown coverage retains the debt.
+            const graph_sequence = if (self.shared_lane and checkpoint.applied_sequence < self.sequence and
+                try docstore_mod.DocStore.replayHintRecordBetweenAtCut(read, .graph, checkpoint.applied_sequence, self.sequence) == false)
+                checkpoint.applied_sequence
+            else
+                self.graph_sequence;
             if (checkpoint.status != .clean or checkpoint.config_hash != types.indexConfigHash(entry.config) or
-                checkpoint.applied_sequence < self.graph_sequence or checkpoint.applied_sequence > self.sequence)
+                checkpoint.applied_sequence < graph_sequence or checkpoint.applied_sequence > self.sequence)
                 return error.ReadUnavailable;
-            return checkpoint;
+            return .{
+                .graph_sequence = graph_sequence,
+                .applied_sequence = checkpoint.applied_sequence,
+                .config_hash = checkpoint.config_hash,
+            };
         }
     };
 
@@ -4340,7 +4361,7 @@ pub const DB = struct {
             errdefer pinned.deinit();
             graphs[index] = .{ .read = pinned, .proof = .{
                 .source_sequence = source.?.sequence,
-                .source_graph_sequence = source.?.graph_sequence,
+                .source_graph_sequence = checkpoint.graph_sequence,
                 .applied_sequence = checkpoint.applied_sequence,
                 .config_hash = checkpoint.config_hash,
                 .graph_generation = pinned.context.read_generation.?,
@@ -104201,6 +104222,34 @@ test "db relational semantic no-op refreshes authoritative row timestamp" {
     const visible = (try db.get(alloc, "row:refresh")) orelse return error.TestExpectedEqual;
     defer alloc.free(visible);
     try std.testing.expectEqualStrings(value, visible);
+}
+
+test "db portable restore graph repair publishes a paired statement read" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("restore-graph-pair");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{ .start_index_workers = false, .start_optional_runtimes = false });
+    defer db.close();
+    try db.addIndex(.{ .name = "links", .kind = .graph, .config_json = "{}" });
+    try db.batch(.{ .writes = &.{
+        .{ .key = "a", .value =
+        \\{"body":"source","_edges":{"links":{"cites":[{"target":"b"}]}}}
+        },
+        .{ .key = "b", .value = "{}" },
+    }, .sync_level = .full_index });
+    try std.testing.expectEqual(@as(usize, 1), try db.rebuildGraphDerivedState());
+    var cut = blk: {
+        var fence = (try db.tryStatementReadFence()) orelse return error.TestUnexpectedResult;
+        defer fence.release();
+        break :blk try db.captureRelationalStatementSnapshotWithGraphs(&.{"links"});
+    };
+    defer cut.deinit();
+    var page = try db.relationalGraphSnapshotPage(&cut, a, .{ .index = "links", .key = "a", .edge_types = &.{"cites"} });
+    defer page.deinit(a);
+    try page.proof.validate();
+    try std.testing.expect(page.proof.reverse_generation != 0);
+    try std.testing.expectEqual(@as(usize, 1), page.page.edges.len);
+    try std.testing.expectEqualStrings("b", page.page.edges[0].target);
 }
 
 test "db portable restore reconciles all indexed producers in one catalog publication" {

@@ -1638,6 +1638,12 @@ pub const GraphIndex = struct {
         }, .stores = stores, .context = context };
     }
 
+    // Zero is the missing-fence sentinel, never a published graph epoch.
+    // Keep owner repair, native refresh and statement reads in agreement.
+    fn readGenerationsMatch(outgoing: u64, incoming: u64) bool {
+        return outgoing != 0 and outgoing == incoming;
+    }
+
     /// Empty physical stores need an epoch just as nonempty mutation batches
     /// do. Certify during writable owner publication/recovery, never during a
     /// read. Both private stores are streamed with bounded memory; a single
@@ -1653,7 +1659,7 @@ pub const GraphIndex = struct {
         defer reads.deinit();
         const outgoing = try readU64OrZero(&reads.outgoing.?, key);
         const incoming = try readU64OrZero(&reads.incoming.?, graph_read_generation_key);
-        if (outgoing != 0 and outgoing == incoming) return;
+        if (readGenerationsMatch(outgoing, incoming)) return;
         if (self.edge_count != 0) return;
         for ([_]*backend_erased.ReadTxn{ &reads.outgoing.?, &reads.incoming.? }, [_]EdgeDirection{ .out, .in }) |txn, direction| {
             var cursor = try txn.openCursor();
@@ -1806,7 +1812,7 @@ pub const GraphIndex = struct {
         if (raw.len != 8) return error.InvalidGraphMetricBuildManifest;
         const outgoing_generation = std.mem.readInt(u64, raw[0..8], .little);
         const reverse_generation = try readU64OrZero(&context.reads.incoming.?, graph_read_generation_key);
-        if (outgoing_generation != reverse_generation) return context;
+        if (!readGenerationsMatch(outgoing_generation, reverse_generation)) return context;
         context.read_generation = outgoing_generation;
         context.reverse_generation = try readU64OrZero(&context.reads.incoming.?, graph_reverse_read_generation_key);
         const range = context.reads.incoming.?.get(maintenance.range_key) catch |err| {
@@ -7112,7 +7118,10 @@ pub const GraphIndex = struct {
                 }
                 if (keys.items.len == maintenance.max_records or (keys.items.len > 0 and bytes +| entry.key.len > maintenance.max_bytes)) break;
                 last = try temp.dupe(u8, entry.key);
+                // Counter repair cannot recreate the forward/reverse commit
+                // pair or the reverse rebuild epoch used to fence old cursors.
                 if (phase == 1 or (!std.mem.eql(u8, entry.key, maintenance.counters_key) and
+                    !std.mem.eql(u8, entry.key, graph_read_generation_key) and !std.mem.eql(u8, entry.key, graph_reverse_read_generation_key) and
                     !std.mem.eql(u8, entry.key, graph_edge_count_key) and !std.mem.eql(u8, entry.key, graph_node_count_key) and
                     !std.mem.eql(u8, entry.key, graph_edge_generation_key) and !std.mem.eql(u8, entry.key, "meta:relationship_ids:v1") and !std.mem.eql(u8, entry.key, topology_task_incarnation_key) and
                     !std.mem.eql(u8, entry.key, maintenance.range_key) and !std.mem.eql(u8, entry.key, maintenance.ownership_key)))
@@ -7365,9 +7374,30 @@ pub const GraphIndex = struct {
     /// is retried from the authoritative snapshot under its durable fence.
     pub fn resetForArtifactRebuild(self: *GraphIndex) !void {
         std.debug.assert(self.borrowed_owner == null);
-        try self.clearArtifactRebuildStore(&self.outgoing_store);
+        // Invalidate the old pair before the first destructive page. Keep
+        // the fence across both clears so retries and cold opens cannot reuse
+        // a continuation's generation, even if one side was already missing.
+        const fence = blk: {
+            const key = try outgoingReadGenerationKeyAlloc(self.alloc, self.index_name);
+            defer self.alloc.free(key);
+            var reads = try self.beginReadEdgeTxns(.both);
+            defer reads.deinit();
+            const outgoing = try readU64OrZero(&reads.outgoing.?, key);
+            const incoming = try readU64OrZero(&reads.incoming.?, graph_read_generation_key);
+            const floor = @max(outgoing, incoming);
+            if (floor >= std.math.maxInt(u64) - 1) return error.InvalidGraphMetricBuildManifest;
+            break :blk floor + 1;
+        };
+        {
+            var reverse = try self.beginWriteReverseBatch();
+            errdefer reverse.abort();
+            try putU64(&reverse, graph_read_generation_key, fence);
+            try reverse.commit();
+        }
+        try self.reverse_owner.sync(true);
+        try self.clearArtifactRebuildStore(&self.outgoing_store, null);
         if (builtin.is_test and test_artifact_rebuild_abort_after_outgoing.swap(false, .monotonic)) return error.TestInjectedGraphArtifactRebuildFailure;
-        try self.clearArtifactRebuildStore(&self.reverse_store);
+        try self.clearArtifactRebuildStore(&self.reverse_store, graph_read_generation_key);
         // Rebuilt generations start with the producer directory maintained by
         // every replayed write; publish its empty initial coverage now.
         try self.ensureLegacyOwnerDirectory();
@@ -7385,9 +7415,12 @@ pub const GraphIndex = struct {
         self.edge_count = 0;
         self.node_count = 0;
         self.edge_generation = 0;
+        // An empty replay has no mutation batch to publish a pair. Prove
+        // both stores empty under the caller's rebuild lease before serving.
+        try self.certifyEmptyReadGeneration();
     }
 
-    fn clearArtifactRebuildStore(self: *GraphIndex, store: *backend_erased.Store) !void {
+    fn clearArtifactRebuildStore(self: *GraphIndex, store: *backend_erased.Store, preserve: ?[]const u8) !void {
         while (true) {
             var arena = std.heap.ArenaAllocator.init(self.alloc);
             defer arena.deinit();
@@ -7401,6 +7434,7 @@ pub const GraphIndex = struct {
                 defer cursor.close();
                 var row = try cursor.first();
                 while (row) |entry| : (row = try cursor.next()) {
+                    if (preserve) |key| if (std.mem.eql(u8, key, entry.key)) continue;
                     try keys.append(temp, try temp.dupe(u8, entry.key));
                     bytes +|= entry.key.len;
                     if (keys.items.len == 512 or bytes >= 4 * 1024 * 1024) break;
@@ -8733,7 +8767,8 @@ pub const GraphIndex = struct {
             defer self.alloc.free(key);
             const outgoing = next_forward.get(.{}, key) catch return error.UnsupportedRefresh;
             const incoming = next_reverse.get(.{}, graph_read_generation_key) catch return error.UnsupportedRefresh;
-            if (outgoing.len != 8 or incoming.len != 8 or !std.mem.eql(u8, outgoing, incoming))
+            if (outgoing.len != 8 or incoming.len != 8 or
+                !readGenerationsMatch(std.mem.readInt(u64, outgoing[0..8], .little), std.mem.readInt(u64, incoming[0..8], .little)))
                 return error.UnsupportedRefresh;
         }
         @import("antfly_platform").sync.lockYielding(&self.ownership_mutex);
@@ -22418,6 +22453,13 @@ test "graph private writer view advances both catalogs without serving queued ed
     const served = try graph.getEdges(alloc, "a", "rel", .out);
     defer GraphIndex.freeEdges(alloc, served);
     try std.testing.expectEqual(@as(usize, 0), served.len);
+    const generation_key = try GraphIndex.outgoingReadGenerationKeyAlloc(alloc, "g");
+    defer alloc.free(generation_key);
+    const zero: [8]u8 = @splat(0);
+    try std.testing.expectError(error.UnsupportedRefresh, graph.refreshCatalogDelta(
+        &.{.{ .namespace = null, .key = generation_key, .value = &zero }},
+        &.{.{ .namespace = null, .key = graph_read_generation_key, .value = &zero }},
+    ));
     try std.testing.expectError(error.UnsupportedRefresh, graph.refreshCatalogDelta(first.forwardMutations(), &.{}));
     try graph.refreshCatalogDelta(first.forwardMutations(), first.reverseMutations());
     try std.testing.expectEqual(first.counters, graph.committedStats());
@@ -39553,6 +39595,54 @@ test "graph rebuildReverseFromOwnedOutgoingEdges respects split ownership bounds
     try std.testing.expectEqual(@as(usize, 0), incoming_y.len);
 }
 
+test "graph maintenance artifact reset fences interrupted clears and certifies empty replay" {
+    const alloc = std.testing.allocator;
+    var ob: [256]u8 = undefined;
+    const outgoing = tmpPath(&ob, "artifact-reset-out");
+    defer cleanupTmp(outgoing);
+    var rb: [256]u8 = undefined;
+    const reverse = tmpPath(&rb, "artifact-reset-in");
+    defer cleanupTmp(reverse);
+    var prior: EdgeScanCursor = .{ .direction = .out, .type_index = 0, .edge_type = @constCast("links"), .adjacent_key = @constCast("b") };
+    {
+        var graph = try GraphIndex.openWithPrivateStores(alloc, outgoing, reverse, "g", .{});
+        defer graph.abandonAfterCrash();
+        try graph.addEdge("a", "b", "links", 1, 0, 0, "");
+        try graph.sync(true);
+        {
+            var read = try graph.beginEdgeReadContextWithProof(.both);
+            defer read.deinit();
+            read.bindContinuation(&prior);
+            try read.validateContinuation(prior);
+        }
+        test_artifact_rebuild_abort_after_outgoing.store(true, .monotonic);
+        defer test_artifact_rebuild_abort_after_outgoing.store(false, .monotonic);
+        try std.testing.expectError(error.TestInjectedGraphArtifactRebuildFailure, graph.resetForArtifactRebuild());
+        try std.testing.expectError(error.SqlStatementReadUnavailable, graph.retainEdgeReadWithProof(.both));
+    }
+    const generation = blk: {
+        var graph = try GraphIndex.openWithPrivateStores(alloc, outgoing, reverse, "g", .{});
+        defer graph.close();
+        try std.testing.expectError(error.SqlStatementReadUnavailable, graph.retainEdgeReadWithProof(.both));
+        try graph.resetForArtifactRebuild();
+        var read = try graph.retainEdgeReadWithProof(.both);
+        defer read.deinit();
+        try std.testing.expect(read.context.read_generation.? > prior.read_generation.?);
+        try std.testing.expectError(error.TopologyChanged, read.context.validateContinuation(prior));
+        for ([_]EdgeDirection{ .out, .in }, [_][]const u8{ "a", "b" }) |direction, key| {
+            var page = try read.getPageDirected(alloc, key, &.{"links"}, direction, null, .{ .max_edges = 2, .max_owned_bytes = 4096 }, 1);
+            defer page.deinit(alloc);
+            try std.testing.expectEqual(0, page.edges.len);
+        }
+        break :blk read.context.read_generation.?;
+    };
+    var reopened = try GraphIndex.openWithPrivateStores(alloc, outgoing, reverse, "g", .{});
+    defer reopened.close();
+    var read = try reopened.retainEdgeReadWithProof(.both);
+    defer read.deinit();
+    try std.testing.expectEqual(generation, read.context.read_generation.?);
+}
+
 test "graph maintenance prune recovers its durable intent and invalidates metric dependencies" {
     const a = std.testing.allocator;
     var store_buf: [256]u8 = undefined;
@@ -39827,6 +39917,31 @@ test "graph maintenance stateful query streams stop at the admitted prefix" {
     try std.testing.expectEqual(@as(usize, 2), path.nodes.len);
 }
 
+test "graph maintenance reverse rebuild preserves the paired epoch and fences old cursors" {
+    const a = std.testing.allocator;
+    var g = try GraphIndex.openWithPrivateStores(a, "unused-out", "unused-in", "g", .{ .reverse_backend = .mem });
+    defer g.close();
+    try g.addEdge("a", "b", "link", 1, 0, 0, "");
+    var prior: EdgeScanCursor = .{ .direction = .out, .type_index = 0, .edge_type = @constCast("link"), .adjacent_key = @constCast("b") };
+    {
+        var read = try g.beginEdgeReadContextWithProof(.both);
+        defer read.deinit();
+        read.bindContinuation(&prior);
+        try read.validateContinuation(prior);
+    }
+    try std.testing.expectEqual(@as(usize, 1), try g.rebuildReverseFromOwnedOutgoingEdges(a, "", ""));
+    var recovered = try g.retainEdgeReadWithProof(.both);
+    defer recovered.deinit();
+    try std.testing.expectEqual(prior.read_generation, recovered.context.read_generation);
+    try std.testing.expect(recovered.context.reverse_generation > prior.reverse_generation.?);
+    try std.testing.expectError(error.TopologyChanged, recovered.context.validateContinuation(prior));
+    for ([_]EdgeDirection{ .out, .in }, [_][]const u8{ "a", "b" }) |direction, key| {
+        var page = try recovered.getPageDirected(a, key, &.{"link"}, direction, null, .{ .max_edges = 2, .max_owned_bytes = 4096 }, 1);
+        defer page.deinit(a);
+        try std.testing.expectEqual(@as(usize, 1), page.edges.len);
+    }
+}
+
 test "graph maintenance counter repair preserves score epochs and retirement ownership" {
     const a = std.testing.allocator;
     var g = try GraphIndex.openWithPrivateStores(a, "unused-out", "unused-in", "g", .{ .reverse_backend = .mem, .metric_configs = &.{.{ .name = "degree", .kind = .degree }} });
@@ -39960,6 +40075,44 @@ test "graph maintenance retained scan pins LSM input across pages" {
     defer GraphIndex.freeEdges(a, second);
     try std.testing.expectEqualStrings("c", second[0].source);
     try std.testing.expect((try scan.nextPage(a, 1, 4096)) == null);
+}
+
+test "graph maintenance zero generations cannot certify a retained graph read" {
+    const a = std.testing.allocator;
+    var g = try GraphIndex.openWithPrivateStores(a, "unused-out", "unused-in", "g", .{ .reverse_backend = .mem });
+    defer g.close();
+    try g.addEdge("a", "b", "link", 1, 0, 0, "");
+    {
+        var certified = try g.retainEdgeReadWithProof(.both);
+        defer certified.deinit();
+        try std.testing.expect(certified.context.read_generation.? != 0);
+    }
+    const key = try GraphIndex.outgoingReadGenerationKeyAlloc(a, "g");
+    defer a.free(key);
+    {
+        var forward = try g.beginWriteOutgoingBatch();
+        errdefer forward.abort();
+        try GraphIndex.putU64(&forward, key, 0);
+        try forward.commit();
+    }
+    for ([_]bool{ false, true }) |missing| {
+        {
+            var reverse = try g.beginWriteReverseBatch();
+            errdefer reverse.abort();
+            if (missing) {
+                try reverse.delete(graph_read_generation_key);
+            } else {
+                try GraphIndex.putU64(&reverse, graph_read_generation_key, 0);
+            }
+            try reverse.commit();
+        }
+        {
+            var context = try g.beginEdgeReadContextWithProof(.both);
+            defer context.deinit();
+            try std.testing.expect(context.read_generation == null);
+        }
+        try std.testing.expectError(error.SqlStatementReadUnavailable, g.retainEdgeReadWithProof(.both));
+    }
 }
 
 test "graph maintenance retained scan does not decode an unrequested tail" {
@@ -40436,6 +40589,7 @@ test "graph maintenance counter reconstruction resumes bounded pages without dou
     var rev_buf: [256]u8 = undefined;
     const rev_path = tmpPath(&rev_buf, "counter-pages-reverse");
     defer cleanupTmp(rev_path);
+    var prior: EdgeScanCursor = .{ .direction = .out, .type_index = 0, .edge_type = @constCast("link"), .adjacent_key = @constCast("hub") };
     const configs = [_]GraphMetricConfig{.{ .name = "degree", .kind = .degree }};
     {
         var g = try openTestGraphIndex(a, &store, rev_path, "g", .{ .metric_configs = &configs });
@@ -40457,6 +40611,12 @@ test "graph maintenance counter reconstruction resumes bounded pages without dou
             try GraphIndex.putU64(&batch, topology_task_incarnation_key, 456);
             try batch.commit();
         }
+        {
+            var read = try g.beginEdgeReadContextWithProof(.both);
+            defer read.deinit();
+            read.bindContinuation(&prior);
+            try read.validateContinuation(prior);
+        }
         test_abort_counter_rebuild_after_pages = 5;
         defer test_abort_counter_rebuild_after_pages = null;
         try std.testing.expectError(error.TestInjectedBackfillFailure, g.rebuildCounterMetadata());
@@ -40467,6 +40627,13 @@ test "graph maintenance counter reconstruction resumes bounded pages without dou
     const scanned = try g.scanStats(a);
     try std.testing.expectEqual(@as(u64, 2050), counted.edge_count);
     try std.testing.expectEqual(@as(u64, 2051), counted.node_count);
+    {
+        var recovered = try g.retainEdgeReadWithProof(.both);
+        defer recovered.deinit();
+        // A counters-only retry must leave both physical epochs intact.
+        try std.testing.expectEqual(prior.read_generation, recovered.context.read_generation);
+        try std.testing.expectEqual(prior.reverse_generation.?, recovered.context.reverse_generation);
+    }
     try std.testing.expectEqual(scanned.edge_count, counted.edge_count);
     try std.testing.expectEqual(scanned.node_count, counted.node_count);
     var status = try g.graphMetricStatus("degree");
