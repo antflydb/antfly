@@ -1014,6 +1014,57 @@ def test_inventory_reads_stop_within_the_admitted_turn(monkeypatch, method, stop
     assert reader.reads == 1
 
 
+@pytest.mark.parametrize("stop", ["signal", "deadline"])
+def test_tree_revalidation_cannot_swallow_interruption(tmp_path, monkeypatch, stop):
+    from recovery import evidence, generations, operation_control
+
+    now = 100.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    (tmp_path / "payload").write_bytes(b"")
+    calls = []
+
+    def check_member(path, _info):
+        nonlocal now
+        calls.append(path)
+        if len(calls) == 2:
+            if stop == "signal":
+                signal.raise_signal(signal.SIGTERM)
+            else:
+                now += 2
+
+    pin = generations.root_generation(tmp_path, 0, check_member=check_member)
+    limits = dict(max_rows=1, max_bytes=1, memory_bytes=4 << 20, concurrency=1)
+    expected = (
+        InterruptedError if stop == "signal" else evidence.RecoveryDeadlineExceeded
+    )
+    with operation_control.interrupt_checks():
+        with pytest.raises(expected):
+            with operation_control.admitted(101.0, limits):
+                pin.matches(tmp_path)
+                pytest.fail("returned a decision after the operation was interrupted")
+    assert len(calls) == 2
+
+
+def test_tree_walk_budgets_include_empty_directories_and_release_siblings(tmp_path):
+    from recovery import generations, operation_control
+
+    # A byte-only or file-count-only bound would admit both trees.
+    wide = tmp_path / "wide"
+    wide.mkdir()
+    for index in range(128):
+        (wide / str(index)).mkdir()
+    deep = tmp_path / "deep"
+    (deep / "/".join(["d"] * 65)).mkdir(parents=True)
+    limits = dict(max_rows=1, max_bytes=1, memory_bytes=4 << 20, concurrency=1)
+    with operation_control.admitted(time.monotonic() + 15, limits):
+        assert generations.root_generation(wide, 0).matches(wide)
+        with pytest.raises(ValueError, match="memory budget"):
+            generations.root_generation(deep, 0)
+        (wide / "payload").write_bytes(b"ab")
+        with pytest.raises(ValueError, match="scan limits"):
+            generations.root_generation(wide, 10)
+
+
 def test_inherited_native_timeout_records_a_retryable_deadline(case, monkeypatch):
     import subprocess
     from recovery import native

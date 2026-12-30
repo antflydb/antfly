@@ -22,6 +22,7 @@ import stat
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from . import operation_control
 from .evidence import file_generation
 
 
@@ -42,6 +43,12 @@ def path_absent(path):
 
 
 MAX_ROOT_FILES = 2 * 1024 * 1024
+
+# Charge live state, including an iterator, path and stat for each open
+# directory and the sorted digest list (bytes object, pointers and sort
+# workspace) for its children. A directory with no files still costs space.
+_DIRECTORY_BYTES = 64 * 1024
+_DIGEST_BYTES = 128
 
 
 @dataclass(frozen=True)
@@ -65,6 +72,8 @@ class RootGeneration:
                 check_member=self.check_member,
             )
             return current == self
+        except InterruptedError:
+            raise
         except (OSError, ValueError):
             return False
 
@@ -80,6 +89,19 @@ def root_generation(
     check_member=None,
 ):
     """Local change detector only. The native reader authenticates the bytes."""
+    operation_control.check()
+    budget = operation_control.current()
+    if budget is not None:
+        byte_limit = budget.limit("max_bytes", byte_limit)
+    workspace = 0
+
+    def charge(amount):
+        nonlocal workspace
+        operation_control.check()
+        workspace += amount
+        if budget is not None and workspace > budget.memory_bytes:
+            raise ValueError("artifact directory exceeds memory budget")
+
     path = os.fsencode(root)
     info = os.lstat(path)
     if not stat.S_ISDIR(info.st_mode):
@@ -93,11 +115,13 @@ def root_generation(
     files = size = 0
     stack = []
     try:
+        charge(_DIRECTORY_BYTES + len(path))
         stack.append((path, info, os.scandir(path), []))
         while stack:
             path, before, entries, children = stack[-1]
             entry = next(entries, None)
             if entry is None:
+                operation_control.check()
                 entries.close()
                 after = os.lstat(path)
                 if not stat.S_ISDIR(after.st_mode) or file_generation(
@@ -107,9 +131,12 @@ def root_generation(
                 digest = hashlib.sha256(b"dir\0" + os.path.basename(path) + b"\0")
                 digest.update(repr(file_generation(before)).encode("ascii"))
                 children.sort()
-                for child in children:
+                for index, child in enumerate(children):
+                    if index % 4096 == 0:
+                        operation_control.check()
                     digest.update(child)
                 stack.pop()
+                charge(-(_DIRECTORY_BYTES + len(path) + len(children) * _DIGEST_BYTES))
                 if not stack:
                     return RootGeneration(
                         files,
@@ -121,6 +148,7 @@ def root_generation(
                     )
                 stack[-1][3].append(digest.digest())
                 continue
+            charge(_DIGEST_BYTES)
             info = entry.stat(follow_symlinks=False)
             token = file_generation(info)
             if single_filesystem and token[0] != device:
@@ -128,6 +156,7 @@ def root_generation(
             if check_member is not None:
                 check_member(entry.path, info)
             if stat.S_ISDIR(info.st_mode):
+                charge(_DIRECTORY_BYTES + len(entry.path))
                 stack.append((entry.path, info, os.scandir(entry.path), []))
             elif stat.S_ISREG(info.st_mode):
                 # A restore must own its files. Retention audits still need
@@ -139,6 +168,7 @@ def root_generation(
                 if files > file_limit or size > byte_limit:
                     raise ValueError("artifact root exceeds scan limits")
                 if visit_file is not None:
+                    operation_control.check()
                     visit_file(entry.path, info)
                 leaf = hashlib.sha256(b"file\0" + entry.name + b"\0")
                 leaf.update(repr(token).encode("ascii"))
