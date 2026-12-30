@@ -1022,10 +1022,8 @@ class ComparisonTests(unittest.TestCase):
                 ["quepaxa" if item == "raft" else item for item in raft], quepaxa
             )
 
-    def test_longer_trials_require_the_full_history_and_cold_count(self):
-        command = arguments("antfly", "raft", "contended", 150)
-        offset = command.index("--mixed-rows")
-        self.assertEqual(command[offset + 1 : offset + 3], ["16", "150"])
+    @staticmethod
+    def _trial_rows():
         measured = {
             "phase": "steady",
             "data_backend": "raft",
@@ -1065,6 +1063,107 @@ class ComparisonTests(unittest.TestCase):
             "verified_expired_receipts": 0,
             "verified_receipt_endpoints": 2,
         }
+        return measured, data, catalog
+
+    def test_lifecycle_needs_all_six_operations_and_a_cold_delete_check(self):
+        profile = "row_lifecycle"
+        self.assertIn(profile, PROFILES)
+        self.assertIn("--mixed-row-lifecycle", arguments("antfly", "raft", profile))
+        self.assertNotIn("--mixed-row-lifecycle", arguments("antfly", "raft", "steady"))
+        measured, data, catalog = self._trial_rows()
+        measured.update(
+            row_lifecycle=True,
+            writers_per_key=1,
+            counter_history_verified=False,
+            longest_write_ack_gap_ms=7,
+            operations_per_s=200,
+        )
+        data.update(recovered_counters=16, verified_deleted_documents=16)
+        times = {
+            "updates": 10,
+            "inserts": 6,
+            "deletes": 8,
+            "strong_reads": 11,
+            "reads_after_insert": 12,
+            "reads_after_delete": 9,
+        }
+        for kind, latency in times.items():
+            measured[kind] = {"count": 2400, "p99_ms": latency}
+        rows = [measured, data, catalog]
+        verify(rows, "raft", profile, 150)
+        for kind in times:
+            for change in ({"count": 2399}, {"p99_ms": float("nan")}):
+                with (
+                    self.subTest(kind=kind, change=change),
+                    patch.dict(measured[kind], change),
+                    self.assertRaises(ValueError),
+                ):
+                    verify(rows, "raft", profile, 150)
+        with self.assertRaises(ValueError):
+            verify(rows, "raft", "steady", 150)
+        for record, change in (
+            (data, {"verified_deleted_documents": 15}),
+            (measured, {"row_lifecycle": False}),
+            (measured, {"longest_write_ack_gap_ms": -1}),
+        ):
+            with patch.dict(record, change), self.assertRaises(ValueError):
+                verify(rows, "raft", profile, 150)
+        measured["catalog_creates"].update(operations_per_s=5, p99_ms=70)
+        measured["voter_resources"]["cluster"].update(
+            sampled_cpu_s=5, sampled_peak_rss_bytes=99
+        )
+        metrics = trial_metrics(profile, measured, {"data": {"total_bytes": 16}})
+        self.assertEqual(metrics["insert_p99_ms"], 6)
+        self.assertEqual(metrics["delete_p99_ms"], 8)
+        self.assertEqual(metrics["update_p99_ms"], 10)
+        self.assertEqual(metrics["read_after_insert_p99_ms"], 12)
+        self.assertEqual(metrics["read_after_delete_p99_ms"], 9)
+        self.assertEqual(metrics["strong_read_p99_ms"], 11)
+        self.assertEqual(metrics["longest_write_ack_gap_ms"], 7)
+
+    def test_lifecycle_ack_gap_includes_intervening_inserts_and_deletes(self):
+        replies = []
+        gaps = []
+
+        def send(_url, _method, request, **_kwargs):
+            self.assertEqual(request["sync_level"], "write")
+            for field, outcome in (
+                ("inserts", "inserted"),
+                ("transforms", "transformed"),
+                ("deletes", "deleted"),
+            ):
+                if field in request:
+                    replies.append(outcome)
+                    return 201, json.dumps({"status": "committed", outcome: 1}), {}
+            self.fail("unexpected write")
+
+        def gap(times):
+            gaps.append(len(list(times)))
+            return gaps[-1]
+
+        with (
+            patch("hosted_catalog_recovery.json_response", side_effect=send),
+            patch("hosted_catalog_recovery.assert_mixed_document", return_value={}),
+            patch("hosted_catalog_recovery.longest_ack_gap_ms", side_effect=gap),
+            patch("sys.stdout", new_callable=io.StringIO) as output,
+        ):
+            measure_public_mixed_rows(
+                "writer", ["reader"], "raft", 1, 2, row_lifecycle=True
+            )
+        row = json.loads(output.getvalue())
+        self.assertEqual(
+            replies, ["inserted"] + ["transformed", "inserted", "deleted"] * 2
+        )
+        self.assertEqual(row["updates"]["longest_ack_gap_ms"], 2)
+        self.assertEqual(row["longest_write_ack_gap_ms"], 6)
+        self.assertCountEqual(gaps, [2, 6])
+        self.assertEqual(row["reads_after_delete"]["count"], 2)
+
+    def test_longer_trials_require_the_full_history_and_cold_count(self):
+        command = arguments("antfly", "raft", "contended", 150)
+        offset = command.index("--mixed-rows")
+        self.assertEqual(command[offset + 1 : offset + 3], ["16", "150"])
+        measured, data, catalog = self._trial_rows()
         verify([measured, data, catalog], "raft", "contended", 150)
         for record, field, short in (
             (data, "verified_increments", 2399),

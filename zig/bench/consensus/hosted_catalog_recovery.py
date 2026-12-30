@@ -691,6 +691,34 @@ def selected_checkpoint_dir(root):
     return root / f"quepaxa-wal-{selection[4:20].hex()}"
 
 
+def verify_identified_delete(left, right, group, read_path):
+    """A late retry must not delete the new generation of a document."""
+    path = "/db/v1/tables/placed/batch"
+    headers = {"Idempotency-Key": f"{group}:recovered-delete"}
+    deletion = {"deletes": ["first"], "sync_level": "write"}
+    replacement = {"inserts": {"first": {"count": 1}}, "sync_level": "write"}
+    status, body = json_request(
+        right + path, "POST", deletion, headers=headers, timeout=35
+    )
+    assert status == 201, (status, body)
+    receipt = json.loads(body)
+    assert receipt["status"] == "committed" and receipt["deleted"] == 1, receipt
+    status, body = json_request(left + read_path, "GET")
+    assert status == 404, (status, body)
+    status, body = json_request(left + path, "POST", replacement, timeout=35)
+    assert status == 201 and json.loads(body)["status"] == "committed", (status, body)
+    status, body = json_request(
+        left + path, "POST", deletion, headers=headers, timeout=35
+    )
+    assert status == 201 and json.loads(body) == receipt, (status, body)
+    status, body = json_request(
+        right + path, "POST", replacement, headers=headers, timeout=35
+    )
+    assert status == 409 and b"already used" in body, (status, body)
+    status, body = json_request(right + read_path, "GET")
+    assert status == 200 and json.loads(body)["count"] == 1, (status, body)
+
+
 def write_identified_batch(batch_url, group, key, count, payload, attempts, retries):
     deadline = time.monotonic() + 35
     # Every retry retains the same public identity and exact request bytes.
@@ -1830,6 +1858,7 @@ def measure_public_mixed_rows(
 
         writes = []
         update_windows = []
+        lifecycle_acks = []
         history = []
         reads = []
         write_retries = Counter()
@@ -1898,7 +1927,9 @@ def measure_public_mixed_rows(
                 ):
                     begin = time.monotonic_ns()
                     outcome, retries = write({kind: payload})
-                    lifecycle_samples[kind].append(time.monotonic_ns() - begin)
+                    acknowledged_at = time.monotonic_ns()
+                    lifecycle_acks.append(acknowledged_at)
+                    lifecycle_samples[kind].append(acknowledged_at - begin)
                     write_retries.update(retries)
                     assert outcome[acknowledged] == 1, outcome
                     begin = time.monotonic_ns()
@@ -1918,6 +1949,7 @@ def measure_public_mixed_rows(
             "write_retries": write_retries,
             "read_retries": read_retries,
             "update_windows": update_windows,
+            "lifecycle_acks": lifecycle_acks,
             "history": history,
         }
 
@@ -2031,6 +2063,13 @@ def measure_public_mixed_rows(
     latencies["updates"]["longest_ack_gap_ms"] = longest_ack_gap_ms(
         finish for _, finish in windows
     )
+    if row_lifecycle:
+        # Successful inserts and deletes also interrupt a gap between
+        # update acknowledgements. Keep both measurements.
+        acks = [finish for _, finish in windows]
+        for result in results:
+            acks.extend(result["lifecycle_acks"])
+        latencies["longest_write_ack_gap_ms"] = longest_ack_gap_ms(acks)
     fault_metrics = {}
     if catalog_fault is not None:
         voter, crash_ns = catalog_fault
@@ -6029,6 +6068,57 @@ def assert_initial_placement(
             ),
             encoding="utf-8",
         )
+
+    def assert_quorum_loss_reads(left, stopped, group, read_path):
+        # A distributed search uses a revision token, even for one shard.
+        # Capture a published cut and prove its floor is usable before
+        # removing the other member of the recovered majority.
+        status, body = json_request(left + query_path, "POST", query)
+        assert status == 200, (status, body)
+        before = json.loads(body)["responses"][0]
+        assert before["status"] == 200, before
+        (shard,) = before["shard_reads"]
+        assert shard["group_id"] == group, shard
+        floor = shard["consistency"]["read_revision"]
+        fenced_query = {
+            **query,
+            "consistency": {
+                "mode": "at_least",
+                "minimum_revision_token": before["revision_token"],
+            },
+        }
+
+        def check_floor(*, quorum):
+            status, body = json_request(left + query_path, "POST", fenced_query)
+            if not quorum and status == 503:
+                return
+            if not quorum and status == 504:
+                error = json.loads(body)
+                assert error["code"] == "query_timeout" and error["retryable"], error
+                return
+            assert status == 200, (status, body)
+            result = json.loads(body)["responses"][0]
+            if not quorum and result["status"] == 503:
+                return
+            assert result["status"] == 200, result
+            (observed,) = result["shard_reads"]
+            assert observed["group_id"] == group, observed
+            assert observed["consistency"]["read_revision"] >= floor, observed
+
+        check_floor(quorum=True)
+        processes[stopped].kill()
+        processes[stopped].wait(timeout=15)
+        status, body = json_request(left + read_path, "GET")
+        assert status == 503, (status, body)
+        status, body = json_request(
+            left + "/db/v1/sql", "POST", {"statement": 'SELECT "count" FROM placed'}
+        )
+        assert status == 503 and json.loads(body)["retryable"], (status, body)
+        status, body = json_request(left + scan_path, "POST", scan)
+        assert status == 503, (status, body)
+        # The point read, SQL and scan need a quorum. The index can serve
+        # an already published revision if it still proves the requested floor.
+        check_floor(quorum=False)
 
     def assert_scan_and_query(scan_node, query_node, count):
         status, body = json_request(scan_node + scan_path, "POST", scan)
@@ -12968,6 +13058,9 @@ def assert_initial_placement(
                             )
                         left = restarted[101]["api_url"]
                         right = restarted[102]["api_url"]
+                        verify_identified_delete(
+                            left, right, next(iter(groups)), read_path
+                        )
                         batch_path = "/db/v1/tables/placed/batch"
                         status, body = json_request(
                             right + batch_path,
@@ -13003,26 +13096,9 @@ def assert_initial_placement(
                         status, body = json_request(right + read_path, "GET")
                         assert status == 404, (status, body)
                         verify_mixed_catalog((left, right), catalog_receipts)
-                        processes[102].kill()
-                        processes[102].wait(timeout=15)
-                        status, body = json_request(left + read_path, "GET")
-                        assert status == 503, (status, body)
-                        status, body = json_request(
-                            left + "/db/v1/sql",
-                            "POST",
-                            {"statement": 'SELECT "count" FROM placed'},
+                        assert_quorum_loss_reads(
+                            left, 102, next(iter(groups)), read_path
                         )
-                        assert status == 503 and json.loads(body)["retryable"], (
-                            status,
-                            body,
-                        )
-                        status, body = json_request(left + scan_path, "POST", scan)
-                        assert status == 503, (status, body)
-                        status, body = json_request(left + query_path, "POST", query)
-                        assert status == 503 or (
-                            status == 200
-                            and json.loads(body)["responses"][0]["status"] == 503
-                        ), (status, body)
                         return intents
                     time.sleep(0.2)
                     continue
@@ -13149,15 +13225,12 @@ def assert_initial_placement(
                         status,
                         body,
                     )
-                    status, body = json_request(
-                        stores[follower]["api_url"] + "/db/v1/tables/placed/batch",
-                        "POST",
-                        {"deletes": ["first"], "sync_level": "write"},
-                        headers={
-                            "Idempotency-Key": f"{next(iter(groups))}:ordinary-raft"
-                        },
+                    verify_identified_delete(
+                        stores[leader]["api_url"],
+                        stores[follower]["api_url"],
+                        next(iter(groups)),
+                        read_path,
                     )
-                    assert status == 400 and b"Idempotency-Key" in body, (status, body)
                     assert_scan_and_query(
                         stores[follower]["api_url"], stores[follower]["api_url"], 1
                     )
@@ -13169,6 +13242,12 @@ def assert_initial_placement(
                     verify_mixed_catalog(
                         (stores[leader]["api_url"], stores[follower]["api_url"]),
                         catalog_receipts,
+                    )
+                    assert_quorum_loss_reads(
+                        stores[leader]["api_url"],
+                        follower,
+                        next(iter(groups)),
+                        read_path,
                     )
                     return intents
             time.sleep(0.2)

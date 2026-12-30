@@ -1306,8 +1306,9 @@ Run from `zig/` on an otherwise idle host. Supply a new output directory.
 The runner selects the same combined executable for both roles and checks
 its SHA-256 before and after every trial. Two rounds reverse engine order
 to reduce bias from running one engine first. Each engine starts with a
-fresh cluster for independent writes, contended writes, concurrent catalog
-changes, metadata voter loss with one or four catalog clients, and data voter loss.
+fresh cluster for independent writes, row lifecycle, contended writes, concurrent
+catalog changes, metadata voter loss with one or four catalog clients, and data
+voter loss.
 
 ```sh
 zig build antfly -Doptimize=ReleaseFast -Dstrip=true -Dlocal-inference=false
@@ -1324,8 +1325,16 @@ after the fault. For metadata loss, update acknowledgement and catalog
 commit times are reported separately. Allocated storage appears only when
 both voter roles report block counts in every trial for that engine and profile.
 
-By default each trial uses 16 clients and 25 indexed writes and strong reads
-per client. Use `--profile contended --pairs-per-client 150 --rounds 4` to run
+The default uses 16 clients and 25 iterations each. The `row_lifecycle`
+profile runs an update, insert and delete in each iteration. A strong read
+follows every mutation. Each client owns a counter and reuses a second key
+after deleting it. The runner reports separate p99s for all six operations,
+total data operations per second and the longest gap across all write
+acknowledgments. It verifies the counters, deleted keys and full-text index
+again after cold recovery. Use `--profile row_lifecycle --pairs-per-client 25`
+for 1,200 writes and 1,200 reads per trial.
+
+Other mixed profiles issue one write and one read per iteration. Use `--profile contended --pairs-per-client 150 --rounds 4` to run
 only the shared-key workload with 2,400 increments and 2,400 strong reads
 per trial. The driver alternates engine order and verifies the requested
 counts after restart. The sampler reports host CPU utilization over the
