@@ -2431,7 +2431,7 @@ const ReembedChunkSourceCache = struct {
         sources: ChunkEmbeddingSourceSet,
         by_key: std.StringHashMapUnmanaged(usize) = .empty,
     };
-    entries: @import("../string_pointer_map.zig").StringPointerMap(Entry) = .empty,
+    entries: @import("../../../common/string_pointer_map.zig").StringPointerMap(Entry) = .empty,
     bytes: usize = 0,
     builds: usize = 0,
     pressure_reclaims: usize = 0,

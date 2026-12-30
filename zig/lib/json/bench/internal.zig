@@ -164,6 +164,7 @@ fn measureCollection(comptime T: type, comptime reader: enum { existing, generat
 }
 
 pub fn main() !void {
+    if (@import("options").cache_wire) return @import("cache_wire.zig").run(nowNs);
     if (@import("options").collections) {
         const Item = struct {
             key: []const u8,

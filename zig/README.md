@@ -432,7 +432,9 @@ in `build_support/openapi.zig` and regenerate the checked-in sources together.
 
 Run `python3 tools/measure_json_wire.py HEAD --operation collections --rounds 31`
 from this directory. Use `--operation structures` for stable sort and placement
-maps. Compare paired timings and stripped size separately. Some controls
+maps. Use `--operation cache-wire` for three borrowed-pointer maps and five
+replication envelopes. It checks the removed entries and the hash of the
+serialized bytes against standard map and writer implementations. Compare paired timings and stripped size separately. Some controls
 use the same implementation in both binaries, so a small nonzero difference
 can reflect code placement or measurement variability.
 

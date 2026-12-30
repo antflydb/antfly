@@ -132,6 +132,7 @@ pub const internal = @import("internal_wire.zig");
 /// Record-heavy code shares a single object loop in Debug. Keep LLVM's
 /// specialized release readers where indirect field calls can cost throughput.
 pub const records = if (builtin.mode == .debug) internal else std.json;
+pub const recordWriter = if (builtin.mode == .debug) internal else std.json.Stringify;
 pub const parseValueLossless = @import("lossless.zig").parse;
 pub const parseValueLosslessLeaky = @import("lossless.zig").parseLeaky;
 pub const stringifyValueAlloc = @import("lossless.zig").stringify;

@@ -28,6 +28,10 @@ const Mask = [if (debug) 4 else 1]u64;
 const Index = if (debug) u8 else u6;
 
 fn plain(comptime T: type) bool {
+    return recordLayout(T, false);
+}
+
+fn recordLayout(comptime T: type, comptime output: bool) bool {
     @setEvalBranchQuota(100_000);
     if (@typeInfo(T) != .@"struct") return false;
     const info = @typeInfo(T).@"struct";
@@ -41,7 +45,9 @@ fn plain(comptime T: type) bool {
         }
     }
     for (info.field_names, info.field_types, info.field_attrs) |name, F, attrs| {
-        if (attrs.@"comptime" or @sizeOf(F) == 0 or @alignOf(T) < @alignOf(F) or @offsetOf(T, name) % @alignOf(F) != 0) return false;
+        if (attrs.@"comptime") return false;
+        if (output and emptyObject(F)) continue;
+        if (@sizeOf(F) == 0 or @alignOf(T) < @alignOf(F) or @offsetOf(T, name) % @alignOf(F) != 0) return false;
     }
     return true;
 }
@@ -440,6 +446,19 @@ noinline fn finishKey(source: *json.Scanner, a: Allocator, first: []const u8, li
     return .{ .allocated_string = try bytes.toOwnedSlice() };
 }
 
+// A required empty object in a journal envelope is part of the wire format,
+// even though it has no addressable bytes in the parent value.
+fn emptyObject(comptime F: type) bool {
+    return @typeInfo(F) == .@"struct" and !@typeInfo(F).@"struct".is_tuple and
+        @typeInfo(F).@"struct".field_names.len == 0 and !std.meta.hasFn(F, "jsonStringify");
+}
+
+fn emitEmpty(w: *Writer, name: []const u8, _: [*]const u8) Writer.Error!void {
+    try w.objectFieldRaw(name);
+    try w.beginObject();
+    try w.endObject();
+}
+
 const Output = struct {
     name: []const u8,
     offset: usize,
@@ -458,7 +477,7 @@ const Output = struct {
 };
 
 fn writable(comptime T: type) bool {
-    if (!plain(T) or std.meta.hasFn(T, "jsonStringify")) return false;
+    if (!recordLayout(T, true) or @sizeOf(T) == 0 or std.meta.hasFn(T, "jsonStringify")) return false;
     for (@typeInfo(T).@"struct".field_names) |name| {
         for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
     }
@@ -475,7 +494,11 @@ fn outputFields(comptime T: type) []const Output {
         const info = @typeInfo(T).@"struct";
         var entries: [info.field_names.len]Output = undefined;
         for (info.field_names, info.field_types, 0..) |name, F, i| {
-            entries[i] = .{ .name = "\"" ++ name ++ "\"", .offset = @offsetOf(T, name), .emit = Output.emitter(F) };
+            const quoted = "\"" ++ name ++ "\"";
+            entries[i] = if (emptyObject(F))
+                .{ .name = quoted, .offset = 0, .emit = emitEmpty }
+            else
+                .{ .name = quoted, .offset = @offsetOf(T, name), .emit = Output.emitter(F) };
         }
         const fields = entries;
         break :blk &fields;
@@ -842,5 +865,25 @@ test "streamed records reject malformed ignored duplicates and trailing input" {
             unexpected.deinit();
             return error.TestUnexpectedResult;
         } else |err| try std.testing.expectError(err, parseFromTokenSource(Row, a, &source, options));
+    }
+}
+
+test "shared writers preserve empty requests and optional envelope fields byte for byte" {
+    const Envelope = struct {
+        version: u32,
+        request: struct {},
+        data: []const u8,
+        token: ?u32 = null,
+    };
+    const value: Envelope = .{ .version = 1, .request = .{}, .data = "\x00x\n" };
+    try std.testing.expect(comptime writable(Envelope));
+    try std.testing.expect(!comptime plain(Envelope));
+    const a = std.testing.allocator;
+    for ([_]Writer.Options{ .{}, .{ .emit_strings_as_arrays = true }, .{ .whitespace = .indent_2, .emit_null_optional_fields = false } }) |opts| {
+        const expected = try Writer.valueAlloc(a, value, opts);
+        defer a.free(expected);
+        const actual = try valueAlloc(a, value, opts);
+        defer a.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
     }
 }

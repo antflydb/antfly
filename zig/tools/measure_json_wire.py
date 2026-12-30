@@ -164,8 +164,9 @@ def measure(mode, op, baseline, rounds, cache, reader=None, source=None):
         f"-Doptimize={mode}",
         f"-Dwrite={str(op == 'write').lower()}",
         f"-Dexisting={str(op == 'existing').lower()}",
-        f"-Dinternal={str(op in ('internal', 'collections', 'structures')).lower()}",
+        f"-Dinternal={str(op in ('internal', 'collections', 'structures', 'cache-wire')).lower()}",
         f"-Dcollections={str(op == 'collections').lower()}",
+        f"-Dcache-wire={str(op == 'cache-wire').lower()}",
         f"-Dstructures={str(op == 'structures').lower()}",
         f"-Dcomponents={str(op == 'components').lower()}",
         f"-Dcorpus={str(op == 'corpus').lower()}",
@@ -222,6 +223,7 @@ def measure(mode, op, baseline, rounds, cache, reader=None, source=None):
             "internal": 28,
             "collections": 10,
             "structures": 22,
+            "cache-wire": 2,
             "corpus": 1,
             "components": 7,
             **dict.fromkeys(ENDPOINTS, 1),
@@ -429,6 +431,7 @@ def main():
             "internal",
             "collections",
             "structures",
+            "cache-wire",
             "write",
             "corpus",
             "components",
@@ -479,7 +482,7 @@ def main():
             args.previous + "^{commit}",
         ).strip()
     cache = ROOT / ".zig-cache"
-    if args.operation in ("internal", "collections", "structures"):
+    if args.operation in ("internal", "collections", "structures", "cache-wire"):
         cache.mkdir(exist_ok=True)
         for mode in [args.mode] if args.mode else ["debug", "fast"]:
             before, after = measure_variants(
@@ -494,7 +497,9 @@ def main():
                         "zig": run("zig", "version").strip(),
                         "mode": mode,
                         "operation": args.operation,
-                        "base": "separate" if args.operation == "structures" else "std.json",
+                        "base": "separate"
+                        if args.operation in ("structures", "cache-wire")
+                        else "std.json",
                         "before": before,
                         "after": after,
                     }

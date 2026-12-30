@@ -998,7 +998,7 @@ test "api query contract binary filters rebuild the same parsed filter as JSON" 
 /// reader holding only the string reaches the parsed form.
 pub const ParsedSet = struct {
     arena: std.heap.ArenaAllocator,
-    entries: @import("../string_pointer_map.zig").StringPointerMap(Parsed) = .empty,
+    entries: @import("../../../common/string_pointer_map.zig").StringPointerMap(Parsed) = .empty,
 
     pub fn get(self: *const ParsedSet, json: []const u8) ?*const Parsed {
         return self.entries.get(json);

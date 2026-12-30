@@ -37,7 +37,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
-    const test_step = b.step("test", "Check JSON and stable sorting on the benchmark host");
+    const test_step = b.step("test", "Check JSON, stable sorting and pointer maps on the benchmark host");
     test_step.dependOn(&b.addRunArtifact(tests).step);
     const stable = b.createModule(.{
         .root_source_file = workspace.path(b, "pkg/antfly-embedded/src/common/stable_sort.zig"),
@@ -45,6 +45,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = stable })).step);
+    const pointer_map = b.createModule(.{
+        .root_source_file = workspace.path(b, "pkg/antfly-embedded/src/common/string_pointer_map.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = pointer_map })).step);
     const baseline = b.option(bool, "baseline", "Use reference types and std.json parsing") orelse false;
     const existing = b.option(bool, "existing", "Use reference antfly-json instead of std.json") orelse false;
     const components = b.option(bool, "components", "Isolate SIMD indexing and typed decoding") orelse false;
@@ -67,6 +73,9 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "components", components);
     opts.addOption(bool, "collections", b.option(bool, "collections", "Compare generated collection readers") orelse false);
     opts.addOption(bool, "structures", b.option(bool, "structures", "Measure metadata maps and stable sorts") orelse false);
+    const cache_wire = b.option(bool, "cache-wire", "Compare borrowed cache maps and replication envelope writers") orelse false;
+    opts.addOption(bool, "cache_wire", cache_wire);
+    if (cache_wire) root.addImport("pointer_map", pointer_map);
     root.addOptions("options", opts);
     root.addImport("stable", stable);
     if (internal) {

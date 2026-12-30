@@ -487,7 +487,7 @@ pub const Source = struct {
         const Context = struct {
             alloc: Allocator,
             scratch: change_journal_mod.BorrowedBinaryRecordScratch = .{},
-            rows: @import("../string_pointer_map.zig").StringPointerMap(PendingDocumentGroup) = .empty,
+            rows: @import("../../../common/string_pointer_map.zig").StringPointerMap(PendingDocumentGroup) = .empty,
             sequence: u64 = 0,
 
             fn consume(raw: *anyopaque, sequence: u64, payload: []const u8) !void {
