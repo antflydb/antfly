@@ -401,6 +401,18 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     test_imports.configure(b, api_http_runtime_test_mod, true);
     api_http_runtime_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
 
+    const sql_read_fence_filters: []const []const u8 = &.{"httpx SQL read release fences"};
+    const sql_read_fence_tests = b.addTest(.{
+        .name = "sql-read-fence-tests",
+        .root_module = api_http_runtime_test_mod,
+        .filters = compileFiltersWithAnchors(b, &.{"api HTTP runtime discovery"}, sql_read_fence_filters),
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const sql_read_fence_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_read_fence_tests, sql_read_fence_filters);
+    sql_read_fence_run.addArg("--require-no-skips");
+    b.step("antfly-sql-read-fence-test", "Verify SQL read authorization again before releasing rows")
+        .dependOn(&sql_read_fence_run.step);
+
     const cohort_recovery_filters = selectTestFilters(b, &.{
         "backup cohort admission waits",
         "backup cohort ambiguous publication",
@@ -3556,6 +3568,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "caller cancellation does not interrupt protected child work",
         "httpx SQL dispatch preserves imported executor authority including unavailable views",
         "httpx SQL reports definite one-shot write nonadmission when execution is full",
+        "httpx SQL read release fences encoded pages and materialized results after regrant",
         "SQL pgwire dispatch preserves imported executor authority including unavailable views",
         "httpx antfly ChatGPT connector policy",
         "storage-kernel query request preserves final projection while raw retrieval defers it",

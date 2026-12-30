@@ -10291,7 +10291,34 @@ pub const AntflyApiHandler = struct {
         const unknown_message = "The write may have committed. Use the same managed write ticket to observe or retry.";
     };
     const tenant_retrieval = sql_runtime.tenant_retrieval;
+    // HTTP can deliver an already encoded stream or encode the materialized
+    // result after the worker joins. Both release the same admission, including
+    // when a credential is withdrawn and restored during a remote read.
+    const SQLReadRelease = struct {
+        admission: ?ApiHttpServer.ManagedReadFence = null,
+
+        fn init(identity: ?AuthenticatedIdentity, compiled: *const sql_compiler.Compiled, managed_write: bool) SQLReadRelease {
+            // A read denial must never replace a write or an outcome receipt.
+            if (managed_write or compiled.requiresWriteAdmission()) return .{};
+            return switch (compiled.statement) {
+                .select, .explain, .copy_to => .{ .admission = ApiHttpServer.ManagedReadFence.agent(identity) },
+                else => .{},
+            };
+        }
+
+        fn denied(self: SQLReadRelease, ctx: *httpx.Context) !?httpx.Response {
+            if (self.admission) |live| live.checkAgent() catch return try sqlConnectionError(ctx, error.Forbidden);
+            return null;
+        }
+
+        fn send(self: SQLReadRelease, ctx: *httpx.Context, status: u16, encoded: []const u8) !httpx.Response {
+            if (try self.denied(ctx)) |response| return response;
+            return jsonResponse(ctx, status, encoded);
+        }
+    };
+
     const SQLJob = struct {
+        read_release: SQLReadRelease = .{},
         retrieval: ?tenant_retrieval.Request = null,
         indexed: bool = false,
         adapter: sql_execution.Adapter,
@@ -10913,6 +10940,7 @@ pub const AntflyApiHandler = struct {
             if (self.managed_write) |request| {
                 if (try self.admitManagedWrite(parameter_region.allocator(), compiled, request, if (resource != null) execution_backend.parameter_descriptor_hints else null)) return;
             }
+            self.read_release = SQLReadRelease.init(self.adapter.identity.*, compiled, self.managed_write != null);
             self.execution_entered = true;
             var execution_limits = self.execution_limits;
             execution_limits.result_rows = self.limit;
@@ -11973,6 +12001,9 @@ pub const AntflyApiHandler = struct {
         defer if (job.encoded_read) |encoded| job.prepared_response_budget.allocator().free(encoded);
         completion.unknown = job.observation_unavailable;
         if (job.failure) |failure| {
+            // Check after the worker and any fallback have drained. A stale
+            // request cannot receive partial values or diagnostic details.
+            if (try job.read_release.denied(ctx)) |response| return response;
             // A tenant SELECT is fully buffered until the final grant and
             // policy reads succeed. Losing a leader anywhere in that window
             // can safely restart the entire read. Never reclassify a write.
@@ -12037,7 +12068,7 @@ pub const AntflyApiHandler = struct {
             defer if (ddl) |value| ctx.allocator.free(value);
             completion.add(ctx.allocator, if (job.adapter.outcome_transaction_id) |*id| id else null, ddl);
         }
-        if (job.encoded_read) |encoded| return jsonResponse(ctx, 200, encoded);
+        if (job.encoded_read) |encoded| return job.read_release.send(ctx, 200, encoded);
         const unknown_message = if (job.managed_write != null) ManagedSQLWrite.unknown_message else "mutation completed but its acknowledgement could not be encoded; do not replay the statement";
         const columns = ctx.allocator.alloc(sql_wire.SQLColumn, result.output.columns.len) catch |err| {
             if (job.is_write) return ctx.status(409).json(sql_wire.SQLDiagnostic{ .code = "40003", .message = unknown_message, .retryable = false, .transaction_id = if (job.adapter.outcome_transaction_id) |*id| id else null });
@@ -12114,7 +12145,7 @@ pub const AntflyApiHandler = struct {
         const ddl_status: u16 = if (output.ddl_receipt) |receipt| sqlDdlReceiptHttpStatus(receipt.state) else 200;
         const outcome_status: u16 = if (output.mutation_outcome) |outcome| (if (outcome == .committed_pending) 202 else 200) else 200;
         const response_status: u16 = @max(catalog_status, ddl_status, outcome_status);
-        return jsonResponse(ctx, response_status, encoded) catch |err| {
+        return job.read_release.send(ctx, response_status, encoded) catch |err| {
             if (job.is_write) return ctx.status(409).json(sql_wire.SQLDiagnostic{ .code = "40003", .message = unknown_message, .retryable = false, .transaction_id = if (job.adapter.outcome_transaction_id) |*id| id else null });
             return err;
         };
@@ -21766,6 +21797,69 @@ test "httpx SQL dispatch preserves imported executor authority including unavail
         try std.testing.expectEqual(@as(usize, 0), raw_probe.attempts);
         try std.testing.expectEqual(i, imported_probe.attempts);
     }
+}
+
+test "httpx SQL read release fences encoded pages and materialized results after regrant" {
+    const a = std.testing.allocator;
+    var auth = try initTestAuthManager(a);
+    try bindTestAuthManager(a, &auth);
+    defer auth.store.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.manager.deinit();
+    var permission = try usermgr.Permission.initOwned(a, .table, "docs", .read);
+    defer permission.deinit(a);
+    var user = try auth.manager.createUser("viewer", "secret", &.{permission});
+    defer user.deinit(a);
+    var identity: AuthenticatedIdentity = .{
+        .username = @constCast("viewer"),
+        .credential_principal = @constCast("basic:viewer"),
+        .user_instance_id = user.instance_id,
+        .live_user_manager = &auth.manager,
+        .admitted_authorization_revision = auth.manager.authorization_revision.load(.acquire),
+    };
+    const Release = AntflyApiHandler.SQLReadRelease;
+    var select = try sql_compiler.compile(a, "SELECT body FROM docs", .{});
+    defer select.deinit();
+    var mutation = try sql_compiler.compile(a, "DELETE FROM docs WHERE id = 1", .{});
+    defer mutation.deinit();
+    const admitted = Release.init(identity, &select, false);
+    try std.testing.expect(admitted.admission != null);
+    try std.testing.expect(Release.init(identity, &mutation, false).admission == null);
+    try std.testing.expect(Release.init(identity, &select, true).admission == null);
+    try std.testing.expect(Release.init(null, &select, false).admission == null);
+
+    const Test = struct {
+        fn check(release: Release, encoded: ?[]const u8, expected: u16) !void {
+            const alloc = std.testing.allocator;
+            var request = try httpx.Request.init(alloc, .POST, "http://localhost/db/v1/sql");
+            defer request.deinit();
+            var ctx = httpx.Context.init(alloc, std.testing.io, &request);
+            defer ctx.deinit();
+            var response = if (encoded) |bytes|
+                try release.send(&ctx, 200, bytes)
+            else
+                (try release.denied(&ctx)) orelse try AntflyApiHandler.sqlConnectionError(&ctx, error.Canceled);
+            defer response.deinit();
+            try std.testing.expectEqual(expected, response.status.code);
+            if (expected == 200) return std.testing.expectEqualStrings(encoded.?, response.body.?);
+            try std.testing.expect(std.mem.indexOf(u8, response.body.?, "private") == null);
+            try std.testing.expect(std.mem.indexOf(u8, response.body.?, "\"rows\"") == null);
+            const diagnostic = try std.json.parseFromSlice(sql_wire.SQLDiagnostic, alloc, response.body.?, .{});
+            defer diagnostic.deinit();
+            try std.testing.expectEqualStrings(if (expected == 403) "42501" else "57014", diagnostic.value.code);
+        }
+    };
+    const page = "{\"rows\":[[\"private-page\"]],\"sql_nulls\":[[false]]}";
+    const materialized = "{\"rows\":[[\"private-result\"]],\"resolved_indexes\":[]}";
+    try Test.check(admitted, page, 200);
+    try Test.check(admitted, null, 400);
+    try auth.manager.removePermissionFromUser("viewer", "docs", .table);
+    try Test.check(admitted, page, 403);
+    try Test.check(admitted, null, 403);
+    try auth.manager.addPermissionToUser("viewer", permission);
+    try Test.check(admitted, materialized, 403);
+    identity.admitted_authorization_revision = auth.manager.authorization_revision.load(.acquire);
+    try Test.check(Release.init(identity, &select, false), materialized, 200);
 }
 
 test "httpx SQL reports definite one-shot write nonadmission when execution is full" {
