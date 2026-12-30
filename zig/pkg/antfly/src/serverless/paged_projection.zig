@@ -142,11 +142,7 @@ pub fn applyMap(a: A, scratch: A, store: tree.Store, prior: ?tree.Ref, map: std.
     var it = map.iterator();
     var i: usize = 0;
     while (it.next()) |entry| : (i += 1) mutations[i] = .{ .key = entry.key_ptr.*, .value = entry.value_ptr.* };
-    std.mem.sort(tree.Mutation, mutations, {}, struct {
-        fn less(_: void, l: tree.Mutation, rhs: tree.Mutation) bool {
-            return std.mem.lessThan(u8, l.key, rhs.key);
-        }
-    }.less);
+    tree.Mutation.sortByKey(mutations);
     if (store.pack_many != null) return tree.applyPacked(a, store, prior, mutations);
     return tree.apply(a, store, prior, mutations);
 }

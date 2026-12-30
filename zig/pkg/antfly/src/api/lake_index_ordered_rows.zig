@@ -716,11 +716,7 @@ pub fn finalizeRunCheckpoint(a: A, out: A, store: *stores.ArtifactStore, sort: *
 }
 
 fn applyChanges(a: A, store: tree.Store, root: ?tree.Ref, changes: []tree.Mutation) !?tree.Ref {
-    std.mem.sort(tree.Mutation, changes, {}, struct {
-        fn less(_: void, left: tree.Mutation, right: tree.Mutation) bool {
-            return std.mem.order(u8, left.key, right.key) == .lt;
-        }
-    }.less);
+    tree.Mutation.sortByKey(changes);
     return tree.apply(a, store, root, changes);
 }
 

@@ -401,11 +401,7 @@ pub const Batch = struct {
     }
     pub fn flush(self: *@This(), storage: tree.Store, root: *?tree.Ref) !void {
         if (self.changes.items.len == 0) return;
-        std.mem.sort(tree.Mutation, self.changes.items, {}, struct {
-            fn less(_: void, l: tree.Mutation, r: tree.Mutation) bool {
-                return std.mem.order(u8, l.key, r.key) == .lt;
-            }
-        }.less);
+        tree.Mutation.sortByKey(self.changes.items);
         root.* = try tree.applyPacked(self.arena.allocator(), storage, root.*, self.changes.items);
         _ = self.arena.reset(.retain_capacity);
         self.changes = .empty;

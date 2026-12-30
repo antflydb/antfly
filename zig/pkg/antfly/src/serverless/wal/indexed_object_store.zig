@@ -678,11 +678,7 @@ pub const IndexedObjectStore = struct {
         if (n > operations.len) return error.InvalidWalBatch;
         @memcpy(operations[0..view.operation_count], view.operations[0..view.operation_count]);
         @memcpy(operations[view.operation_count..n], receipts);
-        std.mem.sort(tree.Mutation, operations[0..n], {}, struct {
-            fn less(_: void, left: tree.Mutation, right: tree.Mutation) bool {
-                return std.mem.lessThan(u8, left.key, right.key);
-            }
-        }.less);
+        tree.Mutation.sortByKey(operations[0..n]);
         out.operations = try tree.apply(self.alloc, pages, current.operations, operations[0..n]);
         out.deferred_tail = null;
         out.read_parent = if (appended.len == 0) null else self.parent(current);
@@ -747,11 +743,7 @@ pub const IndexedObjectStore = struct {
         var iterator = documents.iterator();
         var i: usize = 0;
         while (iterator.next()) |item| : (i += 1) mutations[i] = .{ .key = item.key_ptr.*, .value = item.value_ptr.* };
-        std.mem.sort(tree.Mutation, mutations, {}, struct {
-            fn less(_: void, l: tree.Mutation, r: tree.Mutation) bool {
-                return std.mem.lessThan(u8, l.key, r.key);
-            }
-        }.less);
+        tree.Mutation.sortByKey(mutations);
         index.root = try tree.apply(self.alloc, pages, index.root, mutations);
         return index;
     }

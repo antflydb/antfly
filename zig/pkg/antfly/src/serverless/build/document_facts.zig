@@ -763,21 +763,9 @@ pub fn planAlloc(alloc: Allocator, store: tree.Store, source: Root, replacements
                 try appendPendingChange(alloc, &named, replacement.value.?.last_lsn, replacement.id, if (value) |bytes| indexValue(bytes) else null);
         }
     }
-    std.mem.sort(tree.Mutation, changes.items, {}, struct {
-        fn less(_: void, a: tree.Mutation, b: tree.Mutation) bool {
-            return std.mem.order(u8, a.key, b.key) == .lt;
-        }
-    }.less);
-    for (&pending) |*items| std.mem.sort(tree.Mutation, items.items, {}, struct {
-        fn less(_: void, a: tree.Mutation, b: tree.Mutation) bool {
-            return std.mem.order(u8, a.key, b.key) == .lt;
-        }
-    }.less);
-    std.mem.sort(tree.Mutation, named.items, {}, struct {
-        fn less(_: void, a: tree.Mutation, b: tree.Mutation) bool {
-            return std.mem.order(u8, a.key, b.key) == .lt;
-        }
-    }.less);
+    tree.Mutation.sortByKey(changes.items);
+    for (&pending) |*items| tree.Mutation.sortByKey(items.items);
+    tree.Mutation.sortByKey(named.items);
     var pending_changes: [5][]tree.Mutation = @splat(&.{});
     errdefer for (pending_changes) |items| {
         for (items) |change| alloc.free(change.key);

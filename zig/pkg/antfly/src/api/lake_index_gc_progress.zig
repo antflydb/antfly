@@ -251,11 +251,7 @@ pub const Progress = struct {
             std.mem.writeInt(u64, bytes[0..8], entry.value_ptr.byte_len, .big);
             change.* = .{ .key = entry.key_ptr.*, .value = bytes };
         }
-        std.mem.sort(tree.Mutation, changes, {}, struct {
-            fn less(_: void, l: tree.Mutation, r: tree.Mutation) bool {
-                return std.mem.order(u8, l.key, r.key) == .lt;
-            }
-        }.less);
+        tree.Mutation.sortByKey(changes);
         self.value.marks = try tree.apply(self.work_a, self.page_cache.store(), self.value.marks, changes);
         self.value.work = try tree.apply(self.work_a, self.page_cache.store(), self.value.work, self.queued.items);
         const bytes = try std.json.Stringify.valueAlloc(self.a, self.value, .{});

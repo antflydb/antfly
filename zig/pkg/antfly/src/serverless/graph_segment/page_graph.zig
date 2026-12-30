@@ -284,11 +284,7 @@ const Planner = struct {
         var i: usize = 0;
         while (iterator.next()) |entry| : (i += 1) changes[i] = .{ .key = entry.key_ptr.*, .value = entry.value_ptr.* };
         self.changes.clearRetainingCapacity(); // keys now owned by Plan
-        std.mem.sort(tree.Mutation, changes, {}, struct {
-            fn less(_: void, a: tree.Mutation, b: tree.Mutation) bool {
-                return std.mem.order(u8, a.key, b.key) == .lt;
-            }
-        }.less);
+        tree.Mutation.sortByKey(changes);
         return .{ .alloc = self.alloc, .source = self.source, .domain = self.store.domain, .nodes = node_count, .edges = edges, .changes = changes };
     }
 };

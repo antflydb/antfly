@@ -203,11 +203,7 @@ pub const Index = struct {
             next += 1;
         }
         @import("sort_strings.zig").sort(keep);
-        std.mem.sort(tree.Mutation, changes.items, {}, struct {
-            fn less(_: void, l: tree.Mutation, r: tree.Mutation) bool {
-                return std.mem.order(u8, l.key, r.key) == .lt;
-            }
-        }.less);
+        tree.Mutation.sortByKey(changes.items);
         const base = try tree.retainKnown(std.heap.page_allocator, self.cache.store(), self.root, keep);
         const result = try tree.apply(std.heap.page_allocator, self.cache.store(), base, changes.items);
         if (result) |root| if (root.records > catalog.max_contributions) return error.InvalidLakeIndexCatalog;
@@ -248,11 +244,7 @@ pub const Index = struct {
             if ((bytes == null and original == null) or (bytes != null and original != null and std.mem.eql(u8, bytes.?, original.?))) continue;
             try changes.append(a, .{ .key = try a.dupe(u8, entry.key_ptr), .value = bytes });
         }
-        std.mem.sort(tree.Mutation, changes.items, {}, struct {
-            fn less(_: void, left: tree.Mutation, right: tree.Mutation) bool {
-                return std.mem.order(u8, left.key, right.key) == .lt;
-            }
-        }.less);
+        tree.Mutation.sortByKey(changes.items);
         const root = try tree.apply(std.heap.page_allocator, self.cache.store(), self.root, changes.items);
         if (root) |ref| if (ref.records > catalog.max_contributions) return error.InvalidLakeIndexCatalog;
         return root;

@@ -202,11 +202,7 @@ fn mutateSegmentFiles(a: A, storage: tree.Store, root: ?Ref, group: corpus.FileG
         } else null;
         mutation.* = .{ .key = key_, .value = value };
     }
-    std.mem.sort(tree.Mutation, mutations, {}, struct {
-        fn less(_: void, l: tree.Mutation, r: tree.Mutation) bool {
-            return std.mem.order(u8, l.key, r.key) == .lt;
-        }
-    }.less);
+    tree.Mutation.sortByKey(mutations);
     return tree.apply(a, storage, root, mutations);
 }
 
