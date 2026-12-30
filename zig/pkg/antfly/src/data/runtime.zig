@@ -36729,7 +36729,7 @@ pub const DataServer = struct {
     /// the effect validator needs to reject.
     pub fn statementBatchRequest(req: antfly.db.types.BatchRequest, active_protocol_version: u16, realtime_ns: u64) !antfly.db.types.BatchRequest {
         var proposal = try raftBatchRequestForActiveProtocol(req, active_protocol_version, realtime_ns);
-        if (req.relational_topology != null or req.graph_endpoint_cleanup) proposal.timestamp_ns = req.timestamp_ns;
+        if (req.relational_topology != null or req.graph_endpoint_cleanup or req.activate_range_tracking) proposal.timestamp_ns = req.timestamp_ns;
         return proposal;
     }
 

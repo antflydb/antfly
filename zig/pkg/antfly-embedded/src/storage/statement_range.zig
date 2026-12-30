@@ -273,11 +273,90 @@ pub const PreparedVoteV1 = struct {
     prepared_enrichments_json: ?[]const u8 = null,
     transforms: @FieldType(types.BatchRequest, "transforms"),
     predicates: @FieldType(types.BatchRequest, "predicates"),
+    guarded: ?Guarded = null,
+
+    // Range reads and explicit edges must be replayed with the same vote as
+    // the document writes. Never infer these from a newer graph or routing
+    // snapshot. Only the participant path may populate this envelope.
+    pub const Guarded = struct {
+        graph_writes: @FieldType(types.BatchRequest, "graph_writes"),
+        graph_deletes: @FieldType(types.BatchRequest, "graph_deletes"),
+        range_guards: @FieldType(types.BatchRequest, "range_guards"),
+        graph_preparation: @FieldType(types.BatchRequest, "graph_preparation"),
+        trigger_receipts: @FieldType(types.BatchRequest, "trigger_receipts"),
+        trigger_preparation_proof: []const u8,
+        trigger_preparation_group_id: u64,
+        trigger_preparation_command_digest: ?[32]u8,
+        trigger_preparation_admitted_at_seconds: i64,
+        normalized_graph_rows: bool,
+        schema_version: ?u32 = null,
+        row_policy_principal_proof: []const u8,
+        row_policy_database: []const u8,
+        row_policy_admitted_at_seconds: i64,
+
+        pub fn required(input: types.BatchRequest) bool {
+            return input.graph_writes.len != 0 or input.graph_deletes.len != 0 or
+                input.range_guards.len != 0 or input.normalized_graph_rows or input.graph_preparation != null or
+                input.trigger_receipts.len != 0;
+        }
+
+        fn take(input: *types.BatchRequest) Guarded {
+            var result: Guarded = undefined;
+            const defaults: types.BatchRequest = .{};
+            inline for (@typeInfo(Guarded).@"struct".field_names) |name| {
+                @field(result, name) = @field(input, name);
+                @field(input, name) = @field(defaults, name);
+            }
+            return result;
+        }
+
+        pub fn restore(self: Guarded, into: anytype) void {
+            inline for (@typeInfo(Guarded).@"struct".field_names) |name| @field(into.*, name) = @field(self, name);
+        }
+
+        pub fn validate(self: Guarded) !void {
+            const range = @import("range_protection.zig");
+            if (self.range_guards.len > range.max_proofs) return error.TransactionTooLarge;
+            for (self.range_guards) |proof| try range.validateProof(proof);
+            if (self.trigger_receipts.len != 0) {
+                if (self.trigger_preparation_group_id == 0 or self.trigger_preparation_admitted_at_seconds <= 0 or
+                    self.trigger_preparation_proof.len == 0 or
+                    self.trigger_preparation_proof.len > @import("../common/trigger_preparation_authority.zig").maximum_token_bytes)
+                    return error.InvalidTimelineVote;
+                // Only SQL commands carrying a command fence have this digest.
+                // Its absence on a native graph prepare is part of the signed scope.
+                if (self.trigger_preparation_command_digest) |digest|
+                    if (std.mem.allEqual(u8, &digest, 0)) return error.InvalidTimelineVote;
+                if (self.graph_preparation) |proof| try proof.validate();
+            } else if (self.graph_preparation != null or self.trigger_preparation_group_id != 0 or
+                self.trigger_preparation_admitted_at_seconds != 0 or self.trigger_preparation_proof.len != 0 or
+                self.trigger_preparation_command_digest != null) return error.InvalidTimelineVote;
+            if (self.row_policy_principal_proof.len == 0) {
+                if (self.row_policy_database.len != 0 or self.row_policy_admitted_at_seconds != 0) return error.InvalidTimelineVote;
+            } else if (self.row_policy_database.len == 0 or self.row_policy_admitted_at_seconds <= 0) return error.InvalidTimelineVote;
+            inline for (.{ self.graph_writes, self.graph_deletes }) |edges| {
+                for (edges) |edge| {
+                    if (edge.index_name.len == 0 or edge.source.len == 0 or edge.target.len == 0 or edge.edge_type.len == 0)
+                        return error.InvalidGraphEdges;
+                    try @import("../graph/mutation_identity.zig").validate(edge.edge_id, edge.owner_document, edge.owner);
+                }
+            }
+            for (self.graph_writes) |edge| if (!std.math.isFinite(edge.weight)) return error.InvalidGraphEdges;
+        }
+    };
 
     /// Predicates are durable PREPARE inputs even on a shard with no
     /// postimages. They never authorize a standalone row or an empty vote.
     pub fn hasInput(writes: usize, deletes: usize, prepared: ?PreparedVoteV1) bool {
         const vote = prepared orelse return writes != 0 or deletes != 0;
+        if (vote.guarded) |guarded| {
+            const rows = writes != 0 or deletes != 0 or vote.transforms.len != 0;
+            const edges = guarded.graph_writes.len != 0 or guarded.graph_deletes.len != 0;
+            if (!edges and guarded.range_guards.len == 0 and !(rows and (guarded.normalized_graph_rows or guarded.trigger_receipts.len != 0))) return false;
+            if (vote.document_version_scheme != .revision_v1 and (rows or vote.document_version_scheme != .legacy)) return false;
+            if (vote.prepared_enrichments_json) |packet| return packet.len != 0 and rows;
+            return vote.transforms.len == 0 and vote.commit_requires != .direct_enrichments;
+        }
         if (vote.document_version_scheme != .revision_v1) return false;
         if (vote.prepared_enrichments_json) |packet|
             return packet.len != 0 and (writes != 0 or vote.transforms.len != 0 or deletes != 0);
@@ -290,7 +369,12 @@ pub const PreparedVoteV1 = struct {
         var literal = input;
         literal.prepared_enrichments_json = null;
         literal.commit_requires = null;
-        try MetadataReceipt.requireLiteralInput(&literal, origin);
+        const guarded = if (origin == .participant and Guarded.required(input)) Guarded.take(&literal) else null;
+        if (guarded) |evidence| {
+            if (literal.timestamp_ns == 0) return error.MissingTimelineClock;
+            try evidence.validate();
+            try MetadataReceipt.requireEnvelope(&literal);
+        } else try MetadataReceipt.requireLiteralInput(&literal, origin);
         if (literal.schema_version != null or literal.row_policy_principal_proof.len != 0 or
             literal.row_policy_database.len != 0 or literal.row_policy_admitted_at_seconds != 0 or
             literal.source_producer != .ordinary) return error.UnsupportedTimelineEffect;
@@ -300,6 +384,7 @@ pub const PreparedVoteV1 = struct {
             .prepared_enrichments_json = input.prepared_enrichments_json,
             .transforms = input.transforms,
             .predicates = input.predicates,
+            .guarded = guarded,
         };
         if (!hasInput(input.writes.len, input.deletes.len, vote)) return error.InvalidTimelineVote;
         return vote;
@@ -311,6 +396,7 @@ pub const PreparedVoteV1 = struct {
         const left = self.prepared_enrichments_json orelse "";
         const right = other.prepared_enrichments_json orelse "";
         return self.document_version_scheme == other.document_version_scheme and self.commit_requires == other.commit_requires and
+            std.meta.eql(self.guarded, other.guarded) and
             left.ptr == right.ptr and left.len == right.len and
             self.transforms.ptr == other.transforms.ptr and self.transforms.len == other.transforms.len and
             self.predicates.ptr == other.predicates.ptr and self.predicates.len == other.predicates.len;
@@ -323,6 +409,10 @@ pub const PreparedVoteV1 = struct {
         req.prepared_enrichments_json = self.prepared_enrichments_json;
         req.transforms = self.transforms;
         req.predicates = self.predicates;
+        if (self.guarded) |guarded| {
+            try guarded.validate();
+            guarded.restore(req);
+        }
     }
 };
 
@@ -336,7 +426,7 @@ pub const ArtifactEffect = struct {
     /// Context dependencies and LEANN records belong to the stamped range.
     /// They have no artifact namespace and cannot carry a document effect.
     pub fn isControl(req: Request) bool {
-        return req.context_dependency != null or req.leann_record != null or req.graph_endpoint_cleanup or namespace(req) != null;
+        return req.context_dependency != null or req.leann_record != null or req.graph_endpoint_cleanup or req.activate_range_tracking or namespace(req) != null;
     }
 
     pub fn namespace(req: Request) ?[24]u8 {
@@ -398,6 +488,7 @@ pub const ArtifactEffect = struct {
             return command.validateStampedEffects(alloc);
         }
         if (req.graph_endpoint_cleanup) return requireGraphCleanup(req);
+        if (req.activate_range_tracking) return @import("range_protection.zig").validateRequest(req);
         if (req.resolver_review != null) return @import("db/types.zig").validateResolverReviewCommand(req);
         if (req.leann_record != null) return @import("db/types.zig").validateLeannRecordCommand(req);
         try @import("db/types.zig").validateContextArtifactOutputBinding(req);
@@ -848,7 +939,7 @@ pub const MetadataReceipt = struct {
         // lineage of a copy or cleanup without assigning it a new row time.
         pub fn mutation(batch: *const @import("db/types.zig").BatchRequest, clock: ?RowClock) Effect {
             if (clock) |stamp| {
-                if (batch.merge_replication != null or batch.graph_endpoint_cleanup)
+                if (batch.merge_replication != null or batch.graph_endpoint_cleanup or batch.activate_range_tracking)
                     return .{ .control = stamp.lineage };
             }
             return .{ .rows = .{ .batch = batch, .clock = clock } };

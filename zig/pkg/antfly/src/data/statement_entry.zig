@@ -420,6 +420,17 @@ pub const Participant = struct {
 
     fn validateAt(self: Participant, a: std.mem.Allocator, fence: *const Fence) !void {
         const index = try self.validate(a, fence.route.group_id);
+        if (self.operation == .prepare) {
+            if (self.operation.prepare.prepared_v1) |input| {
+                if (input.guarded) |guarded| {
+                    var command: Request = .{};
+                    guarded.restore(&command);
+                    const trigger_admission = local.sql_catalog.trigger_native_admission;
+                    try trigger_admission.requireOwnerGroup(command, fence.route.group_id);
+                    try trigger_admission.requireOwnerTable(command, fence.table_id);
+                }
+            }
+        }
         const lineages = self.lineages orelse return;
         if (lineages.len != self.groups.len) return error.InvalidTimelineDecision;
         const authority = fence.statement_timeline orelse return error.MissingTimelineBaseline;
@@ -522,14 +533,22 @@ pub const Participant = struct {
 
         // hasInput admits packet-free guards only with literal keys.
         // The statement digest already binds their complete predicate set.
-        const bytes = prepared.prepared_enrichments_json orelse return;
+        if (prepared.guarded) |proof| {
+            try proof.validate();
+            for (proof.trigger_receipts) |receipt| try receipt.validate(a);
+        }
+        const bytes = prepared.prepared_enrichments_json orelse {
+            for (rows) |row| if (try local.storage_db_artifact_seeds.documentHasSeedMember(a, row.value))
+                return error.InvalidTimelineVote;
+            return;
+        };
         if (bytes.len > max_bytes) return error.InvalidTimelineVote;
         const Packet = local.storage_db_execution_resources.PreparedEnrichments;
         const parsed = try std.json.parseFromSlice(Packet, a, bytes, .{ .duplicate_field_behavior = .@"error" });
         defer parsed.deinit();
         const packet = parsed.value;
         if (!packet.supportedVersion() or (packet.mode == .direct) != (prepared.commit_requires == .direct_enrichments) or
-            packet.graph_writes.len != 0 or packet.graph_deletes.len != 0 or
+            (prepared.guarded == null and (packet.graph_writes.len != 0 or packet.graph_deletes.len != 0)) or
             (packet.mode == .seeds and packet.producers.len != 0)) return error.InvalidTimelineVote;
 
         // The private packet cannot introduce a second primary key space
@@ -547,14 +566,22 @@ pub const Participant = struct {
         const writes = try a.alloc(local.storage_db_selected_root.db.types.BatchWrite, rows.len);
         defer a.free(writes);
         for (writes, rows) |*dest, row| dest.* = .{ .key = row.key, .value = row.value };
-        const original = Request{
+        var original = Request{
             .document_version_scheme = prepared.document_version_scheme,
             .writes = writes,
             .deletes = deletes,
             .transforms = prepared.transforms,
             .predicates = prepared.predicates,
         };
+        if (prepared.guarded) |guarded| guarded.restore(&original);
         if (!std.meta.eql(try Packet.requestDigest(a, original), packet.request_digest)) return error.InvalidTimelineVote;
+        if (prepared.guarded != null) {
+            // Restoring a packet substitutes its edge arrays. Check those
+            // bytes against the same digest before storage sees them.
+            original.graph_writes = packet.graph_writes;
+            original.graph_deletes = packet.graph_deletes;
+            if (!std.meta.eql(try Packet.requestDigest(a, original), packet.request_digest)) return error.InvalidTimelineVote;
+        }
         if (packet.mode == .seeds) {
             try local.storage_db_artifact_seeds.validateSeedOnlyDocuments(a, original, packet.seed_only_documents);
         } else if (packet.seed_only_documents.len != 0) return error.InvalidTimelineVote;
@@ -563,7 +590,11 @@ pub const Participant = struct {
     // Existing PREPARE bytes are durable and their canonical digest must
     // still match. Omit the new extension entirely for literal participants.
     fn encodeBodyAlloc(self: Participant, a: std.mem.Allocator) ![]u8 {
-        const options: std.json.Stringify.Options = .{ .emit_null_optional_fields = self.operation != .prepare };
+        // A missing range-counter generation is an explicit absence proof.
+        const options: std.json.Stringify.Options = .{ .emit_null_optional_fields = switch (self.operation) {
+            .prepare => |vote| if (vote.prepared_v1) |input| input.guarded != null else false,
+            else => true,
+        } };
         if (self.lineages == null) return std.json.Stringify.valueAlloc(a, .{
             .id = self.id,
             .groups = self.groups,
@@ -1986,7 +2017,8 @@ fn validatePrepare(target: Target, clock: visibility.RowClock, rows: Request, ob
     try requireLiteralControl(p);
     if (p.topology_epoch != target.fence.topology_epoch) return error.TopologyChanged;
     if (observed.phase != .begun or observed.count == 0 or observed.count > 64 or observed.ordinal >= observed.count or observed.groups[observed.ordinal] != target.fence.route.group_id) return error.InvalidTimelineVote;
-    if (ordinary.prepared_enrichments_json != null or ordinary.predicates.len != 0)
+    if (ordinary.prepared_enrichments_json != null or ordinary.predicates.len != 0 or
+        visibility.PreparedVoteV1.Guarded.required(ordinary))
         return try visibility.PreparedVoteV1.capture(ordinary, .participant);
     try check(.{ .rows = clock }, ordinary);
     return null;
@@ -3147,6 +3179,43 @@ fn checkPreparedSeedVote(a: std.mem.Allocator, target: Target) !void {
     {
         // A second table may be the transaction's only writer. The read
         // set on this participant still owns its ordered predicate vote.
+        var guarded = req;
+        guarded.transforms = &.{};
+        guarded.predicates = &.{};
+        guarded.prepared_enrichments_json = null;
+        guarded.normalized_graph_rows = true;
+        guarded.range_guards = &.{.{ .bucket = 19, .generation = null }};
+        guarded.graph_writes = &.{.{
+            .index_name = "links",
+            .source = "left",
+            .target = "right",
+            .edge_type = "cites",
+            .edge_id = "explicit",
+            .owner_document = "left",
+        }};
+        const guarded_encoded = try encodePrepare(a, target, probe, clock, guarded, observed);
+        defer a.free(guarded_encoded.bytes);
+        var guarded_decoded = try decode(a, target, guarded_encoded.bytes);
+        defer guarded_decoded.deinit(a);
+        const guarded_prepared = try Participant.parse(a, target.fence, (try Stamp.decode(&guarded_decoded.stamp, target.fence)).participant, guarded_decoded.participant_body.?);
+        defer guarded_prepared.deinit();
+        var guarded_intent: local.storage_db_types.TransactionIntentRequest = .{};
+        try guarded_prepared.value.operation.prepare.prepared_v1.?.restore(&guarded_intent);
+        try std.testing.expectEqualDeep(guarded.graph_writes, guarded_intent.graph_writes);
+        try std.testing.expectEqualDeep(guarded.range_guards, guarded_intent.range_guards);
+        try std.testing.expect(guarded_intent.normalized_graph_rows);
+        var invalid = guarded;
+        invalid.range_guards = &.{.{ .bucket = 65535, .generation = 2 }};
+        try std.testing.expectError(error.InvalidRangeTrackingProof, encodePrepare(a, target, probe, clock, invalid, observed));
+        invalid = guarded;
+        invalid.graph_writes = &.{};
+        try std.testing.expect(!guarded_encoded.input.?.sameInput((try validatePrepare(target, clock, invalid, observed)).?));
+        invalid.source_producer = .legacy_cdc;
+        try std.testing.expectError(error.InvalidSourceAdmission, encodePrepare(a, target, probe, clock, invalid, observed));
+        const guarded_standalone = try literalEnvelope(guarded);
+        try std.testing.expectError(error.UnsupportedTimelineEffect, visibility.MetadataReceipt.requireRowEffect(&guarded_standalone));
+    }
+    {
         var guard = req;
         guard.transforms = &.{};
         guard.prepared_enrichments_json = null;
@@ -3868,6 +3937,20 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
         notice.group_source.?.namespace[23] ^= 1;
         notice.group_source.?.action = .acknowledge;
         try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, payload, notice));
+    }
+    {
+        var activation: Request = .{ .sync_level = .write, .activate_range_tracking = true };
+        const command = try encode(a, target, payload, activation);
+        defer a.free(command);
+        var recovered = try decode(a, target, command);
+        defer recovered.deinit(a);
+        try std.testing.expect(recovered.rows.?.req.activate_range_tracking);
+        try std.testing.expectEqual(@as(u64, 0), recovered.rows.?.req.timestamp_ns);
+        activation.writes = req.writes;
+        try std.testing.expectError(error.InvalidBatchRequest, encode(a, target, payload, activation));
+        activation.writes = &.{};
+        activation.timestamp_ns = 10;
+        try std.testing.expectError(error.UnsupportedTimelineEffect, encode(a, target, payload, activation));
     }
     {
         const ns = fence.route.identity_namespace;

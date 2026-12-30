@@ -3006,10 +3006,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         try commands.validateBackup(rows, &read.fence);
                 } else if (rows.transaction != null) {
                     try self.validateTransaction(rows, read.fence, if (action.mutation.decision) |plan| plan.* == .purge else false);
-                } else if (rows.resolver_review != null) {
+                } else if (rows.resolver_review != null or rows.activate_range_tracking) {
                     if (self.binding.native_first or identity != null or write.decision != null or read.participant != null or
                         read.work != null or read.control != null or rows.sync_level != .write) return error.UnsupportedTableCommand;
-                    try types.validateResolverReviewCommand(rows);
+                    if (rows.activate_range_tracking)
+                        try local.storage_range_protection.validateRequest(rows)
+                    else
+                        try types.validateResolverReviewCommand(rows);
                 } else try requireRows(rows);
                 const reqs = try runtime.DataServer.sharedBatchRequirements(alloc, rows);
                 if (reqs.version > active) return error.UnsupportedRaftBatchProtocolVersion;
@@ -3198,7 +3201,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     defer alloc.free(key);
                     try checkKey(&routing, read.fence, key);
                 }
-                const ordered_control = read.control != null or predecessor != null or rows.group_source != null or rows.graph_endpoint_cleanup or rows.resolver_review != null;
+                const ordered_control = read.control != null or predecessor != null or rows.group_source != null or rows.graph_endpoint_cleanup or rows.activate_range_tracking or rows.resolver_review != null;
                 // Replays and reservations check the original keys without
                 // authorizing a new row mutation against today's DAG.
                 const record = try self.checkRouting(read.table, read.fence, &routing, rows, predecessor, ordered_control or purpose != .proposal);
