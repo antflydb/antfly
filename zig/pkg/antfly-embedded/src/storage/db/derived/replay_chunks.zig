@@ -52,14 +52,17 @@ pub const RetirementStats = struct {
     no_op: bool = true,
 };
 
-/// A retirement target can never outrun the slowest registered consumer: a
-/// caller must request retirement only through its own watermark, and the
-/// owner must further clamp that to whatever every consumer has actually
-/// applied. Keeping the clamp as one pure function makes "retired sequence
-/// stays <= min consumer progress" (design doc S6 test 6) checkable in
-/// isolation from storage.
-pub fn clampRetireTarget(requested_up_to: u64, min_consumer_progress: u64) u64 {
-    return @min(requested_up_to, min_consumer_progress);
+/// Requests use the physical store's deletion boundary. Both kinds of
+/// consumer report the first sequence they still need, or maxInt for no pin.
+pub const End = enum { inclusive, exclusive };
+
+pub fn clampRetireTarget(requested: u64, first_required: u64, comptime end: End) u64 {
+    if (first_required == std.math.maxInt(u64)) return requested;
+    const safe = switch (end) {
+        .inclusive => first_required -| 1,
+        .exclusive => first_required,
+    };
+    return @min(requested, safe);
 }
 
 /// Monotonic watermark raised by foreground/ack callers and drained by the
@@ -77,7 +80,7 @@ pub const RetirementQueue = struct {
         _ = self.cursor_rewinds.fetchAdd(1, .release);
     }
 
-    pub fn captureTarget(self: *const RetirementQueue, alloc: std.mem.Allocator, store: anytype) !?u64 {
+    pub fn captureTarget(self: *const RetirementQueue, alloc: std.mem.Allocator, store: anytype, comptime end: End) !?u64 {
         const before = self.cursor_rewinds.load(.acquire);
         const limit = self.requested();
         var ceiling = try @import("apply_state.zig").minAppliedSequenceAcrossAllConsumers(alloc, store);
@@ -87,7 +90,7 @@ pub const RetirementQueue = struct {
         // Never pair a successor's cursor with the predecessor's released
         // pin. A later rollback is covered by this sample's cursor or pin.
         if (self.cursor_rewinds.load(.acquire) != before) return null;
-        return clampRetireTarget(limit, ceiling);
+        return clampRetireTarget(limit, ceiling, end);
     }
 
     pub fn request(self: *RetirementQueue, min_progress: u64) void {
@@ -118,7 +121,12 @@ test "RetirementQueue.request only advances and never regresses" {
 }
 
 test "clampRetireTarget never exceeds the slowest consumer" {
-    try std.testing.expectEqual(@as(u64, 4), clampRetireTarget(10, 4));
-    try std.testing.expectEqual(@as(u64, 4), clampRetireTarget(4, 10));
-    try std.testing.expectEqual(@as(u64, 0), clampRetireTarget(10, 0));
+    try std.testing.expectEqual(3, clampRetireTarget(10, 4, .inclusive));
+    try std.testing.expectEqual(4, clampRetireTarget(10, 4, .exclusive));
+    try std.testing.expectEqual(0, clampRetireTarget(10, 1, .inclusive));
+    inline for (.{ End.inclusive, End.exclusive }) |end| {
+        try std.testing.expectEqual(4, clampRetireTarget(4, 10, end));
+        try std.testing.expectEqual(0, clampRetireTarget(10, 0, end));
+        try std.testing.expectEqual(10, clampRetireTarget(10, std.math.maxInt(u64), end));
+    }
 }
