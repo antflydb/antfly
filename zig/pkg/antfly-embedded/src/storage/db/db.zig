@@ -104501,8 +104501,18 @@ test "statement repair restore drains generated records before repairing missing
         });
         // The artifacts and count survive a restore without the native graph.
         // A manifest write and a retirement both reach the producer callback.
-        try resetDenseIndexForArtifactRebuildForTest(&db, "dense_idx");
-        try std.testing.expectEqual(@as(u64, 0), db.core.index_manager.denseIndex("dense_idx").?.index.stats().active_count);
+        {
+            const manager = &db.core.index_manager;
+            var guard = try manager.lockManagedIndexApply(.{ .name = "dense_idx", .kind = .dense_vector });
+            defer guard.unlock();
+            const entry = manager.denseIndex("dense_idx") orelse return error.IndexNotFound;
+            try std.testing.expectEqual(@as(u64, 2), entry.index.stats().active_count);
+            for ([_][]const u8{ "with-url", "without-url" }) |key| {
+                const vector_id = try manager.lookupDenseVectorId(db.core.store, "dense_idx", key) orelse return error.MissingDenseVectorMapping;
+                try entry.index.deleteVectorForTest(vector_id);
+            }
+            try std.testing.expectEqual(@as(u64, 0), entry.index.stats().active_count);
+        }
         try DB.markRestorePrimaryRestoredForPathWithArtifact(a, tmp.path(), "snapshot", "file:///backup", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", "snapshots/test", 7);
         try db.updateRestoreRuntimeRepairPhaseWithIo(a, io, "replay_enrichments", false);
         try std.testing.expect(try db.repairRestoreRuntimeStateStepIfNeededWithIo(a, io));
@@ -104531,7 +104541,8 @@ test "statement repair restore drains generated records before repairing missing
     }
     var reopened = try DB.open(a, tmp.path(), options);
     defer reopened.close();
-    try std.testing.expectEqual(@as(u64, 2), reopened.core.index_manager.denseIndex("dense_idx").?.index.stats().active_count);
+    const restored = reopened.core.index_manager.denseIndex("dense_idx") orelse return error.IndexNotFound;
+    try std.testing.expectEqual(@as(u64, 2), restored.index.stats().active_count);
     var artifact = (try reopened.getDocumentArtifactManifest(a, "with-url", "units")) orelse return error.TestUnexpectedResult;
     defer artifact.deinit(a);
     try std.testing.expect((try reopened.getDocumentArtifactManifest(a, "without-url", "units")) == null);
