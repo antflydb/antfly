@@ -6026,6 +6026,29 @@ fn consumerTests() type {
             try std.testing.expect(superseded.items[0].stats.indexes[0].load_error == null);
         }
 
+        test "a coalesced transition keeps failure for the same target and clears it on replan" {
+            var cache = TableRuntimeSnapshotCache.init(std.testing.allocator);
+            defer cache.deinit();
+            const transition = cache.fenceTargetedIndexPublications("docs", "thumbnail").?;
+            const exact: TableRuntimeSnapshotCache.TargetedIndexExpectation = .{ .exact = .{
+                .index_name = "thumbnail",
+                .kind = .dense_vector,
+                .incarnation = 12,
+                .config_hash = 44,
+            } };
+            try std.testing.expect(cache.bindTargetedIndexExpectation("docs", "thumbnail", transition, exact));
+            try std.testing.expect(cache.bindTargetedIndexExpectedGroups("docs", "thumbnail", transition, &.{7}));
+            try std.testing.expectEqual(TableRuntimeSnapshotCache.RecordTerminalFailureResult.recorded, cache.recordTargetedIndexTerminalFailure("docs", "thumbnail", transition, exact, 7, .publication_failed));
+            try std.testing.expect(cache.bindTargetedIndexExpectation("docs", "thumbnail", transition, exact));
+            const authority = cache.tables.get("docs").?.index_authorities.getPtr("thumbnail").?;
+            try std.testing.expect(authority.terminal_failures.contains(7));
+
+            try std.testing.expect(cache.bindTargetedIndexExpectation("docs", "thumbnail", transition, .absent));
+            try std.testing.expect(cache.acknowledgeTargetedIndexGroup("docs", "thumbnail", transition, .absent, 7, false));
+            try std.testing.expect(!authority.terminal_failures.contains(7));
+            try std.testing.expect(!cache.acknowledgeTargetedIndexGroup("docs", "thumbnail", transition, exact, 7, true));
+        }
+
         test "terminal failure result distinguishes supersession and reserved storage" {
             {
                 var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
@@ -8228,6 +8251,65 @@ fn consumerTests() type {
             }
         }
 
+        test "a remote owner observation before local handoff survives incremental and bulk publication" {
+            const alloc = std.testing.allocator;
+            for ([_]bool{ false, true }) |bulk| {
+                var cache = TableRuntimeSnapshotCache.init(alloc);
+                defer cache.deinit();
+                var indexes = [_]db_mod.types.DBIndexStats{.{
+                    .name = @constCast("semantic"),
+                    .kind = .dense_vector,
+                    .coverage_generation = 42,
+                    .coverage_config_hash = 84,
+                    .coverage_identity_ready = true,
+                    .coverage_summary_ready = true,
+                    .serving_snapshot_ready = true,
+                }};
+                const owner = LocalTableRuntimeStatus{
+                    .group_id = 8,
+                    .metadata = .{ .source = .live_writer_publish, .freshness = .fresh },
+                    .stats = .{ .index_count = 1, .indexes = &indexes },
+                };
+                var local = owner;
+                local.group_id = 7;
+                var cached = owner;
+                cached.group_id = 9;
+                cached.metadata.source = .cached_snapshot;
+                try std.testing.expectEqual(TableRuntimeSnapshotCache.PublishResult.published, try publishGroupForTest(&cache, "docs", local));
+                const transition = cache.fenceTargetedIndexPublications("docs", "semantic").?;
+                const exact: TableRuntimeSnapshotCache.TargetedIndexExpectation = .{ .exact = .{
+                    .index_name = "semantic",
+                    .kind = .dense_vector,
+                    .incarnation = 42,
+                    .config_hash = 84,
+                } };
+                try std.testing.expect(cache.bindTargetedIndexExpectation("docs", "semantic", transition, exact));
+                try std.testing.expect(cache.bindTargetedIndexExpectedGroups("docs", "semantic", transition, &.{7}));
+                if (bulk) {
+                    var raw = [_]LocalTableRuntimeStatus{ owner, cached, local };
+                    const statuses = try (LocalTableRuntimeStatuses{ .items = &raw }).clone(alloc);
+                    var snapshots = [_]TableRuntimeSnapshot{.{ .table_name = try alloc.dupe(u8, "docs"), .statuses = statuses }};
+                    try publishRefreshForTest(&cache, &snapshots);
+                } else {
+                    try std.testing.expectEqual(TableRuntimeSnapshotCache.PublishResult.published, try publishGroupForTest(&cache, "docs", owner));
+                    try std.testing.expectEqual(TableRuntimeSnapshotCache.PublishResult.published, try publishGroupForTest(&cache, "docs", cached));
+                    try std.testing.expect(!cache.targetedIndexAuthorityHandedOff("docs", "semantic", transition));
+                    try std.testing.expectEqual(TableRuntimeSnapshotCache.PublishResult.published, try publishGroupForTest(&cache, "docs", local));
+                }
+                try std.testing.expect(cache.targetedIndexAuthorityHandedOff("docs", "semantic", transition));
+                try std.testing.expect(!cache.targetedIndexGroupAcknowledged("docs", "semantic", exact, 8));
+                try std.testing.expect(!cache.targetedIndexGroupAcknowledged("docs", "semantic", exact, 9));
+                var snapshot = (try cache.snapshot(alloc, "docs")).?;
+                defer snapshot.deinit(alloc);
+                try std.testing.expectEqual(3, snapshot.items.len);
+                for (snapshot.items) |status| {
+                    const effective = findIndexStatusByName(status.stats.indexes, "semantic").?;
+                    try std.testing.expectEqual(status.group_id == 9, effective.runtime_observation_stale);
+                    try std.testing.expectEqual(status.group_id != 9, effective.runtime_observation_serviceable);
+                }
+            }
+        }
+
         test "resident serving acknowledgement hands off a separate coordinator cache" {
             const alloc = std.testing.allocator;
             var coordinator = TableRuntimeSnapshotCache.init(alloc);
@@ -8309,6 +8391,20 @@ fn consumerTests() type {
             const semantic = findIndexStatusByName(observed.stats.indexes, "semantic").?;
             try std.testing.expect(!semantic.runtime_observation_stale);
             try std.testing.expect(semantic.runtime_observation_serviceable);
+
+            // Same catalog identity, different resident owner. Its ACK proves
+            // the identity but expressly carries no serving proof. Do not
+            // reconstruct one from the previous coordinator observation.
+            const next = coordinator.fenceTargetedIndexPublications("docs", "semantic").?;
+            try std.testing.expect(coordinator.bindTargetedIndexExpectation("docs", "semantic", next, expected));
+            try std.testing.expect(coordinator.bindTargetedIndexExpectedGroups("docs", "semantic", next, &expected_groups));
+            try std.testing.expect(coordinator.acknowledgeTargetedIndexGroup("docs", "semantic", next, expected, 7001, false));
+            try std.testing.expect(!coordinator.targetedIndexGroupServiceability("docs", "semantic", expected, 7001).?);
+            var current = (try coordinator.snapshotGroupStatus(alloc, "docs", 7001)).?;
+            defer current.deinit(alloc);
+            const replacement = findIndexStatusByName(current.stats.indexes, "semantic").?;
+            try std.testing.expect(!replacement.runtime_observation_stale);
+            try std.testing.expect(!replacement.runtime_observation_serviceable);
         }
 
         test "targeted publication rejects a completed stale incarnation until structural acknowledgement" {
