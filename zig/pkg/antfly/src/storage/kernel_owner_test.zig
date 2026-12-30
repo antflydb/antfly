@@ -4486,6 +4486,165 @@ test "opaque data raft committed entry point reads retain exact term bytes and b
     try std.testing.expectEqual(before, (try store.latestBatch(81)).?);
 }
 
+// Exercise the same archive-backed reader and RPC lifetime authority on
+// both sides of a same-backend replacement. The generation pointer is
+// borrowed from the donor and must never be inspected after owner close.
+const RetainedDonorReads = struct {
+    const t = std.testing;
+    const local = @import("antfly_local_sources");
+    const native = @import("relational_read_provider.zig");
+    const authority = @import("retained_read_registry.zig");
+    const lifecycle = local.storage_db_generation_lifecycle;
+    const scope: authority.Scope = .{ .principal = @splat(1), .authorization_revision = 1, .table_id = 81, .group_id = 8181, .topology_revision = 3, .schema_version = 0 };
+
+    const Cursor = struct {
+        view: native.View = undefined,
+        token: authority.Token = undefined,
+        cancelled: std.atomic.Value(bool) = .init(false),
+
+        fn open(self: *Cursor, registry: *authority.Registry, provider: native.Provider, connection: u128) !void {
+            self.view = try provider.open(t.allocator, "docs", "", "", .{
+                .relational_query = .{ .fields = &.{"_id"} },
+                .sql_document_preimage = true,
+                .cancellation = .fromAtomic(&self.cancelled),
+                .limit = 1,
+            });
+            errdefer self.view.deinit();
+            self.token = try registry.insert(scope, connection, 1, 100, .{ .ptr = self, .kind = .cursor, .close = close, .cancellation = &self.cancelled });
+        }
+
+        fn close(raw: *anyopaque) void {
+            const self: *Cursor = @ptrCast(@alignCast(raw));
+            self.view.deinit();
+        }
+
+        fn expectBody(self: *Cursor, registry: *authority.Registry, body: []const u8) !void {
+            var borrow = try registry.borrow(self.token, scope, .cursor, 2);
+            defer borrow.deinit();
+            var page = try self.view.next(t.allocator, 1);
+            defer page.deinit();
+            try borrow.validate(3);
+            try t.expectEqual(1, page.rows.len);
+            try t.expectEqualStrings("a", page.rows[0].id);
+            const doc = page.rows[0].document orelse return error.TestExpectedDocument;
+            try t.expectEqualStrings(body, doc.object.get("body").?.string);
+        }
+    };
+
+    generation: local.storage_statement_read_fence.KeyGeneration,
+    registry: authority.Registry,
+    active: Cursor = .{},
+    revoked: Cursor = .{},
+    disconnected: Cursor = .{},
+
+    fn open(self: *RetainedDonorReads, donor: *client.Owner) !void {
+        var write = try applyCommittedOwnerEntry(donor, "docs", "{\"inserts\":{\"a\":{\"body\":\"original-voter-view\"}},\"_timestamp_ns\":\"1233\",\"sync_level\":\"write\"}", 2, 4);
+        write.deinit();
+        const provider = try native.acquire(donor.handle);
+        // A worker can briefly own capture admission after the seed write.
+        // Retry only a busy probe, never the write or an error from the owner.
+        const clock = @import("antfly_platform").time;
+        const deadline = clock.monotonicNs() +| 2 * std.time.ns_per_s;
+        const generation = capture: {
+            while (clock.monotonicNs() < deadline) {
+                if (try provider.tryFence(t.allocator, "docs", .{})) |fence| {
+                    defer fence.deinit();
+                    break :capture fence.key_generation orelse return error.TestExpectedProtectedGeneration;
+                }
+                try t.io.sleep(.fromMilliseconds(1), .awake);
+            }
+            return error.TestExpectedFence;
+        };
+        self.* = .{ .generation = generation, .registry = try authority.Registry.init(t.allocator, t.io, 17, 3, 3, 100) };
+        errdefer self.registry.deinit();
+        try self.active.open(&self.registry, provider, 1);
+        try self.revoked.open(&self.registry, provider, 2);
+        try self.disconnected.open(&self.registry, provider, 3);
+        try t.expectEqual(3, generation.readers.load(.acquire));
+    }
+
+    fn expectHeld(self: *RetainedDonorReads, path: []const u8, count: usize) !void {
+        try t.expectEqual(count, self.generation.readers.load(.acquire));
+        try t.expectError(error.GenerationTransitionActive, lifecycle.beginProcessExclusiveWithIo(path, t.io));
+    }
+
+    fn drain(self: *RetainedDonorReads, backend: @import("replica_protection.zig").Backend, root: []const u8, path: []const u8, retained_key: []const u8) !void {
+        // Bind the old key dependency to the actual pinned physical store.
+        const identity = try local.storage_db_root_identity.load(t.allocator, t.io, root);
+        var owner: [80]u8 = undefined;
+        const mount = try local.common_directory_key_mount.Mount.init(t.allocator, .{
+            .owner = try backend.tableRoot(&owner, identity.incarnation),
+            .keyring_path = retained_key,
+            .index_format = local.common_directory_key.IndexFormat.current,
+        });
+        defer mount.deinit();
+        const envelope = local.common_directory_key;
+        const file = try std.fs.path.join(t.allocator, &.{ path, "directory.key" });
+        defer t.allocator.free(file);
+        const encoded = try std.Io.Dir.cwd().readFileAlloc(t.io, file, t.allocator, .limited(envelope.max_envelope_bytes));
+        defer t.allocator.free(encoded);
+        var primary_owner: [64]u8 = undefined;
+        var dependency: @FieldType(envelope.Inventory, "dependency") = undefined;
+        var material = try envelope.unlock(mount.table(8181, &primary_owner), encoded, &dependency);
+        defer material.deinit();
+        try t.expectEqualStrings("donor", dependency.key_id);
+        try t.expectEqualSlices(u8, &self.generation.store_id, &material.store_id);
+
+        var changed = scope;
+        changed.authorization_revision += 1;
+        try t.expectError(error.RetainedReadScopeChanged, self.registry.borrow(self.revoked.token, changed, .cursor, 2));
+        {
+            // Revocation between materialization and delivery must fence
+            // this page even before the outstanding borrow is released.
+            var pending = try self.registry.borrow(self.revoked.token, scope, .cursor, 2);
+            defer pending.deinit();
+            var page = try self.revoked.view.next(t.allocator, 1);
+            defer page.deinit();
+            try t.expectEqual(1, page.rows.len);
+            try self.registry.close(self.revoked.token, scope);
+            try t.expectError(error.RetainedReadExpired, pending.validate(3));
+            try self.expectHeld(path, 3);
+        }
+        {
+            var running = try self.registry.borrow(self.disconnected.token, scope, .cursor, 2);
+            defer running.deinit();
+            self.registry.disconnectScoped(scope, 3);
+            try t.expectError(error.Canceled, self.disconnected.view.next(t.allocator, 1));
+            try t.expectError(error.RetainedReadExpired, running.validate(3));
+            try self.expectHeld(path, 2);
+        }
+        try self.active.expectBody(&self.registry, "original-voter-view");
+        try self.expectHeld(path, 1);
+        try self.registry.close(self.active.token, scope);
+        try self.registry.close(self.active.token, scope);
+        try t.expectEqual(0, self.generation.readers.load(.acquire));
+    }
+
+    fn reclaim(root: []const u8, path: []const u8) !void {
+        {
+            var exclusive = try lifecycle.beginProcessExclusiveWithIo(path, t.io);
+            defer exclusive.deinit();
+            try exclusive.validate(path);
+            try std.Io.Dir.cwd().deleteTree(t.io, path);
+        }
+        // The disposable donor also owns the projection and retained
+        // transfer workspaces. Remove those before dropping its test key.
+        try std.Io.Dir.cwd().deleteTree(t.io, root);
+        try t.expectError(error.FileNotFound, std.Io.Dir.cwd().access(t.io, root, .{}));
+    }
+
+    fn verifyReplacement(owner: *client.Owner, old: authority.Token, body: []const u8) !void {
+        var cursor: Cursor = .{};
+        var registry = try authority.Registry.init(t.allocator, t.io, 18, 1, 1, 100);
+        defer registry.deinit();
+        try cursor.open(&registry, try native.acquire(owner.handle), 1);
+        try t.expectEqual(old.slot, cursor.token.slot);
+        try t.expectEqual(old.sequence, cursor.token.sequence);
+        try t.expectError(error.RetainedReadNotFound, registry.borrow(old, scope, .cursor, 2));
+        try cursor.expectBody(&registry, body);
+    }
+};
+
 test "opaque protected Raft snapshot authenticates the cut and rekeys the cold recipient" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -4523,16 +4682,20 @@ test "opaque protected Raft snapshot authenticates the cut and rekeys the cold r
     const marker = "protected-raft-snapshot-row";
     const wire = @import("../replication/return_image.zig").Transfer;
     var released = false;
+    var donor_context: client.Context = .{};
+    try donor_context.ensure();
+    defer donor_context.deinit();
+    try client.Context.configureRaftTableDirectoryKeys(donor_context.handle, source_root, donor_key);
+    var options = table;
+    options.context = donor_context.handle;
+    options.path = .fromSlice(source_path);
+    var donor = try client.Owner.open(options);
+    var donor_open = true;
+    defer if (donor_open) donor.deinit();
+    var reads: RetainedDonorReads = undefined;
+    try reads.open(&donor);
+    defer reads.registry.deinit();
     const bytes = cut: {
-        var donor_context: client.Context = .{};
-        try donor_context.ensure();
-        defer donor_context.deinit();
-        try client.Context.configureRaftTableDirectoryKeys(donor_context.handle, source_root, donor_key);
-        var options = table;
-        options.context = donor_context.handle;
-        options.path = .fromSlice(source_path);
-        var donor = try client.Owner.open(options);
-        defer donor.deinit();
         var write = try applyCommittedOwnerEntry(&donor, "docs", "{\"inserts\":{\"a\":{\"body\":\"" ++ marker ++ "\"}},\"_timestamp_ns\":\"1234\",\"sync_level\":\"write\"}", 2, 5);
         write.deinit();
         var source = try data_apply_client.RaftApplyStore.initNodeWithSnapshot(a, .{ .root_dir = source_root, .context = donor_context.handle }, donor_key, transfer);
@@ -4573,7 +4736,10 @@ test "opaque protected Raft snapshot authenticates the cut and rekeys the cold r
     const image = try wire.decode(bytes);
     try std.testing.expect(released);
     try std.testing.expect(std.mem.indexOf(u8, bytes, marker) == null);
-    try tmp.dir.deleteFile(io, "donor.json");
+    // Keep a recovery copy for the old generation, but make the
+    // original provider unavailable throughout verification and install.
+    try std.Io.Dir.rename(tmp.dir, "donor.json", tmp.dir, "retained-donor.json", io);
+    try reads.expectHeld(source_path, 3);
 
     {
         var target_context: client.Context = .{};
@@ -4632,6 +4798,15 @@ test "opaque protected Raft snapshot authenticates the cut and rekeys the cold r
         try std.testing.expect((try target.latestBatch(8181)) == null);
         try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, target_path, .{}));
         bytes[body_offset] ^= 1;
+        {
+            var abandoned = try client.Snapshot.prepare(request);
+            defer abandoned.deinit();
+        }
+        // A verified prepare has sealed its projection. Its primary remains
+        // private until promotion, so re-preparing the same cut must work.
+        try std.testing.expectEqual(@as(u64, 7), (try target.latestBatch(8181)).?.commit_index);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, target_path, .{}));
+        try reads.expectHeld(source_path, 3);
         var snapshot = try client.Snapshot.prepare(request);
         defer snapshot.deinit();
         try snapshot.promote();
@@ -4639,6 +4814,12 @@ test "opaque protected Raft snapshot authenticates the cut and rekeys the cold r
         try snapshot.commit();
         try std.testing.expectEqual(@as(u64, 7), (try target.latestBatch(8181)).?.commit_index);
     }
+
+    try reads.drain(.raft, source_root, source_path, try tmp.dir.realPathFileAlloc(io, "retained-donor.json", scratch));
+    donor.deinit();
+    donor_open = false;
+    try RetainedDonorReads.reclaim(source_root, source_path);
+    try tmp.dir.deleteFile(io, "retained-donor.json");
 
     // A fresh owner must recover with only the recipient's local wrapping key.
     try tmp.dir.deleteFile(io, "wire.json");
@@ -4653,12 +4834,21 @@ test "opaque protected Raft snapshot authenticates the cut and rekeys the cold r
     recipient.path = .fromSlice(target_path);
     var owner = try client.Owner.open(recipient);
     defer owner.deinit();
+    try RetainedDonorReads.verifyReplacement(&owner, reads.active.token, marker);
     var found = try owner.lookupJson("docs", "{\"key\":\"a\"}");
     defer found.deinit();
     try std.testing.expect(std.mem.indexOf(u8, found.bytes(), marker) != null);
 }
 
 test "opaque protected QuePaxa enrollment verifies the cut and publishes independent directory keys" {
+    try checkQuePaxaEnrollment(false);
+}
+
+test "opaque protected QuePaxa encrypted readers survive interrupted learner enrollment" {
+    try checkQuePaxaEnrollment(true);
+}
+
+fn checkQuePaxaEnrollment(encrypted: bool) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -4667,8 +4857,9 @@ test "opaque protected QuePaxa enrollment verifies the cut and publishes indepen
     defer arena.deinit();
     const scratch = arena.allocator();
     const root = try tmp.dir.realPathFileAlloc(io, ".", scratch);
-    const source_path = try std.fs.path.join(scratch, &.{ root, "source" });
-    const source_projection = try std.fs.path.join(scratch, &.{ root, "source-projection" });
+    const source_root = try std.fs.path.join(scratch, &.{ root, "source" });
+    const source_path = if (encrypted) try std.fs.path.join(scratch, &.{ source_root, "group-8181", "table-db" }) else source_root;
+    const source_projection = if (encrypted) source_root else try std.fs.path.join(scratch, &.{ root, "source-projection" });
     const destination = try std.fs.path.join(scratch, &.{ root, "destination" });
     const target_path = try std.fs.path.join(scratch, &.{ destination, "group-8181", "table-db" });
     try tmp.dir.createDirPath(io, "destination/group-8181");
@@ -4684,12 +4875,34 @@ test "opaque protected QuePaxa enrollment verifies the cut and publishes indepen
     var donor_context: client.Context = .{};
     try donor_context.ensure();
     defer donor_context.deinit();
-    const table: abi.OpenRequest = .{ .context = donor_context.handle, .path = .fromSlice(source_path), .table_name = .fromSlice("docs"), .group_id = 8181, .has_identity_namespace = 1, .identity_table_id = 81, .identity_shard_id = 8181, .identity_range_id = 8181 };
+    const donor_key: ?[]const u8 = if (encrypted) key: {
+        try tmp.dir.createDirPath(io, "source/group-8181");
+        try tmp.dir.writeFile(io, .{ .sub_path = "donor.json", .data =
+            \\{"active":"donor","keys":[{"id":"donor","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}
+        });
+        const path = try tmp.dir.realPathFileAlloc(io, "donor.json", scratch);
+        try client.Context.configureTableDirectoryKeys(donor_context.handle, source_root, path);
+        break :key path;
+    } else null;
+    const table: abi.OpenRequest = .{ .replicated_leann = @intFromBool(encrypted), .context = donor_context.handle, .path = .fromSlice(source_path), .table_name = .fromSlice("docs"), .group_id = 8181, .has_identity_namespace = 1, .identity_table_id = 81, .identity_shard_id = 8181, .identity_range_id = 8181 };
     var donor = try client.Owner.open(table);
-    defer donor.deinit();
+    var donor_open = true;
+    defer if (donor_open) donor.deinit();
+    var reads: RetainedDonorReads = undefined;
+    if (encrypted) try reads.open(&donor);
+    defer if (encrypted) reads.registry.deinit();
     var write = try applyCommittedOwnerEntry(&donor, "docs", "{\"inserts\":{\"a\":{\"body\":\"protected fixture\"}},\"_timestamp_ns\":\"1234\",\"sync_level\":\"write\"}", 2, 5);
     write.deinit();
-    try @import("quepaxa_enrollment_fixture.zig").install(scratch, &donor, donor_context.handle, source_projection, transfer, destination, target_path, disk_keyring);
+    try @import("quepaxa_enrollment_fixture.zig").installWithKeyring(scratch, &donor, donor_context.handle, source_projection, transfer, destination, target_path, disk_keyring, donor_key);
+    try tmp.dir.deleteFile(io, "wire.json");
+    if (encrypted) {
+        try std.Io.Dir.rename(tmp.dir, "donor.json", tmp.dir, "retained-donor.json", io);
+        try reads.drain(.quepaxa, source_root, source_path, try tmp.dir.realPathFileAlloc(io, "retained-donor.json", scratch));
+        donor.deinit();
+        donor_open = false;
+        try RetainedDonorReads.reclaim(source_root, source_path);
+        try tmp.dir.deleteFile(io, "retained-donor.json");
+    }
     var target_context: client.Context = .{};
     try target_context.ensure();
     defer target_context.deinit();
@@ -4700,6 +4913,7 @@ test "opaque protected QuePaxa enrollment verifies the cut and publishes indepen
     recipient.replicated_leann = 1;
     var owner = try client.Owner.open(recipient);
     defer owner.deinit();
+    if (encrypted) try RetainedDonorReads.verifyReplacement(&owner, reads.active.token, "protected fixture");
     var found = try owner.lookupJson("docs", "{\"key\":\"a\"}");
     defer found.deinit();
     try std.testing.expect(std.mem.indexOf(u8, found.bytes(), "protected fixture") != null);

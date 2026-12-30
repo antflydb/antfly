@@ -19,19 +19,35 @@ const client = @import("kernel_owner_client.zig");
 const data_apply_client = @import("data_raft_apply_client.zig");
 
 pub fn install(scratch: std.mem.Allocator, donor: *client.Owner, donor_context: ?*anyopaque, source_projection: []const u8, transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring, destination: []const u8, target_path: []const u8, disk_keyring: []const u8) !void {
+    return installWithKeyring(scratch, donor, donor_context, source_projection, transfer, destination, target_path, disk_keyring, null);
+}
+
+pub fn installWithKeyring(scratch: std.mem.Allocator, donor: *client.Owner, donor_context: ?*anyopaque, source_projection: []const u8, transfer: @import("antfly_local_sources").common_config.primary_key_policy.SnapshotKeyring, destination: []const u8, target_path: []const u8, disk_keyring: []const u8, source_keyring: ?[]const u8) !void {
     const a = std.testing.allocator;
     const io = std.testing.io;
-    var source = try data_apply_client.RaftApplyStore.initNodeWithSnapshot(a, .{ .root_dir = source_projection, .context = donor_context }, null, transfer);
+    var source = try data_apply_client.RaftApplyStore.initNodeWithSnapshot(a, .{ .root_dir = source_projection, .context = donor_context }, source_keyring, transfer);
     defer source.deinit();
-    const barrier = try @import("../data/raft_batch.zig").encodeProtocolBarrier(a, "docs", @import("../common/data_raft_protocol.zig").native_managed_snapshot_protocol_version);
+    const protocol = @import("../common/data_raft_protocol.zig");
+    const floor = if (source_keyring != null) protocol.quepaxa_portable_native_snapshot_protocol_version else protocol.native_managed_snapshot_protocol_version;
+    const barrier = try @import("../data/raft_batch.zig").encodeProtocolBarrier(a, "docs", floor);
     defer a.free(barrier);
     const log = try @import("../replication/application.zig").encodeCommittedEntries(a, &.{.{ .term = 2, .index = 7, .entry_type = .normal, .data = barrier }});
     defer a.free(log);
     try source.applyBatch(8181, 7, log);
-    var pinned = (try source.prepareSnapshot(8181, 7)) orelse return error.TestExpectedEqual;
+    var released = false;
+    var pinned = (try source.prepareSnapshotWithHistory(8181, 7, if (source_keyring != null) .quepaxa else .prune)) orelse return error.TestExpectedEqual;
     defer pinned.deinit();
     var capture = try donor.captureNativeRaftSnapshot(8181, 7);
     defer capture.deinit();
+    if (source_keyring != null) {
+        const Release = struct {
+            fn call(raw: ?*anyopaque) callconv(.c) void {
+                const flag: *bool = @ptrCast(@alignCast(raw.?));
+                flag.* = true;
+            }
+        };
+        try capture.bindLease(&released, Release.call);
+    }
     try pinned.attachNative(capture.handle.?);
     capture.handle = null;
     var artifact = try pinned.materializeFile(a);
@@ -68,6 +84,25 @@ pub fn install(scratch: std.mem.Allocator, donor: *client.Owner, donor_context: 
     // The enrollment operation itself selects the QuePaxa recipient even
     // when the caller leaves the ordinary snapshot flag at its default.
     request.snapshot.replicated_leann = 0;
+    if (source_keyring != null) {
+        // Drop the last byte of the authenticated terminator. Even a valid
+        // inner footer must not publish either generation on a short read.
+        request.snapshot.encoded_snapshot = .fromSlice(bytes[0 .. bytes.len - 1]);
+        try std.testing.expectEqual(abi.Status.end_of_stream, abi.antfly_storage_snapshot_prepare_quepaxa_enrollment(&request, &rejected));
+        try std.testing.expect(rejected == null);
+        try std.testing.expect((try target.latestBatch(8181)) == null);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, target_path, .{}));
+        request.snapshot.encoded_snapshot = .fromSlice(bytes);
+
+        // A fully verified prepare publishes its projection separately.
+        // Interrupt before promoting the primary and retry the same cut.
+        {
+            var abandoned = try client.Snapshot.prepareQuePaxaEnrollment(request);
+            defer abandoned.deinit();
+        }
+        try std.testing.expectEqual(@as(u64, 7), (try target.latestBatch(8181)).?.commit_index);
+        try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, target_path, .{}));
+    }
     {
         var snapshot = try client.Snapshot.prepareQuePaxaEnrollment(request);
         defer snapshot.deinit();
