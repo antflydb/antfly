@@ -45609,8 +45609,6 @@ pub const DB = struct {
         defer row_policy_lease.release();
         try self.lockApplySharedForGraphRead();
         defer self.core.unlockApplyShared();
-        try self.requireGraphEndpointCleanupReady();
-        if (!self.core.index_manager.graphRetirementAdmissionOpen()) return error.IntegrityTopologyBusy;
         // Read the recorded producer audience and the canonical edge winner
         // under one apply lease, including batch continuations.
         if (request.artifact_scope) |scope| {
