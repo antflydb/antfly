@@ -153,7 +153,7 @@ with AntflyClient(base_url="https://antfly.example") as client:
         idempotency_key="restore-docs-2026-12-19",
     )
     print(job.job_id, job.manifest_policy_generation, job.native_manifest_sha256)
-    print(client.get_restore_job(job.job_id).phase)
+    print(client.get_restore_progress(job).phase)
 ```
 
 When you supply a destination policy, the SDK checks the returned job's
@@ -161,6 +161,18 @@ backup identity and policy, the idempotency key if supplied, and the
 signed manifest details. Keep the job ID, manifest digest, repository ID,
 policy generation and both signing-key fingerprints for later checks.
 The server verifies the manifest signatures.
+
+Keep the original `job` for every poll. Use `antfly.verify_restore_progress(job, observed)`
+to check a separate replay receipt against it. A worker change is allowed,
+but a different creation time, restore identity or manifest pin raises
+`AntflyResponseError`. Use `get_restore_job(job_id)` for historical lookup.
+
+For an independent staged portable archive, set
+`RestoreRequest.table_manifest_sha256` to the trusted SHA-256 digest of
+the exact table manifest, encoded as 64 lowercase hexadecimal characters.
+Omit `destination_primary_key_policy_id`. This pin excludes cluster
+backup cohorts and native restores. The SDK checks the returned
+`job.table_manifest_sha256` and job identity.
 
 If the response is lost or `AntflyResponseError` reports uncertain admission,
 reconcile the original request using its original idempotency key. Never

@@ -35,6 +35,19 @@ the local signed restore drill. It uses a dedicated native HTTP client with
 redirects and retries disabled. Applications supplying their own reqwest
 client should use the same settings.
 
+Keep the original accepted job and poll with `client.get_restore_progress(&job).await`.
+Use `antfly_sdk::verify_restore_progress(&job, &observed)` to check a separate
+replay receipt. Both allow a worker change and reject changes to the
+creation time, restore identity or manifest pins. Use `get_restore_job` for
+historical lookup by ID.
+
+For an independent staged portable archive, set `RestoreRequest.table_manifest_sha256`
+to the trusted SHA-256 digest of the exact table manifest, encoded as
+64 lowercase hexadecimal characters. Leave `destination_primary_key_policy_id`
+unset. This pin excludes cluster backup cohorts and native restores. Both
+table restore methods check the returned `job.table_manifest_sha256` and
+job identity.
+
 ## Usage
 
 Search currently needs raw HTTP: the generated `QueryRequest` has `Default`,

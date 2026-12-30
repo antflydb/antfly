@@ -34,6 +34,7 @@ package sdk
 import (
 	"context"
 	stdjson "encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -231,6 +232,7 @@ func TestNativeRestoreAdmission(t *testing.T) {
 		"job_id": {nil, ""}, "scope": {"cluster"}, "backup_id": {"other"},
 		"table_name": {nil, ""}, "idempotency_key": {nil, "other"},
 		"destination_primary_key_policy_id": {nil, strings.Repeat("e", 32)},
+		"table_manifest_sha256":             {strings.Repeat("a", 64)},
 		"manifest_policy_generation":        {nil, 0, -1, true, stdjson.Number("18446744073709551616")},
 		"manifest_repository_id":            {nil, strings.Repeat("0", 64), strings.Repeat("A", 64)},
 		"native_manifest_sha256":            {nil, emptyDigest, strings.Repeat("0", 64)},
@@ -260,6 +262,189 @@ func TestNativeRestoreAdmission(t *testing.T) {
 	status = http.StatusOK
 	if got, err := restore(t, job, policy); got != nil || err == nil || !strings.Contains(err.Error(), "uncertain") {
 		t.Fatalf("unexpected native restore admission status: %v", err)
+	}
+}
+
+func TestPortableTableRestoreAdmission(t *testing.T) {
+	pin := strings.Repeat("0123456789abcdef", 4)
+	options := TableRestoreOptions{
+		BackupID: "daily", Location: "file:///backups", Connection: "archive",
+		IdempotencyKey: "original", TableManifestSHA256: pin,
+	}
+	admitted := map[string]any{
+		"job_id": "42", "scope": "table", "table_name": "public.docs", "backup_id": options.BackupID,
+		"phase": "queued", "created_at_ms": 1,
+		"idempotency_key": options.IdempotencyKey, "table_manifest_sha256": pin,
+	}
+	reply := admitted
+	calls := 0
+	transport := admissionRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		defer r.Body.Close()
+		calls++
+		if r.Method != http.MethodPost || r.Header.Get("Idempotency-Key") != options.IdempotencyKey || r.GetBody != nil {
+			t.Errorf("expected one non-replayable restore POST with its original key")
+		}
+		var body map[string]any
+		if err := stdjson.NewDecoder(r.Body).Decode(&body); err != nil {
+			return nil, err
+		}
+		if _, native := body["destination_primary_key_policy_id"]; native || body["table_manifest_sha256"] != pin {
+			t.Errorf("unexpected portable restore request: %v", body)
+		}
+		w := httptest.NewRecorder()
+		w.WriteHeader(http.StatusAccepted)
+		if err := stdjson.NewEncoder(w).Encode(reply); err != nil {
+			return nil, err
+		}
+		return w.Result(), nil
+	})
+	client, err := NewAntflyClient("https://restore.invalid", &http.Client{Transport: transport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	for _, invalid := range []string{pin[:63], pin + "0", strings.ToUpper(pin), pin[:63] + "g", pin} {
+		bad := options
+		bad.TableManifestSHA256 = invalid
+		if invalid == pin {
+			bad.DestinationPrimaryKeyPolicyID = pin[:32]
+		}
+		if job, err := client.Restore(t.Context(), "docs", bad); err == nil || job != nil || calls != 0 {
+			t.Fatalf("invalid pin or conflicting restore sent: %v", err)
+		}
+	}
+	if job, err := client.Restore(t.Context(), "docs", options); err != nil || job.TableManifestSha256 != pin || calls != 1 {
+		t.Fatalf("portable manifest admission failed: %v", err)
+	}
+	for field, values := range map[string][]any{
+		"table_manifest_sha256":             {nil, "", strings.Repeat("d", 64), 1},
+		"manifest_policy_generation":        {2},
+		"destination_primary_key_policy_id": {pin[:32]}, "native_manifest_sha256": {pin},
+		"scope": {"cluster"}, "backup_id": {"other"}, "idempotency_key": {"other"},
+	} {
+		for _, value := range values {
+			reply = maps.Clone(admitted)
+			if value == nil {
+				delete(reply, field)
+			} else {
+				reply[field] = value
+			}
+			before := calls
+			job, err := client.Restore(t.Context(), "docs", options)
+			if job != nil || err == nil || !strings.Contains(err.Error(), "uncertain") || calls != before+1 {
+				t.Errorf("invalid %s=%v must require reconciliation without replay: %v", field, value, err)
+			}
+		}
+	}
+}
+
+func TestRestoreProgressRetainsAdmission(t *testing.T) {
+	pin := strings.Repeat("a", 64)
+	accepted := RestoreJob{
+		JobId: "9223372036854775807", BackupId: "daily", Scope: oapi.RestoreJobScopeTable,
+		TableManifestSha256: pin, CreatedAtMs: 100, IdempotencyKey: "original", Phase: oapi.RestoreJobPhaseQueued,
+	}
+	completed := accepted
+	completed.AttemptId++
+	completed.UpdatedAtMs = 102
+	completed.Phase = oapi.RestoreJobPhaseSucceeded
+	reply := completed
+	transport := admissionRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Body != nil {
+			defer r.Body.Close()
+		}
+		w := httptest.NewRecorder()
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusAccepted)
+		}
+		if err := stdjson.NewEncoder(w).Encode(reply); err != nil {
+			return nil, err
+		}
+		return w.Result(), nil
+	})
+	client, err := NewAntflyClient("https://restore.invalid", &http.Client{Transport: transport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if job, err := client.GetRestoreProgress(t.Context(), &accepted); err != nil || job.Phase != completed.Phase {
+		t.Fatalf("failed to observe a new worker: %v", err)
+	}
+	if _, err := client.Restore(t.Context(), "docs", TableRestoreOptions{
+		BackupID: "daily", Location: "file:///backups", Connection: "archive",
+	}); err == nil || !strings.Contains(err.Error(), "uncertain") {
+		t.Fatal("an unpinned request accepted a table pin")
+	}
+	if _, err := client.ClusterRestore(t.Context(), ClusterRestoreOptions{
+		BackupID: "daily", Location: "file:///backups", Connection: "archive",
+	}); err == nil {
+		t.Fatal("a cluster request accepted a table pin")
+	}
+	for _, change := range []func(*RestoreJob){
+		func(j *RestoreJob) { j.JobId = "1" },
+		func(j *RestoreJob) { j.CreatedAtMs++ },
+		func(j *RestoreJob) { j.BackupId = "other" },
+		func(j *RestoreJob) { j.TableName = "other" },
+		func(j *RestoreJob) { j.Scope = oapi.RestoreJobScopeCluster },
+		func(j *RestoreJob) { j.Phase = "unknown" },
+		func(j *RestoreJob) { j.IdempotencyKey = "other" },
+		func(j *RestoreJob) { j.TableManifestSha256 = "" },
+		func(j *RestoreJob) { j.TableManifestSha256 = strings.Repeat("e", 64) },
+		func(j *RestoreJob) { j.TableManifestSha256 = strings.Repeat("A", 64) },
+		func(j *RestoreJob) { j.DestinationPrimaryKeyPolicyId = pin[:32] },
+		func(j *RestoreJob) { j.NativeManifestSha256 = pin },
+	} {
+		reply = completed
+		change(&reply)
+		if job, err := client.GetRestoreProgress(t.Context(), &accepted); err == nil || job != nil {
+			t.Fatalf("accepted changed observation: %+v", reply)
+		}
+		if err := VerifyRestoreProgress(&reply, &completed); err == nil {
+			t.Fatalf("accepted changed replay: %+v", reply)
+		}
+	}
+	reply = completed
+	reply.NativeManifestSha256 = pin
+	if _, err := client.GetRestoreJob(t.Context(), accepted.JobId); err == nil {
+		t.Fatal("detached observation accepted a mixed manifest")
+	}
+	if _, err := client.CancelRestoreJob(t.Context(), accepted.JobId); err == nil {
+		t.Fatal("cancellation accepted a mixed manifest")
+	}
+	for _, invalid := range []string{"", "0", "01", "1/2", "18446744073709551615"} {
+		malformed := accepted
+		malformed.JobId = invalid
+		if VerifyRestoreProgress(&malformed, &malformed) == nil {
+			t.Errorf("accepted malformed restore ID %q", invalid)
+		}
+	}
+}
+
+func TestRestoreProgressKeepsNativeVerifierSet(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	signed := RestoreJob{
+		JobId: "123", Scope: oapi.RestoreJobScopeTable, Phase: oapi.RestoreJobPhaseQueued,
+		BackupId: "daily", TableName: "docs", DestinationPrimaryKeyPolicyId: digest[:32],
+		ManifestPolicyGeneration: 1, NativeManifestSha256: digest, ManifestRepositoryId: digest,
+		ManifestMldsaKeySha256: digest, ManifestSlhdsaKeySha256: digest,
+	}
+	if err := VerifyRestoreProgress(&signed, &signed); err != nil {
+		t.Fatal(err)
+	}
+	other := strings.Repeat("e", 64)
+	for _, change := range []func(*RestoreJob){
+		func(j *RestoreJob) { j.NativeManifestSha256 = other },
+		func(j *RestoreJob) { j.ManifestRepositoryId = other },
+		func(j *RestoreJob) { j.ManifestMldsaKeySha256 = other },
+		func(j *RestoreJob) { j.ManifestSlhdsaKeySha256 = other },
+		func(j *RestoreJob) { j.ManifestPolicyGeneration++ },
+		func(j *RestoreJob) { j.DestinationPrimaryKeyPolicyId = other[:32] },
+	} {
+		changed := signed
+		change(&changed)
+		if VerifyRestoreProgress(&signed, &changed) == nil {
+			t.Errorf("accepted changed verifier state: %+v", changed)
+		}
 	}
 }
 

@@ -269,25 +269,37 @@ fn normalize_mutation_success_transport(spec: &mut serde_yaml::Value) {
 }
 
 fn inject_table_restore_policy(code: &mut String) {
-    for method in ["restore_table", "restore_namespace_table"] {
+    let table = "crate::decode_table_restore(response, body, idempotency_key.map(|key| key.as_str())).await";
+    let by_id = "crate::decode_restore_receipt(response, crate::RestoreReceipt::ById(job_id.as_str())).await";
+    let cluster = "crate::decode_restore_receipt(response, crate::RestoreReceipt::Cluster(body.backup_id.as_str(), idempotency_key.map(|key| key.as_str()))).await";
+    for (method, status, decoder) in [
+        ("restore_table", 202, table),
+        ("restore_namespace_table", 202, table),
+        ("restore", 202, cluster),
+        ("get_restore_job", 200, by_id),
+        ("cancel_restore_job", 200, by_id),
+        (
+            "list_restore_jobs",
+            200,
+            "crate::decode_restore_list(response).await",
+        ),
+    ] {
         let anchor = format!("    pub async fn {method}<'a>(");
         assert_eq!(code.matches(&anchor).count(), 1);
         let start = code.find(&anchor).unwrap();
         let end = start + code[start..].find("\n    }").expect("restore method end");
         let original = &code[start..end];
-        let send = "let url = format!(";
-        let accepted = "202u16 => ResponseValue::from_response(response).await,";
-        assert_eq!(original.matches(send).count(), 1);
-        assert_eq!(original.matches(accepted).count(), 1);
-        let rewritten = original
-            .replace(
+        let accepted = format!("{status}u16 => ResponseValue::from_response(response).await,");
+        assert_eq!(original.matches(&accepted).count(), 1, "{method}");
+        let mut rewritten = original.replace(&accepted, &format!("{status}u16 => {decoder},"));
+        if matches!(method, "restore_table" | "restore_namespace_table") {
+            let send = "let url = format!(";
+            assert_eq!(original.matches(send).count(), 1);
+            rewritten = rewritten.replace(
                 send,
                 "crate::validate_restore_policy(body)?;\n        let url = format!(",
-            )
-            .replace(
-                accepted,
-                "202u16 => crate::decode_table_restore(response, body, idempotency_key.map(|key| key.as_str())).await,",
             );
+        }
         code.replace_range(start..end, &rewritten);
     }
 }

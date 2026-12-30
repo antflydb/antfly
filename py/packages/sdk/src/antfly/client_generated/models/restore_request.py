@@ -35,6 +35,8 @@ class RestoreRequest:
             compatible zero-argument trigger functions. Routine bodies and names
             are never imported or rebound by this operation. Mappings are part
             of the durable job and its idempotency identity.
+        table_manifest_sha256 (str | Unset): SHA-256 of the exact independent table manifest. Excludes cohorts and
+            native restores.
     """
 
     backup_id: str
@@ -42,6 +44,7 @@ class RestoreRequest:
     connection: str
     destination_primary_key_policy_id: str | Unset = UNSET
     routine_mappings: list[RestoreRoutineMapping] | Unset = UNSET
+    table_manifest_sha256: str | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         backup_id = self.backup_id
@@ -59,6 +62,8 @@ class RestoreRequest:
                 routine_mappings_item = routine_mappings_item_data.to_dict()
                 routine_mappings.append(routine_mappings_item)
 
+        table_manifest_sha256 = self.table_manifest_sha256
+
         field_dict: dict[str, Any] = {}
 
         field_dict.update(
@@ -72,6 +77,8 @@ class RestoreRequest:
             field_dict["destination_primary_key_policy_id"] = destination_primary_key_policy_id
         if routine_mappings is not UNSET:
             field_dict["routine_mappings"] = routine_mappings
+        if table_manifest_sha256 is not UNSET:
+            field_dict["table_manifest_sha256"] = table_manifest_sha256
 
         return field_dict
 
@@ -97,12 +104,15 @@ class RestoreRequest:
 
                 routine_mappings.append(routine_mappings_item)
 
+        table_manifest_sha256 = d.pop("table_manifest_sha256", UNSET)
+
         restore_request = cls(
             backup_id=backup_id,
             location=location,
             connection=connection,
             destination_primary_key_policy_id=destination_primary_key_policy_id,
             routine_mappings=routine_mappings,
+            table_manifest_sha256=table_manifest_sha256,
         )
 
         return restore_request

@@ -745,6 +745,10 @@ pub const AntflyClient = struct {
     }
 
     pub fn restoreTableWithOptions(self: *AntflyClient, table_name: []const u8, body: openapi.types.RestoreRequest, options: RestoreOptions) !openapi.ApiResponse(openapi.types.RestoreJob) {
+        if (body.table_manifest_sha256) |pin| {
+            if (body.destination_primary_key_policy_id != null or pin.len != 64 or
+                std.mem.indexOfNone(u8, pin, "0123456789abcdef") != null) return error.InvalidTableManifestDigest;
+        }
         if (body.destination_primary_key_policy_id) |id| {
             if (id.len != 32 or std.mem.allEqual(u8, id, '0') or std.mem.indexOfNone(u8, id, "0123456789abcdef") != null)
                 return error.InvalidRestoreDestinationKeyPolicy;
@@ -759,6 +763,8 @@ pub const AntflyClient = struct {
         const job = resp.data.?.value;
         try verifyRestoreAdmission(job, body.backup_id, "table", options.idempotency_key);
         try self.verifyRestoreTarget(table_name, job.table_name);
+        if (!std.mem.eql(u8, body.table_manifest_sha256 orelse "", job.table_manifest_sha256 orelse ""))
+            return error.InvalidRestoreResponse;
         if (body.destination_primary_key_policy_id) |policy| {
             try verifyDestinationPolicy(policy, job);
             try verifyNativeAdmission(job);
@@ -790,6 +796,11 @@ pub const AntflyClient = struct {
     }
 
     fn verifyRestoreJob(job: openapi.types.RestoreJob) !void {
+        if (job.table_manifest_sha256) |pin| {
+            if (pin.len != 64 or std.mem.indexOfNone(u8, pin, "0123456789abcdef") != null or
+                !std.mem.eql(u8, job.scope, "table") or job.native_manifest_sha256 != null or
+                job.destination_primary_key_policy_id != null) return error.InvalidRestoreResponse;
+        }
         // The generated OpenAPI type models both enums as strings.
         const Phase = enum { queued, running, succeeded, failed, cancelled };
         if (!validRestoreJobId(job.job_id) or std.meta.stringToEnum(Phase, job.phase) == null or
@@ -849,6 +860,7 @@ pub const AntflyClient = struct {
         if (initial.created_at_ms != observed.created_at_ms or
             !std.mem.eql(u8, initial.job_id, observed.job_id) or
             !std.mem.eql(u8, initial.backup_id, observed.backup_id) or
+            !std.mem.eql(u8, initial.table_manifest_sha256 orelse "", observed.table_manifest_sha256 orelse "") or
             !std.mem.eql(u8, initial.scope, observed.scope) or
             !std.mem.eql(u8, initial.table_name orelse "", observed.table_name orelse "") or
             !std.mem.eql(u8, initial.idempotency_key orelse "", observed.idempotency_key orelse ""))
@@ -1329,6 +1341,20 @@ test "backup and restore client rejects malformed success while preserving HTTP 
         defer response.deinit();
         try std.testing.expectEqual(code, response.status_code);
         try std.testing.expectEqualStrings("detail", response.err_body.?);
+    }
+}
+
+test "backup and restore client pins the exact staged manifest on every poll" {
+    var initial = restoreJobForTest();
+    initial.scope = "table";
+    initial.table_name = "docs";
+    initial.table_manifest_sha256 = &@as([64]u8, @splat('a'));
+    var observed = initial;
+    observed.attempt_id += 1;
+    try AntflyClient.verifyRestoreProgress(initial, observed);
+    for ([_]?[]const u8{ null, "", &@as([64]u8, @splat('b')), &@as([64]u8, @splat('A')) }) |changed| {
+        observed.table_manifest_sha256 = changed;
+        try std.testing.expectError(error.InvalidRestoreResponse, AntflyClient.verifyRestoreProgress(initial, observed));
     }
 }
 

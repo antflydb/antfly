@@ -13269,6 +13269,8 @@ export interface components {
              *     paths resolve beneath the connection root.
              */
             connection: string;
+            /** @description SHA-256 of the exact independent table manifest. Excludes cohorts and native restores. */
+            table_manifest_sha256?: string;
         };
         /**
          * @description Native cluster backups pin a common transaction cut across a dependency-complete
@@ -13525,6 +13527,8 @@ export interface components {
             manifest_mldsa_key_sha256?: string;
             /** @description SHA-256 of the pinned SLH-DSA-SHA2-256s public key. */
             manifest_slhdsa_key_sha256?: string;
+            /** @description SHA-256 of the independent table manifest pinned at restore admission. */
+            table_manifest_sha256?: string;
         };
         RestoreJobList: {
             jobs: components["schemas"]["RestoreJob"][];

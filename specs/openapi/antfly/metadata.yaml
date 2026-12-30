@@ -8591,6 +8591,10 @@ components:
             ID of a configured `external_io` connection with `restore.read`.
             Object locations enforce bucket and prefix scopes; filesystem URI
             paths resolve beneath the connection root.
+        table_manifest_sha256:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: SHA-256 of the exact independent table manifest. Excludes cohorts and native restores.
     ClusterBackupRequest:
       type: object
       description: |
@@ -8903,6 +8907,10 @@ components:
           type: string
           pattern: '^[0-9a-f]{64}$'
           description: SHA-256 of the pinned SLH-DSA-SHA2-256s public key.
+        table_manifest_sha256:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: SHA-256 of the independent table manifest pinned at restore admission.
     RestoreJobList:
       type: object
       additionalProperties: false
