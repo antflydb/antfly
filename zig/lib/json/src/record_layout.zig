@@ -98,8 +98,9 @@ pub const Layout = struct {
 
 pub fn collection(comptime T: type) bool {
     return switch (@typeInfo(T)) {
-        .array => |a| a.sentinel() == null and supports(a.child),
-        .pointer => |p| p.size == .slice and p.sentinel() == null and supports(p.child),
+        .array => |a| a.sentinel() == null and (supports(a.child) or collection(a.child)),
+        .pointer => |p| p.size == .slice and (T == []p.child or T == []const p.child) and (supports(p.child) or collection(p.child)),
+        .optional => |o| supports(o.child) or collection(o.child),
         else => false,
     };
 }

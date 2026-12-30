@@ -25,6 +25,7 @@ on:
       - 'zig/lib/openapi/src/object_writer.zig.txt'
       - 'zig/lib/openapi/src/object_value_reader.zig.txt'
       - 'zig/tools/measure_json_wire.py'
+      - 'zig/tools/attribute_json_wire.py'
       - 'zig/tools/test_measure_json_wire.py'
   workflow_dispatch:
     inputs:
@@ -101,4 +102,10 @@ jobs:
         shell: bash
       - name: Compare internal request codecs
         if: ${{ !cancelled() }}
-        run: python3 zig/tools/measure_json_wire.py HEAD --operation internal --quick --rounds 31 --summary "$GITHUB_STEP_SUMMARY"
+        run: python3 zig/tools/measure_json_wire.py HEAD --operation internal --rounds 31 --summary "$GITHUB_STEP_SUMMARY"
+      - name: Compare placement maps and stable sort specializations
+        if: ${{ !cancelled() }}
+        run: python3 zig/tools/measure_json_wire.py HEAD --operation structures --rounds 31 --summary "$GITHUB_STEP_SUMMARY"
+      - name: Rank isolated Debug units and their largest symbol families
+        if: ${{ !cancelled() }}
+        run: python3 zig/tools/attribute_json_wire.py --rank-units --reader handler --top 8

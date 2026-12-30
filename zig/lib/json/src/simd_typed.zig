@@ -565,7 +565,7 @@ pub const Parser = struct {
             return T.jsonParseFromValue(self.allocator, try self.dynamic(), options);
         }
         if (comptime mapValue(T)) |V| return self.readMap(V);
-        if (comptime @typeInfo(T) == .pointer and record.collection(T)) {
+        if (comptime @typeInfo(T) == .pointer and record.collection(T) and record.supports(@typeInfo(T).pointer.child)) {
             const Child = @typeInfo(T).pointer.child;
             const bytes = try self.recordSlice(.of(Child), record.get(Child));
             return @as([*]Child, @ptrCast(bytes.ptr))[0 .. bytes.len / @sizeOf(Child)];

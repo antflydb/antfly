@@ -1328,3 +1328,21 @@ test "unknown containers validate separators after whitespace and stack growth" 
         }
     }
 }
+
+test "OpenAPI nested collections preserve null rows and generated field requirements" {
+    const Row = struct {
+        value: []const u8,
+        pub const openApiFieldMetadata = .{.{ "wire", "value", false }};
+    };
+    const Rows = ?[]const [2]?Row;
+    const a = std.testing.allocator;
+    try std.testing.expect(simd_typed.record.collection(Rows));
+    var input = "[[null,{\"wire\":\"abc\"}]]".*;
+    const result = try openApi.parseFromSlice(Rows, a, &input, .{ .allocate = .alloc_always });
+    defer result.deinit();
+    @memset(&input, 0);
+    try std.testing.expect(result.value.?[0][0] == null);
+    try std.testing.expectEqualStrings("abc", result.value.?[0][1].?.value);
+    try std.testing.expectError(error.MissingField, openApi.parseFromSlice(Rows, a, "[[null,{}]]", .{}));
+    try std.testing.expectError(error.LengthMismatch, openApi.parseFromSlice(Rows, a, "[[null]]", .{}));
+}

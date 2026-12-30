@@ -1813,22 +1813,14 @@ pub const InitialPublication = struct {
         };
         const child_groups = try alloc.dupe(records.RangeRecord, self.plan.child_ranges);
         defer alloc.free(child_groups);
-        std.mem.sort(records.RangeRecord, child_groups, {}, struct {
-            fn less(_: void, lhs: records.RangeRecord, rhs: records.RangeRecord) bool {
-                return lhs.group_id < rhs.group_id;
-            }
-        }.less);
+        std.mem.sort(records.RangeRecord, child_groups, {}, rangeGroupLess);
         try validateReceipts(child_groups, self.child_provisioned);
         try validateReceipts(child_groups, self.child_released);
         try validateReceipts(child_groups, self.child_canceled);
         var parent_groups: std.ArrayList(records.RangeRecord) = .empty;
         defer parent_groups.deinit(alloc);
         for (self.plan.parents) |parent| try parent_groups.appendSlice(alloc, parent.ranges);
-        std.mem.sort(records.RangeRecord, parent_groups.items, {}, struct {
-            fn less(_: void, lhs: records.RangeRecord, rhs: records.RangeRecord) bool {
-                return lhs.group_id < rhs.group_id;
-            }
-        }.less);
+        std.mem.sort(records.RangeRecord, parent_groups.items, {}, rangeGroupLess);
         for (parent_groups.items[@min(parent_groups.items.len, 1)..], 1..) |range, index| if (parent_groups.items[index - 1].group_id == range.group_id) return error.InvalidGenerationPublication;
         try validateReceipts(parent_groups.items, self.parent_staged);
         try validateReceipts(parent_groups.items, self.parent_activated);
@@ -2009,6 +2001,15 @@ pub const DerivedTransition = struct {
     transition: Transition,
 };
 
+fn rangeGroupLess(_: void, left: records.RangeRecord, right: records.RangeRecord) bool {
+    return left.group_id < right.group_id;
+}
+
+fn transitionLess(_: void, lhs: DerivedTransition, rhs: DerivedTransition) bool {
+    const parent_order = std.mem.order(u8, lhs.parent_table_name, rhs.parent_table_name);
+    return if (parent_order == .eq) std.mem.order(u8, lhs.transition.constraint_name, rhs.transition.constraint_name) == .lt else parent_order == .lt;
+}
+
 pub fn freeDerivedTransitions(alloc: std.mem.Allocator, transitions: []const DerivedTransition) void {
     for (transitions) |entry| {
         alloc.free(entry.parent_table_name);
@@ -2079,12 +2080,7 @@ pub fn deriveTransitions(alloc: std.mem.Allocator, child_table_id: u64, child_ta
         const new = next_catalog.catalog.find(.foreign_key, fk.name) orelse return error.InvalidGenerationPublication;
         try appendDerived(&result, alloc, fk.parent_table, child_table_id, child_table_name, fk.name, null, new.generation);
     }
-    std.mem.sort(DerivedTransition, result.items, {}, struct {
-        fn less(_: void, lhs: DerivedTransition, rhs: DerivedTransition) bool {
-            const parent_order = std.mem.order(u8, lhs.parent_table_name, rhs.parent_table_name);
-            return if (parent_order == .eq) std.mem.order(u8, lhs.transition.constraint_name, rhs.transition.constraint_name) == .lt else parent_order == .lt;
-        }
-    }.less);
+    std.mem.sort(DerivedTransition, result.items, {}, transitionLess);
     return result.toOwnedSlice(alloc);
 }
 
@@ -2112,12 +2108,7 @@ pub fn deriveInitialTransitions(alloc: std.mem.Allocator, child_table_id: u64, c
         const binding = compiled.catalog.find(.foreign_key, fk.name) orelse return error.InvalidGenerationPublication;
         try appendDerived(&result, alloc, fk.parent_table, child_table_id, child_table_name, fk.name, null, binding.generation);
     }
-    std.mem.sort(DerivedTransition, result.items, {}, struct {
-        fn less(_: void, lhs: DerivedTransition, rhs: DerivedTransition) bool {
-            const parent_order = std.mem.order(u8, lhs.parent_table_name, rhs.parent_table_name);
-            return if (parent_order == .eq) std.mem.order(u8, lhs.transition.constraint_name, rhs.transition.constraint_name) == .lt else parent_order == .lt;
-        }
-    }.less);
+    std.mem.sort(DerivedTransition, result.items, {}, transitionLess);
     return result.toOwnedSlice(alloc);
 }
 
@@ -2223,22 +2214,14 @@ pub const Publication = struct {
         if (self.revision == 0 or std.mem.allEqual(u8, &self.plan_digest, 0)) return error.InvalidGenerationPublication;
         const child_groups = try alloc.dupe(records.RangeRecord, self.plan.child_ranges);
         defer alloc.free(child_groups);
-        std.mem.sort(records.RangeRecord, child_groups, {}, struct {
-            fn less(_: void, a: records.RangeRecord, b: records.RangeRecord) bool {
-                return a.group_id < b.group_id;
-            }
-        }.less);
+        std.mem.sort(records.RangeRecord, child_groups, {}, rangeGroupLess);
         try validateReceipts(child_groups, self.child_fenced);
         try validateReceipts(child_groups, self.child_installed);
         try validateReceipts(child_groups, self.child_canceled);
         var parent_groups: std.ArrayList(records.RangeRecord) = .empty;
         defer parent_groups.deinit(alloc);
         for (self.plan.parents) |parent| try parent_groups.appendSlice(alloc, parent.ranges);
-        std.mem.sort(records.RangeRecord, parent_groups.items, {}, struct {
-            fn less(_: void, a: records.RangeRecord, b: records.RangeRecord) bool {
-                return a.group_id < b.group_id;
-            }
-        }.less);
+        std.mem.sort(records.RangeRecord, parent_groups.items, {}, rangeGroupLess);
         for (parent_groups.items[@min(parent_groups.items.len, 1)..], 1..) |range, i| if (parent_groups.items[i - 1].group_id == range.group_id) return error.InvalidGenerationPublication;
         try validateReceipts(parent_groups.items, self.parent_staged);
         try validateReceipts(parent_groups.items, self.parent_activated);

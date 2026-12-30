@@ -50,6 +50,7 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "write", write);
     opts.addOption(bool, "corpus", corpus);
     opts.addOption(bool, "components", components);
+    opts.addOption(bool, "structures", b.option(bool, "structures", "Measure metadata maps and stable sorts") orelse false);
     root.addOptions("options", opts);
     if (internal) {
         root.addImport("json", b.createModule(.{ .root_source_file = workspace.path(b, "lib/json/src/mod.zig") }));

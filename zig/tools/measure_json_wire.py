@@ -111,9 +111,9 @@ def timings(samples):
     }
 
 
-def measure_internal(mode, rounds, cache, quick):
-    """Compare the same payloads using std.json and the internal record hooks."""
-    with tempfile.TemporaryDirectory(dir=cache, prefix="internal-") as tmp:
+def measure_variants(mode, op, rounds, cache, quick):
+    """Compare isolated implementations using identical payloads."""
+    with tempfile.TemporaryDirectory(dir=cache, prefix=f"{op}-") as tmp:
         paths = [Path(tmp) / name for name in ("earlier", "current")]
         results = []
         for baseline, path in zip((True, False), paths):
@@ -124,11 +124,11 @@ def measure_internal(mode, rounds, cache, quick):
                     dir=cache, prefix="json-wire-"
                 ) as local
             ):
-                results.append(measure(mode, "internal", baseline, 1, local))
+                results.append(measure(mode, op, baseline, 1, local))
                 shutil.copy2(ROOT / "zig-out/bin/json-wire", path)
         before, after = results
         if before.pop("hashes") != after.pop("hashes"):
-            raise RuntimeError("internal wire checksum mismatch")
+            raise RuntimeError(f"{op} checksum mismatch")
         old, new = paired_samples(paths, rounds)
         before.update(timings(old))
         after.update(timings(new))
@@ -164,7 +164,8 @@ def measure(mode, op, baseline, rounds, cache, reader=None, source=None):
         f"-Doptimize={mode}",
         f"-Dwrite={str(op == 'write').lower()}",
         f"-Dexisting={str(op == 'existing').lower()}",
-        f"-Dinternal={str(op == 'internal').lower()}",
+        f"-Dinternal={str(op in ('internal', 'structures')).lower()}",
+        f"-Dstructures={str(op == 'structures').lower()}",
         f"-Dcomponents={str(op == 'components').lower()}",
         f"-Dcorpus={str(op == 'corpus').lower()}",
         f"-Dbaseline={str(baseline).lower()}",
@@ -217,7 +218,8 @@ def measure(mode, op, baseline, rounds, cache, reader=None, source=None):
             "write": 4,
             "read": 6,
             "existing": 6,
-            "internal": 18,
+            "internal": 26,
+            "structures": 4,
             "corpus": 1,
             "components": 7,
             **dict.fromkeys(ENDPOINTS, 1),
@@ -327,6 +329,13 @@ def confirm_regressions(mode, paths, before, after, rounds):
         }
 
 
+def rss(raw):
+    match = re.fullmatch(r"([0-9.]+)([KMGT]?)", raw)
+    if not match:
+        raise ValueError(f"Unexpected Zig RSS {raw}")
+    return int(float(match[1]) * 1024 ** " KMGT".index(match[2] or " "))
+
+
 def check_budget(mode, op, variants):
     """Compare the same workload on the same host. Timing and RSS are noisy."""
     reference = variants["standard"] if "standard" in variants else variants["previous"]
@@ -398,12 +407,6 @@ def check_budget(mode, op, variants):
     if "peak" in a and "peak" in b:
         check("build seconds", a["wall_s"], b["wall_s"], advisory=True)
 
-        def rss(raw):
-            match = re.fullmatch(r"([0-9.]+)([KMGT]?)", raw)
-            if not match:
-                raise ValueError(f"Unexpected Zig RSS {raw}")
-            return int(float(match[1]) * 1024 ** " KMGT".index(match[2] or " "))
-
         check("compiler peak bytes", rss(a["peak"]), rss(b["peak"]), advisory=True)
     return hard
 
@@ -422,6 +425,7 @@ def main():
             "read",
             "existing",
             "internal",
+            "structures",
             "write",
             "corpus",
             "components",
@@ -472,20 +476,22 @@ def main():
             args.previous + "^{commit}",
         ).strip()
     cache = ROOT / ".zig-cache"
-    if args.operation == "internal":
+    if args.operation in ("internal", "structures"):
         cache.mkdir(exist_ok=True)
         for mode in [args.mode] if args.mode else ["debug", "fast"]:
-            before, after = measure_internal(mode, args.rounds, cache, args.quick)
+            before, after = measure_variants(
+                mode, args.operation, args.rounds, cache, args.quick
+            )
             if args.summary:
-                summary(args.summary, mode, "internal", before, after)
+                summary(args.summary, mode, args.operation, before, after)
             print(
                 json.dumps(
                     {
                         "host": platform.platform(),
                         "zig": run("zig", "version").strip(),
                         "mode": mode,
-                        "operation": "internal",
-                        "base": "std.json",
+                        "operation": args.operation,
+                        "base": "std.json" if args.operation == "internal" else "separate",
                         "before": before,
                         "after": after,
                     }

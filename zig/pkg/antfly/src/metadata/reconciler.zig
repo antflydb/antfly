@@ -123,7 +123,7 @@ pub const QuePaxaGuard = struct {
     const Roster = [initial_placement.max_hosted_voters]raft_reconciler.PlacementIntent;
 
     fn members(evidence: *const StoreEvidenceIndex, group: u64, storage: *Roster) ?[]const raft_reconciler.PlacementIntent {
-        const topology = evidence.placement_topology_by_group.get(group) orelse return null;
+        const topology = evidence.placement_topology_by_group.getPtr(group) orelse return null;
         if (!initial_placement.supportsHostedVoterCount(topology.member_count)) return null;
         const intents = storage[0..topology.member_count];
         for (topology.quepaxa_nodes[0..intents.len], intents) |node, *intent|
@@ -2026,6 +2026,9 @@ pub const StoreEvidenceIndex = struct {
     };
 
     const PlacementTopology = struct {
+        // All intents contribute to the count. Retain the first source at
+        // the best serving rank, even when membership is ambiguous.
+        relocation_source: *const raft_reconciler.PlacementIntent,
         member_count: usize = 0,
         quepaxa: bool = false,
         quepaxa_nodes: [initial_placement.max_hosted_voters]u64 = @splat(0),
@@ -2042,9 +2045,7 @@ pub const StoreEvidenceIndex = struct {
     reports_by_store_group: std.AutoHashMapUnmanaged(u128, StoreGroupEvidence) = .empty,
     merged_status_by_group: std.AutoHashMapUnmanaged(u64, *const MergedGroupStatus) = .empty,
     placement_by_member: std.AutoHashMapUnmanaged(u128, ?*const raft_reconciler.PlacementIntent) = .empty,
-    placement_count_by_group: std.AutoHashMapUnmanaged(u64, usize) = .empty,
     placement_topology_by_group: std.AutoHashMapUnmanaged(u64, PlacementTopology) = .empty,
-    relocation_source_by_group: std.AutoHashMapUnmanaged(u64, *const raft_reconciler.PlacementIntent) = .empty,
     relocation_watermark_by_group: std.AutoHashMapUnmanaged(u64, RelocationWatermark) = .empty,
 
     pub fn init(alloc: std.mem.Allocator, current: CurrentMetadataState) !StoreEvidenceIndex {
@@ -2087,16 +2088,16 @@ pub const StoreEvidenceIndex = struct {
         for (current.placement_intents) |*intent| {
             const member = try self.placement_by_member.getOrPut(alloc, placementNodeKey(intent.record.group_id, intent.record.local_node_id));
             member.value_ptr.* = if (member.found_existing) null else intent;
-            const count = try self.placement_count_by_group.getOrPut(alloc, intent.record.group_id);
-            if (!count.found_existing) count.value_ptr.* = 0;
-            count.value_ptr.* += 1;
-
             const topology_entry = try self.placement_topology_by_group.getOrPut(
                 alloc,
                 intent.record.group_id,
             );
-            if (!topology_entry.found_existing) topology_entry.value_ptr.* = .{};
             const topology = topology_entry.value_ptr;
+            if (!topology_entry.found_existing) {
+                topology.* = .{ .relocation_source = intent };
+            } else if (relocationSourceRank(intent.serving_state) > relocationSourceRank(topology.relocation_source.serving_state)) {
+                topology.relocation_source = intent;
+            }
             if (intent.record.bootstrap_mode == .quepaxa_genesis) topology.quepaxa = true;
             if (topology.member_count < topology.quepaxa_nodes.len and
                 intent.record.bootstrap_mode == .quepaxa_genesis and intent.serving_state == .serving and
@@ -2128,10 +2129,6 @@ pub const StoreEvidenceIndex = struct {
                 topology.ambiguous = true;
             }
 
-            const source = try self.relocation_source_by_group.getOrPut(alloc, intent.record.group_id);
-            if (!source.found_existing or relocationSourceRank(intent.serving_state) > relocationSourceRank(source.value_ptr.*.serving_state)) {
-                source.value_ptr.* = intent;
-            }
             const watermark = try self.relocation_watermark_by_group.getOrPut(alloc, intent.record.group_id);
             if (!watermark.found_existing) watermark.value_ptr.* = .{};
             mergePlacementWatermark(watermark.value_ptr, intent.*);
@@ -2147,9 +2144,7 @@ pub const StoreEvidenceIndex = struct {
         self.reports_by_store_group.deinit(self.alloc);
         self.merged_status_by_group.deinit(self.alloc);
         self.placement_by_member.deinit(self.alloc);
-        self.placement_count_by_group.deinit(self.alloc);
         self.placement_topology_by_group.deinit(self.alloc);
-        self.relocation_source_by_group.deinit(self.alloc);
         self.relocation_watermark_by_group.deinit(self.alloc);
         self.* = undefined;
     }
@@ -2202,7 +2197,8 @@ pub const StoreEvidenceIndex = struct {
     }
 
     fn placementCount(self: *const StoreEvidenceIndex, group_id: u64) usize {
-        return self.placement_count_by_group.get(group_id) orelse 0;
+        const topology = self.placement_topology_by_group.getPtr(group_id) orelse return 0;
+        return topology.member_count;
     }
 
     fn hasFullHealthyPlacement(
@@ -2210,7 +2206,7 @@ pub const StoreEvidenceIndex = struct {
         group_id: u64,
         status: MergedGroupStatus,
     ) bool {
-        const topology = self.placement_topology_by_group.get(group_id) orelse return false;
+        const topology = self.placement_topology_by_group.getPtr(group_id) orelse return false;
         if (!topology.initialized or topology.ambiguous or topology.member_count == 0) return false;
         if (topology.voter_count != topology.member_count or
             topology.voter_count > std.math.maxInt(u16))
@@ -2232,7 +2228,7 @@ pub const StoreEvidenceIndex = struct {
     }
 
     pub fn isQuePaxaPlacement(self: *const StoreEvidenceIndex, group_id: u64) bool {
-        const topology = self.placement_topology_by_group.get(group_id) orelse return false;
+        const topology = self.placement_topology_by_group.getPtr(group_id) orelse return false;
         return topology.quepaxa;
     }
 
@@ -2255,7 +2251,7 @@ pub const StoreEvidenceIndex = struct {
         config: Reconciler.Config,
         now_ms: u64,
     ) bool {
-        const topology = self.placement_topology_by_group.get(status.group_id) orelse return false;
+        const topology = self.placement_topology_by_group.getPtr(status.group_id) orelse return false;
         if (topology.quepaxa or !topology.initialized or topology.ambiguous or topology.member_count == 0 or
             topology.voter_count != topology.member_count or !status.leader_known or status.leader_store_id == 0)
             return false;
@@ -2289,7 +2285,7 @@ pub const StoreEvidenceIndex = struct {
     }
 
     fn freshQuePaxaVoters(self: *const StoreEvidenceIndex, group_id: u64, config: Reconciler.Config, now_ms: u64, quorum_only: bool) bool {
-        const topology = self.placement_topology_by_group.get(group_id) orelse return false;
+        const topology = self.placement_topology_by_group.getPtr(group_id) orelse return false;
         if (!topology.quepaxa or topology.ambiguous or !initial_placement.supportsHostedVoterCount(topology.member_count) or
             topology.voter_count != topology.member_count) return false;
         const nodes = topology.quepaxa_nodes[0..topology.member_count];
@@ -2344,8 +2340,8 @@ pub const StoreEvidenceIndex = struct {
     }
 
     fn relocationSource(self: *const StoreEvidenceIndex, group_id: u64) ?raft_reconciler.PlacementIntent {
-        const intent = self.relocation_source_by_group.get(group_id) orelse return null;
-        return intent.*;
+        const topology = self.placement_topology_by_group.getPtr(group_id) orelse return null;
+        return topology.relocation_source.*;
     }
 
     fn relocationWatermark(self: *const StoreEvidenceIndex, group_id: u64) RelocationWatermark {
@@ -2972,6 +2968,24 @@ test "metadata reconciler rejects duplicate exact store identities" {
     try std.testing.expect(evidence.storeForIntent(intent) == null);
 }
 
+test "metadata reconciler counts all members and keeps the first highest ranked relocation source" {
+    var placements: [4]raft_reconciler.PlacementIntent = undefined;
+    for (&placements, 0..) |*intent, i| {
+        intent.* = .{
+            .record = .{ .group_id = 42, .replica_id = i + 1, .local_node_id = i + 10 },
+            .store_id = 100 + i,
+            .peer_node_ids = &.{ 10, 11, 12, 13 },
+            .serving_state = if (i == 0) .replaying else if (i == 3) .draining else .serving,
+        };
+    }
+    var index = try StoreEvidenceIndex.init(std.testing.allocator, .{ .placement_intents = &placements });
+    defer index.deinit();
+    try std.testing.expectEqual(4, index.placementCount(42));
+    try std.testing.expectEqual(101, index.relocationSource(42).?.store_id);
+    try std.testing.expectEqual(0, index.placementCount(43));
+    try std.testing.expect(index.relocationSource(43) == null);
+}
+
 test "metadata reconciler rejects duplicate placement member evidence" {
     const intent: raft_reconciler.PlacementIntent = .{
         .record = .{ .group_id = 15013, .replica_id = 1, .local_node_id = 101 },
@@ -3001,6 +3015,7 @@ test "metadata reconciler rejects duplicate placement member evidence" {
         .stores = &stores,
     });
     defer evidence.deinit();
+    try std.testing.expectEqual(2, evidence.placementCount(15013));
     try std.testing.expect(evidence.placementForMember(15013, 101) == null);
     try std.testing.expect(!relocationTargetCutoverReady(&evidence, intent));
 }

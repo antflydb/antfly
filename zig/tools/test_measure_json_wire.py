@@ -22,7 +22,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
-from attribute_json_wire import attribute
+from attribute_json_wire import attribute, rank_units
 from measure_json_wire import (
     ROOT,
     build_command,
@@ -179,6 +179,24 @@ class MeasurementTests(unittest.TestCase):
                 )
                 self.assertEqual(bool(failures), expected)
                 self.assertEqual(after["samples_ns"]["Query"], new)
+
+    def test_rank_units_separates_compiler_costs_from_symbol_sizes(self):
+        def fake_run(*cmd):
+            if cmd[0] == "nm":
+                return "0100 t _sort.block__func_1\n0120 t end"
+            peak = "2G" if "-Dstructures=true" in cmd else "512M"
+            return f"compile exe json-wire debug native success 81ms MaxRSS:{peak}"
+
+        with (
+            patch("attribute_json_wire.run", side_effect=fake_run),
+            patch("attribute_json_wire.time.monotonic", side_effect=[0, 1, 1, 4, 4, 5, 5, 6, 6, 7]),
+        ):
+            result = rank_units("handler", 1)
+        self.assertEqual("server", result["by_wall_time"][0])
+        self.assertEqual("structures", result["by_peak_rss"][0])
+        unit = result["units"]["structures"]
+        self.assertEqual(2 << 30, unit["peak_bytes"])
+        self.assertEqual(32, unit["families"]["sort.block"]["estimated_bytes"])
 
     def test_largest_generic_families(self):
         labels = [

@@ -86,7 +86,7 @@ fn measureOwned(comptime T: type, comptime name: []const u8, raw: []const u8) !v
         std.mem.doNotOptimizeAway(&decoded);
     }
     const mid = nowNs();
-    const input = try std.json.parseFromSlice(T, std.heap.page_allocator, raw, .{});
+    const input = try read(T, std.heap.page_allocator, raw, .{});
     defer input.deinit();
     const writing = nowNs();
     for (0..count) |_| {
@@ -133,6 +133,7 @@ fn measureKeys(comptime name: []const u8, raw: []const u8) !void {
 }
 
 pub fn main() !void {
+    if (@import("options").structures) return @import("structures.zig").run(nowNs);
     try measureKeys("plain",
         \\{"table_id":true,"revision":true,"field":true,"enabled":true}
     );
@@ -149,5 +150,9 @@ pub fn main() !void {
         \\{"id":22,"name":"table"}
     );
     try measure(Row, "populated", row);
+    const rows = "[" ++ row ++ "," ++ row ++ "," ++ row ++ "," ++ row ++ "]";
+    try measure([]const Row, "rows", rows);
+    const Page = struct { id: u64, rows: ?[]const Row = null, next: ?[]const u8 = null };
+    try measure(Page, "page", "{\"id\":1,\"rows\":" ++ rows ++ "}");
     try measure(Wide, "nested", "{\"source\":" ++ row ++ ",\"dest\":" ++ row ++ ",\"event\":{\"key\":\"item\",\"id\":43},\"rows\":[{\"key\":\"test\",\"id\":22},{\"key\":\"foo\",\"id\":35}]}");
 }
