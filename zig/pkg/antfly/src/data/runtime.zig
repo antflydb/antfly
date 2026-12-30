@@ -37373,6 +37373,7 @@ pub const DataServer = struct {
         const peer = try self.forwardingPeerConfig();
         var config = options;
         config.tls_key_exchange = peer.tls_key_exchange;
+        config.https_profile = peer.https_profile;
         config.tls_ca_file = peer.tls_ca_file;
         return antfly.common.http.IoHttpExecutor.init(alloc, io, config);
     }

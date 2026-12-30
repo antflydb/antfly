@@ -45,6 +45,7 @@ pub const StdHttpExecutorConfig = struct {
     /// cancellation path and is required for long-lived HA replication loops.
     resolve_before_connect: bool = false,
     tls_key_exchange: httpx.tls.KeyExchangePolicy = .hybrid_on_tls,
+    https_profile: @FieldType(httpx.ClientConfig, "https_profile") = .inherit,
     /// An absolute PEM path replaces the platform trust roots for this transport.
     tls_ca_file: ?[]const u8 = null,
     /// Retain a successfully connected DNS result across requests. Keep this
@@ -475,6 +476,7 @@ pub const StdHttpExecutor = struct {
             .keep_alive = cfg.keep_alive and cfg.reuse_resolved_connections,
             .cache_resolved_addresses = cfg.cache_resolved_addresses,
             .tls_key_exchange = cfg.tls_key_exchange,
+            .https_profile = cfg.https_profile,
             .tls_ca_file = cfg.tls_ca_file,
         };
     }

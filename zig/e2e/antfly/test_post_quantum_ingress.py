@@ -1273,7 +1273,14 @@ def test_data_raft_requires_post_quantum_tls(
             def _metadata_command(self, node_id, *, recover=False):
                 command = super()._metadata_command(node_id, recover=recover)
                 if not strict_metadata:
-                    return command
+                    # Metadata peers still use HTTP. The catalog also calls
+                    # the advertised HTTPS data API to install statements.
+                    return [
+                        "/usr/bin/env",
+                        "ANTFLY_RAFT_TLS_KEY_EXCHANGE=mlkem1024_mldsa87_on_tls",
+                        f"ANTFLY_RAFT_TLS_CA_FILE={ca}",
+                        *command,
+                    ]
                 command[command.index("--config") + 1] = str(self.data_config_path)
                 return [*strict_env, *command]
 
@@ -1336,6 +1343,14 @@ def test_data_raft_requires_post_quantum_tls(
             table, key = "pq_data_raft", "z:document"
             api.auth = ("admin", harness.AUTH_BOOTSTRAP_PASSWORD)
             _create_cluster_table_when_admitted(cluster, api, table, {"num_shards": 3})
+            assert wait_until(
+                lambda: any(
+                    _strict_peer_requests(
+                        cluster.routed_api_log.read_text(), "/statement-install "
+                    )
+                ),
+                timeout_s=10,
+            ), cluster.routed_api_log.read_text()
             topology = wait_until(
                 lambda: cluster.fully_replicated_topology(table), timeout_s=90
             )
