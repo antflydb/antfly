@@ -247,11 +247,30 @@ fn stampedSequence(raw: []const u8) ?u64 {
 }
 
 pub fn requireSequence(txn: anytype, key: []const u8, sequence: u64) !void {
+    return requireState(txn, key, sequence, false);
+}
+
+pub fn requireState(txn: anytype, key: []const u8, sequence: u64, rejected: bool) !void {
     const raw = txn.get(key) catch |err| switch (err) {
         error.NotFound => return error.EnrichmentSourceChanged,
         else => return err,
     };
-    if (stampedSequence(raw) != sequence) return error.EnrichmentSourceChanged;
+    if (stampedSequence(raw) != sequence or (raw[52] == failure_marker) != rejected) return error.EnrichmentSourceChanged;
+}
+
+// A terminal observation occupies the existing bounded diagnostics slot.
+// It cannot be confused with a scheduled retry (no deadline, distinct tag)
+// or alter the request's immutable target, selection or sequence.
+const failure_marker = 0xff;
+
+pub fn terminalError(raw: []const u8) ?RetryErrorCode {
+    if (!isReceipt(raw) or raw.len < diagnostic_receipt_len or raw[52] != failure_marker or
+        std.mem.readInt(u64, raw[44..52], .little) != 0) return null;
+    const end = diagnostic_receipt_len - @as(usize, @intFromBool(reviewOnly(raw)));
+    const code = std.mem.sliceTo(raw[receipt_len + 1 .. end], 0);
+    if (code.len == 0) return null;
+    for (code) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return null;
+    return RetryErrorCode.init(code);
 }
 
 pub fn observeRetry(raw: []const u8) ?RetryObservation {
@@ -273,7 +292,17 @@ pub const RetryBuffer = [model_retry_len]u8;
 /// Preserve the immutable selection and (when present) the ordered digest.
 /// Only a model replay pays for extra space, and only after its first retry.
 pub fn retryInto(buffer: *RetryBuffer, raw: []const u8, accepted_sequence: u64, retry: RetryObservation) ?[]const u8 {
-    if (stampedSequence(raw) != accepted_sequence) return null;
+    return observationInto(buffer, raw, accepted_sequence, retry.retry_at_ms, @backingInt(retry.reason), retry.stage, retry.error_code);
+}
+
+pub fn failedInto(buffer: *RetryBuffer, raw: []const u8, accepted_sequence: u64, code: []const u8) ?[]const u8 {
+    if (code.len == 0 or code.len > retry_code_capacity - 2) return null;
+    for (code) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return null;
+    return observationInto(buffer, raw, accepted_sequence, 0, failure_marker, null, RetryErrorCode.init(code));
+}
+
+fn observationInto(buffer: *RetryBuffer, raw: []const u8, accepted_sequence: u64, deadline: u64, reason: u8, observed_stage: ?RetryStage, observed_code: ?RetryErrorCode) ?[]const u8 {
+    if (stampedSequence(raw) != accepted_sequence or raw[52] == failure_marker) return null;
     const model = hasModel(raw);
     if (model and modelSelection(raw) == null) return null;
     const end: usize = if (model) model_retry_len else diagnostic_receipt_len;
@@ -281,11 +310,11 @@ pub fn retryInto(buffer: *RetryBuffer, raw: []const u8, accepted_sequence: u64, 
     @memset(revised, 0);
     @memcpy(revised[0..receipt_len], raw[0..receipt_len]);
     @memcpy(revised[0..4], if (model) "ARR4" else "ARR2");
-    std.mem.writeInt(u64, revised[44..52], retry.retry_at_ms, .little);
-    revised[52] = @backingInt(retry.reason);
-    if (retry.stage) |stage| revised[receipt_len] = @backingInt(stage);
+    std.mem.writeInt(u64, revised[44..52], deadline, .little);
+    revised[52] = reason;
+    if (observed_stage) |stage| revised[receipt_len] = @backingInt(stage);
     if (incompleteOnly(raw) or model) revised[receipt_len] |= raw[receipt_len] & selection_bits;
-    if (retry.error_code) |code| @memcpy(revised[receipt_len + 1 ..][0..code.len], code.slice());
+    if (observed_code) |code| @memcpy(revised[receipt_len + 1 ..][0..code.len], code.slice());
     if (model) @memcpy(revised[diagnostic_receipt_len..end], raw[bindingStart(raw)..][0..sealed_binding_len]);
     if (reviewOnly(raw)) {
         revised[diagnostic_receipt_len - 2] = 0;
@@ -568,4 +597,63 @@ test "content aware OCR model rotation receipt rejects lost or stale selection o
     try std.testing.expectError(error.InvalidArtifactPayload, extractionSequence(&target, again));
     receipt[bindingStart(&receipt) + 1] ^= 1;
     try std.testing.expectError(error.InvalidArtifactPayload, extractionSequence(&target, &receipt));
+}
+
+pub fn mayHaveLegacyRejection(receipt: []const u8) bool {
+    if (!incompleteOnly(receipt) or hasModel(receipt) or digestOnly(receipt) or reviewOnly(receipt)) return false;
+    return receipt[52] != failure_marker;
+}
+
+/// Before terminal receipts, an evidence rejection parked the exact
+/// request in the repair ledger. A cursor watermark alone proves nothing.
+/// Read at most one retirement page under the caller's snapshot. Any
+/// missing, stale or ambiguous witness leaves the slot unavailable.
+pub fn legacyRejection(a: std.mem.Allocator, txn: anytype, doc: []const u8, name: []const u8, receipt: []const u8, sequence: u64) !bool {
+    if (comptime !@hasDecl(@TypeOf(txn.*), "openPhysicalCursorAdapter")) return false;
+    if (!mayHaveLegacyRejection(receipt)) return false;
+    const res = @import("execution_resources.zig");
+    const lower = try keys.enrichmentTerminalFailureSequencePrefixAlloc(a, sequence);
+    defer a.free(lower);
+    var cursor = try txn.openPhysicalCursorAdapter();
+    defer cursor.close();
+    var next = try cursor.seekAtOrAfter(lower);
+    var remaining: usize = res.enrichment_terminal_failure_retirement_page_size;
+    while (next) |row| : (next = try cursor.next()) {
+        if (remaining == 0 or !std.mem.startsWith(u8, row.key, lower)) break;
+        remaining -= 1;
+        const marker = res.decodeEnrichmentTerminalFailureMarkerValue(row.value) catch continue;
+        if (marker.generation == 0) continue;
+        var pair = try res.EnrichmentTerminalFailureMarkerPair.init(a, marker.issue_key, sequence);
+        defer pair.deinit(a);
+        if (!std.mem.eql(u8, pair.sequence_key, row.key)) continue;
+        const counter = try keys.enrichmentTerminalFailureGenerationKeyAlloc(a, marker.issue_key);
+        defer a.free(counter);
+        const incarnation = txn.get(counter) catch |err| if (err == error.NotFound) continue else return err;
+        if (incarnation.len != 8 or std.mem.readInt(u64, incarnation[0..8], .big) != marker.generation) continue;
+        const reverse = txn.get(pair.issue_key) catch |err| if (err == error.NotFound) continue else return err;
+        if (!std.mem.eql(u8, reverse, pair.sequence_key)) continue;
+        const raw = txn.get(marker.issue_key) catch |err| if (err == error.NotFound) continue else return err;
+        const Witness = struct {
+            artifact_kind: []const u8,
+            reason: []const u8,
+            doc_key: []const u8,
+            artifact_name: []const u8,
+            generation_error: []const u8,
+            sequence: u64,
+        };
+        var issue = std.json.parseFromSlice(Witness, a, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
+        defer issue.deinit();
+        const item = issue.value;
+        if (item.sequence == sequence and std.mem.eql(u8, item.artifact_kind, "asset") and
+            std.mem.eql(u8, item.reason, "enrichment_failed") and std.mem.eql(u8, item.generation_error, "OcrEvidenceRegression") and
+            std.mem.eql(u8, item.doc_key, doc) and std.mem.eql(u8, item.artifact_name, name))
+        {
+            const rev = try @import("artifact_producer_readiness.zig").localPrimaryRevision(a, txn, doc);
+            return (rev orelse 0) <= sequence;
+        }
+    }
+    return false;
 }

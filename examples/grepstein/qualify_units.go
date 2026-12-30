@@ -40,26 +40,62 @@ type recoveryReceipt struct {
 // Report a known interruption only from the final machine-written suffix.
 // This hint cannot authorize a retry. Antfly checks the current selection,
 // model pin, page binding and cursor before making another call.
-var interruptedRecovery = regexp.MustCompile(`; region_recovery=(Timeout|ReadRequestTimeout|ReadExecutionTimeout|ReadModelLoadTimeout|InferenceCapacityUnavailable|InferenceUpstreamRateLimited|RecoveryWindowElapsed)(?:; region_preflight=true)?; region_calls=([0-8])$`)
+var interruptedRecovery = regexp.MustCompile(`; region_recovery=(Timeout|ReadRequestTimeout|ReadExecutionTimeout|ReadModelLoadTimeout|InferenceCapacityUnavailable|InferenceUpstreamRateLimited|RecoveryWindowElapsed)(; region_preflight=true)?; region_calls=([0-8])$`)
 
 func recoveryInterruption(warning string, receipt recoveryReceipt) string {
+	code, _ := recoveryProgress(warning, receipt)
+	return code
+}
+
+// A failure during preflight leaves all counted slots complete. Otherwise
+// the last call was attempted but cannot have supplied a valid observation.
+func recoveryProgress(warning string, receipt recoveryReceipt) (code string, completed int) {
 	if warning == "" {
-		return ""
+		return "", 0
 	}
 	m := interruptedRecovery.FindStringSubmatch(warning)
 	if m == nil {
-		return ""
+		return "", 0
 	}
-	calls := int(m[2][0] - '0')
+	calls := int(m[3][0] - '0')
 	if calls == 0 {
 		if receipt != (recoveryReceipt{}) {
-			return ""
+			return "", 0
 		}
 	} else if calls != receipt.Calls || receipt.Outcome != "failed" ||
 		(receipt.Route != "detected" && receipt.Route != "quality_retry") || !reviewDigest.MatchString(receipt.ModelHash) {
-		return ""
+		return "", 0
 	}
-	return m[1]
+	if calls > 0 && m[2] == "" && m[1] != "RecoveryWindowElapsed" {
+		calls--
+	}
+	return m[1], calls
+}
+
+// Emit only known machine codes, never the page text or an arbitrary
+// upstream diagnostic. Size describes the fallback, not its accuracy.
+var terminalRecovery = regexp.MustCompile(`; region_recovery=(footer_echo|generated_description|missing_reference|insufficient_band_reference|reference_mismatch|partial|no_supported_layout|unsupported_geometry|output_limit|ReadOutputTruncated|DocumentUnresolved|review_only|unpinned_reader)(?:; region_preflight=true)?; region_calls=[0-8]$`)
+
+func failedReading(old, text, warning string) literalIssue {
+	issue := literalIssue{Reason: "failed_ocr"}
+	switch {
+	case old == text:
+		issue.V1Text = "unchanged"
+	case len(text) < len(old):
+		issue.V1Text = "shorter"
+	case len(text) > len(old):
+		issue.V1Text = "longer"
+	default:
+		issue.V1Text = "changed"
+	}
+	f := ocrFailure{Message: warning}
+	if f.guidance() != "" {
+		issue.ErrorCode = f.code()
+	}
+	if result := terminalRecovery.FindStringSubmatch(warning); result != nil {
+		issue.Recovery = result[1]
+	}
+	return issue
 }
 
 var errPublicationFailed = errors.New("document_artifact_publication_failed")
@@ -149,13 +185,16 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 		}
 		if profile.Evidence == pdfPageEvidence && !visual && (unitsArtifact != corpusUnits || visit != nil) {
 			body["fields"] = []string{"text", "provenance.ocr_attempted", "provenance.ocr_used", "provenance.source_sha256", "provenance.method", "provenance.source_url", "provenance.page_number", "provenance.extraction_status", "provenance.tasks", "provenance.quality"}
-			if baseline != nil && len(comparisons) != 0 && comparisons[0].report != nil {
+			if baseline != nil && (unitsArtifact == corpusUnits || unitsArtifact == secondaryUnits) {
 				body["fields"] = append(body["fields"].([]string), "provenance.extraction_warning")
 			} else if review != nil || unitsArtifact == correctedUnits {
 				body["fields"] = append(body["fields"].([]string), "provenance.extraction_warning", "provenance.ocr_recovery")
 			}
 			if unitsArtifact == correctedUnits {
 				body["fields"] = append(body["fields"].([]string), "provenance.ocr_output_quality", "provenance.native_text_diagnostics", "provenance.ocr_trigger_reasons")
+				if len(comparisons) != 0 && comparisons[0].needsSheetRegions(units, pageSize) {
+					body["fields"] = append(body["fields"].([]string), "provenance.text_regions", "provenance.page_bbox", "provenance.page_rotation")
+				}
 				// A failed window has a mandatory preview. For ordinary
 				// comparisons, inspect the lightweight fields first. Avoid
 				// downloading every sibling's frame on an unrelated review.
@@ -217,6 +256,8 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 									Partial  bool     `json:"partial_review"`
 								} `json:"quality"`
 								Method          string          `json:"method"`
+								PageBox         json.RawMessage `json:"page_bbox"`
+								Rotation        *int            `json:"page_rotation"`
 								Regions         json.RawMessage `json:"text_regions"`
 								Model           string          `json:"reader_model"`
 								Revision        string          `json:"reader_revision"`
@@ -271,7 +312,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 			for offset, hit := range hits {
 				p := hit.Source.Provenance
 				preview := len(comparisons) != 0 && comparisons[0].previewPage == units+offset+1
-				if preview && (slices.Contains(p.Quality.Reasons, "footer_only") || p.Recovery.Outcome == "review" || p.Method == "ocr_retained") ||
+				if preview && (slices.Contains(p.Quality.Reasons, "footer_only") || p.observedCrops() > 0 || p.Method == "ocr_retained") ||
 					needsAlternate(p.Method, p.Quality.Status, p.Recovery.Outcome) || needsScanProof(p.Method, p.Quality.Status, p.Trigger) {
 					fetchAlternate = true
 					break
@@ -324,6 +365,20 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 
 			if profile.Evidence == pdfPageEvidence {
 				p := unit.Provenance
+				// A page can fail quality or identifier checks without
+				// invalidating the source, cursor or numbering of its siblings.
+				// Keep walking only for a diagnostic sink. Emit fixed codes,
+				// never upstream error strings or page text.
+				if unit.Provenance.Page != units+1 {
+					return 0, fmt.Errorf("%s: expected published PDF page %d, got %d", id, units+1, p.Page)
+				}
+				reportPage := func(code string) bool {
+					if len(comparisons) == 0 || comparisons[0].report == nil || comparisons[0].report.add == nil {
+						return false
+					}
+					comparisons[0].report.add(units+1, literalIssue{Reason: code})
+					return true
+				}
 				var reason string
 				if _, failed := slices.BinarySearch(failedPages, units+1); failed {
 					// Only retain the original literal evidence. A generated replacement
@@ -337,7 +392,10 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 					var valid bool
 					reason, valid = literalQuality(*p.Attempted, p.Tasks.OCR, p.Quality.Status, p.Quality.Reasons)
 					if !valid {
-						return 0, fmt.Errorf("%s: incomplete literal OCR on PDF page %d (%s)", id, units+1, reason)
+						if !reportPage("invalid_literal_quality") {
+							return 0, fmt.Errorf("%s: incomplete literal OCR on PDF page %d (%s)", id, units+1, reason)
+						}
+						reason = ""
 					}
 				}
 				if !visual && (expectedPDF != "" || len(failedPages) > 0) {
@@ -349,30 +407,30 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 					}
 				}
 				if !visual && unitsArtifact != corpusUnits && !(baseline != nil && unitsArtifact == secondaryUnits) {
-					if unit.Provenance.Method == "ocr_photo_candidate" && !literalStamp.MatchString(strings.TrimSpace(text)) {
+					if unit.Provenance.Method == "ocr_photo_candidate" && !literalStamp.MatchString(strings.TrimSpace(text)) && !reportPage("invalid_photo_stamp") {
 						return 0, fmt.Errorf("%s: unverified photo candidate on page %d", id, units+1)
 					}
-					if err := candidateEvidence(id, units+1, text); err != nil {
+					if err := candidateEvidence(id, units+1, text); err != nil && !reportPage("invalid_literal_evidence") {
 						return 0, err
 					}
-				}
-				if unit.Provenance.Page != units+1 {
-					return 0, fmt.Errorf("%s: expected published PDF page %d, got %d", id, units+1, unit.Provenance.Page)
 				}
 				plain := p.Method == "pdf_text" && p.OCRUsed != nil && !*p.OCRUsed && p.Tasks.Native == "completed"
 				if visit != nil {
 					origin := literalOrigin{nativeText: plain}
 					if baseline != nil && (unitsArtifact == corpusUnits || unitsArtifact == secondaryUnits) && p.Method == "ocr_text" && p.Status == "completed" &&
-						p.Attempted != nil && *p.Attempted && p.OCRUsed != nil && *p.OCRUsed && (p.Tasks.OCR == "completed" || p.Tasks.OCR == "partial") {
-						// A completed legacy read can have a partial quality task.
-						// Its standalone attachment markers are still synthetic.
-						text = legacyLiteral(text)
-						for token := range strings.SplitSeq(p.Warning, ";") {
-							if strings.TrimSpace(token) == "ocr_numeric_table_hybrid" {
-								origin.legacyHybrid = true
-								break
-							}
+						p.Attempted != nil && *p.Attempted && p.OCRUsed != nil && *p.OCRUsed {
+						machine := !p.Quality.Verified && !p.Quality.Partial && !slices.Contains(p.Quality.Reasons, "partial_review") && !slices.Contains(p.Quality.Reasons, "reviewed_transcript")
+						recorded := p.Tasks.OCR == "completed" || p.Tasks.OCR == "partial"
+						if recorded {
+							text = legacyLiteral(text)
+							origin.legacyMachine = machine
+							origin.legacyHybrid = hybridWarning(p.Warning)
 						}
+						// Pre-task manifests can prove the same numeric rows
+						// only. Require the immutable window locator checked
+						// above and never treat a missing task as completed.
+						early := legacy && expectedPDF != "" && p.Tasks.OCR == "" && p.Tasks.Native == "" && p.Quality.Status == "" && len(p.Quality.Reasons) == 0
+						origin.legacyLedger = machine && (early || recorded) && hybridWarning(p.Warning) && strings.HasPrefix(text, frameStart)
 					}
 					if err := visit(units+1, text, origin); err != nil {
 						return 0, err
@@ -429,12 +487,15 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 						return 0, fmt.Errorf("%s: missing published correction", id)
 					}
 					if len(comparisons) > 0 && comparisons[0].secondary != nil {
+						if comparisons[0].previewPage == units+1 {
+							proof.Suggestions = p.reviewCandidates()
+						}
 						if comparisons[0].previewPage == units+1 && !comparisons[0].report.includes(units+1) {
 							if reason == "footer_only" {
 								proof.Detection = p.reviewDetection()
 							}
 							geometry := reviewGeometry{alternateEvidence: p.alternateEvidence, Method: p.Method, Quality: p.Receipt}
-							proof.Suggestions, proof.Retained = geometry.reviewSuggestions(id, units+1), geometry.retainedReading()
+							proof.Retained = geometry.retainedReading()
 							if proof.Retained != nil && geometry.alternateDisagrees(text) {
 								proof.Retained.Disputed = true
 							}
@@ -444,25 +505,49 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 							return 0, err
 						}
 						report := comparisons[0].report
+						proof.Suggestions.compareOriginal(id, units+1, comparisons[0].primary, text)
 						human := p.Quality.Verified || p.Quality.Partial || slices.Contains(p.Quality.Reasons, "partial_review") || slices.Contains(p.Quality.Reasons, "reviewed_transcript")
+						// Preserve the strict two-reference change and binding in
+						// the journal. Only serving-v1 availability can use a
+						// representation proof, never a failed or reviewed read.
+						if comparisons[0].availableV1 && issue != "" && !human && proof.Correction == nil &&
+							p.Status == "completed" && p.Attempted != nil && *p.Attempted && p.OCRUsed != nil && *p.OCRUsed {
+							ref, n := comparisons[0].primary, units+1
+							if issue == "literal_regression" && p.Method == "ocr_text" && expectedPDF != "" && p.Digest == expectedPDF &&
+								((p.Tasks.OCR == "completed" && ref.ledgers[n] && hybridWarning(p.Warning) && ledgerPreserved(ref.pages[units], text)) ||
+									(ref.sheets[n] && p.Rotation != nil && *p.Rotation == 0 && (p.Tasks.OCR == "completed" || p.Tasks.OCR == "partial" && ref.hybrids[n]) &&
+										positionedSheet(ref.pages[units], text, p.Regions, p.PageBox, ref.hybrids[n]))) {
+								issue = ""
+							} else if issue == "literal_comparison_unsupported" && p.Method == "ocr_retained" &&
+								n <= len(ref.machine) && ref.machine[n-1] && retainedSyntax(ref.pages[units], text) {
+								issue = ""
+							}
+						}
 						if report != nil && report.preview != nil && comparisons[0].previewPage == units+1 {
 							// A failure may authorize a repair only. It never passes
 							// through the verification callback or public export.
 							report.preview.comparison, report.preview.change = binding, change
 							report.preview.SolidPanel = solidPanelHint(p.Trigger, text)
 							report.preview.Text = text
-							report.preview.Suggestions = p.reviewSuggestions(id, units+1)
+							report.preview.Suggestions = proof.Suggestions
 							if report.includes(units+1) || !report.canVerifySibling {
 								units++
 								continue
 							}
 						}
-						if report.includes(units + 1) {
-							// The normal failed-page checks above require retained, nonempty
-							// native text. Even additions to that text require separate review.
-							if report.canVerifySibling && (human || issue != "" || text != comparisons[0].primary.pages[units]) {
-								report.canVerifySibling = false
-							}
+						// Inherited failures keep the journal and fragment checks
+						// of the serving-v1 policy, even during diagnostics.
+						failed := report.includes(units + 1)
+						// The review endpoint requires identical failed siblings even
+						// when availability allows an additive text change.
+						if failed && report.canVerifySibling && (human || issue != "" || text != comparisons[0].primary.pages[units]) {
+							report.canVerifySibling = false
+						}
+						if failed && comparisons[0].availableV1 {
+							_, fresh := slices.BinarySearch(comparisons[0].primary.newFailures, units+1)
+							failed = fresh || issue != "" || human
+						}
+						if failed {
 							// The terminal failure and a possible loss of literal
 							// evidence are independent. Neither is reviewable until
 							// the failed extraction has been repaired.
@@ -471,9 +556,13 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 								if _, newFailure := slices.BinarySearch(comparisons[0].primary.newFailures, units+1); newFailure {
 									failure = "new_ocr_failure"
 								}
-								report.add(units+1, "failed_ocr", solidPanelHint(p.Trigger, text), failure)
+								detail := failedReading(comparisons[0].primary.pages[units], text, p.Warning)
+								detail.V1Issue = failure
+								detail.SolidPanel = solidPanelHint(p.Trigger, text)
+								detail.Check = proofHint(comparisons[0].primary.pages[units], text, p.Trigger)
+								report.add(units+1, detail)
 								if change != "" {
-									report.add(units+1, change, false, issue)
+									report.add(units+1, literalIssue{Reason: change, V1Issue: issue, V1Labels: comparisons[0].primary.contactHint(units+1, text), V2Labels: comparisons[0].secondary.contactHint(units+1, text)})
 								}
 							}
 							units++
@@ -487,7 +576,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 						if comparisons[0].availableV1 {
 							primaryIssue = issue
 						}
-						if comparisons[0].availableV1 && reason == "" && human {
+						if comparisons[0].checkDecisions && reason == "" && human {
 							return 0, fmt.Errorf("%s: inconsistent review metadata on page %d", id, units+1)
 						}
 						proof.allowMissing = comparisons[0].availableV1 && issue == "" &&
@@ -498,11 +587,18 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 								reason = change
 							}
 						}
+						// A clean page needs no new decision in either policy, but
+						// a stale/revoked decision or a displaced fragment still blocks.
+						// Admin only inspects the page requested by the reviewer.
+						if comparisons[0].checkDecisions && reason == "" && !human && proof.Correction == nil {
+							proof.allowMissing = true
+						}
 					}
 				}
 				// A review resolves only the exact disputed evidence the
 				// reviewer saw. Source, stamp and structural checks stay hard.
-				if reason != "" || proof.allowMissing {
+				revisit := len(comparisons) != 0 && comparisons[0].revisitPage == units+1
+				if reason != "" || proof.allowMissing || revisit {
 					blocked := fmt.Errorf("%s: incomplete literal OCR on PDF page %d (%s)", id, units+1, reason)
 					if primaryIssue != "" {
 						blocked = fmt.Errorf("%s: page %d failed v1 comparison (%s)", id, units+1, primaryIssue)
@@ -513,7 +609,11 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 					// A listed terminal failure has already passed the manifest,
 					// v1 failure inventory and literal evidence checks above.
 					retained := proof.allowMissing && p.Status == "failed_ocr"
-					if review == nil || (reason != "" && !nativeReview && !attemptedReview && !retained) {
+					if review == nil || ((reason != "" || revisit) && !nativeReview && !attemptedReview && !retained) {
+						if reportPage(reason) {
+							units++
+							continue
+						}
 						return 0, blocked
 					}
 					if attemptedReview && p.Quality.Status == "needs_review" && p.Method != "ocr_retained" {

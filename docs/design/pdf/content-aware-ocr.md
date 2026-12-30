@@ -233,6 +233,21 @@ bound to the alternate reader and the original render dimensions. Leave
 primary regions and captions empty. Review clients must verify the recovery
 receipt, reader and geometry before showing it.
 
+A complete grounded read can describe four or more images while missing
+all the labels. A footer alone or a few isolated scan marks can conceal
+this gap. For a short native page or a garbled, suspect hidden layer,
+record `grounded_sheet_gap` when the literal read ends in one identifier
+and contains fewer numbered photo labels than images. Require evidence of
+a sheet, a bare footer or the bounded mark pattern. Ordinary prose alone
+does not qualify. The hidden-layer rule also recognizes up to four isolated
+lines consisting of a single `I`, `i` or parenthesis. Keep those characters
+intact. A timeout cannot authorize this fallback. A new complete read owns
+the receipt so reopening an old publication preserves its task inventory.
+For a bound preservation reference, compare the ordered sequence of
+printed filenames, including repeats. A duplicate can replace another
+filename without changing the count. Skip synthetic link targets. If
+retention is unsafe, keep the disagreement visible for review.
+
 If a contact sheet with at least four numbered photo filenames truncates
 and the band planner finds no safe split, a configured detector can still
 identify labels for review. Require matching detector and render geometry.
@@ -261,6 +276,27 @@ page before publication. The failed status can coexist with searchable text
 and tables. Reload that page by its descriptor after batched inference so
 the comparison holds only one previous payload at a time. If literal evidence
 is lost, stop with `OcrEvidenceRegression` and retain the prior generation.
+When two terminal native fallbacks for the same PDF and geometry differ
+only in the placement of detached marks, keep the original failed page
+and its geometry. Never count that as a successful transcription.
+
+For local extraction, commit a terminal rejection with its repair debt in
+the accepted request's bounded receipt. A published generation can have
+failed pages. A `failed` request instead ended before it published. It
+carries the accepted sequence and a machine-readable `error_code`. A new
+request or guarded correction claims a fresh sequence. Late retries and
+publications cannot reopen the rejected attempt. Ordered publications
+remain subject to the replicated authority.
+
+On upgrade, an old incomplete retry can establish `OcrEvidenceRegression`
+only from the exact live repair issue, sequence, document, producer and
+both marker directions at the current ledger incarnation. Limit the search
+to one retirement page. Missing evidence leaves the request pending. A
+worker's progress or latest error cannot establish a request outcome.
+Workers recheck the ticket and the legacy witness in a single snapshot
+after releasing the ordinary probe. They can bind missing consumer
+receipts to the verified predecessor without repeating the rejected read.
+A newer primary or a fresh ticket invalidates the old witness.
 
 An explicit review retry reuses the published primary only after verifying
 the source bytes, position and geometry. Match the saved route, pinned
@@ -766,6 +802,13 @@ search alias.
 
 ## Truncated scans with sparse labels
 
+For a LightOnOCR grounded read, periodically check a bounded suffix of
+generated tokens for a short cycle. Stop only on a degenerate image list,
+a solid run of mask characters, or an uninterrupted run of identical clock
+readings in a small, narrow text block. Keep decoding repeated table cells
+and ordinary numeric rows. A stop reports output truncation and preserves
+the recovery path. It never turns a partial generation into a transcript.
+
 A scanned page can have just two short hidden text lines and a visible
 footer while containing substantial handwriting. After grounding reaches
 the output limit, allow one plain full-page recovery within the existing
@@ -785,6 +828,38 @@ stamped pages, discard the invalid blocks entirely before asking the
 alternate reader for a private suggestion. An invalid caption in a
 description-only producer never triggers a literal read. Timeouts,
 cancellation and capacity errors retain their existing retry policies.
+
+When a sparse stamped page hits the grounding output limit and the policy
+provides `ocr.recovery_render` and at least two recovery slots, split the
+longer axis into overlapping halves. Reuse one bounded render and one
+recovery deadline. Check orientation per crop, map each box back into
+the primary raster and record its actual dimensions, DPI and rotation.
+A truncated first crop still permits the second attempt. A crop that
+reaches the bottom of a failed page can retain body text followed by
+the exact stamp on its own line. Reject a bare, repeated or conflicting
+stamp. Keep the original crop text as private evidence. Store the two
+observations separately with a `regions` receipt. Overlap creates duplicate
+text, so concatenation cannot establish a complete transcript.
+
+If one band yields a review observation and the other abstains, a third
+slot can target one isolated printed label. Scan the same render with
+bounded component storage and cancellation checks. Abstain on ambiguous
+panels. Respect the original deadline and remaining call budget. A failed
+label read cannot erase the previous observation. Record successful crops
+as separate private evidence, with their own geometry and rotation.
+
+A terminal inference failure while verifying a stamped PDF text layer
+can produce one independent plain read from a pinned alternate. Require
+a complete, warning-free result with the expected identifier and valid
+source geometry. This is evidence for review only. It cannot certify the
+layer, clear the original failure or replace an authenticated correction.
+
+Compare numbered contact labels in order, including duplicates, printed
+rating marks and numeric labels in photo grids. Ignore generated image
+links and keep appended PDF rows out of the primary label stream. Check
+the positions of individually grounded labels in display order. Overlap
+or a reversal raises `conflicting_label_boxes`. Keep the original grounding
+for review and fall back to page-level citations on a fresh read.
 
 ### Detector, caption and review lifetimes
 
