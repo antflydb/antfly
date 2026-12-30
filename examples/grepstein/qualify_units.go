@@ -177,14 +177,14 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 	checkAlternate := expectedPDF != "" && unitsArtifact == correctedUnits && baseline == nil
 	fetchAlternate := false
 	for {
-		withGrounding := fetchAlternate || export != nil
+		withGrounding := fetchAlternate
 		body := map[string]any{"fields": []string{"text", "provenance"}, "hierarchy": map[string]any{"children": map[string]any{"level": "unit", "artifact": unitsArtifact, "parent": map[string]any{"level": "source", "id": id}}}, "order_by": []any{map[string]any{"field": "_hierarchy.position", "desc": false}}, "limit": pageSize}
 		if profile.Evidence == pdfPageEvidence && export == nil && unitsArtifact == corpusUnits && visit == nil {
 			// Blank and redacted pages can legitimately have no text. Only request
 			// the source and position needed to prove complete child traversal.
 			body["fields"] = []string{"provenance.source_url", "provenance.page_number", "provenance.extraction_status"}
 		}
-		if profile.Evidence == pdfPageEvidence && !visual && (unitsArtifact != corpusUnits || visit != nil) && export == nil {
+		if profile.Evidence == pdfPageEvidence && !visual && (unitsArtifact != corpusUnits || visit != nil) && (export == nil || unitsArtifact == correctedUnits) {
 			body["fields"] = []string{"text", "provenance.ocr_attempted", "provenance.ocr_used", "provenance.source_sha256", "provenance.method", "provenance.source_url", "provenance.page_number", "provenance.extraction_status", "provenance.tasks", "provenance.quality"}
 			if baseline != nil && (unitsArtifact == corpusUnits || unitsArtifact == secondaryUnits) {
 				body["fields"] = append(body["fields"].([]string), "provenance.extraction_warning")
@@ -192,6 +192,11 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 				body["fields"] = append(body["fields"].([]string), "provenance.extraction_warning", "provenance.ocr_recovery")
 			}
 			if unitsArtifact == correctedUnits {
+				// A literal export needs the public reader attribution. Use
+				// the same lazy private evidence projection as qualification.
+				if export != nil {
+					body["fields"] = append(body["fields"].([]string), "provenance.reader_model", "provenance.reader_revision")
+				}
 				body["fields"] = append(body["fields"].([]string), "provenance.ocr_output_quality", "provenance.native_text_diagnostics", "provenance.ocr_trigger_reasons")
 				if len(comparisons) != 0 && comparisons[0].needsSheetRegions(units, pageSize) {
 					body["fields"] = append(body["fields"].([]string), "provenance.text_regions", "provenance.page_bbox", "provenance.page_rotation")
@@ -648,7 +653,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 					// Only the private decision can clear a preserved-v3 flag.
 					// Keep machine quality separate and omit all journal data.
 					if unitsArtifact == correctedUnits {
-						row.Verified = reason != ""
+						row.Verified = row.Ordinal == export.verifiedOrdinal
 					}
 					if err := export.enc.Encode(row); err != nil {
 						return 0, err

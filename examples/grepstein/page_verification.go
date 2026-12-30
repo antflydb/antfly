@@ -359,6 +359,7 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 // Both coverage policies check decisions on now-unflagged pages. Hold versions for
 // one window, never transcripts or the corpus-wide decision history.
 type verificationChecks struct {
+	export                                   *recordExport
 	checkDecisions                           bool
 	fragments                                map[string]any
 	heads                                    *reviewHeads
@@ -489,6 +490,9 @@ func (c *verificationChecks) check(ctx context.Context, client *http.Client, tab
 		c.confirmed++
 	case "corrected":
 		c.corrected++
+	}
+	if c.export != nil {
+		c.export.verifiedOrdinal = n
 	}
 	c.pages++
 	return nil

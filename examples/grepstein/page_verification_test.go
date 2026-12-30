@@ -173,6 +173,10 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 					t.Fatal("missing alternate receipt projection")
 				}
 				out = json.RawMessage(fmt.Sprintf(`{"responses":[{"status":200,"live_read":%t,"remote_snapshot":%q,"hits":{"hits":[{"_id":"one","hierarchy":{"artifact":{"name":%q}},"_source":{"text":%q,"provenance":{"source_url":%q,"source_sha256":%q,"method":"ocr_retained","page_number":1,"ocr_attempted":true,"ocr_used":true,"extraction_status":"completed","tasks":{"ocr":"completed"},"quality":{"status":"accepted","reasons":[]},"ocr_rendered_width":500,"ocr_rendered_height":900,"grounded_page_json":%q,"ocr_recovery":{"route":"quality_retry","outcome":"review","calls":2,"configured_model_sha256":%q}}}}]}}]}`, liveAlternate && q.Snapshot != "", snapshot, producer, literal, source, hash, frame, reviewHash([]byte("alternate"))))
+				if slices.Contains(q.Fields, "provenance.reader_model") && slices.Contains(q.Fields, "provenance.reader_revision") {
+					const reader = `"provenance":{"reader_model":"reader","reader_revision":"revision",`
+					out = json.RawMessage(bytes.Replace(out.(json.RawMessage), []byte(`"provenance":{`), []byte(reader), 1))
+				}
 				if orphanAlternate {
 					out = json.RawMessage(bytes.Replace(out.(json.RawMessage), []byte(`"ocr_recovery":`), []byte(`"unused":`), 1))
 				}
@@ -447,6 +451,21 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 		revoked := ledger[headKey]
 		delete(ledger, headKey)
 		request(route, nil, 409)
+		exportPath := filepath.Join(t.TempDir(), "clean")
+		checkExport := func(verified bool) {
+			t.Helper()
+			candidate, _ := selectPipeline("v3_preserved")
+			if err := exportRecord(t.Context(), client, table, profile, candidate, row, exportPath, nil); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(exportPath + ".jsonl")
+			var unit datasetUnit
+			if err != nil || json.Unmarshal(raw, &unit) != nil || unit.Verified != verified ||
+				unit.Quality != "accepted" || unit.Text != text || unit.Model != "reader" || unit.Revision != "revision" || bytes.Contains(raw, []byte("alice")) {
+				t.Fatalf("wrong verification on a clean page %s %v", raw, err)
+			}
+		}
+		checkExport(false)
 		t.Run("strict checks clean pages without per-page journal reads", func(t *testing.T) {
 			state := t.TempDir()
 			writeAppendState(t, state, []corpusRecord{row}, corpusConfig{Profile: "pdf"})
@@ -471,6 +490,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 		request(route, &cmd, 200)
 		available("", 0, 1)
 		check("")
+		checkExport(true)
 	})
 	t.Run("inspect a failed window without issuing a verification receipt", func(t *testing.T) {
 		failed = true

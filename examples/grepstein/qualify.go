@@ -919,7 +919,7 @@ func scanRecordWithHeads(ctx context.Context, client *http.Client, tableURL stri
 		q.BaselineFailures = reference.failures
 		q.RetainedFailures = len(failedPages)
 	}
-	receipts := verificationChecks{heads: heads, checkDecisions: checkDecisions}
+	receipts := verificationChecks{heads: heads, checkDecisions: checkDecisions, export: export}
 	if checkDecisions {
 		receipts.fragments, err = reviewProjections(doc, version, int(first), int(last))
 		if err != nil {

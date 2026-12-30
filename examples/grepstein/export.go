@@ -57,12 +57,13 @@ type datasetUnit struct {
 	Correction    string          `json:"correction"`
 }
 type recordExport struct {
-	cached      uint64
-	reused      bool
-	enc         *json.Encoder
-	generation  uint64
-	first       int
-	corrections map[int]string
+	cached          uint64
+	reused          bool
+	enc             *json.Encoder
+	generation      uint64
+	first           int
+	corrections     map[int]string
+	verifiedOrdinal int // Last page with an authenticated decision in this record.
 }
 type exportReceipt struct {
 	ID            string                  `json:"id"`
