@@ -107,9 +107,9 @@ def _seed_join_tables(stateful_api, prefix: str, *, cluster=None) -> tuple[str, 
     seed(
         customers_table,
         inserts={
-            "cust:a": {"name": "Alice", "tier": "gold"},
-            "cust:b": {"name": "Bob", "tier": "silver"},
-            "cust:z": {"name": "Zoe", "tier": "gold"},
+            "cust:a": {"name": "Alice", "tier": "gold", "tenant": "owned"},
+            "cust:b": {"name": "Bob", "tier": "silver", "tenant": "owned"},
+            "cust:z": {"name": "Zoe", "tier": "gold", "tenant": "other"},
         },
         sync_level="write",
     )
@@ -145,6 +145,7 @@ def _joined_query_result(
     join_type: str,
     strategy_hint: str | None = None,
     right_fields: list[str] | None = None,
+    right_filters: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     join_payload: dict[str, Any] = {
         "right_table": customers_table,
@@ -158,6 +159,8 @@ def _joined_query_result(
     }
     if strategy_hint is not None:
         join_payload["strategy_hint"] = strategy_hint
+    if right_filters is not None:
+        join_payload["right_filters"] = right_filters
 
     return stateful_api.query_table(
         docs_table,
@@ -275,6 +278,85 @@ def _assert_right_join(stateful_api, docs_table, customers_table):
         [hit for hit in hits if hit["_source"][joined_name] != "Zoe"], joined_name
     )
 
+    # Membership must be evaluated on the pinned text and document views,
+    # including owners with no matching documents. Zoe remains unmatched.
+    filtered = _joined_query_result(
+        stateful_api,
+        docs_table,
+        customers_table,
+        join_type="right",
+        right_filters={"filter_query": {"query": "tier:gold"}},
+    )
+    assert _join_profile(filtered)["rows_unmatched_right"] == 1
+    selected = [hit["_source"] for hit in _result_hits(filtered)]
+    assert len(selected) == 41
+    assert all(row[joined_tier] == "gold" for row in selected)
+    assert {(row["title"], row[joined_name]) for row in selected} == {
+        (None, "Zoe"),
+        *((f"Doc {i}", "Alice") for i in range(0, 80, 2)),
+    }
+
+    # Use the same conjunction as a mandatory row grant. The stored
+    # tenant field is deliberately absent from the projected columns.
+    restricted = _joined_query_result(
+        stateful_api,
+        docs_table,
+        customers_table,
+        join_type="right",
+        right_filters={
+            "filter_query": {
+                "conjuncts": [
+                    {"query": "tier:gold"},
+                    {"term": {"path": "tenant", "term": "owned"}},
+                ]
+            }
+        },
+    )
+    rows = [hit["_source"] for hit in _result_hits(restricted)]
+    assert len(rows) == 40
+    assert {(row["title"], row[joined_name]) for row in rows} == {
+        (f"Doc {i}", "Alice") for i in range(0, 80, 2)
+    }
+
+    # Primary IDs have no text posting. The index admits Alice and Zoe,
+    # the key predicate admits Bob and Zoe. Only Zoe satisfies both.
+    by_key = _joined_query_result(
+        stateful_api,
+        docs_table,
+        customers_table,
+        join_type="right",
+        right_filters={
+            "filter_query": {
+                "conjuncts": [
+                    {"query": "tier:gold"},
+                    {"ids": ["cust:b", "cust:z"]},
+                ]
+            }
+        },
+    )
+    unmatched = [hit["_source"] for hit in _result_hits(by_key)]
+    assert [(row["title"], row[joined_name]) for row in unmatched] == [(None, "Zoe")]
+
+
+def _assert_ranked_source_filters(api, docs):
+    # Both IDs match the text query. Excluding Doc 1 leaves the second
+    # candidate, even with a one-row page and a cold owner.
+    result = api.query_table(
+        docs,
+        {
+            "full_text_search": {"query": "body:distributed AND body:join"},
+            "filter_query": {"ids": ["01_doc_001", "4f_doc_079", "missing"]},
+            "exclusion_query": {"term": "Doc 1", "field": "title"},
+            "fields": ["title"],
+            "limit": 1,
+        },
+    )
+    assert [hit["_source"]["title"] for hit in _result_hits(result)] == ["Doc 79"]
+    assert _result_response(result)["hits"]["total"] == {
+        "value": 1,
+        "relation": "exact",
+    }
+
 
 @both_replication_backends
 def test_replicated_joins_preserve_multiplicity_after_cold_quorum(
@@ -284,6 +366,7 @@ def test_replicated_joins_preserve_multiplicity_after_cold_quorum(
     docs, customers = _seed_join_tables(replicated_api, "cold_join", cluster=cluster)
     _assert_shuffle_join(replicated_api, docs, customers)
     _assert_right_join(replicated_api, docs, customers)
+    _assert_ranked_source_filters(replicated_api, docs)
 
     # The writing gateway and original catalog voter stay offline. A
     # successful result must include every match on a cold majority.
@@ -294,6 +377,7 @@ def test_replicated_joins_preserve_multiplicity_after_cold_quorum(
     read_committed_document(api, f"/tables/{customers}/documents/cust:z")
     _assert_shuffle_join(api, docs, customers)
     _assert_right_join(api, docs, customers)
+    _assert_ranked_source_filters(api, docs)
 
 
 def test_distributed_join_still_works_after_standalone_restart(stateful_api):

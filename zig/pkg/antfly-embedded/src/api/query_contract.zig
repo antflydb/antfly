@@ -8749,7 +8749,9 @@ fn buildProfileValue(
         // "Shared IR"); JSON, SQL and Cypher requests that agree share it.
         var plan_arena = std.heap.ArenaAllocator.init(alloc);
         defer plan_arena.deinit();
-        const plan = try @import("query_plan.zig").fromRequest(plan_arena.allocator(), table_name, req);
+        // Expose the same catalog label as the response. Revision tokens and
+        // storage routing still bind the physical identity.
+        const plan = try @import("query_plan.zig").fromRequest(plan_arena.allocator(), req.response_table_name orelse table_name, req);
         const plan_json = try @import("query_plan.zig").encodeAlloc(plan_arena.allocator(), plan);
         const plan_value = try std.json.parseFromSliceLeaky(std.json.Value, alloc, plan_json, .{ .allocate = .alloc_always });
         try parsed.value.object.put(alloc, "plan", plan_value);

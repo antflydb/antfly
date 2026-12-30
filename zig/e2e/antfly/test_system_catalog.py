@@ -3605,14 +3605,26 @@ def _assert_scoped_joins(api, num_shards, *, cluster=None):
                 "customer_id": "customer"
             }
             assert wait_until(single_voters, timeout_s=30) == before
+
+        def check_plan(response):
+            assert response["table"] == f"{database}.public.docs"
+            assert response["profile"]["plan"][0] == {
+                "source": {"table": response["table"]}
+            }
+            assert "table:" not in json.dumps(response)
+
+        plain = {"full_text_search": {"match_all": {}}, "profile": True}
+        check_plan(api.post(docs + "/query", plain)["responses"][0])
+
         for target, expected in (
             ({"right_table": literal}, "literal"),
             ({"right_target": {"database": database, "table": "customers"}}, "scoped"),
         ):
-            for strategy in ("index_lookup", "broadcast"):
+            for strategy in ("index_lookup", "broadcast", "shuffle"):
                 body = {
                     "full_text_search": {"match_all": {}},
                     "limit": 10,
+                    "profile": True,
                     "join": {
                         "strategy_hint": strategy,
                         **target,
@@ -3621,11 +3633,18 @@ def _assert_scoped_joins(api, num_shards, *, cluster=None):
                     },
                 }
                 response = api.post(docs + "/query", body)["responses"][0]
-                assert response["table"] == f"{database}.public.docs"
+                check_plan(response)
+                profile = response["profile"]["join"]
+                assert profile["strategy_used"] == strategy, profile
+                assert profile["planner_used_stats"] is True
+                assert profile["rows_matched"] == 1
+                assert not profile.get("forced_broadcast_fallback", False)
+                if strategy == "shuffle":
+                    assert profile["shuffle_partitions"] > 0
+                    assert profile["worker_attempts"]
                 hits = response["hits"]["hits"]
                 assert len(hits) == 1, response
                 assert hits[0]["_source"][literal + ".name"] == expected
-                assert "table:" not in json.dumps(response)
         both = {
             "full_text_search": {"match_all": {}},
             "join": {

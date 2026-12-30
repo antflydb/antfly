@@ -5161,6 +5161,7 @@ pub const ApiHttpServer = struct {
 
     const CatalogJoinExecution = struct {
         server: *ApiHttpServer,
+        primary: ?struct { table: []const u8, label: []const u8 } = null,
         resolver: *CatalogQueryResolver,
         source: table_reads.TableReadSource,
         identity: ?AuthenticatedIdentity,
@@ -5249,7 +5250,11 @@ pub const ApiHttpServer = struct {
         }
         fn plain(ptr: *anyopaque, alloc: std.mem.Allocator, source: table_reads.TableReadSource, table: []const u8, body: []const u8, filter: ?[]const u8, deadline: ?u64, cancellation: ?CancellationToken) anyerror!query_api.QueryResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            return self.server.executePlainPublicTableQuery(alloc, source, table, body, filter, self.identity, deadline, queryEmbeddingSecurityScope(self.identity), cancellation, null, self.resolver);
+            const label = if (self.primary) |primary|
+                if (std.mem.eql(u8, primary.table, table)) primary.label else null
+            else
+                null;
+            return self.server.executePlainPublicTableQuery(alloc, source, table, body, filter, self.identity, deadline, queryEmbeddingSecurityScope(self.identity), cancellation, label, self.resolver);
         }
         fn dispatch(ptr: *anyopaque, alloc: std.mem.Allocator, source: table_reads.TableReadSource, table: []const u8, body: []const u8, filter: ?[]const u8, deadline: ?u64, cancellation: ?CancellationToken) anyerror![]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -18839,12 +18844,13 @@ pub const ApiHttpServer = struct {
             };
             var execution = CatalogJoinExecution{
                 .server = self,
+                .primary = if (response_label) |label| .{ .table = table_name, .label = label } else null,
                 .source = source,
                 .resolver = resolver,
                 .identity = authenticated_identity,
                 .request = join_request,
             };
-            var join_ctx = self.joinContext().withNativeExecutionDeadline(request_deadline_ns).withCancellation(cancellation).withResponseLabel(response_label);
+            var join_ctx = self.joinContext().withNativeExecutionDeadline(request_deadline_ns).withCancellation(cancellation);
             join_ctx.query_execution = execution.context();
             const json = try distributed_join.executeSupportedJoinedPublicTableQueryRequest(join_ctx, &self.join_job_store, alloc, source, table_name, body, row_filter_json, parsed_join.join, parsed_join.foreign_sources);
             {

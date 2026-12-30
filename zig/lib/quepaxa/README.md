@@ -925,6 +925,14 @@ one voter without changing the replicated route. A sealed voter that
 refuses admission triggers a routing refresh. Once submission is possible
 the caller must reconcile an uncertain result before replaying a write.
 
+A [document join](../../pkg/antfly/src/api/distributed_join.zig) captures
+the right table's document view and any text index needed by its filters
+under the same statement fence. Each owner checks that its text projection
+covers the primary documents and has applied the required sequence.
+It returns a digest of the predicate it evaluated. This applies even on
+an empty shard. An owner with a lagging projection cannot report an empty
+match. Separate scans of the same snapshot get independent cursors.
+
 For a [retained transaction](../../pkg/antfly/src/api/completion_admission.zig),
 every participant must agree on whether statement ordering applies. When
 it does, the coordinator collects the durable prepare votes in the frozen
@@ -1918,6 +1926,23 @@ an invariant violation. Run `make -C zig tla-check-quepaxa-membership-five`
 from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
+
+### December 30 UTC ranked queries and document joins
+
+The [join scenarios](../../e2e/antfly/test_joins.py) passed five of five
+cases on a stripped Debug server with SHA-256
+`c7b0d11c3c79526b193f923bb34911b4d500701253d418fbc28c5f3ca8c9bedf`.
+On both Raft and QuePaxa, an outer join kept 40 matches and one unmatched
+customer after a text filter. Adding a tenant condition left 40 matches.
+Combining the text predicate with primary keys left only the unmatched
+customer. A ranked query with two eligible keys, one exclusion and a
+one-row limit returned the remaining document and an exact total of one.
+Both engines repeated the checks after cold quorum recovery.
+
+The same binary passed all six [scoped catalog join
+cases](../../e2e/antfly/test_system_catalog.py) at one and eight shards.
+They distinguish a scoped SQL table from a literal document table with a
+similar name and check the public plan for leaked physical names.
 
 ### December 30 UTC graph writes and catalog recovery
 
