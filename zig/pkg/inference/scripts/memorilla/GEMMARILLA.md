@@ -196,6 +196,52 @@ verifier tied to the head digest. Both `--extract-verified` and
 separate fitted policy. Copy mode and version 1 verified selection keep
 their existing decisions when diagnostics are requested.
 
+### Train the neural candidate reranker
+
+Use a fresh output directory and the same three splits as the linear
+experiment. These commands freeze the head and let both rankers learn
+from the same candidate pools.
+
+```sh
+"$DEV" gpt train-gemmarilla-span --model frozen-head train.jsonl cal.jsonl neural-head \
+  --encoder "$ENCODER" --epochs 0 --top-k 8 --neural-reranker \
+  --rank-epochs 12 --rank-lr 0.001
+"$DEV" gpt eval-gemmarilla-span --model neural-head train.jsonl cal.jsonl test.jsonl \
+  --encoder "$ENCODER" --verified > neural.jsonl
+```
+
+`--neural-reranker` requires `--top-k`. The two rank parameters shown
+above are the defaults. `--epochs` and `--lr` still control only span
+head training. With nonzero head epochs the ranker uses the resulting
+head's features. For a comparison of rerankers alone, start from the
+same frozen head and pass `--epochs 0` to both runs.
+
+The model first fits the 18-feature linear scorer. A two-layer network
+then learns an additive logit correction. Each span contributes its
+first state, last state and mean state, taken from the final normalized
+span transformer output. The mean includes both endpoints and excludes
+the learned null row. The network has 32 tanh units, a hidden bias and
+one scalar output. Its zero-initialized output weights reproduce the
+linear scores before training. The linear coefficients stay fixed.
+
+Training caches pooled states for eligible questions in host memory.
+For the dual head each candidate adds 6 KiB of pooled features. The
+encoder and span transformer run once per ranking example. Each rank
+epoch visits the cached lists in file order in batches of up to 16
+questions. CUDA runs the network, backpropagation and clipped Adam.
+Zig computes the listwise softmax and loss gradient on the host.
+Each question has equal weight regardless of candidate count. The
+verifier then fits on the new passage winners from the calibration split.
+
+The output adds `reranker.safetensors` to the span bundle. The version 3
+`verifier.json` records its SHA-256 alongside the head digest, K and
+linear weights. `--verified` and `--extract-verified` load the neural
+network automatically. Evaluation reports its digest under
+`oracle.neural_sha256`. The emitted candidate ranks still reflect the
+span head ordering. The reranking scores include the neural correction.
+The original copy path and earlier verifier bundles do not request
+hidden-state readback.
+
 ## Precomputed vectors
 
 For the Gemmarilla reader, store the question vector followed by the document
@@ -803,3 +849,78 @@ more answers than this linear ranker recovers. Keep reranking opt-in
 and check acceptance errors on a separate target-domain split before
 deployment. These are extraction results on filtered examples. The
 experiment did not run Gemma generation.
+
+### Neural candidate study on GB10
+
+We held the dual16.v2 head and encoder fixed and paired each neural
+run with a linear run at the same K. Both used the 336 training and
+248 calibration rows from the previous experiment. The neural network
+added 49,216 FP32 parameters. Each run used 12 passes at 0.001 with
+pinned Nix Zig 0.17.0 in Debug mode. The 172 K=8 training lists yielded
+132 optimizer steps. The 209 K=32 lists yielded 168. The matched runs
+shared identical linear coefficients, head digest, eligible candidate
+occurrences, raw scores and oracle counts. Calibration fitted a separate
+verifier on each policy's passage winners.
+
+We also reserved 96 additional questions per source from the local
+semantic training cache using the same short-answer and alignment
+filters. Each had a support-removed control. The 288 positives contained
+285 distinct lowercased answer strings. Their labels were absent from
+the earlier span-study splits, including training and calibration.
+Exact questions and passages were disjoint. This check concerns the
+local experiment and cannot establish novelty to pretrained models.
+These filtered rows are not official benchmark validation splits.
+
+On the 288 new questions, the gold occurrence was available for 185
+at K=8 and 236 at K=32. The table counts the single proposed occurrence
+before verification, correct and wrong acceptances on answerable rows,
+and openings on the separate 288 missing-evidence controls.
+
+| Policy | Exact proposal | Accepted correct | Accepted wrong | Missing opened |
+|---|---:|---:|---:|---:|
+| Original verified | 66 | 2 | 10 | 1 |
+| Linear K=8 | 80 | 5 | 14 | 1 |
+| Neural K=8 | 89 | 6 | 13 | 1 |
+| Linear K=32 | 76 | 3 | 19 | 1 |
+| Neural K=32 | 89 | 6 | 16 | 1 |
+
+At K=8 the network gained 21 exact proposals and lost 12 relative to
+the linear scorer. At K=32 it gained 23 and lost 10. For both neural
+runs the verifier rejected 83 of 89 correct proposals for insufficient
+support. On the previous 96 natural questions the neural and linear
+K=8 scorers each proposed 21 exact spans. The neural policy accepted
+four correctly and four incorrectly, versus five and three for linear.
+On the earlier 92 SQuAD examples the neural K=8 scorer proposed 21
+exact spans versus 25 for linear. Both accepted three correctly and
+eight incorrectly. On synthetic facts both neural runs accepted 94
+of 96 correctly versus 95 for their linear controls. All four rejected
+all 96 synthetic missing cases and 24 conflicts with zero wrong answers
+accepted on the synthetic positives.
+
+#### Larger training and calibration splits
+
+An exploratory K=8 comparison added 384 DROP, 384 SQuAD and 40
+TriviaQA training questions. We added 96, 96 and 12 questions
+respectively for calibration, each paired with a support-removed
+control. Of 1,144 training rows, 682 had an exact candidate and at
+least one competitor. The 656 calibration rows supplied 1,052
+passage winners. We kept the same network and optimizer settings.
+The new questions’ answer strings remained separate from training and
+calibration labels. Both training and calibration changed, so compare
+the two scorers within this experiment.
+
+| Expanded K=8 policy | Exact proposals / 288 | Accepted correct | Accepted wrong | Missing opened / 288 |
+|---|---:|---:|---:|---:|
+| Linear | 78 | 4 | 15 | 1 |
+| Neural | 91 | 6 | 12 | 1 |
+
+The network gained 20 exact proposals and lost seven. Both policies
+picked the correct passage 247 times. The verifier rejected 85
+of the 91 exact proposals. On the previous 96 natural questions both
+proposed 24 exact spans. On synthetic facts the linear policy accepted
+94 exact answers and the neural policy accepted 93, with no wrong
+acceptances, missing openings or conflict openings. Keep the neural
+scorer opt-in. The evidence verifier needs a separate evaluation of
+which correct candidates it rejects and which wrong ones it accepts
+before these extraction gains can justify a change in serving defaults.
+These experiments used direct extraction without Gemma generation.

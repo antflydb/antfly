@@ -20,6 +20,9 @@ const service = @import("../server/gemmarilla_service.zig");
 const train = @import("../finetune/gemmarilla_span.zig");
 const Full = @import("../finetune/gemmarilla_span_full.zig").Full;
 const span = @import("../pipelines/memorilla_span.zig");
+const neural = @import("../pipelines/gemmarilla_reranker.zig");
+const trainer = @import("../finetune/gemmarilla_reranker.zig");
+const checkpoint = @import("../finetune/safetensors_checkpoint.zig");
 const candidates = @import("../pipelines/gemmarilla_candidates.zig");
 const copy = @import("../pipelines/gemmarilla_span.zig");
 const file = @import("../util/c_file.zig");
@@ -33,6 +36,9 @@ const Options = struct {
     epochs: usize = 1,
     verified: bool = false,
     top_k: ?usize = null,
+    neural_ranker: bool = false,
+    rank_epochs: ?usize = null,
+    rank_lr: ?f32 = null,
 
     fn parse(args: []const []const u8, training: bool) !Options {
         var opts = Options{};
@@ -40,6 +46,10 @@ const Options = struct {
         var i: usize = 0;
         while (i < args.len) : (i += 1) {
             const key = args[i];
+            if (training and std.mem.eql(u8, key, "--neural-reranker")) {
+                opts.neural_ranker = true;
+                continue;
+            }
             if (training and std.mem.eql(u8, key, "--full-head")) {
                 opts.full = true;
                 continue;
@@ -56,6 +66,10 @@ const Options = struct {
                 const k = try std.fmt.parseInt(usize, args[i], 10);
                 if (k == 0 or k > candidates.limit) return error.InvalidSpanTopK;
                 opts.top_k = k;
+            } else if (training and std.mem.eql(u8, key, "--rank-epochs")) {
+                opts.rank_epochs = try std.fmt.parseInt(usize, args[i], 10);
+            } else if (training and std.mem.eql(u8, key, "--rank-lr")) {
+                opts.rank_lr = try std.fmt.parseFloat(f32, args[i]);
             } else if (training and std.mem.eql(u8, key, "--lr")) {
                 explicit_lr = true;
                 opts.lr = try std.fmt.parseFloat(f32, args[i]);
@@ -63,6 +77,10 @@ const Options = struct {
                 opts.epochs = try std.fmt.parseInt(usize, args[i], 10);
             } else return error.InvalidArguments;
         }
+        if (opts.neural_ranker and opts.top_k == null) return error.MissingSpanTopK;
+        if (!opts.neural_ranker and (opts.rank_epochs != null or opts.rank_lr != null)) return error.MissingNeuralReranker;
+        if (opts.rank_epochs == 0) return error.InvalidRankEpochs;
+        if (opts.rank_lr) |lr| if (!std.math.isFinite(lr) or lr <= 0) return error.InvalidLearningRate;
         if (opts.full and !explicit_lr) opts.lr = 0.00001;
         if (opts.encoder.len == 0) return error.MissingEncoder;
         if (!std.math.isFinite(opts.lr) or opts.lr <= 0) return error.InvalidLearningRate;
@@ -96,7 +114,7 @@ const Mode = union(enum) {
     readout: *train.Readout,
     full: *Full,
     rank: *train.RankTraining,
-    calibrate: struct { samples: *std.ArrayList(train.Sample), model: ?candidates.Reranker },
+    calibrate: struct { samples: *std.ArrayList(train.Sample), model: ?candidates.Reranker, network: ?neural.Network },
 };
 
 fn pass(a: A, svc: *service.Service, mode: Mode, examples: []const train.Example, lr: f32) !f64 {
@@ -115,16 +133,17 @@ fn pass(a: A, svc: *service.Service, mode: Mode, examples: []const train.Example
         const bounds = try span.docBounds(tmp, input.counts);
         switch (mode) {
             .rank => |set| {
-                var scores = try loaded.device.?.forward(tmp, &loaded.head, input.features, input.counts);
+                var scores = try loaded.device.?.forwardWithContext(tmp, &loaded.head, input.features, input.counts, set.hidden != null);
                 defer scores.deinit();
                 const pool = try candidates.extract(tmp, &svc.sp, texts, vectors, input, bounds, scores, set.top_k, null);
-                try set.add(a, example, pool);
+                try set.add(a, example, pool, scores.context);
             },
             .calibrate => |cal| {
-                var scores = try loaded.device.?.forward(tmp, &loaded.head, input.features, input.counts);
+                var scores = try loaded.device.?.forwardWithContext(tmp, &loaded.head, input.features, input.counts, cal.network != null);
                 defer scores.deinit();
                 if (cal.model) |model| {
-                    const pool = try candidates.extract(tmp, &svc.sp, texts, vectors, input, bounds, scores, model.top_k, model);
+                    const proposals = try candidates.extract(tmp, &svc.sp, texts, vectors, input, bounds, scores, model.top_k, model);
+                    const pool = if (cal.network) |net| try net.rerank(tmp, scores.context.?, proposals) else proposals;
                     for (0..bounds.len) |i| {
                         const p = pool.winner(i) orelse continue;
                         try cal.samples.append(a, .{ .x = p.support(), .positive = example.matches(p.document, p.offset, p.answer) });
@@ -184,7 +203,7 @@ fn pack(a: A, loaded: *const copy.Loaded, mode: Mode) ![]u8 {
     return bytes;
 }
 
-fn save(a: A, io: std.Io, output: []const u8, loaded: *const copy.Loaded, bytes: []const u8, samples: []const train.Sample, model: ?candidates.Reranker) !void {
+fn save(a: A, io: std.Io, output: []const u8, loaded: *const copy.Loaded, bytes: []const u8, samples: []const train.Sample, model: ?candidates.Reranker, contextual: ?neural.Weights) !void {
     var config = loaded.config;
     const hash = digest(bytes);
     config.weights_sha256 = &hash;
@@ -199,6 +218,16 @@ fn save(a: A, io: std.Io, output: []const u8, loaded: *const copy.Loaded, bytes:
     var dir = try cwd.openDir(io, output, .{});
     defer dir.close(io);
     try write(io, dir, "span-head.safetensors", bytes);
+    if (contextual) |w| {
+        const path = try std.fs.path.join(a, &.{ output, neural.filename });
+        try checkpoint.saveControlled(a, path, &.{
+            .{ .name = "input.weight", .shape = &.{ neural.units, w.width }, .data = w.input },
+            .{ .name = "input.bias", .shape = &.{neural.units}, .data = w.bias },
+            .{ .name = "output.weight", .shape = &.{ 1, neural.units }, .data = w.output },
+        }, null, true);
+        verifier.schema = "antfly.gemmarilla.evidence.v3";
+        verifier.neural_sha256 = try a.dupe(u8, &digest(try file.readFileMax(a, path, neural.max_bytes)));
+    }
     try write(io, dir, "verifier.json", try std.json.Stringify.valueAlloc(a, verifier, .{ .emit_null_optional_fields = false }));
     try write(io, dir, "span.json", try std.json.Stringify.valueAlloc(a, config, .{}));
     var checked = try copy.Loaded.load(a, output, .verified);
@@ -240,17 +269,22 @@ pub fn tune(a: A, io: std.Io, args: direct.Args) !void {
     loaded.head.deinit();
     loaded.head = trained;
     try loaded.prepare(a, &svc.enc.cb);
+    var contextual: ?neural.Weights = null;
     const model = if (opts.top_k) |k| blk: {
-        var set = train.RankTraining{ .top_k = k };
+        var set = train.RankTraining{ .top_k = k, .hidden = if (opts.neural_ranker) loaded.head.hidden else null };
         defer set.deinit(a);
         _ = try pass(a, svc, .{ .rank = &set }, training, opts.lr);
         std.debug.print("rank_queries={d} rank_candidates={d} top_k={d}\n", .{ set.groups.items.len, set.rows.items.len, k });
-        break :blk try set.fitRanker();
+        const linear = try set.fitRanker();
+        if (opts.neural_ranker) contextual = try trainer.fit(a, tmp, &svc.enc.cb, &set, linear, opts.rank_epochs orelse 12, opts.rank_lr orelse 0.001);
+        break :blk linear;
     } else null;
+    const network = if (contextual) |w| try neural.Network.init(&svc.enc.cb, w) else null;
+    defer if (network) |net| net.deinit();
     var samples: std.ArrayList(train.Sample) = .empty;
     defer samples.deinit(a);
-    _ = try pass(a, svc, .{ .calibrate = .{ .samples = &samples, .model = model } }, calibration, opts.lr);
-    try save(tmp, io, args.rest[2], loaded, bytes, samples.items, model);
+    _ = try pass(a, svc, .{ .calibrate = .{ .samples = &samples, .model = model, .network = network } }, calibration, opts.lr);
+    try save(tmp, io, args.rest[2], loaded, bytes, samples.items, model, contextual);
     std.debug.print("verifier_candidates={d} output={s}\n", .{ samples.items.len, args.rest[2] });
 }
 
@@ -313,6 +347,7 @@ pub fn evaluate(a: A, io: std.Io, args: direct.Args) !void {
         .hits_at_k = oracle.hits[0..k],
         .recall_at_k = recall[0..k],
         .reranked = reranker != null,
+        .neural_sha256 = if (svc.loaded.?.verifier) |v| v.neural_sha256 else null,
     } }, .{});
     try std.Io.File.stdout().writeStreamingAll(io, summary);
     try std.Io.File.stdout().writeStreamingAll(io, "\n");

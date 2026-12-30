@@ -313,19 +313,22 @@ const candidates = @import("../pipelines/gemmarilla_candidates.zig");
 const Features = candidates.Features;
 
 pub const RankTraining = struct {
-    const Group = struct { first: usize, end: usize, gold: usize };
+    pub const Group = struct { first: usize, end: usize, gold: usize };
     top_k: usize,
+    hidden: ?usize = null,
+    inputs: std.ArrayList(f32) = .empty,
     rows: std.ArrayList(Features) = .empty,
     groups: std.ArrayList(Group) = .empty,
 
     pub fn deinit(self: *RankTraining, a: A) void {
+        self.inputs.deinit(a);
         self.rows.deinit(a);
         self.groups.deinit(a);
     }
 
     /// The ranker sees only naturally proposed candidates, including hard
     /// negatives in the right passage. Never inject a label into the pool.
-    pub fn add(self: *RankTraining, a: A, example: Example, pool: candidates.Pool) !void {
+    pub fn add(self: *RankTraining, a: A, example: Example, pool: candidates.Pool, states: ?[]const f32) !void {
         const first = self.rows.items.len;
         var gold: ?usize = null;
         for (pool.docs) |doc| {
@@ -337,6 +340,10 @@ pub const RankTraining = struct {
         if (gold == null or self.rows.items.len - first < 2) {
             self.rows.shrinkRetainingCapacity(first);
             return;
+        }
+        if (self.hidden) |h| {
+            const dest = try self.inputs.addManyAsSlice(a, (self.rows.items.len - first) * 3 * h);
+            try @import("../pipelines/gemmarilla_reranker.zig").poolInputs(dest, h, states orelse return error.InvalidMemorillaStates, pool);
         }
         try self.groups.append(a, .{ .first = first, .end = self.rows.items.len, .gold = gold.? });
     }
@@ -478,10 +485,10 @@ test "Gemmarilla listwise reranking learns second choice and checks conflicts ac
     var doc = [_]candidates.Proposal{ wrong, right };
     var pool = candidates.Pool{ .top_k = 2, .docs = .{ &doc, &.{} } };
     var example = Example{ .question = "Who?", .documents = &.{"Ada Bob Zoe"}, .gold = .{ .document = 0, .start = 8, .end = 11 } };
-    try set.add(a, example, pool);
+    try set.add(a, example, pool, null);
     try std.testing.expectError(error.NoRankableSpanLabels, set.fitRanker());
     example.gold = .{ .document = 0, .start = 4, .end = 7 };
-    try set.add(a, example, pool);
+    try set.add(a, example, pool, null);
     const ranker = try set.fitRanker();
     for (&doc) |*p| p.rerank_score = try ranker.score(p.features);
     const verifier = copy.Verifier{ .schema = "antfly.gemmarilla.evidence.v2", .head_sha256 = "head", .weights = @splat(0), .intercept = 1, .threshold = 0, .reranker = ranker };

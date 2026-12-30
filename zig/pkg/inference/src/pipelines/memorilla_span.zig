@@ -792,6 +792,8 @@ pub const Head = struct {
 
 /// Start/end logits `[T + 1]` (index 0 = no answer).
 pub const Logits = struct {
+    // Optional final normalized states, including the no-answer row.
+    context: ?[]f32 = null,
     allocator: A,
     start: []f32,
     end: []f32,
@@ -813,6 +815,7 @@ pub const Logits = struct {
     }
 
     pub fn deinit(self: *Logits) void {
+        if (self.context) |states| self.allocator.free(states);
         self.allocator.free(self.start);
         self.allocator.free(self.end);
         self.* = undefined;
@@ -869,6 +872,10 @@ fn softmaxRow(row: []f32) void {
 /// One forward over `features [rows, width]` whose documents hold `counts`
 /// tokens each (in order). `io` parallelizes the GEMMs (null: process pool).
 pub fn forward(a: A, io: ?std.Io, head: *const Head, features: []const f32, counts: []const usize) !Logits {
+    return forwardWithContext(a, io, head, features, counts, false);
+}
+
+pub fn forwardWithContext(a: A, io: ?std.Io, head: *const Head, features: []const f32, counts: []const usize, retain: bool) !Logits {
     var rows: usize = 0;
     for (counts) |count| rows = try std.math.add(usize, rows, count);
     if (rows == 0 or features.len != rows * head.width) return error.InvalidMemorillaStates;
@@ -943,7 +950,10 @@ pub fn forward(a: A, io: ?std.Io, head: *const Head, features: []const f32, coun
     const logits = try a.alloc(f32, n * 2);
     defer a.free(logits);
     try linear(io, normed, n, h, head.out_w, head.out_b, logits);
-    return Logits.fromInterleaved(a, logits, n);
+    var result = try Logits.fromInterleaved(a, logits, n);
+    errdefer result.deinit();
+    if (retain) result.context = try a.dupe(f32, normed);
+    return result;
 }
 
 test "Memorilla span split preserves the null row and checks both channels" {

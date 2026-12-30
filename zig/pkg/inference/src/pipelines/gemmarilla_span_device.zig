@@ -176,6 +176,10 @@ pub const DeviceHead = struct {
     }
 
     pub fn forward(self: *const DeviceHead, a: A, head: *const span.Head, features: []const f32, counts: []const usize) !span.Logits {
+        return self.forwardWithContext(a, head, features, counts, false);
+    }
+
+    pub fn forwardWithContext(self: *const DeviceHead, a: A, head: *const span.Head, features: []const f32, counts: []const usize, retain: bool) !span.Logits {
         const cb = self.cb;
         const norm = try self.states(a, head, features, counts);
         const h = head.hidden;
@@ -185,6 +189,9 @@ pub const DeviceHead = struct {
         defer cb.free(logits);
         const data = try cb.toFloat32(logits, a);
         defer a.free(data);
-        return span.Logits.fromInterleaved(a, data, n);
+        var result = try span.Logits.fromInterleaved(a, data, n);
+        errdefer result.deinit();
+        if (retain) result.context = try cb.toFloat32(norm, a);
+        return result;
     }
 };

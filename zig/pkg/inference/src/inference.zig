@@ -259,6 +259,7 @@ test {
     _ = @import("finetune/gemmarilla_eval.zig");
     _ = @import("finetune/gemmarilla_span.zig");
     _ = @import("finetune/gemmarilla_span_full.zig");
+    _ = @import("finetune/gemmarilla_reranker.zig");
     _ = @import("finetune/gemmarilla_answer.zig");
     _ = @import("finetune/laya/objective.zig");
     _ = @import("finetune/laya/training_test.zig");
