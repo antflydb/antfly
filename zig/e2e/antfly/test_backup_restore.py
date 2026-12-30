@@ -8708,9 +8708,19 @@ def test_mixed_profile_probe_rejects_retired_runner_up(monkeypatch, retired):
     )
 
 
-def _verify_vector_files(binary, primary, owner, ring, *additional):
+def _verify_vector_files(
+    binary, primary, owner, ring, *additional, recovery_notes=None
+):
     verify_index_lsm(binary, primary, owner, ring, "terms", "sparse")
-    return verify_dense_postings(binary, primary, owner, ring, "dense", *additional)
+    return verify_dense_postings(
+        binary,
+        primary,
+        owner,
+        ring,
+        "dense",
+        *additional,
+        recovery_notes=recovery_notes,
+    )
 
 
 def _wait_vector_files(cluster, groups, *, released_writer=None, nodes=None):
@@ -11035,6 +11045,105 @@ def test_vector_writer_progress_requires_each_checkpoint_before_reaudit(tmp_path
     assert not moved()
     vectors.write_bytes(b"prefix")
     assert moved()
+
+
+@pytest.mark.parametrize(
+    "scenario,drains,outcome",
+    [
+        ("clean", 0, nullcontext()),
+        ("recover", 1, nullcontext()),
+        ("catchup", 2, nullcontext()),
+        ("invalid", 0, pytest.raises(ValueError, match="unauthenticated frame")),
+        ("replay", 0, pytest.raises(ValueError, match="failed index read")),
+        ("drain", 1, pytest.raises(AssertionError, match="voter drain failed")),
+        ("unmoved", 1, pytest.raises(AssertionError, match="writer did not recover")),
+        (
+            "persistent",
+            3,
+            pytest.raises(AssertionError, match="uncommitted vector WALs"),
+        ),
+    ],
+)
+def test_rolling_rewrap_requires_a_verified_writer_cut(
+    tmp_path, monkeypatch, scenario, drains, outcome
+):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    import voter_qualification as voter
+
+    # A portable import can leave an LSM-owned index with no idle writer
+    # publication. The fake writer changes CURRENT only on a clean drain.
+    wal = tmp_path / "wal-2.afpw"
+    wal.write_bytes(b"pending")
+    current = tmp_path / "CURRENT"
+    current.write_bytes(b"before")
+    target = SimpleNamespace(
+        data_node_ids=(4, 5, 6),
+        data_api_urls=("first", "second", "third"),
+        data_procs=[Mock(), Mock(), Mock()],
+    )
+    original = target.data_procs[1]
+    original.poll.return_value = None
+    indexes = Mock()
+    controller = Mock()
+    topology = (1, {11, 12, 13})
+    rows = {"key": {"body": "value"}}
+    stops = []
+
+    def restart(*, metadata, index):
+        assert not metadata and index == 1
+        writer = target.data_procs[index] = Mock()
+        writer.poll.return_value = None
+
+        def finish(*, timeout):
+            assert timeout > 0
+            writer.kill.assert_not_called()
+            writer.send_signal.assert_called_once_with(signal.SIGTERM)
+            assert indexes.check.call_count == len(stops) + 1
+            stops.append(writer)
+            if scenario not in ("unmoved", "drain"):
+                staged = current.with_suffix(".next")
+                staged.write_bytes(b"sealed")
+                staged.replace(current)
+            return 1 if scenario == "drain" else 0
+
+        writer.wait.side_effect = finish
+
+    def scan(cluster, groups, nodes, *, recovery_notes):
+        assert cluster is target and groups == topology[1] and nodes == [5]
+        target.data_procs[1].wait.assert_called_once()
+        if scenario == "invalid":
+            raise ValueError("unauthenticated frame")
+        if scenario == "clean" or (
+            scenario != "persistent" and len(stops) >= drains and stops
+        ):
+            return set()
+        recovery_notes[wal] = {"generation": 2}
+        return {wal}
+
+    target.restart_crashed_node = restart
+    indexes.audit.side_effect = scan
+    if scenario == "replay":
+        indexes.check.side_effect = ValueError("failed index read")
+    reads = Mock()
+    monkeypatch.setattr(voter.backup, "_assert_group_local_rows", reads)
+    with outcome:
+        voter.Migration(None, None)._stop_for_rewrap(
+            target, topology, rows, 1, indexes, controller
+        )
+    original.kill.assert_called_once()
+    assert len(stops) == drains
+    assert controller.observe.call_count == 1 + drains
+    assert indexes.audit.call_count == 1 + drains - (scenario == "drain")
+    reads.assert_any_call(
+        target, topology, rows, voters=(0, 2), consistency="read_index"
+    )
+    if drains or scenario == "replay":
+        indexes.check.assert_called_with(
+            target, topology[1], indexes.redirected, receiver=(5, "second")
+        )
+        reads.assert_any_call(target, topology, rows, consistency="read_index")
 
 
 def _membership_observation(snapshots, group, voters):
@@ -25884,7 +25993,7 @@ class _IndexedHandoff:
         )
         return updates
 
-    def audit(self, cluster, groups, nodes):
+    def audit(self, cluster, groups, nodes, *, recovery_notes=None):
         default_ring = Path(
             cluster.process_env[f"ANTFLY_{cluster.backend.upper()}_PRIMARY_KEYRING"]
         )
@@ -25899,7 +26008,13 @@ class _IndexedHandoff:
                 )[0]
                 verify_graph_files(cluster.cli_binary, primary, owner, ring)
                 pending.update(
-                    _verify_vector_files(cluster.cli_binary, primary, owner, ring)
+                    _verify_vector_files(
+                        cluster.cli_binary,
+                        primary,
+                        owner,
+                        ring,
+                        recovery_notes=recovery_notes,
+                    )
                 )
         return pending
 

@@ -821,31 +821,63 @@ class Migration:
     def _stop_for_rewrap(self, target, topology, rows, index, indexes, controller):
         node = target.data_node_ids[index]
         live = tuple(i for i in range(len(target.data_node_ids)) if i != index)
+        progress = []
         for attempt in range(4):
             controller.before = controller.observe()
             process = target.data_procs[index]
-            process.kill()
-            process.wait(timeout=10)
+            assert process.poll() is None, ("voter exited before stop", node)
+            if attempt == 0:
+                # Exercise abrupt loss even when no recovery is needed.
+                process.kill()
+                process.wait(timeout=10)
+            else:
+                # Imported LSM posting sidecars need not own mutation
+                # authority. Their writer can publish the authenticated
+                # extent at drain even when idle publication is ineligible.
+                process.send_signal(signal.SIGTERM)
+                status = process.wait(timeout=30)
+                assert status == 0, ("voter drain failed", node, status)
             backup._assert_group_local_rows(
                 target, topology, rows, voters=live, consistency="read_index"
             )
             if not indexes:
                 return
-            pending = indexes.audit(target, topology[1], [node])
+            notes = {}
+            pending = indexes.audit(target, topology[1], [node], recovery_notes=notes)
             if not pending:
+                # A changed CURRENT alone is insufficient. Re-audit the
+                # complete stopped store and every previously pending WAL.
+                assert all(moved() for moved in progress), (
+                    "vector writer did not recover",
+                    node,
+                )
                 return
-            # A writer can have authenticated appends beyond its last
-            # committed checkpoint. Only the engine may recover those.
-            assert attempt < 3, ("uncommitted vector WALs", node, len(pending))
-            advanced = backup._vector_writer_progress(pending)
+            # Only the native writer may recover an authenticated suffix.
+            # Reopen this voter and exercise its index paths before draining.
+            assert attempt < 3, (
+                "uncommitted vector WALs",
+                node,
+                len(pending),
+                [
+                    (
+                        wal.name,
+                        wal.with_name("AUTHORITY").is_file(),
+                        any(p.name.startswith(".repair-shadow-") for p in wal.parents),
+                        notes[wal],
+                    )
+                    for wal in sorted(pending)[:6]
+                ],
+            )
+            progress.append(backup._vector_writer_progress(pending))
             target.restart_crashed_node(metadata=False, index=index)
             backup._assert_group_local_rows(
                 target, topology, rows, consistency="read_index"
             )
-            assert backup.wait_until(advanced, timeout_s=30, interval_s=0.25), (
-                "vector writer did not recover",
-                node,
-                [wal.name for wal in pending],
+            indexes.check(
+                target,
+                topology[1],
+                indexes.redirected,
+                receiver=(node, target.data_api_urls[index]),
             )
 
     def _roll(self, target, session, topology, rows, markers, indexes, primary_ids):
