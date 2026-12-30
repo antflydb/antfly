@@ -1706,6 +1706,27 @@ pub const MultiRaft = struct {
         );
     }
 
+    fn drainDurableControl(
+        self: *MultiRaft,
+        group_id: core.types.GroupId,
+        grp: *group_mod.Group,
+        incarnation: u64,
+        outbox: *TransportOutbox,
+        durable_term: core.types.Term,
+        durable_index: core.types.Index,
+        allow_reads: bool,
+    ) !bool {
+        const heartbeat_messages = self.cfg.max_pending_outbound_messages -| self.pending_outbox.len() -| outbox.len();
+        const heartbeat_bytes = if (self.pending_outbox.isEmpty() and outbox.isEmpty())
+            @max(self.cfg.max_pending_outbound_bytes, self.cfg.max_single_outbound_ready_bytes)
+        else
+            self.cfg.max_pending_outbound_bytes -| self.pending_outbox.approxBytes() -| outbox.approxBytes();
+        const heartbeats = try grp.raw_node.takeDurabilityIndependentControl(self.alloc, durable_term, durable_index, allow_reads, heartbeat_messages, heartbeat_bytes);
+        defer core.message.freeMessages(self.alloc, heartbeats);
+        try outbox.appendMessages(self.alloc, group_id, incarnation, heartbeats);
+        return heartbeats.len != 0;
+    }
+
     fn processReadyIntoOutbox(
         self: *MultiRaft,
         group_id: core.types.GroupId,
@@ -1756,14 +1777,7 @@ pub const MultiRaft = struct {
             }
             // Completed I/O can still wait for apply/transport capacity. Keep
             // durability-independent heartbeats live in both waiting states.
-            const heartbeat_messages = self.cfg.max_pending_outbound_messages -| self.pending_outbox.len() -| outbox.len();
-            const heartbeat_bytes = if (self.pending_outbox.isEmpty() and outbox.isEmpty())
-                @max(self.cfg.max_pending_outbound_bytes, self.cfg.max_single_outbound_ready_bytes)
-            else
-                self.cfg.max_pending_outbound_bytes -| self.pending_outbox.approxBytes() -| outbox.approxBytes();
-            const heartbeats = try grp.raw_node.takeDurabilityIndependentControl(self.alloc, pending.operation.durable_term, pending.operation.durable_index, pending.kind != .ready, heartbeat_messages, heartbeat_bytes);
-            defer core.message.freeMessages(self.alloc, heartbeats);
-            try outbox.appendMessages(self.alloc, group_id, pending.incarnation, heartbeats);
+            const sent_control = try self.drainDurableControl(group_id, grp, pending.incarnation, outbox, pending.operation.durable_term, pending.operation.durable_index, pending.kind != .ready);
             var reads_progressed = false;
             if (grp.raw_node.raft.read_states.items.len != 0 and
                 self.hasApplyCapacity(group_id, 1, approxReadStatesSize(grp.raw_node.raft.read_states.items)))
@@ -1779,7 +1793,7 @@ pub const MultiRaft = struct {
                 }
             }
             self.scheduler.deferReady(group_id);
-            return heartbeats.len != 0 or reads_progressed;
+            return sent_control or reads_progressed;
         }
         // A completed append can make a committed prefix ready for apply
         // on the very turn a checkpoint becomes due. Drain that already
@@ -1971,7 +1985,15 @@ pub const MultiRaft = struct {
             }
             self.metrics.apply_queue_denials += 1;
             self.scheduler.deferReady(group_id);
-            return false;
+            // A blocked projection can fill its queue with local ReadStates.
+            // Keep the leader's independent read-index probes moving. There
+            // is no outstanding persistence here. Extract only heartbeats
+            // from the previously accepted term, leaving the rest of this
+            // Ready (including reads, appends and votes) unaccepted.
+            const durable = grp.raw_node.prev_hard_state;
+            if (grp.raw_node.raft.hard_state.voted_for != durable.voted_for) return false;
+            const incarnation = self.group_incarnations.get(group_id) orelse return error.UnknownGroup;
+            return self.drainDurableControl(group_id, grp, incarnation, outbox, durable.current_term, 0, false);
         }
         if (diagnostics) |diag| diag.capacity_check_elapsed_ns = clock.elapsedSinceNs(capacity_check_start_ns);
 
