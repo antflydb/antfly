@@ -34,6 +34,13 @@ pub const Reader = enum {
 
     pub fn identify(bytes: []const u8) !Reader {
         const hash = model.digest(bytes);
+        for (std.enums.values(Reader)) |variant| {
+            if (std.mem.eql(u8, &hash, &variant.checkpointDigest())) return variant;
+        }
+        return error.UnrecognizedReader;
+    }
+
+    pub fn checkpointDigest(self: Reader) [64]u8 {
         const hashes = std.enums.EnumArray(Reader, []const u8).init(.{
             .general = "cbb1dc04720766a67ea1e009dd00012c2308d90290ce5ce7b7e530aade72092f",
             .qa = "6684d2a65c3dbc4be1414ccfb5db4061fbaff24b8145ee8efcdf38055be73ccf",
@@ -41,10 +48,7 @@ pub const Reader = enum {
             .pmv2 = "e10af1a94b685b69e8ae5f52f25ce3f1b3fc85c24f0638790ca7eefd585f27b4",
             .qwen = "3a7ec610dc29818c2aa29c3867d3be3e69908a191a94d0d6f0f416d564d3470e",
         });
-        for (std.enums.values(Reader)) |variant| {
-            if (std.mem.eql(u8, &hash, hashes.get(variant))) return variant;
-        }
-        return error.UnrecognizedReader;
+        return hashes.get(self)[0..64].*;
     }
 
     pub fn config(self: Reader) model.Config {
@@ -135,8 +139,10 @@ pub fn load(a: A, bytes: []const u8, sink: anytype) !Reader {
 
 pub const NativeSink = struct {
     store: *native.WeightStore,
+    projection: ?@import("../models/gemmarilla_projection.zig").Adapter = null,
 
     pub fn put(self: NativeSink, name: []const u8, shape: []const i64, values: []f32) !void {
+        if (self.projection) |adapter| try adapter.apply(name, values);
         const a = self.store.allocator;
         const key = try a.dupe(u8, name);
         errdefer a.free(key);

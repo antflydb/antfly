@@ -62,3 +62,93 @@ encoder and normalization as the text path. The runner writes 16 rows of
 ```sh
 "$RUN" --cuda "$GEMMARILLA/model.safetensors" input.f32 > memory.f32
 ```
+
+## Fine-tune the projection on CUDA
+
+The development command trains the final 768-to-2,560 projection and bias
+(1,968,640 F32 parameters). The query slots, attention blocks, encoder and
+decoder stay frozen. Start with a released Gemmarilla SafeTensors file.
+The original reader remains unchanged.
+
+Run from `zig/pkg/inference` with Zig 0.17.0 and CUDA available.
+
+```sh
+ZIG_GLOBAL_CACHE_DIR="$PWD/.zig-cache/global" python3 ../../tools/run_bounded_zig_build.py -- \
+  build dev-cli -Ddev-architectures=gpt -Dcuda=true -Dmetal=false
+DEV=zig-out/bin/antfly-inference-dev
+"$DEV" gpt train-gemmarilla --model "$GEMMARILLA/model.safetensors" \
+  evidence.jsonl support.projection --epochs 3 --lr 0.00001
+```
+
+Each JSONL line names one file in the precomputed vector format above.
+Paths are relative to the process working directory unless absolute.
+Keep the question first and preserve the order of the retrieved passages.
+
+```json
+{"vectors":"examples/retreat.f32","evidence":[1]}
+```
+
+For this example the file contains a question, a distractor and a supporting
+passage. Evidence indices start at zero for the first document. Supply at
+least one unique supporting passage and at least one distractor. The teacher
+uses the frozen base reader on just the supporting passages. The student
+sees every passage and minimizes mean squared error over the 16 × 2,560
+teacher memory values. This objective measures agreement with the teacher.
+Evaluate generated answers separately on held-out documents.
+
+The trainer processes examples in file order with one Adam update per
+example, global gradient norm clipping at 1, no weight decay and a default
+learning rate of 1e-5. Losses are measured before each update. Use a fresh
+output path. `--resume support.projection` loads the learned parameters
+and starts fresh optimizer moments. The evidence teacher stays on the
+original released weights.
+
+To serve, keep `reader` pointing to the matching released file and set
+`projection_adapter` to the absolute path of the output file on the
+`gemmarilla` worker profile. Restart the worker. Omit the field to return
+to the base reader. The adapter contains a format identifier, the base
+reader SHA-256, a payload SHA-256 and the row-major F32 weight followed by
+the bias in little-endian order. Checksums detect mismatches and accidental
+corruption. Load adapters only from trusted training jobs.
+
+### Supervise the reader with corrected answers
+
+Supply the local Gemma 4 E4B IT directory to switch from evidence distillation
+to teacher-forced cross-entropy. Use the exact prompt IDs from the local
+pooled runner and tokenize the corrected completion separately using the
+matching decoder tokenizer. Include the intended stop token in the answer.
+
+```sh
+"$DEV" gpt train-gemmarilla --model "$GEMMARILLA/model.safetensors" \
+  answers.jsonl support-qa.projection --decoder "$DECODER" --epochs 2
+```
+
+Each line has `vectors`, `prompt_ids` and `answer_ids`. Omit `evidence`.
+The prompt must describe the same question as the vector file and contain
+one run of 16 placeholders (ID 258880). Keep the prompt within 512 tokens
+and the answer within 1–128 tokens. The trainer appends all but the final
+answer token to the prompt and scores the answer starting at the last
+prompt position. It uses the decoder's scaled text embeddings, replaces
+the placeholders with the 16 memory rows and uses pad IDs for their
+per-layer token lookup.
+
+The Gemma autodiff graph propagates the answer loss to the input embeddings.
+Only the gradients of the memory rows update the reader. The development
+path rebuilds the graph per example and transfers embeddings and input
+gradients through host memory. Budget for the decoder and its activation
+gradients. Check held-out answers before using an adapter in production.
+
+### Initial GB10 checks
+
+A Debug CUDA smoke run used the general reader, one fixed example per
+objective and a learning rate of 1e-5. The evidence example used two
+documents and selected the second one. After five updates the reloaded
+adapter scored 0.628132 MSE, down from 0.647401. The maximum absolute
+parameter difference against five PyTorch Adam updates was 1.15e-6 or less.
+
+With a one-document prompt and a two-token answer, the native starting
+cross-entropy was 0.2252 (BF16 PyTorch 0.2173). Projection gradient norms
+were 3.36 and 3.32 respectively. The native loss after two updates and
+reload was 0.1681. Changing only the first target token raised the starting
+loss to 6.8742. These are single-example checks of the training path.
+They do not measure retrieval quality or generalization.

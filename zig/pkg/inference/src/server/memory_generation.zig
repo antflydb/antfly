@@ -39,6 +39,7 @@ pub const Profile = struct {
     prompts: ?[]const u8 = null,
     task: ?[]const u8 = null,
     head: ?[]const u8 = null,
+    projection_adapter: ?[]const u8 = null,
 
     pub fn placement(self: Profile) backends.BackendType {
         return switch (self.backend) {
@@ -60,7 +61,7 @@ pub const Profile = struct {
     fn validate(self: Profile) !void {
         if (self.name.len == 0 or self.name.len > 120) return error.InvalidMemorillaConfig;
         for (self.name) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return error.InvalidMemorillaConfig;
-        for ([_]?[]const u8{ self.encoder, self.decoder, self.reader, self.released_reader, self.prompts, self.task, self.head }) |item| {
+        for ([_]?[]const u8{ self.encoder, self.decoder, self.reader, self.released_reader, self.prompts, self.task, self.head, self.projection_adapter }) |item| {
             const value = item orelse continue;
             if (value.len == 0 or value.len > 4096 or std.mem.indexOfScalar(u8, value, 0) != null) return error.InvalidMemorillaConfig;
         }
@@ -69,7 +70,7 @@ pub const Profile = struct {
                 return error.InvalidMemorillaConfig;
         } else {
             if (self.backend == .native or (self.backend == .metal and self.kind != .memorilla_hybrid) or
-                self.prompts != null or self.task != null or self.head != null) return error.InvalidMemorillaConfig;
+                self.prompts != null or self.task != null or self.head != null or self.projection_adapter != null) return error.InvalidMemorillaConfig;
             try self.qwen().validate();
         }
     }
@@ -183,7 +184,7 @@ pub const Entry = struct {
                     .encoder = profile.encoder,
                     .cuda = cuda,
                     .head = profile.head,
-                    .generation = .{ .weights = profile.reader, .decoder = profile.decoder, .prompts = profile.prompts.?, .task = profile.task.? },
+                    .generation = .{ .weights = profile.reader, .adapter = profile.projection_adapter, .decoder = profile.decoder, .prompts = profile.prompts.?, .task = profile.task.? },
                 };
                 const plan = try gemma.loadPlan(config);
                 try control.check();

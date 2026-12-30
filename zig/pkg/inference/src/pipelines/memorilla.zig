@@ -88,6 +88,20 @@ fn validateElements(cb: *const CB, a: A, value: CT, expected: usize) !void {
 /// Caller retains documents/question and frees the output on the same backend.
 /// This profile deliberately does not claim BF16 intermediate rounding parity.
 pub fn forward(cb: *const CB, a: A, cfg: model.Config, input: Input, trace: ?Trace) !CT {
+    const normalized = try forwardSlots(cb, a, cfg, input, trace);
+    defer cb.free(normalized);
+    const slot_rows = input.batch * cfg.num_memories;
+    const d = cfg.embedding_dim;
+    const output = try linear(cb, "memory_projection", normalized, slot_rows, d, cfg.output_dim);
+    errdefer cb.free(output);
+    try record(trace, cb, "memory_tokens", output);
+    try cb.checkExecutionControl();
+    return output;
+}
+
+/// Frozen reader features shared by generation and projection fine-tuning.
+/// The caller owns the normalized [batch * num_memories, embedding_dim] tensor.
+pub fn forwardSlots(cb: *const CB, a: A, cfg: model.Config, input: Input, trace: ?Trace) !CT {
     try cfg.validate(false);
     try cb.checkExecutionControl();
     if (input.batch == 0 or input.batch > 64 or input.num_documents == 0) return error.EmptyMemorillaCollection;
@@ -171,11 +185,7 @@ pub fn forward(cb: *const CB, a: A, cfg: model.Config, input: Input, trace: ?Tra
         try record(trace, cb, try std.fmt.bufPrint(&buf, "block{d}.slots.output", .{i}), slots);
     }
     const normalized = try norm(cb, "layer_norm", slots, d);
-    defer cb.free(normalized);
+    errdefer cb.free(normalized);
     try record(trace, cb, "slots.final_normalized", normalized);
-    const output = try linear(cb, "memory_projection", normalized, slot_rows, d, cfg.output_dim);
-    errdefer cb.free(output);
-    try record(trace, cb, "memory_tokens", output);
-    try cb.checkExecutionControl();
-    return output;
+    return normalized;
 }

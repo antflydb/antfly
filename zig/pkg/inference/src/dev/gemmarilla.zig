@@ -1,0 +1,111 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+const std = @import("std");
+const direct = @import("direct.zig");
+const trainer = @import("../finetune/gemmarilla.zig");
+const service = @import("../server/gemmarilla_service.zig");
+const file = @import("../util/c_file.zig");
+const A = std.mem.Allocator;
+const projection = @import("../models/gemmarilla_projection.zig");
+
+const Example = struct {
+    vectors: []const u8,
+    evidence: []const usize = &.{},
+    prompt_ids: []const i64 = &.{},
+    answer_ids: []const i64 = &.{},
+};
+
+pub fn train(a: A, io: std.Io, args: direct.Args) !void {
+    if (args.rest.len < 2) return error.MissingDatasetOrOutput;
+    var lr: f32 = 1e-5;
+    var epochs: usize = 1;
+    var decoder: ?[]const u8 = null;
+    var resume_path: ?[]const u8 = null;
+    var i: usize = 2;
+    while (i < args.rest.len) : (i += 2) {
+        if (i + 1 == args.rest.len) return error.MissingArgument;
+        const key = args.rest[i];
+        const val = args.rest[i + 1];
+        if (std.mem.eql(u8, key, "--epochs")) {
+            epochs = try std.fmt.parseInt(usize, val, 10);
+        } else if (std.mem.eql(u8, key, "--lr")) {
+            lr = try std.fmt.parseFloat(f32, val);
+        } else if (std.mem.eql(u8, key, "--decoder")) {
+            decoder = val;
+        } else if (std.mem.eql(u8, key, "--resume")) {
+            resume_path = val;
+        } else return error.InvalidArguments;
+    }
+    if (epochs == 0 or !std.math.isFinite(lr) or lr <= 0) return error.InvalidArguments;
+    const data = try file.readFileMax(a, args.rest[0], 128 * 1024 * 1024);
+    defer a.free(data);
+    const base = try service.Weights.create(io, args.model, true);
+    defer base.destroy();
+    if (base.reader == .qwen) return error.ExpectedGemmarilla;
+    const cb = &base.cb;
+    var model = try trainer.Projection.init(cb);
+    defer model.deinit();
+    if (resume_path) |path| {
+        const bytes = try file.readFileMax(a, path, projection.size);
+        defer a.free(bytes);
+        try model.warmStart(a, try projection.Adapter.parse(bytes, base.reader.checkpointDigest()));
+    }
+    const factory = @import("../architectures/session_factory.zig");
+    const dec = if (decoder) |dir| try factory.createCudaSession(a, dir) else null;
+    defer if (dec) |session| session.close();
+    const backend = if (dec) |session| try factory.getComputeBackend(session, a) else null;
+    defer if (backend) |d| d.deinit();
+    for (0..epochs) |epoch| {
+        var lines = std.mem.tokenizeScalar(u8, data, '\n');
+        var loss: f64 = 0;
+        var examples: usize = 0;
+        while (lines.next()) |line| {
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            const temp = arena.allocator();
+            const item = try std.json.parseFromSliceLeaky(Example, temp, line, .{});
+            if (std.mem.indexOfScalar(u8, item.vectors, 0) != null) return error.InvalidVectorPath;
+            const bytes = try file.readFileMax(temp, item.vectors, 4097 * projection.input * 4);
+            if (bytes.len % (projection.input * 4) != 0) return error.InvalidTrainingVectors;
+            const rows = std.mem.bytesAsSlice(f32, @as([]align(4) const u8, @alignCast(bytes)));
+            const x = try trainer.features(temp, cb, base.reader, rows);
+            defer cb.free(x);
+            const y = try model.project(x);
+            defer cb.free(y);
+            const g = if (backend) |*d| blk: {
+                if (item.evidence.len != 0 or d.kind() != .cuda) return error.InvalidTrainingExample;
+                break :blk try @import("../finetune/gemmarilla_answer.zig").gradient(a, d, factory.getGptConfig(dec.?) orelse return error.ExpectedGemma, cb, y, item.prompt_ids, item.answer_ids);
+            } else blk: {
+                if (item.prompt_ids.len != 0 or item.answer_ids.len != 0) return error.UnexpectedAnswer;
+                break :blk try trainer.distill(temp, cb, base.reader, rows, item.evidence, y);
+            };
+            defer cb.free(g.dy);
+            if (!std.math.isFinite(g.loss)) return error.NonfiniteLoss;
+            const norm = try model.update(x, g.dy, g.scale, lr);
+            loss += g.loss;
+            examples += 1;
+            std.debug.print("step={d} loss={d:.8} grad_norm={d:.8}\n", .{ model.step, g.loss, norm });
+        }
+        if (examples == 0) return error.EmptyTrainingSet;
+        std.debug.print("epoch={d} examples={d} mean_loss={d:.8}\n", .{ epoch + 1, examples, loss / @as(f64, @floatFromInt(examples)) });
+    }
+    const bytes = try model.encode(a, base.reader.checkpointDigest());
+    defer a.free(bytes);
+    const out = try std.Io.Dir.cwd().createFile(io, args.rest[1], .{ .exclusive = true });
+    errdefer std.Io.Dir.cwd().deleteFile(io, args.rest[1]) catch {};
+    defer out.close(io);
+    try out.writeStreamingAll(io, bytes);
+}
