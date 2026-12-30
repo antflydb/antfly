@@ -11446,6 +11446,15 @@ fn isApprovedQuantLinearShape(in_dim: usize, out_dim: usize) bool {
     return false;
 }
 
+test "several-row Q8_0 projections of any 64-aligned width take the tiled kernel" {
+    try std.testing.expect(useMxbaiQ8TiledKernel(216, 1024, 2048));
+    try std.testing.expect(useMxbaiQ8TiledKernel(216, 3072, 1024));
+    // One row keeps the decode schedules; unaligned shapes keep the row kernel.
+    try std.testing.expect(!q8MultiRowTiledShape(1, 1024, 2048));
+    try std.testing.expect(!q8MultiRowTiledShape(216, 1024, 2));
+    try std.testing.expect(!useMxbaiQ8TiledKernel(216, 1000, 2048));
+}
+
 test "Decide Q8 projection mirrors bind exact encoder roles" {
     var loaded = weight_source_mod.LoadedWeight{
         .tensor = .{ .data = &.{}, .dtype = .f32, .shape = &.{}, .name = "", .allocator = std.testing.allocator, .owns_data = false, .owns_shape = false },
@@ -11546,7 +11555,19 @@ fn isQ4_0TcHmmaShape(in_dim: usize, out_dim: usize) bool {
 }
 
 fn useMxbaiQ8TiledKernel(rows: usize, in_dim: usize, out_dim: usize) bool {
-    return rows > 0 and in_dim % 256 == 0 and (isApprovedQuantLinearShape(in_dim, out_dim) or structured_encoder_binding.ettinProjectionShape(in_dim, out_dim));
+    return rows > 0 and in_dim % 256 == 0 and
+        (isApprovedQuantLinearShape(in_dim, out_dim) or structured_encoder_binding.ettinProjectionShape(in_dim, out_dim) or
+            q8MultiRowTiledShape(rows, in_dim, out_dim));
+}
+
+/// A several-row Q8_0 projection of any 64-aligned width takes the tiled
+/// kernel (bounds-checked in rows, columns and depth) rather than the
+/// one-tile-per-row kernel, which reads the whole matrix once per row
+/// (Qwen3-Reranker-0.6B's 1024 -> 2048 and 3072 -> 1024 projections at 216
+/// prompt rows: about 200 ms a forward on a GB10). Shapes without a packed
+/// tensor-core copy run its SIMT variant.
+fn q8MultiRowTiledShape(rows: usize, in_dim: usize, out_dim: usize) bool {
+    return rows >= 2 and in_dim % 256 == 0 and out_dim >= 64 and out_dim % 64 == 0;
 }
 
 /// One row without a bias stays off the tensor-core kernel, for the same
