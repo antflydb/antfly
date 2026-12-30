@@ -148,6 +148,48 @@ def test_encrypted_row_policy_streams_across_shard_rosters(
     )
 
 
+def _constraints_enforced(cluster, session, table):
+    # This is a read-only observation during placement, before the fault
+    # schedule starts. A single transport timeout is not a terminal outcome.
+    try:
+        response = session.get(
+            f"{cluster.data_api_urls[0]}/tables/{table}/constraints/status",
+            timeout=5,
+        )
+    except (requests.Timeout, requests.ConnectionError):
+        cluster.assert_processes_alive()
+        return False
+    if response.status_code == 200:
+        return response.json().get("state") == "enforced"
+    assert response.status_code in (404, 409, 503), response.text
+    return False
+
+
+def test_constraint_observation_checks_liveness_after_a_timeout(monkeypatch):
+    class Cluster:
+        data_api_urls = ("http://unused.invalid",)
+        checks = 0
+
+        def assert_processes_alive(self):
+            self.checks += 1
+
+    cluster = Cluster()
+    with requests.Session() as session:
+
+        def stalled(*_args, **_kwargs):
+            raise requests.ReadTimeout()
+
+        monkeypatch.setattr(session, "get", stalled)
+        assert not _constraints_enforced(cluster, session, "parent")
+        assert cluster.checks == 1
+        bad = requests.Response()
+        bad.status_code = 500
+        bad._content = b"unexpected server failure"
+        monkeypatch.setattr(session, "get", lambda *_args, **_kwargs: bad)
+        with pytest.raises(AssertionError, match="unexpected server failure"):
+            _constraints_enforced(cluster, session, "parent")
+
+
 def _exercise_published_policy(cluster, *, spread=False, storage_mode="relational"):
     table = "published_policy"
     tenant = {"type": "keyword"}
@@ -2740,17 +2782,10 @@ def test_fk_cascade_recovers_claims_references_and_rows(
                 timeout_s=90,
             ), cluster.debug_logs()
 
-            def enforced(table=table):
-                response = session.get(
-                    f"{cluster.data_api_urls[0]}/tables/{table}/constraints/status",
-                    timeout=5,
-                )
-                if response.status_code == 200:
-                    return response.json().get("state") == "enforced"
-                assert response.status_code in (404, 409, 503), response.text
-                return False
-
-            assert wait_until(enforced, timeout_s=90), cluster.debug_logs()
+            assert wait_until(
+                lambda table=table: _constraints_enforced(cluster, session, table),
+                timeout_s=90,
+            ), cluster.debug_logs()
         backups._seed_cluster_docs_when_writable(
             cluster, session, parent, {"0:parent": {"id": 17}}
         )
@@ -3023,17 +3058,10 @@ def test_schema_rewrite_recovers_dependency_cohort(
                 f"{'parent' if table == parent else 'child'}.replicated_topology"
             )
 
-            def enforced(table=table):
-                response = session.get(
-                    f"{cluster.data_api_urls[0]}/tables/{table}/constraints/status",
-                    timeout=5,
-                )
-                return (
-                    response.status_code == 200
-                    and response.json().get("state") == "enforced"
-                )
-
-            assert wait_until(enforced, timeout_s=90), cluster.debug_logs()
+            assert wait_until(
+                lambda table=table: _constraints_enforced(cluster, session, table),
+                timeout_s=90,
+            ), cluster.debug_logs()
             timings.mark(
                 f"{'parent' if table == parent else 'child'}.constraints_enforced"
             )
