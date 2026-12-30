@@ -109,11 +109,7 @@ pub fn fileSegments(a: A, storage: tree.Store, root: corpus.Root, file: []const 
     const result = try a.alloc([32]u8, ids.count());
     var it = ids.keyIterator();
     for (result) |*id| id.* = it.next().?.*;
-    std.mem.sort([32]u8, result, {}, struct {
-        fn less(_: void, l: [32]u8, r: [32]u8) bool {
-            return std.mem.lessThan(u8, &l, &r);
-        }
-    }.less);
+    @import("sort_strings.zig").sortDigests(result);
     return result;
 }
 pub fn lookup(a: A, storage: tree.Store, root: corpus.Root, store: stores.ArtifactStore, cached: artifacts.CachedRead, token: @import("antfly_cancellation").CancellationToken, live: *predicates.LiveRowsCache, row: local.storage_rowsource_types.RowRef) !?[32]u8 {
@@ -190,11 +186,7 @@ pub fn select(a: A, storage: tree.Store, root: corpus.Root, store: stores.Artifa
     const result = try a.alloc([32]u8, ids.count());
     var it = ids.keyIterator();
     for (result) |*id| id.* = it.next().?.*;
-    std.mem.sort([32]u8, result, {}, struct {
-        fn less(_: void, l: [32]u8, r: [32]u8) bool {
-            return std.mem.lessThan(u8, &l, &r);
-        }
-    }.less);
+    @import("sort_strings.zig").sortDigests(result);
     return result;
 }
 /// Stream a compressed predicate page into an external pack-ID sort. The caller
@@ -263,11 +255,7 @@ fn selectPoints(a: A, storage: tree.Store, root: corpus.Root, store: stores.Arti
     const result = try a.alloc([32]u8, ids.count());
     var it = ids.keyIterator();
     for (result) |*id| id.* = it.next().?.*;
-    std.mem.sort([32]u8, result, {}, struct {
-        fn less(_: void, left: [32]u8, right: [32]u8) bool {
-            return std.mem.lessThan(u8, &left, &right);
-        }
-    }.less);
+    @import("sort_strings.zig").sortDigests(result);
     return result;
 }
 fn decode(a: A, root: corpus.Root, key: []const u8, bytes: []const u8, file: []const u8) !Route {

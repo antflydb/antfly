@@ -148,11 +148,7 @@ pub const Index = struct {
         const keys = try a.alloc(catalog.Digest, self.roots.count());
         var iterator = self.roots.keyIterator();
         for (keys) |*key| key.* = iterator.next().?.*;
-        std.mem.sort(catalog.Digest, keys, {}, struct {
-            fn less(_: void, left: catalog.Digest, right: catalog.Digest) bool {
-                return std.mem.order(u8, &left, &right) == .lt;
-            }
-        }.less);
+        @import("sort_strings.zig").sortDigests(keys);
         return keys;
     }
     pub fn update(self: *Index, values: []const catalog.FileContribution) !?tree.Ref {

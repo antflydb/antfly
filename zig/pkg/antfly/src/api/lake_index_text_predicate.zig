@@ -460,11 +460,7 @@ pub const Identities = struct {
         const hashes = try a.alloc([32]u8, result.files.count());
         var keys = result.files.keyIterator();
         for (hashes) |*hash| hash.* = corpus.term_directory.identity(keys.next().?.*);
-        std.mem.sort([32]u8, hashes, {}, struct {
-            fn less(_: void, l: [32]u8, r: [32]u8) bool {
-                return std.mem.order(u8, &l, &r) == .lt;
-            }
-        }.less);
+        @import("sort_strings.zig").sortDigests(hashes);
         defer a.free(hashes);
         const tie = try a.create(TieContext);
         const ranks = try a.alloc(u32, result.spanCount());

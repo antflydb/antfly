@@ -11443,12 +11443,7 @@ fn nativePayloadGenerations(session: Session, alloc: std.mem.Allocator) ![32]u8 
     while (points.next()) |point| for (point.snapshot.catalog_bindings.items) |binding| {
         if (binding.sql_persistence) |descriptor| try fingerprints.append(alloc, try descriptor.fingerprint());
     };
-    const Order = struct {
-        fn less(_: void, left: [32]u8, right: [32]u8) bool {
-            return std.mem.order(u8, &left, &right) == .lt;
-        }
-    };
-    std.mem.sort([32]u8, fingerprints.items, {}, Order.less);
+    @import("sort_strings.zig").sortDigests(fingerprints.items);
     var hash = std.crypto.hash.Blake3.init(.{});
     hash.update("antfly/native-session-generations/v1\x00");
     hash.update(&session.txn_id);

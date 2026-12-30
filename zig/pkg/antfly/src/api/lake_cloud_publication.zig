@@ -283,11 +283,7 @@ pub fn finish(a: A, writer: *maps.Writer, object: *Object, publication: *catalog
     // Keep optional inline proof evidence comfortably inside the catalog and
     // lifecycle envelopes. Larger root sets retain complete maps and auditing.
     if (roots.items.len > 1024) return;
-    std.mem.sort([32]u8, roots.items, {}, struct {
-        fn less(_: void, l: [32]u8, r: [32]u8) bool {
-            return std.mem.order(u8, &l, &r) == .lt;
-        }
-    }.less);
+    @import("sort_strings.zig").sortDigests(roots.items);
     var length: usize = 0;
     for (roots.items) |root_id| {
         if (length != 0 and std.mem.eql(u8, &roots.items[length - 1], &root_id)) continue;

@@ -942,11 +942,7 @@ fn prepareInputs(self: *Build, a: A, pages: *Pages, previous: ?identity.Root, in
         var changed: Changes = .{ .owner = self, .recipes = recipes, .owners = owners, .dirty = dirty, .changed_ids = changed_ids, .overflow = overflow, .a = a };
         try tree.visitDifferences(a, pages.store(), previous.?.current.input_versions, self.root.current.input_versions, &changed);
     }
-    for (changed_ids) |*ids| std.mem.sort([32]u8, ids.items, {}, struct {
-        fn less(_: void, left: [32]u8, right: [32]u8) bool {
-            return std.mem.order(u8, &left, &right) == .lt;
-        }
-    }.less);
+    for (changed_ids) |*ids| @import("sort_strings.zig").sortDigests(ids.items);
     for (recipes, views, 0..) |recipe, *view, i| {
         if (owners[i] != i) {
             view.* = views[owners[i]];

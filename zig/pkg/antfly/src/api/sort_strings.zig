@@ -35,3 +35,23 @@ test "bytewise ordering preserves the input order of equal keys" {
     try std.testing.expectEqualStrings("aa", items[3]);
     try std.testing.expectEqualStrings("\xff", items[4]);
 }
+
+// Lake indexes and transaction fingerprints use lexicographic digest order.
+pub inline fn sortDigests(items: [][32]u8) void {
+    std.mem.sort([32]u8, items, {}, digestLess);
+}
+
+fn digestLess(_: void, a: [32]u8, b: [32]u8) bool {
+    return std.mem.lessThan(u8, &a, &b);
+}
+
+test "digest ordering compares all bytes including leading zeros" {
+    var low: [32]u8 = @splat(0);
+    low[31] = 255;
+    var high: [32]u8 = @splat(0);
+    high[0] = 1;
+    const zero: [32]u8 = @splat(0);
+    var items = [_][32]u8{ high, low, zero, high };
+    sortDigests(&items);
+    try std.testing.expectEqual([_][32]u8{ zero, low, high, high }, items);
+}
