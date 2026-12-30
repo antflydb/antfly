@@ -563,9 +563,26 @@ def _force_raft_statement_snapshots(backend, first):
     leader = int(cluster.wait_for_group_leader(backend.group)["leader_store_id"]) - 4
     follower = next(i for i in (1, 2) if i != leader)
     counter = partial(distributed._raft_counter, cluster, backend.session)
-    process = cluster.data_procs[follower]
-    process.kill()
-    process.wait(timeout=10)
+
+    def stop(index):
+        process = cluster.data_procs[index]
+        process.kill()
+        process.wait(timeout=10)
+
+    def local_term(index, previous=0):
+        # Require the voter's own leader report, not just a routing hint.
+        _, term = cluster.group_work_assignment(
+            backend.session,
+            backend.table,
+            backend.group,
+            None,
+            index,
+            previous=previous,
+        )
+        return term
+
+    before_term = local_term(leader)
+    stop(follower)
     published = "snapshot_compaction_completions"
     before = counter(leader, published)
     # Leave all four identified rows untouched across the install.
@@ -596,6 +613,48 @@ def _force_raft_statement_snapshots(backend, first):
         cluster, topology, {**first, extra: None}, voters={follower}
     )
 
+    # Leave the third voter one committed suffix behind. After the donor
+    # stops, the warm receiver is the only voter eligible to lead. Opening
+    # it again first would lose the process-local generation transition.
+    (other,) = set(range(3)) - {leader, follower}
+    stop(other)
+    suffix = {extra: dict(row, checkpoint_round=40)}
+    mutate(
+        inserts=suffix,
+        api_url=cluster.data_api_urls[leader],
+        offline_data=(other,),
+    )
+    distributed._assert_group_local_rows(cluster, topology, suffix, voters={follower})
+    stop(leader)
+    cluster.restart_crashed_node(metadata=False, index=other)
+    elected = cluster.wait_for_group_leader(backend.group, catalog=0, excluded=leader)
+    assert int(elected["leader_store_id"]) == cluster.data_node_ids[follower]
+    term = local_term(follower, before_term)
+
+    backend.api_url = cluster.data_api_urls[follower]
+    key = "warm-receiver"
+    update = {extra: dict(row, checkpoint_round=41)}
+    receipt = mutate(
+        inserts=update,
+        idempotency_key=f"{backend.group}:{key}",
+        api_url=backend.api_url,
+        offline_data=(leader,),
+    )
+    assert receipt and receipt["status"] == "committed" and receipt["inserted"] == 1
+    before_replay = backend.lookup(extra, mounting=True)
+    assert before_replay[0] == update[extra]
+    replay = backend.batch({"sync_level": "write", "inserts": update}, key=key)
+    assert replay.status_code == 201 and replay.json() == receipt
+    assert backend.lookup(extra) == before_replay
+    assert local_term(follower, before_term) == term
+    distributed._assert_group_local_rows(
+        cluster, topology, update, voters={follower, other}
+    )
+
+    cluster.restart_crashed_node(metadata=False, index=leader)
+    mutate(deletes=(extra,), sync_level="full_index", api_url=backend.api_url)
+    distributed._assert_group_local_rows(cluster, topology, {**first, extra: None})
+
 
 def _raft_statement_snapshots(backend, inventory):
     if backend.name != "raft":
@@ -620,10 +679,29 @@ def _raft_statement_snapshots(backend, inventory):
 
 
 def _rotate_quepaxa_statements(backend, current, markers, monkeypatch):
-    """Keep an old encrypted package while publishing a new cut on the same voter."""
+    """Retain the old cut and require a lagging voter to install a rotated donor cut."""
     from recovery_files import assert_no_cleartext, assert_voter_no_cleartext
 
     cluster, group = backend.owner, backend.group
+
+    def replica(index):
+        node = cluster.data_node_ids[index]
+        return cluster._data_volume(node) / f"data-{node}-replicas"
+
+    def voter(index):
+        wal = distributed.QuePaxaShard.wal_path(group, cluster.data_node_ids[index], 1)
+        return (replica(index) / wal).parent
+
+    # The first recovery quorum left voter zero stopped. Save its rewrapped
+    # root before admitting either new decision. Both donors need all three
+    # voters online during the subsequent compactions.
+    assert cluster.data_procs[0].poll() is not None
+    receiver = voter(0)
+    saved = cluster.root / "statement-receiver"
+    distributed._assert_workspace_paths(cluster.root.parent, replica(0))
+    shutil.copytree(replica(0), saved, symlinks=True)
+    selector = "quepaxa-voter-wal.v1"
+    assert not any((voter(i) / selector).exists() for i in range(3))
     cluster.restart_crashed_node(metadata=False, index=0)
     topology = wait_until(
         lambda: cluster.fully_replicated_topology(backend.table, shard_count=1),
@@ -632,21 +710,16 @@ def _rotate_quepaxa_statements(backend, current, markers, monkeypatch):
     assert topology and set(topology[1]) == {group}, cluster.debug_logs()
     distributed._assert_group_local_rows(cluster, topology, current)
 
-    node = cluster.data_node_ids[0]
-    disk = cluster._data_volume(node) / f"data-{node}-replicas"
-    wal = disk / distributed.QuePaxaShard.wal_path(group, node, 1)
-    application = distributed._quepaxa_application(wal, group)
-    voter = wal.parent
-    selector = voter / "quepaxa-voter-wal.v1"
-    assert not selector.exists()
+    application = distributed._quepaxa_application(voter(1) / "wal", group)
     setting = "ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING"
     transfer = Path(cluster.process_env[setting])
     assert transfer == cluster.root / "data_snapshot-keyring.json"
     old = cluster.root / "statement-old-transfer.json"
     shutil.copy2(transfer, old)
 
-    def compact(previous=None):
-        process = cluster.data_procs[0]
+    def compact(index, previous=None):
+        path = voter(index) / selector
+        process = cluster.data_procs[index]
         process.kill()
         process.wait(timeout=10)
         command = cluster._data_command
@@ -656,11 +729,11 @@ def _rotate_quepaxa_statements(backend, current, markers, monkeypatch):
                 "_data_command",
                 lambda i: [*command(i), "--quepaxa-compact-group", str(group)],
             )
-            cluster.restart_crashed_node(metadata=False, index=0)
+            cluster.restart_crashed_node(metadata=False, index=index)
 
         def selected():
-            if selector.is_file():
-                raw = selector.read_bytes()
+            if path.is_file():
+                raw = path.read_bytes()
                 if raw != previous:
                     return raw
             return None
@@ -669,18 +742,18 @@ def _rotate_quepaxa_statements(backend, current, markers, monkeypatch):
         # Local compaction copies the checkpoint and the detached results.
         # QWG2 instead describes an install from another voter.
         assert raw and len(raw) == 132 and raw[:4] == b"QWG3", cluster.debug_logs()
-        distributed._assert_group_local_rows(cluster, topology, current, voters={0})
+        distributed._assert_group_local_rows(cluster, topology, current, voters={index})
         return raw
 
-    first = compact()
+    first = compact(1)
     retained = cluster.root / "statement-predecessor"
     package = (
         Path(f"quepaxa-wal-{first[4:20].hex()}") / "quepaxa-compaction-snapshot.v1"
     )
     (retained / package).parent.mkdir(parents=True)
-    shutil.copy2(selector, retained / selector.name)
-    shutil.copy2(voter / package, retained / package)
-    assert selector.read_bytes() == first
+    shutil.copy2(voter(1) / selector, retained / selector)
+    shutil.copy2(voter(1) / package, retained / package)
+    assert (voter(1) / selector).read_bytes() == first
 
     # Advance the committed prefix without modifying any of the four versions.
     extra = "checkpoint-advance"
@@ -690,15 +763,43 @@ def _rotate_quepaxa_statements(backend, current, markers, monkeypatch):
         backend.session,
         backend.table,
     )
-    transient = {extra: next(iter(current.values()))}
-    mutate(inserts=transient)
+    live = "checkpoint-live"
+    row = next(iter(current.values()))
+    transient = {extra: row, live: row}
+    key = "before-transfer"
+    receipt = mutate(inserts=transient, idempotency_key=f"{group}:{key}")
+    assert receipt and receipt["status"] == "committed" and receipt["inserted"] == 2
     distributed._assert_group_local_rows(cluster, topology, transient)
     mutate(deletes=(extra,), sync_level="full_index")
-    distributed._assert_group_local_rows(cluster, topology, {extra: None})
+    distributed._assert_group_local_rows(cluster, topology, {extra: None, live: row})
+    version = backend.lookup(live)
     successor = distributed._rotate_transfer_ring(cluster.root, transfer)
-    second = compact(first)
+    second = compact(1, first)
+    other = compact(2)
     assert first[4:20] != second[4:20]
-    cluster.voter_consensus_keyrings.setdefault(node, {})[setting] = str(successor)
+    for node in cluster.data_node_ids:
+        cluster.voter_consensus_keyrings.setdefault(node, {})[setting] = str(successor)
+
+    # Only the receiver rolls back. A local checkpoint copy or ordinary
+    # suffix replay cannot count as a successful snapshot transfer.
+    cluster.data_procs[0].kill()
+    cluster.data_procs[0].wait(timeout=10)
+    displaced = cluster.root / "statement-displaced"
+    replica(0).rename(displaced)
+    saved.rename(replica(0))
+    cluster.restart_crashed_node(metadata=False, index=0)
+    assert wait_until((receiver / selector).is_file, timeout_s=60), cluster.debug_logs()
+    installed = (receiver / selector).read_bytes()
+    assert len(installed) == 132 and installed[:4] == b"QWG2"
+    assert installed[60:100] in (second[60:100], other[60:100])
+    distributed._assert_group_local_rows(
+        cluster, topology, {extra: None, live: row}, voters={0}
+    )
+    backend.api_url = cluster.data_api_urls[0]
+    assert backend.lookup(live, mounting=True) == version
+    mutate(deletes=(live,), sync_level="full_index")
+    deleted = {extra: None, live: None}
+    distributed._assert_group_local_rows(cluster, topology, deleted)
 
     def verify(root, selected, ring, rejected):
         command = [
@@ -742,10 +843,20 @@ def _rotate_quepaxa_statements(backend, current, markers, monkeypatch):
 
     def check_cuts():
         assert_no_cleartext(retained, markers)
+        assert_no_cleartext(displaced, markers)
         for voter_id in cluster.data_node_ids:
             assert_voter_no_cleartext(cluster._data_volume(voter_id), voter_id, markers)
         before = verify(retained, first, old, successor)
-        after = verify(voter, second, successor, old)
+        after = verify(voter(1), second, successor, old)
+        verify(voter(2), other, successor, old)
+        transfer_evidence = verify(receiver, installed, successor, old)
+        generation = receiver / f"quepaxa-wal-{installed[4:20].hex()}"
+        cursor = (generation / "quepaxa-applied.v1").read_bytes()
+        app, index = distributed.applied_checkpoint(cursor, group)
+        assert app == application and index > transfer_evidence["index"]
+        with (generation / "quepaxa-compaction-snapshot.v1").open("rb") as stream:
+            stream.seek(-32, os.SEEK_END)
+            assert cursor[68:100] == stream.read(32)
         assert before["index"] < after["index"]
         assert before["transfer_materialization"] != after["transfer_materialization"]
 
@@ -754,7 +865,15 @@ def _rotate_quepaxa_statements(backend, current, markers, monkeypatch):
     )
     assert _public_group(backend.session, backend.api_url, backend.table) == group
     distributed._assert_group_local_rows(cluster, topology, current, voters={0, 1})
-    assert selector.read_bytes() == second
+    assert (voter(1) / selector).read_bytes() == second
+    assert (receiver / selector).read_bytes() == installed
+    # This receipt did not exist on the saved disk. Replaying through the
+    # recovered quorum must not recreate either deleted document.
+    replay = backend.batch({"sync_level": "write", "inserts": transient}, key=key)
+    assert replay.status_code == 201 and replay.json() == receipt
+    distributed._assert_group_local_rows(
+        cluster, topology, deleted, voters={0, 1}, consistency="read_index"
+    )
 
 
 def _rotate_standby_metadata(backend, monkeypatch):

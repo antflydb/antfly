@@ -5267,6 +5267,16 @@ pub const ProvisionedKernelOwnerSource = struct {
         };
     }
 
+    // Only after validating the ordered route and command. A current-root
+    // selector refers to this replica's visible mount, never the donor's
+    // process-local generation. Explicit generations remain exact.
+    fn statementApplyDescriptor(self: *ProvisionedKernelOwnerSource, group: u64, ordered: descriptor_contract.Descriptor) descriptor_contract.Descriptor {
+        var mounted = ordered;
+        if (ordered.lsm_root_generation == table_reads.backend_current_root_generation)
+            mounted.lsm_root_generation = self.visibleRootGeneration(group);
+        return mounted;
+    }
+
     pub fn verifyStatementPredecessor(
         self: *ProvisionedKernelOwnerSource,
         alloc: std.mem.Allocator,
@@ -5274,7 +5284,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         prior: @import("../storage/data_raft_projection_wire.zig").StatementPredecessor,
     ) !void {
         const group = record.fence.route.group_id;
-        var lease = try self.acquireOrderedApplyLease(alloc, group, record.table, record.descriptor, false, record.installed);
+        var lease = try self.acquireOrderedApplyLease(alloc, group, record.table, self.statementApplyDescriptor(group, record.descriptor), false, record.installed);
         defer lease.deinit();
         try record.requireNativeCoverage(try lease.owner().timelineOwner(record.table, group), prior);
         lease.entry.apply_handoff_until_ns.store(0, .release);
@@ -5298,7 +5308,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     ) !void {
         const record = &install.record;
         const group = record.fence.route.group_id;
-        var lease = try self.acquireOrderedApplyLease(alloc, group, record.table, record.descriptor, false, record.installed);
+        var lease = try self.acquireOrderedApplyLease(alloc, group, record.table, self.statementApplyDescriptor(group, record.descriptor), false, record.installed);
         defer lease.deinit();
         const timeline = try lease.owner().timelineOwner(record.table, group);
         try install.replayOrderedReplica(alloc, member, timeline, config);
@@ -5323,7 +5333,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer alloc.free(fence);
         const rows = if (decoded.rows) |r| try @import("antfly_local_sources").api_internal_batch.encodeBatchRequest(alloc, r.req) else null;
         defer if (rows) |body| alloc.free(body);
-        const descriptor = decoded.applyDescriptor(target.descriptor);
+        const descriptor = self.statementApplyDescriptor(group_id, decoded.applyDescriptor(target.descriptor));
         var lease = try self.acquireOrderedApplyLease(alloc, group_id, target.table, descriptor, decoded.needsGraphReplayIndexes(), position);
         defer lease.deinit();
         decoded.applied_row_commit = lease.owner().statementAtRaftEntryWithAdmission(target.table, fence, decoded.stamp, decoded.seal_body orelse decoded.topology_body orelse decoded.owner_control_body orelse decoded.participant_body orelse decoded.merge_copy_body orelse rows orelse "", position.term, position.index, .{ .worker = worker, .client = decoded.client_receipt }) catch |err| {

@@ -2809,10 +2809,11 @@ pub const RaftTableApplyStateMachine = struct {
         const projected_entry = try projection.statementRouteForEntry(self.alloc, group_id, entry.term, entry.index, entry.data);
         var record = projected_entry.route;
         defer record.deinit();
-        const checkpoint_member = switch (driver) {
+        const checkpoint = switch (driver) {
             .raft => null,
-            .quepaxa => |binding| try (binding orelse return error.InvalidTimelineOwner).placementFor(group_id, entry.term, record.value.fence),
+            .quepaxa => |binding| binding orelse return error.InvalidTimelineOwner,
         };
+        if (checkpoint) |mounted| try mounted.requireStatementReplay(group_id, entry, record.value.fence);
         if (projected_entry.predecessor) |prior| {
             try owner.verifyStatementPredecessor(self.alloc, &record.value, prior);
             return .covered;
@@ -2826,11 +2827,11 @@ pub const RaftTableApplyStateMachine = struct {
             const projected = try record.value.encode(self.alloc, group_id);
             defer self.alloc.free(projected);
             if (!std.mem.eql(u8, expected, projected)) return error.InvalidTimelineOwner;
-            const member = checkpoint_member orelse try (self.statement_server orelse return error.StorageKernelOwnerUnavailable).statementApplyPlacement(group_id);
-            const config = switch (driver) {
-                .raft => null,
-                .quepaxa => |binding| (binding orelse return error.InvalidTimelineOwner).statement_config orelse return error.InvalidTimelineOwner,
-            };
+            const member = if (checkpoint) |mounted|
+                try mounted.placementFor(group_id, entry.term, record.value.fence)
+            else
+                try (self.statement_server orelse return error.StorageKernelOwnerUnavailable).statementApplyPlacement(group_id);
+            const config = if (checkpoint) |mounted| mounted.statement_config orelse return error.InvalidTimelineOwner else null;
             try owner.installStatementAtOrderedEntry(self.alloc, &install, member, config);
             return .exact;
         }
@@ -3597,11 +3598,35 @@ pub const RaftTableApplyStateMachine = struct {
         statement_config: ?@import("../metadata/storage/statement_activation.zig").QuePaxaConfig = null,
         member: antfly.raft.ReadSafetyBarrier.Placement,
 
-        pub fn placementFor(binding: *const @This(), group: u64, configuration: u64, fence: antfly.metadata_api.CatalogRouteFence) !antfly.raft.ReadSafetyBarrier.Placement {
-            if (group == 0 or configuration == 0 or binding.group != group or binding.configuration != configuration or
+        // Set only while catching up a private successor to the certified
+        // predecessor cut. No reader, proposer or route install uses it.
+        inherited: ?struct {
+            ptr: *const anyopaque,
+            require: *const fn (*const anyopaque, *const CheckpointBinding, u64, u64, []const u8) anyerror!void,
+        } = null,
+
+        fn requireScope(binding: *const @This(), group: u64, fence: antfly.metadata_api.CatalogRouteFence) !void {
+            if (group == 0 or binding.group != group or binding.configuration == 0 or
                 fence.route.group_id != group or fence.table_id != binding.table or fence.metadata_group_id != binding.metadata_group or
                 !std.meta.eql(fence.metadata_incarnation, @as(?[32]u8, binding.incarnation))) return error.InvalidTimelineOwner;
+        }
+
+        pub fn placementFor(binding: *const @This(), group: u64, configuration: u64, fence: antfly.metadata_api.CatalogRouteFence) !antfly.raft.ReadSafetyBarrier.Placement {
+            try binding.requireScope(group, fence);
+            if (binding.configuration != configuration) return error.InvalidTimelineOwner;
             return binding.member;
+        }
+
+        pub fn requireStatementReplay(binding: *const @This(), group: u64, entry: raft_engine.core.Entry, fence: antfly.metadata_api.CatalogRouteFence) !void {
+            try binding.requireScope(group, fence);
+            const inherited = binding.inherited orelse {
+                if (entry.term != binding.configuration) return error.InvalidTimelineOwner;
+                return;
+            };
+            if (entry.term == 0 or entry.term >= binding.configuration or entry.index == 0 or entry.entry_type != .normal or
+                @import("statement_route.zig").changesRoute(entry.data) or !@import("statement_entry.zig").looksLikeEntry(entry.data))
+                return error.InvalidTimelineOwner;
+            try inherited.require(inherited.ptr, binding, entry.term, entry.index, entry.data);
         }
 
         pub fn stateMachine(binding: *@This()) raft_engine.runtime.storage_iface.StateMachine {
@@ -14194,7 +14219,7 @@ pub const DataServer = struct {
         try routes.validateCatalogRouteFenceUntil(alloc, catalog, table, fence, until);
         var desc = try owner.loadDescriptorWithContext(alloc, group, table, context);
         defer desc.deinit(alloc);
-        const target = @import("statement_entry.zig").Target{ .table = table, .fence = &fence, .descriptor = desc.view() };
+        const target = @import("statement_entry.zig").Target.fromMount(table, &fence, desc.view());
         try target.validate();
         const at = try owner.residentRowTime(group, table, desc, timeline.lineage, context);
         try routes.validateCatalogRouteFenceUntil(alloc, catalog, table, fence, until);
@@ -15216,7 +15241,7 @@ pub const DataServer = struct {
         const timeline = fence.statement_timeline orelse return error.MissingTimelineBaseline;
         if (group != fence.route.group_id) return error.InvalidTimelineOwner;
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
-        const target: @import("statement_entry.zig").Target = .{ .table = table, .fence = fence, .descriptor = desc.view() };
+        const target = @import("statement_entry.zig").Target.fromMount(table, fence, desc.view());
         const digest = try target.catalogDigest(alloc);
         const route_digest = try target.admissionDigest(alloc);
         if (self.quepaxa_shards) |shards| switch (shards.route(group)) {
@@ -15456,7 +15481,7 @@ pub const DataServer = struct {
         }
         const before = raft_proof orelse return error.ReadUnavailable;
         const commands = @import("statement_entry.zig");
-        const target: commands.Target = .{ .table = table, .fence = &fence, .descriptor = desc.view() };
+        const target = commands.Target.fromMount(table, &fence, desc.view());
         try target.validate();
         const remaining = deadline -| self.dataRaftMonotonicNs();
         visit.enter(.observe, self.dataRaftMonotonicNs());
@@ -27802,7 +27827,7 @@ pub const DataServer = struct {
                 if (!barrier) _ = try verifier.rollbackHead(timeline.lineage, record.value.bounds, binding);
                 break :installed fence;
             } else try self.projectStatementGroupFence(a, table, group, budget, record.value.fence.statement_timeline);
-            const target = @import("statement_entry.zig").Target{ .table = table, .fence = &prepared, .descriptor = descriptor.view() };
+            const target = @import("statement_entry.zig").Target.fromMount(table, &prepared, descriptor.view());
             const previous = try record.value.target().admissionDigest(a);
             if (!std.meta.eql(previous, try target.admissionDigest(a))) return error.InvalidTimelineOwner;
             if (barrier) {
@@ -28209,7 +28234,7 @@ pub const DataServer = struct {
         phase = .descriptor;
         var desc = try owner.loadDescriptorWithContext(alloc, group, table, statementInstallRequest(budget));
         defer desc.deinit(alloc);
-        const target = @import("statement_entry.zig").Target{ .table = table, .fence = &fence, .descriptor = desc.view() };
+        const target = @import("statement_entry.zig").Target.fromMount(table, &fence, desc.view());
         try target.validate();
         const verifier = owner.statementVerifier(group, table, desc, budget);
         if ((try verifier.statementBinding()).root != range.primary_root) return error.InvalidTimelineOwner;
@@ -28359,7 +28384,7 @@ pub const DataServer = struct {
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
         var desc = try owner.loadDescriptorFromRoutingSnapshot(a, group, table, view);
         defer desc.deinit(a);
-        const target = @import("statement_entry.zig").Target{ .table = table, .fence = &fence, .descriptor = desc.view() };
+        const target = @import("statement_entry.zig").Target.fromMount(table, &fence, desc.view());
         try target.validate();
         const selected = for (plan.next.ranges) |range| {
             if (range.group == group) break range;
@@ -28621,7 +28646,7 @@ pub const DataServer = struct {
         const entries = @import("statement_entry.zig");
         var desc = try owner.loadDescriptorWithContext(a, group, table, request);
         defer desc.deinit(a);
-        const current = entries.Target{ .table = table, .fence = &fence, .descriptor = desc.view() };
+        const current = entries.Target.fromMount(table, &fence, desc.view());
         const digest = try target.admissionDigest(a);
         if (!std.meta.eql(digest, try current.admissionDigest(a))) return error.InvalidTimelineOwner;
         const bytes = try prepareStatementSourceStep(a, store, owner, desc, target, record.value.bounds, budget, before.term, before.applied_index, grant, step, boundary, sequence, null);
@@ -28821,7 +28846,7 @@ pub const DataServer = struct {
         var desc = try owner.loadDescriptorWithContext(a, group, table, request);
         defer desc.deinit(a);
         const entries = @import("statement_entry.zig");
-        const current = entries.Target{ .table = table, .fence = target.fence, .descriptor = desc.view() };
+        const current = entries.Target.fromMount(table, target.fence, desc.view());
         if (!std.meta.eql(digest, try current.admissionDigest(a))) return error.InvalidTimelineOwner;
         const verifier = owner.statementVerifier(group, table, desc, budget);
         const binding = try verifier.statementBinding();
@@ -36012,7 +36037,7 @@ pub const DataServer = struct {
         if (apply.kernel_owner_source != owner) return error.InvalidTimelineOwner;
         var desc = try owner.loadDescriptorWithContext(alloc, group_id, table_name, controls);
         defer desc.deinit(alloc);
-        const target: @import("statement_entry.zig").Target = .{ .table = table_name, .fence = &fence, .descriptor = desc.view() };
+        const target = @import("statement_entry.zig").Target.fromMount(table_name, &fence, desc.view());
         try target.validate();
         // ReadIndex and descriptor loading can overlap an idle close. Start
         // the exact observation interval only after both have completed.
@@ -38851,11 +38876,8 @@ pub const DataServer = struct {
         try ordered.requireOwner(alloc, owner.catalog, table_name, fence, descriptor.view(), context);
         const body = try ordered.encode(alloc, table_name, descriptor.view(), required);
         defer alloc.free(body);
-        const encoded = if (stamped) try @import("statement_entry.zig").encodeOwnerControl(alloc, .{
-            .table = table_name,
-            .fence = &fence,
-            .descriptor = descriptor.view(),
-        }, body) else body;
+        const entries = @import("statement_entry.zig");
+        const encoded = if (stamped) try entries.encodeOwnerControl(alloc, entries.Target.fromMount(table_name, &fence, descriptor.view()), body) else body;
         defer if (stamped) alloc.free(encoded);
         const durable = try self.durableDataRaftBatchProtocolVersion(group);
         activation.observeDurable(durable);
@@ -40348,7 +40370,7 @@ pub const DataServer = struct {
                 // Staging transforms the request before the per-peer
                 // protocol check. Use the actual pinned packet's floor here.
                 const rows = try raftBatchRequestForActiveProtocol(req, protocol.statement_version, physical);
-                const target: statement_commands.Target = .{ .table = table_name, .fence = &fence, .descriptor = storage_owner_descriptor.?.view() };
+                const target = statement_commands.Target.fromMount(table_name, &fence, storage_owner_descriptor.?.view());
                 break :prepare try statement_commands.StagedPrepare.init(alloc, target, input.before, input.probe, .{ .physical = physical, .lineage = fence.statement_timeline.?.lineage }, rows, input.participant orelse return error.ReadUnavailable);
             };
             defer if (vote) |*pending| pending.deinit(alloc);
@@ -40567,7 +40589,7 @@ pub const DataServer = struct {
                             const fence = proposal_fence.?;
                             const timeline = fence.statement_timeline.?;
                             const commands = @import("statement_entry.zig");
-                            const target: commands.Target = .{ .table = table_name, .fence = &fence, .descriptor = storage_owner_descriptor.?.view() };
+                            const target = commands.Target.fromMount(table_name, &fence, storage_owner_descriptor.?.view());
                             const current = @import("statement_close.zig").Admission.atRaftBarrier(group_id, timeline, proof, status.hard.commit_index, routed_write_admission != null);
                             const row_clock: @import("antfly_local_sources").storage_db_apply_receipts.visibility.RowClock = .{
                                 .lineage = timeline.lineage,

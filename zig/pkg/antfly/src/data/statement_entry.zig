@@ -32,6 +32,23 @@ pub const Target = struct {
     table: []const u8,
     fence: *const Fence,
     descriptor: Descriptor,
+    // A process-local cache epoch. Never use it as a replicated route.
+    mount_generation: ?u64 = null,
+
+    /// A native install can advance a single replica's visible generation.
+    /// The ordered route selects the current backend root. Local admission
+    /// and prepared work still bind the exact observed mount.
+    pub fn fromMount(table: []const u8, fence: *const Fence, observed: Descriptor) Target {
+        var ordered = observed;
+        ordered.lsm_root_generation = local.api_local_query_contract.backend_current_root_generation;
+        return .{ .table = table, .fence = fence, .descriptor = ordered, .mount_generation = observed.lsm_root_generation };
+    }
+
+    pub fn mountedDescriptor(self: Target) Descriptor {
+        var current = self.descriptor;
+        current.lsm_root_generation = self.mount_generation orelse current.lsm_root_generation;
+        return current;
+    }
 
     // A schema edit or an index change advances the catalog cut. Neither
     // changes the physical route that split and merge lineage authenticate.
@@ -46,6 +63,7 @@ pub const Target = struct {
         try self.validate();
         var route = self;
         route.descriptor = self.physicalDescriptor();
+        route.mount_generation = null;
         var baseline = self.fence.*;
         baseline.catalog_revision = 1;
         route.fence = &baseline;
@@ -54,7 +72,10 @@ pub const Target = struct {
 
     // Prepared bytes may only be reused for the exact admitted catalog.
     pub fn catalogDigest(self: Target, a: std.mem.Allocator) ![32]u8 {
-        const projection = try encode(a, self, .{ .close = local.storage_statement_read_fence.timeline.Time.tick(1) }, null);
+        var observed = self;
+        observed.descriptor = self.mountedDescriptor();
+        observed.mount_generation = null;
+        const projection = try encode(a, observed, .{ .close = local.storage_statement_read_fence.timeline.Time.tick(1) }, null);
         defer a.free(projection);
         var digest: [32]u8 = undefined;
         std.crypto.hash.Blake3.hash(projection, &digest, .{});
@@ -64,6 +85,8 @@ pub const Target = struct {
     pub fn validate(self: Target) !void {
         try self.fence.validate();
         const d = self.descriptor;
+        if (self.mount_generation != null and d.lsm_root_generation != local.api_local_query_contract.backend_current_root_generation)
+            return error.InvalidTimelineOwner;
         const ns = self.fence.route.identity_namespace;
         if (self.table.len == 0 or self.table.len > 1024 or
             !std.unicode.utf8ValidateSlice(self.table) or std.mem.indexOfScalar(u8, self.table, 0) != null or
@@ -93,6 +116,25 @@ const Wire = struct {
         revision: u64,
         schema_json: []const u8,
         indexes_json: []const u8,
+        // An ordered owner control names the exact originating lease in its
+        // authenticated body. This counter is never a receiver root selector.
+        control_generation: ?u64 = null,
+
+        pub fn jsonStringify(self: Catalog, writer: anytype) !void {
+            try writer.beginObject();
+            inline for (@typeInfo(Catalog).@"struct".field_names) |field| {
+                if (comptime std.mem.eql(u8, field, "control_generation")) {
+                    if (self.control_generation) |generation| {
+                        try writer.objectField(field);
+                        try writer.write(generation);
+                    }
+                } else {
+                    try writer.objectField(field);
+                    try writer.write(@field(self, field));
+                }
+            }
+            try writer.endObject();
+        }
 
         fn validate(self: Catalog, a: std.mem.Allocator, target: Target) !void {
             const installed = target.fence.catalog_revision;
@@ -721,9 +763,15 @@ fn encodeCommand(a: std.mem.Allocator, target: Target, command: Participant) ![]
 }
 
 fn encodeBody(a: std.mem.Allocator, target: Target, header: Stamp.Bytes, body: []const u8, action: ?visibility.SealAction) ![]u8 {
+    return encodeBodyAt(a, target, header, body, action, null);
+}
+
+fn encodeBodyAt(a: std.mem.Allocator, target: Target, header: Stamp.Bytes, body: []const u8, action: ?visibility.SealAction, control_generation: ?u64) ![]u8 {
+    try target.validate();
     const descriptor = try Wire.routeDescriptor(a, target);
     defer a.free(descriptor);
-    const wire = Wire.init(target, header, descriptor, body);
+    var wire = Wire.init(target, header, descriptor, body);
+    wire.catalog.control_generation = control_generation;
     const options = std.json.Stringify.Options{ .emit_null_optional_fields = true };
     const bytes = if (action) |control| switch (control) {
         .freeze => try std.json.Stringify.valueAlloc(a, FreezeWire{ .statement_freeze = wire }, options),
@@ -1015,9 +1063,11 @@ const control_batch = @import("raft_batch.zig");
 /// outer envelope binds its bytes to the same route and lineage as row work.
 pub fn encodeOwnerControl(a: std.mem.Allocator, target: Target, body: []const u8) ![]u8 {
     const digest = Participant.digest(body);
-    var control = try parseOwnerControl(a, target.table, target.fence, target.descriptor, digest, body);
+    const observed = target.mountedDescriptor();
+    var control = try parseOwnerControl(a, target.table, target.fence, observed, digest, body);
     defer control.deinit();
-    return encodeBody(a, target, try Stamp.encode(target.fence, .{ .owner_control = digest }), body, null);
+    const origin = if (observed.lsm_root_generation == target.descriptor.lsm_root_generation) null else target.mount_generation;
+    return encodeBodyAt(a, target, try Stamp.encode(target.fence, .{ .owner_control = digest }), body, null, origin);
 }
 
 fn parseOwnerControl(a: std.mem.Allocator, table: []const u8, fence: *const Fence, descriptor: ?Descriptor, digest: [32]u8, body: []const u8) !control_batch.OwnedControl {
@@ -2509,6 +2559,11 @@ fn decodeWire(a: std.mem.Allocator, target: Target, wire: Wire, action: ?visibil
     defer a.free(descriptor);
     if (!std.mem.eql(u8, descriptor, wire.descriptor_json)) return error.InvalidTimelineOwner;
     try wire.catalog.validate(a, target);
+    if (wire.catalog.control_generation) |origin| {
+        if (payload != .owner_control or origin == 0 or
+            target.descriptor.lsm_root_generation != local.api_local_query_contract.backend_current_root_generation)
+            return error.InvalidTimelineOwner;
+    }
     var result = try decodePayload(a, target, wire, action, payload);
     errdefer result.deinit(a);
     result.catalog = try wire.catalog.clone(a);
@@ -2527,7 +2582,8 @@ fn decodePayload(a: std.mem.Allocator, target: Target, wire: Wire, action: ?visi
     if (payload == .owner_control) {
         if (action != null) return error.InvalidTimelineRecord;
         const body = wire.statement_rows orelse return error.InvalidTimelineRecord;
-        const expected = wire.catalog.project(target.descriptor);
+        var expected = wire.catalog.project(target.descriptor);
+        if (wire.catalog.control_generation) |origin| expected.lsm_root_generation = origin;
         var control = try parseOwnerControl(a, target.table, target.fence, expected, payload.owner_control, body);
         defer control.deinit();
         return .{ .stamp = wire.statement_v1, .rows = null, .owner_control_body = try a.dupe(u8, body), .operation_tag = "owner_control" };
@@ -3215,6 +3271,39 @@ fn checkOrderedOwnerControl(a: std.mem.Allocator, target: Target) !void {
     try std.testing.expectEqualStrings(body, control.owner_control_body.?);
     const stamp = try Stamp.decode(&control.stamp, target.fence);
     try std.testing.expectEqual(Participant.digest(body), stamp.owner_control);
+    {
+        // A warm install and a cold restart use different local cache
+        // epochs for the same ordered owner. Neither local epoch may be
+        // used as the other replica's root selector.
+        const writer = Target.fromMount(target.table, target.fence, target.descriptor);
+        var replacement = target.descriptor;
+        replacement.lsm_root_generation += 1;
+        const receiver = Target.fromMount(target.table, target.fence, replacement);
+        const ordered = Target{ .table = writer.table, .fence = writer.fence, .descriptor = writer.descriptor };
+        try std.testing.expectEqual(@as(u64, 0), ordered.descriptor.lsm_root_generation);
+        try std.testing.expectEqual(try writer.admissionDigest(a), try receiver.admissionDigest(a));
+        try std.testing.expectEqual(try ordered.admissionDigest(a), try writer.admissionDigest(a));
+        try std.testing.expect(!std.meta.eql(try writer.catalogDigest(a), try receiver.catalogDigest(a)));
+        const wire = try encodeOwnerControl(a, writer, body);
+        defer a.free(wire);
+        try std.testing.expectError(error.InvalidTimelineOwner, encodeOwnerControl(a, receiver, body));
+        var published = try decode(a, ordered, wire);
+        defer published.deinit(a);
+        try std.testing.expectEqualStrings(body, published.owner_control_body.?);
+        try std.testing.expectEqual(@as(u64, 0), published.applyDescriptor(ordered.descriptor).lsm_root_generation);
+        const rebound_control = try encodeBodyAt(a, ordered, control.stamp, body, null, replacement.lsm_root_generation);
+        defer a.free(rebound_control);
+        try std.testing.expectError(error.InvalidTimelineOwner, decode(a, ordered, rebound_control));
+        const close = try encode(a, writer, .{ .close = local.storage_statement_read_fence.timeline.Time.tick(5) }, null);
+        defer a.free(close);
+        try std.testing.expect(std.mem.indexOf(u8, close, "control_generation") == null);
+        var reopened = try decode(a, receiver, close);
+        defer reopened.deinit(a);
+        try std.testing.expectError(error.InvalidTimelineOwner, decode(a, target, close));
+        const invalid = try encodeBodyAt(a, ordered, reopened.stamp, body, null, replacement.lsm_root_generation);
+        defer a.free(invalid);
+        try std.testing.expectError(error.InvalidTimelineOwner, decode(a, ordered, invalid));
+    }
     body[0] ^= 1;
     try std.testing.expectError(error.InvalidTimelineRecord, parseOwnerControl(a, target.table, target.fence, target.descriptor, stamp.owner_control, body));
     body[0] ^= 1;

@@ -154,6 +154,158 @@ test "QuePaxa slot admission distinguishes successor progress from writer retrie
     try std.testing.expectEqual(5, replay.attempts);
 }
 
+test "QuePaxa inherited statement replay requires the verified successor log and ends before mount" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const Log = qp.ReplicaLog(1, wal.WAL);
+    const local = @import("antfly_local_sources");
+    const command = @import("statement_entry.zig");
+    const realm: [32]u8 = @splat('a');
+    const fence: metadata.CatalogRouteFence = .{
+        .metadata_group_id = 1,
+        .metadata_incarnation = realm,
+        .catalog_revision = 10,
+        .table_id = 1,
+        .topology_epoch = 7,
+        .statement_timeline = try local.common_topology_records.TableRecord.StatementTimeline.derive(realm, 1, 3),
+        .route = .{ .group_id = 83, .range_id = 3, .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 } },
+    };
+    const target: command.Target = .{
+        .table = "docs",
+        .fence = &fence,
+        .descriptor = .{ .lsm_root_generation = 1, .identity = .{ .table_id = 1, .shard_id = 2, .range_id = 3 } },
+    };
+    const close = try command.encode(a, target, .{ .close = local.storage_statement_timeline.Time.tick(10) }, null);
+    defer a.free(close);
+    const different = try command.encode(a, target, .{ .close = local.storage_statement_timeline.Time.tick(11) }, null);
+    defer a.free(different);
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const base = try dir.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(base);
+    const old_path = try std.fmt.allocPrintSentinel(a, "{s}/old", .{base}, 0);
+    defer a.free(old_path);
+    const new_path = try std.fmt.allocPrintSentinel(a, "{s}/new", .{base}, 0);
+    defer a.free(new_path);
+    var old_wal = try wal.WAL.open(old_path.ptr, wal.WalOptions{ .backend = .lsm });
+    defer old_wal.close();
+    var old = try Log.create(a, &old_wal, .{ .node = 1, .group = 83, .epoch = 1, .members = .{1}, .ordered_membership = true, .incarnation = realm, .application = 91 });
+    defer old.deinit();
+    var router: Router = .{ .alloc = a, .io = io };
+    defer router.deinit();
+    var peer: quepaxa.Peer(Log) = .{
+        .alloc = a,
+        .io = io,
+        .log = &old,
+        .transport = router.executor(),
+        .config = .{ .key = @splat(77), .endpoints = .{""}, .max_frame_bytes = 1 << 20, .request_timeout_ms = 2000 },
+    };
+    var rng = std.Random.DefaultPrng.init(83);
+    const plan: [32]u8 = @splat(47);
+    try std.testing.expectEqual(1, try peer.submit(82, close, rng.random(), 32));
+    const last = try peer.reconfigurePlanned(&.{2}, plan, rng.random(), 32);
+    const cut: qp.membership.Anchor = .{ .index = last, .hash = try old.prefixHash(last) };
+    var journal = try wal.WAL.open(new_path.ptr, wal.WalOptions{ .backend = .lsm });
+    defer journal.close();
+    const voter = try a.create(Replica(1));
+    defer a.destroy(voter);
+    voter.alloc = a;
+    voter.log = try Log.installPlannedSuccessor(a, &journal, &old, .{ .node = 2, .group = 83, .epoch = 2, .members = .{2}, .application = 91, .ordered_membership = true, .incarnation = realm, .parent = cut }, plan);
+    defer voter.log.deinit();
+    try voter.log.requirePredecessorPlan(a, plan);
+    voter.application_binding = .{
+        .owner = undefined,
+        .group = 83,
+        .table = 1,
+        .metadata_group = 1,
+        .incarnation = realm,
+        .configuration = 2,
+        .statement_config = try @import("../metadata/storage/statement_activation.zig").QuePaxaConfig.init(2, 91, &.{2}),
+        .member = .{ .node = 2, .store = 2, .replica = 1, .version = 2, .root = 17 },
+    };
+    const Sink = struct {
+        binding: *TableApply.CheckpointBinding,
+        route: metadata.CatalogRouteFence,
+        other: []u8,
+        index: u64 = 0,
+
+        pub fn appliedIndex(self: *@This(), _: u64) !u64 {
+            return self.index;
+        }
+
+        pub fn isApplyRetryable(_: *@This(), _: anyerror) bool {
+            return false;
+        }
+
+        pub fn applyEntry(self: *@This(), decided: anytype) !void {
+            const entry = committedEntry(decided);
+            if (decided.disposition == .execute) {
+                try std.testing.expectEqual(1, entry.term);
+                try self.binding.requireStatementReplay(83, entry, self.route);
+                var wrong = entry;
+                wrong.data = self.other;
+                try std.testing.expectError(error.InvalidTimelineOwner, self.binding.requireStatementReplay(83, wrong, self.route));
+                wrong = entry;
+                wrong.index += 1;
+                try std.testing.expectError(error.InvalidTimelineOwner, self.binding.requireStatementReplay(83, wrong, self.route));
+                wrong = entry;
+                wrong.term += 1;
+                try std.testing.expectError(error.InvalidTimelineOwner, self.binding.requireStatementReplay(83, wrong, self.route));
+                var other_route = self.route;
+                other_route.metadata_group_id += 1;
+                try std.testing.expectError(error.InvalidTimelineOwner, self.binding.requireStatementReplay(83, entry, other_route));
+                const other_binding = self.binding.*;
+                try std.testing.expectError(error.InvalidTimelineOwner, other_binding.requireStatementReplay(83, entry, self.route));
+                try std.testing.expectError(error.InvalidTimelineOwner, self.binding.placementFor(83, entry.term, self.route));
+            }
+            self.index = entry.index;
+        }
+    };
+    var sink: Sink = .{ .binding = &voter.application_binding, .route = fence, .other = different };
+    var wrong_cut = cut;
+    wrong_cut.hash[0] ^= 1;
+    try std.testing.expectError(error.WrongPredecessorHistory, voter.replayInherited(&sink, io, wrong_cut, 2, .{}));
+    try std.testing.expectError(error.ApplyBudgetExhausted, voter.replayInherited(&sink, io, cut, 1, .{}));
+    try std.testing.expectEqual(1, sink.index);
+    try std.testing.expect(sink.binding.inherited == null);
+    try voter.replayInherited(&sink, io, cut, 1, .{});
+    try std.testing.expectEqual(last, sink.index);
+    try std.testing.expect(sink.binding.inherited == null);
+    try std.testing.expectError(error.InvalidTimelineOwner, sink.binding.requireStatementReplay(83, .{ .term = 1, .index = 1, .data = close }, fence));
+    try sink.binding.requireStatementReplay(83, .{ .term = 2, .index = last + 1, .data = different }, fence);
+
+    // A second replacement may finish before the first mounted owner gets
+    // to submit a work claim. Only the two certified control slots can be
+    // skipped when the new owner reasserts the closed statement instant.
+    try std.testing.expect(voter.log.immediatelyPrecedesHandoffs(1, 1));
+    try std.testing.expect(!voter.log.immediatelyPrecedesHandoffs(1, last));
+    var next: quepaxa.Peer(Log) = .{ .alloc = a, .io = io, .log = &voter.log, .transport = router.executor(), .config = peer.config };
+    const plan2: [32]u8 = @splat(48);
+    const terminal = try next.reconfigurePlanned(&.{3}, plan2, rng.random(), 32);
+    try std.testing.expectEqual(last + 1, terminal);
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/second", .{base}, 0);
+    defer a.free(path);
+    var second_wal = try wal.WAL.open(path.ptr, wal.WalOptions{ .backend = .lsm });
+    defer second_wal.close();
+    var second = try Log.installPlannedSuccessor(a, &second_wal, &voter.log, .{
+        .node = 3,
+        .group = 83,
+        .epoch = 3,
+        .members = .{3},
+        .application = 91,
+        .ordered_membership = true,
+        .incarnation = realm,
+        .parent = .{ .index = terminal, .hash = try voter.log.prefixHash(terminal) },
+    }, plan2);
+    defer second.deinit();
+    try second.requirePredecessorPlan(a, plan2);
+    try std.testing.expect(second.immediatelyPrecedesHandoffs(1, 1));
+    try std.testing.expect(!second.immediatelyPrecedesHandoffs(2, last));
+    try std.testing.expect(!second.immediatelyPrecedesHandoffs(2, 1));
+    try std.testing.expect(!second.immediatelyPrecedesHandoffs(3, terminal));
+    try std.testing.expect(!second.immediatelyPrecedesHandoffs(0, 0));
+}
+
 pub fn Replica(comptime voters: usize) type {
     const Log = qp.ReplicaLog(voters, wal.WAL);
     const Peer = quepaxa.Peer(Log);
@@ -1041,6 +1193,31 @@ pub fn Replica(comptime voters: usize) type {
             self.registration = try self.host.mountReplica(router, &self.mount);
         }
 
+        // The planned successor WAL keeps each decided command's original
+        // epoch. Only this private catch-up lane may replay those positions.
+        fn replayInherited(self: *Self, checkpoint: anytype, io: std.Io, cut: qp.membership.Anchor, max_entries: usize, context: operation.RequestContext) !void {
+            const cfg = self.log.config;
+            const binding = &self.application_binding;
+            if (binding.inherited != null or !cfg.ordered_membership or cfg.epoch != binding.configuration or
+                cfg.group != binding.group or cfg.node != binding.member.node or
+                !std.meta.eql(cfg.incarnation orelse return error.InvalidTimelineOwner, binding.incarnation) or
+                !std.meta.eql(binding.statement_config orelse return error.InvalidTimelineOwner, try @import("../metadata/storage/statement_activation.zig").QuePaxaConfig.init(cfg.epoch, cfg.application, &cfg.members)))
+                return error.InvalidTimelineOwner;
+            if (!std.meta.eql(cfg.parent orelse return error.WrongPredecessorHistory, cut) or
+                !std.meta.eql(try self.log.prefixHash(cut.index), cut.hash)) return error.WrongPredecessorHistory;
+            binding.inherited = .{ .ptr = self, .require = requireInheritedEntry };
+            defer binding.inherited = null;
+            try replaySuccessor(self.alloc, io, &self.log, checkpoint, cfg.group, cut.index, max_entries, context);
+        }
+
+        fn requireInheritedEntry(ptr: *const anyopaque, binding: *const TableApply.CheckpointBinding, term: u64, index: u64, bytes: []const u8) !void {
+            const self: *const Self = @ptrCast(@alignCast(ptr));
+            const parent = self.log.config.parent orelse return error.InvalidTimelineOwner;
+            if (binding != &self.application_binding or index >= parent.index) return error.InvalidTimelineOwner;
+            const original = try self.log.executedCommand(index, bytes) orelse return error.InvalidTimelineOwner;
+            if (original.epoch != term) return error.InvalidTimelineOwner;
+        }
+
         fn openReplica(host: *table.TableHost, options: Options, incoming: ?Successor) !*Self {
             if (options.apply.topology_apply_store != options.projection) return error.WrongTableProjection;
             const native_policy = TableApply.QuePaxaResults.nativePolicy(options.apply);
@@ -1344,8 +1521,7 @@ pub fn Replica(comptime voters: usize) type {
             if (successor == null) if (restore_owner) |value|
                 try self.prepareRestoreOwner(options, value, mode);
             if (successor) |input| {
-                const cut = config.parent.?.index;
-                try replaySuccessor(a, io, &self.log, &self.checkpoint, config.group, cut, input.max_replay_entries, input.context);
+                try self.replayInherited(&self.checkpoint, io, input.cut, input.max_replay_entries, input.context);
                 try self.validateProjection(options.projection);
                 // A crash can leave a partially replayed private bootstrap.
                 // Verify its publication receipt at the sealed cut even on

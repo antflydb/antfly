@@ -1656,6 +1656,35 @@ fn replicaStorageAvailabilityError(err: anyerror) anyerror {
     };
 }
 
+// Only certified consecutive reconfigurations may intervene between the
+// last applied statement and the parent. The caller must confirm the exact
+// control slots under the peer lock before proposing the first work claim.
+// A repeated close is never a read or delivery proof.
+fn successorClaimClose(
+    prefix: anytype,
+    claim: shard_work.Claim,
+    incarnation: metadata.MetadataClusterIncarnation,
+    target: [32]u8,
+    projected: @import("merge_membership_admission.zig").Observation,
+    native: TableHost.CloseObserver.Progress,
+) !local.storage_statement_timeline.Time {
+    const config = prefix.config;
+    const parent = config.parent orelse return error.InvalidTimelineOwner;
+    if (!config.ordered_membership or config.epoch < 2 or claim.node != config.node or claim.context_ready or
+        !std.meta.eql(config.incarnation orelse return error.InvalidTimelineOwner, incarnation)) return error.InvalidTimelineOwner;
+    if (parent.index < 2 or parent.index != prefix.cut.index or !std.meta.eql(parent.hash, prefix.cut.hash) or
+        projected.applied_index != parent.index) return error.PrefixChanged;
+    const head = projected.statement_head orelse return error.TopologyChanged;
+    if (head.seal != null or native.seal != null or projected.statement_drain != null or
+        projected.receiver != null or projected.source_scope != null or
+        !std.meta.eql(projected.statement_target orelse return error.TopologyChanged, target)) return error.TopologyChanged;
+    if (head.position.index == 0 or head.position.index >= parent.index or
+        head.position.term == 0 or head.position.term >= config.epoch or
+        parent.index - head.position.index != config.epoch - head.position.term or
+        claim.previous > head.position.index or !std.meta.eql(head.position, native.position)) return error.InvalidTimelinePosition;
+    return native.closed;
+}
+
 pub fn Mount(comptime Peer: type, comptime Sink: type) type {
     return struct {
         const Self = @This();
@@ -2146,7 +2175,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 fence.table_id != self.binding.table_id or fence.metadata_group_id != self.binding.metadata_group or
                 !std.meta.eql(fence.metadata_incarnation, @as(?metadata.MetadataClusterIncarnation, self.binding.metadata_incarnation)) or
                 !std.mem.eql(u8, self.binding.table, read.table)) return error.InvalidTimelineOwner;
-            const target: @import("statement_entry.zig").Target = .{ .table = read.table, .fence = &read.fence, .descriptor = read.descriptor.view() };
+            const target = @import("statement_entry.zig").Target.fromMount(read.table, &read.fence, read.descriptor.view());
             try target.validate();
             const remaining = read.deadline_ns -| @import("antfly_platform").time.monotonicNs();
             if (remaining == 0) return error.DeadlineExceeded;
@@ -2301,7 +2330,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 const route = try store.installedStatementRoute(a, group);
                 defer route.deinit();
                 const target = route.value.target();
-                const current = @import("statement_entry.zig").Target{ .table = verifier.table, .fence = target.fence, .descriptor = verifier.descriptor.view() };
+                const current = @import("statement_entry.zig").Target.fromMount(verifier.table, target.fence, verifier.descriptor.view());
                 if (!std.meta.eql(try current.admissionDigest(a), try target.admissionDigest(a))) return error.InvalidTimelineOwner;
                 _ = try self.checkpoint_binding.?.placementFor(group, before.point.config.epoch, target.fence.*);
                 const binding = try verifier.statementBindingWithCancellation(context.cancellation);
@@ -2513,7 +2542,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 !std.meta.eql(checkpoint.statement_config orelse return error.InvalidTimelineOwner, config))
                 return error.InvalidTimelineOwner;
             const store = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
-            const target = @import("statement_entry.zig").Target{ .table = read.table, .descriptor = read.descriptor.view(), .fence = &read.fence };
+            const target = @import("statement_entry.zig").Target.fromMount(read.table, &read.fence, read.descriptor.view());
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
             const Capture = struct {
@@ -2600,7 +2629,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const store = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
             const record = try store.installedStatementRoute(alloc, group);
             defer record.deinit();
-            const target = @import("statement_entry.zig").Target{ .table = read.table, .fence = &read.fence, .descriptor = read.descriptor.view() };
+            const target = @import("statement_entry.zig").Target.fromMount(read.table, &read.fence, read.descriptor.view());
             if (!std.meta.eql(try record.value.target().admissionDigest(alloc), try target.admissionDigest(alloc))) return error.InvalidTimelineOwner;
             const verifier = read.verifierFor(group);
             const prefix = Activation.QuePaxaPrefix{
@@ -2633,11 +2662,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             } else return error.InvalidTimelineOwner;
             const verifier = read.verifierFor(read.fence.route.group_id);
             try verifier.verifyUninstalledRange((try plan.timeline()).lineage, bounds, current.primary_root);
-            const bytes = try @import("statement_route.zig").encodeInstall(alloc, plan, accepted, .{
-                .table = read.table,
-                .fence = &read.fence,
-                .descriptor = read.descriptor.view(),
-            }, current.predecessor);
+            const target = @import("statement_entry.zig").Target.fromMount(read.table, &read.fence, read.descriptor.view());
+            const bytes = try @import("statement_route.zig").encodeInstall(alloc, plan, accepted, target, current.predecessor);
             defer alloc.free(bytes);
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
             const random = entropy.interface();
@@ -2735,6 +2761,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         }
 
         fn mountedTarget(self: *Self, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, prefix: Peer.AppliedPrefix) !@import("statement_entry.zig").Target {
+            return (try self.mountedRoute(alloc, read, prefix)).target;
+        }
+
+        fn mountedRoute(self: *Self, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, prefix: Peer.AppliedPrefix) !struct { target: @import("statement_entry.zig").Target, bounds: [32]u8 } {
             const checkpoint = self.checkpoint_binding orelse return error.InvalidTimelineOwner;
             if (checkpoint.owner != self.apply or !self.publicServing()) return error.InvalidTimelineOwner;
             const group = read.fence.route.group_id;
@@ -2745,11 +2775,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const active = try projection.raftBatchProtocolVersionForRequest(group);
             if (!protocol.isMountedStatementFloor(active)) return error.UnsupportedRaftBatchProtocolVersion;
             const commands = @import("statement_entry.zig");
-            const target = commands.Target{ .table = read.table, .fence = &read.fence, .descriptor = read.descriptor.view() };
+            const target = commands.Target.fromMount(read.table, &read.fence, read.descriptor.view());
             const installed = try projection.installedStatementRoute(alloc, group);
             defer installed.deinit();
             if (!std.meta.eql(try installed.value.target().admissionDigest(alloc), try target.admissionDigest(alloc))) return error.InvalidTimelineOwner;
-            return target;
+            return .{ .target = target, .bounds = installed.value.bounds };
         }
 
         fn orderMountedBarrier(ptr: *anyopaque, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, before: *const TableHost.StatementCut, barrier: TableHost.Barrier) !Activation.OwnerProof {
@@ -3201,8 +3231,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     (rows.relational_topology == null or runtime.needsDenseRepairWritePreflight(rows));
                 var verified = try self.preflightRows(alloc, rows, read.fence, routing.snapshot.value, deadline, read.cancellation, preflight_write) orelse return error.InvalidTimelineOwner;
                 defer verified.deinit(alloc);
-                var checked = target;
-                checked.descriptor = verified.view();
+                // Compare local observations before reducing either one to
+                // the ordered route shared by the voting set.
+                if (verified.generation != read.descriptor.generation) return error.InvalidTimelineOwner;
+                const checked = @import("statement_entry.zig").Target.fromMount(target.table, target.fence, verified.view());
                 if (!std.meta.eql(try checked.admissionDigest(alloc), try target.admissionDigest(alloc))) return error.InvalidTimelineOwner;
                 // The structural digest intentionally ignores indexes. A
                 // replacement since observation requires a fresh proposal
@@ -3219,7 +3251,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                             (!receiver.cutover_qualified and !mergeReceiverRoutePublished(&routing, read.fence, receiver)))
                             return error.TopologyChanged;
                     }
-                    if (read.control) |control| try control.command.requireOwner(alloc, source.catalog, read.table, read.fence, checked.descriptor, .{
+                    if (read.control) |control| try control.command.requireOwner(alloc, source.catalog, read.table, read.fence, checked.mountedDescriptor(), .{
                         .deadline_ns = deadline,
                         .deadline_io = source.catalog.budget(null).io,
                         .cancellation = read.cancellation,
@@ -3241,9 +3273,15 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         }
 
         fn requireMountedPrefix(self: *Self, quorum: ConsensusWait, random: std.Random, expected: Peer.AppliedPrefix) !void {
+            return self.requireMountedPrefixAfter(quorum, random, expected, null);
+        }
+
+        const HandoffPosition = @FieldType(TableHost.CloseObserver.Progress, "position");
+
+        fn requireMountedPrefixAfter(self: *Self, quorum: ConsensusWait, random: std.Random, expected: Peer.AppliedPrefix, handoff_from: ?HandoffPosition) !void {
             // Compare the full ordered prefix before reopening any document
             // reader. The original descriptor may no longer be installed.
-            var current: WorkObservation = .{ .mount = self, .prefix_only = true };
+            var current: WorkObservation = .{ .mount = self, .prefix_only = true, .handoff_from = handoff_from };
             _ = try quorum.run(.admission, observeWork, .{ self, &current, random });
             if (!self.publicServing() or !std.meta.eql(expected, current.prefix)) return error.PrefixChanged;
         }
@@ -3675,6 +3713,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         const WorkObservation = struct {
             mount: *Self,
             prefix_only: bool = false,
+            handoff_from: ?HandoffPosition = null,
             artifact_control: bool = false,
             assignment: ?shard_work.Assignment = null,
             decision: u256 = 0,
@@ -3686,6 +3725,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 capture.prefix = try self.peer.appliedPrefixLocked(index);
                 capture.assignment = null;
                 capture.decision = 0;
+                if (capture.handoff_from) |from| {
+                    const parent = capture.prefix.config.parent orelse return error.PrefixChanged;
+                    if (index != parent.index) return error.PrefixChanged;
+                    if (!self.peer.log.immediatelyPrecedesHandoffs(from.term, from.index)) return error.InvalidTimelinePosition;
+                }
                 if (capture.prefix_only) return;
                 const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
                 defer {
@@ -4337,15 +4381,34 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 .cancellation = quorum.cancellation,
             };
             defer read.descriptor.deinit(a);
-            var prefix: Peer.AppliedPrefix = undefined;
-            const current = try captureMountedStatement(self, &read, &prefix);
-            if (!std.meta.eql(prefix.cut, expected.cut) or !std.meta.eql(prefix.config, expected.config)) return error.PrefixChanged;
-            if (claim.node != prefix.config.node) return error.InvalidTimelineOwner;
+            if (claim.node != expected.config.node) return error.InvalidTimelineOwner;
             const commands = @import("statement_entry.zig");
-            const target = try self.mountedTarget(a, &read, prefix);
-            const progress = current.observed.progress.progress;
-            if (progress.seal != null) return error.TopologyChanged;
-            const close = try commands.encode(a, target, .{ .close = progress.closed }, null);
+            const handoff = if (expected.config.parent) |parent| parent.index == expected.cut.index else false;
+            var prefix = expected;
+            const current = if (handoff) null else try captureMountedStatement(self, &read, &prefix);
+            if (!std.meta.eql(prefix, expected)) return error.PrefixChanged;
+            if (handoff) _ = try self.statementWait(&read);
+            const route = try self.mountedRoute(a, &read, prefix);
+            const target = route.target;
+            const closed = if (current) |cut| ordinary: {
+                const progress = cut.observed.progress.progress;
+                if (progress.seal != null) return error.TopologyChanged;
+                break :ordinary progress.closed;
+            } else inherited: {
+                // Keep the current placement, descriptor and owner. Validate
+                // the mounted root and range against the installed route,
+                // then recapture the entire quorum prefix before proposing.
+                if (prefix.config.application != try self.binding.applicationId()) return error.WrongTableApplication;
+                const verifier = read.verifierFor(group);
+                const binding = try verifier.statementBindingWithCancellation(read.cancellation);
+                const ns = fence.route.identity_namespace;
+                if (!binding.namespace.eql(.{ .table_id = ns.table_id, .shard_id = ns.shard_id, .range_id = ns.range_id })) return error.InvalidTimelineOwner;
+                const native = try verifier.rollbackHead(fence.statement_timeline.?.lineage, route.bounds, binding);
+                const at = try successorClaimClose(prefix, claim, self.binding.metadata_incarnation, try target.admissionDigest(a), held, native);
+                try self.requireMountedPrefixAfter(quorum, random, prefix, native.position);
+                break :inherited at;
+            };
+            const close = try commands.encode(a, target, .{ .close = closed }, null);
             defer a.free(close);
             const bytes = try claim.atStatement(a, close);
             defer a.free(bytes);
@@ -4587,7 +4650,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (input == .control) {
                     const observed = cut.observed.progress;
                     if (!try admission.admitsProposal(&bound, cut.proof, observed.binding, observed.progress, now)) return error.ReadUnavailable;
-                    const body = try input.control.command.encode(a, table, proposal.descriptor, protocol.statement_version);
+                    const body = try input.control.command.encode(a, table, proposal.mountedDescriptor(), protocol.statement_version);
                     defer a.free(body);
                     const encoded = try commands.encodeOwnerControl(a, proposal, body);
                     defer a.free(encoded);
@@ -6733,6 +6796,77 @@ test "QuePaxa mounted control admission binds a captured prefix to the pinned ho
     try std.testing.expectEqual(@as(u64, 19), admitted.completed);
     try std.testing.expectError(error.PrefixChanged, cut.bindMount(74));
     try std.testing.expectEqualDeep(admitted.mounted, cut.proof.quepaxa);
+}
+
+test "QuePaxa successor work reasserts only the unsealed close at its exact parent cut" {
+    const qp = @import("quepaxa");
+    const Config = qp.ReplicaLog(1, @import("../storage/wal_runtime.zig").WAL).Config;
+    const Time = local.storage_statement_timeline.Time;
+    const realm: [32]u8 = @splat(9);
+    const target: [32]u8 = @splat(6);
+    const parent = qp.membership.Anchor{ .index = 19, .hash = @splat(12) };
+    const prefix = struct { config: Config, cut: qp.membership.Anchor }{ .config = .{
+        .group = 7,
+        .node = 2,
+        .application = 91,
+        .members = .{2},
+        .ordered_membership = true,
+        .incarnation = realm,
+        .epoch = 4,
+        .parent = parent,
+    }, .cut = parent };
+    const prior = shard_work.Assignment{ .generation = 14, .configuration = 3, .claim = .{ .node = 1, .previous = 8, .context_ready = true } };
+    try std.testing.expect(prior.token(prefix.config, 123) == null);
+    const claim = shard_work.Claim{ .node = 2, .previous = prior.generation, .context_ready = prior.contextReady(4) };
+    const native = TableHost.CloseObserver.Progress{
+        .owner = .{ .lineage = @splat(2), .incarnation = @splat(4) },
+        .position = .{ .term = 3, .index = 18 },
+        .last = Time.tick(20),
+        .closed = Time.tick(11),
+    };
+    const projected = @import("merge_membership_admission.zig").Observation{
+        .applied_index = parent.index,
+        .statement_head = .{ .position = native.position, .seal = null },
+        .statement_target = target,
+    };
+    try std.testing.expectEqual(native.closed, try successorClaimClose(prefix, claim, realm, target, projected, native));
+    var consecutive = native;
+    consecutive.position = .{ .term = 2, .index = 17 };
+    var older = projected;
+    older.statement_head.?.position = consecutive.position;
+    try std.testing.expectEqual(native.closed, try successorClaimClose(prefix, claim, realm, target, older, consecutive));
+    consecutive.position.index -= 1;
+    older.statement_head.?.position = consecutive.position;
+    try std.testing.expectError(error.InvalidTimelinePosition, successorClaimClose(prefix, claim, realm, target, older, consecutive));
+    const next = shard_work.Assignment{ .claim = claim, .generation = 20, .configuration = 4 };
+    try std.testing.expectEqual(@as(u64, 2), next.token(prefix.config, 456).?.node);
+    try std.testing.expectError(error.InvalidTimelineOwner, successorClaimClose(prefix, prior.claim, realm, target, projected, native));
+    var stale = claim;
+    stale.context_ready = true;
+    try std.testing.expectError(error.InvalidTimelineOwner, successorClaimClose(prefix, stale, realm, target, projected, native));
+    try std.testing.expectError(error.InvalidTimelineOwner, successorClaimClose(prefix, claim, @splat(8), target, projected, native));
+    var changed = prefix;
+    changed.cut.hash[0] ^= 1;
+    try std.testing.expectError(error.PrefixChanged, successorClaimClose(changed, claim, realm, target, projected, native));
+    changed = prefix;
+    changed.cut.index += 1;
+    try std.testing.expectError(error.PrefixChanged, successorClaimClose(changed, claim, realm, target, projected, native));
+    changed = prefix;
+    changed.config.epoch += 1;
+    try std.testing.expectError(error.InvalidTimelinePosition, successorClaimClose(changed, claim, realm, target, projected, native));
+    try std.testing.expectError(error.TopologyChanged, successorClaimClose(prefix, claim, realm, @splat(5), projected, native));
+    var raw = projected;
+    raw.statement_head.?.position.index -= 1;
+    try std.testing.expectError(error.InvalidTimelinePosition, successorClaimClose(prefix, claim, realm, target, raw, native));
+    var lag = native;
+    lag.position.index -= 1;
+    try std.testing.expectError(error.InvalidTimelinePosition, successorClaimClose(prefix, claim, realm, target, raw, lag));
+    lag = native;
+    lag.seal = .{ .plan = @splat(5), .bounds = @splat(6) };
+    try std.testing.expectError(error.TopologyChanged, successorClaimClose(prefix, claim, realm, target, projected, lag));
+    raw = projected;
+    raw.statement_head.?.seal = lag.seal;
+    try std.testing.expectError(error.TopologyChanged, successorClaimClose(prefix, claim, realm, target, raw, native));
 }
 
 test "QuePaxa mounted delivered projection reuses only the unchanged unsplit quorum cut" {
