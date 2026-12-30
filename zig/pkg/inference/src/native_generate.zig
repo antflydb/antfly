@@ -337,7 +337,6 @@ fn validateCacheCompactionOption(ratio: ?f32) !void {
 /// the eager route. The dev CLI's `gpt generate` runs `main` itself, so both
 /// decode through one route.
 pub const GenerationRoute = struct {
-    automatic_prepared_runtime: bool,
     explicit_partition_backend: ?ops.BackendKind,
     compiled_attachment_target: CompiledTarget,
     graph_mode: bool,
@@ -356,43 +355,29 @@ pub const GenerationRoute = struct {
     };
 
     pub fn select(session: backends.Session, gpt_config: gpt_mod.Config, request: Request) GenerationRoute {
-        // Qualified prepared native execution shares the same pipeline for text and
-        // media. Explicit modes and diagnostic live execution keep their policies.
+        _ = gpt_config;
+        // Explicit modes and diagnostic live execution keep their policies.
         const compiled_mode_requested = if (request.mode) |mode| mode == .compiled else false;
-        const automatic_prepared_runtime = build_options.enable_metal and session.backend() == .metal and
-            request.mode == null and request.compiled_target == null and
-            platform.env.getenv("ANTFLY_METAL_DUMP_GENERATE_LOGITS_F32") == null and
-            platform.env.getenv("ANTFLY_METAL_TEACHER_FORCE_TOKEN_IDS") == null and
-            @import("execution/decoder_routes.zig").prefersPreparedMediaRuntime(gpt_config, request.cache_dtype orelse session_factory.recommendedKvDTypeForSession(session, .metal)) and graph_mod.metal_executor.supportsSession(session) and !forcePrefillHostLogits() and
-            !request.prompt_cache_enabled and !request.speculation_requested and !request.has_draft and
-            (request.backend == .auto or request.backend == .metal) and
-            // A request of a model the live executor leaves to the pipeline
-            // (Gemma 4 E2B and E4B, text and media) takes its planned
-            // prefill and decode; `prefersPreparedMediaRuntime` declines
-            // their media.
-            (request.media or graph_mod.metal_executor.servesConfig(gpt_config));
         const explicit_partition_backend = blk: {
             const requested = native_backend_choice.compiledPartitionBackendForMode(
                 request.backend,
                 compiled_mode_requested,
             );
             if (requested) |backend| break :blk backend;
-            if (automatic_prepared_runtime) break :blk ops.BackendKind.metal;
             if (compiled_mode_requested and request.backend == .auto and build_options.enable_metal and session.backend() == .metal) {
                 break :blk ops.BackendKind.metal;
             }
             break :blk @as(?ops.BackendKind, null);
         };
         const compiled_attachment_target: CompiledTarget = request.compiled_target orelse blk: {
-            if (automatic_prepared_runtime or explicit_partition_backend == .pjrt or (compiled_mode_requested and explicit_partition_backend == .metal)) break :blk .whole_model;
+            if (explicit_partition_backend == .pjrt or (compiled_mode_requested and explicit_partition_backend == .metal)) break :blk .whole_model;
             break :blk .partitioned;
         };
         return .{
-            .automatic_prepared_runtime = automatic_prepared_runtime,
             .explicit_partition_backend = explicit_partition_backend,
             .compiled_attachment_target = compiled_attachment_target,
             .graph_mode = native_backend_choice.forcesGraphMode(request.backend) or
-                automatic_prepared_runtime or compiled_mode_requested or graphModeEnabled(),
+                compiled_mode_requested or graphModeEnabled(),
         };
     }
 
@@ -790,7 +775,6 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         .has_draft = effective_draft_model != null,
         .media = opts.video_path != null or opts.image_count != 0 or opts.audio_count != 0,
     });
-    const automatic_prepared_runtime = route.automatic_prepared_runtime;
     const explicit_partition_backend = route.explicit_partition_backend;
     try native_backend_choice.validateRequiredCompiledBackend(&session_manager, explicit_partition_backend);
     const compiled_attachment_target = route.compiled_attachment_target;
@@ -854,33 +838,6 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         prompt_tokens,
         @intCast(@max(opts.max_tokens, 1)),
     );
-    const a4b_flags = @import("util/resident_experts.zig");
-    const previous_resident_request = a4b_flags.resident_decode_request;
-    const resident_decode = if (comptime build_options.enable_metal)
-        backend_kind == .metal and kv_dtype == .f16 and (opts.mode orelse .eager) == .eager and
-            a4bResidentRequested(opts) and opts.pipeline_stage == null and
-            opts.raw_prompt and opts.image_count == 0 and opts.audio_count == 0 and opts.video_path == null and
-            draft_model == null and !config.speculation_requested and isPureGreedyConfig(config) and
-            ((prompt_tokens <= 870 and opts.max_tokens > 0 and opts.max_tokens <= 512) or
-                qualifiesMetalLongPrefill(opts, prompt_tokens)) and
-            gemma4_runtime.isQualifiedA4bArchitecture(gpt_config) and metal_runtime.appleSimdgroupDeviceDefault() and
-            platform.env.getenv("ANTFLY_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH") == null and
-            platform.env.getenv("ANTFLY_METAL_DISABLE_A4B_HIGH_MEMORY_FAST_PATH") == null and
-            platform.env.getenv("ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE") == null
-    else
-        false;
-    const previous_metal_request = if (comptime build_options.enable_metal) blk: {
-        if (!resident_decode) break :blk false;
-        a4b_flags.resident_decode_request = true;
-        if (opts.print_timing) print("metal_a4b_resident_decode: enabled\n", .{});
-        break :blk metal_runtime.antfly_metal_set_resident_decode_request(true);
-    } else false;
-    defer if (comptime build_options.enable_metal) {
-        if (resident_decode) {
-            _ = metal_runtime.antfly_metal_set_resident_decode_request(previous_metal_request);
-            a4b_flags.resident_decode_request = previous_resident_request;
-        }
-    };
     if (opts.print_timing and kv_dtype != requested_kv_dtype) {
         print("cache_dtype_effective: requested={s} effective={s}\n", .{ @tagName(requested_kv_dtype), @tagName(kv_dtype) });
     }
@@ -1058,7 +1015,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     // route, not an admission bypass. Reuse the effective KV dtype, capacity
     // policy, scheduler lease, and selected prefill geometry above.
     debugGenerateSetup("live whole-model executor probe begin", .{});
-    const live_whole_model_executed = if (automatic_prepared_runtime) false else tryRunLiveWholeModelExecutorGenerate(
+    const live_whole_model_executed = tryRunLiveWholeModelExecutorGenerate(
         allocator,
         io,
         &opts,
@@ -6356,8 +6313,8 @@ fn dumpGenerateLogits(
 
 fn traceGenerateTopLogits(label: []const u8, step: usize, logits: []const f32) void {
     if (!traceGenerateTopLogitsEnabled()) return;
-    var top_ids = @as([8]usize, @splat(0));
-    var top_vals = @as([8]f32, @splat(-std.math.inf(f32)));
+    var top_ids = @as([20]usize, @splat(0));
+    var top_vals = @as([20]f32, @splat(-std.math.inf(f32)));
     for (logits, 0..) |logit, idx| {
         var insert_at: ?usize = null;
         for (top_vals, 0..) |current, slot| {
@@ -6468,30 +6425,18 @@ fn liveWholeModelDeclineError(err: anyerror) bool {
     };
 }
 
-fn liveWholeModelExecutorRequestedForPreparedA4b(
-    opts: *const Options,
-    prepared_a4b: bool,
-) bool {
-    if (opts.pipeline_stage != null or envFlagEnabled("ANTFLY_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR")) return false;
-    const explicit_whole_model = opts.mode != null and opts.mode.? == .compiled and
-        opts.compiled_target != null and opts.compiled_target.? == .whole_model;
-    if (explicit_whole_model and !prepared_a4b) return false;
-    if (!explicit_whole_model and opts.backend != .metal) return false;
-    return switch (opts.backend) {
-        .auto, .native, .metal => true,
-        else => false,
-    };
-}
-
+/// The live executor serves a Metal text request of a model it is tuned for
+/// (`metal_executor.servesConfig`); an explicit compiled whole-model mode,
+/// a pipeline stage or `ANTFLY_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR=1`
+/// keeps a request off it.
 fn liveWholeModelExecutorRequested(
     opts: *const Options,
     gpt_config: gpt_mod.Config,
 ) bool {
     if (!graph_mod.metal_executor.servesConfig(gpt_config)) return false;
-    return liveWholeModelExecutorRequestedForPreparedA4b(
-        opts,
-        gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config),
-    );
+    if (opts.pipeline_stage != null or envFlagEnabled("ANTFLY_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR")) return false;
+    if (opts.mode != null and opts.mode.? == .compiled and opts.compiled_target != null and opts.compiled_target.? == .whole_model) return false;
+    return opts.backend == .metal;
 }
 
 fn liveWholeModelFirstGreedyToken(
@@ -6641,22 +6586,7 @@ fn tryRunLiveWholeModelExecutorGenerate(
     // Passing the complete long-context prompt to prepare() would preplan and
     // reserve full-prompt Metal scratch before chunked execution begins.
     const admitted_chunk = liveWholeModelPrefillChunkSize(config, prompt_ids.len);
-    const requested_chunk = @min(prompt_tokens, metal_long_prefill_chunk);
-    const long_prefill_enabled = if (comptime build_options.enable_metal)
-        model.session.backend() == .metal and kv_dtype == .f16 and
-            admitted_chunk >= requested_chunk and qualifiesMetalLongPrefill(opts.*, prompt_tokens) and
-            gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config) and isPureGreedyConfig(config) and
-            @import("util/resident_experts.zig").fastPathFor(gpt_config.resident_experts) and metal_runtime.appleSimdgroupDeviceDefault() and
-            graph_mod.metal_executor.setGroupedFlashPrefill(&runtime_model, true)
-    else
-        false;
-    defer if (comptime build_options.enable_metal) {
-        if (long_prefill_enabled) _ = graph_mod.metal_executor.setGroupedFlashPrefill(&runtime_model, false);
-    };
-    const prefill_chunk_size = if (long_prefill_enabled) requested_chunk else admitted_chunk;
-    if (long_prefill_enabled and opts.print_timing) {
-        print("metal_a4b_long_prefill: enabled={d} admitted_chunk={d} effective_chunk={d}\n", .{ @intFromBool(long_prefill_enabled), admitted_chunk, prefill_chunk_size });
-    }
+    const prefill_chunk_size = admitted_chunk;
 
     var warmed_runtime_at = created_runtime_at;
     var runtime_prewarm_ms: u64 = 0;
@@ -6723,18 +6653,10 @@ fn tryRunLiveWholeModelExecutorGenerate(
         std.debug.print("\n", .{});
     }
     const use_runtime_token_decode = runtimeTokenDecodeEnabled() and !diagnostic_host_logits;
-    const use_greedy_decode = use_runtime_token_decode and runtime_caps.supports_greedy_decode and isPureGreedyConfig(config);
+    const use_greedy_decode = use_runtime_token_decode and runtime_caps.supports_greedy_decode and isPureGreedyConfig(config) and !traceGenerateTopLogitsEnabled();
     const use_sample_decode = use_runtime_token_decode and runtime_caps.supports_sample_decode and !use_greedy_decode;
     const prefer_prefill_greedy_token = prefillGreedyTokenEnabled() and use_greedy_decode;
     const allow_swa_ring = kv_capacity_policy == .split_swa_ring;
-    // The full-history planes are sized once for the prompt and the
-    // generation that follows, instead of growing a chunk at a time.
-    const kv_backing_capacity_hint = if (long_prefill_enabled and @import("util/resident_experts.zig").resident_decode_request and
-        prompt_ids.len > prefill_chunk_size and
-        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PREFILL_RESERVE_KV", true))
-        decoder_prefill.knownSequenceTokens(prompt_ids.len, configured_max_tokens)
-    else
-        0;
     const graph_stats_before_generate = graph_mod.executor_stats.snapshot();
     debugGenerateSetup("live prefill prompt_token_count={d}", .{prompt_ids.len});
     const prefill_started_at = std.Io.Timestamp.now(io, .awake);
@@ -6754,7 +6676,6 @@ fn tryRunLiveWholeModelExecutorGenerate(
                 .attention_mode = .paged_prefill,
                 .max_inflight_tokens = if (allow_swa_ring) runtime.tier.memory.generationMaxInflightTokens(prefill_chunk_size) else 0,
                 .allow_swa_ring = allow_swa_ring,
-                .kv_backing_capacity_hint = if (processed == 0) kv_backing_capacity_hint else 0,
                 .kv_only = chunk_end < prompt_ids.len,
                 .force_host_logits = forcePrefillHostLogits(),
                 .prefer_greedy_token = prefer_prefill_greedy_token and chunk_end == prompt_ids.len,
@@ -7961,15 +7882,6 @@ fn applyA4bEnvironment(opts: *Options) !void {
 /// Resident placement, asked for or the default where every expert fits
 /// (Metal: 32 GiB of system memory with live room for the resident envelope,
 /// as `metalA4bResidentDefault`).
-fn a4bResidentRequested(opts: Options) bool {
-    return switch (opts.a4b_residency_mode) {
-        .resident => true,
-        .streamed => false,
-        .auto => opts.backend == .metal and opts.a4b_memory_budget_mb == 0 and
-            @import("graph/backend_contracts.zig").metalA4bResidentDefault(std.process.totalSystemMemory() catch 0),
-    };
-}
-
 fn parseBackendChoice(value: []const u8) ?BackendChoice {
     return native_backend_choice.parse(value);
 }
@@ -8247,52 +8159,6 @@ fn a4bInferenceRequest(opts: Options) ?ops.A4bInferenceRequest {
         .prepared_pack = opts.a4b_prepared_pack,
         .drop_host_cache_after_load = opts.a4b_drop_host_cache_after_load,
     };
-}
-
-const metal_long_prefill_chunk: usize = 896;
-
-fn qualifiesMetalLongPrefill(opts: Options, prompt_tokens: usize) bool {
-    // An unset mode runs eagerly; only `--mode compiled` opts out.
-    return (opts.mode orelse .eager) == .eager and a4bResidentRequested(opts) and
-        opts.pipeline_stage == null and opts.draft_model == null and opts.raw_prompt and
-        opts.image_count == 0 and opts.video_path == null and opts.audio_count == 0 and
-        (prompt_tokens == 870 or prompt_tokens >= metal_long_prefill_chunk) and
-        (opts.prefill_chunk_size == 0 or opts.prefill_chunk_size == metal_long_prefill_chunk);
-}
-
-test "Metal long prefill preserves shorter, streamed and explicit chunk routes" {
-    var opts = try parseArgs(&.{ "model", "prompt", "--mode", "eager", "--backend", "metal", "--raw-prompt", "--max-tokens", "512" });
-    opts.a4b_residency_mode = .resident;
-    try std.testing.expect(qualifiesMetalLongPrefill(opts, 3750));
-    try std.testing.expect(qualifiesMetalLongPrefill(opts, 870));
-    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 869));
-    try std.testing.expect(!qualifiesMetalLongPrefill(opts, metal_long_prefill_chunk - 1));
-    try std.testing.expect(qualifiesMetalLongPrefill(opts, metal_long_prefill_chunk));
-    try std.testing.expect(qualifiesMetalLongPrefill(opts, metal_long_prefill_chunk + 1));
-    opts.prefill_chunk_size = 256;
-    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 3750));
-    opts.prefill_chunk_size = 0;
-    opts.a4b_residency_mode = .streamed;
-    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 3750));
-    opts.a4b_residency_mode = .resident;
-    opts.max_tokens = 128;
-    try std.testing.expect(qualifiesMetalLongPrefill(opts, 3750));
-    opts.max_tokens = 16;
-    try std.testing.expect(qualifiesMetalLongPrefill(opts, 4096));
-    opts.max_tokens = 512;
-    opts.pipeline_stage = .{ 0, 1 };
-    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 3750));
-}
-
-test "Metal long prefill is the default path: unset --mode qualifies, explicit compiled opts out" {
-    var opts = try parseArgs(&.{ "model", "prompt", "--backend", "metal", "--raw-prompt", "--max-tokens", "32" });
-    try std.testing.expectEqual(@as(?ExecutionMode, null), opts.mode);
-    opts.a4b_residency_mode = .resident;
-    try std.testing.expect(qualifiesMetalLongPrefill(opts, 3750));
-    opts.mode = .eager;
-    try std.testing.expect(qualifiesMetalLongPrefill(opts, 3750));
-    opts.mode = .compiled;
-    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 3750));
 }
 
 fn acquireCliGenerationResources(
@@ -10126,7 +9992,7 @@ test "server model name strips local models dir prefix" {
     ) == null);
 }
 
-test "only explicit prepared A4B may route compiled whole model through live executor" {
+test "an explicit compiled whole-model mode keeps a request off the live executor" {
     const opts = Options{
         .model_dir = "/tmp/model",
         .prompt = "hello",
@@ -10134,8 +10000,7 @@ test "only explicit prepared A4B may route compiled whole model through live exe
         .mode = .compiled,
         .compiled_target = .whole_model,
     };
-    try std.testing.expect(!liveWholeModelExecutorRequestedForPreparedA4b(&opts, false));
-    try std.testing.expect(liveWholeModelExecutorRequestedForPreparedA4b(&opts, true));
+    try std.testing.expect(!liveWholeModelExecutorRequested(&opts, .{ .family = .gemma }));
 }
 
 test "live whole-model route uses the shared KV capacity policy" {

@@ -19575,18 +19575,16 @@ pub const Node = struct {
         else
             session_factory.recommendedKvDTypeForSession(model.session, backend_kind);
         const request_media = generateMessagesHaveMedia(effective_messages);
-        const prepared_media = @import("../execution/decoder_routes.zig").prefersPreparedMediaRuntime(gpt_config, kv_dtype);
+        // Gemma 4 E2B, E4B and 26B-A4B text and media take the pipeline's
+        // planned prefill and decode; no model takes the prepared media runtime.
         const auto_metal_whole_model = !selected_kv and shouldAutoUseMetalWholeModelGenerate(
             model.session.backend(),
-            // Gemma 4 E2B and E4B text and media take the pipeline's planned
-            // prefill and decode.
-            graph_mod.metal_executor.liveExecutorServes(model.session) or
-                (request_media and prepared_media and graph_mod.metal_executor.supportsSession(model.session)),
+            graph_mod.metal_executor.liveExecutorServes(model.session),
             generation.NativeDecodeState.requiresDeepSeekV4CompressedCache(gpt_config),
             config.prompt_cache_enabled,
             config.speculation_requested,
             request_media,
-            prepared_media,
+            false,
             backend_selection,
         );
         const effective_compiled_partition_backend: ?ops.BackendKind = if (auto_metal_whole_model)
@@ -20479,6 +20477,8 @@ pub const Node = struct {
         // The compiled runtime owns numerical KV. Outer request storage only
         // coordinates logical positions and must not allocate a second mirror.
         if (effective_compiled_partition_backend == .metal and effective_compiled_attachment_target == .whole_model) pool_config.store_cpu_bytes = false;
+        // Planned steps read the paged storage through device views only.
+        if (backend_kind == .metal and @import("../execution/decoder_routes.zig").plannedDecodeRequested(gpt_config)) pool_config.store_cpu_bytes = false;
 
         var prompt_cache: ?*runtime.kv.prompt_cache.PromptPrefixCache = null;
         var active_kv_manager: *runtime.kv.manager.KvManager = &kv_manager;

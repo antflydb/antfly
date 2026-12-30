@@ -31,7 +31,8 @@ pub fn run(init: std.process.Init, model: *inference.server.model_manager.Loaded
     var cb = try factory.getComputeBackend(model.session, a);
     defer cb.deinit();
     cb.execution_control = .{ .native_call_policy = .in_process, .io = init.io };
-    const resident_metal = cb.kind() == .metal and inference.execution.decoder_routes.prefersPreparedMediaRuntime(config, factory.recommendedKvDTypeForSession(model.session, .metal));
+    // No model takes the prepared Metal runtime any more.
+    const resident_metal = false;
     var cache = inference.graph.cache.GraphCache.init(a);
     defer cache.deinitWithBackend(&cb);
     var kv = inference.runtime.kv.manager.KvManager.init(a);

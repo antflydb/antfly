@@ -2285,12 +2285,41 @@ fn decoderStorageRequest(config: GenerationConfig) decoder_storage.Request {
 }
 
 /// Whether a model takes planned steps without `ANTFLY_GPT_PLAIN_KV=1`
-/// asking for them: every family but Gemma, and Gemma 4 E2B and E4B (the
-/// dense shared-KV layouts) on Metal. Other Gemma models ask with it.
+/// asking for them: every family but Gemma, and Gemma 4 E2B, E4B (the
+/// dense shared-KV layouts) and 26B-A4B on Metal. Other Gemma models ask
+/// with it.
+/// `ANTFLY_GEN_TRACE_TOP_LOGITS=1`: every decode step reads its logits (a
+/// planned step takes its logits form instead of the device greedy token,
+/// whose head screen picks the same argmax) and prints the 20 largest as
+/// `gen_top_logits step=N: id:logit ...`, for reference comparisons (top-20
+/// TVD against llama.cpp's `n_probs`).
+fn topLogitsTraceRequested() bool {
+    return platform.env.getenvBool("ANTFLY_GEN_TRACE_TOP_LOGITS");
+}
+
+fn traceTopLogits(step: usize, logits: []const f32) void {
+    var ids: [20]u32 = @splat(0);
+    var values: [20]f32 = @splat(-std.math.inf(f32));
+    for (logits, 0..) |value, id| {
+        if (!(value > values[values.len - 1])) continue;
+        var at: usize = values.len - 1;
+        while (at > 0 and value > values[at - 1]) : (at -= 1) {
+            values[at] = values[at - 1];
+            ids[at] = ids[at - 1];
+        }
+        values[at] = value;
+        ids[at] = @intCast(id);
+    }
+    std.debug.print("gen_top_logits step={d}:", .{step});
+    for (ids, values) |id, value| std.debug.print(" {d}:{d:.5}", .{ id, value });
+    std.debug.print("\n", .{});
+}
+
 pub fn plannedStepsRequested(backend: ops.BackendKind, config: *const gpt_mod.Config) bool {
     return config.family != .gemma or
         std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "1") or
-        (backend == .metal and (config.metalE2bSharedKvPrefillDonorLayers() != null or config.sharedKvPrefillDonorLayers() != null));
+        (backend == .metal and (config.metalE2bSharedKvPrefillDonorLayers() != null or config.sharedKvPrefillDonorLayers() != null or
+            gemma4_runtime.hasQualifiedA4bDecoder(config.*)));
 }
 
 /// Whether a request's draft belongs to the planned route: a Gemma 4
@@ -6152,7 +6181,7 @@ pub const NativeGenerationPipeline = struct {
                         // A greedy step picks its token on the device and reads
                         // back one id rather than the vocabulary's logits.
                         const greedy = isPureGreedyConfig(config) and config.kv_cache_mode != .select_v1 and config.grammar == null and
-                            token_table == null and json_grammar.* == null and gbnf_grammar == null;
+                            token_table == null and json_grammar.* == null and gbnf_grammar == null and !topLogitsTraceRequested();
                         self.plain_kv_stop_length = seq_len.* + (max_tokens - tokens_generated);
                         switch (try self.plainKvStep(allocator, token_ids[0..seq_len.*], decode_state, greedy)) {
                             .token => |token| break :blk .{ .token = token, .grammar_complete = false },
@@ -6219,6 +6248,7 @@ pub const NativeGenerationPipeline = struct {
                 };
 
                 defer if (owns_last_logits) allocator.free(@constCast(last_logits));
+                if (topLogitsTraceRequested()) traceTopLogits(tokens_generated, last_logits);
                 debugGenerationStage(
                     "standardDecode iter={d} logits ready len={d} owns={}",
                     .{ tokens_generated, last_logits.len, owns_last_logits },
@@ -12540,6 +12570,11 @@ test "qualified A4B Metal target disables speculative verification upfront" {
     };
     try std.testing.expect(!supportsSpeculativeTargetVerification(.metal, a4b_config));
     try std.testing.expect(supportsSpeculativeTargetVerification(.cuda, a4b_config));
+    // Its text decodes through planned steps on Metal without being asked.
+    if (platform.env.getenv("ANTFLY_GPT_PLAIN_KV") == null) {
+        try std.testing.expect(plannedStepsRequested(.metal, &a4b_config));
+        try std.testing.expect(!plannedStepsRequested(.cuda, &a4b_config));
+    }
     try std.testing.expect(supportsSpeculativeTargetVerification(.metal, .{
         .family = .gemma,
         .hidden_size = 2048,

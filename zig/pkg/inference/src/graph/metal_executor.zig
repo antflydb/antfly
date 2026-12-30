@@ -2229,28 +2229,9 @@ fn envFlag(name: [:0]const u8) bool {
     return slice.len > 0 and !std.mem.eql(u8, slice, "0");
 }
 
-fn pipelinedDecodeFrameEnabledForFlags(
-    enable_requested: bool,
-    disable_requested: bool,
-    resident_experts_requested: bool,
-    qualified_a4b: bool,
-    prepared_a4b: bool,
-) bool {
-    if (disable_requested) return false;
-    if (!qualified_a4b) return enable_requested;
-    return prepared_a4b and (enable_requested or resident_experts_requested);
-}
-
 fn pipelinedDecodeFrameEnabled(gpt_config: gpt_mod.Config) bool {
-    const qualified_a4b = gemma4_runtime.isQualifiedA4bArchitecture(gpt_config);
-    if (!qualified_a4b) return metal_runtime.pipelinedDecodeFrameEnabled();
-    return pipelinedDecodeFrameEnabledForFlags(
-        platform.env.getenvBool("ANTFLY_METAL_ENABLE_PIPELINED_DECODE_FRAME"),
-        platform.env.getenvBool("ANTFLY_METAL_DISABLE_PIPELINED_DECODE_FRAME"),
-        resident_experts.fastPathFor(gpt_config.resident_experts),
-        qualified_a4b,
-        qualified_a4b and gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config),
-    );
+    _ = gpt_config;
+    return metal_runtime.pipelinedDecodeFrameEnabled();
 }
 
 fn decoderRuntimePrefillAfterPrepareRequested() bool {
@@ -2276,6 +2257,8 @@ pub fn supportsSession(session: backends.Session) bool {
     // planned prefill and decode for text and media, which match or beat
     // this executor with the same tokens and less memory.
     if (@import("../execution/decoder_routes.zig").metalKvOnlyDonorLayers(gpt_config) != null) return false;
+    // Gemma 4 26B-A4B likewise (text and media).
+    if (gemma4_runtime.hasQualifiedA4bDecoder(gpt_config)) return false;
     return metal_runtime.supportsDecoderRuntimeConfig(gpt_config);
 }
 
@@ -2290,6 +2273,9 @@ pub fn supportsSession(session: backends.Session) bool {
 /// it supports, `=0` for none.
 pub fn servesConfig(config: gpt_mod.Config) bool {
     if (platform.env.getenv("ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR") != null) return platform.env.getenvBool("ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR");
+    // Gemma 4 26B-A4B's planned prefill and decode match or beat the
+    // executor with less memory (`supportsSession` declines it too).
+    if (gemma4_runtime.hasQualifiedA4bDecoder(config)) return false;
     return switch (config.family) {
         // DeepSeek V4 never reaches here: `supportsSession` declines it.
         // Qwen3-VL-2B decodes at 38 tok/s here and 221 on the pipeline's
@@ -2314,53 +2300,11 @@ fn prewarmEmbeddingWeight(cb: *const ops.ComputeBackend, gpt_config: gpt_mod.Con
     defer cb.free(embedded);
 }
 
-fn a4bMappedLayer0PrewarmEnabled(gpt_config: gpt_mod.Config) bool {
-    return gemma4_runtime.isQualifiedA4bArchitecture(gpt_config) and
-        gemma4_runtime.getenvBool("ANTFLY_METAL_ENABLE_A4B_LAYER0_DEVICE_MAPPED_MOE") and
-        gemma4_runtime.getenvBool("ANTFLY_METAL_ENABLE_A4B_LAYER0_DEVICE_MAPPED_PREWARM");
-}
-
-fn prewarmA4bMappedLayer0(cb: *const ops.ComputeBackend, gpt_config: gpt_mod.Config) !void {
-    if (!a4bMappedLayer0PrewarmEnabled(gpt_config)) return;
-    const w1 = try gpt_arch.getModelWeight(
-        cb,
-        gpt_config,
-        "model.layers.0.block_sparse_moe.packed.w1.weight",
-    );
-    defer cb.free(w1);
-    const w3 = try gpt_arch.getModelWeight(
-        cb,
-        gpt_config,
-        "model.layers.0.block_sparse_moe.packed.w3.weight",
-    );
-    defer cb.free(w3);
-    const w2 = try gpt_arch.getModelWeight(
-        cb,
-        gpt_config,
-        "model.layers.0.block_sparse_moe.packed.w2.weight",
-    );
-    defer cb.free(w2);
-    const result = (try cb.prewarmA4bMappedLayer0(&.{
-        .layer_index = 0,
-        .w1 = w1,
-        .w3 = w3,
-        .w2 = w2,
-    })) orelse return error.A4bMetalMappedLayer0PrewarmUnavailable;
-    std.log.info(
-        "A4B Metal layer-0 mapped prewarm complete: logical_bytes={d} page_touches={d}",
-        .{ result.logical_bytes, result.page_touches },
-    );
-}
-
 pub fn prewarmSharedDecoderRuntime(
     allocator: std.mem.Allocator,
     session: backends.Session,
     gpt_config: gpt_mod.Config,
 ) !bool {
-    // The standalone CLI already constructed the shared provider at load
-    // time. Prepared A4B installs its slots after multi-row prefill.
-    if (gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config) and
-        !a4bMappedLayer0PrewarmEnabled(gpt_config)) return false;
     return prewarmSharedDecoderRuntimeWithControl(allocator, session, gpt_config, null);
 }
 
@@ -2378,19 +2322,6 @@ pub fn prewarmSharedDecoderRuntimeWithControl(
     defer managed.deinit();
     const cb = &managed.backend;
 
-    // A4B uses the graph fallback rather than the prepared dense-family
-    // decoder, so its bounded mapped-page warmup is the complete shared
-    // pre-publication prepare operation when explicitly enabled.
-    if (a4bMappedLayer0PrewarmEnabled(gpt_config)) {
-        try prewarmA4bMappedLayer0(cb, gpt_config);
-        if (control) |active| try active.update(.preparing_weights, 1, 1);
-        return true;
-    }
-    // Multi-row prefill and the prepared A4B decoder share the provider's
-    // fixed-capacity weight-slot directory. Install A4B only after canonical
-    // prefill has published its dynamic slots.
-    if (gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config)) return false;
-
     const configured_layer_count = gpt_config.num_hidden_layers;
     const prepare = try cb.decoderRuntimePrepareOrReuseFamily(
         allocator,
@@ -2401,8 +2332,6 @@ pub fn prewarmSharedDecoderRuntimeWithControl(
     if (prepare.prepared) {
         try cb.checkExecutionControl();
         try prewarmEmbeddingWeight(cb, gpt_config);
-        try cb.checkExecutionControl();
-        try prewarmA4bMappedLayer0(cb, gpt_config);
     }
     if (control) |active| try active.update(.preparing_weights, 1, 1);
     return prepare.prepared;
@@ -2434,23 +2363,22 @@ fn createRuntime(definition: *session_decoder.Definition, allocator: std.mem.All
 
 fn runtimeSupportsForwardRequest(raw: *anyopaque, request: model_runtime.ForwardRequest, _: model_runtime.ForwardOperation) bool {
     const runtime_ctx: *RuntimeContext = @ptrCast(@alignCast(raw));
-    if (request == .prefill) if (request.prefill.prepared_rows) |rows| {
-        const config = runtime_ctx.definition.configuration.value;
-        if (!@import("../execution/decoder_routes.zig").supportsPreparedMediaRuntime(config, runtime_ctx.kv_storage.storage.config.dtype) or request.prefill.force_host_logits) return false;
-        rows.validateFor(&runtime_ctx.cb, request.prefill.query_seq_len, config.hidden_size, request.prefill.backend_operation) catch return false;
-    };
+    _ = runtime_ctx;
+    // No model's prepared prompt rows take this runtime: media prompts
+    // prefill through the pipeline's planned chunks.
+    if (request == .prefill and request.prefill.prepared_rows != null) return false;
     return true;
 }
 
 fn runtimeCapabilities(ctx: *anyopaque) model_runtime.RuntimeCapabilities {
-    const runtime_ctx: *RuntimeContext = @ptrCast(@alignCast(ctx));
+    _ = ctx;
     // Decode context assembly and hot-path token bookkeeping are executor-owned
     // now, but KV mutation/storage still depends on the host-backed block
     // manager and paged cache metadata. Keep this at runtime_owned_host_cache
     // until that metadata and mutation policy move fully behind the backend.
     return .{
         .supports_decode = true,
-        .supports_prepared_rows = @import("../execution/decoder_routes.zig").supportsPreparedMediaRuntime(runtime_ctx.definition.configuration.value, runtime_ctx.kv_storage.storage.config.dtype),
+        .supports_prepared_rows = false,
         .supports_sample_decode = true,
         .supports_greedy_decode = true,
         .state_ownership = .runtime_owned_host_cache,
@@ -2468,19 +2396,7 @@ fn runtimePrepare(
     const started_at = monotonicNowNs();
     defer timing_stats.runtime_prepare_nanos += @intCast(monotonicNowNs() - started_at);
 
-    // Operational rollback must dominate every prepared-runtime branch,
-    // including A4B's mapped-layer warmup, because that warmup dispatches GPU
-    // work of its own.
     if (!runtime_ctx.decoderRuntimeExecutorEnabled()) return false;
-
-    // Qualified A4B currently executes through the graph fallback, not the
-    // prepared dense-family decoder. Treat its explicitly requested bounded
-    // page warmup as a complete prepare operation before probing that family.
-    if (a4bMappedLayer0PrewarmEnabled(runtime_ctx.definition.configuration.value)) {
-        try prewarmA4bMappedLayer0(&runtime_ctx.cb, runtime_ctx.definition.configuration.value);
-        return true;
-    }
-    if (gemma4_runtime.supportsPreparedA4bRuntimeConfig(runtime_ctx.definition.configuration.value)) return false;
 
     const configured_layer_count = runtime_ctx.decoderRuntimeConfiguredLayerCount();
     const prepare_started_at = monotonicNowNs();
@@ -2499,7 +2415,6 @@ fn runtimePrepare(
     }
     if (prepare.prepared) {
         prewarmEmbeddingWeight(&runtime_ctx.cb, runtime_ctx.definition.configuration.value) catch {};
-        try prewarmA4bMappedLayer0(&runtime_ctx.cb, runtime_ctx.definition.configuration.value);
         _ = decoder_gated_runtime.preplanPrefillFrame(
             &runtime_ctx.cb,
             allocator,
@@ -2616,10 +2531,7 @@ fn runtimePrefill(
     if (request.input_ids.len == 0 or request.query_seq_len == 0) return error.EmptyPrompt;
     if (request.input_ids.len != request.query_seq_len) return error.UnsupportedShape;
     if (request.query_seq_len > request.seq_len) return error.UnsupportedShape;
-    if (request.prepared_rows) |rows| {
-        if (!@import("../execution/decoder_routes.zig").supportsPreparedMediaRuntime(runtime_ctx.definition.configuration.value, runtime_ctx.kv_storage.storage.config.dtype) or request.force_host_logits) return error.UnsupportedPreparedRows;
-        try rows.validateFor(&runtime_ctx.cb, request.query_seq_len, runtime_ctx.definition.configuration.value.hidden_size, request.backend_operation);
-    }
+    if (request.prepared_rows != null or request.visible_spans != null) return error.UnsupportedPreparedRows;
     try runtime_ctx.configureKvPolicy(request.max_inflight_tokens, request.allow_swa_ring);
 
     timing_stats.prefill_calls += 1;
@@ -2648,38 +2560,8 @@ fn runtimePrefill(
         runtime_ctx.noteDecoderRuntimeStateFromCurrentView();
         return .{ .logits = logits };
     }
-    // Visible spans reach only the routed-expert Gemma forward below, whose
-    // sliding-window prefill attention reads them from this runtime.
-    if (request.visible_spans != null and (request.prepared_rows == null or !gemma4_runtime.hasQualifiedA4bDecoder(decoder_config)))
-        return error.UnsupportedPreparedRows;
-    if (request.prepared_rows) |rows| {
-        if (gemma4_runtime.hasQualifiedA4bDecoder(decoder_config)) {
-            const cb = &runtime_ctx.cb;
-            const spans_set = if (request.visible_spans) |spans| cb.decoderRuntimeSetPrefillVisibleSpans(spans) else false;
-            if (request.visible_spans != null and !spans_set) return error.UnsupportedPreparedRows;
-            defer if (spans_set) {
-                _ = cb.decoderRuntimeSetPrefillVisibleSpans(&.{});
-            };
-            // The embedding forward consumes its input. Keep the caller's
-            // resident slice alive through its existing cleanup boundary.
-            const owned = try cb.sliceRows2D(allocator, rows.tensor, 0, rows.rows, rows.width);
-            const hidden = try gpt_arch.forwardPrefillHiddenFromEmbeddingsWithLayer0Overrides(cb, allocator, decoder_config, owned, .{}, 1, request.seq_len, &decode_context, null);
-            defer cb.free(hidden.hidden);
-            runtime_ctx.noteDecoderRuntimeStateFromCurrentView();
-            if (request.kv_only) return .{};
-            return .{ .logits = (try gpt_arch.projectPrefillHead(cb, allocator, decoder_config, hidden, .last_logits)).last_logits };
-        }
-    }
-    // The qualified A4B fast path owns qLen=1 decode only. Let canonical
-    // prefill establish its dynamic packed-weight slots first, then install
-    // the fixed decode plan on the first generated token. Preparing in the
-    // opposite order leaves too little shared slot-directory capacity for
-    // the canonical multi-row MoE prefill.
-    const defer_a4b_decode_prepare = gemma4_runtime.supportsPreparedA4bRuntimeConfig(runtime_ctx.definition.configuration.value);
     const decoder_runtime_ready = if (request.force_host_logits)
         false
-    else if (defer_a4b_decode_prepare)
-        runtime_ctx.decoderRuntimeExecutorEnabled()
     else if (decoderRuntimePrefillAfterPrepareRequested())
         runtime_ctx.decoderRuntimeExecutorEnabled() and (try runtime_ctx.ensureDecoderRuntimePrepared())
     else blk: {
@@ -2745,13 +2627,6 @@ fn runtimePrefill(
     try request.check();
     const fallback_started_at = monotonicNowNs();
     defer timing_stats.prefill_fallback_logits_nanos += @intCast(monotonicNowNs() - fallback_started_at);
-    if (request.kv_only and !request.force_host_logits and request.query_seq_len > 1 and gemma4_runtime.isQualifiedA4bArchitecture(decoder_config)) {
-        // Intermediate prompt chunks populate the paged KV cache. Their hidden
-        // rows never contribute a vocabulary projection to the caller.
-        if (decoderRuntimePrefillTraceRequested()) std.debug.print("prefill-trace: A4B KV-only rows={d} position={d}\n", .{ request.query_seq_len, request.seq_len });
-        try gpt_arch.forwardHiddenOnly(&runtime_ctx.cb, allocator, decoder_config, request.input_ids, 1, request.seq_len, &decode_context);
-        return .{};
-    }
     const logits = try forwardLastLogits(
         runtime_ctx,
         allocator,
@@ -3011,11 +2886,6 @@ fn forwardLastLogits(
     query_seq_len: usize,
     decode_context: *const gpt_arch.DecodeContext,
 ) ![]f32 {
-    const config = runtime_ctx.definition.configuration.value;
-    // A4B prefill needs all hidden rows for KV, but only the last vocabulary row.
-    if (query_seq_len > 1 and gemma4_runtime.isQualifiedA4bArchitecture(config)) {
-        return gpt_arch.forwardLastLogitsFromTokens(&runtime_ctx.cb, allocator, config, input_ids, 1, seq_len, decode_context, "metal.a4b.last_logits");
-    }
     const logits = try gpt_arch.forward(
         &runtime_ctx.cb,
         allocator,
@@ -3047,13 +2917,14 @@ test "greedy fallback consumes one KV append from a declined pipelined step" {
     try std.testing.expectError(error.InvalidDecodePosition, context.beginGreedyDecodeStep(870, .paged_decode));
 }
 
-test "the live executor leaves Gemma 4 E4B text to the pipeline's planned route and keeps other Gemma models" {
+test "the live executor keeps other Gemma models and leaves 26B-A4B to the pipeline's planned route" {
     if (platform.env.getenv("ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR") != null) return error.SkipZigTest;
+    // E2B and E4B are declined by `supportsSession` (their donor layers), for
+    // text and media; the family policy here keeps other Gemma models.
     var config = gpt_mod.Config{
         .family = .gemma,
         .hidden_size = 2560,
         .num_hidden_layers = 42,
-        .num_kv_shared_layers = 18,
         .num_attention_heads = 8,
         .num_key_value_heads = 2,
         .attention_head_dim = 256,
@@ -3062,11 +2933,19 @@ test "the live executor leaves Gemma 4 E4B text to the pipeline's planned route 
         .sliding_window = 512,
         .sliding_window_pattern = 6,
     };
-    try std.testing.expect(!servesConfig(config));
-    config.num_kv_shared_layers = 0;
     try std.testing.expect(servesConfig(config));
     config.family = .qwen3;
     try std.testing.expect(!servesConfig(config));
+    // Gemma 4 26B-A4B's qualified decoder takes the pipeline's planned route.
+    try std.testing.expect(!servesConfig(.{
+        .family = .gemma,
+        .hidden_size = 2816,
+        .num_hidden_layers = 30,
+        .num_local_experts = 128,
+        .num_experts_per_tok = 8,
+        .num_shared_experts = 1,
+        .expert_intermediate_size = 704,
+    }));
 }
 
 test "metal executor preserves mixed Gemma global KV history" {
@@ -3180,16 +3059,6 @@ test "metal executor only enables split KV policy for mixed local and global Gem
 
     config.family = .llama;
     try std.testing.expect(!config.supportsSplitSwaGlobalKvRing());
-}
-
-test "metal executor keeps speculative decode frames opt in" {
-    try std.testing.expect(!pipelinedDecodeFrameEnabledForFlags(false, false, false, true, true));
-    try std.testing.expect(pipelinedDecodeFrameEnabledForFlags(true, false, false, false, false));
-    try std.testing.expect(pipelinedDecodeFrameEnabledForFlags(false, false, true, true, true));
-    try std.testing.expect(!pipelinedDecodeFrameEnabledForFlags(false, false, true, true, false));
-    try std.testing.expect(!pipelinedDecodeFrameEnabledForFlags(false, false, true, false, false));
-    try std.testing.expect(!pipelinedDecodeFrameEnabledForFlags(false, true, true, true, true));
-    try std.testing.expect(!pipelinedDecodeFrameEnabledForFlags(true, true, false, false, false));
 }
 
 test "sampled pipeline rejects mode and position changes after arm" {

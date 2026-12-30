@@ -29600,6 +29600,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return result;
     }
 
+    /// `ANTFLY_METAL_TRACE_PAGED_ATTENTION_CALLS=1`: why a framed paged
+    /// attention gathers its history for the dense kernel instead of reading
+    /// the device pages.
+    fn pagedAttentionGatherReason(attention: ops.AttentionContext, comptime reason: []const u8) void {
+        if (getenvBool("ANTFLY_METAL_TRACE_PAGED_ATTENTION_CALLS"))
+            std.debug.print("metal_paged_attention_gather: layer={d} q={d} kv={d} reason={s}\n", .{ attention.layer_index, attention.query_sequence_len, attention.kv_sequence_len, reason });
+    }
+
     fn gqaPagedAttentionIntoOp(
         ctx: *anyopaque,
         Q: CT,
@@ -29820,15 +29828,20 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 @intCast(num_kv_heads),
                 @intCast(head_dim),
             );
+            if (!device_written) pagedAttentionGatherReason(attention, "suffix-not-device");
             // Rows another layer of this runtime wrote (`skip_kv_write`)
             // take the same slot attention as a step's own.
             if (device_written and attention.attn_or_mask == null) {
                 if (!attention.skip_kv_write and attn_bias == null and !has_attention_sink) if (try self.tryPreparedPagedDecode(q_mt, attention, num_heads, num_kv_heads, head_dim, destination)) |output| return output;
-                if (try pagedKvLayerFromDeviceHook(attention, num_kv_heads, head_dim)) |paged_layer| {
+                const hooked = try pagedKvLayerFromDeviceHook(attention, num_kv_heads, head_dim);
+                if (hooked == null) pagedAttentionGatherReason(attention, "no-device-layer");
+                if (hooked) |paged_layer| {
                     const provider_runtime: ?*anyopaque = if (self.provider_impl.raw_decode_runtime) |runtime|
                         @ptrCast(runtime)
                     else
                         null;
+                    if (!pagedSlotAttentionSupported(paged_layer)) pagedAttentionGatherReason(attention, "format");
+                    if (!sameMetalRuntime(provider_runtime, paged_layer.runtime)) pagedAttentionGatherReason(attention, "other-runtime");
                     if (pagedSlotAttentionSupported(paged_layer) and
                         sameMetalRuntime(provider_runtime, paged_layer.runtime))
                     {
@@ -29879,7 +29892,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                                 self.provider_impl,
                                 slot_request,
                             )) |tensor| return self.takeTensor(tensor);
-                        }
+                            pagedAttentionGatherReason(attention, "slot-declined");
+                        } else pagedAttentionGatherReason(attention, "no-page-offsets");
                     }
                     if (paged_layer.ring_page_count > 0) return error.KvRingAttentionUnavailable;
                 }
@@ -65734,6 +65748,49 @@ test "metal_compute: the post-norm, residual add and next pre-norm in one kernel
             const want = @as(f64, v) * inv * w + res;
             try std.testing.expectApproxEqAbs(want, @as(f64, y), 1e-5 * @max(1.0, @abs(want)));
         }
+    }
+}
+
+test "metal_compute: prompt rows past the few-row bound keep the serial row-norm order inside a parallel-row frame" {
+    if (!build_options.enable_metal or !metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const hidden = 2816;
+    const eps: f32 = 1e-6;
+
+    var store = testMetalWeightStoreInit(allocator);
+    defer store.lazy_weights.deinit(allocator);
+    var compute = try MetalCompute.init(allocator, &store, null);
+    defer compute.deinit();
+    compute.upload_f32_inputs = true;
+    var cb = compute.computeBackend();
+    if (compute.provider_impl.raw_decode_runtime == null) return error.SkipZigTest;
+
+    var w_data: [hidden]f32 = undefined;
+    for (&w_data, 0..) |*x, i| x.* = 0.6 + @as(f32, @floatFromInt(i % 17)) * 0.025;
+    const w = try cb.fromFloat32Shape(&w_data, &.{hidden});
+    defer cb.free(w);
+    // 96 prompt rows keep the eager serial sums in a plan frame; 8 rows take
+    // the SIMD4 reduce there, whose sums differ in the last bits (so the
+    // first comparison is not vacuous).
+    for ([_]struct { rows: usize, equal: bool }{ .{ .rows = 96, .equal = true }, .{ .rows = 8, .equal = false } }) |case| {
+        const x_data = try allocator.alloc(f32, case.rows * hidden);
+        defer allocator.free(x_data);
+        for (x_data, 0..) |*x, i| x.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 37) % 1013)) - 506)) * 0.0031;
+        const x = try cb.fromFloat32Shape(x_data, &.{ @intCast(case.rows), hidden });
+        defer cb.free(x);
+        const eager = try cb.rmsNorm(x, w, hidden, eps);
+        defer cb.free(eager);
+        const want = try cb.toFloat32(eager, allocator);
+        defer allocator.free(want);
+        try std.testing.expect(try cb.decoderRuntimeBeginFrame());
+        cb.decoderRuntimeSetParallelRowKernels(true);
+        const framed = try cb.rmsNorm(x, w, hidden, eps);
+        defer cb.free(framed);
+        try cb.decoderRuntimeSubmitAndWaitFrame();
+        cb.decoderRuntimeSetParallelRowKernels(false);
+        const got = try cb.toFloat32(framed, allocator);
+        defer allocator.free(got);
+        try std.testing.expectEqual(case.equal, std.mem.eql(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got)));
     }
 }
 

@@ -202,10 +202,13 @@ pub const Request = struct {
 /// device KV the only copy where a Metal model's planned or prepared route
 /// owns it (as the server's resident Metal pools: a host mirror would read
 /// rows a planned frame has not run yet, and a pipelined step writes one row
-/// past the host's block table). The CLI and the dev CLI both take it.
+/// past the host's block table), or where it decodes through planned steps
+/// (`decoder_routes.plannedDecodeRequested`). The CLI and the dev CLI both
+/// take it.
 pub fn generationPoolPlan(backend: pool.BackendKind, dtype: pool.KvDType, config: *const Config) pool.KvPoolConfig {
     var plan = poolPlan(backend, dtype, config, .{ .force_sliding_trim = slidingTrimForced() });
-    if (backend == .metal and @import("decoder_routes.zig").metalDeviceOnlyKv(config.*, dtype)) plan.store_cpu_bytes = false;
+    const routes = @import("decoder_routes.zig");
+    if (backend == .metal and (routes.metalDeviceOnlyKv(config.*, dtype) or routes.plannedDecodeRequested(config.*))) plan.store_cpu_bytes = false;
     return plan;
 }
 
@@ -219,6 +222,22 @@ pub fn ensurePromptCacheStorage(cache: *PrefixCache, config: pool.KvPoolConfig, 
     }
     cache.setDeviceKvLayers(@intCast(@min(stored, config.num_layers_packed)));
     return cache.ensureStorage(config);
+}
+
+test "a Metal pool keeps no host KV mirror for a request that decodes through planned steps" {
+    if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
+    const env = @import("../backends/metal_runtime.zig").TestEnvOverride;
+    const config = Config{ .family = .qwen3, .num_hidden_layers = 2, .num_attention_heads = 2, .num_key_value_heads = 1, .hidden_size = 64, .position_encoding = .rope };
+    {
+        const unset = try env.set("ANTFLY_GPT_PLAIN_KV", "0");
+        defer unset.restore();
+        try std.testing.expect(generationPoolPlan(.metal, .f16, &config).store_cpu_bytes);
+    }
+    const planned = try env.set("ANTFLY_GPT_PLAIN_KV", "1");
+    defer planned.restore();
+    try std.testing.expect(!generationPoolPlan(.metal, .f16, &config).store_cpu_bytes);
+    // Other backends keep their own policy.
+    try std.testing.expect(generationPoolPlan(.native, .f16, &config).store_cpu_bytes);
 }
 
 pub fn slidingTrimForced() bool {
