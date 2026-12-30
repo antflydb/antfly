@@ -290,6 +290,76 @@ def stage_totals(rows):
     return totals
 
 
+class PostingActivity:
+    """Per-pass logical reads. A single read can cause multiple device operations."""
+
+    def __init__(self):
+        self.windows = {}
+        self.selected = 0
+        self.selected_bytes = 0
+
+    def observe(self, line):
+        if "passage_ordered_reads " in line:
+            match = re.search(
+                r"passage_ordered_reads calls=(\d+) bytes=(\d+) span=(\d+)$", line
+            )
+            if not match:
+                raise ValueError("invalid posting read marker")
+            calls, size, span = map(int, match.groups())
+            if not span or bool(calls) != bool(size):
+                raise ValueError("invalid posting read counters")
+            item = self.windows.setdefault(
+                str(span), dict(frontiers=0, calls=0, bytes=0)
+            )
+            item["frontiers"] += 1
+            item["calls"] += calls
+            item["bytes"] += size
+        elif "passage_selected_read " in line:
+            match = re.search(r"passage_selected_read bytes=(\d+)$", line)
+            if not match or not int(match[1]):
+                raise ValueError("invalid selected posting")
+            self.selected += 1
+            self.selected_bytes += int(match[1])
+
+    def totals(self):
+        return dict(
+            windows=self.windows,
+            selected_calls=self.selected,
+            selected_bytes=self.selected_bytes,
+        )
+
+
+def lookup_totals(rows):
+    """Thread-accounted acquisition work, distinct from device stage counts."""
+    if all(row.get("lookup_stats") is None for row in rows):
+        return None
+    keys = (
+        "lookups",
+        "selected_calls",
+        "selected_bytes",
+        "charged_bytes",
+        "major_faults",
+    )
+    totals = {k: dict.fromkeys(keys, 0) for k in ("singleton", "multi")}
+    for row in rows:
+        stats = row.get("lookup_stats")
+        if not isinstance(stats, dict) or stats.keys() != totals.keys():
+            raise ValueError("incomplete lookup counters")
+        for kind, counts in stats.items():
+            if (
+                not isinstance(counts, dict)
+                or counts.keys() != totals[kind].keys()
+                or any(type(n) is not int or n < 0 for n in counts.values())
+                or counts["selected_calls"] > counts["lookups"]
+                or bool(counts["selected_calls"]) != bool(counts["selected_bytes"])
+                or (not counts["lookups"] and any(counts.values()))
+            ):
+                raise ValueError("invalid lookup counters")
+            for key in keys:
+                totals[kind][key] += counts[key]
+    return totals
+
+
 def summarize(rows):
     samples = [r["elapsed_ns"] / 1e6 for r in rows]
     if any(not math.isfinite(v) or v <= 0 for v in samples):
@@ -297,6 +367,7 @@ def summarize(rows):
     return dict(
         requests=len(rows),
         stage_io=stage_totals(rows),
+        lookup_stats=lookup_totals(rows),
         ordered_mismatches=sum(r["matched"] is not True for r in rows),
         latency_ms={str(p): percentile(samples, p) for p in [50, 95, 99, 100]},
         mean={
@@ -314,6 +385,31 @@ def summarize(rows):
             k: sum(r["io"][k] for r in rows)
             for k in ("reads", "bytes", "writes", "written")
         },
+    )
+
+
+def oom_kills():
+    events = Path("/sys/fs/cgroup/memory.events")
+    if not events.is_file():
+        return None
+    return int(
+        dict(line.split() for line in events.read_text().splitlines())["oom_kill"]
+    )
+
+
+def incomplete_receipt(rc, opened, passes, partial, before, after):
+    # Do not emit previous successful passes, partial queries, a stamp or
+    # any result digests. A signal alone cannot establish an OOM kill.
+    kills = (
+        None if before is None or after is None or after < before else after - before
+    )
+    return dict(
+        passed=False,
+        exit_code=rc,
+        opened=opened,
+        complete_passes=passes,
+        partial_requests=partial,
+        oom_kills=kills,
     )
 
 
@@ -395,6 +491,7 @@ def measure(args):
         ledger or cache_mib > 0 or os.environ.get("ANTFLY_BENCH_RETAINED_MEMORY") == "1"
     )
     sample("start", 0)
+    initial_kills = oom_kills()
     runner = dict(
         os.environ,
         ANTFLY_BENCH_RETAINED_SHARD=str(root),
@@ -412,6 +509,7 @@ def measure(args):
         text=True,
     ) as process:
         passes = []
+        posting = PostingActivity()
         opened = False
         rows = []
         digest = hashlib.sha256()
@@ -422,7 +520,11 @@ def measure(args):
 
         try:
             for line in process.stdout:
-                if "retained_navigation " in line:
+                if "passage_ordered_reads " in line or "passage_selected_read " in line:
+                    if not opened or len(passes) >= args.passes:
+                        raise ValueError("posting reads outside query pass")
+                    posting.observe(line)
+                elif "retained_navigation " in line:
                     if navigation is not None or opened:
                         raise ValueError("unexpected navigation marker")
                     navigation = json.loads(line.split("retained_navigation ", 1)[1])
@@ -458,6 +560,10 @@ def measure(args):
                     if not opened or len(passes) >= args.passes:
                         raise ValueError("unexpected query marker")
                     row = json.loads(line.split("retained_query ", 1)[1])
+                    if (row.get("lookup_stats") is not None) != (
+                        os.environ.get("ANTFLY_BENCH_LEAF_LOOKUPS") == "1"
+                    ):
+                        raise ValueError("unexpected lookup instrumentation")
                     key = row.pop("digest")
                     if isinstance(key, list):
                         key = bytes(key).decode("ascii")
@@ -468,7 +574,14 @@ def measure(args):
                     if len(rows) % args.stride == 0 or len(rows) == args.queries:
                         sample("pass" + str(len(passes) + 1), len(rows), process.pid)
                     if len(rows) == args.queries:
-                        passes.append(summarize(rows) | {"digest": digest.hexdigest()})
+                        passes.append(
+                            summarize(rows)
+                            | {
+                                "digest": digest.hexdigest(),
+                                "posting_requests": posting.totals(),
+                            }
+                        )
+                        posting = PostingActivity()
                         rows = []
                         digest = hashlib.sha256()
                     resume()
@@ -479,9 +592,11 @@ def measure(args):
             if process.poll() is None:
                 process.kill()
     if not opened or rows or len(passes) != args.passes:
-        raise ValueError(
-            f"incomplete probe {rc=} {opened=} passes={len(passes)} partial={len(rows)}"
+        failed = incomplete_receipt(
+            rc, opened, len(passes), len(rows), initial_kills, oom_kills()
         )
+        print(json.dumps(failed, allow_nan=False))
+        return 1
     if files(root)[1] != stamp:
         raise ValueError("changed snapshot")
     if monitor or memory:

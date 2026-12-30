@@ -3270,3 +3270,136 @@ on each open. Device reads and bytes summed to the measured interval
 on both opens for both routing modes. Ordered results matched across
 publication and reopen within each mode. This validates counter coverage.
 It does not compare retrieval quality across routing modes.
+
+### Can a synthetic index reproduce the retained posting bottleneck?
+
+Use one caller with `--trace-stages` to partition the cgroup I/O at the
+same search boundaries as the retained worker. Each pass must reconcile
+both device operations and bytes with all four quarter intervals. The
+observer also records cumulative SST index loads, hits and evictions.
+The scan and ordered-read counters require an actual flat frontier in
+the controls. An ordinary mapped comparison must record scan admission
+and no ordered reads. A small tree that takes another route cannot pass.
+
+```sh
+python3 scripts/bench/passage_fixed_tree.py "$BENCH" pressure-flat \
+  --rows 262144 --queries 20 --rate 6000 --trace-stages --clone-storage \
+  --limit-mib 6144 --hold-mib 5488 --arms control mapped resident16 control
+```
+
+The generated 768-dimensional, four-bit cosine index used automatic
+routing at effort 0.50. Each arm reopened a cold copy of the same tree.
+In a separate process without ballast, the first and second p95 were
+178 and 14 ms. With 5,488 MiB of ballast, the following 20-query passes
+matched every ordered ID and score. The mapped arm disabled
+`ANTFLY_EXPERIMENT_ORDERED_POSTING_READS` and retained normal checksum
+verification.
+
+| Arm | First reads | Repeat reads | First p95 ms | Repeat p95 ms |
+|---|---:|---:|---:|---:|
+| Control | 30,433 | 28,267 | 599 | 403 |
+| Mapped | 23,529 | 20,005 | 407 | 399 |
+| Resident 16 MiB | 87,921 | 84,969 | 985 | 811 |
+| Control repeat | 72,329 | 64,927 | 901 | 705 |
+
+The first control failed the sustained read-volume gate. The fixture
+visited 1,092 leaves per query, versus 2,048 in the retained diagnostic.
+The SST index had zero evictions. This is a diagnostic comparison only.
+The seed reached searchable convergence in 67.46 seconds. All 135
+scheduled searches against the separate active index completed.
+
+A prior seed at 5,552 MiB of ballast during probing reached searchable
+convergence in 62.21 seconds with all 125 serving arrivals completed.
+The first control issued 133,000 reads. The 128 MiB residency arm
+triggered a cgroup OOM kill. That series has no closing control. Changing
+the memory envelope and rebuilding the tree prevent a paired comparison
+between series. Both used worker SHA-256
+`fadffc7fe40d529a808c27a002f28801803e8308662326e6aff4045ec110aa5e`.
+
+### Flat posting reads on the retained generation
+
+The fixed-tree diagnostic used a cold process per arm, 4 vCPUs, 2 GiB
+with no swap, a 512 MiB LSM maximum and 6,000 read IOPS. The common
+settings were vector hash prefixes and I/O pressure enabled, transient
+admission disabled, maintenance counters enabled and search stage
+accounting enabled. Open took 13.3 seconds per arm, followed by eight
+idle seconds. Each process ran the same 68 evenly spaced queries twice
+at effort 0.50, sampling pages every six queries. All 544 responses
+passed eligibility, projection and ordering checks against the reference.
+This diagnostic measures DB searches on an existing index. Full ingestion
+and end-to-end API latency are separate qualification steps.
+
+| Arm | Pass | Device reads | MiB read | p95 ms | p99 ms | Final DB anon MiB |
+|---|---|---:|---:|---:|---:|---:|
+| Control | First | 186,481 | 2,940 | 1,461 | 4,185 | 819 |
+| Control | Repeat | 96,726 | 1,653 | 380 | 4,047 | 823 |
+| Resident 128 MiB | First | 221,259 | 3,234 | 2,075 | 4,479 | 996 |
+| Resident 128 MiB | Repeat | 124,003 | 1,870 | 494 | 4,113 | 997 |
+| Adaptive | First | 195,611 | 3,107 | 1,536 | 4,395 | 869 |
+| Adaptive | Repeat | 123,412 | 1,797 | 612 | 4,310 | 869 |
+| Control repeat | First | 187,340 | 2,940 | 1,487 | 4,280 | 824 |
+| Control repeat | Repeat | 123,971 | 1,791 | 405 | 3,818 | 885 |
+
+In the two initial control passes, the ordered-read scopes accounted for
+18,372 and 18,074 reads, centroid loading for 4,893 each, and scan
+admission for 563 and 554. The rest of traversal accounted for 79,137
+and 78,820. These are exclusive cgroup intervals, including any concurrent
+workers. The device need not issue one request per application read.
+For example, the first control made 16,545 logical ordered reads within
+1 MiB windows. Adaptive sizing selected 256 KiB on all 68 frontiers in
+each pass. Neither treatment beat both controls. Keep the settings
+experimental. The worker SHA-256 was
+`b3b7446bb0bd7c18cc3cfd84aa7371754d57e97e8f5ba4f36dbcbcb250c069fe`.
+
+### Distinguishing singleton lookup costs from ordered base reads
+
+On Linux test workers, set `ANTFLY_BENCH_RETAINED_STAGE_IO=1` and
+`ANTFLY_BENCH_LEAF_LOOKUPS=1` on both sides of a comparison. The worker
+samples per-thread input charges and major faults on entry and exit of
+native handle lookup. It counts one-entry directories separately from
+multi-entry directories. A singleton normally represents a posting in a
+delta, though a very small base can also have just one entry. These
+measurements exclude subsequent scoring and can overlap device stages.
+Use them to localize work. Do not add them to physical device reads.
+
+Use `ANTFLY_EXPERIMENT_DELTA_POSTING_READS=1` to exercise bounded
+positional reads for mapped singleton directories. The search checks the
+directory identity against the pinned generation and borrows the retained
+segment that owns the handle. Allocation pressure, unavailable positional
+I/O, large entries and separate projection planes retain mapped access.
+Reading bytes into the kernel cache confers no integrity or visibility
+proof. Ordinary scoring still verifies the posting and applies filters.
+Require positive singleton read counts before crediting this switch.
+
+For a separate comparison, disable lookup sampling in all arms and try
+`ANTFLY_EXPERIMENT_WINDOW_POSTING_READS=1`. The existing ordered reader
+plans at most 256 probes ahead. Each later batch starts after the current
+stopping proof, within the original admitted frontier. The test leaves
+the leaf budget, scoring order, tie breaks, verification and cancellation
+checks in place. Compare to the standard ordered path and to
+`ANTFLY_EXPERIMENT_ORDERED_POSTING_READS=0`. For a generated tree,
+use `--trace-stages --arms control window256 mapped control`. A window
+comparison requires multiple ordered-read scopes per query on average
+and actual ordered calls. Smaller trees may never exercise the split.
+
+### Singleton result on v0.3.x
+
+The same 68-query schedule identified 27,079 singleton and 112,185
+multi-entry lookups per pass. In the first control pass, the singleton
+lookups accounted for 282.5 MiB of 301.1 MiB of thread-charged input
+during lookup and decoding. This share excludes scoring and ordered
+prefetch. It cannot be applied to total physical reads.
+
+| Arm | First reads | First p95 ms | Repeat reads | Repeat p95 ms |
+|---|---:|---:|---:|---:|
+| Control | 194,686 | 1,536 | 120,834 | 388 |
+| Singleton reads | 192,823 | 1,508 | 120,183 | 531 |
+| Control repeat | 193,516 | 1,545 | 120,431 | 376 |
+
+The worker issued 4,322 direct singleton reads on the first pass and
+3,282 on repeat. The selected byte and call totals matched the logical
+read markers. All 408 responses across the three arms matched the
+reference. The first-pass reduction compared with the closer control
+was 693 device reads, 0.36%. The higher repeat latency and small read
+difference give no basis for enabling the switch. Worker SHA-256
+`a32ec317be686a8d0910fe0997693a136bf2dbd4cf9950f4ba52cb536ff0345a`.

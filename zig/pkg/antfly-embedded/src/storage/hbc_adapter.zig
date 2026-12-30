@@ -209,6 +209,18 @@ const PostingReadPolicy = struct {
         directory.adaptive_reads = mapped and self.adaptive;
         if (mapped) directory.enableHotLeaves(self.hot_limit);
     }
+
+    fn configureDelta(self: @This(), directory: *vectorindex_quantized_directory.VerifiedReader, mapped: bool) void {
+        self.configure(directory, mapped);
+        if (builtin.is_test and builtin.os.tag == .linux and mapped and
+            @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DELTA_POSTING_READS"))
+        {
+            // Singleton directories have independent offsets, verification
+            // and claims. Never insert them into the base selection bitmap.
+            directory.enableOrderedReads() catch return;
+            directory.selected_reads = true;
+        }
+    }
 };
 
 test "checkpoint patch window ordered posting refill defaults on for Linux and sampling stays opt-in" {
@@ -3694,7 +3706,7 @@ const ExperimentalPostingReadState = struct {
             }
             var directory = try vectorindex_quantized_directory.VerifiedReader.init(self.alloc, item.bytes);
             errdefer directory.deinit();
-            self.posting_policy.configure(&directory, mapped);
+            self.posting_policy.configureDelta(&directory, mapped);
             if (directory.reader.dims != dims or directory.reader.metric != metric or
                 directory.reader.posting_count != 1 or directory.resolveIndex(item.id) != 0)
                 return error.InvalidQuantizedDirectory;
@@ -3728,7 +3740,7 @@ const ExperimentalPostingReadState = struct {
                 return error.InvalidQuantizedDirectory;
             var directory = try old.directory.reopenPinned(self.alloc);
             errdefer directory.deinit();
-            self.posting_policy.configure(&directory, self.retained_segments[old.segment_index].isMapped());
+            self.posting_policy.configureDelta(&directory, self.retained_segments[old.segment_index].isMapped());
             if (directory.mapped_checksum_reads) {
                 _ = directory.inheritHotLeaves(&old.directory);
             }
@@ -24315,10 +24327,24 @@ pub const HBCIndex = struct {
         return self.loadPlannedLeafScanView(txn, node_id, handle, false);
     }
 
+    fn selectedMapping(root: *ExperimentalPostingReadState, directory: *vectorindex_quantized_directory.VerifiedReader, node_id: u64) ?@import("../segment_source.zig").MappedArtifact {
+        if (root.retained_segments.len == 0) return null;
+        if (builtin.is_test) {
+            if (root.quantized_directory == null or &root.quantized_directory.? != directory) {
+                const block = root.delta_scan_blocks.getPtr(node_id) orelse return null;
+                if (&block.directory != directory or block.segment_index >= root.retained_segments.len) return null;
+                return root.retained_segments[block.segment_index].borrowMapping();
+            }
+        }
+        return root.retained_segments[0].borrowMapping();
+    }
+
     pub fn loadPlannedLeafScanView(self: *HBCIndex, txn: anytype, node_id: u64, handle: vectorindex_search_types.NativeLeafScanHandle, refill_checked: bool) !?vectorindex_hbc_runtime.NativeLeafScanView {
         const generation = experimentalPostingGenerationFromTxn(txn) orelse return error.Corrupted;
         if (handle.generation != @as(*const anyopaque, generation)) return error.StalePublishedSnapshot;
         const directory: *vectorindex_quantized_directory.VerifiedReader = @ptrCast(@alignCast(handle.directory));
+        const lookup = @import("benchmark_device_io.zig").SearchIo.beginLookup(directory.reader.posting_count == 1);
+        defer if (lookup) |sample| sample.finish();
         var lease: vectorindex_hbc_runtime.NativeLeafLease = .{};
         errdefer lease.release();
         var reused = true;
@@ -24333,12 +24359,11 @@ pub const HBCIndex = struct {
             }
             if (selected) {
                 const root = experimentalPostingRootState(generation) orelse return error.Corrupted;
-                if (root.retained_segments.len != 0) {
-                    if (root.retained_segments[0].borrowMapping()) |mapping| {
-                        const bytes = try directory.readSelected(self.alloc, handle.entry_index, mapping, self.runtimeIo());
-                        if (builtin.is_test and bytes != 0 and platform.env.getenvBool("ANTFLY_BENCH_MAINTENANCE_IO"))
-                            std.debug.print("passage_selected_read bytes={d}\n", .{bytes});
-                    }
+                if (selectedMapping(root, directory, node_id)) |mapping| {
+                    const bytes = try directory.readSelected(self.alloc, handle.entry_index, mapping, self.runtimeIo());
+                    if (lookup) |sample| sample.recordRead(bytes);
+                    if (builtin.is_test and bytes != 0 and platform.env.getenvBool("ANTFLY_BENCH_MAINTENANCE_IO"))
+                        std.debug.print("passage_selected_read bytes={d}\n", .{bytes});
                 }
             }
             const probe = RefillProbe.init(txn, directory.sample_refill, false);
@@ -25854,6 +25879,11 @@ pub const HBCIndex = struct {
     pub fn nativeGlobalSubgroupLeaseIdentity(self: *const HBCIndex, txn: anytype) ?*const anyopaque {
         _ = self;
         return experimentalPostingGenerationFromTxn(txn);
+    }
+
+    pub fn benchmarkPostingWindow() usize {
+        if (comptime !builtin.is_test or builtin.os.tag != .linux) return 0;
+        return if (@import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_WINDOW_POSTING_READS")) 256 else 0;
     }
 
     /// Called only after exact selected-byte admission, while the transaction
@@ -34862,6 +34892,28 @@ test "immutable posting delta embeds exact centroid replacements and checkpoint 
     try std.testing.expectError(error.InvalidQuantizedDirectory, reopened.loadDeltaScanBlocks(3, metadata.metric));
     try reopened.loadDeltaScanBlocks(metadata.dims, metadata.metric);
     try std.testing.expect(!reopened.delta_scan_blocks.getPtr(id).?.directory.mapped_checksum_reads);
+    {
+        // A singleton ordinal is relative to the delta's mapping, even
+        // when the base has an entry at that same ordinal. A cloned reader
+        // does not own this handle and must not select either mapping.
+        const delta_dir = &reopened.delta_scan_blocks.getPtr(id).?.directory;
+        try std.testing.expect(HBCIndex.selectedMapping(reopened, delta_dir, id) == null);
+        var other = try delta_dir.reopenPinned(alloc);
+        defer other.deinit();
+        var base_page: [1]u8 align(std.heap.page_size_min) = .{0};
+        var delta_page: [1]u8 align(std.heap.page_size_min) = .{1};
+        const original = reopened.retained_segments;
+        var mapped = [_]posting_segment_store_mod.RetainedSegment{
+            .{ .mapped = .{ .bytes = &base_page } },
+            .{ .mapped = .{ .bytes = &delta_page } },
+        };
+        reopened.retained_segments = &mapped;
+        defer reopened.retained_segments = original;
+        const actual = HBCIndex.selectedMapping(reopened, delta_dir, id) orelse return error.MissingDeltaScan;
+        try std.testing.expect(actual.bytes.ptr == delta_page[0..].ptr);
+        try std.testing.expect(HBCIndex.selectedMapping(reopened, delta_dir, id + 1) == null);
+        try std.testing.expect(HBCIndex.selectedMapping(reopened, &other, id) == null);
+    }
     {
         // Simulate inaccessible cold directory bytes after validation. The
         // control reads both charges from the original compact on-disk index.

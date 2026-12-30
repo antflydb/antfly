@@ -2868,6 +2868,8 @@ fn searchProfiledRequestAttempt(
     // frontier is known, the adapter sums its authenticated per-posting costs
     // and obtains scan bandwidth before any candidate payload is touched.
     var ordered_lookup_ns: u64 = 0;
+    const read_window = if (comptime builtin.is_test and @hasDecl(Index, "benchmarkPostingWindow")) Index.benchmarkPostingWindow() else 0;
+    var ordered_frontier_end: usize = 0;
     var prepared_flat_selection: ?spfresh_index.FlatCentroidSelection = null;
     const use_flat_routing = spfresh_index.usesFlatCentroidDirectoryAtCount(&self.config, published_snapshot.active_count);
     if (use_flat_routing) {
@@ -2912,7 +2914,8 @@ fn searchProfiledRequestAttempt(
                         @min(search_width_usize, self.config.flat_centroid_probe_count)
                     else
                         search_width_usize;
-                    const limit = if (exhaustive_coverage) frontier.len else @min(initial, frontier.len);
+                    ordered_frontier_end = if (exhaustive_coverage) frontier.len else @min(initial, frontier.len);
+                    const limit = if (read_window == 0) ordered_frontier_end else @min(read_window, ordered_frontier_end);
                     const lookup_start = now_fn_u64();
                     const queued = search_admission.scan_bandwidth_queue_ns;
                     try self.readAdmittedFlatPostings(&search_admission, &txn, frontier[0..limit], req);
@@ -3073,7 +3076,23 @@ fn searchProfiledRequestAttempt(
                     native_lookup_start = now_fn_u64();
                 }
             }
-            const native_leaf = try loadNativeLeafScanForProbe(self, &txn, probe, &profile);
+            // Test the same admitted frontier in bounded groups. Only
+            // fetch a group after the stopping proof at its boundary. The
+            // frontier, scoring order and adaptive effort are unchanged.
+            if (comptime builtin.is_test and @hasDecl(Index, "benchmarkPostingWindow")) {
+                if (read_window != 0 and i != 0 and i < ordered_frontier_end and i % read_window == 0) {
+                    const queued = search_admission.scan_bandwidth_queue_ns;
+                    const end = @min(ordered_frontier_end, i +| read_window);
+                    try self.readAdmittedFlatPostings(&search_admission, &txn, probes[i..end], req);
+                    const wait_ns = search_admission.scan_bandwidth_queue_ns -| queued;
+                    profile.scan_admission_wait_ns +|= wait_ns;
+                    profile.native_leaf_lookup_ns += elapsed_fn_u64(native_lookup_start) -| wait_ns;
+                    self.noteSearchAdmissionProfile(&search_admission, &profile);
+                    native_lookup_start = now_fn_u64();
+                }
+            }
+            // The read above may have marked this probe as resident.
+            const native_leaf = try loadNativeLeafScanForProbe(self, &txn, probes[i], &profile);
             profile.native_leaf_lookup_ns += elapsed_fn_u64(native_lookup_start);
             if (native_leaf) |native_scan| {
                 defer native_scan.lease.release();

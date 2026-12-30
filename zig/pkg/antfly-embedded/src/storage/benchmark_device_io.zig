@@ -223,6 +223,47 @@ pub const SearchIo = struct {
     };
     const supported = @import("builtin").is_test and @import("builtin").os.tag == .linux;
     threadlocal var active: ?*SearchIo = null;
+    const LeafStats = struct {
+        lookups: u64 = 0,
+        selected_calls: u64 = 0,
+        selected_bytes: u64 = 0,
+        charged_bytes: u64 = 0,
+        major_faults: u64 = 0,
+    };
+    // Do not read the cgroup file twice per leaf. The calling thread's
+    // inblock and major-fault counters cover acquisition through decode,
+    // excluding later scoring and work done by other threads. These overlap
+    // the stage totals and must never be added to device operations.
+    const Lookup = struct {
+        dst: *LeafStats,
+        before: Maintenance.Counters,
+
+        pub fn recordRead(self: @This(), bytes: usize) void {
+            if (bytes == 0) return;
+            self.dst.selected_calls += 1;
+            self.dst.selected_bytes += bytes;
+        }
+
+        pub fn finish(self: @This()) void {
+            if (comptime !supported) return;
+            const end = Maintenance.Counters.capture();
+            self.dst.lookups += 1;
+            self.dst.charged_bytes += end.reads -| self.before.reads;
+            self.dst.major_faults += end.faults -| self.before.faults;
+        }
+    };
+    pub fn beginLookup(singleton: bool) ?Lookup {
+        if (comptime !supported) return null;
+        const meter = active orelse return null;
+        if (!meter.measure_lookups) return null;
+        return .{
+            .dst = if (singleton) &meter.lookup_stats.singleton else &meter.lookup_stats.multi,
+            .before = Maintenance.Counters.capture(),
+        };
+    }
+
+    lookup_stats: struct { singleton: LeafStats = .{}, multi: LeafStats = .{} } = .{},
+    measure_lookups: bool = false,
     last: Device,
     current: Phase = .other,
     totals: Totals = .{},

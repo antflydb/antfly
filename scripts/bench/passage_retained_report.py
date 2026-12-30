@@ -20,6 +20,7 @@ import math
 from passage_retained_pressure import (
     KINDS,
     stage_totals,
+    lookup_totals,
     stage_layout,
     validate_admission,
     validate_memory,
@@ -46,6 +47,37 @@ def admission_burst(samples):
         activated=last is not samples[-1],
         **totals(last, base, ("completed", "hits", "misses")),
     )
+
+
+def posting_counts(pass_data):
+    """Allow only aggregate counters, including for input from an old worker."""
+    posting = pass_data.get("posting_requests")
+    if posting is None:
+        return None
+
+    def checked(counters, keys):
+        if (
+            not isinstance(counters, dict)
+            or counters.keys() != set(keys)
+            or any(type(n) is not int or n < 0 for n in counters.values())
+        ):
+            raise ValueError("invalid posting counters")
+
+    if not isinstance(posting, dict) or not isinstance(posting.get("windows"), dict):
+        raise ValueError("invalid posting counters")
+    checked(
+        {k: v for k, v in posting.items() if k != "windows"},
+        ("selected_calls", "selected_bytes"),
+    )
+    if bool(posting["selected_calls"]) != bool(posting["selected_bytes"]):
+        raise ValueError("invalid selected reads")
+    for span, counts in posting["windows"].items():
+        if span not in {"262144", "1048576"}:
+            raise ValueError("unexpected posting window")
+        checked(counts, ("frontiers", "calls", "bytes"))
+        if not counts["frontiers"] or bool(counts["calls"]) != bool(counts["bytes"]):
+            raise ValueError("invalid ordered reads")
+    return posting
 
 
 def summarize_probe(probe):
@@ -200,6 +232,8 @@ def summarize_probe(probe):
                     k: p["io"][k] for k in ("reads", "bytes", "writes", "written")
                 },
                 stage_io=stage_totals([p]),
+                lookup_stats=lookup_totals([p]),
+                posting_requests=posting_counts(p),
                 interval=phase(lo, offset),
             )
         )
@@ -255,6 +289,8 @@ def summarize_probe(probe):
 def comparison(probes):
     if not probes:
         raise ValueError("no probes")
+    if any(x.get("passed") is not True for x in probes):
+        raise ValueError("unverified worker")
     if (
         len({bool(x.get("memory")) for x in probes}) != 1
         or len(
@@ -267,6 +303,18 @@ def comparison(probes):
         raise ValueError("different SST instrumentation")
     if len({stage_layout(p) for x in probes for p in x["passes"]}) != 1:
         raise ValueError("inconsistent stage sampling")
+    if (
+        len({p.get("lookup_stats") is not None for x in probes for p in x["passes"]})
+        != 1
+    ):
+        raise ValueError("inconsistent lookup instrumentation")
+    if (
+        len(
+            {p.get("posting_requests") is not None for x in probes for p in x["passes"]}
+        )
+        != 1
+    ):
+        raise ValueError("inconsistent posting instrumentation")
     first = probes[0]
     for item in probes:
         if (
