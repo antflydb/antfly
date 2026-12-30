@@ -357,6 +357,48 @@ pub const SourceProjectionEpilogue = struct {
     bounds: SourceClampBounds = .{},
     silu: bool = false,
 };
+/// One source-layout projection with BF16 operands and BF16 publication
+/// (`Bf16SourceOperation.linear`, `ComputeBackend.tryBf16SourceLinear`).
+pub const Bf16SourceLinear = struct {
+    input: CT,
+    /// Optional exact F32 destination, borrowed and returned unchanged.
+    /// No result allocation or ownership transfer occurs in this case;
+    /// success, failure and optional decline never retire the destination.
+    output: ?CT = null,
+    weight: CT,
+    bias: ?CT = null,
+    bias_addition: SourceBiasAddition = .lt_epilogue,
+    input_bounds: SourceClampBounds = .{},
+    epilogue: SourceProjectionEpilogue = .{},
+    rows: usize,
+    /// Full source-operator M. Null retains rows exactly. Every physical
+    /// input row must already exist; all physical output rows remain owned.
+    source_rows: ?usize = null,
+    /// Preserve each logical matrix's GEMM geometry in a shared bank.
+    segments: []const usize = &.{},
+    /// A contiguous BF16 weight matrix per entry. Zero rows skip that
+    /// matrix. Each nonempty entry retains its individual GEMM geometry.
+    weight_bank_rows: []const usize = &.{},
+    /// Permit the ordinary backend scratch pool to retain the temporary
+    /// packed operands and vendor workspace between eager submissions.
+    cache_workspace: bool = false,
+    width: usize,
+    columns: usize,
+    /// Largest packed projection geometry expected in a shared scratch
+    /// scope with the same row count. Individual workspace stays exact.
+    reuse_projection: ?struct { width: usize, columns: usize } = null,
+    reference_input_layout: SourceMatrixLayout = .row_major,
+    reference_weight_layout: SourceMatrixLayout = .row_major,
+};
+
+/// Softmax over each row of a `[rows, width]` F32 matrix whose rows are too
+/// wide for one ordinary row reduction (a vocabulary). The backend keeps its
+/// own wide-row schedule; null declines and the caller keeps `primSoftmax`.
+pub const WideRowSoftmaxRequest = struct {
+    input: CT,
+    width: usize,
+};
+
 pub const Bf16SourceOperation = union(enum) {
     /// Dense head-major batches with BF16 operands and BF16 publication.
     batched_matmul: struct { lhs: CT, rhs: CT, transpose_rhs: bool },
@@ -369,37 +411,7 @@ pub const Bf16SourceOperation = union(enum) {
     },
     sinusoidal: struct { frequencies: CT, positions: usize, components: usize, reverse: bool = false, frequency_storage: SourceScalarStorage = .full_f32 },
     softplus: struct { input: CT },
-    linear: struct {
-        input: CT,
-        /// Optional exact F32 destination, borrowed and returned unchanged.
-        /// No result allocation or ownership transfer occurs in this case;
-        /// success, failure and optional decline never retire the destination.
-        output: ?CT = null,
-        weight: CT,
-        bias: ?CT = null,
-        bias_addition: SourceBiasAddition = .lt_epilogue,
-        input_bounds: SourceClampBounds = .{},
-        epilogue: SourceProjectionEpilogue = .{},
-        rows: usize,
-        /// Full source-operator M. Null retains rows exactly. Every physical
-        /// input row must already exist; all physical output rows remain owned.
-        source_rows: ?usize = null,
-        /// Preserve each logical matrix's GEMM geometry in a shared bank.
-        segments: []const usize = &.{},
-        /// A contiguous BF16 weight matrix per entry. Zero rows skip that
-        /// matrix. Each nonempty entry retains its individual GEMM geometry.
-        weight_bank_rows: []const usize = &.{},
-        /// Permit the ordinary backend scratch pool to retain the temporary
-        /// packed operands and vendor workspace between eager submissions.
-        cache_workspace: bool = false,
-        width: usize,
-        columns: usize,
-        /// Largest packed projection geometry expected in a shared scratch
-        /// scope with the same row count. Individual workspace stays exact.
-        reuse_projection: ?struct { width: usize, columns: usize } = null,
-        reference_input_layout: SourceMatrixLayout = .row_major,
-        reference_weight_layout: SourceMatrixLayout = .row_major,
-    },
+    linear: Bf16SourceLinear,
     rms_norm: struct {
         input: CT,
         weight: ?CT,
@@ -3341,6 +3353,19 @@ pub const ComputeBackend = struct {
         return op(self.ptr, request);
     }
 
+    /// The source-layout BF16 projection as a recordable entry; null when the
+    /// backend has no BF16 source arithmetic for it.
+    pub fn tryBf16SourceLinear(self: *const ComputeBackend, request: *const Bf16SourceLinear) !?CT {
+        const op = self.vtable.bf16SourceLinear orelse return null;
+        return op(self.ptr, request);
+    }
+
+    pub fn wideRowSoftmax(self: *const ComputeBackend, request: *const WideRowSoftmaxRequest) !?CT {
+        const op = self.vtable.wideRowSoftmax orelse return null;
+        if (request.width == 0) return error.InvalidShape;
+        return op(self.ptr, request);
+    }
+
     pub fn tryRoundBf16F32(self: *const ComputeBackend, tensor: CT) !?CT {
         const op = self.vtable.roundBf16F32 orelse return null;
         if (self.vtable.operation_services) |services| {
@@ -4003,6 +4028,10 @@ pub const ComputeBackend = struct {
         roundOwnedBf16F32: ?*const fn (ctx: *anyopaque, tensor: CT) anyerror!bool = null,
         sourceScalarStorage: ?*const fn (ctx: *anyopaque, program: SourceScalarProgram) SourceScalarStorage = null,
         bf16SourceOperation: ?*const fn (ctx: *anyopaque, request: *const Bf16SourceOperation) anyerror!?CT = null,
+        /// `Bf16SourceOperation.linear` as its own entry, so a plan can record
+        /// it. It always allocates its result: `output` must be null.
+        bf16SourceLinear: ?*const fn (ctx: *anyopaque, request: *const Bf16SourceLinear) anyerror!?CT = null,
+        wideRowSoftmax: ?*const fn (ctx: *anyopaque, request: *const WideRowSoftmaxRequest) anyerror!?CT = null,
         recordLossGradient: ?*const fn (ctx: *anyopaque, request: *const record_loss_math.Request) anyerror!void = null,
         listwiseLossGradient: ?*const fn (ctx: *anyopaque, request: *const listwise_loss_math.Request) anyerror!void = null,
         consistencyLossGradient: ?*const fn (ctx: *anyopaque, request: *const consistency_loss_math.Request) anyerror!void = null,
