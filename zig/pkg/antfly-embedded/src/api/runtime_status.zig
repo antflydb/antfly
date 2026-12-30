@@ -8196,6 +8196,24 @@ fn consumerTests() type {
             }));
             try std.testing.expect(cache.targetedIndexGroupAcknowledged("docs", "thumbnail", expectation, 8));
             try std.testing.expect(cache.targetedIndexAuthorityHandedOff("docs", "thumbnail", transition));
+
+            // The owner may recapture after an error, without a new index
+            // incarnation. A repeated binding is idempotent. A changed set
+            // must revoke handoff until all current members acknowledge.
+            try std.testing.expect(cache.bindTargetedIndexExpectedGroups("docs", "thumbnail", transition, &.{ 8, 7 }));
+            try std.testing.expect(cache.targetedIndexAuthorityHandedOff("docs", "thumbnail", transition));
+            try std.testing.expect(cache.bindTargetedIndexExpectedGroups("docs", "thumbnail", transition, &.{ 8, 9 }));
+            try std.testing.expect(!cache.targetedIndexAuthorityHandedOff("docs", "thumbnail", transition));
+            try std.testing.expect(!cache.targetedIndexGroupAcknowledged("docs", "thumbnail", expectation, 7));
+            try std.testing.expect(cache.targetedIndexGroupAcknowledged("docs", "thumbnail", expectation, 8));
+            try std.testing.expect(cache.acknowledgeTargetedIndexGroup("docs", "thumbnail", transition, expectation, 9, true));
+            try std.testing.expect(cache.targetedIndexAuthorityHandedOff("docs", "thumbnail", transition));
+            var replaced = (try cache.snapshot(alloc, "docs")).?;
+            defer replaced.deinit(alloc);
+            try std.testing.expectEqual(2, replaced.items.len);
+            for (replaced.items) |status| {
+                try std.testing.expectEqual(status.group_id == 7, status.stats.indexes[0].runtime_observation_stale);
+            }
         }
 
         test "resident serving acknowledgement hands off a separate coordinator cache" {

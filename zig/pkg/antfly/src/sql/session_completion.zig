@@ -73,6 +73,8 @@ test "SQL implicit abort rejoins exact owned terminal abort after sealed rejecti
         committed: bool = false,
         acknowledged: bool = false,
         lose_reply: bool = true,
+        lost_handoff: bool = false,
+        replace_after_handoff: bool = false,
         pub fn check(self: *@This()) !void {
             self.checks += 1;
             if (self.canceled or self.checks > 40) return error.Canceled;
@@ -81,6 +83,10 @@ test "SQL implicit abort rejoins exact owned terminal abort after sealed rejecti
             self.calls += 1;
             if (!std.mem.eql(u8, &self.expected, &self.retained)) return error.ExternalTransactionDecisionChanged;
             if (self.acknowledged) return true;
+            if (self.lost_handoff and self.calls == 1) {
+                if (self.replace_after_handoff) self.retained = @splat(8);
+                return sessionPhysicalRecoveryFailure(error.SqlPreparedTransactionNotFound);
+            }
             if (self.unknown) return error.MetadataMutationOutcomeUnknown;
             if (!self.committed) self.release_quanta += 1;
             if (self.release_quanta == 2) return sessionPhysicalRecoveryFailure(error.MetadataMutationNotApplied);
@@ -111,6 +117,15 @@ test "SQL implicit abort rejoins exact owned terminal abort after sealed rejecti
     try drainSealedSession(&committed);
     try std.testing.expect(committed.committed and committed.acknowledged);
     try std.testing.expectEqual(@as(usize, 0), committed.release_quanta);
+    // Losing the retained row between a sealed cut and a recovery call
+    // requires a new receipt observation, including another seal check.
+    var rejoin: Driver = .{ .committed = true, .lost_handoff = true };
+    try drainSealedSession(&rejoin);
+    try std.testing.expect(rejoin.acknowledged);
+    try std.testing.expectEqual(3, rejoin.calls);
+    var replaced: Driver = .{ .committed = true, .lost_handoff = true, .replace_after_handoff = true };
+    try std.testing.expectError(error.ExternalTransactionDecisionChanged, drainSealedSession(&replaced));
+    try std.testing.expect(!replaced.acknowledged);
     var foreign: Driver = .{ .retained = @splat(8) };
     try std.testing.expectError(error.ExternalTransactionDecisionChanged, drainSealedSession(&foreign));
     try std.testing.expectEqual(@as(usize, 0), foreign.release_quanta);

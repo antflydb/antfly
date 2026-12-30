@@ -35255,6 +35255,7 @@ const StructuralReconcileTestCatalog = struct {
     placements: []raft_reconciler.PlacementIntent = &.{},
     calls: std.atomic.Value(u32) = .init(0),
     validation_calls: std.atomic.Value(u32) = .init(0),
+    fail_validation_at: ?u32 = null,
     expand_now: std.atomic.Value(bool) = .init(false),
     tables: [1]metadata_table_manager.TableRecord = .{.{
         .table_id = 7,
@@ -35291,7 +35292,8 @@ const StructuralReconcileTestCatalog = struct {
 
     fn validateTablePublication(ptr: *anyopaque, contract: metadata_api.CatalogTablePublicationContract) !bool {
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        _ = self.validation_calls.fetchAdd(1, .monotonic);
+        const validation = self.validation_calls.fetchAdd(1, .monotonic);
+        if (self.fail_validation_at == validation) return error.TransientCatalogFailure;
         var snapshot = switch (self.mode) {
             .expand_after_capture => expandedSnapshot(),
             .empty_ranges => emptyRangesSnapshot(),
@@ -35436,6 +35438,7 @@ const HostedStructuralReconcileTestExecutor = struct {
 const HostedStructuralActivationCapture = struct {
     calls: std.atomic.Value(u32) = .init(0),
     fail_first: bool = false,
+    terminal_first: bool = false,
     accept_before_observed: bool = false,
     stale_before_observed: u32 = 0,
     expand_catalog: ?*StructuralReconcileTestCatalog = null,
@@ -35466,6 +35469,7 @@ const HostedStructuralActivationCapture = struct {
         try std.testing.expectEqualStrings("semantic_idx", target.index_name);
         const call = self.calls.fetchAdd(1, .acq_rel);
         if (self.fail_first and call == 0) return error.GroupLeaderUnavailable;
+        if (self.terminal_first and call == 0) return .{ .state = .action_required, .error_code = .publication_failed };
         if (call < self.stale_before_observed) return .{ .state = .stale };
         if (self.expand_catalog) |catalog| catalog.expand_now.store(true, .release);
         if (self.accept_before_observed and call == @intFromBool(self.fail_first))
@@ -36065,6 +36069,37 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 0), cleared.len);
         }
 
+        test "compiled structural reconciliation publishes remote results only after the final fence" {
+            if (comptime !control_only_storage_sources) return error.SkipZigTest;
+            const alloc = std.testing.allocator;
+            for ([_]bool{ false, true }) |terminal| {
+                var cache = runtime_status.TableRuntimeSnapshotCache.init(alloc);
+                defer cache.deinit();
+                var catalog = StructuralReconcileTestCatalog{ .mode = .stable, .fail_validation_at = 1 };
+                catalog.tables[0].indexes_json = structural_reconcile_test_indexes_json;
+                var dispatcher = HostedStructuralActivationCapture{ .terminal_first = terminal };
+                var source = ProvisionedTableWriteSource.init("/tmp/unused-index-activation-fence", catalog.fencedIface());
+                defer source.deinit();
+                source.runtime_status_cache = &cache;
+                _ = source.withStructuralReconcileDispatcher(dispatcher.iface());
+                source.reserveTargetedStructuralReconcileStatus("docs", "semantic_idx");
+                defer source.releaseTargetedStructuralReconcileStatus("docs", "semantic_idx");
+                var request = ProvisionedTableWriteSource.StructuralReconcileRequest{
+                    .table_name = try alloc.dupe(u8, "docs"),
+                    .index_name = try alloc.dupe(u8, "semantic_idx"),
+                };
+                defer request.deinit(alloc);
+
+                const expected = try targetedIndexExpectationFromCatalog(alloc, structural_reconcile_test_indexes_json, "semantic_idx");
+                try std.testing.expectError(error.TransientCatalogFailure, source.reconcileTableStructureStep(alloc, &request));
+                try std.testing.expectEqual(1, dispatcher.calls.load(.acquire));
+                try std.testing.expect(!cache.targetedIndexGroupAcknowledged("docs", "semantic_idx", expected, 7001));
+                try std.testing.expectEqual(.complete, try source.reconcileTableStructureStep(alloc, &request));
+                try std.testing.expectEqual(2, dispatcher.calls.load(.acquire));
+                try std.testing.expect(cache.targetedIndexGroupAcknowledged("docs", "semantic_idx", expected, 7001));
+            }
+        }
+
         test "compiled structural reconciliation publishes its owner observation and defers absent proof" {
             if (comptime !control_only_storage_sources) return error.SkipZigTest;
             const alloc = std.testing.allocator;
@@ -36197,6 +36232,19 @@ fn consumerTests() type {
             try std.testing.expectEqual(.blocked, try source.reconcileTableStructureStep(alloc, &request));
             try std.testing.expectEqual(7002, request.plan.?.groups[0].range.group_id);
             try std.testing.expect(cache.targetedIndexAuthorityHandedOff("docs", "vec", replacement));
+            var moved = (try cache.snapshot(alloc, "docs")).?;
+            defer moved.deinit(alloc);
+            try std.testing.expectEqual(2, moved.items.len);
+            for (moved.items) |status| {
+                try std.testing.expectEqual(status.group_id == 7001, status.stats.indexes[0].runtime_observation_stale);
+            }
+
+            // A replica can also be replaced in situ, with the same group,
+            // range and node. The predecessor's ACK cannot survive that swap.
+            placements[1].record.replica_id += 1;
+            try std.testing.expectEqual(.blocked, try source.reconcileTableStructureStep(alloc, &request));
+            try std.testing.expect(request.plan == null);
+            try std.testing.expect(!cache.targetedIndexAuthorityHandedOff("docs", "vec", replacement));
             fake.busy = false;
             try std.testing.expectEqual(.complete, try source.reconcileTableGroupStructureWithRuntime(alloc, 7002, "docs", metadata, &observations));
 

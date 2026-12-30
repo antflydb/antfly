@@ -15606,6 +15606,21 @@ test "distributed txn external coordinator freezes authority and resumes every l
             if (action == .handoff) return error.SqlPreparedTransactionNotFound;
             return advanced;
         }
+        fn raceLostReply(raw: *anyopaque, a: std.mem.Allocator, prior: ExternalRecord, action: ExternalAction) anyerror!ExternalRecord {
+            // The second participant applied its command before the response
+            // was lost. A concurrent worker received both acknowledgements.
+            switch (action) {
+                .activate => if (action.activate != prior.mask()) {
+                    _ = try advance(raw, a, prior, .{ .activate = prior.mask() });
+                },
+                .visibility => if (action.visibility.complete != prior.visibilityMask()) {
+                    _ = try advance(raw, a, prior, .{ .visibility = .{ .complete = prior.visibilityMask(), .repair = 2 } });
+                },
+                else => {},
+            }
+            return advance(raw, a, prior, action);
+        }
+
         fn raceAdvance(raw: *anyopaque, a: std.mem.Allocator, prior: ExternalRecord, action: ExternalAction) anyerror!ExternalRecord {
             if (action == .handoff) return advance(raw, a, prior, action);
             // Another recovery worker wins the registry CAS just before us.
@@ -15928,6 +15943,22 @@ test "distributed txn external coordinator freezes authority and resumes every l
         try std.testing.expectEqual(manifest.len, race.row_resolution_calls);
         try std.testing.expectEqual(manifest.len, race.visibility_calls);
         try std.testing.expectEqualDeep(race.record, done);
+
+        // A stale transport error must not undo the winning controller's
+        // authenticated ACK. Likewise its repair outcome cannot be lost.
+        for ([_]bool{ false, true }) |at_visibility| {
+            race = .{
+                .record = prepared,
+                .fail_activation = !at_visibility,
+                .visibility_retry = if (at_visibility) 2 else 0,
+            };
+            authority.advance = Harness.raceLostReply;
+            const recovered = try recoverExternalTransaction(a, race.worker(), authority, session_owner, 1000, .{});
+            try std.testing.expectEqual(.retired, recovered.phase);
+            try std.testing.expectEqual(@as(u64, if (at_visibility) 2 else 0), recovered.visibility_repairs);
+            try std.testing.expectEqual(manifest.len, race.row_resolution_calls);
+            try std.testing.expectEqual(manifest.len, race.visibility_calls);
+        }
 
         race = .{ .record = prepared };
         authority.advance = Harness.loseHandoff;
