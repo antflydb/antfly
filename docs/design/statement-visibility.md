@@ -1793,9 +1793,16 @@ cancellation between pages and between signature checks.
 
 The quick test signs a 65-range activation and checks all four compact
 wire layouts at 4,096 ranges. The release test signs 4,096 distinct
-acknowledgments, takes a checkpoint with the last page missing, installs
-it in a fresh store and completes the activation after a retry. Its
-test fixture uses one enrolled signer for all placements. Run it from
+acknowledgments across three independently enrolled store roots. Each
+64-range page starts with a different root. It installs a checkpoint
+of the first 63 pages in a fresh store, then retries with missing,
+stale and damaged evidence before completing activation. It also
+rejects a valid classical verifier paired with another root’s ML-DSA
+fingerprint at the checkpoint boundary. The fixture’s compact command
+is 1,278,064 bytes. The checkpoint is 32,014,455 bytes across its
+records and travels through the snapshot path, outside the command
+size limit. These measurements cover the fixture, while the per-page
+limit and the 4 MiB command bound apply to all inputs. Run it from
 `zig/` with `zig build antfly-statement-proof-scale-test -Dstrip=true -Dlocal-inference=false -j1`.
 
 ### Recovering the activation plan

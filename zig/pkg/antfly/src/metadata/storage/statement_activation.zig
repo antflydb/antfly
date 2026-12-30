@@ -2291,11 +2291,24 @@ pub const Ack = struct {
     /// the immutable cover once. Each receipt still checks its own owner,
     /// position and binding, and receives an independent hybrid signature.
     pub fn signCover(a: std.mem.Allocator, intent: Intent, installed: []const visibility.InstalledBaseline, signer: *const StatementSigner) ![]Ack {
+        return signCoverUsing(a, intent, installed, &.{signer});
+    }
+
+    /// Simulate independent installers in one process without hashing the
+    /// entire preparation once per range. Only tests possess multiple roots.
+    pub fn signCoverFixture(a: std.mem.Allocator, intent: Intent, installed: []const visibility.InstalledBaseline, signers: []const *const StatementSigner) ![]Ack {
+        if (!@import("builtin").is_test) @compileError("multiple statement signers are test-only");
+        if (signers.len != installed.len) return error.InvalidTableTransitionFence;
+        return signCoverUsing(a, intent, installed, signers);
+    }
+
+    fn signCoverUsing(a: std.mem.Allocator, intent: Intent, installed: []const visibility.InstalledBaseline, signers: []const *const StatementSigner) ![]Ack {
         if (installed.len != intent.ranges.len) return error.InvalidTableTransitionFence;
         const challenge = try intent.digest(a);
         const replies = try a.alloc(Ack, installed.len);
         errdefer a.free(replies);
         for (installed, replies, 0..) |baseline, *reply, i| {
+            const signer = signers[if (signers.len == 1) 0 else i];
             reply.* = try signChecked(challenge, intent, i, baseline, signer, null);
         }
         return replies;

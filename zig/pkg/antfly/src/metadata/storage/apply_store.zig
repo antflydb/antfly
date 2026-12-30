@@ -19692,7 +19692,20 @@ test "metadata raft apply store statement frontier fresh queue survives PREPARE 
     try checkStatementColdOpen(true);
 }
 
-fn seedStatementCover(a: std.mem.Allocator, root: []const u8, group: u64, incarnation: [32]u8, table: metadata.TableRecord, records: []const metadata.RangeRecord) !void {
+const StatementCoverIssuer = struct {
+    placement: @FieldType(statement_activation.Range, "placement"),
+    seed: u8,
+};
+
+// Three does not divide the page width. Each new page starts on a
+// different issuer, and each full page requires all three pins.
+const statement_cover_issuers = [_]StatementCoverIssuer{
+    .{ .placement = .{ .node = 2, .store = 3, .replica = 5, .version = 1, .root = 7 }, .seed = 9 },
+    .{ .placement = .{ .node = 12, .store = 13, .replica = 15, .version = 1, .root = 17 }, .seed = 19 },
+    .{ .placement = .{ .node = 22, .store = 23, .replica = 25, .version = 1, .root = 27 }, .seed = 29 },
+};
+
+fn seedStatementCover(a: std.mem.Allocator, root: []const u8, group: u64, incarnation: [32]u8, table: metadata.TableRecord, issuers: []const StatementCoverIssuer, records: []const metadata.RangeRecord) !void {
     if (!@import("builtin").is_test) @compileError("statement cover fixtures are test-only");
     var store = try ApplyStore.init(a, .{ .root_dir = root });
     defer store.deinit();
@@ -19700,14 +19713,7 @@ fn seedStatementCover(a: std.mem.Allocator, root: []const u8, group: u64, incarn
     var open = true;
     defer if (open) txn.abort();
     try writeMetadataIncarnationRecordTxn(&txn, group, .{ .incarnation = incarnation });
-    const pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(9));
-    const pq = try @import("../consensus_proof_fixture.zig").publicKey(.{ .root_incarnation = 7, .seed = @splat(9), .public_key = pair.public_key.toBytes() });
-    const identity = store_root_enrollment.Identity{ .metadata_incarnation = incarnation, .node_id = 2, .store_id = 3, .root_incarnation = 7, .public_key = pair.public_key.toBytes(), .pq_key_id = StoreRootSigning.pqKeyId(&pq) };
-    const enrollment = try std.json.Stringify.valueAlloc(a, identity, .{});
-    defer a.free(enrollment);
     var key_buf: [256]u8 = undefined;
-    try txn.put(try store_root_enrollment.key(&key_buf, group, 3, 7), enrollment);
-    try txn.put(try store_root_enrollment.pqKey(&key_buf, group, 3, 7), &pq);
     const floor = try std.json.Stringify.valueAlloc(a, topology_protocol.Activation{
         .version = topology_protocol.pq_store_root_version,
         .incarnation = incarnation,
@@ -19716,12 +19722,26 @@ fn seedStatementCover(a: std.mem.Allocator, root: []const u8, group: u64, incarn
     }, .{});
     defer a.free(floor);
     try txn.put(try ApplyStore.topologyActivationKeyForGroup(&key_buf, group), floor);
-    _ = try store.writeStoreComponentsTxn(&txn, group, 3, .{ .node_id = 2, .store_id = 3, .reporter_incarnation = 4, .replica_root_incarnation = 7, .replica_root_public_key = identity.public_key, .live = true, .role = "data" }, false, null, null);
-    for (records) |row| {
-        const intent = try encodePlacementIntent(a, .{ .record = .{ .group_id = row.group_id, .local_node_id = 2, .replica_id = 5, .metadata_version = 1 }, .store_id = 3, .peer_node_ids = &.{2} });
+    for (issuers) |issuer| {
+        const place = issuer.placement;
+        var pair = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(issuer.seed));
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&pair.secret_key));
+        const public = pair.public_key.toBytes();
+        _ = try store.writeStoreComponentsTxn(&txn, group, place.store, .{ .node_id = place.node, .store_id = place.store, .reporter_incarnation = place.node + 2, .replica_root_incarnation = place.root, .replica_root_public_key = public, .live = true, .role = "data" }, false, null, null);
+        const enrollment = try @import("../consensus_proof_fixture.zig").hybridEnrollment(a, incarnation, place.node, place.store, .{
+            .root_incarnation = place.root,
+            .seed = @splat(issuer.seed),
+            .public_key = public,
+        }, null);
+        defer a.free(enrollment);
+        try store.applyStoreRootEnrollmentTxn(&txn, group, enrollment);
+    }
+    for (records, 0..) |row, i| {
+        const place = issuers[i % issuers.len].placement;
+        const intent = try encodePlacementIntent(a, .{ .record = .{ .group_id = row.group_id, .local_node_id = place.node, .replica_id = place.replica, .metadata_version = place.version }, .store_id = place.store, .peer_node_ids = &.{place.node} });
         defer a.free(intent);
-        try txn.put(try placementKeyForGroup(&key_buf, group, row.group_id, 2), intent);
-        try store.writePlacementVersionFenceTxn(&txn, group, row.group_id, 2, 1);
+        try txn.put(try placementKeyForGroup(&key_buf, group, row.group_id, place.node), intent);
+        try store.writePlacementVersionFenceTxn(&txn, group, row.group_id, place.node, place.version);
     }
     var fence: TableTransitionFence = .{ .generation = 5 };
     var buf: [192]u8 = undefined;
@@ -19779,7 +19799,8 @@ fn qualifyPagedActivation(count: usize) !void {
         id.* = 301 + i;
         record.* = .{ .table_id = 9, .group_id = id.*, .start_key = if (i == 0) "" else &bounds[i - 1], .end_key = if (i + 1 == count) null else &bounds[i] };
     }
-    try seedStatementCover(a, root, group, incarnation, table, records);
+    const issuers = &statement_cover_issuers;
+    try seedStatementCover(a, root, group, incarnation, table, issuers, records);
     var leader = try ApplyStore.init(a, .{ .root_dir = root });
     defer leader.deinit();
     const ranges = try a.alloc(migration.Base.Range, count);
@@ -19787,7 +19808,7 @@ fn qualifyPagedActivation(count: usize) !void {
     const base = try leader.statementBase(group, incarnation, 9, ids, ranges, .{}) orelse return error.MissingStatementBase;
     const owners = try a.alloc(migration.Range, count);
     defer a.free(owners);
-    for (ranges, owners, records) |range, *owner, record| {
+    for (ranges, owners, records, 0..) |range, *owner, record, i| {
         try t.expectEqualDeep(Ranked.rangeDigest(record.start_key, record.end_key orelse ""), range.bounds);
         owner.* = .{
             .group = range.group,
@@ -19795,7 +19816,7 @@ fn qualifyPagedActivation(count: usize) !void {
             .range = range.range,
             .bounds = range.bounds,
             .primary_root = range.group + 100,
-            .placement = .{ .node = 2, .store = 3, .replica = 5, .version = 1, .root = 7 },
+            .placement = issuers[i % issuers.len].placement,
         };
     }
     const intent = migration.Intent{ .incarnation = incarnation, .table = 9, .metadata_group = group, .generation = base.generation, .definition = base.definition, .ranges = owners, .baseline = 6 };
@@ -19803,32 +19824,47 @@ fn qualifyPagedActivation(count: usize) !void {
     defer a.free(prepare);
     try leader.applyStandaloneCommand(group, .{ .prepare_statement_timeline = prepare });
     var key_buf: [256]u8 = undefined;
-    const enrollment = try leader.store.get(a, try store_root_enrollment.key(&key_buf, group, 3, 7));
-    defer a.free(enrollment);
-    const identity = try store_root_enrollment.Identity.decodeRecord(a, enrollment);
-    var signer = try migration.StatementSigner.fixture(.{ .root_incarnation = 7, .seed = @splat(9), .public_key = identity.public_key });
-    defer signer.deinit();
+    var signers: [issuers.len]migration.StatementSigner = undefined;
+    var initialized: usize = 0;
+    defer for (signers[0..initialized]) |*issuer| issuer.deinit();
+    for (issuers, &signers) |issuer, *signer| {
+        const place = issuer.placement;
+        const enrollment = try leader.store.get(a, try store_root_enrollment.key(&key_buf, group, place.store, place.root));
+        defer a.free(enrollment);
+        const identity = try store_root_enrollment.Identity.decodeRecord(a, enrollment);
+        signer.* = try migration.StatementSigner.fixture(.{ .root_incarnation = place.root, .seed = @splat(issuer.seed), .public_key = identity.public_key });
+        initialized += 1;
+        try t.expectEqual(identity.pq_key_id.?, signer.pin().pq_id);
+    }
+    const by_range = try a.alloc(*const migration.StatementSigner, count);
+    defer a.free(by_range);
     const installed = try a.alloc(visibility.InstalledBaseline, count);
     defer a.free(installed);
     const instant = @FieldType(visibility.Progress, "closed").tick(intent.baseline);
     for (owners, installed, 0..) |owner, *receipt_item, i| {
+        by_range[i] = &signers[i % signers.len];
         const binding = visibility.Binding{ .root = owner.primary_root, .namespace = .{ .table_id = 9, .shard_id = owner.shard, .range_id = owner.range } };
         const progress = visibility.Progress{ .owner = .{ .lineage = (try intent.timeline()).lineage, .incarnation = binding.domain().? }, .position = .{ .term = 4, .index = 6 + i }, .closed = instant, .last = instant };
         receipt_item.* = .{ .binding = binding, .progress = progress };
     }
-    try t.expectError(error.InvalidTableTransitionFence, migration.Ack.signCover(a, intent, installed[1..], &signer));
-    const replies = try migration.Ack.signCover(a, intent, installed, &signer);
+    try t.expectError(error.InvalidTableTransitionFence, migration.Ack.signCover(a, intent, installed[1..], &signers[0]));
+    try t.expectError(error.InvalidTimelineBaseline, migration.Ack.signCover(a, intent, installed, &signers[1]));
+    try t.expectError(error.InvalidTableTransitionFence, migration.Ack.signCoverFixture(a, intent, installed, by_range[1..]));
+    const replies = try migration.Ack.signCoverFixture(a, intent, installed, by_range);
     defer a.free(replies);
     const encoded = try (migration.Activation{ .intent = intent, .acknowledgments = replies }).encode(a);
     defer a.free(encoded);
+    try t.expect(encoded.len <= 4 * 1024 * 1024);
     const descriptor = try statement_evidence.Vector.init(.activation, group, 9, count, encoded);
     const first = try descriptor.encodePage(a, 0, replies);
     defer a.free(first);
     const tail = (count - 1) / statement_evidence.per_page * statement_evidence.per_page;
     const last = try descriptor.encodePage(a, tail, replies);
     defer a.free(last);
+    try t.expect(first.len == statement_evidence.max_page_len and last.len <= first.len);
     const wire = try encodeTransitionCommand(a, .{ .stage_statement_page = first });
     defer a.free(wire);
+    try t.expect(wire.len <= 4 * 1024 * 1024);
     var decoded = (try decodeTransitionCommand(a, wire)).?;
     defer decoded.deinit(a);
     try leader.applyStandaloneCommand(group, decoded);
@@ -19846,7 +19882,7 @@ fn qualifyPagedActivation(count: usize) !void {
     defer replica.deinit();
     try t.expect(try replica.snapshotBuilder().installSnapshot(a, group, 7, snapshot));
     if (count == statement_evidence.max_ranges) {
-        std.debug.print("paged activation ranges={d} pages={d} largest_page_bytes={d} compact_bytes={d} partial_snapshot_bytes={d}\n", .{ count, statement_evidence.max_pages, first.len, encoded.len, snapshot.len });
+        std.debug.print("paged activation ranges={d} pages={d} largest_page_bytes={d} compact_bytes={d} partial_snapshot_bytes={d} issuers={d}\n", .{ count, statement_evidence.max_pages, first.len, encoded.len, snapshot.len, issuers.len });
     }
     const activate = TransitionCommand{ .activate_statement_timeline = encoded };
     const receipt = StatementActivationReceipt.from(intent).encode();
@@ -19872,6 +19908,19 @@ fn qualifyPagedActivation(count: usize) !void {
         defer arena.deinit();
         const cmd = try migration.decode(arena.allocator(), migration.Activation, encoded);
         try t.expectError(error.CatalogRoutingSnapshotTimeout, ApplyStore.hydrateStatementPages(&txn, group, 9, .activation, encoded, cmd.acknowledgments, .{ .deadline_ns = 0 }));
+        try t.expect(try ApplyStore.hydrateStatementPages(&txn, group, 9, .activation, encoded, cmd.acknowledgments, .{}));
+        // The last restored page and the newly arrived tail must use
+        // different original enrollments, even in the same transaction.
+        const historical = ApplyStore.ColdCover{ .alloc = a };
+        const before = try historical.enrolled(&txn, group, incarnation, owners[tail - 1]) orelse return error.MissingEnrollment;
+        const after = try historical.enrolled(&txn, group, incarnation, owners[tail]) orelse return error.MissingEnrollment;
+        try t.expect(!std.meta.eql(before.classical, after.classical));
+        try t.expect(!std.meta.eql(before.pq_id, after.pq_id));
+        const digest = try intent.digest(a);
+        try cmd.acknowledgments[tail - 1].verifyPlacement(digest, owners[tail - 1], before);
+        try cmd.acknowledgments[tail].verifyPlacement(digest, owners[tail], after);
+        try t.expectError(error.InvalidTimelineBaseline, cmd.acknowledgments[tail].verifyPlacement(digest, owners[tail], .{ .classical = after.classical, .pq_id = before.pq_id }));
+        try t.expectError(error.InvalidTimelineBaseline, cmd.acknowledgments[tail - 1].verifyPlacement(digest, owners[tail - 1], .{ .classical = after.classical, .pq_id = before.pq_id }));
     }
     try replica.applyStandaloneCommand(group, activate);
     try replica.applyStandaloneCommand(group, activate);
@@ -19891,13 +19940,13 @@ fn checkStatementColdOpen(marked: bool) !void {
     defer a.free(root);
     const group = group_ids.main_metadata_group_id;
     const incarnation = "0123456789abcdef0123456789abcdef".*;
-    const placement = @import("antfly_local_sources").storage_read_consistency.ReadSafetyBarrier.Placement{ .node = 2, .store = 3, .replica = 5, .version = 1, .root = 7 };
+    const placement = statement_cover_issuers[0].placement;
     const rows = [_]statement_activation.Base.Range{
         .{ .group = 301, .shard = 12, .range = 21, .bounds = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest("", "m") },
         .{ .group = 302, .shard = 302, .range = 302, .bounds = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest("m", "") },
     };
     const table: metadata.TableRecord = .{ .table_id = 9, .name = "rows", .schema_json = "{}", .requires_statement_timeline = marked };
-    try seedStatementCover(a, root, group, incarnation, table, &[_]metadata.RangeRecord{
+    try seedStatementCover(a, root, group, incarnation, table, statement_cover_issuers[0..1], &[_]metadata.RangeRecord{
         .{ .table_id = 9, .group_id = 301, .start_key = "", .end_key = "m", .doc_identity_shard_id = 12, .doc_identity_range_id = 21 },
         .{ .table_id = 9, .group_id = 302, .start_key = "m" },
     });
