@@ -717,12 +717,10 @@ pub const PackedTerminalRows = struct {
 /// rotary positions, every layer attending the full cache, and no state
 /// between steps besides the cache (linear-attention or compressed caches,
 /// multimodal positions). Expert routing qualifies only as device-only ops
-/// (`moeSelectRoutesTensor`, `moeRoutedExperts`) for a qualified A4B model,
-/// opted in with ANTFLY_GPT_PLAIN_KV_MOE=1 until its speed gate passes.
+/// (`moeSelectRoutesTensor`, `moeRoutedExperts`) for a qualified A4B model.
 pub fn plainKvServes(config: *const Config) bool {
     if (config.position_encoding != .rope) return false;
-    if (config.usesMoe() and !(gemma4_runtime.isQualifiedA4bArchitecture(config.*) and getenvBool("ANTFLY_GPT_PLAIN_KV_MOE")))
-        return false;
+    if (config.usesMoe() and !gemma4_runtime.hasQualifiedA4bDecoder(config.*)) return false;
     return switch (config.family) {
         .llama, .mistral, .phi, .qwen2, .qwen3 => config.sliding_window == 0,
         // Qwen3-VL's text decoder is Qwen3's: its M-RoPE rotates a step's

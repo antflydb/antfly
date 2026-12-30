@@ -2290,6 +2290,9 @@ pub fn supportsSession(session: backends.Session) bool {
 /// it supports, `=0` for none.
 pub fn servesConfig(config: gpt_mod.Config) bool {
     if (platform.env.getenv("ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR") != null) return platform.env.getenvBool("ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR");
+    // Gemma 4 26B-A4B's planned prefill and decode match or beat the
+    // executor with less memory.
+    if (gemma4_runtime.hasQualifiedA4bDecoder(config)) return false;
     return switch (config.family) {
         // DeepSeek V4 never reaches here: `supportsSession` declines it.
         // Qwen3-VL-2B decodes at 38 tok/s here and 221 on the pipeline's

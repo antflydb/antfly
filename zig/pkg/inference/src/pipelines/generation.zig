@@ -2285,12 +2285,14 @@ fn decoderStorageRequest(config: GenerationConfig) decoder_storage.Request {
 }
 
 /// Whether a model takes planned steps without `ANTFLY_GPT_PLAIN_KV=1`
-/// asking for them: every family but Gemma, and Gemma 4 E2B and E4B (the
-/// dense shared-KV layouts) on Metal. Other Gemma models ask with it.
+/// asking for them: every family but Gemma, and Gemma 4 E2B, E4B (the
+/// dense shared-KV layouts) and 26B-A4B on Metal. Other Gemma models ask
+/// with it.
 pub fn plannedStepsRequested(backend: ops.BackendKind, config: *const gpt_mod.Config) bool {
     return config.family != .gemma or
         std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "1") or
-        (backend == .metal and (config.metalE2bSharedKvPrefillDonorLayers() != null or config.sharedKvPrefillDonorLayers() != null));
+        (backend == .metal and (config.metalE2bSharedKvPrefillDonorLayers() != null or config.sharedKvPrefillDonorLayers() != null or
+            gemma4_runtime.hasQualifiedA4bDecoder(config.*)));
 }
 
 /// Whether a request's draft belongs to the planned route: a Gemma 4
