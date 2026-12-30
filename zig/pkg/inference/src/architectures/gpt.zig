@@ -12693,7 +12693,10 @@ fn applyAttentionWithSinkWithCleanup(
 
     if (config.position_encoding == .rope) {
         if (config.isQwen3Vl() or (config.isQwen35() and decode_context != null and decode_context.?.mrope_positions != null)) {
-            if (!config.hasQwen3VlArchitectureContract() and !config.hasQwen35VisionArchitectureContract()) return error.InvalidQwen3VlArchitectureContract;
+            if (!config.hasQwen3VlArchitectureContract() and !config.hasQwen35VisionArchitectureContract()) {
+                std.log.err("Qwen3-VL architecture contract: {s}", .{config.qwen3VlArchitectureContractGap() orelse "Qwen 3.5 vision"});
+                return error.InvalidQwen3VlArchitectureContract;
+            }
             if (is_mixed and !config.isQwen35()) return error.Qwen3VlMixedBatchMropeUnsupported;
             const dc = decode_context orelse return error.Qwen3VlMropePositionsRequired;
             const token_count = std.math.mul(usize, batch, attention.query_sequence_len) catch

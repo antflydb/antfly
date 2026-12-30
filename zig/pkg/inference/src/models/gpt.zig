@@ -400,23 +400,32 @@ pub const Config = struct {
     /// Structural readiness only. Runtime compatibility remains separately
     /// gated until tensor mapping and strict Metal execution are qualified.
     pub fn hasQwen3VlArchitectureContract(self: Config) bool {
-        if (!self.isQwen3Vl() or !self.isMultimodal() or self.usesMoe()) return false;
-        if (self.video_token_index < 0 or self.boi_token_index < 0 or self.eoi_token_index < 0) return false;
-        if (self.vision_patch_size == 0 or self.vision_temporal_patch_size == 0 or self.vision_spatial_merge_size == 0) return false;
-        if (self.vision_hidden_size == 0 or self.vision_out_hidden_size != self.hidden_size) return false;
-        if (self.vision_num_hidden_layers == 0 or self.vision_num_attention_heads == 0 or self.vision_intermediate_size == 0) return false;
-        if (self.vision_num_position_embeddings == 0 or self.vision_deepstack_visual_indexes_len == 0) return false;
-        if (self.vision_deepstack_visual_indexes_truncated or !self.mrope_interleaved) return false;
-        if (self.mrope_section[0] == 0 or self.mrope_section[1] == 0 or self.mrope_section[2] == 0) return false;
+        return self.qwen3VlArchitectureContractGap() == null;
+    }
+
+    /// The first part of the Qwen3-VL contract this configuration misses, or
+    /// null when it meets it.
+    pub fn qwen3VlArchitectureContractGap(self: Config) ?[]const u8 {
+        if (!self.isQwen3Vl()) return "family";
+        if (!self.isMultimodal()) return "multimodal";
+        if (self.usesMoe()) return "moe";
+        if (self.video_token_index < 0 or self.boi_token_index < 0 or self.eoi_token_index < 0) return "media token ids";
+        if (self.vision_patch_size == 0 or self.vision_temporal_patch_size == 0 or self.vision_spatial_merge_size == 0) return "vision patch geometry";
+        if (self.vision_hidden_size == 0 or self.vision_out_hidden_size != self.hidden_size) return "vision widths";
+        if (self.vision_num_hidden_layers == 0 or self.vision_num_attention_heads == 0 or self.vision_intermediate_size == 0) return "vision layers";
+        if (self.vision_num_position_embeddings == 0) return "vision position embeddings";
+        if (self.vision_deepstack_visual_indexes_len == 0 or self.vision_deepstack_visual_indexes_truncated) return "deepstack indexes";
+        if (!self.mrope_interleaved) return "interleaved M-RoPE";
+        if (self.mrope_section[0] == 0 or self.mrope_section[1] == 0 or self.mrope_section[2] == 0) return "M-RoPE sections";
         // M-RoPE sections count rotary pairs; together they cover head_dim / 2.
-        if (self.headDim() != 2 * (self.mrope_section[0] + self.mrope_section[1] + self.mrope_section[2])) return false;
+        if (self.headDim() != 2 * (self.mrope_section[0] + self.mrope_section[1] + self.mrope_section[2])) return "M-RoPE sections against head_dim";
         var previous: ?u32 = null;
         for (self.visionDeepstackVisualIndexes()) |index| {
-            if (index >= self.vision_num_hidden_layers) return false;
-            if (previous) |value| if (index <= value) return false;
+            if (index >= self.vision_num_hidden_layers) return "deepstack index past the tower";
+            if (previous) |value| if (index <= value) return "deepstack index order";
             previous = index;
         }
-        return true;
+        return null;
     }
 
     /// Qwen3.5 shares Qwen3-VL's vision tower, without DeepStack taps,
