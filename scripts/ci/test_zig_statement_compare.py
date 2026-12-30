@@ -342,6 +342,62 @@ class ComparisonTests(unittest.TestCase):
             ):
                 self.assertIn(flag, command)
 
+    def test_main_can_build_in_its_own_slot_before_the_candidate_is_ready(self):
+        args = ("--native-main", "--size", "release")
+        out = str(self.root / "stage")
+        staged = self.invoke(
+            "stage", *args, "--build-main-only", disabled=None, expected=0
+        )
+        self.assertEqual(self.builds, ["main"])
+        self.assertTrue(staged["main_staged"])
+        for field in ("complete", "build_verified", "qualification", "runs"):
+            self.assertFalse(staged[field])
+        self.assertFalse(self.launches)
+        self.heads[compare.ROOT] = "qualified_candidate"
+        with self.assertRaises(SystemExit):
+            self.invoke("incomplete", *args, "--reuse", out, disabled=None)
+        self.report = release_report
+        with patch.dict(compare.SIZES, release=(120000, 16, 100)):
+            pair = self.invoke(
+                "paired", *args, "--reuse-main", out, disabled=None, expected=0
+            )
+        self.assertEqual(self.builds, ["main", "fresh"])
+        self.assertEqual(pair["binaries"]["main"], staged["binaries"]["main"])
+        self.assertEqual(pair["binaries"]["fresh"]["commit"], "qualified_candidate")
+        self.assertEqual(
+            [run["arm"] for run in pair["runs"]], ["main", "fresh", "fresh", "main"]
+        )
+        self.assertTrue(pair["build_verified"])
+        self.assertTrue(pair["complete"])
+
+    def test_main_staging_checks_source_host_flags_and_binary_before_candidate(self):
+        args = ("--native-main", "--optimized")
+        out = self.root / "stage"
+        stage = self.invoke(
+            "stage", *args, "--build-main-only", disabled=None, expected=0
+        )
+        artifact = stage["binaries"]["main"]
+        for obj, key, replacement in (
+            (stage, "host_id", "another"),
+            (stage, "main_staged", False),
+            (stage, "base_commit", "another"),
+            (artifact, "commit", "another"),
+            (artifact, "build", ["zig", "build"]),
+            (artifact, "sha256", "different"),
+        ):
+            with self.subTest(key=key), patch.dict(obj, {key: replacement}):
+                (out / "manifest.json").write_text(json.dumps(stage))
+                with self.assertRaises(SystemExit):
+                    self.invoke(key, *args, "--reuse-main", str(out), disabled=None)
+        (out / "manifest.json").write_text(json.dumps(stage))
+        (out / "main" / "antfly").write_bytes(b"changed")
+        with self.assertRaises(SystemExit):
+            self.invoke("tampered", *args, "--reuse-main", str(out), disabled=None)
+        with self.assertRaises(SystemExit):
+            self.invoke("historic", "--build-main-only")
+        self.assertEqual(self.builds, ["main"])
+        self.assertFalse(self.launches)
+
     def test_native_reuse_rejects_a_server_built_with_local_inference(self):
         self.report = release_report
         args = ("--native-main", "--size", "release")

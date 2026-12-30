@@ -282,6 +282,13 @@ coverage, revision progress, correct buckets and complete admission
 clocks. A control above a latency target still measures the baseline.
 The engineering targets apply to the candidate. Never pool the repeats.
 
+On a shared build host, use `--build-main-only` with the same command
+to reserve one build slot for the control. Its output has no timings.
+From the qualified candidate, choose a new output path and pass
+`--reuse-main CONTROL_DIRECTORY`. This checks the control's source,
+host, toolchain, flags and binary digest, builds the candidate and
+runs all four trials. Any change to `origin/main` requires a new control.
+
 For paced trials both arms use the same client and monotonic origin.
 Each reader waits on its own selector. The final write closes a shared
 socket to wake all four readers. Assign each request to its actual start

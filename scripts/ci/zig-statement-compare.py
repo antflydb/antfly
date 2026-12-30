@@ -147,6 +147,21 @@ def sources_unchanged(sources):
     return True
 
 
+def same_build_context(prior, manifest):
+    return bool(manifest["host_id"]) and all(
+        prior.get(key) == manifest[key]
+        for key in (
+            "host_id",
+            "host",
+            "cpu",
+            "zig",
+            "optimize",
+            *BASELINE_FIELDS,
+            "release_line",
+        )
+    )
+
+
 def exact_build(prior, manifest, sources):
     """Check build provenance independently of any previous timing verdict.
 
@@ -155,20 +170,8 @@ def exact_build(prior, manifest, sources):
     """
     return (
         prior.get("build_verified") is True
-        and bool(manifest["host_id"])
-        and all(
-            prior.get(key) == manifest[key]
-            for key in (
-                "host_id",
-                "host",
-                "cpu",
-                "zig",
-                "optimize",
-                *BASELINE_FIELDS,
-                "release_line",
-                "candidate",
-            )
-        )
+        and same_build_context(prior, manifest)
+        and prior.get("candidate") == manifest["candidate"]
         and prior.get("built_candidate", prior["candidate"]) == manifest["candidate"]
         and isinstance(prior.get("binaries"), dict)
         and set(prior["binaries"]) == set(sources)
@@ -823,8 +826,19 @@ def main():
         default="origin/main",
         help="origin/main (default), origin/v0.3.x, or a commit ID for diagnostics",
     )
-    parser.add_argument(
+    builds = parser.add_mutually_exclusive_group()
+    builds.add_argument(
         "--reuse", type=Path, help="reuse verified binaries, always rerun measurements"
+    )
+    builds.add_argument(
+        "--build-main-only",
+        action="store_true",
+        help="stage the native main executable without building or measuring a candidate",
+    )
+    builds.add_argument(
+        "--reuse-main",
+        type=Path,
+        help="reuse only verified native main, build the candidate and rerun both arms",
     )
     parser.add_argument(
         "--data-control-tick-ms",
@@ -857,6 +871,8 @@ def main():
     args = parser.parse_args()
     if args.native_main and (args.base_ref != "origin/main" or args.release_line):
         parser.error("--native-main requires origin/main and excludes --release-line")
+    if (args.build_main_only or args.reuse_main) and not args.native_main:
+        parser.error("Independent main staging requires --native-main")
     historic = args.base_ref not in BASE_ARMS
     if historic and (
         args.size == "release" or not re.fullmatch("[0-9a-f]{8,40}", args.base_ref)
@@ -897,7 +913,8 @@ def main():
     sources[base_arm] = (baseline, base)
     if args.disabled_root:
         sources["off"] = (args.disabled_root.resolve(), DISABLED_COMMIT)
-    sources["fresh"] = (ROOT, candidate)
+    if not args.build_main_only:
+        sources["fresh"] = (ROOT, candidate)
     arms = tuple(sources)
     roots, revisions = zip(*sources.values())
     if len(set(roots)) != len(arms) or len(set(revisions)) != len(arms):
@@ -1007,6 +1024,25 @@ def main():
         save()
         return False
 
+    # A shared host can release its build slot between two long builds.
+    # Only the control can survive candidate changes. A staged control alone
+    # is never a verified comparison, and contributes no measurement data.
+    control = None
+    if args.reuse_main:
+        staged = read_evidence(args.reuse_main / "manifest.json")
+        if (
+            not staged
+            or not same_build_context(staged, manifest)
+            or not (
+                staged.get("main_staged") is True
+                or staged.get("build_verified") is True
+            )
+            or not isinstance(staged.get("binaries"), dict)
+            or not isinstance(staged["binaries"].get("main"), dict)
+        ):
+            parser.error("Main requires a verified native control on this host")
+        control = staged["binaries"]["main"]
+
     prior = None
     if args.reuse:
         prior = json.loads((args.reuse / "manifest.json").read_text())
@@ -1063,17 +1099,19 @@ def main():
         binary = dest / "antfly"
         # A prior three-arm run can supply the identical candidate and
         # main binaries while the additional release control builds fresh.
-        reuse = prior is not None and arm in prior["binaries"]
+        cached = control if arm == "main" else None
+        if prior is not None:
+            cached = prior["binaries"].get(arm)
         if (
-            reuse
+            cached is not None
             and arm == "v03"
             and prior.get("release_line") != manifest["release_line"]
         ):
             parser.error("Release-line revision changed")
-        if reuse:
+        if cached is not None:
             if arm == "fresh":
                 commit = manifest["built_candidate"]
-            copy_binary(args.reuse / arm / "antfly", binary)
+            copy_binary((args.reuse or args.reuse_main) / arm / "antfly", binary)
         else:
             print(arm, commit, *cmd, flush=True)
             if not build_arm(source, dest, cmd, env):
@@ -1084,7 +1122,7 @@ def main():
         artifact = dict(
             commit=commit, sha256=digest, build=cmd, isolated_workspace=True
         )
-        if reuse and prior["binaries"][arm] != artifact:
+        if cached is not None and cached != artifact:
             parser.error(f"{arm} source, digest or build options changed")
         manifest["binaries"][arm] = artifact
         save()
@@ -1102,6 +1140,10 @@ def main():
         manifest["complete"] = False
         save()
         return 1
+    if args.build_main_only:
+        manifest.update(main_staged=not failed, qualification=False)
+        save()
+        return int(failed)
     manifest["build_verified"] = not failed and (
         prior is None or exact_build(prior, manifest, sources)
     )
