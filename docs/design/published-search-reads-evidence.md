@@ -7,6 +7,183 @@ records an observation on that build. A superseded command may use old flags
 such as `-Dstatement-timeline=migrate`. For current qualification use the
 [reproduction instructions](published-search-reads.md#reproducible-check).
 
+## Follow-up recovery on main
+
+The control for [#2312](https://github.com/antflydb/antfly/pull/2312)
+reused an operation ID and changed only the sealed plan. On 530f6bbd07
+with the regression added, the stale worker entered native retirement
+once (expected zero). With cbb802bdf1 the call count was zero for both
+a preparing successor at expiry and a prepared successor. Neither record
+changed. Reopening an existing job required no new admission. An absent
+job could not be recreated by a resume.
+
+Use the bounded wrapper from `zig/` with `-Dstrip=true -j1`,
+`-Dstatement-terminal-trace=true` and `-Dstatement-test-faults=true`.
+Each row reports executions in that step. Some checks are shared.
+
+| Revision | Build step | Passed |
+| --- | --- | ---: |
+| cbb802bdf1 | `antfly-sql-transaction-lifecycle-test` | 30 |
+| cbb802bdf1 | `antfly-api-execution-budget-test` | 36 |
+| cbb802bdf1 | `antfly-metadata-graph-logical-test` | 22 |
+| cbb802bdf1 | `antfly-api-sql-prepared-transaction-test` | 4 |
+| cbb802bdf1 | `antfly-fk-validation-transactions-test` | 21 |
+| cbb802bdf1 | `antfly-data-runtime-test` with the five filters below | 12 |
+| cbb802bdf1 | `antfly-api-ranked-cohort-test` | 169 |
+| cbb802bdf1 | `antfly-statement-apply-test` | 16 |
+| da6b5eca0e | `statement-admission-test` for both vector ingress tests and four sparse projection tests | 6 |
+| da6b5eca0e | `antfly-api-transactions-test` | 235 |
+| da6b5eca0e | `antfly-metadata-sql-prepared-test` | 22 |
+
+The runtime filters select `QuePaxa routed rows survive a linked owner restart`,
+`QuePaxa mounted baseline checks exact prefix`, `QuePaxa shard work transfers between voters after a durable statement drain`,
+`QuePaxa two mounted groups` and `data runtime commit requirements`.
+The predicate-only vote originally declared the ordinary producer twice,
+so decoding failed before negotiation. The corrected fixture tests the
+rejection and then sends the valid envelope. It does not relax validation.
+
+On da6b5eca0e the standalone, hot standby, Raft and QuePaxa adapters
+passed the same increment replay checks after graph activation, lost
+responses and concurrent requests. The schema test exercises standalone,
+Raft and both explicit and issued QuePaxa request keys. The cold QuePaxa
+test also replayed its issued key through a nonvoter. Both distributed
+backends accepted the original cross-table guard and returned 409 for a
+stale version after reparenting. This resolves the PREPARE and window
+failures recorded on earlier builds.
+
+Two controllers then raced on one sealed job. The lifecycle suite on
+7a4d6eb400 failed with `CatalogGenerationChanged` when the second worker
+lost the first decision compare-and-set. On 0ab95136c0 all 30 lifecycle,
+235 transaction and 22 registry checks passed. A later worker accepted
+the winner's version and skipped acknowledged rows. An unchanged revision
+remained a conflict, and a successor under the same ID received no work.
+
+The standby reproduction blocked a completed request behind a later
+unacknowledged batch after restart. Inspection was closing the temporary
+owner and joining its delivery worker. On c92481201c ten store checks and
+two owner-lifetime checks passed. The public restart and promotion cases
+confirmed that a pending outbox can stay live until catch-up. On 4d7bcc4fce
+all 30 lifecycle and 235 transaction checks passed with the partial
+retirement barrier and the negative lost-handoff case.
+
+#### Placement and delivery races
+
+The six-node stale-fence test rejected both invalid acquisitions. On
+c92481201c all six replicas reported the expected index identity, but
+the initiating Raft node kept one stale group. Its local reconciler
+expected an acknowledgement for a remote group. The two-placement
+worker test failed on 8e3f57ea06. On c7f210bfc4 the worker test passed
+and both distributed adapters completed the public stale-fence test.
+The Raft reparent operation also returned a committed outcome.
+
+On d68d0d5116 a concurrent activation winner still left the caller with
+`ConnectionResetByPeer`. A sealed SQL handoff returned
+`SqlPreparedTransactionNotFound`. Rebinding a completed status transition
+incorrectly retained the prior handoff. The direct dispatcher fixture
+initially missed the slot reserved by normal queue admission. With the
+slot reserved on dfa793fa56, both worker regressions failed assertions.
+The first exposed a remote result during a failed catalog check. The
+second marked a displaced local replica fresh when its replacement
+acknowledged. Both passed on e29dffa401. Use
+`history-resolution-routed-test` with
+`"-Dstorage-owner-source-test-filter=compiled structural reconciliation publishes"`.
+
+On e29dffa401 the two worker checks, 30 lifecycle checks and 11
+`antfly-api-sql-implicit-abort-test` checks passed. The
+`antfly-api-derived-coverage-test` step passed both executables
+(132 and 108 checks). The SQL path reopens the sealed decision after a
+concurrent handoff under the original deadline. Delivery accepts a peer's
+durable acknowledgement only for a strictly newer revision of the same
+decision with every missing participant accounted for. The 235 transaction
+and 22 registry checks also passed on that revision.
+
+On 99851fef2a the 30 lifecycle and 235 transaction checks passed again.
+For an anonymous commit, the driver can return the resolved preimage it
+actually read after its peer wins the final handoff. The check requires
+both participants and the entire requested visibility barrier, preserves
+the repair bit, and rejects a missing initial lookup. The same tests
+cover ambiguous Raft acknowledgements, cancellation and owner changes.
+
+Three additional regressions on 9c270bfb4b failed in the status cache.
+A failed create blocked a coalesced drop, a fresh observation from a
+remote owner stayed stale after local completion, and a negative reply
+inherited the previous owner's serving state. These tests exercise the
+cache independently of a running consensus group.
+
+On e9853e0cdd both derived-coverage executables passed (134 and 108
+checks). Incremental and whole-table refresh preserve a fresh remote
+observation without counting that group as a local acknowledgement.
+The same placement test delivers an old observation for an incoming
+group before and after a positive reply. Completing another index cannot
+make that row fresh. A current owner sample restores it.
+
+#### Public recovery checks
+
+Use `-Dserver-link-map=true` with the stripped debug server, terminal
+events and fault injection enabled. Confirm the source revision in each
+test log, read the individual JUnit cases, and count setup errors and
+skips separately from assertion failures. All instances use loopback
+and synthetic documents.
+
+On e9853e0cdd both dispatcher tests passed again. The restart test
+returned the earlier standby receipt while a later write still awaited
+its own acknowledgement. Both six-node activation runs rejected the
+stale requests and completed the valid handoff. The Raft cycle check
+then permitted an atomic reparent and returned `committed`.
+
+The 32 JUnit reports for this server contain 72 public cases. Of those,
+69 passed, including every failure from da6b5eca0e, the six minimum
+revision cases, rolling restart on both engines and promotion with an
+unacknowledged tail. Three cases required a new run.
+
+| Case | Initial observation | Required check |
+| --- | --- | --- |
+| Standalone graph activation | Fixture refused setup with 14.52 GiB free, below its 16.25 GiB minimum. | Run the complete 20-case matrix again with the same storage guard. |
+| Two-shard QuePaxa graph publication | The fixture timed out assigning the second voter. Stopping a process can move an earlier shard. | Interrupt the claimant's probe to the incumbent for this one group and verify the complete assignment twice. |
+| QuePaxa lost reply across replica sets | Reparent returned HTTP 500. The final preparation phase reported `HttpConnectionClosing`. | Lose a successful vote observation at the gateway. Confirm an identical reply from a different voter without resubmitting the mutation. |
+
+#### Lost vote observation
+
+With adequate free space the four conformance workloads on all four
+adapters and the four schema cases passed on e9853e0cdd (20/20). No
+storage limit changed. Both QuePaxa handoffs passed on the same binary
+after limiting the fault to the intended probe. This isolates a placement
+problem in the fixture.
+
+For a separate control, pair that server with the proxy in 15e2608438.
+Run `test_hosted_dag_transactions_across_replica_sets` with parameter
+`lost_reply-dag_source_commit_reply-quepaxa`. After the original authority
+loss and cycle rejection, the gateway drops the first successful vote
+read for the reparent. The server returned HTTP 500 without observing a
+second voter. The component test on 15e2608438 reproduced
+`HttpConnectionClosing` (235 other transaction checks passed). Require
+the original mutation to be submitted once and the observer to recover
+the same sealed response from a different voter. Malformed replies must
+still fail. Losing every eligible voter must leave the result unavailable.
+
+On fb8fee26a3 the transaction components passed 59 and 177 tests.
+The original lost vote now succeeds. Explicit controls exercise a closed
+connection, an aborted connection, a broken pipe, an incomplete response
+and an unexpected end of stream. All 30 SQL lifecycle checks also passed.
+Neither step reported skips or leaks.
+
+The same three public controls passed on the fb8fee26a3 debug server.
+This includes two-shard publication and three-shard authority loss. In
+the lost-reply case the expected cycle rejection still arrived, then one
+reparent request succeeded despite the closed vote stream. Two distinct
+voters returned byte-identical receipts containing an external vote.
+A separate run of the single injected disconnect also passed.
+
+Five additional cases passed on fb8fee26a3. Raft reported a preexisting
+cycle at activation. Each distributed backend replayed the outstanding
+index backlog on a rolling restart and repaired a cold voter after a
+proposal larger than the generic HTTP response limit.
+
+Upstream merged #2309 on afc7a2406a. The recovery diff has the same
+stable patch ID before and after merging that commit. The test root on
+c05aa09e80 also imports the availability checks directly, so their
+discovery does not depend on instantiating a particular transport.
+
 ## Main runs 2127m93 onward
 
 Use the bounded wrapper in the Zig directory. Each build uses

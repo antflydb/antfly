@@ -136,6 +136,14 @@ replied, one read can check for a competing acknowledgement. A missing
 job, an unchanged revision or a different owner cannot prove progress.
 The original deadline and the per-pass work limit still apply.
 
+A participant vote is an observation. If a connection closes before the
+vote arrives, the observer may ask another voter on the captured route
+under the original deadline. Validate the reply against the sealed
+request. Stop on cancellation, invalid replies and TLS errors. Exhausting
+the voters leaves the vote unknown. For a mutation, the same disconnect
+can follow a successful write. Only proof of non-delivery or a confirmed
+abort permits a new attempt.
+
 A lost handoff requires proof of retirement. For a SQL session, observe
 the receipt again under the original seal and deadline. Use the outcome
 and the acknowledgement from that same observation. A competing
@@ -300,6 +308,23 @@ traffic. A split can drain a metadata-owned transaction without a native
 ordinal only after the exact participant roster has acknowledged the
 durable terminal decision. A historical reset must still reject state
 that would orphan a retained decision.
+
+### Index activation and owner handoff
+
+Validate the catalog incarnation, schema, index definition and the
+entire table topology before publishing a reconciliation result, including
+a terminal failure. A node working on its own replicas waits only for
+those replicas. A dispatcher waits for the groups it dispatched. A
+placement change on the same node still requires a new replica check.
+
+An acknowledgement establishes the target identity for its group. It
+can also carry evidence of a serving generation. A cached row with the
+same index name and generation cannot supply missing serving evidence
+from a replacement owner. An exact live observation from outside the
+local group set can update its own status, but cannot complete the local
+handoff. Reject old observations on either side of a placement change.
+A failed target stays visible across retries of that target. A change in
+desired identity, including a drop, starts with its own outcome.
 
 ## Replication conformance
 

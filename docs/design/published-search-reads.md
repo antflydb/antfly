@@ -50,13 +50,22 @@ workloads and report outliers separately from correctness failures.
 
 ## Current evidence
 
-[Mutation admission and handoff](published-search-reads-evidence.md#main-runs-2127m93-onward)
-at 68b302ec84 passed durable schema replay on three backends, all four
-lost-reply cases, all four competing-key cases and four split recoveries.
-Both distributed engines rejected a cross-table guard during PREPARE.
-The returned-owner test had no authoritative catalog revision. Requalify
-both fixes, a retry through the issuing window, and admission before and
-after mounting a primary on the same candidate.
+[Recovery ownership](published-search-reads-evidence.md#follow-up-recovery-on-main)
+uses the sealed admission instead of an operation ID alone. A regression
+that entered native retirement on a replacement now stops before the
+first cleanup call. The acceptance check also requires the current owner
+to resume successfully. The [lost vote control](published-search-reads-evidence.md#lost-vote-observation)
+reproduced HTTP 500 after a dropped response. The corrected gateway
+recovered the identical vote from a surviving voter in both trials on
+fb8fee26a3. Each trial required only one client submission.
+
+The public suite passed the common receipt cases, the four schema cases
+and both predicate-only guards. The cold-quorum search check uses the
+same verified `at_least` floor before and after quorum loss. Ordinary
+published reads may serve an already certified prefix. On c7f210bfc4
+both distributed engines passed activation with disjoint source voters
+and stale-fence rejection. See the [race controls](published-search-reads-evidence.md#placement-and-delivery-races)
+for the failed and corrected placement checks.
 
 [The preceding regression cases](published-search-reads-evidence.md#main-runs-2127m85-and-2127m86)
 require independently versioned vector receipts, one retry owner per
@@ -191,6 +200,15 @@ the pinned insert, move and delete regression.
 
 ## Owner responsibilities
 
+An index activation binds the expected incarnation and configuration
+to the groups the worker can publish. A local worker checks its replica
+assignments. A dispatcher covers all routed groups. An explicit resident
+command covers its named group. All three validate the whole table's
+topology and the current owner before exposing an observation or a
+terminal failure. Replacing a replica invalidates its acknowledgement
+even when the range and group ID stay constant. Completing the new
+handoff cannot mark a displaced replica's cached observation fresh.
+
 | Owner | Required behavior |
 | --- | --- |
 | Lite | Pin a native read transaction and protect its file generation until the final reader releases. |
@@ -225,6 +243,51 @@ scripts/ci/zig-statement-ladder.sh recovery
 scripts/ci/zig-statement-ladder.sh topology
 scripts/ci/zig-statement-ladder.sh release
 ```
+
+### Native timing on main
+
+For revisions containing #2166, run the `fresh` fixture on each native
+binary. The historical `upstream` arm assumes a server without native
+visibility and does not verify the same proofs. A single native run
+measures absolute latency. It cannot establish a speedup over main.
+
+Run from the repository root in a clean shell without inherited test
+settings. Use a new output directory for each run and keep the machine
+free of other builds and database workloads for the whole measurement.
+
+```sh
+(
+  set -eu
+  cd zig
+  ulimit -Sn 2048
+  python3 tools/run_bounded_zig_build.py -- build antfly --release=fast \
+    -Dstatement-terminal-trace=false -Dstrip=true -j1
+  out="$PWD/.zig-cache/hourly-$(date -u +%Y%m%dT%H%M%SZ)"
+  mkdir "$out"
+  git rev-parse HEAD > "$out/revision"
+  export ANTFLY_BIN="$PWD/zig-out/bin/antfly"
+  shasum -a 256 "$ANTFLY_BIN" > "$out/binary.sha256"
+  export ANTFLY_E2E_STATEFUL_RAFT=1 ANTFLY_E2E_DISABLE_PROCESS_REUSE=1
+  export ANTFLY_E2E_DATA_CONTROL_TICK_MS=5 ANTFLY_READER_PERIOD_MS=100
+  export ANTFLY_HOURLY_TIMELINE_TABLE=hourly_activation
+  export ANTFLY_COMPARISON_ARM=fresh ANTFLY_COMPARISON_SIZE=release
+  export ANTFLY_COMPARISON_WORKLOAD=concurrent ANTFLY_COMPARISON_LAYOUT=skewed
+  export ANTFLY_COMPARISON_REPORT="$out/comparison.json"
+  export ANTFLY_COMPARISON_PROGRESS="$out/progress.json"
+  uv run --project e2e/antfly python ../scripts/ci/run_e2e_case.py --timeout 3600 \
+    python -m pytest -p no:cacheprovider -qs --tb=short \
+    e2e/antfly/test_hourly_comparison.py::test_hourly_comparison
+)
+```
+
+Check `workload_verified`, per-route progress, the four reader streams
+and the one-second host samples before quoting `p99_observations`. Keep
+the observed request percentiles separate from the scheduled workload
+when the reader streams miss slots. Repeat with `balanced` as a control.
+For an isolated measurement use `large`, `serial` and a zero reader period.
+This runs the same row count with one reader at a time, then 100 writes.
+
+### Historical comparisons
 
 Use `scripts/ci/zig-statement-compare.py` with a clean upstream checkout,
 a new results directory, `--disabled-root PATH` and `--size release`.
