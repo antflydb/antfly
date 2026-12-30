@@ -4286,7 +4286,10 @@ fn deliverExternalPhase(
             complete |= bit;
             if (slot.repair) repair |= bit;
         } else if (slot.err) |err| {
+            // These errors permit observing an existing ACK, never blind
+            // resubmission of an ambiguous command.
             if (isTransportUnavailable(err) or retryStatementDelivery(err) or
+                err == error.RaftBatchWriteOutcomeUnknown or err == error.RaftBatchWriteTransportOutcomeUnknown or
                 (operation == .visibility and err == error.EnrichmentWaitTimeout))
             {
                 lost |= bit;
@@ -4302,7 +4305,8 @@ fn deliverExternalPhase(
     const delivery_error = failure orelse return next;
     if (definite) |cause| return cause;
     if (lost == 0) return delivery_error;
-    if (options.external_deadline_ns) |deadline| try ensureDecisionRecoveryDeadline(deadline);
+    try authority.statement_cancellation.check();
+    try allowStatementRediscovery(options);
     // If every reply was lost we had no CAS on which to see a competitor.
     // A missing operation or an unrelated advance proves no delivery.
     const winner = if (complete != 0) next else (try authority.newerDecision(a, owner, record)) orelse return delivery_error;
@@ -4313,7 +4317,30 @@ fn deliverExternalPhase(
         else => unreachable,
     };
     if (acknowledged & lost != lost) return delivery_error;
+    try authority.statement_cancellation.check();
+    try allowStatementRediscovery(options);
     return winner;
+}
+
+/// Anonymous auto-commits have no terminal request receipt to reopen. A
+/// previously observed, fully resolved decision proves the write and its
+/// requested index barrier, but never proves physical retirement. Identified
+/// requests still require their durable handoff or the exact request receipt.
+pub fn statelessCommitOutcome(record: ExternalRecord) ?CommitOutcome {
+    if (!record.identity.stateless()) return null;
+    const decision = record.decision orelse return null;
+    if (decision.status != .committed) return null;
+    if (record.phase != .retired and (record.phase != .resolved or record.identity.graph_request != null)) return null;
+    const repair = switch (record.commitProgress()) {
+        .resolving, .indexing => return null,
+        .ready => false,
+        .repair_required => true,
+    };
+    return .{ .committed = .{
+        .participant_count = record.participants.len,
+        .visibility_pending = repair,
+        .visibility_repair_required = repair,
+    } };
 }
 
 /// Bind every recovery pass to the admission selected by the caller. The
@@ -4422,9 +4449,14 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
                     // Include the coordinator only after every primary ACK.
                     try releaseParticipantReceipts(a, worker, authority, options, record, coordinator, owner, ids);
                 }
-                // Handoff deletes the operation. Only its accepting writer
-                // can reconstruct the retired postimage from this command.
-                return authority.advance(authority.ptr, a, record, .handoff);
+                // Only the winning CAS can reconstruct a retired postimage.
+                // If another worker removed the operation after all releases,
+                // the exact resolved preimage can still prove an anonymous
+                // commit. An absent initial lookup carries no such proof.
+                return authority.advance(authority.ptr, a, record, .handoff) catch |err| {
+                    if (err == error.SqlPreparedTransactionNotFound and statelessCommitOutcome(record) != null) return record;
+                    return err;
+                };
             },
         }
     }
@@ -15519,6 +15551,7 @@ test "distributed txn external coordinator freezes authority and resumes every l
         catalog_attempts: usize = 0,
         fail_advance: ?ExternalAction = null,
         fail_activation: bool = false,
+        activation_failure: anyerror = error.ConnectionResetByPeer,
         vote_failures: [2]?anyerror = .{ null, null },
         unsupported_ack: bool = false,
         unsupported_single_ack: bool = false,
@@ -15700,7 +15733,7 @@ test "distributed txn external coordinator freezes authority and resumes every l
                 self.activated |= @as(u64, 1) << @intCast(group - 1);
                 if (group == 2 and self.fail_activation) {
                     self.fail_activation = false;
-                    return error.ConnectionResetByPeer;
+                    return self.activation_failure;
                 }
             } else {
                 try std.testing.expectEqual(@as(usize, 1), request.req.writes.len);
@@ -15975,6 +16008,46 @@ test "distributed txn external coordinator freezes authority and resumes every l
         try std.testing.expectEqualDeep(before, successor.record);
         try std.testing.expectEqual(0, successor.activated | successor.resolved);
     }
+    // Unkeyed writes do not create a stable request receipt. A competing
+    // handoff cannot turn a known full-index outcome back into pending.
+    {
+        var graph_parts = manifest;
+        graph_parts[0].dag = .{ .role = .source_and_authority, .domains = &.{@splat(7)} };
+        var graph = session_identity;
+        graph.kind = .graph_commit;
+        graph.session = null;
+        graph.operation_id = graph.txn_id;
+        graph.manifest_digest = try external_registry.manifestDigest(a, &graph_parts, graph.metadata_incarnation);
+        const graph_owner = try graph.owner(a);
+        for ([_]u64{ 0, 2 }) |repair| {
+            var delivered: Harness = .{ .record = .{
+                .identity = graph,
+                .participants = &graph_parts,
+                .phase = .resolved,
+                .was_prepared = true,
+                .votes = 3,
+                .activations = 3,
+                .resolutions = 3,
+                .decision = .{ .status = .committed, .version = 20, .sync_level = .full_index },
+            } };
+            try delivered.record.validateOwned(a, graph_owner);
+            try std.testing.expect(statelessCommitOutcome(delivered.record) == null);
+            delivered.record.visibility = 3;
+            delivered.record.visibility_repairs = repair;
+            try delivered.record.validateOwned(a, graph_owner);
+            var authority = delivered.authority();
+            authority.advance = Harness.loseHandoff;
+            delivered.resolved = 3;
+            const confirmed = try recoverExternalTransaction(a, delivered.worker(), authority, graph_owner, 1000, .{});
+            try std.testing.expectEqual(1, delivered.acknowledgements);
+            try std.testing.expectEqual(.resolved, confirmed.phase);
+            try std.testing.expectEqual(.retired, delivered.record.phase);
+            const outcome = statelessCommitOutcome(confirmed).?;
+            try std.testing.expectEqual(repair != 0, outcome.committed.visibility_repair_required);
+            authority.read = Harness.missing;
+            try std.testing.expectError(error.SqlPreparedTransactionNotFound, recoverExternalTransaction(a, delivered.worker(), authority, graph_owner, 1000, .{}));
+        }
+    }
     // Concurrent recovery can overtake the initiating worker through
     // visibility. Join the winning decision without reapplying an acknowledged
     // row or replacing the committed timestamp with our proposal.
@@ -16006,6 +16079,18 @@ test "distributed txn external coordinator freezes authority and resumes every l
             try std.testing.expectEqual(@as(u64, if (at_visibility) 2 else 0), recovered.visibility_repairs);
             try std.testing.expectEqual(manifest.len, race.row_resolution_calls);
             try std.testing.expectEqual(manifest.len, race.visibility_calls);
+        }
+
+        for ([_]anyerror{ error.RaftBatchWriteOutcomeUnknown, error.RaftBatchWriteTransportOutcomeUnknown, error.Canceled, error.ExternalTransactionDecisionChanged }) |failure| {
+            race = .{ .record = prepared, .fail_activation = true, .activation_failure = failure };
+            const outcome = recoverExternalTransaction(a, race.worker(), authority, session_owner, 1000, .{});
+            switch (failure) {
+                error.Canceled, error.ExternalTransactionDecisionChanged => try std.testing.expectError(failure, outcome),
+                else => {
+                    try std.testing.expectEqual(.retired, (try outcome).phase);
+                    try std.testing.expectEqual(manifest.len, race.row_resolution_calls);
+                },
+            }
         }
 
         // With no local ACK there is no registry write. One same-owner

@@ -1728,12 +1728,7 @@ pub fn commitStateless(
         }
         return error.CommitPropagationIncomplete;
     };
-    if (record.phase != .retired or record.decision == null or record.decision.?.status != .committed) return error.CommitDecisionUnknown;
-    return .{ .committed = .{
-        .participant_count = cohort.manifest.len,
-        .visibility_pending = record.visibility_repairs != 0,
-        .visibility_repair_required = record.visibility_repairs != 0,
-    } };
+    return distributed.statelessCommitOutcome(record) orelse error.CommitDecisionUnknown;
 }
 
 /// Empty cohorts still have a durable decision and scope-release barrier.

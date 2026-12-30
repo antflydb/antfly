@@ -129,9 +129,25 @@ The foreground worker and the recovery driver may both advance a decided
 job. If a compare-and-set loses, the caller can resume at a strictly
 newer durable revision of the same admission. It keeps the winning commit
 version, verifies any decision it already saw and sends only the remaining
-participant work. A lost handoff requires proof of retirement. A missing
+participant work. A lost delivery reply can be ignored only when the
+same decision certifies every missing participant in the relevant phase.
+Retain any index repair outcome recorded by the winner. If no participant
+replied, one read can check for a competing acknowledgement. A missing
 job, an unchanged revision or a different owner cannot prove progress.
 The original deadline and the per-pass work limit still apply.
+
+A lost handoff requires proof of retirement. For a SQL session, observe
+the receipt again under the original seal and deadline. Use the outcome
+and the acknowledgement from that same observation. A competing
+handoff must never authorize submitting the command again.
+
+For an anonymous stateless write, the caller may already hold proof of
+the committed rows and requested index coverage when another worker
+removes the operation. After all participant releases, use that exact
+resolved decision, including any repair requirement, for the write
+response. Only a successful handoff can return a retired record. An
+initially missing row proves neither outcome. Identified writes still
+require retirement or the original request receipt.
 
 The storage owner provides a receipt at the applied prefix. For an
 imported history the signed cut already covers the result. For a live
