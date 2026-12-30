@@ -1476,9 +1476,9 @@ names under `src/` and `lib/tile`:
 | | Names |
 |---|---:|
 | plan-2106 2ad8251590 | 904 |
-| After kernelclean's deletions (Q16 flash prefill, generated Q6_K argmax, Memorilla fast prefill, the LightOn prefill DSO) | 879 |
+| plan-2106-images-r2 6d97d72146 (kernel cleanup and image round: Q16 flash prefill, generated Q6_K argmax, Memorilla fast prefill, the LightOn prefill DSO, generated GQA decode and split-K online decode) | 875 |
 | Deleted in this sweep | 332 |
-| Left | 547 |
+| Left | 543 |
 
 The 332 deleted names, by kind:
 
@@ -1501,7 +1501,7 @@ leaves, `antfly_gemma4_e4b_{head,pair,down}_prefetch_l2`,
 `antfly_rms_norm_add_weighted_embedding_i32_q6_k_f32`, the Q4_0 tile16 argmax
 heads) is for the image owner. No image changed.
 
-The 547 left:
+The 543 left:
 
 | Group | Names | Why it stays |
 |---|---:|---|
@@ -1513,7 +1513,7 @@ The 547 left:
 | Audio front end and encoders | 26 | The audio owner |
 | CUDA plan arena, frames and temporary cache | 16 | The plan memory owner |
 | Routed experts | 12 | The MoE block owner |
-| Generated attention decode and score prework | 11 | kernelclean deletes them after measuring |
+| Generated attention score prework and contiguous value schedules | 7 | Shared with the generated attention renderer; kernelclean decides |
 | A4B resident and text-prefill chunks | 7 | Not decided yet: A4B resident against plan default |
 | Whole-model decode replay (`DECODE_GRAPH_REPLAY`, `CAPTURE_FORCE_KV_CAPACITY`, `CAPTURE_MIN_ALLOC_SEQ`, `GEMMA4_ADAPTIVE_REPLAY_CAPACITY`) | 4 | Configure a non-plan route; the non-plan audit decides |
 | Plan opt-ins whose default is still non-plan (`PLAN_ARCHITECTURES`, `PLAN_SAFE_ARCHITECTURES`, `PLANNED_BATCH_CUDA`) | 3 | The non-plan audit |
