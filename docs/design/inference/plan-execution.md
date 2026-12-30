@@ -3238,7 +3238,7 @@ take the 192-row global relative attention tile
 (`page16_m192n64_pipeline_fused_relative`, `global_prefill_min_position`),
 the first suspect (not confirmed; a CLI repro is queued).
 
-Images (vLLM 0.35 served in the same harness, m1 img-vllm; ops from
+Images (vLLM served in the same harness, m1 img-vllm; ops from
 d408ea5c93): vLLM 186 / 296 / 224 / 201 / 406 / 1,058 / 6,649 ms at
 640×480 / 1000×750 / invoice / two images / 1280×960 / 2048×1536 /
 4096×4096, against ops 249 / 385 / 290 / 276 / 507 / 1,060 / 10,060 ms
@@ -3251,7 +3251,11 @@ the routed banks are bandwidth-bound (220 rows hit nearly every expert:
 about 29 GB a prefill, 117 ms at 250 GB/s). Tower plans were forgotten
 after every image; `TowerPlans` now keeps the two shapes used last.
 
-RESULTS-PENDING
+Not done yet: the decode gap to the resident decoder (BF16 about 31 ms a
+token against its 21.3 ms with Q8 attention, and vLLM's 27 ms); the
+35,000-token prefill failure; served image TTFT on the current build; the
+default flip and the deletion of the resident sessions (after the
+attention-match port above); Metal timings (the laptop held swap all day).
 
 ## DiffusionGemma and the Qwen4 NVFP4 checkpoint on ComputeBackend ops
 
