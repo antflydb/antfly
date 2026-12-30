@@ -1580,6 +1580,7 @@ pub fn Replica(comptime voters: usize) type {
                 .config = peer_config,
                 .handoff_application = if (linked_storage) &self.checkpoint else null,
                 .voter_snapshot_dir = generation_dir,
+                .native_policy = self.native_policy,
             };
             self.mount = .{ .peer = &self.peer, .sink = &self.checkpoint, .apply = options.apply, .checkpoint_binding = &self.application_binding, .binding = binding, .max_local_batch = options.max_local_batch, .sql_lock_authorizer = options.sql_lock_authorizer, .replicated_transaction_authorizer = options.replicated_transaction_authorizer, .split_authority = options.split_authority };
             self.follower = .{ .peer = &self.peer, .sink = &self.checkpoint, .idle_ms = 25, .entry_budget = self.mount.max_entries };

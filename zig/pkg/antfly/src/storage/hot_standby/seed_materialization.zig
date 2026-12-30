@@ -30,6 +30,7 @@ const lsm_backend = @import("antfly_local_sources").storage_lsm_backend;
 const validation = @import("validation.zig");
 const topology_records = @import("antfly_local_sources").common_topology_records;
 const seed_topology = @import("seed_topology.zig");
+const seed_artifact = @import("seed_artifact.zig");
 
 pub const topology_format_version = seed_topology.topology_format_version;
 pub const topology_name = seed_topology.topology_name;
@@ -114,6 +115,7 @@ pub const MaterializeResult = struct {
     receipt_json: []u8,
     receipt_sha256: [Sha256.digest_length * 2]u8,
     aggregate_sha256: [Sha256.digest_length * 2]u8,
+    retained: seed_topology.RetainedSeeds,
 
     pub fn deinit(self: *MaterializeResult, alloc: Allocator) void {
         alloc.free(self.receipt_json);
@@ -121,14 +123,26 @@ pub const MaterializeResult = struct {
     }
 };
 
-pub const PublishedEvidence = struct {
-    receipt_json: []u8,
-    receipt_sha256: [Sha256.digest_length * 2]u8,
-    aggregate_sha256: [Sha256.digest_length * 2]u8,
+pub const PublishedEvidence = MaterializeResult;
 
-    pub fn deinit(self: *PublishedEvidence, alloc: Allocator) void {
-        alloc.free(self.receipt_json);
-        self.* = undefined;
+/// A live tree may already exist when activation resumes. Its original target
+/// and source must match the selected seed before it can authorize ACTIVE.
+pub const Installation = struct {
+    generation: []const u8,
+    target_local_node_id: u64,
+    target_replica_id: u64,
+    source: seed_artifact.StagedAuthority,
+
+    fn require(self: Installation, receipt: MaterializedReceipt) !void {
+        if (receipt.format_version != 1 or receipt.file_count != receipt.files.len or
+            !isCanonicalSha256(receipt.aggregate_sha256)) return error.InvalidMaterializedReceipt;
+        if (self.target_local_node_id != receipt.target_local_node_id or
+            self.target_replica_id != receipt.target_replica_id or
+            !std.mem.eql(u8, self.generation, receipt.generation) or
+            !std.mem.eql(u8, self.source.seed_receipt_sha256, receipt.seed_receipt_sha256) or
+            !std.mem.eql(u8, self.source.capture_receipt_sha256, receipt.capture_receipt_sha256) or
+            !std.mem.eql(u8, self.source.manifest_sha256, receipt.raw_manifest_sha256) or
+            !std.mem.eql(u8, self.source.aggregate_sha256, receipt.raw_aggregate_sha256)) return error.MaterializedAuthorityMismatch;
     }
 };
 
@@ -148,7 +162,7 @@ pub fn materialize(alloc: Allocator, request: MaterializeRequest) !MaterializeRe
     }) catch return error.InvalidSeedTopology;
     defer parsed.deinit();
     const metadata_keys = try seed_topology.metadataKeyring();
-    try validateForMaterialization(alloc, io, request.raw_generation_root, request.generation, parsed.value, metadata_keys);
+    const retained = try validateForMaterialization(alloc, io, request.raw_generation_root, request.generation, parsed.value, metadata_keys);
 
     try data_format.ensureCompatible(alloc, io, request.live_installing_root);
     const data_root = try std.fs.path.join(alloc, &.{ request.live_installing_root, "data" });
@@ -174,6 +188,7 @@ pub fn materialize(alloc: Allocator, request: MaterializeRequest) !MaterializeRe
         defer alloc.free(auth_root);
         const seed = try seed_topology.parseAuthArtifact(alloc, request.generation, artifact, artifact_json);
         defer seed.deinit();
+        if (!std.meta.eql(seed.receipt, retained.auth)) return error.AuthSeedArtifactMismatch;
         try seed.install(alloc, lsm_backend.BackendHandle, auth_root);
     }
 
@@ -369,13 +384,14 @@ pub fn materialize(alloc: Allocator, request: MaterializeRequest) !MaterializeRe
         .receipt_json = receipt_json,
         .receipt_sha256 = receipt_sha256,
         .aggregate_sha256 = aggregate_sha256,
+        .retained = retained,
     };
 }
 
 pub fn validatePublishedBeforeRuntime(
     alloc: Allocator,
     live_root: []const u8,
-    expected_generation: []const u8,
+    installation: Installation,
     expected_receipt_sha256: []const u8,
 ) !void {
     var io_impl = std.Io.Threaded.init(alloc, .{});
@@ -388,10 +404,7 @@ pub fn validatePublishedBeforeRuntime(
     var parsed = std.json.parseFromSlice(MaterializedReceipt, alloc, receipt_json, .{ .ignore_unknown_fields = false }) catch
         return error.InvalidMaterializedReceipt;
     defer parsed.deinit();
-    if (parsed.value.format_version != 1 or
-        !std.mem.eql(u8, parsed.value.generation, expected_generation) or
-        parsed.value.file_count != parsed.value.files.len or
-        !isCanonicalSha256(parsed.value.aggregate_sha256)) return error.InvalidMaterializedReceipt;
+    try installation.require(parsed.value);
     try validateMaterializedFiles(alloc, io_impl.io(), live_root, parsed.value);
     // A retry may have recovered a previously published live directory.
     // Reopen its encrypted authority before making the active pointer durable.
@@ -426,7 +439,7 @@ fn parseBoundTopology(
     return topology;
 }
 
-pub fn loadPublishedEvidence(alloc: Allocator, raw_generation_root: []const u8, live_root: []const u8, expected_generation: []const u8) !PublishedEvidence {
+pub fn loadPublishedEvidence(alloc: Allocator, raw_generation_root: []const u8, live_root: []const u8, installation: Installation) !PublishedEvidence {
     var io_impl = std.Io.Threaded.init(alloc, .{});
     defer io_impl.deinit();
     const receipt_path = try std.fs.path.join(alloc, &.{ live_root, materialized_receipt_name });
@@ -436,12 +449,13 @@ pub fn loadPublishedEvidence(alloc: Allocator, raw_generation_root: []const u8, 
     var parsed = std.json.parseFromSlice(MaterializedReceipt, alloc, receipt_json, .{ .ignore_unknown_fields = false }) catch
         return error.InvalidMaterializedReceipt;
     defer parsed.deinit();
-    if (parsed.value.format_version != 1 or !std.mem.eql(u8, parsed.value.generation, expected_generation) or
-        !isCanonicalSha256(parsed.value.aggregate_sha256)) return error.InvalidMaterializedReceipt;
+    try installation.require(parsed.value);
     const topology_json = try readTopologyJson(alloc, io_impl.io(), raw_generation_root);
     defer alloc.free(topology_json);
-    var topology = try parseBoundTopology(alloc, topology_json, parsed.value, try seed_topology.metadataKeyring());
+    const metadata_keys = try seed_topology.metadataKeyring();
+    var topology = try parseBoundTopology(alloc, topology_json, parsed.value, metadata_keys);
     defer topology.deinit();
+    const retained = try seed_topology.openRetainedSeeds(alloc, io_impl.io(), raw_generation_root, installation.generation, topology.value, metadata_keys);
     var receipt_digest: [Sha256.digest_length]u8 = undefined;
     Sha256.hash(receipt_json, &receipt_digest, .{});
     var receipt_sha256: [Sha256.digest_length * 2]u8 = undefined;
@@ -452,8 +466,14 @@ pub fn loadPublishedEvidence(alloc: Allocator, raw_generation_root: []const u8, 
         .receipt_json = receipt_json,
         .receipt_sha256 = receipt_sha256,
         .aggregate_sha256 = aggregate_sha256,
+        .retained = retained,
     };
 }
+
+/// Restart only needs the current live keys. Activation and permission to
+/// discard older recovery sources also require the immutable archives to
+/// decrypt, even if the live wrapping keys have since changed.
+pub const RecoveryUse = enum { restart, verify_archives };
 
 /// Startup validation intentionally does not hash mutable runtime files. It
 /// checks the immutable materialization marker and opens every declared DB with
@@ -462,20 +482,24 @@ pub fn validateRuntimeIdentity(
     alloc: Allocator,
     raw_generation_root: []const u8,
     live_root: []const u8,
-    expected_generation: []const u8,
+    installation: Installation,
     expected_receipt_sha256: []const u8,
-) !void {
-    return validateRuntimeIdentityWithMetadataKeyring(alloc, raw_generation_root, live_root, expected_generation, expected_receipt_sha256, try seed_topology.metadataKeyring());
+    expected_aggregate_sha256: []const u8,
+    use: RecoveryUse,
+) !?seed_topology.RetainedSeeds {
+    return validateRuntimeIdentityWithMetadataKeyring(alloc, raw_generation_root, live_root, installation, expected_receipt_sha256, expected_aggregate_sha256, use, try seed_topology.metadataKeyring());
 }
 
 fn validateRuntimeIdentityWithMetadataKeyring(
     alloc: Allocator,
     raw_generation_root: []const u8,
     live_root: []const u8,
-    expected_generation: []const u8,
+    installation: Installation,
     expected_receipt_sha256: []const u8,
+    expected_aggregate_sha256: []const u8,
+    use: RecoveryUse,
     metadata_keys: ?[]const u8,
-) !void {
+) !?seed_topology.RetainedSeeds {
     var io_impl = std.Io.Threaded.init(alloc, .{});
     defer io_impl.deinit();
     const receipt_path = try std.fs.path.join(alloc, &.{ live_root, materialized_receipt_name });
@@ -486,13 +510,19 @@ fn validateRuntimeIdentityWithMetadataKeyring(
     var receipt = std.json.parseFromSlice(MaterializedReceipt, alloc, receipt_json, .{ .ignore_unknown_fields = false }) catch
         return error.InvalidMaterializedReceipt;
     defer receipt.deinit();
-    if (receipt.value.format_version != 1 or !std.mem.eql(u8, receipt.value.generation, expected_generation))
-        return error.InvalidMaterializedReceipt;
+    try installation.require(receipt.value);
+    const aggregate = aggregateFiles(receipt.value.files);
+    if (!std.mem.eql(u8, &aggregate, expected_aggregate_sha256) or
+        !std.mem.eql(u8, &aggregate, receipt.value.aggregate_sha256)) return error.MaterializedAggregateMismatch;
 
     const topology_json = try readTopologyJson(alloc, io_impl.io(), raw_generation_root);
     defer alloc.free(topology_json);
     var topology = try parseBoundTopology(alloc, topology_json, receipt.value, metadata_keys);
     defer topology.deinit();
+    const retained = switch (use) {
+        .restart => null,
+        .verify_archives => try seed_topology.openRetainedSeeds(alloc, io_impl.io(), raw_generation_root, installation.generation, topology.value, metadata_keys),
+    };
     if (topology.value.auth_enabled) {
         const auth_root = try std.fs.path.join(alloc, &.{ live_root, "metadata/auth" });
         defer alloc.free(auth_root);
@@ -562,6 +592,7 @@ fn validateRuntimeIdentityWithMetadataKeyring(
         defer db.close();
         try verifyOpenedReplicaRowPolicy(alloc, &db, replica.identity_table_id, policy_snapshots);
     }
+    return retained;
 }
 
 /// A metadata seed is not sufficient if the physical owner carries a stale
@@ -741,7 +772,7 @@ pub fn validateTopology(
     expected_generation: []const u8,
     topology: Topology,
 ) !void {
-    return validateForMaterialization(alloc, io, raw_root, expected_generation, topology, try seed_topology.metadataKeyring());
+    _ = try validateForMaterialization(alloc, io, raw_root, expected_generation, topology, try seed_topology.metadataKeyring());
 }
 
 fn validateForMaterialization(
@@ -751,13 +782,13 @@ fn validateForMaterialization(
     expected_generation: []const u8,
     topology: Topology,
     metadata_keys: ?[]const u8,
-) !void {
+) !seed_topology.RetainedSeeds {
     var proof_arena = std.heap.ArenaAllocator.init(alloc);
     defer proof_arena.deinit();
     const proof_alloc = proof_arena.allocator();
     const private = topology.private_provisioning;
     if (private) |projection| _ = try @import("../../data/private_provisioning.zig").validate(proof_alloc, topology.catalog.tables, topology.catalog.ranges, projection);
-    return seed_topology.validateWithMetadataKeyring(alloc, io, raw_root, expected_generation, topology, metadata_keys);
+    return seed_topology.validateRetained(alloc, io, raw_root, expected_generation, topology, metadata_keys);
 }
 
 fn validateMaterializeRequest(request: MaterializeRequest) !void {
@@ -1113,7 +1144,7 @@ test "storage.ha system catalog seed encoding retains immutable active policy pr
     try std.testing.expectError(error.InvalidSeedTopology, validateLogicalCatalog(alloc, 4, decoded.value));
 }
 
-test "standby metadata protection binds the restarted pointer to the installed directory and incarnation" {
+test "storage.hot_standby metadata protection binds the restarted pointer to the installed directory and incarnation" {
     const t = std.testing;
     const a = t.allocator;
     const io = t.io;
@@ -1157,6 +1188,20 @@ test "standby metadata protection binds the restarted pointer to the installed d
         .standalone_metadata = .{ .path = seed_topology.protected_metadata_name, .size_bytes = captured.checkpoint.size_bytes, .sha256 = &digest },
     }, .{});
     try tmp.dir.writeFile(io, .{ .sub_path = topology_name, .data = topology_json });
+    {
+        // The original archive and parse buffers have been released when
+        // activation resumes a generation. Re-enroll from the exact seed.
+        const topology = try std.json.parseFromSliceLeaky(Topology, scratch, topology_json, .{});
+        const retained = try seed_topology.openRetainedSeeds(a, io, raw, generation, topology, ring);
+        try t.expect(retained.auth == null);
+        const dependency = retained.metadata.?.envelope.descriptor();
+        try t.expectEqualStrings("meta", dependency.key_reference);
+        try t.expectEqualStrings("antfly/standby/metadata-seed/v1", dependency.scope);
+        try t.expectEqual(.backup_stream, dependency.role);
+        try t.expectEqualDeep(captured.checkpoint.sha256, retained.metadata.?.sha256);
+        try t.expectError(error.InvalidSeedGeneration, seed_topology.openRetainedSeeds(a, io, raw, "other", topology, ring));
+        try t.expectError(error.SeedLogicalDigestMismatch, retained.metadata.?.require(generation, "invalid"));
+    }
     var hash: [32]u8 = undefined;
     Sha256.hash(topology_json, &hash, .{});
     const topology_hash = std.fmt.bytesToHex(hash, .lower);
@@ -1190,8 +1235,24 @@ test "standby metadata protection binds the restarted pointer to the installed d
     try tmp.dir.writeFile(io, .{ .sub_path = "live/" ++ materialized_receipt_name, .data = encoded });
     Sha256.hash(encoded, &hash, .{});
     const pointer = std.fmt.bytesToHex(hash, .lower);
-    try validateRuntimeIdentityWithMetadataKeyring(a, raw, live, generation, &pointer, ring);
-    try t.expectError(error.MaterializedReceiptDigestMismatch, validateRuntimeIdentityWithMetadataKeyring(a, raw, live, generation, &digest, ring));
+    const installation = Installation{
+        .generation = generation,
+        .target_local_node_id = 1,
+        .target_replica_id = 1,
+        .source = .{
+            .seed_receipt_sha256 = &digest,
+            .capture_receipt_sha256 = &digest,
+            .manifest_sha256 = &digest,
+            .aggregate_sha256 = &digest,
+            .manifest_id = "seed",
+            .backup_lsn = 1,
+            .checkpoint_lsn = 2,
+        },
+    };
+    const reopened = (try validateRuntimeIdentityWithMetadataKeyring(a, raw, live, installation, &pointer, &aggregate, .verify_archives, ring)).?;
+    try t.expectEqualStrings("meta", reopened.metadata.?.envelope.descriptor().key_reference);
+    try t.expectError(error.MaterializedReceiptDigestMismatch, validateRuntimeIdentityWithMetadataKeyring(a, raw, live, installation, &digest, &aggregate, .restart, ring));
+    try t.expectError(error.MaterializedAggregateMismatch, validateRuntimeIdentityWithMetadataKeyring(a, raw, live, installation, &pointer, &digest, .restart, ring));
     try t.expectError(error.InvalidMaterializedReceipt, openPublishedMetadata(a, live, ring, null));
     try t.expectError(error.InvalidMaterializedReceipt, openPublishedMetadata(a, live, null, authority));
     var wrong = authority;
@@ -1218,10 +1279,18 @@ test "standby metadata protection binds the restarted pointer to the installed d
         try store.updateStandaloneCatalog(group, prior, .{ .auxiliary_json = "{}" });
         try t.expect(try store.standaloneRevision() > prior);
     }
-    try validateRuntimeIdentityWithMetadataKeyring(a, raw, live, generation, &pointer, ring);
+    const advanced = (try validateRuntimeIdentityWithMetadataKeyring(a, raw, live, installation, &pointer, &aggregate, .verify_archives, ring)).?;
+    try t.expectEqualDeep(reopened, advanced);
+    // The live metadata store still opens. Its successful recovery alone
+    // cannot authorize cleanup if the retained recovery archive is lost.
+    try tmp.dir.writeFile(io, .{ .sub_path = seed_topology.protected_metadata_name, .data = "" });
+    try t.expectError(error.InvalidStandaloneMetadataCheckpoint, validateRuntimeIdentityWithMetadataKeyring(a, raw, live, installation, &pointer, &aggregate, .verify_archives, ring));
+    // A live-only identity check does not claim the separate recovery keys.
+    // The caller still checks the staged raw generation's file digests.
+    try t.expect(try validateRuntimeIdentityWithMetadataKeyring(a, raw, live, installation, &pointer, &aggregate, .restart, ring) == null);
 }
 
-test "standby metadata protection fixes the seed format and requires its catalog digest" {
+test "storage.hot_standby metadata protection fixes the seed format and requires its catalog digest" {
     const missing = error.InvalidStandaloneMetadataCheckpoint;
     const checkpoint: @import("../../system_catalog/projection.zig").Export.NativeCheckpoint = .{ .size_bytes = 1234, .sha256 = @splat(7) };
     const hex = std.fmt.bytesToHex(checkpoint.sha256, .lower);

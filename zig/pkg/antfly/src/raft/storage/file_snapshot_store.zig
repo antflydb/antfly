@@ -22,6 +22,7 @@ const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const threaded_io_limits = @import("antfly_runtime_fs").threaded_io_limits;
 const http_server = @import("../transport/http_server.zig");
 const snapshot_transfer = @import("../transport/snapshot_transfer.zig");
+const PendingTransfer = @import("../../storage/retained_receipt.zig").PendingTransfer;
 const managed_peer = @import("../transport/managed_snapshot_peer.zig");
 const encrypted_backup = @import("antfly_local_sources").storage_encrypted_backup;
 const Payload = http_server.SnapshotStore.Payload;
@@ -94,6 +95,7 @@ pub const FileSnapshotStore = struct {
         data_offset: u64,
         data_len: u64,
         payload: Payload,
+        pending: ?PendingTransfer,
         prefix_ready: bool,
     };
 
@@ -464,7 +466,7 @@ pub const FileSnapshotStore = struct {
         try requireGeneration(generation, header.generation);
         if (offset > header.data_len or body.len > header.data_len - offset)
             return error.InvalidSnapshotChunkRange;
-        if (header.payload != .ordinary) {
+        if (header.pending != null) {
             // The first put must supply the complete cipher discriminator.
             // A retry cannot split, patch, or downgrade it. Later chunks
             // may arrive out of order once this gate has passed. Full
@@ -1073,6 +1075,17 @@ pub const FileSnapshotStore = struct {
         return try snapshot_transfer.generationFromEncodedManifest(encoded);
     }
 
+    /// Inventory a pinned staging or committed artifact. The signed manifest
+    /// identifies the transfer, not the wrapping keys. A malformed/truncated
+    /// artifact is an error, never evidence that the keys can be retired.
+    pub fn retainedTransfer(self: *FileSnapshotStore, file: *std.Io.File, staging: bool, id: []const u8, generation: snapshot_transfer.Generation, required: Payload) !?PendingTransfer {
+        try validateSnapshotId(id);
+        const header = try self.readArtifactHeader(file, staging, id);
+        try requireGeneration(generation, header.generation);
+        if (required != header.payload or (!staging and !header.prefix_ready)) return error.ManagedSnapshotPeerRejected;
+        return header.pending;
+    }
+
     /// Read the immutable artifact framing and generation with one file open
     /// and a fixed amount of I/O. Chunk requests do not need to allocate or
     /// decode the full manifest; begin/commit remain the validation points for
@@ -1101,11 +1114,16 @@ pub const FileSnapshotStore = struct {
             return error.InvalidSnapshotManifest;
         const data_len = std.mem.readInt(u64, tail[0..@sizeOf(u64)], .little);
         if (data_len != file_len - data_offset) return error.SnapshotArtifactSizeMismatch;
+        const generation = tail[trailer_len - snapshot_transfer.digest_len .. trailer_len].*;
         return .{
-            .generation = tail[trailer_len - snapshot_transfer.digest_len .. trailer_len].*,
+            .generation = generation,
             .data_offset = data_offset,
             .data_len = data_len,
             .payload = payload,
+            .pending = switch (payload) {
+                .ordinary => null,
+                .protected_native, .signed_cohort => PendingTransfer.sparse(generation, data_len, payload == .signed_cohort),
+            },
             .prefix_ready = payload == .ordinary or payload.accepts(tail[trailer_len..wanted]),
         };
     }
@@ -1583,6 +1601,14 @@ test "file snapshot store requires protected prefix before staging parallel live
         var file = try std.Io.Dir.cwd().openFile(store.io(), path, .{});
         defer file.close(store.io());
         const header = try store.readArtifactHeader(&file, true, id);
+        const pending = (try store.retainedTransfer(&file, true, id, generation, .protected_native)).?;
+        try std.testing.expectEqual(.raft_native, pending.source);
+        try std.testing.expectEqual(generation, pending.image_id);
+        try std.testing.expectEqual(body.len, pending.total);
+        try std.testing.expectError(error.ManagedSnapshotPeerRejected, store.retainedTransfer(&file, true, id, generation, .ordinary));
+        try std.testing.expectError(error.SnapshotGenerationMismatch, store.retainedTransfer(&file, true, id, cohort_generation, .protected_native));
+        // setLength already reserved the entire body. No bytes are confirmed.
+        try std.testing.expect(pending.confirmed == null);
         var staged: [body.len]u8 = undefined;
         try std.testing.expectEqual(staged.len, try file.readPositionalAll(store.io(), &staged, header.data_offset));
         try std.testing.expectEqualSlices(u8, &@as([body.len]u8, @splat(0)), &staged);
@@ -1590,9 +1616,10 @@ test "file snapshot store requires protected prefix before staging parallel live
         try begin(iface.ptr, manifest, "interrupted", .protected_native);
         const interrupted_path = try store.transferPath("interrupted", ".v2.part");
         defer a.free(interrupted_path);
-        const interrupted = try std.Io.Dir.cwd().openFile(store.io(), interrupted_path, .{ .mode = .read_write });
+        var interrupted = try std.Io.Dir.cwd().openFile(store.io(), interrupted_path, .{ .mode = .read_write });
         defer interrupted.close(store.io());
         try interrupted.setLength(store.io(), header.data_offset + prefix.len);
+        try std.testing.expectError(error.SnapshotArtifactSizeMismatch, store.retainedTransfer(&interrupted, true, "interrupted", generation, .protected_native));
     }
     var reopened = try FileSnapshotStore.init(a, .{ .root_dir = root });
     defer reopened.deinit();
@@ -1626,13 +1653,17 @@ test "file snapshot store requires protected prefix before staging parallel live
     // A corrupt header must block even an otherwise valid tail request.
     const committed_path = try reopened.transferPath(id, ".v2");
     defer a.free(committed_path);
-    const committed = try std.Io.Dir.cwd().openFile(reopened.io(), committed_path, .{ .mode = .read_write });
+    var committed = try std.Io.Dir.cwd().openFile(reopened.io(), committed_path, .{ .mode = .read_write });
     defer committed.close(reopened.io());
+    const held = (try reopened.retainedTransfer(&committed, false, id, generation, .protected_native)).?;
+    try std.testing.expectEqual(generation, held.image_id);
+    try std.testing.expect(held.confirmed == null);
     const length = try committed.length(reopened.io());
     try committed.setLength(reopened.io(), length + 1);
     try std.testing.expectError(error.SnapshotArtifactSizeMismatch, iface.vtable.get_snapshot_chunk.?(iface.ptr, a, id, generation, body.len, 1));
     try committed.setLength(reopened.io(), length);
     try committed.writePositionalAll(reopened.io(), "!", length - body.len);
+    try std.testing.expectError(error.ManagedSnapshotPeerRejected, reopened.retainedTransfer(&committed, false, id, generation, .protected_native));
     try std.testing.expectError(error.ManagedSnapshotPeerRejected, iface.vtable.get_snapshot_chunk.?(iface.ptr, a, id, generation, split, 1));
 }
 

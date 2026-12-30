@@ -449,7 +449,15 @@ pub fn Archive(comptime Replica: type) type {
             archive.log = try recoverHistory(a, io, dir, &archive.journal, manifest, peer.key, null, archive.native_policy, null);
             errdefer archive.log.deinit();
             archive.dir = dir;
-            archive.peer = .{ .io = io, .alloc = a, .log = &archive.log, .config = peer, .transport = executor, .handoff_archive_dir = dir };
+            archive.peer = .{
+                .io = io,
+                .alloc = a,
+                .log = &archive.log,
+                .config = peer,
+                .transport = executor,
+                .handoff_archive_dir = dir,
+                .native_policy = archive.native_policy,
+            };
             archive.registration = null;
             return archive;
         }

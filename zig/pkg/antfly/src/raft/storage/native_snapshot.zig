@@ -214,7 +214,7 @@ fn checkpointSize(io: std.Io, primary: *const core.PinnedStoreSnapshot, portable
     const checkpoint = &primary.lsm;
     var size: u64 = 0;
     if (portable) |cut| {
-        size = 2 * 48 + cut.manifest.len + cut.envelope.len;
+        size = 2 * 48 + cut.manifest.len + cut.recipient.encoded.len;
     } else {
         for (0..checkpoint.controlFileCount()) |i| size += 48 + checkpoint.controlFile(i).bytes.len;
     }
@@ -247,7 +247,7 @@ fn writeCheckpoint(alloc: std.mem.Allocator, io: std.Io, primary: *const core.Pi
     defer if (run_buffer) |value| alloc.destroy(value);
     if (portable) |cut| {
         try emitBytes(writer, overall, 0, cut.manifest);
-        try emitBytes(writer, overall, 0, cut.envelope);
+        try emitBytes(writer, overall, 0, cut.recipient.encoded);
     } else {
         for (0..checkpoint.controlFileCount()) |i| try emitBytes(writer, overall, 0, checkpoint.controlFile(i).bytes);
     }
@@ -654,7 +654,7 @@ const RetargetCheckpoint = struct {
         defer std.crypto.secureZero(u8, std.mem.asBytes(&target));
         errdefer target.deinit();
         if (target.manifest.len == 0 or target.manifest.len > checkpoint_format.max_manifest_bytes or
-            target.envelope.len == 0 or target.envelope.len > checkpoint_format.max_managed_key_bytes) return error.InvalidSnapshot;
+            target.recipient.encoded.len == 0 or target.recipient.encoded.len > checkpoint_format.max_managed_key_bytes) return error.InvalidSnapshot;
         var run_bytes: u64 = 0;
         for (target.runs) |run| {
             if (run.size > max_file_bytes) return error.InvalidSnapshot;
@@ -666,7 +666,7 @@ const RetargetCheckpoint = struct {
 
     fn adjustSize(self: *const RetargetCheckpoint, size: u64) !u64 {
         if (size < self.source_controls) return error.InvalidSnapshot;
-        return std.math.add(u64, size - self.source_controls, 2 * 48 + self.target.manifest.len + self.target.envelope.len);
+        return std.math.add(u64, size - self.source_controls, 2 * 48 + self.target.manifest.len + self.target.recipient.encoded.len);
     }
 };
 
@@ -678,7 +678,7 @@ fn retargetCheckpoint(cursor: *Cursor(*SliceInput), count: u64, prepared: *Retar
     cursor.overall.update(try cursor.input.borrow(prepared.source_controls));
     cursor.remaining -= prepared.source_controls;
     try emitBytes(out, overall, 0, target.manifest);
-    try emitBytes(out, overall, 0, target.envelope);
+    try emitBytes(out, overall, 0, target.recipient.encoded);
     var previous: u64 = 0;
     for (2..@intCast(count)) |_| {
         const frame = try readFrame(cursor, false, previous);
@@ -766,7 +766,7 @@ fn enrollManifest(alloc: std.mem.Allocator, member: anytype, key: lsm.DirectoryK
 
 fn writeEnrolledControls(alloc: std.mem.Allocator, io: std.Io, root: []const u8, target: *StreamingEnrollment) !void {
     try target.finish();
-    for ([_][]const u8{ checkpoint_format.managed_key_file, "manifest.bin" }, [_][]const u8{ target.envelope, target.manifest }) |name, bytes| {
+    for ([_][]const u8{ checkpoint_format.managed_key_file, "manifest.bin" }, [_][]const u8{ target.recipient.encoded, target.manifest }) |name, bytes| {
         const path = try std.fs.path.join(alloc, &.{ root, name });
         defer alloc.free(path);
         var file = try fs.createFilePortable(io, path, .{ .exclusive = true });
@@ -1053,7 +1053,7 @@ test "relational index system native Raft snapshot transfers authenticated manag
     const returned = blk: {
         var prepared = try prepareRetargetedManaged(a, raw, receipt.identity, seal.through_index, keys, receive);
         defer prepared.deinit();
-        try std.testing.expect(prepared.primary.?.target.envelope.len > capture.primary.lsm.directory_key_envelope.?.len);
+        try std.testing.expect(prepared.primary.?.target.recipient.encoded.len > capture.primary.lsm.directory_key_envelope.?.len);
         // All unwrap, wrap and reopen work must finish before the size is
         // published. Page transfer must not need a working provider.
         ring.path = try std.fs.path.join(scratch, &.{ base, "missing-keyring" });

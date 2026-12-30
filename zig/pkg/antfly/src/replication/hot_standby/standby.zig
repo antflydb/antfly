@@ -118,6 +118,20 @@ pub const PromotionHandoff = struct {
     identity: Identity,
     switch_lsn: u64,
     next_lsn: u64,
+    /// Local adoption authority only. The API handoff exposes the logical
+    /// timeline and LSNs. A wrapping key change preserves the store ID.
+    receive_store_id: ?[16]u8 = null,
+
+    pub fn validate(self: PromotionHandoff) !void {
+        if (self.switch_lsn == 0 or self.switch_lsn == std.math.maxInt(u64) or
+            self.next_lsn != self.switch_lsn + 1) return error.InvalidPromotionHandoff;
+    }
+
+    pub fn requireLog(self: PromotionHandoff, log: *const replication_log.ReplicationLog) !void {
+        try self.validate();
+        if (!std.meta.eql(self.receive_store_id, log.directory_store_id) or log.lastLsn() < self.switch_lsn)
+            return error.PromotedLogMismatch;
+    }
 };
 
 const ProgressRecord = struct {
@@ -198,6 +212,7 @@ pub const Standby = struct {
         options: OpenOptions,
     ) !Standby {
         try validateIdentity(identity);
+        try options.receive_log_options.requireCompanion(options.progress_wal_options);
 
         const owned_receive_log_path = try alloc.dupeSentinel(u8, std.mem.span(receive_log_path), 0);
         var receive_path_owned_locally = true;
@@ -225,6 +240,8 @@ pub const Standby = struct {
         progress_path_owned_locally = false;
         errdefer standby.close();
 
+        if (options.progress_wal_options.directory_keyring != null and try standby.progress_wal.directoryStoreId() == null)
+            return error.LsmDirectoryKeyRequired;
         const replayed = try standby.replayProgress();
         standby.progress_state = replayed.progress;
         const received_identity = try standby.validateReceivedLog();
@@ -609,8 +626,13 @@ pub const Standby = struct {
         defer entry.deinit(self.alloc);
         if (entry.record.kind != .timeline_switch) return error.StandbyNotPromoted;
         try self.validateRecord(entry.record);
+        if (switch_lsn == std.math.maxInt(u64)) return error.InvalidPromotionHandoff;
 
         if (self.progress_state.received_lsn > switch_lsn) {
+            // A retry can observe a post-switch suffix received before
+            // ownership moved to the new primary. Apply the same artifact
+            // retention rule as the initial forced promotion.
+            try self.receive_log.requireNoPendingArtifactJournal(self.alloc, switch_lsn + 1, self.progress_state.received_lsn);
             try self.receive_log.truncateAfter(switch_lsn);
             const truncated_progress = Progress{
                 .received_lsn = switch_lsn,
@@ -630,6 +652,7 @@ pub const Standby = struct {
             .identity = self.identity_state,
             .switch_lsn = switch_lsn,
             .next_lsn = switch_lsn + 1,
+            .receive_store_id = self.receive_log.directory_store_id,
         };
     }
 
@@ -1635,6 +1658,33 @@ test "storage.hot_standby promoted standby handoff truncates unapplied received 
     try std.testing.expectEqual(@as(u64, 4), handoff.next_lsn);
     try std.testing.expectEqual(@as(u64, 3), standby.currentProgress().received_lsn);
     try std.testing.expectEqual(@as(u64, 3), standby.receive_log.lastLsn());
+}
+
+test "storage.hot_standby promotion handoff preserves a pending post-switch artifact journal on retry" {
+    const t = std.testing;
+    const a = t.allocator;
+    const identity = Identity{ .cluster_id = 10, .shard_id = 20, .table_id = 30, .timeline_id = 1, .epoch = 1 };
+    const paths = try testPaths(a, "promote-handoff-journal");
+    defer paths.deinit(a);
+    const promoted = blk: {
+        var standby = try Standby.open(a, paths.receive_log.ptr, paths.progress_wal.ptr, identity, .{});
+        defer standby.close();
+        const result = try standby.promote(.{ .new_timeline_id = 2, .new_epoch = 2, .fencing_confirmed = true });
+        var journal = baseRecord(result.new_identity, result.switch_lsn + 1, "{\"schema_version\":41}");
+        journal.payload_codec = .json;
+        _ = try standby.receive(journal);
+        try t.expectError(error.PendingArtifactJournal, standby.promotedPrimaryHandoff());
+        break :blk result;
+    };
+    var reopened = try Standby.open(a, paths.receive_log.ptr, paths.progress_wal.ptr, promoted.new_identity, .{});
+    defer reopened.close();
+    try t.expectError(error.PendingArtifactJournal, reopened.promotedPrimaryHandoff());
+    try t.expectEqual(promoted.switch_lsn + 1, reopened.receive_log.lastLsn());
+    try t.expectEqual(promoted.switch_lsn, reopened.currentProgress().safe_read_lsn);
+    var capture = ApplyCapture{ .alloc = a };
+    defer capture.deinit();
+    try t.expectEqual(@as(usize, 1), try reopened.applyAvailable(&capture, ApplyCapture.apply));
+    try t.expectEqual(promoted.switch_lsn + 1, reopened.currentProgress().safe_read_lsn);
 }
 
 test "storage.hot_standby standby forced promotion records possible data loss" {

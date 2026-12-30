@@ -29,6 +29,8 @@ const validation = @import("validation.zig");
 const max_bytes = @import("seed_topology.zig").max_file_bytes;
 const invalid = error.InvalidMetadataHACheckpoint;
 pub const scope = "antfly/standby/metadata-seed/v1";
+pub const Receipt = @import("../retained_receipt.zig").Seed(scope);
+const binding = Receipt.identity;
 
 pub fn requireProtected(mount: local.storage_backend_erased.ArtifactProtection, generation: []const u8, keyring_path: []const u8) !void {
     if (mount != .protected) return error.ManagedApplySnapshotProtectionRequired;
@@ -39,10 +41,6 @@ fn validate(generation: []const u8, keyring_path: []const u8) !void {
     if (!validation.isIdentifier(generation)) return error.InvalidSeedGeneration;
     if (validation.classifyHotStandbyString(keyring_path) != .ok or keyring_path.len > std.fs.max_path_bytes or
         std.mem.indexOfScalar(u8, keyring_path, 0) != null) return error.InvalidConfiguration;
-}
-
-fn binding(member: *const [64]u8) local.common_secret_record.Identity {
-    return .{ .scope = scope, .key = member, .revision = 1 };
 }
 
 pub fn writeRows(txn: anytype, output: anytype) !void {
@@ -159,8 +157,12 @@ const Rows = struct {
 };
 
 const Scanned = struct {
-    artifact: Artifact,
-    archive: backup.Verification,
+    receipt: Receipt,
+    size_bytes: u64,
+    stream_id: [32]u8,
+    cipher: backup.Cipher,
+    manifest_bytes: u64,
+    payload_bytes: u64,
 };
 
 fn scan(a: Allocator, io: std.Io, path: []const u8, generation: []const u8, keyring_path: []const u8, max_input_bytes: u64, expected: ?Artifact, context: anytype, comptime consume: anytype) !Scanned {
@@ -180,10 +182,8 @@ fn scan(a: Allocator, io: std.Io, path: []const u8, generation: []const u8, keyr
     var hash_buffer: [4096]u8 = undefined;
     var hashed = limited.interface.hashed(Sha.init(.{}), &hash_buffer);
     const member = files.authSeedMember(generation);
-    var key_id: []u8 = undefined;
-    var stream = try backup.Opener.initScopedWithKeyId(a, ring.provider(), &hashed.reader, binding(&member), stat.size, &key_id);
+    var stream = try backup.Opener.initScoped(a, ring.provider(), &hashed.reader, binding(&member), stat.size);
     defer stream.deinit(a);
-    errdefer a.free(key_id);
     if (stream.manifest.bytes.len != 8) return invalid;
     const policies = try effects.ProofPolicies.fromCheckpoint(stream.manifest.bytes[0..8]);
     var rows = Rows{ .stream = &stream, .remaining = stat.size, .hash = &hashed.hasher, .expected = expected };
@@ -193,9 +193,15 @@ fn scan(a: Allocator, io: std.Io, path: []const u8, generation: []const u8, keyr
     if (limited.remaining != .nothing or try reader.interface.readSliceShort(&extra) != 0) return error.SourceFileChanged;
     try files.verifySourcePath(io, path, stat);
     try files.verifySourcePath(io, keyring_path, ring_stat);
+    const archive = try stream.completedVerification(a);
+    defer archive.deinit(a);
     return .{
-        .artifact = .{ .size_bytes = stat.size, .sha256 = digest },
-        .archive = try stream.completedVerification(key_id),
+        .receipt = try Receipt.verified(&member, digest, archive),
+        .size_bytes = stat.size,
+        .stream_id = archive.stream_id,
+        .cipher = archive.cipher,
+        .manifest_bytes = archive.manifest_bytes,
+        .payload_bytes = archive.payload_bytes,
     };
 }
 
@@ -203,7 +209,7 @@ fn scan(a: Allocator, io: std.Io, path: []const u8, generation: []const u8, keyr
 /// for decryption, digest verification and the entire bounded import.
 pub fn read(a: Allocator, io: std.Io, path: []const u8, generation: []const u8, keyring_path: []const u8, expected: Artifact, receiver: anytype, comptime consume: anytype) !void {
     const checked = try scan(a, io, path, generation, keyring_path, expected.size_bytes, expected, receiver, consume);
-    checked.archive.deinit(a);
+    try checked.receipt.require(generation, &std.fmt.bytesToHex(expected.sha256, .lower));
 }
 
 /// Both restore and inventory enforce the same row ordering, policy floors
@@ -244,25 +250,26 @@ fn checkRows(a: Allocator, _: std.Io, policies: effects.ProofPolicies, rows: *Ro
     if (!policies.sameFloors(seen)) return invalid;
 }
 
+pub fn openRetained(a: Allocator, io: std.Io, path: []const u8, generation: []const u8, keyring_path: []const u8, size_bytes: u64, sha256: []const u8) !Receipt {
+    const checked = try scan(a, io, path, generation, keyring_path, size_bytes, null, a, checkRows);
+    if (checked.size_bytes != size_bytes) return invalid;
+    try checked.receipt.require(generation, sha256);
+    return checked.receipt;
+}
+
 pub fn verify(a: Allocator, io: std.Io, path: []const u8, generation: []const u8, keyring_path: []const u8, max_input_bytes: u64) ![]u8 {
     const checked = try scan(a, io, path, generation, keyring_path, max_input_bytes, null, a, checkRows);
-    defer checked.archive.deinit(a);
-    const member = files.authSeedMember(generation);
-    const dependency = local.common_secret_record.KeyDependency{
-        .identity = binding(&member),
-        .key_id = checked.archive.wrapping_key_id,
-        .cipher = checked.archive.envelope_cipher,
-    };
-    const digest = std.fmt.bytesToHex(checked.artifact.sha256, .lower);
+    const dependency = checked.receipt.envelope.dependency();
+    const digest = std.fmt.bytesToHex(checked.receipt.sha256, .lower);
     return dependency.reportJson(a, .backup_stream, .{
         .format = "metadata_seed",
         .metadata_validated = true,
         .generation = generation,
-        .size_bytes = checked.artifact.size_bytes,
+        .size_bytes = checked.size_bytes,
         .sha256 = digest[0..],
-        .stream_id = checked.archive.stream_id[0..],
-        .cipher = checked.archive.cipher.name(),
-        .manifest_bytes = checked.archive.manifest_bytes,
-        .payload_bytes = checked.archive.payload_bytes,
+        .stream_id = checked.stream_id[0..],
+        .cipher = checked.cipher.name(),
+        .manifest_bytes = checked.manifest_bytes,
+        .payload_bytes = checked.payload_bytes,
     }, .{});
 }

@@ -46,6 +46,7 @@ const seed_artifact = @import("seed_artifact.zig");
 const seed_capture = @import("seed_capture.zig");
 const contract = @import("seed_activation_contract.zig");
 const seed_materialization = @import("seed_materialization.zig");
+const RetainedSeeds = @import("seed_topology.zig").RetainedSeeds;
 const standby_mod = @import("../../replication/hot_standby/standby.zig");
 const validation = @import("validation.zig");
 
@@ -67,6 +68,9 @@ pub const ActivationResult = struct {
     generation_path: []u8,
     active_receipt_json: []u8,
     already_active: bool,
+    /// Process-local receipts only. The activation response never serializes
+    /// key dependencies or treats the supplied JSON as key inventory.
+    retained: RetainedSeeds = .{},
 
     pub fn deinit(self: *ActivationResult, alloc: Allocator) void {
         alloc.free(self.generation_path);
@@ -106,6 +110,15 @@ pub const ActivationReceipt = struct {
     node_id: []const u8 = "",
     target_pvc_name: []const u8 = "",
     target_pvc_uid: []const u8 = "",
+
+    fn installation(self: ActivationReceipt) seed_materialization.Installation {
+        return .{
+            .generation = self.generation,
+            .target_local_node_id = self.target_local_node_id,
+            .target_replica_id = self.target_replica_id,
+            .source = seed_artifact.StagedAuthority.from(self, self.seed_receipt_sha256),
+        };
+    }
 
     pub fn identity(self: ActivationReceipt) standby_mod.Identity {
         return .{
@@ -252,16 +265,7 @@ pub fn pruneActivatedGenerations(
         defer alloc.free(raw_root);
         const live_root = try std.fs.path.join(alloc, &.{ request.target_root, active.value.generation_path });
         defer alloc.free(live_root);
-        const raw_marker = try rawMarkerForActiveAlloc(alloc, active.value);
-        defer alloc.free(raw_marker);
-        try validatePublishedRawGeneration(alloc, raw_root, active_request, raw_marker);
-        try seed_materialization.validateRuntimeIdentity(
-            alloc,
-            raw_root,
-            live_root,
-            active.value.generation,
-            active.value.materialized_receipt_sha256,
-        );
+        _ = try openActiveMaterialization(alloc, raw_root, live_root, active_request, active.value, .verify_archives);
     } else {
         const generation_path = try std.fs.path.join(alloc, &.{ request.target_root, active.value.generation_path });
         defer alloc.free(generation_path);
@@ -405,7 +409,7 @@ fn activateMaterializedWithOptions(alloc: Allocator, request: ActivateRequest, o
     if (readOptionalFileAlloc(io, alloc, active_path, request.limits.max_receipt_bytes)) |existing_active| {
         defer alloc.free(existing_active);
         if (activeReceiptGenerationMatches(alloc, existing_active, request.expected.generation)) {
-            try validateMaterializedActive(
+            const retained = try validateMaterializedActive(
                 alloc,
                 existing_active,
                 request,
@@ -421,6 +425,7 @@ fn activateMaterializedWithOptions(alloc: Allocator, request: ActivateRequest, o
                 .generation_path = try alloc.dupe(u8, live_root),
                 .active_receipt_json = try alloc.dupe(u8, existing_active),
                 .already_active = true,
+                .retained = retained,
             };
         }
         try validateMaterializedHandoffAuthority(alloc, existing_active, request);
@@ -461,8 +466,14 @@ fn activateMaterializedWithOptions(alloc: Allocator, request: ActivateRequest, o
     }, .{});
     defer alloc.free(raw_marker_json);
 
+    const installation = seed_materialization.Installation{
+        .generation = request.expected.generation,
+        .target_local_node_id = target.target_local_node_id,
+        .target_replica_id = target.target_replica_id,
+        .source = seed_artifact.StagedAuthority.from(staged_receipt.value, &seed_receipt_sha256),
+    };
     if (try directoryExists(io, raw_root)) {
-        try validatePublishedRawGeneration(alloc, raw_root, request, raw_marker_json);
+        try validatePublishedRawGeneration(alloc, raw_root, request, raw_marker_json, installation.source);
     } else {
         try recoverInstallingDirectory(alloc, io, raw_installing_root, raw_marker_json, request.limits.max_receipt_bytes);
         try fs_paths.createDirPathPortable(io, raw_installing_root);
@@ -482,7 +493,7 @@ fn activateMaterializedWithOptions(alloc: Allocator, request: ActivateRequest, o
         const installed_manifest_path = try std.fs.path.join(alloc, &.{ raw_installing_root, seed_artifact.staged_manifest_name });
         defer alloc.free(installed_manifest_path);
         try copyFileDurably(io, staged_manifest_path, installed_manifest_path, raw_installing_root);
-        try validatePublishedRawGeneration(alloc, raw_installing_root, request, raw_marker_json);
+        try validatePublishedRawGeneration(alloc, raw_installing_root, request, raw_marker_json, installation.source);
         try failAt(options, .generation_copied);
         try renameDirectoryNoReplace(io, raw_installing_root, raw_root, error.SeedTargetGenerationConflict);
         try fs_paths.syncDirPortable(io, raw_generations_root);
@@ -499,12 +510,12 @@ fn activateMaterializedWithOptions(alloc: Allocator, request: ActivateRequest, o
     var evidence_owned = false;
     defer if (evidence_owned) evidence.deinit(alloc);
     if (try directoryExists(io, live_root)) {
-        evidence = try seed_materialization.loadPublishedEvidence(alloc, raw_root, live_root, request.expected.generation);
+        evidence = try seed_materialization.loadPublishedEvidence(alloc, raw_root, live_root, installation);
         evidence_owned = true;
-        try seed_materialization.validatePublishedBeforeRuntime(alloc, live_root, request.expected.generation, &evidence.receipt_sha256);
+        try seed_materialization.validatePublishedBeforeRuntime(alloc, live_root, installation, &evidence.receipt_sha256);
     } else {
         if (try directoryExists(io, live_installing_root)) std.Io.Dir.cwd().deleteTree(io, live_installing_root) catch |err| return err;
-        const materialized = try seed_materialization.materialize(alloc, .{
+        evidence = try seed_materialization.materialize(alloc, .{
             .io = io,
             .raw_generation_root = raw_root,
             .live_installing_root = live_installing_root,
@@ -516,13 +527,8 @@ fn activateMaterializedWithOptions(alloc: Allocator, request: ActivateRequest, o
             .raw_manifest_sha256 = staged_receipt.value.manifest_sha256,
             .raw_aggregate_sha256 = staged_receipt.value.aggregate_sha256,
         });
-        evidence = .{
-            .receipt_json = materialized.receipt_json,
-            .receipt_sha256 = materialized.receipt_sha256,
-            .aggregate_sha256 = materialized.aggregate_sha256,
-        };
         evidence_owned = true;
-        try seed_materialization.validatePublishedBeforeRuntime(alloc, live_installing_root, request.expected.generation, &evidence.receipt_sha256);
+        try seed_materialization.validatePublishedBeforeRuntime(alloc, live_installing_root, installation, &evidence.receipt_sha256);
         try failAt(options, .live_generation_materialized);
         try renameDirectoryNoReplace(io, live_installing_root, live_root, error.LiveGenerationConflict);
         try fs_paths.syncDirPortable(io, live_generations_root);
@@ -568,16 +574,42 @@ fn activateMaterializedWithOptions(alloc: Allocator, request: ActivateRequest, o
         .generation_path = try alloc.dupe(u8, live_root),
         .active_receipt_json = activation_json,
         .already_active = !active_created,
+        .retained = evidence.retained,
     };
 }
 
-fn validatePublishedRawGeneration(alloc: Allocator, raw_root: []const u8, request: ActivateRequest, raw_marker_json: []const u8) !void {
-    seed_artifact.verifyStaged(alloc, raw_root, request.expected, request.limits) catch return error.SeedGenerationConflict;
+fn validatePublishedRawGeneration(alloc: Allocator, raw_root: []const u8, request: ActivateRequest, raw_marker_json: []const u8, authority: seed_artifact.StagedAuthority) !void {
+    seed_artifact.verifyStagedWithAuthority(alloc, raw_root, request.expected, request.limits, authority) catch return error.SeedGenerationConflict;
     var io_impl = std.Io.Threaded.init(alloc, .{});
     defer io_impl.deinit();
     const marker_path = try std.fs.path.join(alloc, &.{ raw_root, generation_receipt_name });
     defer alloc.free(marker_path);
     try verifyGenerationReceipt(io_impl.io(), alloc, marker_path, raw_marker_json, request.limits.max_receipt_bytes);
+}
+
+/// Cold startup, idempotent activation and permission to garbage collect
+/// predecessors must all establish the same full chain of authority.
+fn openActiveMaterialization(
+    alloc: Allocator,
+    raw_root: []const u8,
+    live_root: []const u8,
+    request: ActivateRequest,
+    receipt: ActivationReceipt,
+    use: seed_materialization.RecoveryUse,
+) !?RetainedSeeds {
+    const raw_marker = try rawMarkerForActiveAlloc(alloc, receipt);
+    defer alloc.free(raw_marker);
+    const installation = receipt.installation();
+    try validatePublishedRawGeneration(alloc, raw_root, request, raw_marker, installation.source);
+    return seed_materialization.validateRuntimeIdentity(
+        alloc,
+        raw_root,
+        live_root,
+        installation,
+        receipt.materialized_receipt_sha256,
+        receipt.materialized_aggregate_sha256,
+        use,
+    );
 }
 
 fn validateMaterializedActive(
@@ -590,7 +622,7 @@ fn validateMaterializedActive(
     live_relative_path: []const u8,
     raw_root: []const u8,
     live_root: []const u8,
-) !void {
+) !RetainedSeeds {
     var parsed = std.json.parseFromSlice(ActivationReceipt, alloc, raw, .{ .ignore_unknown_fields = false }) catch
         return error.InvalidActiveReceipt;
     defer parsed.deinit();
@@ -610,16 +642,7 @@ fn validateMaterializedActive(
         !isCanonicalSha256(receipt.materialized_aggregate_sha256)) return error.ActiveGenerationConflict;
     try expectIdentity(request.expected.identity, receipt.identity(), error.ActiveGenerationConflict);
     try expectBinding(binding, receipt, error.ActiveGenerationConflict);
-    const raw_marker = try rawMarkerForActiveAlloc(alloc, receipt);
-    defer alloc.free(raw_marker);
-    try validatePublishedRawGeneration(alloc, raw_root, request, raw_marker);
-    try seed_materialization.validateRuntimeIdentity(
-        alloc,
-        raw_root,
-        live_root,
-        request.expected.generation,
-        receipt.materialized_receipt_sha256,
-    );
+    return (try openActiveMaterialization(alloc, raw_root, live_root, request, receipt, .verify_archives)).?;
 }
 
 fn activeReceiptGenerationMatches(alloc: Allocator, raw: []const u8, generation: []const u8) bool {
@@ -983,36 +1006,19 @@ fn validateActiveReceipt(
 fn validatePublishedGeneration(alloc: Allocator, generation_path: []const u8, request: ActivateRequest, activation_json: []const u8) !void {
     // Shared by v1 startup, retries and active-generation garbage collection.
     if (try @import("seed_topology.zig").metadataKeyring() != null) return error.ManagedApplySnapshotProtectionRequired;
-    seed_artifact.verifyStaged(alloc, generation_path, request.expected, request.limits) catch return error.SeedGenerationConflict;
+    var active = std.json.parseFromSlice(ActivationReceipt, alloc, activation_json, .{}) catch return error.SeedGenerationConflict;
+    defer active.deinit();
+    if (!std.mem.eql(u8, active.value.generation, request.expected.generation) or
+        !std.mem.eql(u8, active.value.slot_name, request.expected.slot_name)) return error.SeedGenerationConflict;
+    try expectIdentity(request.expected.identity, active.value.identity(), error.SeedGenerationConflict);
+    const authority = seed_artifact.StagedAuthority.from(active.value, active.value.seed_receipt_sha256);
+    seed_artifact.verifyStagedWithAuthority(alloc, generation_path, request.expected, request.limits, authority) catch return error.SeedGenerationConflict;
     var io_impl = std.Io.Threaded.init(alloc, .{});
     defer io_impl.deinit();
     try requireLegacyRawTopology(alloc, io_impl.io(), generation_path);
     const marker_path = try std.fs.path.join(alloc, &.{ generation_path, generation_receipt_name });
     defer alloc.free(marker_path);
     try verifyGenerationReceipt(io_impl.io(), alloc, marker_path, activation_json, request.limits.max_receipt_bytes);
-    verifyInstalledActivationEvidence(io_impl.io(), alloc, generation_path, activation_json, request.limits) catch return error.SeedGenerationConflict;
-}
-
-fn verifyInstalledActivationEvidence(io: std.Io, alloc: Allocator, generation_path: []const u8, activation_json: []const u8, limits: seed_artifact.Limits) !void {
-    var active = std.json.parseFromSlice(ActivationReceipt, alloc, activation_json, .{}) catch return error.InvalidActiveReceipt;
-    defer active.deinit();
-    const receipt_path = try std.fs.path.join(alloc, &.{ generation_path, seed_artifact.receipt_name });
-    defer alloc.free(receipt_path);
-    const receipt_json = try readFileAlloc(io, alloc, receipt_path, limits.max_receipt_bytes);
-    defer alloc.free(receipt_json);
-    try expectSha256(receipt_json, active.value.seed_receipt_sha256, error.SeedReceiptDigestMismatch);
-    var installed = std.json.parseFromSlice(seed_artifact.Receipt, alloc, receipt_json, .{}) catch return error.InvalidArtifactReceipt;
-    defer installed.deinit();
-    const receipt = installed.value;
-    if (!std.mem.eql(u8, receipt.generation, active.value.generation) or
-        !std.mem.eql(u8, receipt.slot_name, active.value.slot_name) or
-        !std.mem.eql(u8, receipt.manifest_id, active.value.manifest_id) or
-        receipt.backup_lsn != active.value.backup_lsn or
-        receipt.checkpoint_lsn != active.value.checkpoint_lsn or
-        !std.mem.eql(u8, receipt.capture_receipt_sha256, active.value.capture_receipt_sha256) or
-        !std.mem.eql(u8, receipt.manifest_sha256, active.value.manifest_sha256) or
-        !std.mem.eql(u8, receipt.aggregate_sha256, active.value.aggregate_sha256)) return error.ActivationReceiptMismatch;
-    try expectIdentity(receipt.identity(), active.value.identity(), error.ActivationReceiptMismatch);
 }
 
 /// Revalidates all boot-critical evidence from the mounted target volume. This
@@ -1065,9 +1071,7 @@ pub fn validateActivatedGeneration(alloc: Allocator, expectation: StartupExpecta
         defer alloc.free(raw_root);
         const live_root = try std.fs.path.join(alloc, &.{ expectation.target_root, live_relative_path });
         defer alloc.free(live_root);
-        const raw_marker = try rawMarkerForActiveAlloc(alloc, receipt);
-        defer alloc.free(raw_marker);
-        try validatePublishedRawGeneration(alloc, raw_root, .{
+        _ = try openActiveMaterialization(alloc, raw_root, live_root, .{
             .staging_root = "/unused",
             .target_root = expectation.target_root,
             .expected = expectation.expected,
@@ -1077,14 +1081,7 @@ pub fn validateActivatedGeneration(alloc: Allocator, expectation: StartupExpecta
                 .target_replica_id = receipt.target_replica_id,
             },
             .limits = expectation.limits,
-        }, raw_marker);
-        try seed_materialization.validateRuntimeIdentity(
-            alloc,
-            raw_root,
-            live_root,
-            expectation.expected.generation,
-            receipt.materialized_receipt_sha256,
-        );
+        }, receipt, .restart);
         return receipt.checkpoint_lsn;
     }
 
@@ -2110,6 +2107,36 @@ test "storage.hot_standby bound activation keeps immutable transport separate fr
     const raw_after = try readFileAlloc(std.testing.io, alloc, raw_catalog_path, 64 * 1024);
     defer alloc.free(raw_after);
     try std.testing.expectEqualSlices(u8, raw_before, raw_after);
+
+    // Even without optional external pins, ACTIVE may neither skip replay
+    // nor redirect this generation to another target after a cold restart.
+    const active_path = try std.fs.path.join(alloc, &.{ target_root, active_receipt_name });
+    defer alloc.free(active_path);
+    const startup = StartupExpectation{ .target_root = target_root, .expected = expected, .binding = binding };
+    try std.testing.expect(activated.retained.metadata == null and activated.retained.auth == null);
+    var original = try std.json.parseFromSlice(ActivationReceipt, alloc, activated.active_receipt_json, .{});
+    defer original.deinit();
+    const wrong_digest: [64]u8 = @splat('a');
+    var cases: [5]ActivationReceipt = @splat(original.value);
+    cases[0].checkpoint_lsn += 1;
+    cases[1].manifest_id = "another-manifest";
+    cases[2].target_local_node_id += 1;
+    cases[3].target_replica_id += 1;
+    cases[4].materialized_aggregate_sha256 = &wrong_digest;
+    const errors = [_]anyerror{
+        error.SeedGenerationConflict,
+        error.SeedGenerationConflict,
+        error.MaterializedAuthorityMismatch,
+        error.MaterializedAuthorityMismatch,
+        error.MaterializedAggregateMismatch,
+    };
+    for (cases, errors) |changed, failure| {
+        const altered = try std.json.Stringify.valueAlloc(alloc, changed, .{});
+        defer alloc.free(altered);
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = active_path, .data = altered });
+        try std.testing.expectError(failure, validateActivatedGeneration(alloc, startup));
+    }
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = active_path, .data = activated.active_receipt_json });
 }
 
 test "storage.hot_standby materialized activation recovers every raw live and ACTIVE publication crash" {
@@ -2173,6 +2200,13 @@ test "storage.hot_standby materialized activation recovers every raw live and AC
         }
 
         if (boundary == .live_generation_published) {
+            var redirected = request;
+            redirected.materialization = .{ .target_local_node_id = 8, .target_replica_id = 1 };
+            try std.testing.expectError(error.MaterializedAuthorityMismatch, activate(alloc, redirected));
+            try expectPathMissing(std.testing.io, active_path);
+            redirected.materialization = .{ .target_local_node_id = 7, .target_replica_id = 2 };
+            try std.testing.expectError(error.MaterializedAuthorityMismatch, activate(alloc, redirected));
+            try expectPathMissing(std.testing.io, active_path);
             // An interrupted install cannot publish ACTIVE after losing the
             // seed's reader requirement, even with a valid file inventory.
             const path = try std.fs.path.join(alloc, &.{ target_root, live_generations_dir_name, expected.generation, seed_materialization.materialized_receipt_name });
@@ -2181,6 +2215,16 @@ test "storage.hot_standby materialized activation recovers every raw live and AC
             defer alloc.free(bytes);
             var parsed = try std.json.parseFromSlice(seed_materialization.MaterializedReceipt, alloc, bytes, .{});
             defer parsed.deinit();
+            const wrong_digest: [64]u8 = @splat('b');
+            inline for (.{ "seed_receipt_sha256", "capture_receipt_sha256", "raw_manifest_sha256", "raw_aggregate_sha256" }) |field| {
+                var unrelated = parsed.value;
+                @field(unrelated, field) = &wrong_digest;
+                const substituted = try std.json.Stringify.valueAlloc(alloc, unrelated, .{});
+                defer alloc.free(substituted);
+                try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = substituted });
+                try std.testing.expectError(error.MaterializedAuthorityMismatch, activate(alloc, request));
+                try expectPathMissing(std.testing.io, active_path);
+            }
             try std.testing.expectEqual(@import("seed_topology.zig").minimum_artifact_journal_reader, parsed.value.minimum_artifact_journal_reader.?);
             parsed.value.minimum_artifact_journal_reader = null;
             const missing = try std.json.Stringify.valueAlloc(alloc, parsed.value, .{ .emit_null_optional_fields = false });

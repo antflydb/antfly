@@ -764,12 +764,10 @@ pub const Authority = struct {
         if (check == .directory and (backend != .raft or witness.len == 0)) return error.InvalidSnapshot;
         var name_buf: [96]u8 = undefined;
         const expected = payloadIdentity(try self.name(&name_buf, group, index));
-        var payload_id: []u8 = undefined;
-        var frames = try codec.Opener.initScopedWithKeyId(a, self.provider, reader, expected, @min(max_bytes, payload_limit), &payload_id);
-        defer a.free(payload_id);
+        var frames = try codec.Opener.initScoped(a, self.provider, reader, expected, @min(max_bytes, payload_limit));
         defer frames.deinit(a);
         if (frames.manifest.bytes.len != 16) return error.InvalidGroupStateSnapshot;
-        const payload: record.KeyDependency = .{ .identity = expected, .key_id = payload_id, .cipher = frames.header.envelope_cipher };
+        const payload = frames.header.registration.value;
         var keys: TransferKeys = .{
             .index = index,
             .payload = try payload.dupe(a),
