@@ -40,26 +40,36 @@ type recoveryReceipt struct {
 // Report a known interruption only from the final machine-written suffix.
 // This hint cannot authorize a retry. Antfly checks the current selection,
 // model pin, page binding and cursor before making another call.
-var interruptedRecovery = regexp.MustCompile(`; region_recovery=(Timeout|ReadRequestTimeout|ReadExecutionTimeout|ReadModelLoadTimeout|InferenceCapacityUnavailable|InferenceUpstreamRateLimited|RecoveryWindowElapsed)(?:; region_preflight=true)?; region_calls=([0-8])$`)
+var interruptedRecovery = regexp.MustCompile(`; region_recovery=(Timeout|ReadRequestTimeout|ReadExecutionTimeout|ReadModelLoadTimeout|InferenceCapacityUnavailable|InferenceUpstreamRateLimited|RecoveryWindowElapsed)(; region_preflight=true)?; region_calls=([0-8])$`)
 
 func recoveryInterruption(warning string, receipt recoveryReceipt) string {
+	code, _ := recoveryProgress(warning, receipt)
+	return code
+}
+
+// A failure during preflight leaves all counted slots complete. Otherwise
+// the last call was attempted but cannot have supplied a valid observation.
+func recoveryProgress(warning string, receipt recoveryReceipt) (code string, completed int) {
 	if warning == "" {
-		return ""
+		return "", 0
 	}
 	m := interruptedRecovery.FindStringSubmatch(warning)
 	if m == nil {
-		return ""
+		return "", 0
 	}
-	calls := int(m[2][0] - '0')
+	calls := int(m[3][0] - '0')
 	if calls == 0 {
 		if receipt != (recoveryReceipt{}) {
-			return ""
+			return "", 0
 		}
 	} else if calls != receipt.Calls || receipt.Outcome != "failed" ||
 		(receipt.Route != "detected" && receipt.Route != "quality_retry") || !reviewDigest.MatchString(receipt.ModelHash) {
-		return ""
+		return "", 0
 	}
-	return m[1]
+	if calls > 0 && m[2] == "" && m[1] != "RecoveryWindowElapsed" {
+		calls--
+	}
+	return m[1], calls
 }
 
 // Emit only known machine codes, never the page text or an arbitrary

@@ -97,14 +97,15 @@ type reviewCandidate struct {
 	Text   string        `json:"text"`
 }
 type reviewCandidates struct {
-	Match     string            `json:"v1_match,omitempty"`
-	Draft     string            `json:"draft,omitempty"`
-	Draftable bool              `json:"draftable,omitempty"`
-	WholePage bool              `json:"whole_page,omitempty"`
-	Width     int               `json:"width"`
-	Height    int               `json:"height"`
-	Reader    string            `json:"recovery_reader"`
-	Items     []reviewCandidate `json:"candidates"`
+	Incomplete bool              `json:"incomplete,omitempty"`
+	Match      string            `json:"v1_match,omitempty"`
+	Draft      string            `json:"draft,omitempty"`
+	Draftable  bool              `json:"draftable,omitempty"`
+	WholePage  bool              `json:"whole_page,omitempty"`
+	Width      int               `json:"width"`
+	Height     int               `json:"height"`
+	Reader     string            `json:"recovery_reader"`
+	Items      []reviewCandidate `json:"candidates"`
 }
 
 // Match ocr_region_recovery.containsCode. A partial serial number
@@ -214,14 +215,26 @@ func (g alternateEvidence) reviewCandidates() *reviewCandidates {
 	// the second band failed. Require a bound detail and a review receipt
 	// even in that case. Never turn a band into a full-page suggestion.
 	bands := receipt.Route == "regions" && receipt.Calls <= 3
-	if (!plain && receipt.Route != "detected" && !bands) || receipt.Outcome != "review" || receipt.Calls < 1 || receipt.Calls > 8 || len(g.Grounding) == 0 || len(g.Grounding) > 2<<20 {
+	if (!plain && receipt.Route != "detected" && !bands) || receipt.Calls < 1 || receipt.Calls > 8 || len(g.Grounding) == 0 || len(g.Grounding) > 2<<20 {
 		return nil
+	}
+	// Detected crops can resume at the interrupted slot. The failed
+	// receipt belongs to the retry cursor. Preserve it, and expose only
+	// observations from earlier completed slots to the private preview.
+	observed := receipt.Calls
+	incomplete := receipt.Outcome != "review"
+	if incomplete {
+		code, completed := recoveryProgress(g.Warning, receipt)
+		if receipt.Route != "detected" || code == "" || completed == 0 {
+			return nil
+		}
+		observed = completed
 	}
 	var page struct {
 		Version int `json:"version"`
 		reviewCandidates
 	}
-	if json.Unmarshal([]byte(g.Grounding), &page) != nil || page.Version != 1 || page.Width <= 0 || page.Height <= 0 || page.Width != g.Width || page.Height != g.Height || len(page.Items) == 0 || len(page.Items) > receipt.Calls || len(page.Reader) == 0 || len(page.Reader) > 1024 {
+	if json.Unmarshal([]byte(g.Grounding), &page) != nil || page.Version != 1 || page.Width <= 0 || page.Height <= 0 || page.Width != g.Width || page.Height != g.Height || len(page.Items) == 0 || len(page.Items) > observed || len(page.Reader) == 0 || len(page.Reader) > 1024 {
 		return nil
 	}
 	if fmt.Sprintf("%x", sha256.Sum256([]byte(page.Reader))) != receipt.ModelHash {
@@ -252,6 +265,7 @@ func (g alternateEvidence) reviewCandidates() *reviewCandidates {
 	}
 	// A detector crop can span the raster. Derive this from the validated
 	// receipt and geometry, never a flag embedded in the reader output.
+	page.Incomplete = incomplete
 	page.WholePage = plain && page.Items[0].Detail == nil
 	// The embedded frame is model output. It cannot authorize a draft.
 	page.Draftable = false

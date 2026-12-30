@@ -146,7 +146,7 @@ function reviewLocation(evidence, item) {
   const render = detail?.dpi ? ` · ${detail.width}×${detail.height} at ${detail.dpi} dpi` : "";
   const angle = detail?.rotation_ccw ? ` · rotated ${detail.rotation_ccw}° counterclockwise` : "";
   const barcode = detail?.code128 ? ` · Code 128 ${detail.code128} (${detail.corroborated ? "matches reading" : "verify separately"})` : "";
-  return location + render + angle + barcode;
+  return location + render + angle + barcode + (evidence.incomplete ? " · recovery interrupted after this observation" : "");
 }
 
 function reviewControls(side, original, page, version, pipeline) {
