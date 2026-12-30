@@ -8667,12 +8667,7 @@ pub const Store = struct {
     /// behavior for a store with no managed consumers.
     pub fn serviceRetirement(self: *Store, is_owner: bool, budget: replay_chunks.RetirementBudget) !replay_chunks.RetirementStats {
         if (!is_owner) return error.RetirementRequiresOwner;
-        const requested = self.retirement_queue.requested();
-        var safe_ceiling = try apply_state.minAppliedSequenceAcrossAllConsumers(self.allocator, self);
-        if (self.extra_consumer_progress_fn) |fn_| {
-            safe_ceiling = @min(safe_ceiling, try fn_(self.extra_consumer_progress_ctx.?, self.allocator));
-        }
-        const target = replay_chunks.clampRetireTarget(requested, safe_ceiling);
+        const target = try self.retirement_queue.captureTarget(self.allocator, self) orelse return .{ .done = false };
         return try retireReplaySlice(self, "", false, target, budget, false);
     }
 };

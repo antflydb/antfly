@@ -69,6 +69,27 @@ pub fn clampRetireTarget(requested_up_to: u64, min_consumer_progress: u64) u64 {
 pub const RetirementQueue = struct {
     requested_through: @import("antfly_platform").atomic.Value(u64) = .init(0),
 
+    cursor_rewinds: @import("antfly_platform").atomic.Value(u64) = .init(0),
+
+    /// Called after persisting the earlier cursor, before releasing its
+    /// repair pin. A retirement sample never survives closing the store.
+    pub fn noteCursorRestored(self: *RetirementQueue) void {
+        _ = self.cursor_rewinds.fetchAdd(1, .release);
+    }
+
+    pub fn captureTarget(self: *const RetirementQueue, alloc: std.mem.Allocator, store: anytype) !?u64 {
+        const before = self.cursor_rewinds.load(.acquire);
+        const limit = self.requested();
+        var ceiling = try @import("apply_state.zig").minAppliedSequenceAcrossAllConsumers(alloc, store);
+        if (store.extra_consumer_progress_fn) |provider| {
+            ceiling = @min(ceiling, try provider(store.extra_consumer_progress_ctx.?, alloc));
+        }
+        // Never pair a successor's cursor with the predecessor's released
+        // pin. A later rollback is covered by this sample's cursor or pin.
+        if (self.cursor_rewinds.load(.acquire) != before) return null;
+        return clampRetireTarget(limit, ceiling);
+    }
+
     pub fn request(self: *RetirementQueue, min_progress: u64) void {
         var current = self.requested_through.load(.monotonic);
         while (min_progress > current) {

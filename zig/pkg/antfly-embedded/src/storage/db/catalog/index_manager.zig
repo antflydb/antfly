@@ -27721,6 +27721,19 @@ pub const IndexManager = struct {
             txn.delete(&key(name)) catch |err| if (err != error.NotFound) return err;
         }
 
+        fn read(txn: anytype, name: []const u8) !?[48]u8 {
+            const raw = txn.get(&key(name)) catch |err| switch (err) {
+                error.NotFound => return null,
+                else => return err,
+            };
+            if (raw.len != 48) return error.IndexGenerationManifestMismatch;
+            return raw[0..48].*;
+        }
+
+        fn localTo(value: *const [48]u8, root: u128) bool {
+            return std.mem.readInt(u128, value[0..16], .little) == root;
+        }
+
         fn seal(root: u128, cfg: types.IndexConfig, generation: u64, ready: [32]u8) ![48]u8 {
             if (root == 0 or generation == 0) return error.ArtifactRepairRequired;
             var material: [72]u8 = undefined;
@@ -27741,16 +27754,11 @@ pub const IndexManager = struct {
         const store = self.primary_store orelse return if (ready == null) {} else mismatch;
         var txn = try store.beginProbeTxn();
         defer txn.abort();
-        const raw = txn.get(&PromotedGraph.key(cfg.name)) catch |err| {
-            if (err != error.NotFound) return err;
-            return if (ready == null) {} else mismatch;
-        };
-        if (raw.len != 48) return mismatch;
-        const value = raw[0..48].*;
+        const value = try PromotedGraph.read(&txn, cfg.name) orelse return if (ready == null) {} else mismatch;
         // Native snapshots flatten graph files to the canonical path on
         // a new root. Loss of the selected pointer on this root is an error.
         if (ready == null) {
-            if (std.mem.readInt(u128, value[0..16], .little) == self.artifact_projection_root) return error.InvalidIndexRootPointer;
+            if (PromotedGraph.localTo(&value, self.artifact_projection_root)) return error.InvalidIndexRootPointer;
             return;
         }
         const progress = (try apply_state.loadProgressTxn(&txn, cfg.name)) orelse return mismatch;
@@ -27928,6 +27936,34 @@ pub const IndexManager = struct {
                 continue;
             };
             if (std.mem.eql(u8, relative[0..separator], candidate_root)) return true;
+        }
+
+        // A lost locator can take its entire canonical directory with it.
+        // A promotion receipt still requires a shadow on this receiver.
+        // Inspect only names in the candidate, so a damaged index cannot
+        // indefinitely pin unrelated repairs.
+        const store = self.primary_store orelse return false;
+        const candidate_path = try std.fs.path.join(self.alloc, &.{ self.base_path, candidate_root, "indexes" });
+        defer self.alloc.free(candidate_path);
+        const children = try self.generationDirectoryNamesAlloc(candidate_path);
+        defer lsm_backend_mod.Storage.freeFileNames(self.alloc, children);
+        if (children.len == 0) return false;
+        var txn = try store.beginProbeTxn();
+        defer txn.abort();
+        for (children) |name| {
+            const receipt = (PromotedGraph.read(&txn, name) catch |err| switch (err) {
+                error.IndexGenerationManifestMismatch => return true,
+                else => return err,
+            }) orelse continue;
+            if (!PromotedGraph.localTo(&receipt, self.artifact_projection_root)) continue;
+            const canonical_path = try std.fs.path.join(self.alloc, &.{ indexes_path, name });
+            defer self.alloc.free(canonical_path);
+            const pointer = (self.readIndexRootPointer(io, canonical_path, name) catch |err| switch (err) {
+                error.InvalidIndexRootPointer => return true,
+                else => return err,
+            }) orelse return true;
+            defer self.alloc.free(pointer.relative);
+            if (std.mem.eql(u8, std.mem.sliceTo(pointer.relative, '/'), candidate_root)) return true;
         }
         return false;
     }

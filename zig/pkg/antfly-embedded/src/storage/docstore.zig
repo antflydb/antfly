@@ -4556,12 +4556,8 @@ pub const DocStore = struct {
     /// historical unclamped behavior for a store with no such consumers.
     pub fn serviceRetirement(self: *DocStore, alloc: Allocator, is_owner: bool, budget: replay_chunks.RetirementBudget) !replay_chunks.RetirementStats {
         if (!is_owner) return error.RetirementRequiresOwner;
-        const requested = self.retirement_queue.requested();
-        var safe_ceiling = try apply_state.minAppliedSequenceAcrossAllConsumers(alloc, self);
-        if (self.extra_consumer_progress_fn) |fn_| {
-            safe_ceiling = @min(safe_ceiling, try fn_(self.extra_consumer_progress_ctx.?, alloc));
-        }
-        return try self.retireReplaySlice(alloc, replay_chunks.clampRetireTarget(requested, safe_ceiling), budget);
+        const target = try self.retirement_queue.captureTarget(alloc, self) orelse return .{ .done = false };
+        return try self.retireReplaySlice(alloc, target, budget);
     }
 
     const ReplayRetirementPlan = struct {

@@ -23544,6 +23544,8 @@ pub const DB = struct {
                         .config_hash = entry.intent.config_hash,
                     });
                 }
+                // Also cover a retry after a lost checkpoint acknowledgement.
+                self.core.store.retirement_queue.noteCursorRestored();
             }
         }
 
