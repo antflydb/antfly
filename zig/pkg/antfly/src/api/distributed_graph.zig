@@ -47,6 +47,7 @@ const algebraic_law = @import("antfly_local_sources").api_local_graph.algebraic_
 const algebraic_planner = @import("antfly_local_sources").api_local_graph.algebraic_planner;
 
 const table_catalog = @import("table_catalog.zig");
+const RouteBudget = @import("antfly_local_sources").api_routing_budget.RouteBudget;
 const hierarchy_graph_index_name = "_hierarchy";
 const metadata_api = @import("../metadata/api.zig");
 const metadata_reconciler = @import("../metadata/reconciler.zig");
@@ -395,37 +396,25 @@ pub const Worker = struct {
         if (self.lifecycle_hook) |hook| hook.reach(event);
     }
 
-    fn monotonicNs(self: Worker) u64 {
-        if (self.fanoutIo()) |io| {
-            return @intCast(std.Io.Clock.now(.awake, io).nanoseconds);
-        }
-        return platform_time.monotonicNs();
+    fn budget(self: Worker) RouteBudget {
+        return .{
+            .clock = .initIo(self.execution_deadline_ns, self.fanoutIo()),
+            .cancellation = self.cancellation,
+        };
     }
 
-    fn budget(self: Worker) table_catalog.RoutingBudget {
-        return .initIo(self.execution_deadline_ns, self.fanoutIo());
-    }
-
-    fn routingDeadline(self: Worker, catalog: table_catalog.CatalogSource) ?u64 {
-        return catalog.deadlineFrom(self.budget());
+    fn routingBudget(self: Worker, catalog: table_catalog.CatalogSource) table_catalog.RoutingBudget {
+        return catalog.translateBudget(self.budget().routing());
     }
 
     fn ensureActive(self: Worker) !void {
-        if (self.cancellation) |value| {
-            if (value.isCancelled()) return error.Cancelled;
-        }
-        if (self.execution_deadline_ns) |deadline_ns| {
-            if (self.monotonicNs() >= deadline_ns) return error.Timeout;
-        }
+        if (self.execution_deadline_ns == null and self.cancellation == null) return;
+        try self.budget().checkpoint();
     }
 
     fn remainingTimeoutMs(self: Worker) !?u32 {
-        const deadline_ns = self.execution_deadline_ns orelse return null;
-        const now_ns = self.monotonicNs();
-        if (now_ns >= deadline_ns) return error.Timeout;
-        const remaining_ns = deadline_ns - now_ns;
-        const rounded_ms = @max(@as(u64, 1), std.math.divCeil(u64, remaining_ns, std.time.ns_per_ms) catch 1);
-        return @intCast(@min(rounded_ms, @as(u64, std.math.maxInt(u32))));
+        if (self.execution_deadline_ns == null) return null;
+        return self.budget().remainingTimeoutMs();
     }
 };
 
@@ -444,7 +433,7 @@ test "distributed graph translates native worker and catalog deadline boundaries
         .execute_graph_hydrate = undefined,
         .fanout_io = Runtime.io,
     } };
-    worker.execution_deadline_ns = worker.budget().deadlineFrom(.init(platform_time.monotonicNs() + std.time.ns_per_s));
+    worker.execution_deadline_ns = worker.budget().clock.deadlineFrom(.init(platform_time.monotonicNs() + std.time.ns_per_s));
     try worker.ensureActive();
     var catalog_io = try @import("vopr").vopr_io.VoprIo.init(.{ .monotonic_ns = 17 * std.time.ns_per_s });
     defer catalog_io.deinit();
@@ -453,13 +442,13 @@ test "distributed graph translates native worker and catalog deadline boundaries
         .vtable = undefined,
         .io = @import("antfly_runtime_abi").io_abi.Borrow.init(&catalog_io.io()),
     };
-    const routed_deadline = worker.routingDeadline(catalog).?;
+    const routed_deadline = worker.routingBudget(catalog).deadline_ns.?;
     try std.testing.expect(routed_deadline > 17 * std.time.ns_per_s);
     try std.testing.expect(routed_deadline <= 18 * std.time.ns_per_s);
     try catalog.budget(routed_deadline).checkpoint();
     runtime.monotonic_ns += std.time.ns_per_s;
     try std.testing.expectError(error.Timeout, worker.ensureActive());
-    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, catalog.budget(worker.routingDeadline(catalog)).checkpoint());
+    try std.testing.expectError(error.CatalogRoutingSnapshotTimeout, worker.routingBudget(catalog).checkpoint());
 }
 
 pub const IncomingSourceGroupsRequest = struct {
@@ -1888,17 +1877,20 @@ fn validateSourceSnapshotGroupSet(
     catalog: table_catalog.CatalogSource,
     table_name: []const u8,
     base_result: db_mod.types.SearchResult,
-    deadline_ns: ?u64,
+    budget: table_catalog.RoutingBudget,
 ) !void {
+    try budget.checkpoint();
     const tokens = base_result.shard_identity_read_generations;
     if (tokens.len == 0) return;
 
-    const group_ids = try table_catalog.resolveGroupsForSpanUntil(alloc, catalog, table_name, "", "", deadline_ns);
+    const group_ids = try table_catalog.resolveGroupsForSpanWithBudget(alloc, catalog, table_name, "", "", budget);
     defer alloc.free(group_ids);
     if (group_ids.len != tokens.len) return error.TopologyChanged;
-    for (group_ids) |group_id| {
+    for (group_ids, 0..) |group_id, index| {
+        try budget.checkpointIndex(index);
         _ = try identityReadGenerationForGroup(null, tokens, group_id);
     }
+    try budget.checkpoint();
 }
 
 pub fn validateMatchingSourceSnapshots(
@@ -2348,8 +2340,19 @@ fn executeCrossRangeWithMatchAnchorsLifecycle(
 
     var request_worker = worker;
     try requireArtifactTraversal(alloc, req);
-    request_worker.execution_deadline_ns = worker.budget().deadlineFrom(.{ .deadline_ns = req.execution_deadline_ns });
-    request_worker.cancellation = req.cancellation;
+    // The request clock may differ from the fanout clock. Never extend an
+    // existing owner deadline or replace its admission with the caller's.
+    if (worker.budget().clock.deadlineFrom(.init(req.execution_deadline_ns))) |deadline|
+        request_worker.execution_deadline_ns = @min(worker.execution_deadline_ns orelse deadline, deadline);
+    // Every wave joins before returning, so the two controls outlive all
+    // borrowed owner requests, including a retry and final result delivery.
+    const controls = table_catalog.AdmissionCancellation{
+        .request = req.cancellation orelse .none,
+        .admission = worker.cancellation orelse .none,
+    };
+    if (req.cancellation != null or worker.cancellation != null)
+        request_worker.cancellation = controls.token();
+    timed_req.cancellation = request_worker.cancellation;
     try request_worker.ensureActive();
     if (emit_source_snapshot) request_worker.reachLifecycle(.{
         .phase = .source_snapshot_acquired,
@@ -2396,10 +2399,11 @@ fn executeCrossRangeOnce(
     // Reject every reported rebuild/conflict/reassignment, while allowing the
     // existing range + generation checks below to validate an unstamped
     // standalone catalog without weakening cross-shard snapshot fencing.
-    try table_catalog.validateDocIdentityReadyForTable(alloc, catalog, table_name);
-    try validateSourceSnapshotGroupSet(alloc, catalog, table_name, base_result, worker.routingDeadline(catalog));
+    const catalog_budget = worker.routingBudget(catalog);
+    try table_catalog.validateIdentityWithBudget(alloc, catalog, table_name, false, catalog_budget);
+    try validateSourceSnapshotGroupSet(alloc, catalog, table_name, base_result, catalog_budget);
     if (match_anchor_source) |source| switch (source) {
-        .materialized => |anchors| try validateSourceSnapshotGroupSet(alloc, catalog, table_name, anchors, worker.routingDeadline(catalog)),
+        .materialized => |anchors| try validateSourceSnapshotGroupSet(alloc, catalog, table_name, anchors, catalog_budget),
         .paged => {},
     };
     worker.reachLifecycle(.{
@@ -2430,8 +2434,7 @@ fn executeCrossRangeOnce(
     var retained = graph_work_budget.RetainedAllocator{ .backing = alloc, .budget = &request_work_budget };
     var grants = query_authorization.ForeignReads.init(retained.allocator(), req.graph_table_read_authorizer);
     defer grants.deinit();
-    var descriptors = GraphDescriptors{ .alloc = retained.allocator(), .budget = catalog.budget(worker.routingDeadline(catalog)) };
-    descriptors.budget.cancellation = worker.cancellation orelse .none;
+    var descriptors = GraphDescriptors{ .alloc = retained.allocator(), .budget = catalog_budget };
     defer descriptors.deinit();
     var scoped = req;
     scoped.graph_table_read_authorizer = grants.authorizer();
@@ -3019,7 +3022,7 @@ const GraphNodeAdmissionContext = struct {
 
     fn graphDescriptor(self: *const GraphNodeAdmissionContext, physical: []const u8) !GraphDescriptor {
         if (self.descriptors) |shared| return shared.get(self.alloc, self.catalog, physical, self.graph_index_name);
-        return readGraphDescriptor(self.alloc, self.catalog, .{}, physical, self.graph_index_name);
+        return readGraphDescriptor(self.alloc, self.catalog, self.worker.routingBudget(self.catalog), physical, self.graph_index_name);
     }
 
     fn ensureTable(
@@ -3067,8 +3070,9 @@ const GraphNodeAdmissionContext = struct {
             }
             allowed = authorization.allowed;
             if (allowed and !std.mem.eql(u8, owned_name, self.source_table)) {
-                allowed = try table_catalog.tableExistsUntil(self.alloc, self.catalog, owned_name, self.worker.routingDeadline(self.catalog));
-                if (allowed) topology_epoch = try table_catalog.topologyEpochUntil(self.alloc, self.catalog, owned_name, self.worker.routingDeadline(self.catalog));
+                const budget = self.worker.routingBudget(self.catalog);
+                allowed = try table_catalog.tableExistsWithBudget(self.alloc, self.catalog, owned_name, budget);
+                if (allowed) topology_epoch = try table_catalog.topologyEpochWithBudget(self.alloc, self.catalog, owned_name, budget);
             }
             requires_hydration = self.source.table_authorizer != null and (authorization.requires_document_admission or authorization.filter_query_json != null);
             if (authorization.filter_query_json) |filter| {
@@ -3536,7 +3540,7 @@ fn executeSingleCrossRange(
 ) !db_mod.types.GraphSearchResult {
     try validateGraphMetricReadsForDistributedTransport(graph_query.query.metrics);
     try validateDistributedPathMetricExecution(graph_query.query);
-    const topology_epoch = try table_catalog.topologyEpochUntil(alloc, catalog, table_name, worker.routingDeadline(catalog));
+    const topology_epoch = try table_catalog.topologyEpochWithBudget(alloc, catalog, table_name, worker.routingBudget(catalog));
     const admission_req = graphNodeAdmissionRequest(req, graph_query);
     var admission = GraphNodeAdmissionContext.init(
         alloc,
@@ -4282,7 +4286,7 @@ const CanonicalEdgeBatch = struct {
             entry.groups = if (self.path_routes) |routes|
                 try a.dupe(u64, try routes.get(reader, state))
             else
-                try table_catalog.resolveGroupsForSpanPinnedUntil(a, reader.catalog, entry.physical, "", "", state.topology_epoch, reader.worker.routingDeadline(reader.catalog));
+                try table_catalog.resolveGroupsForSpanPinnedWithBudget(a, reader.catalog, entry.physical, "", "", state.topology_epoch, reader.worker.routingBudget(reader.catalog));
             entry.groups_loaded = true;
             // An incoming projection has no artifact audience. Leave the
             // complete group set intact and prefetch only scoped edge pages.
@@ -4485,7 +4489,7 @@ const DistributedEdgeReader = struct {
         var scratch = std.heap.ArenaAllocator.init(a);
         defer scratch.deinit();
         const owner = if (try artifact_ids.decodeArtifactPublicIdAlloc(scratch.allocator(), key)) |artifact| artifact.document_id else key;
-        const group_id = (try table_catalog.resolveGroupForKeyPinnedUntil(a, self.catalog, state.table_name, owner, state.topology_epoch, self.worker.routingDeadline(self.catalog))) orelse
+        const group_id = (try table_catalog.resolveGroupForKeyPinnedWithBudget(a, self.catalog, state.table_name, owner, state.topology_epoch, self.worker.routingBudget(self.catalog))) orelse
             return error.TableNotFound;
         try self.admission.preparedEdges();
         const prepared = self.admission.prepared_edges.?;
@@ -4567,7 +4571,7 @@ const DistributedEdgeReader = struct {
 
         const candidate = if (self.prefetched) |batch| batch.table(table_name) else null;
         const cached = if (candidate != null and candidate.?.groups_loaded) candidate else null;
-        const group_ids = if (cached) |entry| entry.groups else try table_catalog.resolveGroupsForSpanPinnedUntil(a, self.catalog, table_state.table_name, "", "", table_state.topology_epoch, self.worker.routingDeadline(self.catalog));
+        const group_ids = if (cached) |entry| entry.groups else try table_catalog.resolveGroupsForSpanPinnedWithBudget(a, self.catalog, table_state.table_name, "", "", table_state.topology_epoch, self.worker.routingBudget(self.catalog));
         defer if (cached == null and group_ids.len > 0) a.free(group_ids);
         if (group_ids.len == 0) return .{ .edges = try a.alloc(graph_mod.Edge, 0) };
 
@@ -4575,13 +4579,13 @@ const DistributedEdgeReader = struct {
         // group first for stable fanout order; duplicate TTL payloads are
         // selected by contributor priority and owner/state key below.
         const source_group_id = if (direction != .in)
-            (try table_catalog.resolveGroupForKeyPinnedUntil(
+            (try table_catalog.resolveGroupForKeyPinnedWithBudget(
                 a,
                 self.catalog,
                 table_state.table_name,
                 key,
                 table_state.topology_epoch,
-                self.worker.routingDeadline(self.catalog),
+                self.worker.routingBudget(self.catalog),
             )) orelse return error.TableNotFound
         else
             null;
@@ -4949,7 +4953,7 @@ const PathEdgeRoutes = struct {
     fn get(self: *@This(), reader: DistributedEdgeReader, state: *GraphAdmissionTableState) ![]const u64 {
         if (self.tables.get(state.table_name)) |entry| return entry.groups;
         const a = self.memory.allocator();
-        const groups = table_catalog.resolveGroupsForSpanPinnedUntil(a, reader.catalog, state.table_name, "", "", state.topology_epoch, reader.worker.routingDeadline(reader.catalog)) catch |err|
+        const groups = table_catalog.resolveGroupsForSpanPinnedWithBudget(a, reader.catalog, state.table_name, "", "", state.topology_epoch, reader.worker.routingBudget(reader.catalog)) catch |err|
             return if (err == error.OutOfMemory and self.memory.denied) error.GraphWorkBudgetExceeded else err;
         errdefer a.free(groups);
         self.tables.put(a, state.table_name, .{ .groups = groups }) catch |err| return if (err == error.OutOfMemory and self.memory.denied) error.GraphWorkBudgetExceeded else err;
@@ -5074,7 +5078,7 @@ const PathEdgeStream = struct {
                 .{ .ttl_now_ns = reader.ttl_now_ns, .work_budget = reader.physical_work_budget },
             ) catch |err| return self.failure(err);
             const owner = if (params.direction != .in and all_groups.len > 1)
-                table_catalog.resolveGroupForKeyPinnedUntil(tracked, reader.catalog, state.table_name, key, state.topology_epoch, reader.worker.routingDeadline(reader.catalog)) catch |err| return self.failure(err)
+                table_catalog.resolveGroupForKeyPinnedWithBudget(tracked, reader.catalog, state.table_name, key, state.topology_epoch, reader.worker.routingBudget(reader.catalog)) catch |err| return self.failure(err)
             else
                 null;
             if (owner) |id| {
@@ -5623,7 +5627,7 @@ const CanonicalMetricBatch = struct {
             try self.routes.ensureUnusedCapacity(a, 1);
             try self.pending_tables.ensureUnusedCapacity(a, 1);
             const allowed = state.allowed and try self.admission.graphIndexAvailable(state, self.index_name);
-            const groups = if (allowed) try table_catalog.resolveGroupsForSpanPinnedUntil(a, self.admission.catalog, physical, "", "", state.topology_epoch, self.worker.routingDeadline(self.admission.catalog)) else try a.alloc(u64, 0);
+            const groups = if (allowed) try table_catalog.resolveGroupsForSpanPinnedWithBudget(a, self.admission.catalog, physical, "", "", state.topology_epoch, self.worker.routingBudget(self.admission.catalog)) else try a.alloc(u64, 0);
             // Epochs are pinned in every hydrate request. A stale route causes
             // the normal whole-query topology retry, rather than partial output.
             std.mem.sort(u64, groups, {}, std.sort.asc(u64));
@@ -5764,14 +5768,14 @@ fn attachCanonicalGraphStepMetrics(
         node.metric_columns = owner;
         node.metric_row = @intCast(row);
     }
-    const metric_groups = try table_catalog.resolveGroupsForSpanPinnedUntil(
+    const metric_groups = try table_catalog.resolveGroupsForSpanPinnedWithBudget(
         alloc,
         admission.catalog,
         expansion_table,
         "",
         "",
         table_state.topology_epoch,
-        worker.routingDeadline(admission.catalog),
+        worker.routingBudget(admission.catalog),
     );
     defer if (metric_groups.len > 0) alloc.free(metric_groups);
     for (metric_groups) |group_id| {
@@ -6274,7 +6278,7 @@ fn executeDistributedConjunctivePattern(
             edge_reader.catalog,
             edge_reader.source_table,
             page,
-            edge_reader.worker.routingDeadline(edge_reader.catalog),
+            edge_reader.worker.routingBudget(edge_reader.catalog),
         );
         try validateMatchingSourceSnapshots(base_result, page);
         try validateMatchAnchorPageOrder(cursor_key, page.hits);
@@ -8500,14 +8504,14 @@ fn batchFrontierByGroup(
         switch (direction) {
             .out => {
                 if (tagged_index_available) {
-                    const group_ids = try table_catalog.resolveGroupsForSpanPinnedUntil(
+                    const group_ids = try table_catalog.resolveGroupsForSpanPinnedWithBudget(
                         alloc,
                         catalog,
                         table_name,
                         "",
                         "",
                         table_state.topology_epoch,
-                        worker.routingDeadline(catalog),
+                        worker.routingBudget(catalog),
                     );
                     defer if (group_ids.len > 0) alloc.free(group_ids);
                     if (group_ids.len == 0) return error.TableNotFound;
@@ -8518,14 +8522,14 @@ fn batchFrontierByGroup(
                     if (!source_state.allowed) return error.TableNotFound;
                     if (try admission.graphIndexAvailable(source_state, index_name)) {
                         const group_ids = source_span_groups orelse blk: {
-                            const resolved = try table_catalog.resolveGroupsForSpanPinnedUntil(
+                            const resolved = try table_catalog.resolveGroupsForSpanPinnedWithBudget(
                                 alloc,
                                 catalog,
                                 source_table,
                                 "",
                                 "",
                                 source_state.topology_epoch,
-                                worker.routingDeadline(catalog),
+                                worker.routingBudget(catalog),
                             );
                             source_span_groups = resolved;
                             break :blk resolved;
@@ -8541,14 +8545,14 @@ fn batchFrontierByGroup(
                 // Outgoing entity-owned rows may live on any producing-owner
                 // shard, including when a split moved the source node away.
                 if (direction == .both and tagged_index_available) {
-                    const group_ids = try table_catalog.resolveGroupsForSpanPinnedUntil(
+                    const group_ids = try table_catalog.resolveGroupsForSpanPinnedWithBudget(
                         alloc,
                         catalog,
                         table_name,
                         "",
                         "",
                         table_state.topology_epoch,
-                        worker.routingDeadline(catalog),
+                        worker.routingBudget(catalog),
                     );
                     defer if (group_ids.len > 0) alloc.free(group_ids);
                     if (group_ids.len == 0) return error.TableNotFound;
@@ -8572,14 +8576,14 @@ fn batchFrontierByGroup(
                             try gop.value_ptr.append(alloc, @intCast(i));
                         } else {
                             const group_ids = source_span_groups orelse blk: {
-                                const resolved = try table_catalog.resolveGroupsForSpanPinnedUntil(
+                                const resolved = try table_catalog.resolveGroupsForSpanPinnedWithBudget(
                                     alloc,
                                     catalog,
                                     source_table,
                                     "",
                                     "",
                                     source_state.topology_epoch,
-                                    worker.routingDeadline(catalog),
+                                    worker.routingBudget(catalog),
                                 );
                                 source_span_groups = resolved;
                                 break :blk resolved;
@@ -8601,14 +8605,14 @@ fn batchFrontierByGroup(
     while (incoming_it.next()) |entry| {
         const table_name = entry.key_ptr.*;
         const table_state = try admission.ensureTable(table_name);
-        const group_ids = try table_catalog.resolveGroupsForSpanPinnedUntil(
+        const group_ids = try table_catalog.resolveGroupsForSpanPinnedWithBudget(
             alloc,
             catalog,
             table_name,
             "",
             "",
             table_state.topology_epoch,
-            worker.routingDeadline(catalog),
+            worker.routingBudget(catalog),
         );
         defer if (group_ids.len > 0) alloc.free(group_ids);
         if (group_ids.len == 0) return error.TableNotFound;
@@ -10128,13 +10132,13 @@ fn hydrateHitsForKeys(
             _ = unique.remove(key);
             return err;
         };
-        const group_id = (try table_catalog.resolveGroupForKeyPinnedUntil(
+        const group_id = (try table_catalog.resolveGroupForKeyPinnedWithBudget(
             alloc,
             catalog,
             table_name,
             key,
             topology_epoch,
-            worker.routingDeadline(catalog),
+            worker.routingBudget(catalog),
         )) orelse return error.TableNotFound;
         const batch = try batches.getOrPut(alloc, group_id);
         if (!batch.found_existing) batch.value_ptr.* = .empty;
@@ -10333,14 +10337,14 @@ pub fn probeIncomingEdgesForKeysWithOptions(
     @memset(physical_routes, null);
 
     const index_identity = options.index_identity orelse (try catalogGraphIndexIdentity(alloc, catalog, table_name, index_name)) orelse return error.IndexNotFound;
-    const group_ids = try table_catalog.resolveGroupsForSpanPinnedUntil(
+    const group_ids = try table_catalog.resolveGroupsForSpanPinnedWithBudget(
         alloc,
         catalog,
         table_name,
         "",
         "",
         topology_epoch,
-        worker.routingDeadline(catalog),
+        worker.routingBudget(catalog),
     );
     defer if (group_ids.len > 0) alloc.free(group_ids);
     if (group_ids.len == 0) return error.TableNotFound;
@@ -13393,6 +13397,14 @@ test "graph edge reads distinguish direct and contributor indexes with one catal
     for (0..2) |_| try std.testing.expect(!(try descriptors.get(a, catalog, "entities", "canonical")).available);
     try std.testing.expectEqual(@as(usize, 3), probe.reads);
     try std.testing.expectEqual(probe.reads, probe.released);
+
+    // A direct predicate reader without the per-attempt cache must use
+    // the same cancellation controls as a cached descriptor lookup.
+    var stopped = std.atomic.Value(bool).init(true);
+    root.descriptors = null;
+    root.worker.cancellation = CancellationToken.fromAtomic(&stopped);
+    try std.testing.expectError(error.Canceled, root.graphDescriptor("docs"));
+    try std.testing.expectEqual(@as(usize, 3), probe.reads);
 }
 
 test "graph edge reads distinguish direct and contributor indexes" {
@@ -14516,6 +14528,69 @@ test "artifact graph expansion stops a transient owner fallback on any sibling d
     try std.testing.expectError(error.Cancelled, stopped.await(std.testing.io));
     var retry = graphReadWave(slots[0..1]);
     try retry.await(std.testing.io);
+}
+
+test "artifact graph expansion keeps both controls and the earlier deadline during identity admission" {
+    const Probe = struct {
+        request: std.atomic.Value(bool) = .init(false),
+        owner: std.atomic.Value(bool) = .init(false),
+        stop_owner: bool = false,
+        deny: bool = false,
+        expected_deadline: u64 = 0,
+        checks: usize = 0,
+
+        fn validate(ptr: *anyopaque, _: std.mem.Allocator, table: []const u8, strict: bool, budget: table_catalog.RoutingBudget) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.checks += 1;
+            try std.testing.expectEqualStrings("docs", table);
+            try std.testing.expect(!strict);
+            try std.testing.expectEqual(@as(?u64, self.expected_deadline), budget.deadline_ns);
+            const stop = if (self.stop_owner) &self.owner else &self.request;
+            stop.store(true, .release);
+            try std.testing.expect(budget.cancellation.isCancelled());
+            if (self.deny) return error.RowPolicyDenied;
+        }
+    };
+    const a = std.testing.allocator;
+    var probe: Probe = .{};
+    const catalog = table_catalog.CatalogSource{ .ptr = &probe, .vtable = &.{
+        .validate_identity_snapshot = Probe.validate,
+        .admin_snapshot = ShortestPathTestHarness.FakeCatalog.adminSnapshot,
+        .free_admin_snapshot = ShortestPathTestHarness.FakeCatalog.freeAdminSnapshot,
+    } };
+    var worker: Worker = .{
+        .ptr = &probe,
+        .vtable = &.{ .execute_graph_expand = undefined, .execute_graph_hydrate = undefined },
+        .cancellation = CancellationToken.fromAtomic(&probe.owner),
+        .execution_deadline_ns = 0,
+    };
+    var request: db_mod.types.SearchRequest = .{
+        .identity_read_generation = 9,
+        .cancellation = CancellationToken.fromAtomic(&probe.request),
+        .execution_deadline_ns = std.math.maxInt(u64),
+        .graph_queries = &.{.{ .name = "walk", .query = .{
+            .query_type = .traverse,
+            .index_name = "graph_idx",
+            .params = .{ .max_depth = 1 },
+            .start_nodes = .{ .keys = &.{"a"} },
+        } }},
+    };
+    const base: db_mod.types.SearchResult = .{ .alloc = a, .hits = &.{}, .total_hits = 0 };
+    try std.testing.expectError(error.Timeout, executeCrossRangeWithMatchAnchors(a, catalog, worker, "docs", request, base, null, .read_index));
+    try std.testing.expectEqual(0, probe.checks);
+
+    worker.execution_deadline_ns = std.math.maxInt(u64) - 1;
+    probe.expected_deadline = worker.execution_deadline_ns.?;
+    try std.testing.expectError(error.Canceled, executeCrossRangeWithMatchAnchors(a, catalog, worker, "docs", request, base, null, .read_index));
+    probe.request.store(false, .release);
+    request.execution_deadline_ns = std.math.maxInt(u64) - 2;
+    probe.expected_deadline = request.execution_deadline_ns.?;
+    probe.stop_owner = true;
+    try std.testing.expectError(error.Canceled, executeCrossRangeWithMatchAnchors(a, catalog, worker, "docs", request, base, null, .read_index));
+    probe.owner.store(false, .release);
+    probe.deny = true;
+    try std.testing.expectError(error.RowPolicyDenied, executeCrossRangeWithMatchAnchors(a, catalog, worker, "docs", request, base, null, .read_index));
+    try std.testing.expectEqual(3, probe.checks);
 }
 
 test "artifact graph expansion rejects cancellation during authorization and revoked targets before retry" {
@@ -17940,7 +18015,7 @@ pub fn testPerShardSnapshotsAcrossGraphPhases(alloc: std.mem.Allocator) !void {
     incomplete_result.shard_identity_read_generations = @constCast(tokens[0..1]);
     try std.testing.expectError(
         error.TopologyChanged,
-        validateSourceSnapshotGroupSet(alloc, FakeCatalog.iface(), "docs", incomplete_result, null),
+        validateSourceSnapshotGroupSet(alloc, FakeCatalog.iface(), "docs", incomplete_result, .{}),
     );
 
     var state = TestState{};

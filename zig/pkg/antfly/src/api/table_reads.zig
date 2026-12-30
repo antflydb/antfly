@@ -17843,6 +17843,12 @@ fn dispatchGraphRemote(
     table_name: []const u8,
     req: anytype,
 ) anyerror!graphResponseType(@TypeOf(req)) {
+    const budget = table_router.RouteBudget.fromRequest(req);
+    const catalog_budget = table_router.catalogBudget(catalog, budget);
+    // A stamped request is for one owner at the admitted cut. Both hosted
+    // and provisioned retries must validate that group before forwarding.
+    if (req.topology_epoch != 0)
+        try table_catalog.validatePinnedGroupTopologyWithBudget(alloc, catalog, table_name, group_id, req.topology_epoch, catalog_budget);
     if (comptime @hasField(@TypeOf(req), "resolved_doc_filter")) {
         if (req.resolved_doc_filter != null) {
             const ctx = req.resolved_doc_filter_wire_context orelse return error.UnsupportedQueryRequest;
@@ -17853,10 +17859,11 @@ fn dispatchGraphRemote(
                 ctx.namespace.table_id,
                 ctx.namespace.shard_id,
                 ctx.namespace.range_id,
-                table_router.catalogBudget(catalog, .fromRequest(req)),
+                catalog_budget,
             );
         }
     }
+    try budget.checkpoint();
     var response = switch (@TypeOf(req)) {
         distributed_graph.GraphExpandRequest => try graphExpandRemote(executor, alloc, base_uri, group_id, table_name, req),
         distributed_graph.GraphHydrateRequest => try graphHydrateRemote(executor, alloc, base_uri, group_id, table_name, req),
@@ -17864,7 +17871,7 @@ fn dispatchGraphRemote(
         else => unreachable,
     };
     errdefer response.deinit(alloc);
-    try table_router.RouteBudget.fromRequest(req).checkpoint();
+    try budget.checkpoint();
     return response;
 }
 
@@ -17883,16 +17890,12 @@ fn executeHostedGraphGroup(
     defer route.deinit(alloc);
     if (!@hasField(@TypeOf(req), "resolved_doc_filter") or req.resolved_doc_filter == null or req.resolved_doc_filter_wire_context != null)
         try preferProjectionOwner(router, alloc, group_id, consistency, &route);
-    const catalog_budget = table_router.catalogBudget(self.catalog, budget);
     switch (route) {
         .local => {
-            const source = try self.groupLocalSourceForGroup(alloc, group_id, table_name, catalog_budget, null);
+            const source = try self.groupLocalSourceForGroup(alloc, group_id, table_name, table_router.catalogBudget(self.catalog, budget), null);
             return dispatchGraphGroup(source, alloc, group_id, table_name, req, consistency);
         },
-        .remote => |remote| {
-            try table_catalog.validateTopologyEpochUntil(alloc, self.catalog, table_name, req.topology_epoch, catalog_budget.deadline_ns);
-            return try dispatchGraphRemote(self.catalog, self.internalExecutor(), alloc, remote.base_uri, group_id, table_name, req);
-        },
+        .remote => |remote| return try dispatchGraphRemote(self.catalog, self.internalExecutor(), alloc, remote.base_uri, group_id, table_name, req),
     }
 }
 
@@ -23356,6 +23359,53 @@ test "graph edges remote preserves failed decode observations" {
     for ([_][]const u8{ "{}", "{\"scanned_rows\":1,\"scanned_rows\":2}", "{\"scanned_rows\":-1}", "{\"scanned_rows\":3} trailing", "{\"scanned_rows\":null}" }) |body| {
         try std.testing.expect(distributed_graph.graphEdgesResponseScannedRows(body) == null);
     }
+}
+
+test "artifact graph expansion rejects cancellation and wrong owner during remote topology validation" {
+    const Probe = struct {
+        stop: bool = true,
+        signal: std.atomic.Value(bool) = .init(false),
+
+        fn validate(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, query: table_catalog.RouteQuery, budget: table_catalog.RoutingBudget) !table_catalog.RouteResult {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqualStrings("docs", table);
+            try std.testing.expect(query == .group and query.group == 7);
+            try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), budget.deadline_ns);
+            if (self.stop) {
+                self.signal.store(true, .release);
+                try std.testing.expect(budget.cancellation.isCancelled());
+            }
+            const groups = try a.alloc(table_catalog.CatalogGroupRoute, 1);
+            groups[0] = .{ .group_id = 8, .range_id = 3, .identity_namespace = .{ .table_id = 1, .shard_id = 8, .range_id = 3 } };
+            return .{ .found = .{
+                .metadata_group_id = 1,
+                .metadata_incarnation = null,
+                .catalog_revision = 2,
+                .table_id = 1,
+                .topology_epoch = 9,
+                .groups = groups,
+            } };
+        }
+    };
+    var probe: Probe = .{};
+    const catalog: table_catalog.CatalogSource = .{ .ptr = &probe, .vtable = &.{
+        .admin_snapshot = SingleGroupReadTestCatalog.adminSnapshot,
+        .free_admin_snapshot = SingleGroupReadTestCatalog.freeAdminSnapshot,
+        .validate_route = Probe.validate,
+    } };
+    var wire: GraphWireProbe = .{};
+    const executor = wire.executor("/graph-hydrate", "");
+    const req: distributed_graph.GraphHydrateRequest = .{
+        .keys = &.{},
+        .topology_epoch = 9,
+        .execution_deadline_ns = std.math.maxInt(u64),
+        .cancellation = db_mod.types.CancellationToken.fromAtomic(&probe.signal),
+    };
+    try std.testing.expectError(error.Canceled, dispatchGraphRemote(catalog, executor, std.testing.allocator, "http://example.test", 7, "docs", req));
+    probe.signal.store(false, .release);
+    probe.stop = false;
+    try std.testing.expectError(error.TopologyChanged, dispatchGraphRemote(catalog, executor, std.testing.allocator, "http://example.test", 7, "docs", req));
+    try std.testing.expectEqual(0, wire.calls);
 }
 
 test "graph hydrate and edges remote reject downgrade in one RPC" {
