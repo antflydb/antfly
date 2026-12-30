@@ -19990,3 +19990,45 @@ Not done:
 - CUDA chat-prompt identity (first-pass argmax and full-loop text, all arms) is queued behind a gate window.
 - The pruned CUDA diffusion tests are queued.
 - The served A/B was not run.
+
+## DiffusionGemma: self-conditioning inside the planned refinement, 2026-12-30
+
+The self-conditioning soft signal is now projected inside `Planned.refine`. The refinement takes the sampler's widened BF16 rows (`[256, 262144]` F32), adopted by role as before, and runs `projectSoftSignal` as plan nodes: wide-row softmax, the probabilities times the tied `[vocab, hidden]` table in its source layout, scale by sqrt(hidden), BF16 publication. The eager, host-staged projection (`TextModel.projectSignal*`, `projectDeviceSignal`, 16-row tiles with a host upload) is deleted.
+
+What changed:
+- **Two new ComputeBackend entries, both plan-recordable.** `wideRowSoftmax` (`WideRowSoftmaxRequest`) is CUDA's four-elements-per-lane, 1,024-thread row kernel, the former free function `wideRowSoftmaxF32`. `bf16SourceLinear` (`Bf16SourceLinear`, now also the payload of `Bf16SourceOperation.linear`) is the source-layout BF16 GEMM with `reference_weight_layout = .column_major`. The union entry `bf16SourceOperation` can't be recorded, because the plan wrapper classifies a union request as hidden. Both entries decline (null) where the backend has no such arithmetic. The forward then falls back to `primSoftmax`, BF16 rounding, an F32 `primDotGeneral` and BF16 rounding, which is how Metal runs it.
+- **Device sampling on every CUDA GPU.** `TextRequest` samples on the device wherever the categorical-entropy kernel is loaded. `ANTFLY_DIFFUSIONGEMMA_CUDA_DEVICE_SAMPLING` is gone. The host sampler (Metal, CPU) now writes F32-widened rows, which one upload hands to the refinement.
+- **CUDA source-linear temporaries in plan frames.** Under a framed plan forward with no execution scope, `SourceLinearTemporary` refused capture (`CudaGraphCaptureUnsafeTempAlloc at bf16SourceLinear`). Every conditioned pass declined its frame and ran twice, which took the default 3-pass loop from 0.75 s to 1.58 s. The temporaries now come from the plan arena's operation scratch, the same place the uncaptured path uses. The plan-memory owner took this as 309a41607e.
+- **Unqualified CUDA uses the vendor F32 GEMM for the contraction.** Without BF16 source arithmetic, `primDotGeneral` over a `[K, N]` F32 table copied a transposed table every pass. DiffusionGemma now enables the CUDA graph BLAS handle on such devices, and the product reads the table in place.
+
+Identity, chat-template prompt, 512 tokens (two blocks), seed 17. Per-pass hashes are of the canvas, argmax, sampled ids and entropies (`ANTFLY_DIFFUSIONGEMMA_TRACE_PASSES`); base is d9042928da's planned forward with the eager conditioning.
+
+| Arm (GB10 unless noted) | Per-pass hashes | Committed ids | Passes |
+|---|---|---|---|
+| Default (resident text, uploaded banks) | identical | identical | 5 / 5 |
+| Mapped banks | identical | identical | 5 / 5 |
+| Unqualified, F32 `primDotGeneral` (intermediate build) | argmax and sampled identical; entropies differ (device sampler against host) | identical | 5 / 5 |
+| Unqualified, vendor F32 GEMM (final) | block 0 pass 2 argmax differs | 1 of 512 differs: position 11 is `<end_of_turn>` (106) instead of `<eos>` (1) after "The capital of France is Paris." | 6 / 5 |
+| Metal (wolfspider, banks streamed from the file) | argmax and sampled identical every pass; entropies of conditioned passes differ (one 256-row product instead of 16-row tiles) | identical, and equal to the CUDA ids | 6 / 6 |
+
+The unqualified arm was free to change arithmetic. Its answer text is unchanged, and the one changed token ends the chat turn, as the template expects. It was checked against today's text only, not against vLLM.
+
+Timing: GB10, exclusive priority lane, quiet GPU before each run, no gate window, ReleaseFast pruned dev CLI, base and new interleaved. Full 256-token loop on the chat prompt (3 passes; prefill and block encode included), runs 1–3 after the recording run. All rows run the planned forward. Base's conditioning ran eager, outside the plan.
+
+| Arm | Base loop, s | New loop, s | Passes |
+|---|---|---|---|
+| Default | 0.746 / 0.753 / 0.771 | 0.753 / 0.763 / 0.770 | 3 / 3 |
+| Mapped banks | 0.777 / 0.782 / 0.786 | 0.772 / 0.778 / 0.780 | 3 / 3 |
+| Unqualified | 13.15 / 13.66 / 14.51 | 1.627 / 1.633 / 1.635 | 3 / 4 |
+
+A second default-only round in the same lane (base, new, base, new; runs 1–6 each) gives a pooled median of 0.7365 s for base and 0.739 s for new, a difference of 0.3%, inside run-to-run noise. New's spread was 0.737–0.759 s and base's 0.732–0.757 s.
+
+Unqualified passes drop from about 4.3 s to about 0.33 s (inferred: loop minus about 0.3 s of prefill and encode, divided by passes). The unconditioned unqualified pass is 0.305 s. The first, recording run of a new process is slower than base: 1.66 s against 1.33 s on default, because the conditioned refinement now records with the projection inside it.
+
+Tests (pruned CUDA Debug test binary, GB10): "DiffusionGemma soft-signal projection records in a CUDA plan and matches its eager call bit for bit" (with and without BF16 source arithmetic; recording and guided replay), the CUDA categorical-entropy test, the three host-sampler tests and the request-size test pass. The captured-logits sampler test skips without its fixture. `scripts/check_pruned_builds.sh --families diffusion_gemma` passes all four builds.
+
+Not done:
+- Metal has no device sampler. The CUDA kernel reduces in f64, which Metal lacks, so a port needs its own reduction order and its own qualification.
+- Metal declines both new entries and runs the generic ops. No Metal-specific kernel was added, because nothing measured needs one. Metal per-pass timing was not taken: wolfspider streams the 50 GB checkpoint from a USB drive.
+- The one-off `CudaGraphCaptureUnsafeTempAlloc at logitSoftcap` per process is untouched. The plan-memory owner attributes it to a module loaded lazily inside the first capture.
+- The served A/B and the vLLM text comparison were not run for this change.

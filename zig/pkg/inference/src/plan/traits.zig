@@ -206,6 +206,8 @@ pub fn entry(comptime op: Op) Entry {
         .concatRows2D => .{ .behavior = .pure },
         .reshape2D => .{ .behavior = .pure },
         .addLayerNorm => .{ .behavior = .pure },
+        .bf16SourceLinear => .{ .behavior = .pure },
+        .wideRowSoftmax => .{ .behavior = .pure },
         else => .{},
     };
 }
