@@ -11941,6 +11941,7 @@ pub const MetadataHttpService = struct {
     }
 
     const TimelineActivation = @import("storage/statement_activation.zig");
+    const statement_rpc = @import("../api/distributed_txn.zig");
 
     /// Borrowed discovery material is valid only for this work-holder
     /// generation and only while its originating round is running.
@@ -12290,7 +12291,7 @@ pub const MetadataHttpService = struct {
                     parents.?.deliver(parents.?.ptr, a, route.group, name, table, id, attempt, retire)
                 else
                     rpc.fetchStatementParent(&client, candidate.api_url, route.group, name, table, id, attempt, retire)) catch |err| {
-                    if (err == error.OutOfMemory) return err;
+                    if (statement_rpc.terminalStatementDeliveryFailure(err)) return err;
                     if (!retire and route.quepaxa == null and candidate.node_id == route.placement.node and
                         err != error.TopologyChanged) return err;
                     failure = err;
@@ -12436,13 +12437,13 @@ pub const MetadataHttpService = struct {
                 var attempt = request;
                 attempt.deadline_ns = @min(request.deadline_ns.?, statementBudget(request).nowNs() +| delivery.limit);
                 const local = if (installer) |host| host.deliver(host.ptr, candidate.node_id, term, current.name, table, range.group, id, attempt) catch |err| {
-                    if (err == error.OutOfMemory) return err;
+                    if (statement_rpc.terminalStatementDeliveryFailure(err)) return err;
                     failure = err;
                     continue;
                 } else null;
                 if (local == null and candidate.api_url.len == 0) continue;
                 const receipt = local orelse @import("../api/distributed_txn.zig").fetchStatementSuccessor(&client, candidate.api_url, range.group, current.name, table, id, statementBudget(attempt)) catch |err| {
-                    if (err == error.OutOfMemory) return err;
+                    if (statement_rpc.terminalStatementDeliveryFailure(err)) return err;
                     failure = err;
                     continue;
                 };
@@ -12674,6 +12675,27 @@ pub const MetadataHttpService = struct {
                 fn run(slot: *@This(), driver: *const Driver, plan: TimelineActivation.Intent, digest: [32]u8, route: TimelineActivation.Range) void {
                     slot.result = driver.installer.deliver(driver.installer.ptr, plan, digest, route, driver.request);
                 }
+
+                // A denial or malformed proof must win over a placement miss
+                // even if the failed voter completed first. Rebinding needs
+                // positive evidence of a move, never just an invalid reply.
+                fn retryFailure(slots: []const Delivery) !?anyerror {
+                    var retry: ?anyerror = null;
+                    var terminal: ?anyerror = null;
+                    for (slots) |*slot| {
+                        _ = slot.result catch |err| {
+                            if (statement_rpc.deniedStatementAuthority(err)) return err;
+                            if (statement_rpc.terminalStatementDeliveryFailure(err)) {
+                                terminal = err;
+                            } else if (retry == null or retry.? == error.StorageBusy) {
+                                retry = err;
+                            }
+                            continue;
+                        };
+                    }
+                    if (terminal) |err| return err;
+                    return retry;
+                }
             };
 
             // Each remote range installs the same immutable intent independently.
@@ -12698,19 +12720,9 @@ pub const MetadataHttpService = struct {
                         try group.await(io);
                     }
                     try self.checkpoint();
-                    // A placement miss must not start a repair while another
-                    // member of this same batch reports cancellation or OOM.
-                    var failure: ?anyerror = null;
-                    for (slots[0..count], replies[first..][0..count], plan.ranges[first..][0..count]) |slot, *ack, route| {
-                        ack.* = slot.result catch |err| switch (err) {
-                            error.Canceled, error.Cancelled, error.OutOfMemory => return err,
-                            else => {
-                                // Preserve placement failures even when another
-                                // member was still applying its prefix.
-                                if (failure == null or failure.? == error.StorageBusy) failure = err;
-                                continue;
-                            },
-                        };
+                    const failure = try Delivery.retryFailure(slots[0..count]);
+                    for (slots[0..count], replies[first..][0..count], plan.ranges[first..][0..count]) |*slot, *ack, route| {
+                        ack.* = slot.result catch continue;
                         try ack.validatePosition(route);
                     }
                     if (failure) |err| {
@@ -12820,7 +12832,7 @@ pub const MetadataHttpService = struct {
                             rpc.fetchStatementOwner(&client, candidate.api_url, group_id, name, table_id, challenge, attempt, drain)) catch |err| {
                             if (comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace)
                                 std.log.warn("statement discovery failed group={d} voter={d} drain={} err={s}", .{ group_id, candidate.node_id, drain, @errorName(err) });
-                            if (err == error.OutOfMemory) return err;
+                            if (statement_rpc.terminalStatementDeliveryFailure(err)) return err;
                             // A lost freeze reply followed by a busy inspection
                             // cannot be turned into a vote for rollback. Only
                             // this probe is tied to a previously chosen signer.
@@ -24249,6 +24261,25 @@ test "statement recovery verifies mounted voters in the entire durable cover" {
     for ([_]metadata_storage.TransitionCommand{ .{ .prepare_statement_timeline = bytes }, .{ .activate_statement_timeline = "ack" } }) |cmd| {
         try std.testing.expect(try DecoderProbe.inspect(a, &.{cmd}) == .statement);
     }
+}
+
+test "statement recovery never rebinds a rejected installation batch to another voter" {
+    const Delivery = MetadataHttpService.StatementActivationDriver.Delivery;
+    const moved = Delivery{ .result = error.InvalidTimelineOwner };
+    const busy = Delivery{ .result = error.StorageBusy };
+    try std.testing.expectEqual(@as(?anyerror, error.InvalidTimelineOwner), try Delivery.retryFailure(&.{ busy, moved }));
+    try std.testing.expectEqual(@as(?anyerror, error.InvalidTimelineOwner), try Delivery.retryFailure(&.{ moved, busy }));
+    try std.testing.expectEqual(@as(?anyerror, error.StorageBusy), try Delivery.retryFailure(&.{busy}));
+    for ([_]anyerror{
+        error.Canceled,                   error.OutOfMemory,                          error.Forbidden,             error.RowPolicyDenied,
+        error.StoreRootEnrollmentChanged, error.StatementStoreRootEnrollmentRequired, error.InvalidInstallRequest, error.InvalidTimelineBaseline,
+        error.ResponseTooLarge,
+    }) |failure| {
+        const rejected = Delivery{ .result = failure };
+        try std.testing.expectError(failure, Delivery.retryFailure(&.{ busy, moved, rejected }));
+        try std.testing.expectError(failure, Delivery.retryFailure(&.{ rejected, moved, busy }));
+    }
+    try std.testing.expectError(error.Forbidden, Delivery.retryFailure(&.{ .{ .result = error.Canceled }, .{ .result = error.Forbidden }, moved }));
 }
 
 test "statement recovery skips a departing serving replica before successor delivery" {

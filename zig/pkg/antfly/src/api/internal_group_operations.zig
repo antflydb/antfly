@@ -405,6 +405,27 @@ test "participant resolution separates admission from ambiguous delivery across 
     try std.testing.expectEqual(5, fixture.calls);
 }
 
+test "participant resolution separates admission from ambiguous delivery on status denial" {
+    const Fixture = struct {
+        calls: usize = 0,
+        fn denied(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId, _: u64) anyerror!?db_mod.types.TxnStatus {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            return error.RowPolicyDenied;
+        }
+    };
+    var fixture: Fixture = .{};
+    const local = Operations{
+        .reads = null,
+        .shard_db_adapter = null,
+        .writes = .{ .ptr = &fixture, .vtable = &.{ .batch = undefined, .txn_status_group_authoritative_local_until = Fixture.denied } },
+    };
+    try std.testing.expectError(error.Forbidden, local.txnStatus(std.testing.allocator, .{ .deadline_ns = std.math.maxInt(u64) }, 7, "docs", @splat(1)));
+    try std.testing.expectEqual(1, fixture.calls);
+    try std.testing.expectEqual(error.Forbidden, Operations.resolutionFailure(error.AccessDenied, true));
+    try std.testing.expectEqual(error.Forbidden, Operations.acknowledgementFailure(error.Unauthorized));
+}
+
 test "participant resolution separates admission from ambiguous delivery" {
     for ([_]anyerror{ error.ReadUnavailable, error.PreDispatchDecisionAdmissionUnavailable, error.StorageOwnerAdmissionPending }) |err|
         try std.testing.expectEqual(error.StorageReadTemporarilyUnavailable, Operations.acknowledgementFailure(err));
@@ -1176,6 +1197,7 @@ pub const Operations = struct {
     }
 
     fn resolutionFailure(err: anyerror, committed: bool) Error {
+        if (@import("antfly_local_sources").api_query_response.permissionFailure(err)) return error.Forbidden;
         return switch (err) {
             error.OnlineSourcePinPending => error.EnrichmentRetryInProgress,
             error.RetainedEffectsFull, error.HistoryFull => if (committed) error.EnrichmentRetryInProgress else error.Unavailable,
@@ -1256,7 +1278,7 @@ pub const Operations = struct {
             error.Canceled, error.Cancelled => return error.Canceled,
             error.UnsupportedOperation => return error.Unsupported,
             error.UnknownGroup, error.TxnNotFound => return error.NotFound,
-            else => return error.Internal,
+            else => return if (@import("antfly_local_sources").api_query_response.permissionFailure(err)) error.Forbidden else error.Internal,
         }) orelse error.NotFound;
     }
 

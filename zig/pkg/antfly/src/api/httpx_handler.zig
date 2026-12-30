@@ -7336,6 +7336,8 @@ pub const AntflyApiHandler = struct {
             return textResponse(ctx, @import("relational_row_errors.zig").status(reason), @errorName(reason));
         if (@import("relational_integrity_errors.zig").classify(err)) |relational_error|
             return textResponse(ctx, 409, @errorName(relational_error));
+        if (@import("antfly_local_sources").api_query_response.permissionFailure(err))
+            return textResponse(ctx, 403, "transaction access denied");
         if (txnErrorProvesNotProposed(err, phase))
             try ctx.setHeader(distributed_txn_contract.pre_decision_outcome_header, distributed_txn_contract.pre_decision_not_proposed_v1);
         return switch (err) {
@@ -7474,10 +7476,11 @@ pub const AntflyApiHandler = struct {
         }) catch |err| {
             if (comptime @hasDecl(@import("root"), "statement_terminal_trace") and @import("root").statement_terminal_trace)
                 std.log.warn("statement installation deferred group={d} deadline={?d} err={s}", .{ params.group_id, request.deadline_ns, @errorName(err) });
+            if (distributed_txn.deniedStatementAuthority(err)) return textResponse(ctx, 403, "statement installation denied");
             if (@import("http_client.zig").ApiHttpClient.statementInstallDeferral(err)) |body_text|
                 return textResponse(ctx, 503, body_text);
             switch (err) {
-                error.InvalidInstallRequest => return textResponse(ctx, 400, "invalid installation request"),
+                error.InvalidInstallRequest, error.InvalidTimelineBaseline, error.InvalidTimelineRecord => return textResponse(ctx, 400, "invalid installation request"),
                 error.TopologyChanged, error.CatalogGenerationChanged, error.InvalidTableTransitionFence => return textResponse(ctx, 409, "topology changed"),
                 else => return textResponse(ctx, 503, "installation unavailable"),
             }
@@ -7485,6 +7488,11 @@ pub const AntflyApiHandler = struct {
         // The encoded page is owned by the donor until JSON serialization.
         defer if (ack == .merge_page) ctx.allocator.free(ack.merge_page);
         return ctx.json(ack);
+    }
+
+    fn statementStatusFailure(ctx: *httpx.Context, err: anyerror, message: []const u8) !httpx.Response {
+        if (distributed_txn.deniedStatementAuthority(err)) return textResponse(ctx, 403, "statement access denied");
+        return textResponse(ctx, 503, message);
     }
 
     fn internalTxnStatus(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -7511,7 +7519,7 @@ pub const AntflyApiHandler = struct {
                 const cancellation = requestCancellation(ctx);
                 const sample = distributed_txn.readStatementClock(reader, ctx.allocator, params.group_id, params.table_name, body, deadline_ns, cancellation.token()) catch |err| switch (err) {
                     error.InvalidParticipantRequest => return textResponse(ctx, 400, "invalid assignment request"),
-                    else => return textResponse(ctx, 503, "assignment unavailable"),
+                    else => return statementStatusFailure(ctx, err, "assignment unavailable"),
                 };
                 return ctx.json(sample);
             }
@@ -7519,7 +7527,7 @@ pub const AntflyApiHandler = struct {
                 const port = reader.handoff orelse return textResponse(ctx, 503, "decision delivery unavailable");
                 const ack = distributed_txn.acceptDecisionHandoff(port, ctx.allocator, params.group_id, params.table_name, body, deadline_ns) catch |err| switch (err) {
                     error.InvalidParticipantRequest => return textResponse(ctx, 400, "invalid handoff request"),
-                    else => return textResponse(ctx, 503, "decision delivery unavailable"),
+                    else => return statementStatusFailure(ctx, err, "decision delivery unavailable"),
                 };
                 return ctx.json(ack);
             }
@@ -7527,7 +7535,7 @@ pub const AntflyApiHandler = struct {
                 error.InvalidParticipantRequest => return textResponse(ctx, 400, "invalid participant request"),
                 error.TopologyChanged, error.CatalogGenerationChanged => return textResponse(ctx, 409, "topology changed"),
                 error.RaftApplyWriterUnavailable, error.StorageBusy, error.ReadUnavailable => return textResponse(ctx, 503, @import("http_client.zig").ApiHttpClient.statement_participant_busy),
-                else => return textResponse(ctx, 503, "statement participant unavailable"),
+                else => return statementStatusFailure(ctx, err, "statement participant unavailable"),
             };
             return ctx.json(result);
         }

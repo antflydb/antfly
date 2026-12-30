@@ -5658,13 +5658,26 @@ pub const ApiHttpClient = struct {
         return self.fetchGroupTxnControl(base_uri, group_id, table_name, body, timeout_ms, .handoff);
     }
 
-    pub fn fetchGroupStatementInstall(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, body: []const u8, timeout_ms: u32) !QueryResponse {
-        return self.fetchGroupTxnControl(base_uri, group_id, table_name, body, timeout_ms, .install);
+    pub fn fetchGroupStatementInstall(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, body: []const u8, timeout_ms: u32, cancellation: db_mod.types.CancellationToken) !QueryResponse {
+        return self.fetchStatementProof(base_uri, group_id, table_name, body, timeout_ms, .install, cancellation);
     }
 
-    pub fn fetchStatementMergePage(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, body: []const u8, timeout_ms: u32) !QueryResponse {
+    pub fn fetchStatementMergePage(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, body: []const u8, timeout_ms: u32, cancellation: db_mod.types.CancellationToken) !QueryResponse {
+        return self.fetchStatementProof(base_uri, group_id, table_name, body, timeout_ms, .merge_page, cancellation);
+    }
+
+    fn fetchStatementProof(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, body: []const u8, timeout_ms: u32, operation: TxnControlOperation, cancellation: db_mod.types.CancellationToken) !QueryResponse {
         if (self.internal_service == null) return error.Unauthorized;
-        return self.fetchGroupTxnControl(base_uri, group_id, table_name, body, timeout_ms, .merge_page);
+        try cancellation.check();
+        var control = http_common.RequestCancellation.fromToken(cancellation);
+        var response = self.fetchGroupTxnControlWithCancellation(base_uri, group_id, table_name, body, timeout_ms, operation, &control) catch |err| {
+            if (@import("antfly_local_sources").api_query_response.permissionFailure(err)) return err;
+            try cancellation.check();
+            return err;
+        };
+        errdefer response.deinit(self.alloc);
+        try cancellation.check();
+        return response;
     }
 
     const TxnControlOperation = enum { status, participant, handoff, clock, install, merge_page };
@@ -5731,24 +5744,27 @@ pub const ApiHttpClient = struct {
         const uri = try self.joinRoute(base_uri, path);
         defer self.alloc.free(uri);
 
+        const response_limit: ?usize = switch (operation) {
+            .install => txn_contract.max_split_install_reply_bytes,
+            .merge_page => txn_contract.max_merge_page_reply_bytes,
+            .clock => 1024,
+            else => null,
+        };
         var resp = try self.executeRequest(.{
             .method = .POST,
             .uri = uri,
             .content_type = "application/json",
             .body = body,
             .headers = headers,
-            .max_response_bytes = switch (operation) {
-                .install => txn_contract.max_split_install_reply_bytes,
-                .merge_page => txn_contract.max_merge_page_reply_bytes,
-                .clock => 1024,
-                else => null,
-            },
+            .max_response_bytes = response_limit,
             .timeout_ms = timeout_ms,
             .cancellation = cancellation,
         });
         defer resp.deinit(self.alloc);
         switch (resp.status) {
             200 => {},
+            201...299, 400 => return if (operation == .install or operation == .merge_page) error.InvalidInstallRequest else error.UnexpectedHttpStatus,
+            401, 403 => return error.Forbidden,
             409 => return remoteGroupConflictError(resp.body),
             // A busy native owner conveys no change in leadership. Only
             // classify the exact response for the operation that issued it.
@@ -5763,6 +5779,9 @@ pub const ApiHttpClient = struct {
             },
             else => return error.UnexpectedHttpStatus,
         }
+        // Custom transports can ignore their response limit. Bound the
+        // owned copy before handing it to the proof or clock decoder.
+        if (response_limit) |limit| if (resp.body.len > limit) return error.ResponseTooLarge;
         return .{ .body = try self.alloc.dupe(u8, resp.body) };
     }
 
@@ -6081,6 +6100,9 @@ pub const ApiHttpClient = struct {
                     return error.CommitVisibilityNotSatisfied;
                 return error.UnexpectedHttpStatus;
             },
+            // A denial cannot authorize voter discovery or an ACK fallback.
+            // An explicit unknown write outcome above still takes precedence.
+            401, 403 => return error.Forbidden,
             404 => return if (unsupported_route) error.UnsupportedOperation else error.UnknownGroup,
             405 => return error.UnsupportedOperation,
             409 => return remoteGroupTxnResolveConflictError(resp.body),

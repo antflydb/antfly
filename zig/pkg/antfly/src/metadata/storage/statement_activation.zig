@@ -46,8 +46,7 @@ pub const SignerClaim = struct {
             .classical = member.replica_root_public_key,
         };
         const pin = try catalog.statementSignerPin(group, claim, budget) orelse return error.StatementStoreRootEnrollmentRequired;
-        if (!std.meta.eql(claim.classical, pin.classical) or std.mem.allEqual(u8, &pin.pq_id, 0))
-            return error.InvalidTimelineOwner;
+        if (!pin.complete() or !std.meta.eql(claim.classical, pin.classical)) return error.InvalidTimelineOwner;
         return pin;
     }
 };
@@ -3314,6 +3313,23 @@ test "metadata raft apply store statement frontier requires both enrolled keys a
     try std.testing.expectError(error.UnexpectedToken, std.json.parseFromSlice(Seal, a, "{\"classical\":[],\"digest\":\"\"}", .{}));
     const enrolled = try std.json.Stringify.valueAlloc(a, pin, .{});
     defer a.free(enrolled);
+    const tolerant = std.json.ParseOptions{ .ignore_unknown_fields = true, .duplicate_field_behavior = .use_last };
+    // Proof fields never inherit compatibility exceptions from an envelope.
+    const extra = try std.mem.concat(a, u8, &.{ "{\"extra\":true,", encoded[1..] });
+    defer a.free(extra);
+    try std.testing.expectError(error.UnknownField, record_reader.parseFromSlice(Seal, a, extra, tolerant));
+    const duplicate = try std.mem.concat(a, u8, &.{ enrolled[0 .. enrolled.len - 1], ",", enrolled[1..] });
+    defer a.free(duplicate);
+    try std.testing.expectError(error.DuplicateField, record_reader.parseFromSlice(StatementPin, a, duplicate, tolerant));
+    for ([_]StatementPin{
+        .{ .classical = @splat(0), .pq_id = pin.pq_id },
+        .{ .classical = pin.classical, .pq_id = @splat(0) },
+    }) |missing| {
+        const invalid = try std.json.Stringify.valueAlloc(a, missing, .{});
+        defer a.free(invalid);
+        try std.testing.expectError(error.UnexpectedToken, record_reader.parseFromSlice(StatementPin, a, invalid, tolerant));
+        try std.testing.expectError(error.InvalidTimelineOwner, sealed.verify(.statement_owner, missing, payload));
+    }
     try std.testing.expect(std.mem.indexOf(u8, enrolled, "\"pq_id\":\"") != null);
     var decoded_pin = try std.json.parseFromSlice(StatementPin, a, enrolled, .{});
     defer decoded_pin.deinit();
@@ -3403,6 +3419,15 @@ test "metadata raft apply store statement frontier distinguishes a voter prefix 
     const wire = try std.json.Stringify.valueAlloc(a, .{ .installed = ack }, .{});
     defer a.free(wire);
     try std.testing.expect(wire.len <= local.api_distributed_txn_contract.max_split_install_reply_bytes);
+    // Exercise the owner HTTP writer and the direct reply reader using a
+    // real enrolled proof. Compare against the separately selected pin.
+    const Reply = union(enum) { installed: Ack };
+    const sent = try @import("antfly-json").internal.valueAlloc(a, Reply{ .installed = ack }, .{});
+    defer a.free(sent);
+    try std.testing.expectEqualStrings(wire, sent);
+    const received = try record_reader.parseFromSlice(Reply, a, sent, .{});
+    defer received.deinit();
+    try received.value.installed.verifyPrefix(digest, route, signer.pin(), prefix);
     const inspected = try OwnerProof.signPrefix(challenge, 9, 8, position, 11, prefix, &signer, false);
     try inspected.verifyPrefix(challenge, 9, 8, signer.pin(), config);
     try std.testing.expectError(error.InvalidTimelineOwner, inspected.verify(challenge, 9, 8, signer.pin()));
