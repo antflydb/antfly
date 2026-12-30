@@ -696,9 +696,9 @@ fn batchedDecode(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, mo
         const started = now();
         for (reference) |expected| {
             for (tokens[0..lanes]) |t| same = same and t == expected;
-            var step = try inkling2.stepBatch(cb, allocator, model, pointers[0..lanes], tokens[0..lanes]);
+            var step = try inkling2.stepBatchHead(cb, allocator, model, pointers[0..lanes], tokens[0..lanes], decodeHead(model));
             defer step.deinit();
-            const chosen = (try cb.argmaxRows(step.logits.?, 0, lanes, model.text.unpadded_vocab_size, allocator)) orelse return error.UnsupportedOperation;
+            const chosen = try step.greedy(allocator, model);
             defer allocator.free(chosen);
             try step.commit();
             @memcpy(tokens[0..lanes], chosen);

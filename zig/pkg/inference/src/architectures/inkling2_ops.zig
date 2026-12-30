@@ -1947,7 +1947,17 @@ pub const BatchRows = struct {
     /// F32 soft-capped logits `[lanes, unpadded_vocab_size]`, lane `i` in
     /// row `i`, owned here until `takeLogits`.
     logits: ?CT = null,
+    /// With `Head.hidden`: the normalized rows `[lanes, hidden]` instead of
+    /// the logits, for `greedy`.
+    hidden: ?CT = null,
     committed: bool = false,
+
+    /// Each lane's greedy token: on the backend's greedy head from the
+    /// normalized rows (`Head.hidden`), as a one-row step chooses, or from
+    /// the logits.
+    pub fn greedy(self: *const BatchRows, allocator: std.mem.Allocator, model: *const Model) ![]u32 {
+        return greedyOf(self.cb, allocator, model, @intCast(self.count), self.logits, self.hidden);
+    }
 
     pub fn takeLogits(self: *BatchRows) CT {
         const logits = self.logits.?;
@@ -1970,6 +1980,7 @@ pub const BatchRows = struct {
             lane.freeNext(self.cb);
         }
         if (self.logits) |t| self.cb.free(t);
+        if (self.hidden) |t| self.cb.free(t);
     }
 };
 
@@ -1981,6 +1992,12 @@ pub const BatchRows = struct {
 /// `initAppend` with `max_rows` at least the lane count). Nothing is
 /// committed until `BatchRows.commit`.
 pub fn stepBatch(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, lanes: []const *Sequence, tokens: []const u32) !BatchRows {
+    return stepBatchHead(cb, allocator, model, lanes, tokens, .logits);
+}
+
+/// `stepBatch` stopping where `head` says: `.hidden` keeps the normalized
+/// rows for `BatchRows.greedy`.
+pub fn stepBatchHead(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, lanes: []const *Sequence, tokens: []const u32, head: Head) !BatchRows {
     const text = model.text;
     if (lanes.len == 0 or lanes.len > max_batch_lanes or tokens.len != lanes.len or lanes[0].max_rows < lanes.len) return error.InvalidInkling2Context;
     for (lanes, 0..) |seq, index| {
@@ -2013,7 +2030,9 @@ pub fn stepBatch(cb: *const ComputeBackend, allocator: std.mem.Allocator, model:
     }
     if (state.depth + 1 != block_slots) return error.InvalidResidualSchedule;
     const normalized = try state.mix(try state.block(state.depth), null, state.depth + 1, model.output_query, model.final_norm);
-    result.logits = (try cb.bf16Linear(&.{
+    if (head == .hidden) {
+        result.hidden = try state.release(normalized);
+    } else result.logits = (try cb.bf16Linear(&.{
         .input = normalized,
         .weight = model.unembed,
         .weight_format = model.unembed_format,
@@ -2429,14 +2448,18 @@ pub fn greedy(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *c
 /// The greedy token of each of a step's rows: from its normalized rows on
 /// the backend's greedy head (`Head.hidden`), else from its logits.
 pub fn greedyRows(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, rows: *const Rows) ![]u32 {
+    return greedyOf(cb, allocator, model, rows.rows, rows.logits, rows.hidden);
+}
+
+fn greedyOf(cb: *const ComputeBackend, allocator: std.mem.Allocator, model: *const Model, count: u32, logits_in: ?CT, hidden_in: ?CT) ![]u32 {
     const text = model.text;
-    if (rows.hidden) |hidden| {
-        if (try cb.greedyHead(&.{ .input = hidden, .weight = model.unembed, .rows = rows.rows, .in_width = text.hidden_size, .out_width = text.unpadded_vocab_size, .softcap = text.final_logit_softcapping }, allocator)) |ids| return ids;
-        const logits = (try cb.bf16Linear(&.{ .input = hidden, .weight = model.unembed, .weight_format = model.unembed_format, .rows = rows.rows, .in_width = text.hidden_size, .out_width = text.unpadded_vocab_size, .f32_output = true, .softcap = text.final_logit_softcapping })) orelse return error.UnsupportedOperation;
+    if (hidden_in) |hidden| {
+        if (try cb.greedyHead(&.{ .input = hidden, .weight = model.unembed, .rows = count, .in_width = text.hidden_size, .out_width = text.unpadded_vocab_size, .softcap = text.final_logit_softcapping }, allocator)) |ids| return ids;
+        const logits = (try cb.bf16Linear(&.{ .input = hidden, .weight = model.unembed, .weight_format = model.unembed_format, .rows = count, .in_width = text.hidden_size, .out_width = text.unpadded_vocab_size, .f32_output = true, .softcap = text.final_logit_softcapping })) orelse return error.UnsupportedOperation;
         defer cb.free(logits);
-        return (try cb.argmaxRows(logits, 0, rows.rows, text.unpadded_vocab_size, allocator)) orelse error.UnsupportedOperation;
+        return (try cb.argmaxRows(logits, 0, count, text.unpadded_vocab_size, allocator)) orelse error.UnsupportedOperation;
     }
-    return (try cb.argmaxRows(rows.logits.?, 0, rows.rows, text.unpadded_vocab_size, allocator)) orelse error.UnsupportedOperation;
+    return (try cb.argmaxRows(logits_in.?, 0, count, text.unpadded_vocab_size, allocator)) orelse error.UnsupportedOperation;
 }
 
 /// The head a greedy step asks for on this model.

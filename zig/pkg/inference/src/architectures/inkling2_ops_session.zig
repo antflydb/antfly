@@ -311,9 +311,11 @@ pub const Runtime = struct {
             lane.* = slot.seq;
             token.* = slot.token;
         }
-        var batch = try inkling2.stepBatch(device, allocator, &self.model, lanes[0..slots.len], tokens[0..slots.len]);
+        // Lanes choose on the head a one-row step uses, so a request's tokens
+        // do not depend on whether it shared the step.
+        var batch = try inkling2.stepBatchHead(device, allocator, &self.model, lanes[0..slots.len], tokens[0..slots.len], inkling2.greedyHeadKind(&self.model));
         defer batch.deinit();
-        const chosen = (try device.argmaxRows(batch.logits.?, 0, slots.len, self.model.text.unpadded_vocab_size, allocator)) orelse return error.UnsupportedOperation;
+        const chosen = try batch.greedy(allocator, &self.model);
         defer allocator.free(chosen);
         try batch.commit();
         for (slots, chosen) |slot, id| slot.result = id;
