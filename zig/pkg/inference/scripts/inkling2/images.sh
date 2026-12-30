@@ -45,9 +45,28 @@ if [ "$cmd" = fixtures ]; then
   exit 0
 fi
 tag=${2:?tag}; reps=${3:-3}; cases=${4:-$WORK/fix/cases.json}
+pid=
+# Our server forks the worker that owns the device memory, and vLLM's engine
+# core can outlive SIGTERM: stop the server's whole session, escalating, on
+# any exit (a caller's timeout included), so no server outlives this script
+# or holds the caller's GPU lock.
+stop_server() {
+  [ -n "$pid" ] || return 0
+  sid=$(ps -o sid= -p "$pid" | tr -d ' ')
+  if [ -n "$SETSID" ] && [ -n "$sid" ]; then kill -- "-$sid" 2>/dev/null; else pkill -P "$pid"; kill "$pid"; fi
+  for i in $(seq 30); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+  if kill -0 "$pid" 2>/dev/null; then
+    if [ -n "$SETSID" ] && [ -n "$sid" ]; then kill -9 -- "-$sid" 2>/dev/null; else pkill -9 -P "$pid"; kill -9 "$pid"; fi
+  fi
+  if [ -n "$sid" ]; then pkill -9 -s "$sid" 2>/dev/null; fi
+  pid=
+  sleep 5
+}
+trap stop_server EXIT
+trap 'stop_server; exit 143' INT TERM
 case $cmd in
   ours)
-    $SETSID nohup "${ANTFLY_BIN:?set ANTFLY_BIN}" run --port 28991 --max-loaded-models 1 $RUN_ARGS > "$WORK/ours-$tag.log" 2>&1 &
+    $SETSID nohup "${ANTFLY_BIN:?set ANTFLY_BIN}" run --port 28991 --max-loaded-models 1 $RUN_ARGS > "$WORK/ours-$tag.log" 2>&1 9>&- &
     pid=$!
     url=http://127.0.0.1:28991; ready=/ai/v1/models; model=thinkingmachines/Inkling-2-Mini;;
   vllm)
@@ -55,14 +74,14 @@ case $cmd in
       $SETSID nohup "${VLLM_PY:-$HOME/ref/torch/bin/python}" -I "$here/vllm_sdpa_launch.py" serve "$M" --served-model-name inkling \
       --host 127.0.0.1 --port 28990 --max-num-seqs 1 --max-model-len 32768 --gpu-memory-utilization ${VLLM_SHARE:-0.5} \
       --max-num-batched-tokens 16384 --no-enable-prefix-caching --mm-processor-cache-gb 0 --limit-mm-per-prompt '{"image":4}' \
-      > "$WORK/vllm-$tag.log" 2>&1 & echo $! > "$WORK/vllm.pid")
+      > "$WORK/vllm-$tag.log" 2>&1 9>&- & echo $! > "$WORK/vllm.pid")
     sleep 1; pid=$(cat "$WORK/vllm.pid")
     url=http://127.0.0.1:28990; ready=/health; model=inkling;;
   llama)
     G=${GGUF_DIR:-$HOME/ref/models/Inkling-2-Mini-GGUF}
     LLAMA_MEDIA_MARKER="<__media__>" $SETSID nohup "${LLAMA_BIN:-$HOME/ref/llama.cpp-build/bin}/llama-server" -m "$G/Inkling-2-Mini-NVFP4.gguf" \
       --mmproj "$G/mmproj-Inkling-2-Mini-BF16.gguf" -ngl 99 -c 32768 -np 1 --image-max-tokens 4096 --host 127.0.0.1 --port 28992 \
-      > "$WORK/llama-$tag.log" 2>&1 &
+      > "$WORK/llama-$tag.log" 2>&1 9>&- &
     pid=$!
     url=http://127.0.0.1:28992; ready=/health; model=x;;
   *) echo "unknown engine $cmd" >&2; exit 2;;
@@ -79,15 +98,7 @@ fi
 # A hung server or request must not hold the caller's GPU lock: the whole
 # bench is bounded (BENCH_TIMEOUT seconds), and the server is killed below
 # whatever the bench's exit.
-timeout "${BENCH_TIMEOUT:-5400}" python3 "$here/image_bench.py" "$cases" "$WORK/img-$cmd-$tag.json" "$reps" "$cmd=$cmd=$url=$model=$pid"
-# Our server forks the worker that owns the device memory: stop the whole tree.
-# vLLM can outlive SIGTERM (and keep the caller's GPU lock open): escalate.
-sid=$(ps -o sid= -p "$pid" | tr -d ' ')
-if [ -n "$SETSID" ] && [ -n "$sid" ]; then kill -- "-$sid" 2>/dev/null; else pkill -P "$pid"; kill "$pid"; fi
-for i in $(seq 30); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
-if kill -0 "$pid" 2>/dev/null; then
-  if [ -n "$SETSID" ] && [ -n "$sid" ]; then kill -9 -- "-$sid" 2>/dev/null; else pkill -9 -P "$pid"; kill -9 "$pid"; fi
-fi
-# Whatever is left of the server's session (vLLM's engine core) goes too.
-if [ -n "$sid" ]; then pkill -9 -s "$sid" 2>/dev/null; fi
-sleep 5
+timeout "${BENCH_TIMEOUT:-3000}" python3 "$here/image_bench.py" "$cases" "$WORK/img-$cmd-$tag.json" "$reps" "$cmd=$cmd=$url=$model=$pid"
+# The server is stopped by the EXIT trap set where it started.
+stop_server
+trap - EXIT INT TERM

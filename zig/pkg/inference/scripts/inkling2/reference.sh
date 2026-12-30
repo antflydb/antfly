@@ -63,6 +63,8 @@ case $cmd in
       "${ANTFLY_BIN:?set ANTFLY_BIN}" inkling2 generate --model "$M" "${prompts[$((n - 1))]}" --backend "${BACKEND:-cuda}" --max-tokens 64 > "$WORK/ids-ours-$n.txt" 2>&1
       grep -a -E "^inkling2-ops:|^text:" "$WORK/ids-ours-$n.txt" | cut -c1-300
     done
+    # A caller's timeout must not leave the reference server behind.
+    case $ref_kind in vllm|llama) trap '"$ref/server.sh" stop "inkling-$ref_kind"' EXIT; trap 'exit 143' INT TERM;; esac
     case $ref_kind in
       vllm) vllm_start || exit 1; url=http://127.0.0.1:28990; served=inkling-vllm;;
       llama) LLAMA_CTX=4096 "$ref/server.sh" start inkling-llama 28992 llama "${GGUF:?set GGUF}"; url=http://127.0.0.1:28992; served=llama;;
@@ -74,6 +76,9 @@ case $cmd in
     case $ref_kind in vllm|llama) "$ref/server.sh" stop "inkling-$ref_kind";; esac;;
   depth)
     kind=${1:?kind}; depths=${2:?paragraphs}; tokens=${3:?tokens}; reps=${4:?reps}; tag=${5:-$kind}
+    # Whatever ends this script (a caller's timeout included) stops its server.
+    trap '[ -n "$name" ] && "$ref/server.sh" stop "$name"' EXIT; trap 'exit 143' INT TERM
+    case $kind in ours) name=inkling-ours;; vllm) name=inkling-vllm;; llama) name=inkling-llama;; esac
     case $kind in
       ours)
         "$ref/server.sh" start inkling-ours 28991 ours x
