@@ -29600,6 +29600,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return result;
     }
 
+    /// `ANTFLY_METAL_TRACE_PAGED_ATTENTION_CALLS=1`: why a framed paged
+    /// attention gathers its history for the dense kernel instead of reading
+    /// the device pages.
+    fn pagedAttentionGatherReason(attention: ops.AttentionContext, comptime reason: []const u8) void {
+        if (getenvBool("ANTFLY_METAL_TRACE_PAGED_ATTENTION_CALLS"))
+            std.debug.print("metal_paged_attention_gather: layer={d} q={d} kv={d} reason={s}\n", .{ attention.layer_index, attention.query_sequence_len, attention.kv_sequence_len, reason });
+    }
+
     fn gqaPagedAttentionIntoOp(
         ctx: *anyopaque,
         Q: CT,
@@ -29820,15 +29828,20 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 @intCast(num_kv_heads),
                 @intCast(head_dim),
             );
+            if (!device_written) pagedAttentionGatherReason(attention, "suffix-not-device");
             // Rows another layer of this runtime wrote (`skip_kv_write`)
             // take the same slot attention as a step's own.
             if (device_written and attention.attn_or_mask == null) {
                 if (!attention.skip_kv_write and attn_bias == null and !has_attention_sink) if (try self.tryPreparedPagedDecode(q_mt, attention, num_heads, num_kv_heads, head_dim, destination)) |output| return output;
-                if (try pagedKvLayerFromDeviceHook(attention, num_kv_heads, head_dim)) |paged_layer| {
+                const hooked = try pagedKvLayerFromDeviceHook(attention, num_kv_heads, head_dim);
+                if (hooked == null) pagedAttentionGatherReason(attention, "no-device-layer");
+                if (hooked) |paged_layer| {
                     const provider_runtime: ?*anyopaque = if (self.provider_impl.raw_decode_runtime) |runtime|
                         @ptrCast(runtime)
                     else
                         null;
+                    if (!pagedSlotAttentionSupported(paged_layer)) pagedAttentionGatherReason(attention, "format");
+                    if (!sameMetalRuntime(provider_runtime, paged_layer.runtime)) pagedAttentionGatherReason(attention, "other-runtime");
                     if (pagedSlotAttentionSupported(paged_layer) and
                         sameMetalRuntime(provider_runtime, paged_layer.runtime))
                     {
@@ -29879,7 +29892,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                                 self.provider_impl,
                                 slot_request,
                             )) |tensor| return self.takeTensor(tensor);
-                        }
+                            pagedAttentionGatherReason(attention, "slot-declined");
+                        } else pagedAttentionGatherReason(attention, "no-page-offsets");
                     }
                     if (paged_layer.ring_page_count > 0) return error.KvRingAttentionUnavailable;
                 }
