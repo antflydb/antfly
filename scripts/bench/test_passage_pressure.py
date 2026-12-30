@@ -20,9 +20,79 @@ from pathlib import Path
 from unittest import mock
 
 import passage_pressure as bench
+from vdb_scale import POLICY_FLAGS
 
 
 class TestPressure(unittest.TestCase):
+    def test_navigation_and_planned_full_checkpoint(self):
+        with self.assertRaisesRegex(ValueError, "require SST navigation"):
+            bench.settings_for(["SST_COMPACT_PREFIXES"], False, False)
+        flags, _ = bench.settings_for(
+            ["FLATTEN_STAGES", "SST_NAVIGATION"], False, False
+        )
+        self.assertEqual(
+            sorted(
+                "ANTFLY_EXPERIMENT_" + name
+                for name in (*POLICY_FLAGS["flatten_stages"], "SST_NAVIGATION")
+            ),
+            flags,
+        )
+        sample = {"flags": flags, "locality": {"indexed": {}}}
+        nav = "passage_navigation " + json.dumps(
+            dict(
+                enabled=True,
+                compact=False,
+                loads=2,
+                hits=3,
+                bytes=99,
+                evictions=0,
+                ceiling=123,
+            )
+        )
+        with self.assertRaises(ValueError):
+            bench.navigation_activity([], flags)
+        with self.assertRaises(ValueError):
+            bench.navigation_activity([nav], [])
+        sample["navigation"] = bench.navigation_activity([nav], flags)
+        marker = "passage_publication bytes=77 kind="
+        hints = [
+            f" {stage}_plan_calls=2 {stage}_plan_bytes=4096"
+            for stage in ("scan", "page", "directory")
+        ]
+        logs = [
+            marker + "delta" + "".join(hints),
+            marker + "compact_deltas" + "".join(hints),
+            marker
+            + "full"
+            + "".join(hints).replace("page_plan_calls=2", "page_plan_calls=0"),
+            marker
+            + "full"
+            + "".join(hints).replace(
+                "directory_plan_bytes=4096", "directory_plan_bytes=0"
+            ),
+        ]
+        sample["publications"] = bench.publication_activity(logs)
+        self.assertEqual(
+            ["no_planned_full_publication"], bench.treatment_evidence({}, sample)
+        )
+        logs.append(marker + "full" + "".join(hints))
+        sample["publications"] = bench.publication_activity(logs)
+        self.assertEqual(
+            {
+                "full": 3,
+                "planned": 1,
+                "full_bytes": 231,
+                "delta": 1,
+                "delta_bytes": 77,
+                "compact_deltas": 1,
+                "compact_deltas_bytes": 77,
+            },
+            sample["publications"],
+        )
+        self.assertEqual([], bench.treatment_evidence({}, sample))
+        sample["navigation"]["loads"] = 0
+        self.assertEqual(["no_sst_index_loads"], bench.treatment_evidence({}, sample))
+
     def setUp(self):
         self.setup = {
             "callers": 1,

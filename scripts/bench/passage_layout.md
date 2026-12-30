@@ -2991,3 +2991,103 @@ Output size, ordered results and recovery checks matched the controls.
 These runs were sequential additions to the original comparison. Test
 the four-flag policy under sustained ingestion and require that the
 planner actually runs on a published full checkpoint.
+
+### Decoded SST indexes under data-block pressure
+
+The ordinary LSM cache prioritizes table indexes but still charges them
+against the same local limit as disposable data blocks. If the indexes
+alone exceed that limit, a cold miss can repeatedly decode metadata even
+when the file pages are resident.
+
+With `ANTFLY_EXPERIMENT_SST_NAVIGATION=1`, the constructor size limits
+non-index entries. Indexes can use otherwise available capacity up to
+the smaller of the manager's LSM soft and hard limits and the local
+size plus 512 MiB. An unattached cache or a zero budget keeps the
+ordinary policy. A data miss can bypass retention instead of displacing
+a decoded index. Idle trimming favors disposable entries. The manager
+can still reclaim unpinned indexes for aggregate pressure. All entries
+retain their existing keys, generation checks and lease accounting.
+
+Both paths now count the lower key and namespace bounds in addition to
+the upper ones. Earlier table sizes undercounted these allocations.
+`ANTFLY_EXPERIMENT_SST_COMPACT_PREFIXES=1` with navigation also discards
+optional per-block prefix Bloom filters after validation. A missing filter
+means a possible match. Point filters and table-level filters remain intact.
+
+For the retained procedure above, use a 2 GiB cgroup, 6,000 read IOPS,
+`--idle 8 --passes 2` and a fresh cold process per arm. Set
+`ANTFLY_BENCH_RETAINED_MEMORY=1`, `ANTFLY_BENCH_RETAINED_STAGE_IO=1`,
+`ANTFLY_EXPERIMENT_VECTOR_HASH_PREFIXES=1`, `ANTFLY_EXPERIMENT_IO_PRESSURE=1`
+and `ANTFLY_EXPERIMENT_TRANSIENT_ADMISSION=0` throughout. Vary
+`ANTFLY_BENCH_RETAINED_CACHE_MIB` and the two flags above.
+Compare six evenly spaced queries with stride 1 first. CPU includes the
+observer and the load count includes transient SST index handles.
+
+| Local MiB | Policy | Index MiB at end | Index loads, first / repeat | CPU seconds, first / repeat | Device reads, first / repeat |
+|---:|---|---:|---:|---:|---:|
+| 128 | Pooled | 114.52 | 15,616 / 3,192 | 84.3 / 17.7 | 24,403 / 15 |
+| 128 | Navigation | 423.48 | 16 / 0 | 3.6 / 1.5 | 23,793 / 5 |
+| 128 | Navigation, compact prefixes | 422.91 | 16 / 0 | 3.9 / 1.6 | 23,766 / 6 |
+| 512 | Pooled | 423.48 | 16 / 0 | 3.9 / 1.6 | 23,777 / 6 |
+| 512 | Navigation | 423.48 | 16 / 0 | 3.6 / 1.5 | 23,789 / 6 |
+
+The four arms without churn used about 448 MiB in total. The 128 MiB
+navigation arm borrowed capacity. Its peak sampled anonymous memory was
+816 MiB against 536 MiB for the undersized control. Removing optional
+prefix hints saved 0.57 MiB. The larger pooled control is essential for
+separating an eviction-policy effect from a capacity increase.
+
+After the six-query screen, repeat with 68 queries and stride 6. Restart
+cold for each row of the following table. Run the pair in both orders.
+Each row contains two passes over the same query subset, first and repeat.
+
+| Policy in execution order | p95 ms | p99 ms | Request reads | Peak sampled anonymous MiB |
+|---|---:|---:|---:|---:|
+| 512 MiB pooled | 1,491 / 396 | 4,326 / 4,170 | 188,440 / 120,922 | 832 |
+| 128 MiB with navigation | 1,450 / 393 | 4,310 / 4,167 | 188,830 / 119,814 | 831 |
+| 128 MiB with navigation | 1,449 / 507 | 4,297 / 3,710 | 196,030 / 120,887 | 849 |
+| 512 MiB pooled | 1,381 / 572 | 4,106 / 3,913 | 188,315 / 119,583 | 831 |
+
+All 604 requests across both schedules passed the scope and ordered
+result checks against the archived reference for their schedule. Each
+68-query arm loaded 16 SST indexes after open and none on repeat.
+Correct sizing prevented churn. The navigation policy did not consistently
+improve cold p95 over the larger pool at comparable measured occupancy.
+Keep the experiments off. These read-only 2 GiB tests cannot establish
+latency after ingestion or a change in search quality.
+
+### Checking cache isolation alongside planned checkpoints
+
+Use the same stripped Linux memory-cycle worker and Docker image for
+all arms. The controlled schedule writes supplied vectors to a four-bit HBC index
+in 128-row batches while probing a separate 5,120-row serving database
+every 500 ms. Both databases share the resource manager and LSM cache.
+The loader holds a bulk ingest session after the first batch. This
+makes ordering comparable and can avoid the repeated full rewrites seen
+under continuous ingestion.
+
+```sh
+pressure() {
+  receipt=$1
+  shift
+  python3 scripts/bench/passage_pressure.py "$BENCH" "$receipt" \
+    --schedule controlled --rows 65536 --queries 40 --route hbc \
+    --limit-mib 896 --rate 300 --image "$IMAGE" "$@"
+}
+pressure plain.json
+pressure plan.json --control plain.json --enable FLATTEN_STAGES
+pressure both.json --control plain.json --enable FLATTEN_STAGES --enable SST_NAVIGATION
+pressure nav.json --control plain.json --enable SST_NAVIGATION
+```
+
+Inspect each receipt and exit status. A skipped arrival fails the run.
+Only a matched control with sustained device reads and refaults qualifies
+for the treatment comparison. Compare ordered hits through settlement
+and reopen, exhaustive recall, device counters, memory and convergence.
+A configured policy can be bypassed. The experimental worker reports
+the live cache limit and usage and emits per-publication counters even
+when ReleaseFast removes info logging. A full planner result requires
+positive scan, topology and directory calls and bytes on the same
+published full checkpoint. Delta and compacted delta counts are separate.
+The counters cover the process lifetime, including close. Inspect the
+event order to establish whether a publication occurred during ingestion.

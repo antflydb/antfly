@@ -20,8 +20,10 @@ import math
 from passage_retained_pressure import (
     KINDS,
     stage_totals,
+    stage_layout,
     validate_admission,
     validate_memory,
+    validate_navigation,
 )
 
 
@@ -144,6 +146,7 @@ def summarize_probe(probe):
     memory = probe.get("memory", [])
     admission = probe.get("admission", [])
     validate_admission(admission, memory, probe.get("cache_mib", 0))
+    validate_navigation(probe.get("navigation"), probe.get("cache_mib", 0), admission)
     if memory:
         validate_memory(
             memory,
@@ -234,6 +237,7 @@ def summarize_probe(probe):
             start = end
     return dict(
         cache_mib=probe.get("cache_mib", 0),
+        navigation=probe.get("navigation"),
         release_ns=release,
         released_pages=pages,
         open_ns=probe["open_ns"],
@@ -261,7 +265,7 @@ def comparison(probes):
         raise ValueError("different allocation instrumentation")
     if len({"table" in s for x in probes for s in x.get("admission", [])}) > 1:
         raise ValueError("different SST instrumentation")
-    if len({p.get("stage_io") is not None for x in probes for p in x["passes"]}) != 1:
+    if len({stage_layout(p) for x in probes for p in x["passes"]}) != 1:
         raise ValueError("inconsistent stage sampling")
     first = probes[0]
     for item in probes:

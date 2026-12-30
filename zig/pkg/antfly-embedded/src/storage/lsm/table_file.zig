@@ -167,9 +167,9 @@ pub const TableIndex = struct {
             errdefer if (largest_namespace_name) |name| allocator.free(name);
             const largest_key = try allocator.dupe(u8, self.largest_key);
             errdefer allocator.free(largest_key);
-            const filter = if (self.filter) |owned_filter| try owned_filter.clone(allocator) else null;
+            var filter = if (self.filter) |owned_filter| try owned_filter.clone(allocator) else null;
             errdefer if (filter) |*owned_filter| owned_filter.deinit(allocator);
-            const prefix_filter = if (self.prefix_filter) |owned_filter| try owned_filter.clone(allocator) else null;
+            var prefix_filter = if (self.prefix_filter) |owned_filter| try owned_filter.clone(allocator) else null;
             errdefer if (prefix_filter) |*owned_filter| owned_filter.deinit(allocator);
             const hash_slots = try allocator.dupe(u32, self.hash_slots);
             errdefer allocator.free(hash_slots);

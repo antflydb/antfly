@@ -53,6 +53,17 @@ TABLES = (
     "RESERVE_VECTOR_DIRECTORY",
     "RETAIN_LEVELED_PAGES",
     "RETAIN_TABLE_PAGES",
+    "SST_NAVIGATION",
+    "SST_COMPACT_PREFIXES",
+    "FLATTEN_STAGES",
+)
+
+# Match vdb_scale's policy. This driver runs standalone on the VM.
+FLATTEN_STAGES = (
+    "DEFER_CHECKPOINT_PATCHES",
+    "FLATTEN_SCAN_PLAN",
+    "FLATTEN_PAGE_PLAN",
+    "FLATTEN_DIRECTORY_PLAN",
 )
 
 # Resolve the direct volume's actual block device. Filesystems on a
@@ -387,7 +398,14 @@ def settings_for(enable, guard, io_aware):
         raise ValueError("test the residual representation independently")
     if "ALIGN_EXACT_ARENA" in enable and len(set(enable)) > 1:
         raise ValueError("test physical placement independently of reader features")
-    flags = {"ANTFLY_EXPERIMENT_" + name: "1" for name in enable if name != "FLOAT16"}
+    if "SST_COMPACT_PREFIXES" in enable and "SST_NAVIGATION" not in enable:
+        raise ValueError("compact prefixes require SST navigation")
+    flags = {
+        "ANTFLY_EXPERIMENT_" + name: "1"
+        for option in enable
+        if option != "FLOAT16"
+        for name in (FLATTEN_STAGES if option == "FLATTEN_STAGES" else (option,))
+    }
     if "FLOAT16" in enable:
         flags["ANTFLY_HBC_VECTOR_BLOCK_ENCODING"] = "float16"
     overrides = {**flags, "ANTFLY_EXPERIMENT_VECTOR_READ_PROFILE": "1"}
@@ -398,11 +416,64 @@ def settings_for(enable, guard, io_aware):
     return sorted(flags), overrides
 
 
+def publication_activity(lines):
+    """Only credit advice issued by a single successfully published full rewrite."""
+    counts = {kind: 0 for kind in ("full", "delta", "compact_deltas")}
+    costs = {kind + "_bytes": 0 for kind in counts}
+    planned = 0
+    for line in lines:
+        _, marker, tail = line.partition("passage_publication ")
+        if not marker:
+            continue
+        fields = dict(item.split("=", 1) for item in tail.split())
+        size = integer(int(fields["bytes"]), 1)
+        kind = fields["kind"]
+        if kind not in counts:
+            raise ValueError("unexpected checkpoint type")
+        counts[kind] += 1
+        costs[kind + "_bytes"] += size
+        if kind != "full":
+            continue
+        planned += all(
+            integer(int(fields[stage + "_plan_" + metric])) > 0
+            for stage in ("page", "directory", "scan")
+            for metric in ("calls", "bytes")
+        )
+    return {**counts, **costs, "planned": planned}
+
+
+def navigation_activity(lines, flags):
+    rows = [
+        json.loads(line.split("passage_navigation ", 1)[1])
+        for line in lines
+        if "passage_navigation " in line
+    ]
+    if not rows and "ANTFLY_EXPERIMENT_SST_NAVIGATION" not in flags:
+        return None
+    (row,) = rows
+    if row["enabled"] is not ("ANTFLY_EXPERIMENT_SST_NAVIGATION" in flags) or row[
+        "compact"
+    ] is not ("ANTFLY_EXPERIMENT_SST_COMPACT_PREFIXES" in flags):
+        raise ValueError("navigation policy mismatch")
+    integer(row["ceiling"], 1)
+    for key in ("hits", "loads", "evictions", "bytes"):
+        integer(row[key])
+    return row
+
+
 def treatment_evidence(control, data):
     """A cold posting or WAL fallback can silently bypass the treatment."""
     missing = []
     local = data["locality"]["indexed"]
     flags = data["flags"]
+    if "ANTFLY_EXPERIMENT_SST_NAVIGATION" in flags and not (
+        data.get("navigation") or {}
+    ).get("loads"):
+        missing.append("no_sst_index_loads")
+    if "ANTFLY_EXPERIMENT_FLATTEN_DIRECTORY_PLAN" in flags and not data.get(
+        "publications", {}
+    ).get("planned"):
+        missing.append("no_planned_full_publication")
     if data.get("study", {}).get("name") == "certified":
         broad = data["study"]["unfiltered"]
         if (
@@ -554,6 +625,8 @@ def run(args):
         raise RuntimeError(f"fixture exited {status.returncode}, inspect {log.name}")
     lines = log.read_text().splitlines()
     data = summary(lines, setup)
+    data["publications"] = publication_activity(lines)
+    data["navigation"] = navigation_activity(lines, flags)
     if args.study:
         data["study"] = study_evidence(lines, args.study)
     data.update(setup=setup, flags=flags)

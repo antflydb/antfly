@@ -288,6 +288,11 @@ pub const Cache = struct {
     pressure_fence: TrimFence = .{},
     evict_cursor: std.atomic.Value(usize) = .init(0),
     pressure_target_bytes: std.atomic.Value(usize) = .init(0),
+    // The constructor limit always bounds data, raw tables and run states.
+    // An attached manager can explicitly lend the cache additional room
+    // only for decoded SST navigation. All entries still share ONE charge,
+    // identity, pin lifecycle and hard-pressure reclaimer.
+    navigation_ceiling: std.atomic.Value(usize) = .init(0),
     evict_mutex: std.atomic.Mutex = .unlocked,
     resource_accounting_mutex: std.atomic.Mutex = .unlocked,
     resource_manager: ?*resource_manager_mod.ResourceManager = null,
@@ -358,6 +363,7 @@ pub const Cache = struct {
             }
             self.resource_manager = resource_manager;
             resource_manager.observeUsage(.lsm_block_table_cache, &self.resource_accounted_bytes, current_bytes);
+            self.configureNavigation(resource_manager, @import("../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_SST_NAVIGATION"));
         }
         self.reclaimer_identity = 0;
         if (locked) self.resource_accounting_mutex.unlock();
@@ -434,7 +440,7 @@ pub const Cache = struct {
         var count: usize = 0;
         var bytes: usize = 0;
         const start = self.evict_cursor.fetchAdd(1, .monotonic);
-        const levels = if (cutoff != null) read_priorities else priority_count;
+        const levels = if (cutoff != null) read_priorities else if (self.navigationEnabled()) evictionPriority(.run_table_index) else priority_count;
         for (0..levels) |priority| {
             for (0..self.shards.len) |offset| {
                 const shard = &self.shards[(start +% offset) % self.shards.len];
@@ -512,11 +518,14 @@ pub const Cache = struct {
     }
 
     pub fn putRunTableIndex(self: *Cache, path: []const u8, run_id: u64, generation: u64, index: TableIndex) !Handle {
-        errdefer {
-            var cleanup = index;
-            cleanup.deinit(self.allocator);
-        }
-        return try self.put(path, run_id, generation, .{ .run_table_index = index }, estimateTableIndexCost(path, &index));
+        var owned = index;
+        errdefer owned.deinit(self.allocator);
+        // Optional negative hints. Decode and verify all of the original
+        // metadata first. A missing block prefix filter means "may match".
+        // The whole-run filter, point filters, bounds and offsets stay intact.
+        if (self.navigationEnabled() and @import("../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_SST_COMPACT_PREFIXES"))
+            discardBlockPrefixHints(self.allocator, &owned);
+        return try self.put(path, run_id, generation, .{ .run_table_index = owned }, estimateTableIndexCost(path, &owned));
     }
 
     pub fn putRunTableBlock(self: *Cache, path: []const u8, run_id: u64, generation: u64, block_offset: u64, block_len: u32, block: []u8) !Handle {
@@ -787,7 +796,7 @@ pub const Cache = struct {
         // probationary data blocks from builders need evidence of reuse.
         // Pressure admission takes precedence, including its recovery ramp.
         if (level == 0 and !(ledger.ingest_cache_guard and scan and
-            self.currentBytes() >= self.effectiveMaxBytes() / 2)) return false;
+            self.nonNavigationBytes() >= self.effectiveMaxBytes() / 2)) return false;
         const hash = (KeyContext{}).hash(key);
         const shard = &self.shards[@intCast(hash % self.shards.len)];
         if (level == 0) return ledger.bypassFirstUse(&shard.recent, hash);
@@ -819,7 +828,8 @@ pub const Cache = struct {
         // the entry visible; when the budget cannot be reclaimed, ownership
         // stays in a transient handle so the read still succeeds.
         const bypass = force_transient or self.bypassColdData(key);
-        const retention_admitted = !bypass and byte_cost <= self.effectiveMaxBytes() and (if (credit) |construction| self.admitResourceGrowthWithCredit(byte_cost, construction) else self.admitResourceGrowth(byte_cost));
+        const limit = if (kind == .run_table_index) self.combinedLimit() else self.effectiveMaxBytes();
+        const retention_admitted = !bypass and byte_cost <= limit and (if (credit) |construction| self.admitResourceGrowthWithCredit(byte_cost, construction) else self.admitKind(kind, byte_cost));
         var reservation_active = retention_admitted;
         errdefer if (reservation_active) self.releaseResourceBytes(byte_cost);
 
@@ -948,23 +958,65 @@ pub const Cache = struct {
         const locked = lockAtomic(&self.evict_mutex);
         defer if (locked) self.evict_mutex.unlock();
 
-        while (self.currentBytes() > self.effectiveMaxBytes() and self.evictOne()) {}
+        if (!self.navigationEnabled()) {
+            while (self.currentBytes() > self.effectiveMaxBytes() and self.evictOne(true)) {}
+            return;
+        }
+        while (true) {
+            const used = self.currentBytes();
+            const indexes = self.kind_bytes[@backingInt(Kind.run_table_index)].load(.monotonic);
+            const over_data = used -| indexes > self.effectiveMaxBytes();
+            const ceiling = self.combinedLimit();
+            if (!over_data and used <= ceiling) break;
+            // A pinned scan is temporary. Never displace navigation for
+            // it. Its final release retries eviction. The manager can still
+            // reclaim any unpinned index for real aggregate pressure.
+            if (!self.evictOne(indexes > ceiling)) break;
+        }
+    }
+
+    fn configureNavigation(self: *Cache, manager: *resource_manager_mod.ResourceManager, enabled: bool) void {
+        var ceiling: usize = 0;
+        if (enabled and self.max_bytes != 0) {
+            const stats = manager.sliceStats(.lsm_block_table_cache);
+            const limit = @min(stats.soft_limit_bytes, stats.hard_limit_bytes);
+            // In provisioned databases max_bytes is the slice hard limit.
+            // Keep the two eviction domains there too, without growing it.
+            ceiling = @min(clampU64ToUsize(limit), self.max_bytes +| 512 * 1024 * 1024);
+        }
+        self.navigation_ceiling.store(ceiling, .monotonic);
+    }
+
+    pub fn navigationEnabled(self: *const Cache) bool {
+        return self.navigation_ceiling.load(.monotonic) != 0;
+    }
+
+    pub fn combinedLimit(self: *const Cache) usize {
+        const configured = self.navigation_ceiling.load(.monotonic);
+        const limit = if (configured == 0) self.max_bytes else configured;
+        const target = self.pressure_target_bytes.load(.monotonic);
+        return if (target == 0) limit else @min(limit, target);
+    }
+
+    fn nonNavigationBytes(self: *const Cache) usize {
+        const used = self.currentBytes();
+        return if (self.navigationEnabled()) used -| self.kind_bytes[@backingInt(Kind.run_table_index)].load(.monotonic) else used;
     }
 
     /// Atomic, advisory signal only; ownership admission remains authoritative.
     pub fn resultPinsUnderPressure(self: *const Cache) bool {
-        return self.pressure_target_bytes.load(.monotonic) != 0 or self.currentBytes() >= self.effectiveMaxBytes();
+        if (self.pressure_target_bytes.load(.monotonic) != 0) return true;
+        return self.currentBytes() >= self.combinedLimit() or self.nonNavigationBytes() >= self.max_bytes;
     }
 
     fn effectiveMaxBytes(self: *const Cache) usize {
-        const pressure_target = self.pressure_target_bytes.load(.monotonic);
-        if (pressure_target == 0) return self.max_bytes;
-        return @min(self.max_bytes, pressure_target);
+        return @min(self.max_bytes, self.combinedLimit());
     }
 
-    fn evictOne(self: *Cache) bool {
+    fn evictOne(self: *Cache, include_indexes: bool) bool {
         const start = self.evict_cursor.fetchAdd(1, .monotonic);
-        for (0..priority_count) |priority| {
+        const levels = if (include_indexes) priority_count else evictionPriority(.run_table_index);
+        for (0..levels) |priority| {
             for (0..self.shards.len) |offset| {
                 const shard = &self.shards[(start + offset) % self.shards.len];
                 const locked = lockAtomic(&shard.mutex);
@@ -1098,6 +1150,10 @@ pub const Cache = struct {
     }
 
     fn admitResourceGrowth(self: *Cache, bytes: usize) bool {
+        return self.admitKind(.run_table_block, bytes);
+    }
+
+    fn admitKind(self: *Cache, kind: Kind, bytes: usize) bool {
         if (bytes == 0 or self.resource_manager == null) return true;
         while (true) {
             const locked = lockAtomic(&self.resource_accounting_mutex);
@@ -1114,7 +1170,7 @@ pub const Cache = struct {
                 // ResourceManager deliberately does not call the requester's
                 // own reclaimer. Shed an unpinned LSM entry here, then retry
                 // once the exact released bytes have been published.
-                if (!self.evictOne()) return false;
+                if (!self.evictOne(kind == .run_table_index or !self.navigationEnabled())) return false;
                 continue;
             };
             if (locked) self.resource_accounting_mutex.unlock();
@@ -1174,6 +1230,7 @@ pub const Cache = struct {
         defer if (locked) self.resource_accounting_mutex.unlock();
         manager.observeUsage(.lsm_block_table_cache, &self.resource_accounted_bytes, 0);
         self.resource_manager = null;
+        self.navigation_ceiling.store(0, .monotonic);
         self.pressure_target_bytes.store(0, .monotonic);
     }
 
@@ -1418,6 +1475,13 @@ pub fn estimateRawTableCost(path: []const u8, raw: []const u8) usize {
     return path.len + raw.len;
 }
 
+fn discardBlockPrefixHints(alloc: Allocator, index: *TableIndex) void {
+    for (index.blocks) |*block| {
+        if (block.prefix_filter) |*filter| filter.deinit(alloc);
+        block.prefix_filter = null;
+    }
+}
+
 pub fn estimateTableIndexCost(path: []const u8, index: *const TableIndex) usize {
     var total = path.len +
         @sizeOf(TableIndex) +
@@ -1427,6 +1491,8 @@ pub fn estimateTableIndexCost(path: []const u8, index: *const TableIndex) usize 
     if (index.prefix_filter) |filter| total += filter.bytes.len;
     total += index.blocks.len * @sizeOf(TableIndex.BlockMeta);
     for (index.blocks) |block| {
+        if (block.smallest_namespace_name) |name| total += name.len;
+        if (block.smallest_key) |key| total += key.len;
         if (block.largest_namespace_name) |name| total += name.len;
         total += block.largest_key.len;
         if (block.filter) |filter| total += filter.bytes.len;
@@ -1648,6 +1714,153 @@ test "cache pending load waiter survives finish removal" {
     if (waiter.err) |err| return err;
     try std.testing.expectEqual(@as(usize, 0), cache.pendingLoadCountForTests());
     try std.testing.expect(cache.snapshotStats().run_table_index.waits > 0);
+}
+
+test "lsm cache navigation survives cyclic scans under a shared ceiling" {
+    const a = std.testing.allocator;
+    const raw = try lsm_table_file.encodeAlloc(a, &.{
+        .{ .namespace_name = "docs", .key = "tenant-a:001", .value = "a" },
+        .{ .namespace_name = "docs", .key = "tenant-c:001", .value = "c" },
+    });
+    defer a.free(raw);
+    var decoded = try lsm_table_file.decodeIndexAlloc(a, raw);
+    defer decoded.deinit(a);
+    const cost = estimateTableIndexCost("sst", &decoded);
+    const soft = 4 * cost;
+    var budgets = resource_manager_mod.Options.defaultBudgets();
+    budgets[@backingInt(resource_manager_mod.Slice.lsm_block_table_cache)] = .{
+        .soft_limit_bytes = soft,
+        .hard_limit_bytes = soft + cost,
+    };
+    for ([_]bool{ false, true }) |enabled| {
+        var manager = resource_manager_mod.ResourceManager.init(.{ .budgets = budgets });
+        defer manager.deinit(a);
+        var cache = Cache.init(a, cost);
+        cache.attachResourceManager(&manager);
+        cache.configureNavigation(&manager, enabled);
+        defer cache.deinit();
+        try std.testing.expectEqual(if (enabled) soft else cost, cache.combinedLimit());
+        var reloads: usize = 0;
+        for (0..4) |pass| {
+            for (0..3) |i| {
+                var index = cache.retainRunTableIndex("sst", i, 1) orelse load: {
+                    if (pass != 0) reloads += 1;
+                    break :load try cache.putRunTableIndex("sst", i, 1, try decoded.clone(a));
+                };
+                try std.testing.expectEqual(@as(usize, 2), index.runTableIndex().entryCount());
+                index.release();
+            }
+            // Flood both data priorities, with a fresh block on every turn.
+            for (0..12) |i| {
+                const data = try a.alloc(u8, cost / 2);
+                @memset(data, 7);
+                var block = if (i % 2 == 0)
+                    try cache.putRunTableBlock("sst", i, pass, 0, @intCast(data.len), data)
+                else
+                    try cache.putRunTablePhysicalBlock("sst", i, pass, 0, @intCast(data.len), data);
+                block.release();
+            }
+            try std.testing.expect(cache.nonNavigationBytes() <= cost);
+            try std.testing.expect(cache.currentBytes() <= cache.combinedLimit());
+            try std.testing.expectEqual(cache.currentBytes(), manager.sliceStats(.lsm_block_table_cache).used_bytes);
+        }
+        if (enabled) {
+            try std.testing.expectEqual(@as(usize, 0), reloads);
+            try std.testing.expectEqual(3 * cost, cache.snapshotStats().run_table_index.used_bytes);
+            _ = Cache.trimIdleEntries(&cache, soft);
+            try std.testing.expectEqual(3 * cost, cache.snapshotStats().run_table_index.used_bytes);
+            var lease = cache.retainRunTableIndex("sst", 1, 1) orelse return error.MissingIndex;
+            try std.testing.expectEqual(2 * cost, cache.reclaimUnpinnedForTest());
+            cache.invalidatePath("sst");
+            try std.testing.expect(cache.retainRunTableIndex("sst", 1, 1) == null);
+            var fresh = try cache.putRunTableIndex("sst", 1, 2, try decoded.clone(a));
+            fresh.release();
+            try std.testing.expectEqual(@as(usize, 2), lease.runTableIndex().entryCount());
+            lease.release();
+            try std.testing.expectEqual(cost, cache.currentBytes());
+        } else try std.testing.expect(reloads > 0);
+        cache.invalidatePrefix("ss");
+        try std.testing.expectEqual(@as(u64, 0), manager.sliceStats(.lsm_block_table_cache).used_bytes);
+    }
+}
+
+test "lsm cache navigation cannot displace a leased index or borrow beyond manager capacity" {
+    const a = std.testing.allocator;
+    const raw = try lsm_table_file.encodeAlloc(a, &.{.{ .key = "a", .value = "value" }});
+    defer a.free(raw);
+    var decoded = try lsm_table_file.decodeIndexAlloc(a, raw);
+    defer decoded.deinit(a);
+    const cost = estimateTableIndexCost("sst", &decoded);
+    var budgets = resource_manager_mod.Options.defaultBudgets();
+    budgets[@backingInt(resource_manager_mod.Slice.lsm_block_table_cache)] = .{
+        .soft_limit_bytes = cost,
+        .hard_limit_bytes = cost,
+    };
+    var manager = resource_manager_mod.ResourceManager.init(.{ .budgets = budgets });
+    defer manager.deinit(a);
+    var first = Cache.init(a, cost);
+    defer first.deinit();
+    var second = Cache.init(a, cost / 2);
+    defer second.deinit();
+    for ([_]*Cache{ &first, &second }) |cache| {
+        cache.attachResourceManager(&manager);
+        cache.configureNavigation(&manager, true);
+        try std.testing.expect(cache.navigationEnabled());
+        try std.testing.expectEqual(cost, cache.combinedLimit());
+    }
+    var held = try first.putRunTableIndex("sst", 1, 1, try decoded.clone(a));
+    var transient = try second.putRunTableIndex("sst", 2, 1, try decoded.clone(a));
+    try std.testing.expect(!transient.isRetained());
+    try std.testing.expectEqual(@as(usize, 1), transient.runTableIndex().entryCount());
+    transient.release();
+    held.release();
+    // A data miss must not evict even an unleased index to make space.
+    var block = try first.putRunTableBlock("sst", 1, 1, 0, 1, try a.dupe(u8, "x"));
+    try std.testing.expect(!block.isRetained());
+    block.release();
+    try std.testing.expectEqual(cost, first.snapshotStats().run_table_index.used_bytes);
+    try std.testing.expectEqual(cost, first.reclaimUnpinnedForTest());
+    var next = try second.putRunTableIndex("sst", 2, 1, try decoded.clone(a));
+    try std.testing.expect(next.isRetained());
+    next.release();
+    try std.testing.expectEqual(cost, manager.sliceStats(.lsm_block_table_cache).used_bytes);
+}
+
+test "lsm cache navigation accounts both bounds and may omit optional prefix hints" {
+    const a = std.testing.allocator;
+    const raw = try lsm_table_file.encodeAlloc(a, &.{
+        .{ .namespace_name = "docs", .key = "tenant-a:001", .value = "a" },
+        .{ .namespace_name = "docs", .key = "tenant-b:002", .value = "b" },
+    });
+    defer a.free(raw);
+    var index = try lsm_table_file.decodeIndexAlloc(a, raw);
+    defer index.deinit(a);
+    const cost = estimateTableIndexCost("sst", &index);
+    const block = &index.blocks[0];
+    const first = block.smallest_key.?;
+    const ns = block.smallest_namespace_name.?;
+    block.smallest_key = null;
+    block.smallest_namespace_name = null;
+    const without_bounds = estimateTableIndexCost("sst", &index);
+    block.smallest_key = first;
+    block.smallest_namespace_name = ns;
+    try std.testing.expectEqual(cost, without_bounds + first.len + ns.len);
+    try std.testing.expect(block.prefix_filter != null);
+    const Clone = struct {
+        fn run(alloc: Allocator, source: *const TableIndex) !void {
+            var copy = try source.clone(alloc);
+            defer copy.deinit(alloc);
+            discardBlockPrefixHints(alloc, &copy);
+            try std.testing.expect(source.blocks[0].prefix_filter != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Clone.run, .{@as(*const TableIndex, &index)});
+    discardBlockPrefixHints(a, &index);
+    try std.testing.expect(estimateTableIndexCost("sst", &index) < cost);
+    try std.testing.expect(block.filter != null and block.prefix_filter == null);
+    try std.testing.expect(block.maybeContainsPrefix("docs", "anything"));
+    try std.testing.expect(index.prefix_filter != null);
+    try std.testing.expectEqual(@as(?usize, 0), index.findBlockIndex("docs", "tenant-b:002"));
 }
 
 test "cache accounts table index prefix bloom filters" {

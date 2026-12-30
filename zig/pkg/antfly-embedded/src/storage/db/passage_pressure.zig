@@ -835,6 +835,16 @@ pub fn run(comptime DB: type, temporary_path: []const u8, schedule: []const u8) 
         try configure(db, a);
         try load(DB, active, db, rows, controlled);
         try pass(db, &manager, rows, answers, "indexed");
+        const table = cache.snapshotStats().run_table_index;
+        emit("navigation", .{
+            .enabled = cache.navigationEnabled(),
+            .compact = cache.navigationEnabled() and @import("../dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_SST_COMPACT_PREFIXES"),
+            .ceiling = cache.combinedLimit(),
+            .loads = table.inserts + table.transient_serves,
+            .hits = table.hits,
+            .evictions = table.evictions,
+            .bytes = table.used_bytes,
+        });
         const before = try Snapshot.sample();
         const t = now();
         try db.forceCompactTextIndexes();
