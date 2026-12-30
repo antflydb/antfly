@@ -1065,7 +1065,7 @@ pub const EmbeddingPipeline = struct {
 
     fn boundedQwenBatchingEnabled(self: *const EmbeddingPipeline) bool {
         if (!@import("../execution/architecture_session.zig").acceptsMetalWorkspaceSession(self.textEncodingSession())) return false;
-        if (!metal_runtime.appleSimdgroupFeatureEnabled("ANTFLY_METAL_ENABLE_QWEN3_EMBED_BATCHING", true) or
+        if (!metal_runtime.appleSimdgroupDeviceDefault() or
             self.text_projection != null) return false;
         const cfg = session_factory.getGptConfig(self.textEncodingSession()) orelse return false;
         return residentQwen3EmbeddingEligible(self.textEncodingSession(), cfg, self.config) and

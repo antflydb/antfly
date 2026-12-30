@@ -48,8 +48,7 @@ const bert_layer_norm_specs = [_]struct {
 };
 
 fn metalEncoderFrameEnabled() bool {
-    if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    return !platform.env.getenvBool("ANTFLY_METAL_DISABLE_BERT_ENCODER_FRAME");
+    return !@import("builtin").target.cpu.arch.isWasm();
 }
 
 fn bertLinearSlot(layer: usize, kind: BertLinearSlotKind) usize {
@@ -82,18 +81,10 @@ fn isBgeM3DenseConfig(config: Config) bool {
 /// Whether the eager Metal encoder (`preplanMetalEncoder`) prepares its
 /// projections as the F16 MPS mirrors the plan rewrites of a converted
 /// encoder ask for (`prefer_dense_mirror`): the default for a BERT whose
-/// mirrors fit `metalBertWeightMirrorMaxBytes`, with no mirror override in
-/// the environment. Only then is a planned forward the eager one's equal.
+/// mirrors fit `metalBertWeightMirrorMaxBytes`. Only then is a planned
+/// forward the eager one's equal.
 pub fn metalPlannedSlotsMatchEager(config: Config) bool {
     if (!metalEncoderFrameEnabled() or isBgeM3DenseConfig(config)) return false;
-    inline for (.{
-        "ANTFLY_METAL_DISABLE_BERT_WEIGHT_MIRRORS",
-        "ANTFLY_METAL_DISABLE_BERT_Q8_STAGING",
-        "ANTFLY_METAL_BERT_USE_Q8_MIRRORS",
-        "ANTFLY_METAL_BERT_USE_BF16_MIRRORS",
-        "ANTFLY_METAL_BERT_USE_F32_MIRRORS",
-        "ANTFLY_METAL_DISABLE_BERT_QKV",
-    }) |name| if (platform.env.getenvBool(name)) return false;
     const mirror_bytes = bertDenseMirrorBytes(config, @sizeOf(u16)) orelse return false;
     return mirror_bytes <= metalBertWeightMirrorMaxBytes(config);
 }
@@ -102,8 +93,7 @@ fn metalBertWeightMirrorMaxBytes(config: Config) usize {
     // Exact BGE-M3 F32 projections occupy 1,152 MiB. Its session admission
     // policy accounts for that model-scoped residency, while generic BERT
     // models retain the lower historical ceiling.
-    const default_mb: usize = if (isBgeM3DenseConfig(config)) 1280 else 768;
-    const mb = platform.env.getenvUsize("ANTFLY_METAL_BERT_WEIGHT_MIRROR_MAX_MB") orelse default_mb;
+    const mb: usize = if (isBgeM3DenseConfig(config)) 1280 else 768;
     return std.math.mul(usize, mb, 1024 * 1024) catch std.math.maxInt(usize);
 }
 
@@ -162,30 +152,11 @@ fn preplanMetalEncoder(cb: *const ComputeBackend, allocator: std.mem.Allocator, 
     // this encoder.
     if (metalEncoderSlotsPrepared(cb, config)) return true;
 
-    const exact_bge_m3 = isBgeM3DenseConfig(config);
-    const weight_mirrors_requested = !platform.env.getenvBool("ANTFLY_METAL_DISABLE_BERT_WEIGHT_MIRRORS") and
-        !platform.env.getenvBool("ANTFLY_METAL_DISABLE_BERT_Q8_STAGING");
-    const prefer_q8_mirrors = weight_mirrors_requested and !exact_bge_m3 and
-        platform.env.getenvBool("ANTFLY_METAL_BERT_USE_Q8_MIRRORS");
-    const prefer_bf16_requested = weight_mirrors_requested and !prefer_q8_mirrors and
-        !exact_bge_m3 and
-        platform.env.getenvBool("ANTFLY_METAL_BERT_USE_BF16_MIRRORS");
-    const force_bge_m3_f32 = exact_bge_m3 and
-        platform.env.getenvBool("ANTFLY_METAL_BGE_M3_USE_F32_WEIGHTS");
-    const prefer_f32_requested = weight_mirrors_requested and !prefer_q8_mirrors and !prefer_bf16_requested and
-        ((exact_bge_m3 and force_bge_m3_f32) or platform.env.getenvBool("ANTFLY_METAL_BERT_USE_F32_MIRRORS"));
-    const mirror_bytes = bertDenseMirrorBytes(config, if (prefer_f32_requested) @sizeOf(f32) else @sizeOf(u16)) orelse
-        std.math.maxInt(usize);
+    // Projections take F16 MPS mirrors when they fit the aggregate ceiling.
+    const mirror_bytes = bertDenseMirrorBytes(config, @sizeOf(u16)) orelse std.math.maxInt(usize);
     // ponytail: keep one explicit aggregate ceiling until the runtime exposes
     // the Metal device's working-set budget to architecture preplanning.
-    const weight_mirrors_enabled = weight_mirrors_requested and mirror_bytes <= metalBertWeightMirrorMaxBytes(config);
-    const prefer_bf16_mirrors = weight_mirrors_enabled and !prefer_q8_mirrors and
-        prefer_bf16_requested;
-    const prefer_f32_mps_mirrors = weight_mirrors_enabled and !prefer_q8_mirrors and !prefer_bf16_mirrors and
-        prefer_f32_requested;
-    const prefer_f16_mps_mirrors = weight_mirrors_enabled and !prefer_q8_mirrors and !prefer_bf16_mirrors and
-        !prefer_f32_mps_mirrors;
-    const retain_dense_fallback = weight_mirrors_enabled and (!exact_bge_m3 or !force_bge_m3_f32);
+    const weight_mirrors_enabled = mirror_bytes <= metalBertWeightMirrorMaxBytes(config);
 
     for (0..layer_count) |layer| {
         for (bert_linear_specs) |spec| {
@@ -204,17 +175,14 @@ fn preplanMetalEncoder(cb: *const ComputeBackend, allocator: std.mem.Allocator, 
                 // BGE-M3 arrives as exact F32 and is loaded densely by its
                 // session policy. Its default F16 MPS mirror is selected
                 // explicitly here and never enters the generic Q8 branch.
-                .retain_dense_fallback = retain_dense_fallback,
+                .retain_dense_fallback = weight_mirrors_enabled,
                 // Prefill-shaped encoder GEMMs reuse an F16 mirror so Metal can
                 // use its mixed F32/F16 matrix path, matching CUDA's hybrid-
                 // residency strategy. The packed quantized weight remains the
-                // source of truth; direct, Q8, BF16, and F32 mirrors stay
-                // available for A/B runs.
-                .dense_fallback_max_bytes = if (retain_dense_fallback) 32 * 1024 * 1024 else null,
-                .allow_direct_quant_fallback = retain_dense_fallback,
-                .prefer_bf16_fallback = prefer_bf16_mirrors,
-                .prefer_f16_mps_fallback = prefer_f16_mps_mirrors,
-                .prefer_f32_mps_fallback = prefer_f32_mps_mirrors,
+                // source of truth.
+                .dense_fallback_max_bytes = if (weight_mirrors_enabled) 32 * 1024 * 1024 else null,
+                .allow_direct_quant_fallback = weight_mirrors_enabled,
+                .prefer_f16_mps_fallback = weight_mirrors_enabled,
             }))) return false;
         }
 
@@ -628,7 +596,7 @@ const EncoderOutputContext = struct {
         const tp_world_size = tensorParallelWorldSize(cb);
         if (hidden_dim % tp_world_size != 0 or config.num_attention_heads % tp_world_size != 0 or config.intermediate_size % tp_world_size != 0) return error.InvalidTensorParallelShape;
         var name_buf: [256]u8 = undefined;
-        return if (resident_slots and !platform.env.getenvBool("ANTFLY_METAL_DISABLE_BERT_QKV")) blk: {
+        return if (resident_slots) blk: {
             if (try cb.decoderRuntimeApplyLinearQkv(&.{
                 .q_slot = bertLinearSlot(layer, .q),
                 .k_slot = bertLinearSlot(layer, .k),
