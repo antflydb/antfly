@@ -187109,7 +187109,7 @@ const TimelineMergeTest = struct {
 };
 
 test "db ordered timeline merge blocks direct ingress until the generated catalog has ordered authority" {
-    try exerciseVectorIngressAuthority(.live);
+    try exerciseVectorIngressAuthority(@import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter, .live);
 }
 
 test "db ordered timeline merge seed replay waits for a voter plan behind ordered authority" {
@@ -187222,14 +187222,14 @@ test "db ordered timeline merge seed replay waits for a voter plan behind ordere
 }
 
 test "db ordered timeline merge keeps a quarantined producer in vector ingress admission across cold recovery" {
-    try exerciseVectorIngressAuthority(.cold_direct);
-    try exerciseVectorIngressAuthority(.cold_dense);
-    try exerciseVectorIngressAuthority(.cold_sparse);
+    const adapter = @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter;
+    try exerciseVectorIngressAuthority(adapter, .cold_direct);
+    try exerciseVectorIngressAuthority(adapter, .cold_dense);
+    try exerciseVectorIngressAuthority(adapter, .cold_sparse);
 }
 
-fn exerciseVectorIngressAuthority(mode: enum { live, cold_direct, cold_dense, cold_sparse }) !void {
+fn exerciseVectorIngressAuthority(comptime adapter: type, mode: enum { live, cold_direct, cold_dense, cold_sparse }) !void {
     const alloc = std.testing.allocator;
-    const adapter = @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter;
     const Capture = struct {
         bytes: ?[]u8 = null,
         calls: usize = 0,
