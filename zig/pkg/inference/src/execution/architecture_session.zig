@@ -9414,7 +9414,14 @@ fn runPlannedDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: st
     // physical allocation fence. No CUDA recording may pin that scratch.
     if (self.memorilla_profile != null)
         return plan_mod.runOnceUncaptured(allocator, cb.*, cache, planKey(self, inputs), .hidden, Forward, forward);
-    if (try plan_mod.runOnce(allocator, cb.*, cache, planKey(self, inputs), planRegions(self), Forward, forward)) |result| return result;
+    // A reranker forward is one long prefill: its command frames carry
+    // across the borrowed attention calls (Metal), so the forward streams
+    // as one frame instead of one submission per layer.
+    const planned = if (qwen3RerankerPlanned(self))
+        try plan_mod.runOnceUncaptured(allocator, cb.*, cache, planKey(self, inputs), planRegions(self), Forward, forward)
+    else
+        try plan_mod.runOnce(allocator, cb.*, cache, planKey(self, inputs), planRegions(self), Forward, forward);
+    if (planned) |result| return result;
     self.plans_unsupported.store(true, .monotonic);
     return null;
 }
