@@ -183,6 +183,12 @@ pub fn cudaProfileForArch(
                 (((model_manifest.nativeWeightArtifactKind() == .safetensors or model_manifest.usesGgufWeights()) and
                     denseCausalTransformerGeometrySupported(cfg)) or cudaQwen3GenerationEligible(cfg, model_manifest)))
                 .causal_transformer
+            else if (task == .classifier and model_manifest.isQwen3TextReranker() and
+                (model_manifest.nativeWeightArtifactKind() == .safetensors or model_manifest.usesGgufWeights()) and
+                denseCausalTransformerGeometrySupported(cfg))
+                // The generative yes/no reranker is the causal decoder's
+                // prefill with a two-row head on the final active row.
+                .causal_transformer
             else
                 null,
             .qwen3_vl => if (task == .generic and
@@ -1456,6 +1462,13 @@ test "CUDA causal transformer profile distinguishes generation from embedding an
     var cfg = gpt_mod.Config{ .family = .qwen3, .hidden_size = 1024, .num_hidden_layers = 28, .num_attention_heads = 16, .num_key_value_heads = 8, .attention_head_dim = 128, .intermediate_size = 3072, .vocab_size = 151936, .position_encoding = .rope, .norm_type = .rms_norm, .activation = .silu };
     try std.testing.expectEqual(CudaCapabilityProfile.causal_transformer, cudaProfileForArch(.{ .gpt = cfg }, .generic, &manifest).?);
     try std.testing.expect(cudaProfileForArch(.{ .gpt = cfg }, .classifier, &manifest) == null);
+    // A Qwen3 generative reranker (reranker manifest, qwen3 config) scores
+    // through the same causal profile as a classifier session.
+    manifest.model_type = .reranker;
+    manifest.config_model_arch = "qwen3";
+    try std.testing.expectEqual(CudaCapabilityProfile.causal_transformer, cudaProfileForArch(.{ .gpt = cfg }, .classifier, &manifest).?);
+    try std.testing.expect(cudaProfileForArch(.{ .gpt = cfg }, .generic, &manifest) == null);
+    manifest.config_model_arch = "";
     manifest.model_type = .embedder;
     try std.testing.expect(cudaProfileForArch(.{ .gpt = cfg }, .generic, &manifest) == null);
     manifest.model_type = .generator;
