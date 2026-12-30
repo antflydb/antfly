@@ -592,6 +592,7 @@
       "antfly_mix_residual_source_stats_bf16",
       "antfly_mix_residual_weighted_bf16_f32",
       "antfly_mixed_rows_rms_f32_bf16",
+      "antfly_normalize_pair_f32_bf16",
       "antfly_mix_two_blocks_normalize_pair_bf16",
       "antfly_mix_two_blocks_normalize_three_pairs_bf16",
       "antfly_controller_blend_rms_f32_bf16",

@@ -633,6 +633,28 @@ pub const cuda_source =
     \\        output[(size_t)row * width + column] = residual_value(blocks, last, add_last, rows, row, width, sources, column, weights);
     \\}
     \\
+    \\// A controller's pair from its staged bank mix (`message`, F32): the
+    \\// destination and the message each normalized by its own 128-thread
+    \\// square sum, the fused pair kernel's (`mix_normalize_pair`) order.
+    \\extern "C" __global__ void __launch_bounds__(128) antfly_normalize_pair_f32_bf16(
+    \\    __nv_bfloat16* pair, const float* message, const float* dest, uint32_t width, float eps
+    \\) {
+    \\    const size_t base = (size_t)blockIdx.x * width;
+    \\    __shared__ float reduce[4];
+    \\    float dest_square = 0, msg_square = 0;
+    \\    for (unsigned i = threadIdx.x; i < width; i += 128u) {
+    \\        const float value = message[base + i];
+    \\        dest_square = __fmaf_rn(dest[base + i], dest[base + i], dest_square);
+    \\        msg_square = __fmaf_rn(value, value, msg_square);
+    \\    }
+    \\    const float dest_norm = rsqrtf(block_sum(dest_square, reduce) / width + eps);
+    \\    const float msg_norm = rsqrtf(block_sum(msg_square, reduce) / width + eps);
+    \\    for (unsigned i = threadIdx.x; i < width; i += 128u) {
+    \\        pair[base * 2 + i] = __float2bfloat16_rn(dest[base + i] * dest_norm);
+    \\        pair[base * 2 + width + i] = __float2bfloat16_rn(message[base + i] * msg_norm);
+    \\    }
+    \\}
+    \\
     \\// `rms(mixed) * gamma` of each F32 row, the fused mix's norm: grid rows.
     \\extern "C" __global__ void __launch_bounds__(128) antfly_mixed_rows_rms_f32_bf16(
     \\    __nv_bfloat16* out, const float* mixed, const __nv_bfloat16* gamma, uint32_t width, float norm_epsilon

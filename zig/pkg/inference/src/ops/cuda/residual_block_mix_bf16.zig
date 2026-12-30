@@ -453,6 +453,36 @@ pub const Module = struct {
         try self.program.launch(ctx, .mix_pair, rows, 1, block_dim, &args);
     }
 
+    /// Statistics bytes `mixPairStaged` takes.
+    pub fn pairStagedScratchBytes(shape: Shape) usize {
+        return std.mem.alignForward(usize, @as(usize, shape.rows) * 8 * 2 * 4, 256);
+    }
+
+    /// `mixPair` for a decode step's or verifier's rows in stages with its
+    /// bits: the two bank blocks' statistics a block each, the message
+    /// over many blocks, then the pair's two norms.
+    pub fn mixPairStaged(self: *Module, ctx: *Context, shape: Shape, first: DeviceBuffer, second: DeviceBuffer, query: DeviceBuffer, destination: DeviceBuffer, message: DeviceBuffer, pair_output: DeviceBuffer, scratch: DeviceBuffer) !void {
+        const count: usize = try shape.values();
+        if (shape.rows > staged_rows or self.training_schedule != null or scratch.len < pairStagedScratchBytes(shape)) return error.InvalidShape;
+        try buffer.validateRegions(6, .{ first, second, query, destination, message, pair_output }, .{
+            count * 2, count * 2, @as(usize, shape.width) * 4, count * 4, count * 4, count * 4,
+        }, .{ 2, 2, 4, 4, 4, 2 }, 4);
+        try self.program.init(ctx);
+        var rows = shape.rows;
+        var width = shape.width;
+        var sources: u32 = 2;
+        var eps: f32 = 1e-6;
+        var stat_ptrs = [5]u64{ scratch.ptr, first.ptr, second.ptr, 0, query.ptr };
+        var stat_args = [_]?*anyopaque{ &stat_ptrs[0], &stat_ptrs[1], &stat_ptrs[2], &stat_ptrs[3], &stat_ptrs[4], &rows, &width, &sources, &eps };
+        try self.program.launch(ctx, .mix_stats, 2, rows, block_dim, &stat_args);
+        var mix_ptrs = [5]u64{ message.ptr, first.ptr, second.ptr, 0, scratch.ptr };
+        var mix_args = [_]?*anyopaque{ &mix_ptrs[0], &mix_ptrs[1], &mix_ptrs[2], &mix_ptrs[3], &mix_ptrs[4], &rows, &width, &sources };
+        try self.program.launch(ctx, .mix_weighted, (width + 127) / 128, rows, block_dim, &mix_args);
+        var pair_ptrs = [3]u64{ pair_output.ptr, message.ptr, destination.ptr };
+        var pair_args = [_]?*anyopaque{ &pair_ptrs[0], &pair_ptrs[1], &pair_ptrs[2], &width, &eps };
+        try self.program.launch(ctx, .pair_norm, rows, 1, block_dim, &pair_args);
+    }
+
     pub fn mixThreePairs(self: *Module, ctx: *Context, group: RowGroup, first: DeviceBuffer, second: DeviceBuffer, queries: [3]DeviceBuffer, destination: DeviceBuffer, messages: DeviceBuffer, pairs: DeviceBuffer) !void {
         if (group.width == 0) return error.InvalidShape;
         const row_values: usize = group.width;
@@ -672,4 +702,59 @@ test "CUDA staged depth mix gives the fused mix's bits" {
         try staged.copyToHost(&ctx, std.mem.sliceAsBytes(got_staged)[0..bytes]);
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(got_fused)[0..bytes], std.mem.sliceAsBytes(got_staged)[0..bytes]);
     };
+}
+
+test "CUDA staged controller pair gives the fused pair's bits" {
+    const build_options = @import("build_options");
+    if (comptime !build_options.enable_cuda) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var ctx = Context.initDefault() catch return error.SkipZigTest;
+    defer ctx.deinit();
+    var module: Module = .{};
+    defer module.deinit(&ctx);
+    const width = 2304;
+    const max_rows = Module.staged_rows;
+    var prng = std.Random.DefaultPrng.init(29);
+    const bank = try allocator.alloc(u16, 2 * max_rows * width);
+    defer allocator.free(bank);
+    for (bank) |*v| v.* = @truncate(@as(u32, @bitCast((prng.random().float(f32) - 0.5) * 6)) >> 16);
+    const dest = try allocator.alloc(f32, max_rows * width);
+    defer allocator.free(dest);
+    for (dest) |*v| v.* = (prng.random().float(f32) - 0.5) * 5;
+    const query = try allocator.alloc(f32, width);
+    defer allocator.free(query);
+    for (query) |*v| v.* = (prng.random().float(f32) - 0.5) * 3;
+    const D = DeviceBuffer;
+    var d_bank = try D.allocWithPurpose(&ctx, bank.len * 2, .command_workspace);
+    defer d_bank.free(&ctx);
+    var d_dest = try D.allocWithPurpose(&ctx, dest.len * 4, .command_workspace);
+    defer d_dest.free(&ctx);
+    var d_query = try D.allocWithPurpose(&ctx, width * 4, .command_workspace);
+    defer d_query.free(&ctx);
+    try d_bank.copyFromHost(&ctx, std.mem.sliceAsBytes(bank));
+    try d_dest.copyFromHost(&ctx, std.mem.sliceAsBytes(dest));
+    try d_query.copyFromHost(&ctx, std.mem.sliceAsBytes(query));
+    var outs: [4]D = undefined;
+    for (&outs) |*o| o.* = try D.allocWithPurpose(&ctx, max_rows * width * 4, .command_workspace);
+    defer for (&outs) |*o| o.free(&ctx);
+    var scratch = try D.allocWithPurpose(&ctx, Module.pairStagedScratchBytes(.{ .rows = max_rows, .width = width }), .command_workspace);
+    defer scratch.free(&ctx);
+    const a = try allocator.alloc(u8, max_rows * width * 4);
+    defer allocator.free(a);
+    const b = try allocator.alloc(u8, max_rows * width * 4);
+    defer allocator.free(b);
+    for (1..max_rows + 1) |rows| {
+        const shape: Shape = .{ .rows = @intCast(rows), .width = width };
+        const plane = rows * width * 2;
+        const first = try d_bank.borrowRange(0, plane);
+        const second = try d_bank.borrowRange(max_rows * width * 2, plane);
+        try module.mixPair(&ctx, shape, first, second, d_query, d_dest, outs[0], outs[1]);
+        try module.mixPairStaged(&ctx, shape, first, second, d_query, d_dest, outs[2], outs[3], scratch);
+        for ([_][2]usize{ .{ 0, 2 }, .{ 1, 3 } }) |pairing| {
+            const bytes = rows * width * 4;
+            try outs[pairing[0]].copyToHost(&ctx, a[0..bytes]);
+            try outs[pairing[1]].copyToHost(&ctx, b[0..bytes]);
+            try std.testing.expectEqualSlices(u8, a[0..bytes], b[0..bytes]);
+        }
+    }
 }

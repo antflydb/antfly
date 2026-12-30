@@ -266,6 +266,7 @@ pub const residual_block_mix_entries = .{
     .mix_stats = "antfly_mix_residual_source_stats_bf16",
     .mix_weighted = "antfly_mix_residual_weighted_bf16_f32",
     .mixed_rms = "antfly_mixed_rows_rms_f32_bf16",
+    .pair_norm = "antfly_normalize_pair_f32_bf16",
     .mix_pair = "antfly_mix_two_blocks_normalize_pair_bf16",
     .mix_three_pairs = "antfly_mix_two_blocks_normalize_three_pairs_bf16",
     .blend = "antfly_controller_blend_rms_f32_bf16",

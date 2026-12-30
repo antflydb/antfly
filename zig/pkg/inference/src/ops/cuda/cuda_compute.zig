@@ -31991,7 +31991,9 @@ fn gatedResidualOp(ctx: *anyopaque, request: *const ops.GatedResidualRequest) an
     const shape: residual_mix.Shape = .{ .rows = request.rows, .width = request.width };
     const plane = std.mem.alignForward(usize, rows * width * 4, 256);
     const rank_bytes = std.mem.alignForward(usize, rows * rank * 2, 256);
-    var lease = try takeOpScratch(self, .gated_residual, 4 * plane + rank_bytes, 0);
+    const staged = rows <= residual_mix.Module.staged_rows and self.residual_mix.training_schedule == null;
+    const stats_bytes: usize = if (staged) residual_mix.Module.pairStagedScratchBytes(shape) else 0;
+    var lease = try takeOpScratch(self, .gated_residual, 4 * plane + rank_bytes + stats_bytes, 0);
     defer lease.release(self);
     const scratch = lease.buffer;
     const message = try scratch.borrowRange(0, plane);
@@ -32001,7 +32003,11 @@ fn gatedResidualOp(ctx: *anyopaque, request: *const ops.GatedResidualRequest) an
     var output = try bf16Output(self, rows, width, false);
     defer output.deinit();
     const destination = tensorFromCt(request.destination).buffer;
-    try self.residual_mix.mixPair(&self.ctx, shape, tensorFromCt(request.bank_first).buffer, tensorFromCt(request.bank_second).buffer, tensorFromCt(request.query).buffer, destination, message, pair);
+    // A decode step's or verifier's pair mixes in stages with the fused
+    // kernel's bits (`mixPairStaged`).
+    if (staged) {
+        try self.residual_mix.mixPairStaged(&self.ctx, shape, tensorFromCt(request.bank_first).buffer, tensorFromCt(request.bank_second).buffer, tensorFromCt(request.query).buffer, destination, message, pair, try scratch.borrowRange(4 * plane + rank_bytes, stats_bytes));
+    } else try self.residual_mix.mixPair(&self.ctx, shape, tensorFromCt(request.bank_first).buffer, tensorFromCt(request.bank_second).buffer, tensorFromCt(request.query).buffer, destination, message, pair);
     const workspace = cublasLtWorkspace(self);
     try rowConsistentBf16Matmul(self, blas, rank_rows, pair, tensorFromCt(request.down).buffer, workspace, rows, 2 * width, rank, false, rank);
     const gates = tensorFromCt(request.gates).buffer;
