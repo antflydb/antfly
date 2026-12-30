@@ -5090,7 +5090,7 @@ const TestNativeIndexPublisher = struct {
         return self.lsn;
     }
     fn identity(_: *anyopaque) contract.Publisher.Identity {
-        return .{ .table_id = 101, .shard_id = 11, .timeline_id = 1, .epoch = 1 };
+        return .{ .cluster_id = 1, .table_id = 101, .shard_id = 11, .timeline_id = 1, .epoch = 1 };
     }
     fn publish(_: contract.AsyncEffectMirror, _: outboxes.Kind, _: []const u8, _: @import("../../doc_identity.zig").Namespace) !u64 {
         return error.UnexpectedNonDurablePublication;

@@ -2200,6 +2200,7 @@ test "opaque WAL copies managed credentials and refuses plaintext fallback" {
     defer a.free(path);
     var opts: wal_client.WalOptions = .{ .directory_keyring = .{ .owner = "consensus-197-3", .keyring_path = key_path } };
     const marker = "important-encrypted-consensus-payload";
+    var original_id: [16]u8 = undefined;
     {
         const temporary_path = try a.dupe(u8, key_path);
         defer a.free(temporary_path);
@@ -2208,6 +2209,7 @@ test "opaque WAL copies managed credentials and refuses plaintext fallback" {
         transient.directory_keyring = .{ .owner = &temporary_owner, .keyring_path = temporary_path };
         var wal = try wal_client.WAL.open(path.ptr, transient);
         defer wal.close();
+        original_id = (try wal.directoryStoreId()).?;
         @memset(temporary_path, 'z');
         @memset(&temporary_owner, 'z');
         try std.testing.expectEqual(@as(u64, 1), try wal.append(marker));
@@ -2217,6 +2219,7 @@ test "opaque WAL copies managed credentials and refuses plaintext fallback" {
         opts.read_only = true;
         var wal = try wal_client.WAL.open(path.ptr, opts);
         defer wal.close();
+        try std.testing.expectEqualDeep(original_id, (try wal.directoryStoreId()).?);
         const entry = (try wal.readAt(a, 1)).?;
         defer a.free(@constCast(entry.data));
         try std.testing.expectEqualStrings(marker, entry.data);
@@ -2246,6 +2249,12 @@ test "opaque WAL preserves durable operations and exact failure identity" {
     try std.testing.expect(rejected_open.handle == null);
     var wal = try wal_client.WAL.open(path_z.ptr, TestWalOptions{ .disable_compression = true });
     defer wal.close();
+    try std.testing.expect((try wal.directoryStoreId()) == null);
+    var present: u8 = 1;
+    var id: [16]u8 = @splat(9);
+    try std.testing.expectEqual(abi.Status.invalid_abi, abi.antfly_storage_wal_directory_store_id(wal.handle, abi.abi_version - 1, &present, &id));
+    try std.testing.expectEqual(@as(u8, 0), present);
+    try std.testing.expectEqualDeep(@as([16]u8, @splat(0)), id);
     try wal.admitAppendBytes(5);
     try std.testing.expectError(error.WalRecordTooLarge, wal.admitAppendBytes(std.math.maxInt(usize)));
     try std.testing.expectEqual(@as(u64, 0), wal.lastLsn());
@@ -4928,7 +4937,7 @@ test "opaque metadata HA callback preserves lost ack replay and full checkpoint 
         const actual = (try target.getRestoreJobValue(alloc, group, key)).?;
         defer alloc.free(actual);
         try std.testing.expectEqualStrings(initial, actual);
-        try source.bindHotStandby(.{ .borrowed = hot_standby_write_gate_adapter.bindPrimary(&primary) }, hot_standby_publisher_adapter.bindMirror(&primary, .{ .transition_mutex = &transition, .sync_policy = .{ .mode = .remote_apply }, .sync_wait_ctx = &wait_ctx, .sync_wait_fn = Failure.wait }));
+        try source.bindHotStandby(.{ .borrowed = hot_standby_write_gate_adapter.bindPrimary(&primary) }, hot_standby_publisher_adapter.bindMirror(&primary, .{ .transition_mutex = &transition, .sync_policy = .{ .mode = .remote_apply, .standby_names = &.{"replica"} }, .sync_wait_ctx = &wait_ctx, .sync_wait_fn = Failure.wait }));
         try std.testing.expectError(error.HASyncCommitWouldBlock, source.applyStandaloneCommand(group, .{ .upsert_restore_job = .{ .key = key, .value = updated } }));
         try std.testing.expectEqual(@as(u64, 2), primary.lastLsn());
         try std.testing.expectError(error.MetadataHAOutboxPending, source.exportHotStandbyCheckpoint(io, root ++ "/checkpoint"));
@@ -4939,6 +4948,14 @@ test "opaque metadata HA callback preserves lost ack replay and full checkpoint 
         var source = try metadata_apply_client.RaftApplyStore.init(alloc, .{ .root_dir = root ++ "/source" });
         defer source.deinit();
         try source.bindHotStandby(.{ .borrowed = hot_standby_write_gate_adapter.bindPrimary(&primary) }, hot_standby_publisher_adapter.bindMirror(&primary, .{ .transition_mutex = &transition }));
+        try std.testing.expectError(error.SyncPolicyUnsatisfied, source.flushHotStandbyOutbox());
+        try std.testing.expectError(error.MetadataHAOutboxPending, source.exportHotStandbyCheckpoint(io, root ++ "/checkpoint"));
+        try primary.createSlot("replica", 0);
+        try primary.standbyStatusUpdate("replica", primary.identity.timeline_id, 2, 2);
+        try source.bindHotStandby(.{ .borrowed = hot_standby_write_gate_adapter.bindPrimary(&primary) }, hot_standby_publisher_adapter.bindMirror(&primary, .{
+            .transition_mutex = &transition,
+            .sync_policy = .{ .mode = .remote_apply, .standby_names = &.{"replica"} },
+        }));
         try source.flushHotStandbyOutbox();
         try std.testing.expectEqual(@as(u64, 2), primary.lastLsn());
         const checkpoint = try source.exportHotStandbyCheckpoint(io, root ++ "/checkpoint");
@@ -5016,6 +5033,11 @@ test "opaque metadata standby acknowledgement cannot retire an outbox across pro
     transition.unlock();
     const prior_lsn = primary.lastLsn();
     try source.bindHotStandby(.{ .shared = .{ .state = gate.storageWriteState() } }, hot_standby_publisher_adapter.bindMirror(&primary, .{ .transition_mutex = &transition }));
+    try std.testing.expectError(error.SyncPolicyUnsatisfied, source.flushHotStandbyOutbox());
+    try source.bindHotStandby(.{ .shared = .{ .state = gate.storageWriteState() } }, hot_standby_publisher_adapter.bindMirror(&primary, .{
+        .transition_mutex = &transition,
+        .sync_policy = .{ .mode = .remote_apply, .standby_names = &.{"standby-a"} },
+    }));
     try source.flushHotStandbyOutbox();
     try std.testing.expectEqual(prior_lsn, primary.lastLsn());
     _ = try source.exportHotStandbyCheckpoint(std.testing.io, root ++ "/checkpoint");

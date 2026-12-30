@@ -43,7 +43,13 @@ pub const test_receipts = if (@import("builtin").is_test) @import("db/apply_rece
 pub const max_statement_lag = types.max_statement_lag;
 pub const RankedRead = @import("ranked_read.zig").Read;
 
+pub const KeyGeneration = @import("statement_read_generation.zig");
+
 pub const Fence = struct {
+    /// Borrowed from the admitting storage owner, never from an RPC. Only
+    /// protected storage supplies a generation. The owner pins it before
+    /// making the first statement handle available to another reader.
+    key_generation: ?KeyGeneration = null,
     /// Opt in only when a deferred graph cut's validate operation finalizes
     /// this fence's admission proof. Custom fences retain explicit validation.
     graph_finalizes_validation: bool = false,

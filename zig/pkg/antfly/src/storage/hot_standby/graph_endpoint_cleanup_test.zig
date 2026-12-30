@@ -319,11 +319,16 @@ test "storage.hot_standby generated DAG journal seals a cold replica before prom
     const namespace = ns(source_options.identity_namespace.?);
     const remote = ns(.{ .table_id = 1, .shard_id = 3, .range_id = 3 });
     const seal_entry: types.OrderedApplyReceipt = .{ .term = 1, .index = 10 };
+    const Binding = local.storage_db_durable_outbox.RecoveryBinding;
+    var original: [Binding.wire_len]u8 = undefined;
     const seal: transport.DagSeal = produce: {
         var source = try DB.open(a, source_path, source_options);
         defer source.close();
         var stream = try ha_primary_mod.Primary.open(a, primary_log.ptr, primary_slots.ptr, identity, primary_options);
         defer stream.close();
+        const recovery_binding = publisher_adapter.bindMirror(&stream, .{}).recoveryBinding();
+        try std.testing.expect(recovery_binding.authority.log_store_id != null and recovery_binding.authority.slot_store_id != null);
+        try recovery_binding.encode(&original);
         try stream.createSlot("standby-a", 0);
 
         // Both directories start at the same committed catalog cut, before
@@ -476,6 +481,24 @@ test "storage.hot_standby generated DAG journal seals a cold replica before prom
         break :produce captured;
     };
 
+    // Rotation changes the wrapping dependency while preserving both
+    // enrolled stores. A pending obligation may survive this step.
+    try tmp.dir.writeFile(io, .{ .sub_path = "source.json", .data =
+        \\{"active":"next","keys":[{"id":"source","key":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},{"id":"next","key":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}
+    });
+    for ([_][:0]const u8{ primary_log, primary_slots }, [_][]const u8{ "source-log", "source-slots" }) |path, owner| {
+        try local.storage_lsm_backend.Backend.rewrapClosedDirectoryKeyTo(a, path, .{ .io = io, .owner = owner, .provider = writer.provider() }, writer.provider(), "next");
+    }
+    const obligation = try Binding.decode(&original);
+    {
+        var reopen = primary_options;
+        reopen.replication_log_options.wal_options.directory_keyring.?.create_if_missing = false;
+        reopen.slot_store_options.wal_options.directory_keyring.?.create_if_missing = false;
+        var source = try ha_primary_mod.Primary.open(a, primary_log.ptr, primary_slots.ptr, identity, reopen);
+        defer source.close();
+        try publisher_adapter.bindMirror(&source, .{}).requireRecoveryBinding(obligation);
+    }
+
     standby_options.receive_log_options.wal_options.directory_keyring.?.create_if_missing = false;
     standby_options.progress_wal_options.directory_keyring.?.create_if_missing = false;
     var missing = replica_options;
@@ -549,6 +572,9 @@ test "storage.hot_standby generated DAG journal seals a cold replica before prom
     });
     defer promoted.close();
     var fences = try fencing.Store.open(a, fence_path.ptr, fence_options);
+    // Authenticated promotion does not transfer the former publisher's
+    // outstanding acknowledgement to the new timeline.
+    try std.testing.expectError(error.PrimaryFenced, publisher_adapter.bindMirror(&promoted, .{}).requireRecoveryBinding(obligation));
     defer fences.close();
     const held = fences.currentBorrowed().?;
     try fencing.validateReceiptBinding(held, .{ .old_primary_id = "source", .parent_identity = identity });

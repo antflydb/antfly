@@ -22,8 +22,12 @@ replacement can recover existing receipts but cannot accept fresh mutations.
 
 import json
 import os
+import secrets
+import shutil
+import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -203,14 +207,51 @@ def _promote_applied_standby(cluster, table):
     return standby.url + ha.DB_API_ROOT
 
 
-@pytest.fixture
-def replication_backend(request):
-    name = request.param
-    table = "replication_conformance"
+def _binary():
     binary = harness.resolve_binary_path(
         os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN))
     )
     assert Path(binary).is_file() and Path(binary).name == "antfly", binary
+    return binary
+
+
+@contextmanager
+def _serving_backend(name, owner):
+    table = "replication_conformance"
+    with requests.Session() as session:
+        session.headers["Connection"] = "close"
+        if name == "standalone":
+            api_url = owner.api_url
+            url = f"{api_url}/tables/{table}"
+            created = session.post(url, json={"num_shards": 1}, timeout=30)
+            created.raise_for_status()
+            harness.observe_committed_create(
+                table,
+                created.json(),
+                lambda: session.get(url, timeout=10),
+                lambda response: response.json(),
+                http_status=created.status_code,
+            )
+        elif name == "hot_standby":
+            ha._bootstrap_table_standby(owner, table)
+            api_url = owner.primary.url + ha.DB_API_ROOT
+        else:
+            distributed._create_cluster_table_when_admitted(
+                owner, session, table, {"num_shards": 1}
+            )
+            assert wait_until(
+                lambda: owner.fully_replicated_topology(table, shard_count=1),
+                timeout_s=90,
+            ), owner.debug_logs()
+            api_url = owner.data_api_urls[0]
+        group = _public_group(session, api_url, table)
+        yield ReplicationBackend(name, owner, session, api_url, table, group)
+
+
+@pytest.fixture
+def replication_backend(request):
+    name = request.param
+    binary = _binary()
     if name == "standalone":
         owner = harness.StandaloneAntflyServer(binary, "127.0.0.1", 0)
     elif name == "hot_standby":
@@ -219,39 +260,47 @@ def replication_backend(request):
         assert name in ("raft", "quepaxa")
         owner = distributed.ThreeByThreeBackupCluster(binary, backend=name)
     try:
-        with requests.Session() as session:
-            session.headers["Connection"] = "close"
-            if name == "standalone":
-                api_url = owner.api_url
-                url = f"{api_url}/tables/{table}"
-                created = session.post(url, json={"num_shards": 1}, timeout=30)
-                created.raise_for_status()
-                harness.observe_committed_create(
-                    table,
-                    created.json(),
-                    lambda: session.get(url, timeout=10),
-                    lambda response: response.json(),
-                    http_status=created.status_code,
-                )
-            elif name == "hot_standby":
-                ha._bootstrap_table_standby(owner, table)
-                api_url = owner.primary.url + ha.DB_API_ROOT
-            else:
-                distributed._create_cluster_table_when_admitted(
-                    owner, session, table, {"num_shards": 1}
-                )
-                assert wait_until(
-                    lambda: owner.fully_replicated_topology(table, shard_count=1),
-                    timeout_s=90,
-                ), owner.debug_logs()
-                api_url = owner.data_api_urls[0]
-            group = _public_group(session, api_url, table)
-            yield ReplicationBackend(name, owner, session, api_url, table, group)
+        with _serving_backend(name, owner) as backend:
+            yield backend
     finally:
         report = getattr(request.node, "rep_call", None)
         failed = report is None or report.failed
         close = owner.close if name == "hot_standby" else owner.stop
         close(test_failed=failed)
+
+
+@pytest.fixture
+def encrypted_replication_backend(request, monkeypatch):
+    name = request.param
+    if name in ("raft", "quepaxa"):
+        start = request.getfixturevalue("protected_index_cluster")
+        if name == "raft":
+            monkeypatch.setenv("ANTFLY_RAFT_CHECKPOINT_ENTRIES", "12")
+        with (
+            start(
+                name, data_health=name == "raft", transfer_key_id="statement-transfer"
+            ) as owner,
+            _serving_backend(name, owner) as backend,
+        ):
+            yield backend
+        return
+
+    assert name == "hot_standby"
+    # HA relies on the mounted encrypted filesystem for its WAL files.
+    mount = request.getfixturevalue("encrypted_owner_workspace")
+    owner = ha.HACluster(_binary(), workspace=mount)
+    try:
+        ring = ha._auth_ring(owner.root, "metadata")
+        monkeypatch.setenv("ANTFLY_STANDALONE_METADATA_KEYRING", str(ring))
+        with _serving_backend(name, owner) as backend:
+            yield backend
+    finally:
+        report = getattr(request.node, "rep_call", None)
+        owner.close(test_failed=report is None or report.failed)
+    if report and report.passed:
+        from encrypted_volumes import record_volume_evidence
+
+        record_volume_evidence(request)
 
 
 def _increment(amount=1):
@@ -505,4 +554,504 @@ def test_concurrent_statement_consistency(replication_backend):
         backend.api_url,
         backend.table,
         confirm_write=backend.confirm_write,
+    )
+
+
+def _force_raft_statement_snapshots(backend, first):
+    """Force a voter in the recovery majority to install the identified prefix."""
+    cluster = backend.owner
+    leader = int(cluster.wait_for_group_leader(backend.group)["leader_store_id"]) - 4
+    follower = next(i for i in (1, 2) if i != leader)
+    counter = partial(distributed._raft_counter, cluster, backend.session)
+    process = cluster.data_procs[follower]
+    process.kill()
+    process.wait(timeout=10)
+    published = "snapshot_compaction_completions"
+    before = counter(leader, published)
+    # Leave all four identified rows untouched across the install.
+    extra = "checkpoint-advance"
+    row = next(iter(first.values()))
+    mutate = partial(
+        distributed._batch_cluster_docs_when_writable,
+        cluster,
+        backend.session,
+        backend.table,
+    )
+    for i in range(40):
+        mutate(inserts={extra: dict(row, checkpoint_round=i)}, offline_data=(follower,))
+    assert wait_until(lambda: counter(leader, published) >= before + 2, timeout_s=60), (
+        cluster.debug_logs()
+    )
+    cluster.restart_crashed_node(metadata=False, index=follower)
+    mutate(deletes=(extra,), sync_level="full_index")
+    assert wait_until(
+        lambda: counter(follower, "directory_checkpoint_installs") > 0, timeout_s=90
+    ), cluster.debug_logs()
+    topology = wait_until(
+        lambda: cluster.fully_replicated_topology(backend.table, shard_count=1),
+        timeout_s=90,
+    )
+    assert topology and topology[1] == {backend.group}
+    distributed._assert_group_local_rows(
+        cluster, topology, {**first, extra: None}, voters={follower}
+    )
+
+
+def _raft_statement_snapshots(backend, inventory):
+    if backend.name != "raft":
+        return {}
+    cluster = backend.owner
+    snapshots = {}
+    for wal, owner, ring, _ in inventory:
+        if wal.parts[-2:] != ("raft-log", "state-wal"):
+            continue
+        for path in (wal.parent.parent / "snapshots").rglob("*.snap"):
+            report = distributed._raft_snapshot_command(
+                cluster.cli_binary,
+                path,
+                owner,
+                ring,
+                transfer=Path(cluster.process_env["ANTFLY_RAFT_DATA_SNAPSHOT_KEYRING"]),
+                scope=cluster.process_env["ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE"],
+            )
+            snapshots[path] = report, distributed._raft_snapshot_frames(path)
+    assert any(path.name.startswith("state-") for path in snapshots)
+    return snapshots
+
+
+def _rotate_quepaxa_statements(backend, current, markers, monkeypatch):
+    """Keep an old encrypted package while publishing a new cut on the same voter."""
+    from recovery_files import assert_no_cleartext, assert_voter_no_cleartext
+
+    cluster, group = backend.owner, backend.group
+    cluster.restart_crashed_node(metadata=False, index=0)
+    topology = wait_until(
+        lambda: cluster.fully_replicated_topology(backend.table, shard_count=1),
+        timeout_s=90,
+    )
+    assert topology and set(topology[1]) == {group}, cluster.debug_logs()
+    distributed._assert_group_local_rows(cluster, topology, current)
+
+    node = cluster.data_node_ids[0]
+    disk = cluster._data_volume(node) / f"data-{node}-replicas"
+    wal = disk / distributed.QuePaxaShard.wal_path(group, node, 1)
+    application = distributed._quepaxa_application(wal, group)
+    voter = wal.parent
+    selector = voter / "quepaxa-voter-wal.v1"
+    assert not selector.exists()
+    setting = "ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING"
+    transfer = Path(cluster.process_env[setting])
+    assert transfer == cluster.root / "data_snapshot-keyring.json"
+    old = cluster.root / "statement-old-transfer.json"
+    shutil.copy2(transfer, old)
+
+    def compact(previous=None):
+        process = cluster.data_procs[0]
+        process.kill()
+        process.wait(timeout=10)
+        command = cluster._data_command
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                cluster,
+                "_data_command",
+                lambda i: [*command(i), "--quepaxa-compact-group", str(group)],
+            )
+            cluster.restart_crashed_node(metadata=False, index=0)
+
+        def selected():
+            if selector.is_file():
+                raw = selector.read_bytes()
+                if raw != previous:
+                    return raw
+            return None
+
+        raw = wait_until(selected, timeout_s=60)
+        assert raw and raw[:4] == b"QWG2", cluster.debug_logs()
+        distributed._assert_group_local_rows(cluster, topology, current, voters={0})
+        return raw
+
+    first = compact()
+    retained = cluster.root / "statement-predecessor"
+    package = (
+        Path(f"quepaxa-wal-{first[4:20].hex()}") / "quepaxa-compaction-snapshot.v1"
+    )
+    (retained / package).parent.mkdir(parents=True)
+    shutil.copy2(selector, retained / selector.name)
+    shutil.copy2(voter / package, retained / package)
+    assert selector.read_bytes() == first
+
+    # Advance the committed prefix without modifying any of the four versions.
+    extra = "checkpoint-advance"
+    mutate = partial(
+        distributed._batch_cluster_docs_when_writable,
+        cluster,
+        backend.session,
+        backend.table,
+    )
+    transient = {extra: next(iter(current.values()))}
+    mutate(inserts=transient)
+    distributed._assert_group_local_rows(cluster, topology, transient)
+    mutate(deletes=(extra,), sync_level="full_index")
+    distributed._assert_group_local_rows(cluster, topology, {extra: None})
+    successor = distributed._rotate_transfer_ring(cluster.root, transfer)
+    second = compact(first)
+    assert first[4:20] != second[4:20]
+    cluster.voter_consensus_keyrings.setdefault(node, {})[setting] = str(successor)
+
+    def verify(root, selected, ring, rejected):
+        command = [
+            cluster.cli_binary,
+            "storage",
+            "verify-quepaxa-compaction",
+            root,
+            cluster.catalog_incarnation.encode().hex(),
+            str(application),
+            str(group),
+            "1",
+        ]
+        audit = json.loads(
+            subprocess.check_output(
+                command, env={**cluster.process_env, setting: str(ring)}, timeout=30
+            )
+        )
+        assert audit["id"] == selected[4:20].hex()
+        assert 0 < audit["snapshot_index"] <= audit["cut_index"]
+        evidence = audit["transfer"]
+        assert (
+            evidence["transfer_scope"]
+            == cluster.process_env["ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE"]
+        )
+        assert evidence["index"] == audit["snapshot_index"]
+        key_id = json.loads(ring.read_text())["active"]
+        for role in ("payload", "witness", "primary"):
+            dep = evidence["transfer_dependencies"][role]
+            assert evidence[f"{role}_key_id"] == dep["key_reference"] == key_id
+            assert dep["cipher"] == "aes256-gcm"
+        denied = subprocess.run(
+            command,
+            env={**cluster.process_env, setting: str(rejected)},
+            capture_output=True,
+            timeout=30,
+        )
+        assert denied.returncode > 0 and not denied.stdout
+        return evidence
+
+    def check_cuts():
+        assert_no_cleartext(retained, markers)
+        for voter_id in cluster.data_node_ids:
+            assert_voter_no_cleartext(cluster._data_volume(voter_id), voter_id, markers)
+        before = verify(retained, first, old, successor)
+        after = verify(voter, second, successor, old)
+        assert before["index"] < after["index"]
+        assert before["transfer_materialization"] != after["transfer_materialization"]
+
+    cluster.restart_cold_majority(
+        metadata=False, voters=(0, 1), inspect_stopped=check_cuts
+    )
+    assert _public_group(backend.session, backend.api_url, backend.table) == group
+    distributed._assert_group_local_rows(cluster, topology, current, voters={0, 1})
+    assert selector.read_bytes() == second
+
+
+def _rotate_standby_metadata(backend, monkeypatch):
+    """Retain the encrypted seed but reopen the applied standby on a new key."""
+    from recovery_files import file_sha256
+
+    cluster = backend.owner
+    primary, standby = cluster.primary, cluster.standby
+    setting = "ANTFLY_STANDALONE_METADATA_KEYRING"
+    old = Path(os.environ[setting])
+    successor = ha._auth_ring(cluster.root, "metadata-next")
+    capture, generation, _ = primary.capture_seed()
+    content = Path(capture["content_root"])
+    topology = json.loads((content / "TOPOLOGY.json").read_bytes())
+    artifact = topology["standalone_metadata"]
+    assert artifact["path"] == "standalone-metadata.afe"
+    seed = content / artifact["path"]
+    assert not (content / "standalone-metadata.bin").exists()
+    assert seed.stat().st_size == artifact["size_bytes"]
+
+    lsn = ha._primary_lsn(cluster)
+    ha._wait_for_standby_applied(cluster, lsn)
+    standby.stop()
+    store = (standby.node_root / "metadata/local-state/metadata-apply-store").resolve(
+        strict=True
+    )
+    distributed._assert_archive_device(cluster.root.parent, seed, store)
+    owner = "antfly/standalone/metadata/v1"
+    rotation = distributed.envelope_rotation
+    before = rotation.verify(primary.binary, store, owner, old, ("metadata",))
+    rotation.rewrap(primary.binary, store, owner, old, successor)
+    rotation.verified_successor(
+        primary.binary,
+        store,
+        owner,
+        old,
+        successor,
+        {"id": "metadata"},
+        {"id": "metadata-next"},
+        before,
+    )
+
+    # The predecessor remains necessary for the independent retained seed.
+    audit = [primary.binary, "storage", "verify-metadata-seed", seed, generation]
+    report = json.loads(subprocess.check_output([*audit, old], timeout=30))
+    assert report["metadata_validated"] is True and report["generation"] == generation
+    assert report["sha256"] == artifact["sha256"] == file_sha256(seed).hex()
+    assert report["key_dependency"]["key_reference"] == "metadata"
+    denied = subprocess.run([*audit, successor], capture_output=True, timeout=30)
+    assert denied.returncode > 0 and not denied.stdout
+    monkeypatch.setenv(setting, str(successor))
+    standby.restart()
+    ha._wait_for_standby_applied(cluster, lsn, require_live_replication=True)
+
+
+def _rotate_statement_replicas(backend, markers):
+    """The enclosing crash stopped all data voters. Rewrap before reopening any."""
+    from recovery_files import assert_voter_no_cleartext
+
+    cluster = backend.owner
+    inventory = []
+    before = distributed._assert_table_protection(
+        cluster, [backend.group], markers, inventory=inventory
+    )
+    for node in cluster.data_node_ids:
+        assert_voter_no_cleartext(cluster.data_volumes[node - 4], node, markers)
+    snapshots = _raft_statement_snapshots(backend, inventory)
+    # This also stops the catalog, verifies old-key rejection and reopens
+    # metadata using only the replacement directory keys.
+    _, key_ids, _ = distributed._rotate_stopped_replica_stores(
+        cluster, inventory, before
+    )
+    new_inventory = []
+    after = distributed._assert_table_protection(
+        cluster, [backend.group], markers, raft_key_ids=key_ids, inventory=new_inventory
+    )
+    assert before and after == before
+    rewrapped = _raft_statement_snapshots(backend, new_inventory)
+    assert rewrapped.keys() == snapshots.keys()
+    for path, (old, frames) in snapshots.items():
+        new, current_frames = rewrapped[path]
+        ring = Path(cluster.process_env["ANTFLY_RAFT_WAL_KEYRING"])
+        assert (
+            old["wrapping_key_id"] == "test" != new["wrapping_key_id"] == key_ids[ring]
+        )
+        assert old["sha256"] != new["sha256"] and frames == current_frames
+        for field in (
+            "index",
+            "term",
+            "owner",
+            "digest",
+            "transfer_materialization",
+            "transfer_dependencies",
+            "transfer_ciphers",
+            "transfer_scope",
+        ):
+            assert old[field] == new[field]
+
+
+@pytest.mark.parametrize(
+    "encrypted_replication_backend",
+    [pytest.param("hot_standby", marks=pytest.mark.ha_standby)],
+    indirect=True,
+)
+def test_encrypted_pending_increment_retains_original_acknowledgement(
+    encrypted_replication_backend, monkeypatch, request
+):
+    """Recover one committed increment under the original standby policy."""
+    backend = encrypted_replication_backend
+    cluster = backend.owner
+    primary, standby = cluster.primary, cluster.standby
+    backend.seed({"source": {"counter": 0}})
+    initial = ha._primary_lsn(cluster)
+    key = "pending-increment"
+    batch = _increment()
+
+    def require_pending():
+        response = backend.batch(batch, key=key)
+        assert response.status_code == 503, response.text
+        assert response.text == (
+            "write committed locally; standby durability acknowledgment pending"
+        )
+
+    standby.stop()
+    require_pending()
+    committed = backend.lookup("source")
+    assert committed[0] == {"counter": 1}
+    lsn = ha._primary_lsn(cluster)
+    assert lsn > initial
+    distributed._assert_archive_device(
+        cluster.root.parent,
+        primary.ha_root / "primary.wal",
+        primary.ha_root / "slots",
+        standby.ha_root / "log.wal",
+        standby.ha_root / "progress.wal",
+        standby.ha_root / "fence.wal",
+    )
+
+    def reopen():
+        primary.restart()
+        assert backend.lookup("source", mounting=True) == committed
+        standby.restart()
+        ha._wait_for_standby_applied(cluster, lsn, require_live_replication=True)
+        ha._wait_for_primary_slot_applied(cluster, "standby-a", lsn)
+        assert ha._primary_lsn(cluster) == lsn
+
+    # FIRST 1 is satisfied by standby-a under both lists. Show that the
+    # policy change alone keeps the cold receipt pending, even after the
+    # original voter applied the mutation and the primary recorded its ACK.
+    with monkeypatch.context() as changed:
+        changed.setattr(
+            primary,
+            "extra_runtime_args",
+            [*primary.extra_runtime_args, "--hot-standby-sync-standby", "standby-b"],
+        )
+        reopen()
+        for names in (["standby-a"], ["standby-a", "standby-b"]):
+            policy = {**ha._sync_policy("remote_apply"), "standby_names": names}
+            gate = primary.admin_post(
+                "/commit/check", {"target_lsn": lsn, "sync_policy": policy}
+            )["gate"]
+            assert gate["action"] == "acknowledge", gate
+            assert gate["durability"]["progress_lsn"] >= lsn
+        require_pending()
+        assert backend.lookup("source") == committed
+        assert ha._primary_lsn(cluster) == lsn
+
+    standby.stop()
+    reopen()
+    receipt = _committed(backend.batch(batch, key=key))
+    assert backend.lookup("source") == committed
+    assert ha._primary_lsn(cluster) == lsn
+    backend.restart()
+    assert backend.lookup("source", mounting=True) == committed
+    _assert_replay(backend, key, receipt, committed[0])
+    request.node.user_properties.append(
+        ("statement_recovery", "hot_standby:original-electorate-retry-promotion")
+    )
+
+
+@pytest.mark.parametrize(
+    "encrypted_replication_backend",
+    ["raft", "quepaxa", pytest.param("hot_standby", marks=pytest.mark.ha_standby)],
+    indirect=True,
+)
+def test_encrypted_statement_recovery_preserves_superseded_receipt(
+    encrypted_replication_backend,
+    monkeypatch,
+    request,
+):
+    """Resolve the older decision without rolling back a newer four-row image."""
+    from recovery_files import embedded_markers
+    from statement_conformance import _QUERY, _observed_epoch, _replacement
+
+    backend = encrypted_replication_backend
+    backend.seed(_replacement(0))
+    markers = []
+
+    def image(epoch):
+        rows = _replacement(epoch)
+        marker = secrets.token_hex(32)
+        markers.extend(embedded_markers(marker.encode()))
+        for row in rows.values():
+            row["recovery_probe"] = marker
+        return rows
+
+    def committed(response, rows):
+        if confirm := backend.confirm_write:
+            confirm(response)
+            if response.status_code == 503:
+                # The original reply missed its ACK deadline. The standby
+                # applied that exact write before we issue any new operation.
+                return
+        assert response.status_code == 201, response.text
+        assert response.json()["status"] == "committed"
+        assert response.json()["inserted"] == len(rows)
+
+    first, current = image(1), image(2)
+    key = "superseded"
+    batch = {"sync_level": "write", "inserts": first}
+    lost = backend.batch(batch, key=key, lose_reply=True)
+    committed(lost, first)
+    previous = {k: backend.lookup(k) for k in first}
+    assert {k: value for k, (value, _) in previous.items()} == first
+    if backend.name == "raft":
+        _force_raft_statement_snapshots(backend, first)
+    published = backend.batch({"sync_level": "full_index", "inserts": current})
+    committed(published, current)
+
+    def read_image(*, publishing=False):
+        rows = {k: backend.lookup(k, mounting=True) for k in current}
+        assert {k: value for k, (value, _) in rows.items()} == current
+        assert all(version != previous[k][1] for k, (_, version) in rows.items())
+
+        # Both visible fields and the full-domain and page-only reductions
+        # must come from the same successor, including both off-page rows.
+        def ready():
+            try:
+                response = backend.session.post(
+                    f"{backend.api_url}/tables/{backend.table}/query",
+                    json=_QUERY,
+                    timeout=10,
+                )
+            except (requests.ConnectionError, requests.Timeout):
+                return False
+            if response.status_code in (503, 504):
+                return False
+            epoch = _observed_epoch(response)
+            if publishing and epoch == 1:
+                return False
+            assert epoch == 2
+            return True
+
+        assert wait_until(ready, timeout_s=45)
+        return rows
+
+    expected = read_image(publishing=True)
+    cluster = backend.owner
+    if backend.name == "hot_standby":
+        _rotate_standby_metadata(backend, monkeypatch)
+        backend.restart()
+        distributed._assert_archive_device(
+            cluster.root.parent,
+            cluster.primary.ha_root / "primary.wal",
+            cluster.standby.ha_root / "log.wal",
+            cluster.standby.ha_root / "progress.wal",
+            cluster.standby.ha_root / "fence.wal",
+        )
+    else:
+        cluster.restart_cold_majority(
+            metadata=False,
+            voters=(1, 2),
+            inspect_stopped=partial(_rotate_statement_replicas, backend, markers),
+        )
+        backend.api_url = cluster.data_api_urls[1]
+        assert (
+            _public_group(backend.session, backend.api_url, backend.table)
+            == backend.group
+        )
+
+    assert read_image() == expected
+    if backend.name == "quepaxa":
+        _rotate_quepaxa_statements(backend, current, markers, monkeypatch)
+        assert read_image() == expected
+    replay = backend.batch(batch, key=key)
+    assert replay.status_code == 201, replay.text
+    assert replay.json() == {
+        "status": "committed",
+        "inserted": len(first),
+        "deleted": 0,
+        "transformed": 0,
+    }
+    if lost.status_code == 201:
+        assert replay.json() == lost.json()
+    _assert_payload_conflict(backend.batch({**batch, "inserts": current}, key=key))
+    assert read_image() == expected
+    completed = {
+        "raft": "checkpoint-install-directory-rewrap",
+        "quepaxa": "compaction-transfer-rotation",
+        "hot_standby": "seed-metadata-rewrap-promotion",
+    }[backend.name]
+    request.node.user_properties.append(
+        ("statement_recovery", f"{backend.name}:{completed}")
     )

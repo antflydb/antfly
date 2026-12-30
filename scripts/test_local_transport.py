@@ -97,6 +97,7 @@ REMOTE_DOCUMENT_STATUS = {
     "ranked_reply": 200,
     "ranked_reply_unfiltered": 200,
     "graph_reply": 200,
+    "embedding_reply": 200,
 }
 
 
@@ -349,6 +350,13 @@ def results(path, names, *, volume=False):
                     name="quepaxa_restore_successors",
                     value=json.dumps(successor_evidence(restore)),
                 )
+        if name in local.STATEMENT_CASES:
+            ET.SubElement(
+                ET.SubElement(case, "properties"),
+                "property",
+                name="statement_recovery",
+                value=local.STATEMENT_CASES[name],
+            )
         if name in local.SECONDARY_CASES:
             backend, voters, profile = local.SECONDARY_CASES[name]
             ET.SubElement(
@@ -1369,6 +1377,37 @@ def test_managed_sql_inventory_matches_pytest_collection():
     assert cases == sorted(local.expected_cases(matrix)) == sorted(MANAGED_SQL_GRANTS)
 
 
+def test_statement_inventory_matches_pytest_collection():
+    expected = local.expected_cases(local.FOCUSED[local.STATEMENT_FOCUS])
+    observed = collected_cases("test_replication_conformance.py")
+    cases = {name for name in observed if "::test_encrypted_" in name}
+    assert cases == expected == local.STATEMENT_CASES.keys()
+    assert cases <= local.VOLUME_ONLY_CASES
+
+
+@pytest.mark.parametrize("change", ["missing", "duplicate", "foreign", "unmounted"])
+def test_statement_evidence_is_bound_to_the_mounted_backend(tmp_path, change):
+    matrix = local.FOCUSED[local.STATEMENT_FOCUS]
+    case = next(iter(local.STATEMENT_CASES))
+    path = tmp_path / "result.xml"
+    results(path, [case], volume=change != "unmounted")
+    tree = ET.parse(path)
+    props = tree.find(".//testcase/properties")
+    fact = props.find("property[@name='statement_recovery']")
+    if change == "missing":
+        props.remove(fact)
+    elif change == "duplicate":
+        props.append(fact)
+    elif change == "foreign":
+        fact.set(
+            "value",
+            next(v for v in local.STATEMENT_CASES.values() if v != fact.get("value")),
+        )
+    tree.write(path)
+    with pytest.raises(ValueError, match="statement recovery|volume evidence"):
+        local.verify_results(path, matrix, selection=[case])
+
+
 def test_remote_document_inventory_matches_pytest_collection():
     cases = collected_cases("test_remote_document_revocation.py")
     matrix = local.FOCUSED[local.REMOTE_DOCUMENT_FOCUS]
@@ -2138,6 +2177,7 @@ def test_sdk_recovery_requires_stable_library(
         ("checkpoint-verifier-archive", 19, {"antfly"}),
         ("data-account-rotation", 2, {"antfly"}),
         ("encrypted-replica-recovery", 78, {"antfly"}),
+        ("encrypted-statement-recovery", 4, {"antfly"}),
         ("encrypted-secondary-index-recovery", 32, {"antfly"}),
         ("encrypted-quepaxa-restore", 4, {"antfly"}),
         ("encrypted-session-expiry", 2, {"antfly"}),
@@ -2259,6 +2299,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 local.REMOTE_DOCUMENT_FOCUS,
                 local.ROTATION_FOCUS,
                 local.REPLICA_FOCUS,
+                local.STATEMENT_FOCUS,
                 local.PEER_FOCUS,
                 local.PEER_DISK_FOCUS,
                 local.TENANT_FOCUS,
@@ -2293,6 +2334,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             local.STANDBY_FOCUS,
             "managed-encrypted-checkpoints",
             local.REPLICA_FOCUS,
+            local.STATEMENT_FOCUS,
             local.SECONDARY_FOCUS,
             local.SESSION_FOCUS,
             local.CONTINUITY_FOCUS,
@@ -2308,6 +2350,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                 local.ROTATION_FOCUS,
                 local.DATA_ACCOUNT_FOCUS,
                 local.REPLICA_FOCUS,
+                local.STATEMENT_FOCUS,
                 local.RESTORE_FOCUS,
                 local.SECONDARY_FOCUS,
                 local.SESSION_FOCUS,
@@ -4285,6 +4328,12 @@ def test_issuer_rejects_wrong_handshake_or_http_evidence(
             local.REMOTE_DOCUMENT_FOCUS,
             "remote_document_grant_revocation[raft]",
             "graph-filter",
+            [403, 200, 200],
+        ),
+        (
+            local.REMOTE_DOCUMENT_FOCUS,
+            "remote_document_grant_revocation[quepaxa]",
+            "embedding-filter",
             [403, 200, 200],
         ),
         *(

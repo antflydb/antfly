@@ -119,6 +119,7 @@ pub const storageWalTruncateSuffix = kernel_wal_owner.truncateSuffix;
 pub const storageWalIterate = kernel_wal_owner.iterate;
 pub const storageWalRead = kernel_wal_owner.read;
 pub const storageWalStatsSnapshot = kernel_wal_owner.statsSnapshot;
+pub const storageWalDirectoryStoreId = kernel_wal_owner.directoryStoreId;
 pub const storageWalLastLsn = kernel_wal_owner.lastLsn;
 
 pub const backend_types = antfly.storage_backend;
@@ -11874,6 +11875,7 @@ pub fn storageOwnerRelationalReadProvider(
 }
 
 pub const StorageRelationalRead = struct {
+    const KeyGeneration = antfly.capi_dependencies.statement_read_fence.KeyGeneration;
     const View = antfly.capi_dependencies.relational_read_provider.View;
     const Fence = antfly.capi_dependencies.statement_read_fence.Fence;
     const Snapshot = antfly.capi_dependencies.statement_read_fence.Snapshot;
@@ -11983,23 +11985,41 @@ pub const StorageRelationalRead = struct {
         errdefer alloc.destroy(capture);
         capture.* = .{ .alloc = alloc, .db = &handle.db, .fence = fence, .cancellation = opts.cancellation, .deadline_ns = opts.execution_deadline_ns };
         try Capture.validate(capture);
-        if (opts.ranked_fence_only) return .{ .ptr = capture, .vtable = &.{ .validate = Capture.validate, .native_sequence = Capture.nativeSequence, .open = Capture.rejectScan, .capture_ranked = Capture.captureRanked, .release = Capture.release } };
-        return .{ .ptr = capture, .vtable = &.{ .validate = Capture.validate, .native_sequence = Capture.nativeSequence, .open = Capture.open, .capture_snapshot = Capture.captureSnapshot, .capture_snapshot_with_graphs = Capture.captureSnapshotWithGraphs, .capture_graph = Capture.captureGraph, .capture_ranked = Capture.captureRanked, .release = Capture.release } };
+        const generation = KeyGeneration.fromPrimary(&handle.db);
+        if (opts.ranked_fence_only) return .{ .key_generation = generation, .ptr = capture, .vtable = &.{ .validate = Capture.validate, .native_sequence = Capture.nativeSequence, .open = Capture.rejectScan, .capture_ranked = Capture.captureRanked, .release = Capture.release } };
+        return .{ .key_generation = generation, .ptr = capture, .vtable = &.{ .validate = Capture.validate, .native_sequence = Capture.nativeSequence, .open = Capture.open, .capture_snapshot = Capture.captureSnapshot, .capture_snapshot_with_graphs = Capture.captureSnapshotWithGraphs, .capture_graph = Capture.captureGraph, .capture_ranked = Capture.captureRanked, .release = Capture.release } };
     }
 
     pub fn open(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, from: []const u8, to: []const u8, opts: db_mod.types.ScanOptions) !View {
         const handle = asHandle(ptr) orelse return error.InvalidArgument;
         _ = storageOwnerTableName(handle, .fromSlice(table)) orelse return error.InvalidArgument;
         try handle.prepareScanRequest(from, to, opts);
-        return openAny(&handle.db, alloc, from, to, opts);
+        const view = try openAny(&handle.db, alloc, from, to, opts);
+        return view.pinIndependent(alloc, KeyGeneration.fromPrimary(&handle.db));
     }
 
     const FrozenRead = struct {
         alloc: std.mem.Allocator,
+        serving_pin: KeyGeneration.Pin,
+        archive_pin: KeyGeneration.Pin,
         archive: db_mod.DB,
         session: *db_mod.DB.RelationalReadSession,
         primary: ?antfly.capi_dependencies.storage_docstore.DocStore.Txn = null,
         serving_policy: @import("antfly_local_sources").storage_db_row_policy_gate.Gate.Lease,
+
+        fn retainArchive(self: *@This(), serving: *db_mod.DB, archive: db_mod.DB) void {
+            self.archive = archive;
+            self.serving_pin = KeyGeneration.pinPrimary(serving);
+            self.archive_pin = KeyGeneration.pinPrimary(&self.archive);
+        }
+
+        fn releaseArchive(self: *@This()) void {
+            // The archived DB owns its own reader counter. Closing it while
+            // its key is pinned would wait for this very cursor.
+            self.archive_pin.deinit();
+            self.archive.close();
+            self.serving_pin.deinit();
+        }
 
         fn nextPage(raw: *anyopaque, alloc: std.mem.Allocator, limit: u32) !View.Page {
             const self: *@This() = @ptrCast(@alignCast(raw));
@@ -12047,7 +12067,7 @@ pub const StorageRelationalRead = struct {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.session.deinit();
             if (self.primary) |*read| read.abort();
-            self.archive.close();
+            self.releaseArchive();
             self.serving_policy.release();
             self.alloc.destroy(self);
         }
@@ -12069,11 +12089,12 @@ pub const StorageRelationalRead = struct {
         errdefer alloc.destroy(owned);
         owned.alloc = alloc;
         owned.serving_policy = policy;
-        owned.archive = handle.db.openPublishedFrozenImage(binding, opts.cancellation orelse .none) catch |err| switch (err) {
+        const archive = handle.db.openPublishedFrozenImage(binding, opts.cancellation orelse .none) catch |err| switch (err) {
             error.RelationPopulationChanged, error.IdentityNamespaceMismatch => return error.SqlRelationOwnerChanged,
             else => return err,
         };
-        errdefer owned.archive.close();
+        owned.retainArchive(&handle.db, archive);
+        errdefer owned.releaseArchive();
         const key = @import("antfly_local_sources").storage_db_relational_population_contract.frozen_key;
         // All births of one logical key occupy a contiguous physical interval.
         // Apply SQL/routing inclusivity to the entire interval.
@@ -13502,6 +13523,44 @@ pub fn storageOwnerRelationalTransitionRead(owner_ptr: ?*anyopaque, request: *co
     const encoded = output.toOwnedSlice() catch |err| return storageOwnerStatusFromError(err);
     out_result.* = .{ .ptr = encoded.ptr, .len = @intCast(encoded.len) };
     return .ok;
+}
+
+test "frozen read pins serving and archive generations until archive release" {
+    const t = std.testing;
+    const storage = @import("antfly_local_sources").storage_lsm_backend_mod;
+    const Directory = @import("antfly_local_sources").common_test_directory.TestDirectory;
+    var current = try Directory.init("frozen-current-keys");
+    defer current.cleanup();
+    var frozen = try Directory.init("frozen-archive-keys");
+    defer frozen.cleanup();
+    var primary_key = storage.WalProtection.initForDirectory(t.io, &@splat(12), @splat(42));
+    defer primary_key.deinit();
+    var archive_key = storage.WalProtection.initForDirectory(t.io, &@splat(13), @splat(43));
+    defer archive_key.deinit();
+    var serving = try db_mod.DB.open(t.allocator, current.path(), .{
+        .primary_backend = .{ .lsm = .{ .wal_protection = &primary_key } },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+    });
+    defer serving.close();
+    const readers = StorageRelationalRead.KeyGeneration.fromPrimary(&serving).?.readers;
+    try t.expectEqual(0, readers.load(.acquire));
+    {
+        // Exercise the same unwind used after a failed session open.
+        var owned: StorageRelationalRead.FrozenRead = undefined;
+        owned.retainArchive(&serving, try db_mod.DB.open(t.allocator, frozen.path(), .{
+            .primary_backend = .{ .lsm = .{ .wal_protection = &archive_key } },
+            .start_index_workers = false,
+            .start_optional_runtimes = false,
+        }));
+        defer owned.releaseArchive();
+        const archived = StorageRelationalRead.KeyGeneration.fromPrimary(&owned.archive).?;
+        try t.expect(readers != archived.readers);
+        try t.expectEqual(1, readers.load(.acquire));
+        try t.expectEqual(1, archived.readers.load(.acquire));
+        try t.expectEqual(archived.store_id, owned.archive_pin.generation.?.store_id);
+    }
+    try t.expectEqual(0, readers.load(.acquire));
 }
 
 test "storage owner merge transition reads preserve logical bytes and reject another group" {

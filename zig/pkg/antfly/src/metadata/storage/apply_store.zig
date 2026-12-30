@@ -24858,8 +24858,50 @@ test "standalone metadata HA preserves incremental jobs outbox recovery and full
         var source = try ApplyStore.init(alloc, .{ .root_dir = source_root });
         defer source.deinit();
         try source.bindHotStandby(.{ .borrowed = hot_standby_write_gate_adapter.bindPrimary(&primary) }, hot_standby_publisher_adapter.bindMirror(&primary, .{}));
+        try std.testing.expectError(error.SyncPolicyUnsatisfied, source.flushHotStandbyOutbox());
+        try std.testing.expectError(error.MetadataHAOutboxPending, source.exportHotStandbyCheckpoint(io, checkpoint));
+        const gate = hot_standby_write_gate_adapter.bindPrimary(&primary);
+        try source.bindHotStandby(.{ .borrowed = gate }, hot_standby_publisher_adapter.bindMirror(&primary, .{
+            .sync_policy = .{ .mode = .remote_apply, .standby_names = &.{"another"} },
+        }));
+        try std.testing.expectError(error.SyncPolicyUnsatisfied, source.pollHotStandbyOutbox());
+
+        // The acknowledgement may arrive after the original publisher was
+        // fenced. A newly opened gate alone cannot vouch for this outbox.
+        const Changed = struct {
+            fn wait(ctx: *anyopaque, owner: *anyopaque, lsn: u64, _: primary_mod.SyncPolicy) !void {
+                const mutex: *std.atomic.Mutex = @ptrCast(@alignCast(ctx));
+                if (!mutex.tryLock()) return error.TestUnexpectedResult;
+                defer mutex.unlock();
+                const producer: *primary_mod.Primary = @ptrCast(@alignCast(owner));
+                try producer.standbyStatusUpdate("replica", producer.identity.timeline_id, lsn, lsn);
+                producer.identity.epoch += 1;
+            }
+        };
+        var transition: std.atomic.Mutex = .unlocked;
+        const policy: primary_mod.SyncPolicy = .{ .mode = .remote_apply, .standby_names = &.{"replica"} };
+        try primary.createSlot("replica", 0);
+        try source.bindHotStandby(.{ .borrowed = gate }, hot_standby_publisher_adapter.bindMirror(&primary, .{
+            .transition_mutex = &transition,
+            .sync_policy = policy,
+            .sync_wait_ctx = &transition,
+            .sync_wait_fn = Changed.wait,
+        }));
+        {
+            const original = primary.identity;
+            defer primary.identity = original;
+            try std.testing.expectError(error.PrimaryFenced, source.flushHotStandbyOutbox());
+            try std.testing.expectEqual(@as(u64, 2), primary.identity.epoch);
+            try std.testing.expectError(error.PrimaryFenced, source.pollHotStandbyOutbox());
+            primary.identity = original;
+            primary.identity.cluster_id += 1;
+            try std.testing.expectError(error.PrimaryFenced, source.pollHotStandbyOutbox());
+            try std.testing.expectError(error.MetadataHAOutboxPending, source.exportHotStandbyCheckpoint(io, checkpoint));
+        }
+        try source.bindHotStandby(.{ .borrowed = gate }, hot_standby_publisher_adapter.bindMirror(&primary, .{ .sync_policy = policy }));
         try source.flushHotStandbyOutbox();
         try std.testing.expectEqual(@as(u64, 2), primary.lastLsn());
+        try source.bindHotStandby(.{ .borrowed = gate }, hot_standby_publisher_adapter.bindMirror(&primary, .{}));
         try source.store.put("\x00\x00__metadata__:private_fixture", "private-reservation-proof");
         const artifact = try source.exportHotStandbyCheckpoint(io, checkpoint);
         var restored = try ApplyStore.init(alloc, .{ .root_dir = restored_root });
@@ -24906,6 +24948,67 @@ test "standalone metadata HA preserves incremental jobs outbox recovery and full
     }
 }
 
+test "metadata HA proof policy reads released plaintext outboxes only on the original history" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    defer a.free(root);
+    const log = try std.fmt.allocPrintSentinel(a, "{s}/ha.log", .{root}, 0);
+    defer a.free(log);
+    const slots = try std.fmt.allocPrintSentinel(a, "{s}/slots", .{root}, 0);
+    defer a.free(slots);
+    const directory = try std.fs.path.join(a, &.{ root, "source" });
+    defer a.free(directory);
+    var primary = try @import("../../replication/hot_standby/primary.zig").Primary.open(a, log.ptr, slots.ptr, .{ .cluster_id = 7, .timeline_id = 2, .epoch = 3 }, .{});
+    defer primary.close();
+    const effects = ApplyStore.metadata_hot_standby;
+    {
+        var source = try ApplyStore.init(a, .{ .root_dir = directory });
+        defer source.deinit();
+        const payload = effect: {
+            var capture = @import("antfly_local_sources").storage_txn_mutation_capture.Capture.init(a);
+            defer capture.deinit();
+            var txn = try source.store.beginWriteTxn();
+            defer txn.abort();
+            txn.mutation_capture = &capture;
+            try txn.put(ApplyStore.standalone_revision_key, &std.mem.toBytes(std.mem.nativeToLittle(u64, 1)));
+            break :effect try effects.encode(a, &capture, &txn, .{ .source = @splat(1), .sequence = 1, .group_id = group_ids.main_metadata_group_id, .count = 0 });
+        };
+        defer a.free(payload);
+        try t.expectEqualStrings("AFMH", payload[0..4]);
+        const raw = try a.alloc(u8, 24 + payload.len);
+        defer a.free(raw);
+        std.mem.writeInt(u64, raw[0..8], 1, .little);
+        std.mem.writeInt(u64, raw[8..16], 2, .little);
+        std.mem.writeInt(u64, raw[16..24], 3, .little);
+        @memcpy(raw[24..], payload);
+        try source.store.put(effects.outbox_key, raw);
+        try source.store.sync(true);
+    }
+    var source = try ApplyStore.init(a, .{ .root_dir = directory });
+    defer source.deinit();
+    try source.bindHotStandby(.{ .borrowed = hot_standby_write_gate_adapter.bindPrimary(&primary) }, hot_standby_publisher_adapter.bindMirror(&primary, .{}));
+    {
+        const original = primary.identity;
+        defer primary.identity = original;
+        primary.identity.timeline_id += 1;
+        try t.expectError(error.PrimaryFenced, source.flushHotStandbyOutbox());
+        primary.identity = original;
+        primary.identity.epoch += 1;
+        try t.expectError(error.PrimaryFenced, source.flushHotStandbyOutbox());
+        try t.expectEqual(@as(u64, 0), primary.lastLsn());
+    }
+    try source.flushHotStandbyOutbox();
+    try source.flushHotStandbyOutbox();
+    try t.expectEqual(@as(u64, 1), primary.lastLsn());
+    try t.expectError(error.NotFound, source.store.get(a, effects.outbox_key));
+    var entry = (try primary.log.entryAt(a, 1)).?;
+    defer entry.deinit(a);
+    try t.expect(entry.record.kind == .metadata_mutation and entry.record.payload_codec == .binary);
+}
+
 test "standalone metadata chunked HA resumes large effects through checkpoint without partial visibility" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -24943,7 +25046,7 @@ test "standalone metadata chunked HA resumes large effects through checkpoint wi
             }
         };
         var context: u8 = 0;
-        try source.bindHotStandby(.{ .borrowed = hot_standby_write_gate_adapter.bindPrimary(&primary) }, hot_standby_publisher_adapter.bindMirror(&primary, .{ .sync_policy = .{ .mode = .remote_apply }, .sync_wait_ctx = &context, .sync_wait_fn = Failure.wait }));
+        try source.bindHotStandby(.{ .borrowed = hot_standby_write_gate_adapter.bindPrimary(&primary) }, hot_standby_publisher_adapter.bindMirror(&primary, .{ .sync_policy = .{ .mode = .remote_apply, .standby_names = &.{"replica"} }, .sync_wait_ctx = &context, .sync_wait_fn = Failure.wait }));
         try std.testing.expectError(error.MetadataReplicationPending, source.replaceStandaloneCatalog(group, 0, &.{}, &.{}, value));
     }
     const final_lsn = primary.lastLsn();
@@ -24952,6 +25055,12 @@ test "standalone metadata chunked HA resumes large effects through checkpoint wi
         var source = try ApplyStore.init(alloc, .{ .root_dir = source_root });
         defer source.deinit();
         try source.bindHotStandby(.{ .borrowed = hot_standby_write_gate_adapter.bindPrimary(&primary) }, hot_standby_publisher_adapter.bindMirror(&primary, .{}));
+        try std.testing.expectError(error.SyncPolicyUnsatisfied, source.flushHotStandbyOutbox());
+        try primary.createSlot("replica", 0);
+        try primary.standbyStatusUpdate("replica", primary.identity.timeline_id, final_lsn, final_lsn);
+        try source.bindHotStandby(.{ .borrowed = hot_standby_write_gate_adapter.bindPrimary(&primary) }, hot_standby_publisher_adapter.bindMirror(&primary, .{
+            .sync_policy = .{ .mode = .remote_apply, .standby_names = &.{"replica"} },
+        }));
         try source.flushHotStandbyOutbox();
         try std.testing.expectEqual(final_lsn, primary.lastLsn());
     }
@@ -25501,6 +25610,8 @@ pub const ApplyStore = struct {
     const standalone_revision_key = "\x00\x00__metadata__:standalone_revision";
     const standalone_projection_revision_key = "\x00\x00__metadata__:standalone_projection_revision";
     const metadata_hot_standby = @import("../../storage/hot_standby/metadata_effects.zig");
+    const metadata_publication = @import("../../storage/metadata_hot_standby_adapter.zig");
+    const durable_outbox = @import("antfly_local_sources").storage_db_durable_outbox;
     const metadata_seed = @import("../../storage/hot_standby/metadata_checkpoint.zig");
     const metadata_chunks = @import("../../storage/hot_standby/metadata_effect_chunks.zig");
     const StandbyRelationProbe = @import("../../storage/hot_standby/metadata_effect_probe.zig").PointProbe(2, 160, 2048);
@@ -25584,13 +25695,11 @@ pub const ApplyStore = struct {
 
     fn lockHotStandbyTransition(self: *ApplyStore) !void {
         if (self.hot_standby_port) |port| return port.lock();
-        if (self.hot_standby_mirror) |mirror| if (mirror.transition_mutex) |mutex| {
-            @import("antfly_platform").sync.lockYieldingIo(mutex, self.io_impl.io());
-        };
+        if (self.hot_standby_mirror) |mirror| metadata_publication.lockTransition(self.io_impl.io(), mirror);
     }
     fn unlockHotStandbyTransition(self: *ApplyStore) void {
         if (self.hot_standby_port) |port| return port.unlock();
-        if (self.hot_standby_mirror) |mirror| if (mirror.transition_mutex) |mutex| mutex.unlock();
+        if (self.hot_standby_mirror) |mirror| metadata_publication.unlockTransition(mirror);
     }
     fn checkHotStandby(self: *ApplyStore) !void {
         if (self.hot_standby_port) |port| return port.check();
@@ -25600,14 +25709,14 @@ pub const ApplyStore = struct {
     fn stageStandaloneHotStandby(self: *ApplyStore, txn: *docstore.DocStore.Txn, capture: *@import("antfly_local_sources").storage_txn_mutation_capture.Capture, group_id: u64) !void {
         txn.mutation_capture = null;
         if (!self.hasHotStandbyMirror()) return;
-        const identity: @import("../../storage/metadata_hot_standby_port.zig").Identity = if (self.hot_standby_port) |port| try port.identity() else .{
-            .next_lsn = self.hot_standby_mirror.?.publisher.nextLsn(),
-            .timeline_id = self.hot_standby_mirror.?.publisher.identity().timeline_id,
-            .epoch = self.hot_standby_mirror.?.publisher.identity().epoch,
-        };
+        const identity = if (self.hot_standby_port) |port|
+            try port.identity()
+        else
+            try metadata_publication.capture(self.hot_standby_mirror.?);
+        const binding = durable_outbox.RecoveryBinding.decode(&identity.recovery) catch return error.InvalidMetadataHAEffect;
         var source: [16]u8 = undefined;
         const pending = if (try stagingGet(txn, metadata_pending_key)) |bytes| try MetadataPending.decode(bytes) else null;
-        if (pending) |value| if (identity.epoch <= value.epoch) return error.MetadataHAIncompleteEffect;
+        if (pending) |value| if (binding.authority.epoch <= value.epoch) return error.MetadataHAIncompleteEffect;
         if (try stagingGet(txn, metadata_hot_standby.source_key)) |bytes| {
             if (bytes.len != 16) return error.InvalidMetadataHAEffect;
             source = bytes[0..16].*;
@@ -25626,12 +25735,11 @@ pub const ApplyStore = struct {
         // epoch, not an interrupted incoming effect. No staged prefix is
         // externally visible or included in the outgoing mutation capture.
         if (pending) |value| try clearMetadataPending(txn, value);
-        const outbox = try self.alloc.alloc(u8, payload.len + 24);
-        defer self.alloc.free(outbox);
-        std.mem.writeInt(u64, outbox[0..8], identity.next_lsn, .little);
-        std.mem.writeInt(u64, outbox[8..16], identity.timeline_id, .little);
-        std.mem.writeInt(u64, outbox[16..24], identity.epoch, .little);
-        @memcpy(outbox[24..], payload);
+        const outbox = durable_outbox.encodeBoundPending(self.alloc, identity.next_lsn, payload, binding) catch |err| switch (err) {
+            error.InvalidHAOutbox => return error.InvalidMetadataHAEffect,
+            else => return err,
+        };
+        defer self.alloc.free(outbox.value);
         var sequence_bytes: [8]u8 = undefined;
         std.mem.writeInt(u64, &sequence_bytes, sequence, .little);
         try txn.put(metadata_hot_standby.source_key, &source);
@@ -25639,7 +25747,7 @@ pub const ApplyStore = struct {
         var effect_digest: [32]u8 = undefined;
         std.crypto.hash.Blake3.hash(payload, &effect_digest, .{});
         try txn.put(metadata_hot_standby.digest_key, &effect_digest);
-        try txn.put(metadata_hot_standby.outbox_key, outbox);
+        try txn.put(metadata_hot_standby.outbox_key, outbox.value);
     }
 
     /// Caller retains the outer mutation lease. apply_mutex serializes the
@@ -25650,59 +25758,13 @@ pub const ApplyStore = struct {
             else => return err,
         };
         defer self.alloc.free(raw);
-        if (raw.len < 24) return error.InvalidMetadataHAEffect;
         if (self.hot_standby_port) |port| {
-            _ = try metadata_hot_standby.Decoder.init(raw[24..]);
             try port.publishAndLock(raw, wait_for_apply);
-            defer port.unlock();
-            var txn = try self.store.beginWriteTxn();
-            var committed = false;
-            defer if (!committed) txn.abort();
-            try txn.delete(metadata_hot_standby.outbox_key);
-            try txn.commit();
-            committed = true;
-            try self.store.sync(true);
-            return;
+        } else {
+            const mirror = self.hot_standby_mirror orelse return error.MetadataHAOutboxPending;
+            try metadata_publication.publishPendingAndLock(self.alloc, self.io_impl.io(), self.hot_standby_gate, mirror, raw, wait_for_apply);
         }
-        const mirror = self.hot_standby_mirror orelse return error.MetadataHAOutboxPending;
-        _ = try metadata_hot_standby.Decoder.init(raw[24..]);
-        const descriptor = try metadata_chunks.Descriptor.fromEffect(raw[24..]);
-        try self.lockHotStandbyTransition();
-        var transition_locked = true;
-        defer if (transition_locked) self.unlockHotStandbyTransition();
-        const gate = if (self.hot_standby_gate) |value| value.pinned() else null;
-        if (gate) |value| try value.check();
-        const same_timeline = std.mem.readInt(u64, raw[8..16], .little) == mirror.publisher.identity().timeline_id and std.mem.readInt(u64, raw[16..24], .little) == mirror.publisher.identity().epoch;
-        var search_from = std.mem.readInt(u64, raw[0..8], .little);
-        var lsn: u64 = 0;
-        var index: u32 = 0;
-        while (index < descriptor.chunk_count) : (index += 1) {
-            self.unlockHotStandbyTransition();
-            transition_locked = false;
-            const offset = @as(usize, index) * metadata_chunks.max_chunk_payload_bytes;
-            const end = @min(raw.len - 24, offset + metadata_chunks.max_chunk_payload_bytes);
-            const frame = try metadata_chunks.encodeFrame(self.alloc, descriptor, index, raw[24..][offset..end]);
-            defer self.alloc.free(frame);
-            try self.lockHotStandbyTransition();
-            transition_locked = true;
-            if (gate) |value| try value.check();
-            const prior = if (same_timeline) try (try hot_standby_publisher_adapter.runtimePrimary(mirror)).findMatchingRecordFrom(search_from, .metadata_mutation, frame, 0, 0) else null;
-            lsn = prior orelse try (try hot_standby_publisher_adapter.runtimePrimary(mirror)).append(.{ .kind = .metadata_mutation, .payload_codec = .binary, .shard_id = 0, .table_id = 0, .payload = frame });
-            search_from = lsn +| 1;
-        }
-        if (hot_standby_publisher_adapter.options(mirror).last_lsn) |last| last.store(lsn, .release);
-        self.unlockHotStandbyTransition();
-        transition_locked = false;
-        if (hot_standby_publisher_adapter.options(mirror).sync_policy.mode != .async) {
-            if (wait_for_apply) if (hot_standby_publisher_adapter.options(mirror).sync_wait_fn) |wait| try wait(hot_standby_publisher_adapter.options(mirror).sync_wait_ctx orelse return error.HASyncCommitWaitMissingContext, mirror.publisher.ptr, lsn, hot_standby_publisher_adapter.options(mirror).sync_policy);
-            const decision = try @import("../../replication/hot_standby/commit_gate.zig").evaluate(try hot_standby_publisher_adapter.runtimePrimary(mirror), lsn, hot_standby_publisher_adapter.options(mirror).sync_policy);
-            if (!decision.shouldAcknowledge()) return error.HASyncCommitWouldBlock;
-        }
-        // A remote acknowledgment can outlive the role generation that
-        // appended it. Retain the outbox if that authority changed.
-        try self.lockHotStandbyTransition();
-        transition_locked = true;
-        if (gate) |value| try value.check();
+        defer self.unlockHotStandbyTransition();
         var txn = try self.store.beginWriteTxn();
         var committed = false;
         defer if (!committed) txn.abort();
@@ -77884,6 +77946,21 @@ fn exerciseNativeReturnCutover(comptime protected: bool, comptime after_repair: 
     defer a.free(initial_bytes);
     try store.applyStandaloneCommand(metadata_group, .{ .apply_initial_placements = initial_bytes });
 
+    const candidate = statement_activation.Range{
+        .group = group,
+        .shard = group,
+        .range = group,
+        .bounds = @splat(3),
+        .primary_root = 1,
+        .placement = .{ .node = 1, .store = 101, .replica = 1, .version = 1, .root = roots[0].root_incarnation },
+        .quepaxa = try statement_activation.QuePaxaConfig.init(1, try identity.routed(metadata_group, incarnation, table_id, "docs"), &original_voters),
+    };
+    const challenge: [32]u8 = @splat(47);
+    const observation = try statement_activation.OwnerProof.signPrefix(challenge, table_id, group, candidate.placement, candidate.primary_root, .{
+        .index = 8,
+        .hash = @splat(42),
+        .config = candidate.quepaxa.?,
+    }, roots[0], false);
     if (!protected) {
         const enrollment = try std.json.Stringify.valueAlloc(a, try store_root_enrollment.Request.sign(.{
             .metadata_incarnation = incarnation,
@@ -77893,26 +77970,11 @@ fn exerciseNativeReturnCutover(comptime protected: bool, comptime after_repair: 
             .public_key = roots[0].public_key,
         }, roots[0].seed), .{});
         defer a.free(enrollment);
-        const candidate = statement_activation.Range{
-            .group = group,
-            .shard = group,
-            .range = group,
-            .bounds = @splat(3),
-            .primary_root = 1,
-            .placement = .{ .node = 1, .store = 101, .replica = 1, .version = 1, .root = roots[0].root_incarnation },
-            .quepaxa = try statement_activation.QuePaxaConfig.init(1, try identity.routed(metadata_group, incarnation, table_id, "docs"), &source_voters),
-        };
         {
             var txn = try store.store.beginReadTxn();
             defer txn.abort();
             try std.testing.expect(try store.statementPreparationKey(&txn, metadata_group, incarnation, table_id, candidate) == null);
         }
-        const challenge: [32]u8 = @splat(47);
-        const observation = try statement_activation.OwnerProof.signPrefix(challenge, table_id, group, candidate.placement, candidate.primary_root, .{
-            .index = 8,
-            .hash = @splat(42),
-            .config = candidate.quepaxa.?,
-        }, roots[0], false);
         try std.testing.expectError(error.StatementStoreRootEnrollmentRequired, store.verifyStatementOwner(metadata_group, table_id, group, challenge, observation, .{}));
         try store.applyStandaloneCommand(metadata_group, .{ .apply_store_root_enrollment = enrollment });
         try store.verifyStatementOwner(metadata_group, table_id, group, challenge, observation, .{});

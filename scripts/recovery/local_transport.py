@@ -155,6 +155,21 @@ DISCONNECT_CASES = {
     for backend in ("raft", "quepaxa")
 }
 REPLICA_FOCUS = "encrypted-replica-recovery"
+STATEMENT_FOCUS = "encrypted-statement-recovery"
+STATEMENT_TEST = "test_encrypted_statement_recovery_preserves_superseded_receipt"
+PENDING_TEST = "test_encrypted_pending_increment_retains_original_acknowledgement"
+STATEMENT_PROFILES = {
+    "raft": "checkpoint-install-directory-rewrap",
+    "quepaxa": "compaction-transfer-rotation",
+    "hot_standby": "seed-metadata-rewrap-promotion",
+}
+STATEMENT_CASES = {
+    f"test_replication_conformance.py::{STATEMENT_TEST}[{backend}]": f"{backend}:{profile}"
+    for backend, profile in STATEMENT_PROFILES.items()
+}
+STATEMENT_CASES[f"test_replication_conformance.py::{PENDING_TEST}[hot_standby]"] = (
+    "hot_standby:original-electorate-retry-promotion"
+)
 RESTORE_DRAIN = "test_quepaxa_drain_after_encrypted_restore_takeover"
 RESTORE_DRAIN_CASE = f"test_backup_restore.py::{RESTORE_DRAIN}[quepaxa]"
 SECONDARY_FOCUS = "encrypted-secondary-index-recovery"
@@ -328,6 +343,7 @@ REMOTE_DOCUMENT_STATUS = {
     "ranked_reply": 200,
     "ranked_reply_unfiltered": 200,
     "graph_reply": 200,
+    "embedding_reply": 200,
 }
 DERIVED_FOCUS = "encrypted-derived-grants"
 SELECTOR_FOCUS = "statement-selector-grants"
@@ -350,6 +366,7 @@ VOLUME_FOCUSES = (
     MANAGED_SQL_FOCUS,
     "managed-encrypted-checkpoints",
     REPLICA_FOCUS,
+    STATEMENT_FOCUS,
     SECONDARY_FOCUS,
     SESSION_FOCUS,
     CONTINUITY_FOCUS,
@@ -844,6 +861,12 @@ FOCUSED = {
             f"test_encrypted_{case}": tuple(variants)
             for case, variants in SECONDARY_PROFILES.items()
         },
+    },
+    STATEMENT_FOCUS: {
+        "test_replication_conformance": {
+            STATEMENT_TEST: tuple(STATEMENT_PROFILES),
+            PENDING_TEST: ("hot_standby",),
+        }
     },
     REPLICA_FOCUS: {
         "test_index_source_proof": {
@@ -1621,6 +1644,7 @@ def query_revocation_steps(test):
             "point-filter": ("403:404:200:200",),
             "ranked-filter": ("403:200:200",),
             "graph-filter": ("403:200:200",),
+            "embedding-filter": ("403:200:200",),
         }
     if name == "test_shuffle_join_rechecks_right_row_grants":
         return {
@@ -2343,6 +2367,7 @@ CASE_EVIDENCE = {
     "managed_checkpoint_replacement": "managed checkpoint replacement",
     "managed_checkpoint_supersession": "managed checkpoint supersession",
     "secondary_index_recovery": "secondary index",
+    "statement_recovery": "statement recovery",
     "cold_data_account": "cold data account recovery",
     "query_revocation": "query revocation",
     "remote_document_grant": "remote document grant",
@@ -2500,6 +2525,14 @@ def verify_results(path, matrix, *, require_volume=False, selection=None):
             timings.setdefault("released_transfers", {})[name] = released_transfer(
                 case, name, pending["released_transfer"]
             )
+        if name in STATEMENT_CASES:
+            facts = case.findall("./properties/property[@name='statement_recovery']")
+            if [p.get("value") for p in facts] != [STATEMENT_CASES[name]]:
+                raise ValueError(
+                    f"missing or invalid statement recovery evidence: {name}"
+                )
+            pending["statement_recovery"].remove(facts[0])
+            timings.setdefault("statement_recovery", {})[name] = STATEMENT_CASES[name]
         if name in SECONDARY_CASES:
             backend, voters, profile = SECONDARY_CASES[name]
             facts = case.findall(
@@ -2921,6 +2954,7 @@ def qualify_focused(
         RECLAIM_FOCUS,
         DATA_ACCOUNT_FOCUS,
         REPLICA_FOCUS,
+        STATEMENT_FOCUS,
         SECONDARY_FOCUS,
         RESTORE_FOCUS,
         SESSION_FOCUS,

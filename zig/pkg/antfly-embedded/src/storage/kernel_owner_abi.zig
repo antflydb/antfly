@@ -116,6 +116,8 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Publication uses the pinned replication contract and the storage outbox.
 // Version 172 adds authenticated native return preparation, the
 // checkpoint receipt verifier and explicit snapshot history reclamation.
+// It also binds pending standby acknowledgements to their exact publisher
+// and exposes the managed WAL directory ID independently of wrapping keys.
 pub const abi_version: u32 = 172;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
@@ -3949,6 +3951,13 @@ pub extern fn antfly_storage_wal_read(
 pub extern fn antfly_storage_wal_stats_snapshot(
     wal: ?*anyopaque,
     out_stats: *WalStats,
+) callconv(.c) Status;
+
+pub extern fn antfly_storage_wal_directory_store_id(
+    handle: ?*anyopaque,
+    version: u32,
+    present: *u8,
+    store_id: *[16]u8,
 ) callconv(.c) Status;
 
 pub extern fn antfly_storage_wal_last_lsn(

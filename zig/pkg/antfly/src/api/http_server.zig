@@ -34310,8 +34310,9 @@ pub const ApiHttpServer = struct {
             state.source_kind == .table_snapshot and state.staging_attempt_id == 0 and
             restore_jobs.containsTableIndex(state.completed_table_ranges orelse &.{}, 0))
         {
-            if ((state.table_name orelse "").len == 0 or state.active_table_index != null or
-                (state.durability_pending_table_ranges orelse &.{}).len != 0 or
+            const completed_table = state.table_name orelse return error.CorruptRestoreJobStore;
+            if (completed_table.len == 0 or state.active_table_index != null or
+                (state.durability_pending_table_ranges != null and state.durability_pending_table_ranges.?.len != 0) or
                 !restore_jobs.containsTableIndex(state.published_table_ranges orelse &.{}, 0))
                 return error.CorruptRestoreJobStore;
             if ((self.restoreAttemptState(restore) catch .fenced) == .fenced) return error.RestoreJobFenced;

@@ -30,7 +30,9 @@ from helpers import wait_until
 from test_auth import AuthApi
 from test_backup_restore import (
     ThreeByThreeBackupCluster,
+    _check_vector_probes,
     _create_cluster_table_when_admitted,
+    _create_external_index,
     _create_graph_index,
     _encrypted_frozen_cluster,
     _placement_rosters,
@@ -153,6 +155,7 @@ def test_remote_document_grant_revocation(
     orders = "remote_orders"
     visible = {"title": "protected gold marker", "tier": "gold"}
     hidden = {"title": "protected silver marker", "tier": "silver"}
+    vectors = {"doc-a": [1.0, 0.0, 0.0], "doc-b": [0.0, 1.0, 0.0]}
     with requests.Session() as seed:
         seed.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
         _create_cluster_table_when_admitted(cluster, seed, orders, {"num_shards": 1})
@@ -175,12 +178,17 @@ def test_remote_document_grant_revocation(
         (group,) = groups
         owners = _placement_rosters(cluster.last_metadata_snapshots[0], groups)[group]
         (gateway,) = set(cluster.data_node_ids) - owners
+        gateway_url = cluster.data_api_urls[cluster.data_node_ids.index(gateway)]
+        _create_external_index(cluster, seed, table, "dense", {"dimension": 3})
         _seed_cluster_docs_when_writable(
             cluster,
             seed,
             table,
-            {"doc-a": visible, "doc-b": hidden},
-            sync_level="full_text",
+            {
+                key: {**row, "_embeddings": {"dense": vectors[key]}}
+                for key, row in (("doc-a", visible), ("doc-b", hidden))
+            },
+            sync_level="full_index",
         )
         # The gateway may own the source, but never the foreign documents.
         # Keep both targets on one owner page and publish the graph and text
@@ -203,9 +211,18 @@ def test_remote_document_grant_revocation(
             },
             sync_level="full_index",
         )
+        # Observe both postings through this gateway before installing grant
+        # changes. No retries are allowed around the release checks below.
+        _check_vector_probes(
+            cluster,
+            seed,
+            table,
+            [("dense", vector, key) for key, vector in vectors.items()],
+            apis=[gateway_url],
+        )
 
     # Basic accounts and their derived keys are scoped to the serving listener.
-    api = AuthApi(cluster.data_api_urls[cluster.data_node_ids.index(gateway)], cluster)
+    api = AuthApi(gateway_url, cluster)
     _as(api, "admin", AUTH_BOOTSTRAP_PASSWORD)
     reader = "remote_reader"
     _create_user(api, reader, [(table, "read"), (orders, "read")])
@@ -244,6 +261,28 @@ def test_remote_document_grant_revocation(
         "limit": 5,
     }
 
+    # The second key wins by vector distance. A gold-only grant must
+    # replace that winner before the one-result limit is applied.
+    embedding_query = {
+        "embeddings": {"dense": [0.25, 1.0, 0.0]},
+        "indexes": ["dense"],
+        "fields": ["title", "_embeddings.dense"],
+        "limit": 1,
+    }
+
+    def projected_winner(page, owner_rows):
+        key = "doc-b" if "doc-b" in owner_rows else "doc-a"
+        hits = page["hits"]["hits"]
+        return (
+            len(hits) == 1
+            and hits[0]["_id"] == key
+            and hits[0].get("_source")
+            == {
+                "title": owner_rows[key]["title"],
+                "_embeddings": {"dense": vectors[key]},
+            }
+        )
+
     graph_query = {
         "fields": ["body"],
         "graph_queries": {
@@ -268,7 +307,8 @@ def test_remote_document_grant_revocation(
         joining = projected or surface in ("join_source", "join_unfiltered")
         ranked = surface in ("ranked_reply", "ranked_reply_unfiltered")
         graph = surface == "graph_reply"
-        at_reply = ranked or projected or graph
+        embedding = surface == "embedding_reply"
+        at_reply = ranked or projected or graph or embedding
         join_query = joined
         if projected:
             # Both join keys are execution inputs only. Even when row policy
@@ -302,6 +342,12 @@ def test_remote_document_grant_revocation(
         ):
             if not path.startswith(prefix):
                 return False
+            if embedding:
+                # The compact worker and full query routes both return hits.
+                # A candidate ID without its projected vector is insufficient.
+                if not path.endswith(("/query", "/vector-worker")):
+                    return False
+                return projected_winner(json.loads(body)["responses"][0], owner_rows)
             if graph:
                 # Existence probes also return successful hits. Hold only
                 # the completed foreign document batch, before projection
@@ -354,8 +400,8 @@ def test_remote_document_grant_revocation(
                 if as_owner
                 else {"headers": {"Authorization": f"Bearer {token['encoded']}"}}
             )
-            if joining or ranked or graph:
-                target, query = table, ranked_query
+            if joining or ranked or graph or embedding:
+                target, query = table, embedding_query if embedding else ranked_query
                 if joining:
                     target, query = orders, join_query
                 elif graph:
@@ -381,7 +427,10 @@ def test_remote_document_grant_revocation(
             assert response.status_code == expected, response.text
             if filtered:
                 assert hidden["title"] not in response.text
-            if graph:
+            if embedding:
+                page = response.json()["responses"][0]
+                assert projected_winner(page, owner_rows), page["hits"]["hits"]
+            elif graph:
                 result = response.json()["responses"][0]
                 nodes = result["graph_results"]["walk"]["nodes"]
                 assert len(nodes) == len(owner_rows)
@@ -468,6 +517,9 @@ def test_remote_document_grant_revocation(
                 f'"{table}.title"',
                 "bronze",
                 '"_score"',
+                '"_distance"',
+                '"_index_scores"',
+                '"dense"',
                 '"doc_count"',
                 '"nodes"',
                 '"edges"',
@@ -487,37 +539,42 @@ def test_remote_document_grant_revocation(
         current_rows = {} if projected else sources
         allowed(fetch(), owner_rows=current_rows)
 
-        if surface == "ranked_reply_unfiltered" or graph:
-            # Hold the completed two-hit owner page while narrowing the
-            # reader's grant. The same bearer must obtain a fresh, one-hit
-            # page. For a traversal only the foreign target policy changes.
+        if surface == "ranked_reply_unfiltered" or graph or embedding:
+            # Narrow the grant during a completed owner page. The same bearer
+            # must obtain a fresh one-hit page, including a different top
+            # result for the vector query.
+            if embedding:
+                tier, narrowed_rows = "gold", {"doc-a": visible}
+                excluded, marker, step = "doc-b", "silver", "embedding-filter"
+            else:
+                tier, narrowed_rows = "silver", {"doc-b": hidden}
+                excluded, marker = "doc-a", "gold"
+                step = "graph-filter" if graph else "ranked-filter"
             changed = reads.during(
                 match,
-                lambda: api.put(policy, {"term": {"tier": "silver"}}),
+                lambda: api.put(policy, {"term": {"tier": tier}}),
                 fetch,
                 200,
                 "POST",
                 at_reply=True,
             )
             denied(changed, (403,))
-            silver = {"doc-b": hidden}
             restricted = reads.during(
-                lambda path, body: match(path, body, owner_rows=silver),
+                lambda path, body: match(path, body, owner_rows=narrowed_rows),
                 lambda: None,
                 fetch,
                 200,
                 "POST",
                 at_reply=True,
             )
-            allowed(restricted, owner_rows=silver)
-            assert "doc-a" not in restricted.text
-            assert "gold" not in restricted.text.lower()
+            allowed(restricted, owner_rows=narrowed_rows)
+            assert excluded not in restricted.text
+            assert marker not in restricted.text.lower()
             api.delete(policy)
             restored = reads.during(
                 match, lambda: None, fetch, 200, "POST", at_reply=True
             )
             allowed(restored)
-            step = "graph-filter" if graph else "ranked-filter"
             _record_revocation(request, step, changed, restricted, restored)
 
         if surface == "get_present":
@@ -587,7 +644,7 @@ def test_remote_document_grant_revocation(
                     "/graph-" in path or path.endswith("/query") or "/document" in path
                 )
             return path.startswith(prefix) and (
-                "/document" in path or path.endswith("/query")
+                "/document" in path or path.endswith(("/query", "/vector-worker"))
             )
 
         retry, dispatched = reads.observe_during(
@@ -621,3 +678,4 @@ def test_remote_document_grant_revocation(
     check("get_missing", key="doc-missing", expected=404, filtered=False)
     check("join_unfiltered", filtered=False)
     check("graph_reply", filtered=False)
+    check("embedding_reply", filtered=False)

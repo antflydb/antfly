@@ -568,7 +568,7 @@ test "row-policy coupled schema and ordinary publication recover their committed
             return 1;
         }
         fn identity(_: *anyopaque) contract.Publisher.Identity {
-            return .{ .table_id = namespace.table_id, .shard_id = namespace.shard_id, .timeline_id = 1, .epoch = 1 };
+            return .{ .cluster_id = 1, .table_id = namespace.table_id, .shard_id = namespace.shard_id, .timeline_id = 1, .epoch = 1 };
         }
         fn hash(bytes: []const u8) [32]u8 {
             var result: [32]u8 = undefined;

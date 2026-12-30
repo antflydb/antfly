@@ -308,6 +308,7 @@ const mappings = [_]Mapping{
     .{ .status = .ha_sync_commit_wait_limit_exceeded, .err = error.HASyncCommitWaitLimitExceeded },
     .{ .status = .ha_sync_commit_wait_standby_not_in_policy, .err = error.HASyncCommitWaitStandbyNotInPolicy },
     .{ .status = .ha_fenced_primary, .err = error.HAFencedPrimary },
+    .{ .status = .primary_fenced, .err = error.PrimaryFenced },
     .{ .status = .ha_promoted_standby_requires_primary_open, .err = error.HAPromotedStandbyRequiresPrimaryOpen },
     .{ .status = .ha_primary_not_configured, .err = error.HAPrimaryNotConfigured },
     .{ .status = .integrity_topology_cutover_required, .err = error.IntegrityTopologyCutoverRequired },
@@ -1532,6 +1533,11 @@ test "seed replica policy mismatch survives compiled runtime boundaries" {
 }
 
 test "registered storage-kernel errors are unique and round trip without losing identity" {
+    const fenced = failureFromError(error.PrimaryFenced, .storage_owner, abi.abi_version, 23);
+    try validateFailureEnvelope(fenced.status, &fenced, abi.abi_version);
+    try std.testing.expectEqual(@as(u32, 1245), @backingInt(fenced.status));
+    try std.testing.expectError(error.PrimaryFenced, statusToError(fenced.status));
+    try std.testing.expectError(error.HAFencedPrimary, statusToError(.ha_fenced_primary));
     const capacity = failureFromError(error.CapacityUnavailable, .storage_owner, abi.abi_version, 23);
     try validateFailureEnvelope(capacity.status, &capacity, abi.abi_version);
     try std.testing.expectEqual(@as(u32, 1179), @backingInt(abi.Status.checkpoint_policy_already_activated));

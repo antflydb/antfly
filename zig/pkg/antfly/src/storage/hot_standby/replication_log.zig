@@ -44,11 +44,14 @@ pub const Entry = struct {
 
 pub const ReplicationLog = struct {
     wal: wal_mod.WAL,
+    directory_store_id: ?[16]u8,
 
     pub fn open(path: [*:0]const u8, options: OpenOptions) !ReplicationLog {
-        return .{
-            .wal = try wal_mod.WAL.open(path, options.wal_options),
-        };
+        var wal = try wal_mod.WAL.open(path, options.wal_options);
+        errdefer wal.close();
+        const id = try wal.directoryStoreId();
+        if (options.wal_options.directory_keyring != null and id == null) return error.LsmDirectoryKeyRequired;
+        return .{ .wal = wal, .directory_store_id = id };
     }
 
     pub fn close(self: *ReplicationLog) void {

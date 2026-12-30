@@ -17542,7 +17542,8 @@ test "standalone catalog remote apply outage preserves committed creation and re
         }
     };
     var failure_context: u8 = 0;
-    const mirror: antfly.db.ReplicationAsyncEffectMirror = hot_standby_publisher_adapter.bindMirror(&primary, .{ .sync_policy = .{ .mode = .remote_apply }, .sync_wait_ctx = &failure_context, .sync_wait_fn = Failure.wait });
+    const policy: hot_standby_protocol.primary.SyncPolicy = .{ .mode = .remote_apply, .standby_names = &.{"replica"} };
+    const mirror: antfly.db.ReplicationAsyncEffectMirror = hot_standby_publisher_adapter.bindMirror(&primary, .{ .sync_policy = policy, .sync_wait_ctx = &failure_context, .sync_wait_fn = Failure.wait });
     var metadata = try LocalStandaloneMetadata.init(alloc, 1, 1, "http://localhost", root, path, runtime.ptr(), null, .local);
     var metadata_open = true;
     defer if (metadata_open) metadata.deinit();
@@ -17577,6 +17578,12 @@ test "standalone catalog remote apply outage preserves committed creation and re
     // Restart can expose the listener while remote acknowledgement is down,
     // but checkpoint preflight must still fail with the durable outbox intact.
     try std.testing.expectError(error.HASyncCommitWouldBlock, LocalStandaloneMetadata.prepareHotStandbyMetadataCheckpoint(&metadata));
+    try LocalStandaloneMetadata.bindHotStandbyMetadata(&metadata, .{ .borrowed = hot_standby_protocol.write_gate.bindPrimary(&primary) }, hot_standby_publisher_adapter.bindMirror(&primary, .{}));
+    try std.testing.expectError(error.SyncPolicyUnsatisfied, LocalStandaloneMetadata.prepareHotStandbyMetadataCheckpoint(&metadata));
+    try primary.createSlot("replica", 0);
+    try primary.standbyStatusUpdate("replica", primary.identity.timeline_id, committed_lsn, committed_lsn);
+    try LocalStandaloneMetadata.bindHotStandbyMetadata(&metadata, .{ .borrowed = hot_standby_protocol.write_gate.bindPrimary(&primary) }, hot_standby_publisher_adapter.bindMirror(&primary, .{ .sync_policy = policy }));
+    try LocalStandaloneMetadata.prepareHotStandbyMetadataCheckpoint(&metadata);
     try LocalStandaloneMetadata.bindHotStandbyMetadata(&metadata, .{ .borrowed = hot_standby_protocol.write_gate.bindPrimary(&primary) }, hot_standby_publisher_adapter.bindMirror(&primary, .{}));
     try std.testing.expectError(error.TableAlreadyExists, LocalStandaloneMetadata.createTable(&metadata, alloc, "pending", .{}));
     try std.testing.expectEqual(committed_lsn, primary.lastLsn());

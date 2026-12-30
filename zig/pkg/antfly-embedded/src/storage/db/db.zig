@@ -14529,7 +14529,7 @@ pub const DB = struct {
         // Only for a verified committed receipt. A fresh mutation cannot
         // claim local commit when its publisher is missing or incompatible.
         return switch (err) {
-            error.ReplicationPublisherUnavailable, error.SyncPolicyUnsatisfied, error.WalNoLongerRetained => error.HASyncCommitWouldBlock,
+            error.ReplicationPublisherUnavailable, error.SyncPolicyUnsatisfied, error.WalNoLongerRetained, error.PrimaryFenced => error.HASyncCommitWouldBlock,
             error.HASyncCommitWouldBlock, error.HASyncCommitWaitLimitExceeded, error.HASyncCommitWaitMissingContext, error.HASyncCommitWaitStandbyNotInPolicy, error.HAReadOnlyStandby, error.HAPromotedStandbyRequiresPrimaryOpen, error.HAFencedPrimary, error.NotLeader, error.RowPolicyAuthenticationRequired => err,
             // A downstream failure cannot turn a committed increment into
             // an ordinary failed request. Recover with the same identity.
@@ -115832,7 +115832,7 @@ test "db rewriteEntityEdges clears acknowledged replication outbox and retains f
             return 1;
         }
         fn identity(_: *anyopaque) contract.Publisher.Identity {
-            return .{ .table_id = 0, .shard_id = 0, .timeline_id = 1, .epoch = 1 };
+            return .{ .cluster_id = 1, .table_id = 0, .shard_id = 0, .timeline_id = 1, .epoch = 1 };
         }
         fn publish(mirror: contract.AsyncEffectMirror, kind: @import("durable_outbox.zig").Kind, payload: []const u8, _: doc_identity.Namespace) !u64 {
             const self: *@This() = @ptrCast(@alignCast(mirror.publisher.ptr));
@@ -144705,7 +144705,7 @@ test "storage.hot_standby durable outbox flush keeps its record quota across byt
             return 1;
         }
         fn identity(_: *anyopaque) replication_contract.Publisher.Identity {
-            return .{ .table_id = 0, .shard_id = 0, .timeline_id = 1, .epoch = 1 };
+            return .{ .cluster_id = 1, .table_id = 0, .shard_id = 0, .timeline_id = 1, .epoch = 1 };
         }
         fn publish(_: replication_contract.AsyncEffectMirror, _: durable_outbox.Kind, _: []const u8, _: DocIdentityNamespace) !u64 {
             return error.UnexpectedPublish;
@@ -202477,6 +202477,7 @@ pub const test_support = if (builtin.is_test) struct {
     pub const default_test_wait_attempts = fixture_owner.default_test_wait_attempts;
     pub const executeDeleteBatchContext = fixture_owner.executeDeleteBatchContext;
     pub const expireDirectGraphTtlCandidateContext = fixture_owner.expireDirectGraphTtlCandidateContext;
+    pub const attemptGraphTtlExpiry = fixture_owner.attemptGraphTtlExpiry;
     pub const expireGraphTtlCandidateContext = fixture_owner.expireGraphTtlCandidateContext;
     pub const ConcurrentWriteProbe = fixture_owner.ConcurrentWriteProbe;
     pub const EnrichmentAppendContext = fixture_owner.EnrichmentAppendContext;
@@ -220480,6 +220481,7 @@ const ClientReceiptPublisher = struct {
     append_blocked: bool = false,
     received: u64 = 0,
     applied: u64 = 0,
+    publisher_epoch: u64 = 1,
     published: ?[32]u8 = null,
     recovered: usize = 0,
 
@@ -220487,8 +220489,9 @@ const ClientReceiptPublisher = struct {
         const self: *@This() = @ptrCast(@alignCast(raw));
         return self.received + 1;
     }
-    fn identity(_: *anyopaque) contract.Publisher.Identity {
-        return .{ .table_id = 4, .shard_id = 8, .timeline_id = 1, .epoch = 1 };
+    fn identity(raw: *anyopaque) contract.Publisher.Identity {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        return .{ .cluster_id = 1, .table_id = 4, .shard_id = 8, .timeline_id = 1, .epoch = self.publisher_epoch };
     }
     fn publish(mirror: contract.AsyncEffectMirror, kind: outbox.Kind, payload: []const u8, namespace: doc_identity.Namespace) !u64 {
         const self: *@This() = @ptrCast(@alignCast(mirror.publisher.ptr));
@@ -220661,12 +220664,18 @@ test "storage.hot_standby client receipt fences lost acknowledgements and surviv
     try t.expectError(error.HASyncCommitWouldBlock, primary.applyDocumentBatch(C.increment, null, receipt, true, .none));
     try t.expectEqual(recovery_count, mirror.recovered);
     primary.local_execution.replication_async_batch_mirror = mirror.bind();
+    mirror.publisher_epoch = 2;
+    try t.expectError(error.PrimaryFenced, primary.flushDurableReplicationOutboxes());
+    try t.expectError(error.HASyncCommitWouldBlock, primary.applyDocumentBatch(C.increment, null, receipt, true, .none));
+    try t.expectEqual(recovery_count, mirror.recovered);
+    mirror.publisher_epoch = 1;
     try C.expectCounter(&primary, 2, false);
     var page = try durable_outbox_store.readPending(a, primary.core.store);
     defer page.deinit(a);
     try t.expectEqual(@as(usize, 1), page.entries.len);
     const pending = try decodeDurableReplicationOutbox(page.entries[0].value);
     try t.expectEqual(mirror.published.?, types.mutation_admission.fingerprintOf(pending.payload));
+    try t.expectEqualDeep(mirror.bind().publisher.identity(), pending.authority.?);
     var version: u64 = 0;
     var cut: u64 = 0;
     {
@@ -220764,7 +220773,7 @@ test "db standby DAG fence replays a durable ordered acquire and release" {
             return (self.standby.replicationAppliedSequence() catch unreachable) + 1;
         }
         fn identity(_: *anyopaque) contract.Publisher.Identity {
-            return .{ .table_id = 4, .shard_id = 8, .timeline_id = 1, .epoch = 1 };
+            return .{ .cluster_id = 1, .table_id = 4, .shard_id = 8, .timeline_id = 1, .epoch = 1 };
         }
         fn publish(_: contract.AsyncEffectMirror, _: outbox.Kind, _: []const u8, _: doc_identity.Namespace) !u64 {
             return error.UnexpectedPublish;
@@ -221616,7 +221625,7 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
         fn identity(ptr: *anyopaque) contract.Publisher.Identity {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             const namespace = self.replica.core.identity_namespace;
-            return .{ .table_id = namespace.table_id, .shard_id = namespace.shard_id, .timeline_id = 1, .epoch = 1 };
+            return .{ .cluster_id = 1, .table_id = namespace.table_id, .shard_id = namespace.shard_id, .timeline_id = 1, .epoch = 1 };
         }
         fn publish(_: contract.AsyncEffectMirror, _: outbox.Kind, _: []const u8, _: doc_identity.Namespace) !u64 {
             return error.UnexpectedPublish;

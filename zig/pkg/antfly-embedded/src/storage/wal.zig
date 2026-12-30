@@ -1024,6 +1024,16 @@ pub const WAL = struct {
         }
     }
 
+    /// The authenticated directory UUID survives a KEK rewrap. Neither the
+    /// wrapping key name nor the local mount path identifies a WAL history.
+    pub fn directoryStoreId(self: *const WAL) !?[16]u8 {
+        const backend = self.store_owner.lsm.backend;
+        if (backend.owned_directory_protection) |protection| return protection.scope_id;
+        if (self.directory_keys_mount != null or backend.options.wal_protection != null)
+            return error.LsmDirectoryKeyRequired;
+        return null;
+    }
+
     /// Current highest LSN (0 if empty).
     pub fn lastLsn(self: *const WAL) u64 {
         return self.nextLsn() -| 1;

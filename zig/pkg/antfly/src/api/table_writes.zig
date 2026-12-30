@@ -44570,7 +44570,7 @@ fn implementationTests() type {
                     return 0;
                 }
                 fn identity(_: *anyopaque) contract.Publisher.Identity {
-                    return .{ .table_id = 0, .shard_id = 0, .timeline_id = 0, .epoch = 0 };
+                    return .{ .cluster_id = 1, .table_id = 0, .shard_id = 0, .timeline_id = 0, .epoch = 0 };
                 }
                 fn publish(_: contract.AsyncEffectMirror, _: outbox.Kind, _: []const u8, _: Namespace) !u64 {
                     return error.UnexpectedPublication;

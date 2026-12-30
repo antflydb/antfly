@@ -46,6 +46,14 @@ test "identified batch failures preserve meaning across API and data callbacks" 
     try std.testing.expectEqual(error.RequestConflict, errorFromStatus(conflict));
     for ([_]anyerror{ error.IdentifiedReceiptAbsent, error.SyncPolicyUnsatisfied }) |err|
         try std.testing.expectEqual(err, errorFromStatus(statusFromError(err)));
+    // A durable acknowledgement lost its publisher. It is distinct from
+    // a request rejected by the primary before dispatch.
+    const fenced = statusFromError(error.PrimaryFenced);
+    try std.testing.expectEqual(@backingInt(Code.conflict), fenced.code);
+    try std.testing.expectEqual(@as(c_int, 1398), fenced.detail);
+    try std.testing.expectEqual(error.PrimaryFenced, errorFromStatus(fenced));
+    try std.testing.expectEqual(error.PrimaryFenced, errorFromStableName("PrimaryFenced").?);
+    try std.testing.expectEqual(error.HAFencedPrimary, errorFromStatus(statusFromError(error.HAFencedPrimary)));
 }
 
 test "windowed batch rejections preserve terminal retry semantics across callbacks" {
@@ -1528,6 +1536,7 @@ pub const Detail = enum(c_int) {
     // 1395 retired. Applied reservations travel with their receipt.
     identified_receipt_absent = 1396,
     sync_policy_unsatisfied = 1397,
+    primary_fenced = 1398,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -2494,6 +2503,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.HAReadOnlyStandby => status(.unavailable, .ha_read_only_standby),
         error.HAPromotedStandbyRequiresPrimaryOpen => status(.unavailable, .ha_promoted_standby_requires_primary_open),
         error.HAFencedPrimary => status(.conflict, .ha_fenced_primary),
+        error.PrimaryFenced => status(.conflict, .primary_fenced),
         error.HASyncCommitWouldBlock => status(.unavailable, .ha_sync_commit_would_block),
         error.HASyncCommitWaitLimitExceeded => status(.unavailable, .ha_sync_commit_wait_limit_exceeded),
         error.HASyncCommitWaitMissingContext => status(.unavailable, .ha_sync_commit_wait_missing_context),
@@ -3920,6 +3930,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .ha_read_only_standby => "HAReadOnlyStandby",
         .ha_promoted_standby_requires_primary_open => "HAPromotedStandbyRequiresPrimaryOpen",
         .ha_fenced_primary => "HAFencedPrimary",
+        .primary_fenced => "PrimaryFenced",
         .internal_failure => "InternalFailure",
         .not_leader => "NotLeader",
         .topology_changed => "TopologyChanged",

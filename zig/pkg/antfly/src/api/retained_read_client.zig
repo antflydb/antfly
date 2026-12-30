@@ -1106,7 +1106,7 @@ pub const Client = struct {
         current.deadline_ns = deadline;
         try current.ensureDeadlineActive();
         errdefer self.poisoned.store(true, .release);
-        var response = try self.callUntil(self.alloc, .{ .operation = .next, .schema_version = self.schema_version, .token = self.token, .sequence = self.sequence, .limit = limit }, current.deadlineCancellation(), deadline);
+        var response = try self.callUntil(self.alloc, .{ .operation = .next, .schema_version = self.schema_version, .token = self.token, .sequence = self.sequence, .limit = limit }, current.deadlineCancellation(), deadline, null);
         defer response.deinit(self.alloc);
         try current.ensureActive();
         var page = try rpc.decodePage(alloc, response.body, self.sequence, self.schema_version, limit);
@@ -2532,7 +2532,8 @@ fn consumerTests() type {
             const late = try other.open(alloc, "", "", .{ .relational_query = .{ .fields = &.{ "n", "j" } }, .sql_document_preimage = true, .include_content_hashes = true, .include_range_proofs = true });
             // Return a valid encoded page after the caller's deadline. The
             // page arena must unwind and this cursor must never advance again.
-            const expired: *Client = @ptrCast(@alignCast(late.ptr));
+            const raw = reads.RelationalReadView.Controlled.ownerFor(late, &Client.cursor_methods) orelse return error.TestUnexpectedResult;
+            const expired: *Client = @ptrCast(@alignCast(raw));
             fixture.expire_page = expired;
             try std.testing.expectError(error.DeadlineExceeded, late.next(alloc, 1));
             fixture.expire_page = null;
