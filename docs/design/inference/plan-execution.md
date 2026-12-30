@@ -2699,41 +2699,61 @@ Relaunch: CUDA step_ops now include `pagedRelativeAttention` and `logScaledHeadN
 
 Metal: Inkling needs a 19 GB footprint and the laptop has 36 GB. Under other sessions' compiles the planned DSpark run printed nothing in 1.5 h, so it can't yet be told apart from thrash. Metal runs now wait for free plus inactive memory of at least 25 GB held for 2 minutes.
 
-### Inkling 2 CUDA residual ops in one pass, 2026-12-28
+### Inkling 2 CUDA residual ops, 2026-12-28
 
-Inkling 2's CUDA decode spent several milliseconds a token in small residual
+Inkling 2's CUDA decode spends several milliseconds a token in small residual
 ops: the depth mix (`residualDepthMix`) and the gated rank-64 controller
-(`gatedResidual`). Their kernels ran one 128-thread block per row and made
+(`gatedResidual`). Their kernels run one 128-thread block per row and make
 two passes over up to eight BF16 sources with scalar loads and serial
-four-warp barriers (`antfly_block_sum4`). A controller took five launches:
+four-warp barriers (`antfly_block_sum4`). A controller takes five launches:
 the pair mix, the down projection, two gate projections, and the blend with
 its norm.
 
-**Fix.** These kernels now use a row-of-eight schedule
-(`zig/lib/tile/src/residual.zig`, `cuda_row8_source`):
+**Row-of-eight kernels: measured, then deleted.** A row-of-eight schedule
+was tried. Thread `t` owned values `[8t, 8t + 8)` through one 16-byte load
+per source, and a block had `width / 8` threads (288 at hidden 2,304). The
+depth mix ran in one launch and a controller in three. Per token (nsys,
+code prompt, planned, ReleaseFast):
 
-- Thread `t` owns the values `[8t, 8t + 8)`. It reads them as one 16-byte
-  load per BF16 source and keeps every source in registers.
-- A block has `width / 8` threads, which is 288 at hidden 2,304.
-- A row sum adds the eight terms in order, does a shuffle-down warp sum, then
-  adds the warp partials in warp order.
+| Op | 128-thread ms/token | Row-of-eight ms/token | vLLM ms/token |
+| --- | ---: | ---: | ---: |
+| depth mix | 1.89 | 0.65 | 0.43 (`_attn_res_row`, 121 × 3.6 µs) |
+| controllers (96 a token) | 1.92 | 0.90 | 0.22 + its GEMMs |
+| kernels a token, all ops | 1,485 | 1,349 | 940 |
+| GPU kernel time a token | 32.8 | 30.6 | 27.1 |
 
-What runs where:
+Greedy decode went from 28.3 to 30.4 tok/s. The kernels gave the same bits
+at any row count up to 2,304 rows and matched F64. They changed the
+answers, though. After a 3,233-token prompt, a 2,304-row append answered
+"The user has pasted…" where the 128-thread kernels answered "do not
+describe…".
 
-- **Depth mix:** one launch, F32 out or RMS-normalized BF16 out.
-- **Controller:** three launches.
-  - The first does the bank mix, the BF16-rounded RMS pair and the rank
-    projection, four rank outputs a block.
-  - The second does the gain and forget projections (`rank / 8` lanes a
-    column, weights held across rows) and the blend.
-  - The third does the norm.
-- **Three controllers of one row** (`controllerThree`, for
-  `gatedResidualThree`): the same three launches cover all three.
+A prefill-width check (`CUDA Inkling 2 runs the fixed loop`, token 152524
+at position 65, width-16 reference) switched one kernel at a time. The depth
+mix with RMS norm alone moved the reference schedule from −1.43 to 5.29,
+while the other widths stayed between −2.2 and 2.2.
 
-A row's bits do not depend on how many rows a launch carries. The resident
-decoder's pair and blend, and the adjoints that recompute them (mix, blend
-and pair VJPs), use the same order. The training schedule's cuBLAS kernels
-are unchanged. The 128-thread kernels remain for rows the row-of-eight schedule does not admit (widths that are not whole 16-byte groups or above 8,192 values, or unaligned buffers).
+A router-margin trace found no single near-tie behind this. Inkling 2's
+margins between the 8th and 9th router scores are small everywhere: 10% of
+decisions are below 1.3e-3. So any change in reduction order flips boundary
+experts from the first positions on, and the flips compound. Row-of-eight
+had no bug, but its reduction order fits the reference worse. First-token
+top-20 TVD against vLLM's default schedule (prefix caching off; eager
+matches the default exactly), with 2,304-row and 32-row appends:
+
+| Prompt (tokens) | chunk64 | chunk256 | on-2304 | off-2304 | on-32 | off-32 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| long (3,233) | 0.240 | 0.276 | 0.255 | 0.136 | 0.282 | 0.090 |
+| doc0 (2,566) | 0.347 | 0.168 | 0.198 | 0.123 | 0.110 | 0.147 |
+| doc1 (3,797) | 0.069 | 0.032 | 0.040 | 0.046 | 0.037 | 0.040 |
+| doc2 (5,243) | 0.104 | 0.276 | 0.183 | 0.157 | 0.138 | 0.128 |
+
+On the long prompt, row-of-eight on is about twice as far from vLLM as off,
+and on-32 falls outside vLLM's own drift (the larger of chunk64 and chunk256
+against the default). The 128-thread kernels stay the only path, and the
+row-of-eight kernels, their `row8` switch and their tests are deleted. A
+faster residual schedule must keep the 128-thread reduction order, or show
+a reference fit at least as close, before it lands.
 
 **Paged relative attention, two to eight rows.** A call with several rows
 chose its key splits from its last row. Rows on either side of a 128-key
@@ -2744,50 +2764,14 @@ Two to eight rows run in one launch on `parallel_chunks`, bit-identical to
 one-row calls. This replaces the row-at-a-time Zig loop of 28b84e3320.
 
 **Host embedding table.** The 883 MiB BF16 token embedding stays on the
-host, as llama.cpp keeps `token_embd`. A step uploads its tokens' rows
-before the forward (`Model.tokenRows`, `Step.tokenEmbeddings`, adopted by
-role under a plan). The drafter uploads its anchor row the same way.
+host, as llama.cpp keeps `token_embd`. A step uploads its tokens' rows into
+a persistent per-sequence buffer before the forward (`Model.tokenRows`,
+`Step.tokenEmbeddings`, adopted by role under a plan). The drafter uploads
+its anchor row the same way. `--check-ops 8` is exact on every op, and
+`--check-rows 8` and `--check-rows 4` at 224 tokens on the story and code
+prompts give 0 mismatched rows of 252.
 
-**Checks** (GB10, Debug):
-
-- 11 of 11 `test-cuda-paged-relative-attention` tests pass. They cover:
-  - per-row splits across a boundary;
-  - row invariance at 1 to 8 rows;
-  - the controller against F64;
-  - the row-of-eight adjoints against the 128-thread adjoints (relative L2
-    under 1e-5);
-  - three controllers against three one-row calls.
-- `inkling2-ops --check-ops 8`: every op exact.
-- `--check-rows 8` and `--check-rows 4` at 224 tokens on the story and code
-  prompts: 0 mismatched rows of 252, with the row-of-eight kernels and with
-  the old ones. These ran on plan-2106-ink2dspark with these commits.
-
-**Per token**, measured with nsys (`--cuda-graph-trace=node`, code prompt,
-92 steps, planned, ReleaseFast). vLLM's figures are from the same GB10's
-nsys of 64 tokens:
-
-| Op | Before: calls, µs each | After: calls, µs each | Before ms/token | After ms/token | vLLM ms/token |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| depth mix (BF16 norm + F32) | 56 × 22.3, 56 × 11.5 | 112 × 5.8 | 1.89 | 0.65 | 0.43 (`_attn_res_row`, 121 × 3.6) |
-| controllers (96 a token) | 416 kernels in all | 36 × (7.4 + 3.8 + 1.5) + 20 × (12.5 + 8.5 + 1.5) | 1.92 | 0.90 | 0.22 + its GEMMs (`_pair_rms_norm` 48 × 1.4, `_blend_rms_norm` 48 × 3.2) |
-| kernels a token, all ops | 1,485 | 1,349 | | | 940 |
-| GPU kernel time a token | | | 32.8 | 30.6 | 27.1 |
-
-Greedy decode (story prompt, 128 tokens, three alternated rounds, shared
-GPU) gave a median of 30.4 tok/s with the row-of-eight kernels against
-28.3 tok/s with the old ones.
-
-After the table above, two tunings went in (CUDA-graph microbenchmark at
-rows 1, 48 rotating weight sets). The block sums finish with a warp shuffle
-over the warp partials instead of a serial sum: the depth mix went from 5.8
-to 4.8 µs. The first controller kernel now projects two rank outputs a
-block instead of four: 6.3 to 5.3 µs. Gates and blend stay at 2.8 µs and
-the norm at 1.3 µs. Measured per token, that saves about 0.11 ms on the
-depth mix and 0.09 ms on the controllers (inferred from the microbenchmark;
-nsys of the tuned build is still to be run).
-
-Where vLLM's kernel count is lower (nsys, per token), and what to fuse
-next:
+**Where vLLM's kernel count is lower** (nsys, per token):
 
 - It runs an attention prologue (48 kernels) where we run per-head query
   norms, key/value stencils with head norms, and the page append (about 224
@@ -2797,71 +2781,7 @@ next:
   SwiGLU and the routed reduce (about 230 kernels). This belongs to the MoE
   block owner.
 - For the controllers, it runs 48 `_pair_rms_norm` and 48 `_blend_rms_norm`
-  plus their GEMMs, against our 168 kernels for 96 controllers.
-
-**Host embedding check.** The host embedding commit compiles for Metal and
-CUDA. On a plan-2106 ffb1fc09ad tree, though, the Debug binary panicked
-with "incorrect alignment" in the experts check of `--check-ops`, an op that
-does not touch the embedding. The ReleaseFast multi-row and `generate` runs
-crashed too. The MoE owner is tracing the experts panic. These checks are
-being rerun on 35ac76e8d1. Before the rebase, every op checked exact on
-plan-2106-ink2dspark with the kernel commits.
-
-**Still not done.** These ops are not yet at vLLM's per-token time: 1.55
-against at least 0.65 ms plus vLLM's controller GEMMs. Next steps:
-
-- spread the depth mix over several blocks;
-- give the first controller kernel more blocks (rank 64 at four outputs a
-  block is 16 blocks a row);
-- fold the norm into the gate kernel.
-
-**Row-of-eight is off (`residual.Module.row8 = false`).** After a 3,233-token
-prompt, a 2,304-row append with the row-of-eight kernels answered "The user
-has pasted…" where the old kernels answered "do not describe…". The
-prefill-width check (`CUDA Inkling 2 runs the fixed loop`, token 152524 at
-position 65, reference schedule of width 16) narrowed the cause. One kernel
-was switched at a time:
-
-| Kernels on row-of-eight | w1 | w2 | w8 (= w16, reference) | w32 | w64 | mixed |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| none | −1.14 | −2.13 | −1.43 | −1.52 | −2.15 | 0.61 |
-| depth mix with RMS norm only | −0.40 | 1.39 | 5.29 | −0.47 | −1.89 | −0.42 |
-| all | −0.17 | 2.24 | 5.27 | −0.20 | −2.14 | −0.99 |
-
-The width-8 and width-16 runs (bit-equal in both arms) are the outlier, not
-the other widths. The jump appears only at position 65. At positions
-134 and 269 the maximum deltas are the same in every arm (0.1 to 2.5).
-
-The row-of-eight depth mix with norm computes the same thing as
-`antfly_mix_residual_blocks_rms_bf16`. Only the reduction order differs. It
-matches F64 at 33 rows and gives the same bits at every row count up to
-2,304. The working hypothesis is a near-tie at positions 57 to 64 in the
-width-8/16 chunk path, most likely in the MoE top-k routing (see the BF16
-router ties in the DiffusionGemma section). A change at the level of
-rounding flips it, and the logit then jumps by 7. A router-margin trace at
-those positions should confirm or rule this out. If the trace doesn't settle
-it in this batch, the row-of-eight kernels are deleted, not left unused.
-
-First-token top-20 TVD against vLLM's default schedule, with prefix caching
-off. Eager gives the same distribution as the default (TVD 0 on all four
-prompts). On and off are row-of-eight on and off, with 2,304-row or 32-row
-appends. vLLM's own drift is the larger TVD of chunked prefill at 64 and at
-256 against the default.
-
-| Prompt (tokens) | chunk64 | chunk256 | on-2304 | off-2304 | on-32 | off-32 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| long (3,233) | 0.240 | 0.276 | 0.255 | 0.136 | 0.282 | 0.090 |
-| doc0 (2,566) | 0.347 | 0.168 | 0.198 | 0.123 | 0.110 | 0.147 |
-| doc1 (3,797) | 0.069 | 0.032 | 0.040 | 0.046 | 0.037 | 0.040 |
-| doc2 (5,243) | 0.104 | 0.276 | 0.183 | 0.157 | 0.138 | 0.128 |
-
-Every arm is within vLLM's drift except on-32 on the long prompt (0.282
-against 0.276). On the long prompt, row-of-eight on is about twice as far
-from vLLM as off at both append widths (0.255 against 0.136, 0.282 against
-0.090). Against chunk64 the gap is the same: 0.384 and 0.390 on, 0.212 and
-0.223 off. That is why it stays off. With the chunk256 reference, off-2304
-on doc2 (0.157) is within drift (0.276), so the doc2 fidelity item opened
-against chunk64 alone is closed.
+  plus their GEMMs, against our 416 kernels for 96 controllers.
 
 ## DiffusionGemma and the Qwen4 NVFP4 checkpoint on ComputeBackend ops
 
