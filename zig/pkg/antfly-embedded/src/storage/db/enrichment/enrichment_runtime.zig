@@ -28020,7 +28020,11 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithBackingAllocator(
             const calls = if (progress.calls == 0) 0 else progress.calls + offset;
             if (calls != 0) {
                 const model = if (config.ocr_recovery_model.len != 0) config.ocr_recovery_model else config.ocr_model;
-                unit.ocr_recovery = document_extraction_mod.Recovery.init(model, calls, route, switch (outcome) {
+                // A later rejected or timed-out observation must not hide a
+                // bound review crop. Keep the individual failure diagnostic
+                // below. No partial crop can satisfy a whole-page repair.
+                const partial_review = route == .regions and progress.saved_observation;
+                unit.ocr_recovery = document_extraction_mod.Recovery.init(model, calls, route, if (partial_review) .review else switch (outcome) {
                     .failed => .failed,
                     .review_only => .review,
                     .recovered => if (document_extraction_mod.pageQuality(unit.*).status == .needs_review) .review else .recovered,
@@ -28638,6 +28642,7 @@ test "content aware OCR bounds contextual recovery to an inconclusive label crop
 // the next view. A failed preflight has no new call to repeat. A retry
 // with zero calls keeps the previous receipt in reviewPage.
 const RecoveryProgress = struct {
+    saved_observation: bool = false,
     calls: u8 = 0,
     invoking: bool = false,
 
@@ -28932,8 +28937,21 @@ fn readRecoveryView(
     if (detail_deadline) |deadline| crop_context.deadline_ns = @min(crop_context.deadline_ns orelse deadline, deadline);
     const crop_producer = scoped.withInvocationContext(crop_context);
     if (offset >= plan.count or (offset != 0 and detected == null)) return .unsupported_geometry;
-    for (plan.boxes[offset..plan.count], offset..) |evidence_box, index| {
-        const mapped = if (enhanced and (detected != null or halves != null)) evidence_box.rescale(original_w, original_h, page.width, page.height) orelse return .unsupported_geometry else evidence_box;
+    // A single additional label may be worth reading if one half supplied
+    // text and the other abstained. Only use a spare, admitted slot. Keep
+    // primary coordinates for the receipt and the enhanced frame for sampling.
+    var abstained = false;
+    var index: usize = offset;
+    while (index < plan.count or (halves != null and index == plan.count and
+        index < limit and abstained and crop_outcome == .review_only)) : (index += 1)
+    {
+        try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, scoped.invocation_context);
+        const label: ?recovery.Photo = if (index == plan.count) extra: {
+            if (detail_deadline) |deadline| if (platform_time.monotonicNs() >= deadline) break;
+            break :extra (try recovery.printLabel(work, page.bytes, page.width, page.height, stride, owner)) orelse break;
+        } else null;
+        const evidence_box = if (label) |p| p.box.rescale(page.width, page.height, original_w, original_h) orelse break else plan.boxes[index];
+        const mapped = if (label) |p| p.box else if (enhanced and (detected != null or halves != null)) evidence_box.rescale(original_w, original_h, page.width, page.height) orelse return .unsupported_geometry else evidence_box;
         // Never change the slot geometry of a resumable multi-crop plan.
         const detail_box = if (enhanced and detected != null and plan.count == 1)
             try grounded_page.separateFooter(unit.*, page, mapped, owner)
@@ -28941,8 +28959,10 @@ fn readRecoveryView(
             mapped;
         const box = if (alternate != null and form != null) plan.readerContext(index, page.width, page.height) else detail_box;
         const review_box = if ((enhanced and plain) or detail_box.bottom != mapped.bottom) box.rescale(page.width, page.height, original_w, original_h) orelse return .unsupported_geometry else evidence_box;
-        try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, scoped.invocation_context);
-        if (detail_deadline) |deadline| if (platform_time.monotonicNs() >= deadline) return .{ .failed = error.RecoveryWindowElapsed };
+        if (detail_deadline) |deadline| if (platform_time.monotonicNs() >= deadline) {
+            if (crop_outcome == .review_only and halves != null) break;
+            return .{ .failed = error.RecoveryWindowElapsed };
+        };
         const source_box = page.bboxToPagePoints(
             .{ .min_x = page_box[0], .min_y = page_box[1], .max_x = page_box[2], .max_y = page_box[3] },
             unit.page_rotation,
@@ -28960,7 +28980,7 @@ fn readRecoveryView(
         if (inspect_photo or enhanced) barcode = try recovery.barcode(plane, crop_width, crop_height, pitch, owner);
         // Inspect each half independently. A sticker beside a sideways
         // message can have a different reading direction.
-        const local_orientation = if (halves != null and barcode == null)
+        const local_orientation = if (label != null and barcode == null) label else if (halves != null and barcode == null)
             try recovery.photo(plane, crop_width, crop_height, pitch, owner)
         else
             null;
@@ -29065,7 +29085,11 @@ fn readRecoveryView(
             else => return err,
         };
         defer if (reader_output) |*output| output.deinit(response_alloc);
-        if (reader_output) |output| if (output.warning != null or (scan_draft and (!output.complete_read or !output.sheet_read_complete))) return .reader_warning;
+        if (reader_output) |output| if (output.warning != null or (scan_draft and (!output.complete_read or !output.sheet_read_complete))) {
+            if (halves == null) return .reader_warning;
+            if (crop_outcome != .review_only) crop_outcome = .reader_warning;
+            continue;
+        };
         // Corroborate literal crop text only. The stitched result is already
         // projected and must never be parsed again as grounding markup.
         if (reader_output) |*grounded| if (std.mem.eql(u8, prompt, "grounding")) {
@@ -29076,10 +29100,16 @@ fn readRecoveryView(
         };
         const crop_text = if (reader_output) |output| output.text else value;
         const line = std.mem.trim(u8, crop_text, &std.ascii.whitespace);
-        if (document_extraction_mod.isOcrPromptEcho(line, prompt)) return .prompt_echo;
+        if (document_extraction_mod.isOcrPromptEcho(line, prompt)) {
+            if (halves == null) return .prompt_echo;
+            if (crop_outcome != .review_only) crop_outcome = .prompt_echo;
+            continue;
+        }
         const detail_info: ?grounded_page.Detail = if (enhanced) .{ .width = width, .height = height, .dpi = page.effective_dpi, .rotation_ccw = rotation, .code128 = if (barcode) |*id_code| id_code.slice() else null, .corroborated = if (barcode) |*id_code| recovery.containsCode(line, id_code.slice()) else false } else null;
         if (halves != null) {
             const result_kind = try retainDetectedDetail(alloc, work, unit, review_box.rasterBbox(), line, config.ocr_recovery_model, detail_info);
+            if (result_kind == .empty_band_result or result_kind == .footer_echo) abstained = true;
+            if (result_kind == .review_only) progress.saved_observation = true;
             if (result_kind == .review_only or crop_outcome == .empty_band_result) crop_outcome = result_kind;
             continue;
         }
@@ -33295,7 +33325,7 @@ fn markRuntimeGeneratedUnitTextFailureNamed(
         .transcript => "failed_transcription",
     };
     const hint = if (kind == .ocr and std.mem.eql(u8, error_name, "ReadOutputTruncated"))
-        "; OCR reached max_tokens before completing the page; increase artifact execution.max_output_tokens_per_item within reader, model and deployment limits, or inspect the output for repetition if already at the limit"
+        "; OCR stopped before completing the page; inspect the output for repetition or raise artifact execution.max_output_tokens_per_item within reader, model and deployment limits"
     else if (kind == .ocr and std.mem.eql(u8, error_name, "ReadExecutionTimeout"))
         "; reader execution exceeded its deadline, check page complexity and the generation budget"
     else if (kind == .ocr and std.mem.eql(u8, error_name, "ReadModelLoadTimeout"))

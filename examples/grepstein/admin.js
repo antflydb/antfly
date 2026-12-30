@@ -32,6 +32,7 @@
   const reviewGenerations = generations.filter(name => globalThis.grepsteinReviewGenerations?.includes(name));
   const pipeline = label("Generation", generations);
   const id = label("Document ID");
+  let linkedPage;
   const selection = globalThis.grepsteinExactKey ? label("Retry", ["incomplete","needs_review"]) : null;
   const sections = node(root, "div");
   const result = node(root, "section");
@@ -88,9 +89,14 @@
           node(result,"small",data.cursor?"Run again for the next batch.":"End of inventory. Run again to restart.");
         }
         if (action==="review-page") {
+          const source = linkedPage && cmd.pipeline === linkedPage.pipeline && cmd.id === linkedPage.id &&
+            cmd.page === linkedPage.page ? linkedPage : null;
+          if (source && (source.version !== data.version || data.id !== cmd.id || String(data.page) !== cmd.page)) {
+            throw Error("The source changed. Generate a fresh review queue.");
+          }
           const original = "/original?"+new URLSearchParams({id:data.id,collection:data.collection});
           node(result,"p",data.id + " · " + cmd.pipeline + " · page " + data.page);
-          pageReview(result,{pipeline:cmd.pipeline,open:true,page:data.page,status:"needs_review",reasons:[],reviewsEnabled:true},
+          pageReview(result,{pipeline:cmd.pipeline,expectedGeneration:source?.generation,open:true,page:data.page,status:"needs_review",reasons:[],reviewsEnabled:true},
             original,0,"Load the full transcript and check the original.",data.version);
         } else if (action==="discover") {
           const pages = Object.entries(data.counts).reduce((n,[key,count])=>["missing","publication_failed","partial_inventory"].includes(key)?n:n+count,0);
@@ -225,4 +231,25 @@
   button(audit,"Model usage","usage");
   button(audit,"Daily throughput and cost","cost");
   button(audit,"Review events","audit");
+
+  // Only locate a page. Never dispatch an action from a URL. Opening
+  // requires a click, and all data still comes from authenticated reads.
+  const hash = globalThis.location?.hash || "";
+  if (hash.startsWith("#review?")) {
+    const params = new URLSearchParams(hash.slice(8));
+    const keys = ["pipeline","id","page","version","generation"];
+    const invalid = () => { result.textContent = "Invalid or unavailable review link. Generate a fresh review queue."; };
+    if (hash.length > 4096 || [...params].length !== keys.length || keys.some(k => params.getAll(k).length !== 1)) return invalid();
+    const data = Object.fromEntries(params);
+    if (!reviewGenerations.includes(data.pipeline) || !data.id.trim() || data.id === "." || data.id === ".." ||
+        data.id.length > 1024 || /[/\\\x00-\x1f\uFFFD]/.test(data.id) ||
+        !/^[1-9][0-9]*$/.test(data.page) || !Number.isSafeInteger(Number(data.page)) ||
+        !/^[0-9a-f]{64}:[1-9][0-9]{0,19}$/.test(data.version) || !/^[1-9][0-9]{0,19}$/.test(data.generation)) return invalid();
+    linkedPage = data;
+    pipeline.value = data.pipeline;
+    id.value = data.id;
+    page.value = data.page;
+    updateReviewAvailability();
+    result.textContent = "Queue entry for " + data.pipeline + " · generation " + data.generation + ". Choose Open review page to inspect the source.";
+  }
 })();

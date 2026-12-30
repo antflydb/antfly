@@ -97,12 +97,28 @@ func TestReviewDraftGridAndCrops(t *testing.T) {
 	g.Recovery.Route, g.Recovery.Calls, g.Recovery.Outcome = "regions", 2, "review"
 	g.Recovery.ModelHash = fmt.Sprintf("%x", sha256.Sum256([]byte("alt")))
 	g.Grounding = `{"version":1,"width":500,"height":900,"recovery_reader":"alt","draft":"unsafe","v1_match":"exact","draftable":true,"whole_page":true,"candidates":[{"box":[0,0,500,500],"text":"EFTA00000027","detail":{"width":800,"height":800,"dpi":200,"rotation_ccw":90}}]}`
-	if got := g.reviewSuggestions(id, 1); got == nil || got.Draftable || got.WholePage || got.Match != "" || got.Draft != "" {
+	if got := g.reviewCandidates(); got == nil || got.Draftable || got.WholePage || got.Match != "" || got.Draft != "" {
 		t.Fatal("trusted embedded draft or lost crop")
 	}
+	g.Recovery.Calls = 3
+	if got := g.reviewCandidates(); got == nil || got.WholePage || got.Draftable {
+		t.Fatal("lost label detail or promoted it")
+	}
 	g.Recovery.Calls = 1
+	g.Warning = "; region_recovery=RecoveryWindowElapsed; region_calls=1"
+	if got := g.reviewCandidates(); got == nil || got.WholePage || got.Draftable || len(got.Items) != 1 {
+		t.Fatal("lost the only admitted observation")
+	}
+	for _, calls := range []int{0, 4} {
+		g.Recovery.Calls = calls
+		if g.reviewCandidates() != nil {
+			t.Fatal("unexpected region count")
+		}
+	}
+	g.Recovery.Calls = 1
+	g.Grounding = strings.Replace(g.Grounding, "detail", "no_detail", 1)
 	if g.reviewCandidates() != nil {
-		t.Fatal("unexpected region count")
+		t.Fatal("band lacks rendering details")
 	}
 }
 
@@ -110,5 +126,26 @@ func TestProofHint(t *testing.T) {
 	if proofHint("caption", "label", "unverified_text_layer") != "compare_rendered_text" || proofHint("□ + +", "□ +", "") != "compare_rating_marks" ||
 		proofHint("![Image Description: room]", "EFTA00000027", "") != "check_figure_provenance" || proofHint("EFTA00000027", "B", "") != "check_sparse_marks" {
 		t.Fatal("incorrect hint")
+	}
+}
+
+func TestReviewDraftRequiresIndependentReading(t *testing.T) {
+	const id = "doj-01:EFTA00000027.pdf:p0000001"
+	const original = "Invoice 754 EFTA00000027"
+	c := &reviewCandidates{WholePage: true, Items: []reviewCandidate{{Text: original}}}
+	ref := &literalBaseline{pages: []string{original}}
+	c.compareOriginal(id, 1, ref)
+	if !c.Draftable || c.Match != "exact" {
+		t.Fatal("missing matching transcript")
+	}
+	for _, test := range []struct {
+		text string
+		ref  *literalBaseline
+	}{{original + " (estimate)", ref}, {"Invoice 755 EFTA00000027", ref}, {original, nil}} {
+		c.Items[0].Text = test.text
+		c.compareOriginal(id, 1, test.ref)
+		if c.Draftable || c.Match != "" || c.Draft != "" || c.Items[0].Text != test.text {
+			t.Fatal("uncorroborated transcript became a draft or disappeared")
+		}
 	}
 }

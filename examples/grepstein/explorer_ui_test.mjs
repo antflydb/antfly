@@ -219,15 +219,15 @@ test("review controls bind a decision to its source and never send a reviewer id
     assert.ok(url.includes("page=6"));
     assert.equal(options.headers["X-Grepstein-Reviewer"], "secret");
     if (url.includes("&pipeline=v3_preserved") && (failed === "completed" || failed === "description")) return reply({version:"fixture:1",row_version:"49",
-      text:"Footer",comparison:{v1:"Prior",v2:"Prior",review_evidence:{draftable:failed === "completed",draft:failed === "completed" ? "Sign on wall\nFooter" : undefined,whole_page:true,width:120,height:30,
+      text:"Footer",comparison:{v1:"Prior",v2:"Prior",review_evidence:{draftable:true,v1_match:failed === "completed" ? "grid_and_heading" : "exact",draft:failed === "completed" ? "Sign on wall\nFooter" : undefined,whole_page:true,width:120,height:30,
         candidates:[{box:[0,0,120,30],text:"Unprojected"}]}},
       verification:{generation:"7",reason:"footer_only",change:"literal_regression"},decision:{event:""}});
     if (url.includes("&pipeline=v3_preserved") && failed === "inherited") return reply({version:"fixture:1",row_version:"49",
       text:"Readable", comparison:{inherited_failed_pages:[7], v1:"Prior",v2:"Prior"},
       verification:{generation:"7",change:"both_literal_regression"},decision:{event:""}});
     if (url.includes("&pipeline=v3_preserved") && failed === "target") return reply({version:"fixture:1",row_version:"49",
-      repair_required:{generation:"7",failed_pages:[6],text:"Footer",review_evidence:{draftable:true,whole_page:true,width:120,height:30,candidates:[{box:[0,0,120,30],text:"Recovered row\nFooter"}]},binding:{generation:"7",original_page:6,reason:"failed_ocr"}},
-      comparison:{v1:"Footer",v2:"Earlier"},decision:{event:""}});
+      repair_required:{generation:"7",failed_pages:[6],text:"Footer",review_evidence:{draftable:true,v1_match:"exact",whole_page:true,width:120,height:30,candidates:[{box:[0,0,120,30],text:"Recovered row\nFooter"}]},binding:{generation:"7",original_page:6,reason:"failed_ocr"}},
+      comparison:{v1:"Recovered row\nFooter",v2:"Earlier"},decision:{event:""}});
     if (url.includes("&pipeline=v3_preserved") && failed) return reply({version:"fixture:1",
       repair_required:{generation:"7",failed_pages:[7, 10],text:"Sibling reading",review_evidence:{width:120,height:48,candidates:[{text:"<script>unverified",box:[0,0,120,30],detail:{width:300,height:120,dpi:240,rotation_ccw:90}}]}},
       comparison:{v1:"Original",v2:"Earlier reading"}});
@@ -878,4 +878,48 @@ test("v1 offers comparison and explains how to review without changing the selec
   assert.equal(open.disabled,false);
   await open.onclick();
   assert.deepEqual(["pipeline","id","page"].map(k=>calls[2].get(k)),["v3_preserved",id,"5"]);
+});
+
+test("private queue links select one bound page and cannot dispatch or follow stale generations", async () => {
+  const version = "f".repeat(64)+":1", generation = "9223372036854775809";
+  const hash = "#review?"+new URLSearchParams({pipeline:"v3_preserved",version,generation,id:"sample:A & B.pdf",page:27});
+  function setup(fragment, currentVersion = version) {
+    const root = new Element(), calls = [];
+    let opened;
+    const context = vm.createContext({
+      admin:true, location:{hash:fragment}, URLSearchParams,
+      document:{querySelector:()=>root, createElement:tag=>new Element(tag)},
+      grepsteinGenerations:["v1","v3_preserved"], grepsteinReviewGenerations:["v3_preserved"],
+      fetch:async (url, options) => {
+        assert.equal(options.method,"GET");
+        calls.push(url);
+        if (url.startsWith("/api/operations?")) return reply({version:currentVersion,id:"sample:A & B.pdf",page:27,collection:"pdf"});
+        return reply({version,repair_required:{generation:"1"}});
+      },
+      pageReview: (parent, info, url) => {
+        opened = info;
+        context.reviewControls(parent,url,info.page,version,info.pipeline,info.expectedGeneration);
+      }
+    });
+    for (const file of ["review.js","admin.js"]) vm.runInContext(readFileSync(new URL(file,import.meta.url),"utf8"),context);
+    return {root, calls, opened:()=>opened};
+  }
+  for (const fragment of [hash+"&action=promote",hash+"&id=another",hash.replace("v3_preserved","v1"),hash.replace("page=27","page=0")]) {
+    const f=setup(fragment);
+    assert.equal(named(f.root,"Document ID ").children[0].value,"");
+    assert.equal(f.calls.length,0);
+  }
+  const stale=setup(hash,version+"2");
+  await named(stale.root,"Open review page").onclick();
+  assert.equal(stale.opened(),undefined);
+  assert.match(text(stale.root),/source changed/);
+  const f=setup(hash);
+  assert.equal(f.calls.length,0);
+  await named(f.root,"Open review page").onclick();
+  assert.equal(f.opened().expectedGeneration,generation);
+  assert.equal(named(f.root,"Load review"),undefined);
+  await named(f.root,"Review full v3_preserved transcript").onclick();
+  assert.match(text(f.root),/generation changed/);
+  assert.equal(named(f.root,"Publish corrected transcript"),undefined);
+  assert.equal(f.calls.length,2);
 });

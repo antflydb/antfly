@@ -4918,6 +4918,7 @@ pub const Node = struct {
     };
 
     pub const DirectGeneratePreflight = struct {
+        grounded_read: bool = false,
         text_bytes: usize = 0,
         encoded_media_bytes: usize = 0,
         decoded_media_bytes: usize = 0,
@@ -7082,6 +7083,7 @@ pub const Node = struct {
             !prompt_cache_requested and
             !generateMessagesHaveMedia(messages);
         var generation_config = generation.GenerationConfig{
+            .grounded_read = preflight.grounded_read,
             .max_tokens = max_tokens,
             .grammar = preflight.grammar,
             .enable_thinking = preflight.enable_thinking,
@@ -10981,7 +10983,7 @@ pub const Node = struct {
             .continue_fn = Continue.check,
         };
         try control.update(.executing, 0, 1);
-        var result = try pipeline.generate(&messages, .{ .max_tokens = max_tokens, .prefill_chunk_size = chunk });
+        var result = try pipeline.generate(&messages, .{ .max_tokens = max_tokens, .prefill_chunk_size = chunk, .grounded_read = std.mem.eql(u8, prompt, "grounding") });
         defer result.deinit();
         try control.check();
         const truncated = std.mem.eql(u8, result.finish_reason, "length");
@@ -11269,7 +11271,7 @@ pub const Node = struct {
             try self.checkPage();
             try self.payload.control.update(.executing, 0, 1);
             const messages = [_]generation.Message{.{ .role = "user", .content = self.payload.prompt, .image_bytes = &self.image, .content_parts = &self.parts }};
-            var result = try self.pipeline.generate(&messages, .{ .max_tokens = self.payload.max_tokens, .prefill_chunk_size = self.lease.prefill_chunk_size });
+            var result = try self.pipeline.generate(&messages, .{ .max_tokens = self.payload.max_tokens, .prefill_chunk_size = self.lease.prefill_chunk_size, .grounded_read = std.mem.eql(u8, self.payload.prompt, "grounding") });
             defer result.deinit();
             if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) {
                 std.debug.print("LIGHTONOCR3 tokens prompt={d} completion={d}\n", .{ result.prompt_tokens, result.tokens_used });
@@ -11733,7 +11735,10 @@ pub const Node = struct {
             }};
             var preflight = try directGeneratePreflightForMessages(&messages);
             preflight.cache_dtype = control.reader_cache_dtype;
-            if (manifest.isLightOnOcr3()) preflight.device_start = .refill;
+            if (manifest.isLightOnOcr3()) {
+                preflight.device_start = .refill;
+                preflight.grounded_read = std.mem.eql(u8, prompt, "grounding");
+            }
             const generation_units = estimateGenerateAdmissionUnitsFromShape(
                 preflight.text_bytes,
                 preflight.media_count,
@@ -26449,7 +26454,7 @@ pub const Node = struct {
                     .@"error" = "OUTPUT_TRUNCATED",
                     .finish_reason = "length",
                     .max_tokens = max_tokens.?,
-                    .message = try std.fmt.allocPrint(ctx.allocator, "{s} reached max_tokens={d} before completing OCR; increase max_tokens within model and deployment limits, or inspect output for repetition if already at the limit", .{
+                    .message = try std.fmt.allocPrint(ctx.allocator, "{s} stopped before completing OCR (max_tokens={d}). Check for repeated output or raise the token budget within deployment limits.", .{
                         if (admission_manifest.isLightOnOcr3()) @as([]const u8, "LightOnOCR-3") else "The image reader", max_tokens.?,
                     }),
                 }),

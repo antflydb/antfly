@@ -65,7 +65,7 @@ function reviewLocation(evidence, item) {
   return location + render + angle + barcode;
 }
 
-function reviewControls(side, original, page, version, pipeline) {
+function reviewControls(side, original, page, version, pipeline, expectedGeneration) {
   const endpoint = original.replace(/^\/original\?/, "/api/reviews?") + "&page=" + page;
   const token = document.createElement("input"), message = document.createElement("p");
   token.type = "password";
@@ -104,7 +104,7 @@ function reviewControls(side, original, page, version, pipeline) {
       repair: response.headers?.get("X-Antfly-Commit-Status") === "committed_repair_required" };
   }
   if (!admin) side.append(token);
-  button(side, "Load review", async () => {
+  if (!expectedGeneration) button(side, "Load review", async () => {
     const {data} = await request("");
     if (data.version !== version) throw new Error("Source changed. Search again.");
     editor.replaceChildren();
@@ -156,6 +156,8 @@ function reviewControls(side, original, page, version, pipeline) {
       if (id !== loadID) return;
       if (data.version !== version) throw new Error("Source changed. Search again.");
       const failure = data.repair_required;
+      if (expectedGeneration && (failure?.generation || data.verification?.generation) !== expectedGeneration)
+        throw Error("The candidate generation changed. Generate a fresh review queue.");
       const evidenceMatch = (failure?.review_evidence || data.comparison?.review_evidence)?.v1_match;
       const matchNote = {
         exact: "The alternate reading matches v1 exactly. Check it against the original before publishing.",
@@ -360,8 +362,15 @@ function reviewControls(side, original, page, version, pipeline) {
           // Crops remain visible as evidence above. This is a local edit.
           const frame = failure ? failure.review_evidence : data.comparison.review_evidence;
           const item = frame?.candidates?.length === 1 ? frame.candidates[0] : null;
-          const draftText = frame?.draft || item?.text;
-          if (frame?.draftable === true && frame.whole_page === true && !item?.detail && item?.box?.length === 4 && item.box[0] === 0 && item.box[1] === 0 &&
+          const corroborated = frame?.v1_match === "exact" && item?.text === data.comparison.v1;
+          const projected = frame?.v1_match === "grid_and_heading" && !!frame.draft;
+          const draftText = projected ? frame.draft : item?.text;
+          if (frame?.whole_page && !corroborated && !projected) {
+            const hint = document.createElement("p");
+            hint.textContent = "Comparison only. The alternate reading lacks a verified match to v1. Check the original before editing.";
+            verification.append(hint);
+          }
+          if ((corroborated || projected) && frame?.draftable === true && frame.whole_page === true && !item?.detail && item?.box?.length === 4 && item.box[0] === 0 && item.box[1] === 0 &&
               frame.width > 0 && frame.height > 0 && item.box[2] === frame.width && item.box[3] === frame.height &&
               draftText !== data.text) {
             button(verification, "Use full-page suggestion as draft", () => {
