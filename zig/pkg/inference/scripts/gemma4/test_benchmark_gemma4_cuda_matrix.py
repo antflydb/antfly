@@ -29,7 +29,6 @@ from benchmark_gemma4_cuda_matrix import (
     collect_entries,
     evaluate,
     main,
-    parse_args,
     run_pair_case,
 )
 
@@ -42,7 +41,6 @@ class MatrixGateTest(unittest.TestCase):
             "min_comparable_ratio": 0.95,
             "max_cv": 0.02,
             "require_graph_replay": True,
-            "require_generated_attention": True,
             "warmups": 2,
             "repeats": 5,
             "prompt": "Write one sentence about ants.",
@@ -63,7 +61,6 @@ class MatrixGateTest(unittest.TestCase):
             "llama_comparable_tok_s": tok_s / ratio,
             "comparable_ratio": ratio,
             "graph_replay_ok": True,
-            "generated_attention_ok": True,
         }
 
     def test_accepts_complete_promotion_evidence(self):
@@ -79,18 +76,8 @@ class MatrixGateTest(unittest.TestCase):
 
     def test_rejects_missing_route_coverage(self):
         entry = self.entry(256)
-        entry["generated_attention_ok"] = False
+        entry["graph_replay_ok"] = False
         self.assertFalse(evaluate([entry], self.args())["passed"])
-
-    def test_generated_attention_is_an_explicit_candidate_gate(self):
-        with mock.patch.object(sys, "argv", ["benchmark_gemma4_cuda_matrix.py"]):
-            self.assertFalse(parse_args().require_generated_attention)
-        with mock.patch.object(
-            sys,
-            "argv",
-            ["benchmark_gemma4_cuda_matrix.py", "--require-generated-attention"],
-        ):
-            self.assertTrue(parse_args().require_generated_attention)
 
     def test_collects_every_length_when_pair_writes_failed_summary(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -103,7 +90,6 @@ class MatrixGateTest(unittest.TestCase):
                 repeats=1,
                 prompt="test",
                 require_graph_replay=True,
-                require_generated_attention=False,
                 min_antfly_tok_s=0.0,
                 min_comparable_ratio=0.0,
                 max_cv=1.0,
@@ -111,7 +97,8 @@ class MatrixGateTest(unittest.TestCase):
 
             def failed_pair(command, *, check, env):
                 self.assertFalse(check)
-                self.assertEqual("0", env["ANTFLY_GENERATED_ATTENTION_DECODE"])
+                self.assertNotIn("ANTFLY_GENERATED_ATTENTION_DECODE", env)
+                self.assertNotIn("REQUIRE_GENERATED_ATTENTION", env)
                 output_tokens = int(env["LLAMA_TOKENS"])
                 run_dir = pathlib.Path(env["OUT_DIR"])
                 run_dir.mkdir(parents=True)
@@ -122,7 +109,6 @@ class MatrixGateTest(unittest.TestCase):
                     "llama_comparable_tok_s": {"median": 125.0},
                     "antfly_tok_s_cv": 0.01,
                     "ok_graph_replay": False,
-                    "ok_generated_attention": True,
                 }
                 (run_dir / "paired_summary.json").write_text(json.dumps(summary))
                 return subprocess.CompletedProcess(command, 1)
@@ -138,48 +124,6 @@ class MatrixGateTest(unittest.TestCase):
             result = evaluate(entries, args)
             self.assertFalse(result["checks"]["pair_benchmarks"])
             self.assertFalse(result["passed"])
-
-    def test_collect_entries_pins_attention_candidate_to_requirement(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            args = argparse.Namespace(
-                pair_script=pathlib.Path("/fake/pair-script"),
-                output_dir=pathlib.Path(temp_dir),
-                lengths=[64],
-                target_length=64,
-                warmups=0,
-                repeats=1,
-                prompt="test",
-                require_graph_replay=False,
-                require_generated_attention=True,
-                min_antfly_tok_s=0.0,
-                min_comparable_ratio=0.0,
-                max_cv=1.0,
-            )
-
-            def successful_pair(command, *, check, env):
-                self.assertFalse(check)
-                self.assertEqual("1", env["REQUIRE_GENERATED_ATTENTION"])
-                self.assertEqual("1", env["ANTFLY_GENERATED_ATTENTION_DECODE"])
-                run_dir = pathlib.Path(env["OUT_DIR"])
-                run_dir.mkdir(parents=True)
-                summary = {
-                    "ok": True,
-                    "comparison": {"antfly_tokens": 63},
-                    "antfly_decode_tok_s": {"median": 125.0},
-                    "llama_comparable_tok_s": {"median": 125.0},
-                    "antfly_tok_s_cv": 0.01,
-                    "ok_graph_replay": True,
-                    "ok_generated_attention": True,
-                }
-                (run_dir / "paired_summary.json").write_text(json.dumps(summary))
-                return subprocess.CompletedProcess(command, 0)
-
-            with mock.patch(
-                "benchmark_gemma4_cuda_matrix.subprocess.run",
-                side_effect=successful_pair,
-            ):
-                entries = collect_entries(args)
-            self.assertTrue(entries[0]["pair_ok"])
 
     def test_nonzero_pair_without_fresh_readable_summary_fails_clearly(self):
         with tempfile.TemporaryDirectory() as temp_dir:

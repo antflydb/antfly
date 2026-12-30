@@ -249,10 +249,12 @@ class Gemma4QatCudaTuningTest(unittest.TestCase):
                 self.assertEqual(2, completed.returncode)
                 self.assertIn("mutually exclusive", completed.stderr)
 
-    def test_generated_attention_defaults_disabled_and_honors_explicit_opt_in(self):
+    def test_generated_attention_score_prework_defaults_automatic_and_honors_explicit_opt_in(
+        self,
+    ):
         environment = configured_environment()
-        self.assertEqual(
-            "0", environment["ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE"]
+        self.assertNotIn(
+            "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE", environment
         )
         self.assertNotIn(
             "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK", environment
@@ -260,17 +262,6 @@ class Gemma4QatCudaTuningTest(unittest.TestCase):
         self.assertEqual(
             "0", environment["ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION"]
         )
-
-        for name in (
-            "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE",
-            "ANTFLY_GENERATED_ATTENTION_DECODE",
-            "antfly_generated_attention_decode",
-        ):
-            with self.subTest(name=name):
-                environment = configured_environment(**{name: "1"})
-                self.assertEqual(
-                    "1", environment["ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE"]
-                )
 
         for name in (
             "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK",

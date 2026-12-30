@@ -120,14 +120,12 @@ def pair() -> dict:
             "antfly_cache_dtype": "f32",
             "llama_cache_type_k": "f32",
             "llama_cache_type_v": "f32",
-            "antfly_generated_attention_decode": "0",
             "antfly_q4_0_q8_1_lm_head_argmax": "1",
         },
         "rows": [
             {
                 "antfly_q8_1_prefill_linear": 1,
                 "antfly_q8_1_prefill_pair": 1,
-                "antfly_generated_attention": 0,
             }
         ],
     }
@@ -144,7 +142,7 @@ def generation_run() -> dict:
                 "graph_capture_persistent_replays": GEMMA12B_TOKENS - 1,
                 "graph_capture_discards": 0,
                 "graph_capture_capacity_skips": 0,
-                "launch_attention_gqa_decode_generated": 0,
+                "launch_attention_gqa_decode_score_prework": 0,
             },
         },
     }
@@ -368,9 +366,7 @@ class L4ReleaseGateTest(unittest.TestCase):
 
     def test_profile_locks_candidate_gates_and_returns_a_copy(self) -> None:
         profile = frozen_profile()
-        self.assertEqual(
-            "0", profile["ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE"]
-        )
+        self.assertNotIn("ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE", profile)
         # The score-prework default is the automatic selector, expressed by the
         # variable being absent; the release environment scrub keeps it unset.
         self.assertNotIn("ANTFLY_GENERATED_ATTENTION_SCORE_PREWORK", profile)
@@ -521,10 +517,12 @@ class L4ReleaseGateTest(unittest.TestCase):
     ) -> None:
         run = generation_run()
         self.assertEqual([], generation_replay_errors(run, GEMMA12B_TOKENS, "12B"))
-        run["timing_data"]["cuda"]["launch_attention_gqa_decode_generated"] = 1
+        run["timing_data"]["cuda"]["launch_attention_gqa_decode_score_prework"] = 1
         errors = generation_replay_errors(run, GEMMA12B_TOKENS, "12B")
         self.assertTrue(
-            any("launch_attention_gqa_decode_generated" in error for error in errors)
+            any(
+                "launch_attention_gqa_decode_score_prework" in error for error in errors
+            )
         )
 
     def test_12b_evidence_detects_nondeterministic_token_ids(self) -> None:
@@ -550,11 +548,11 @@ class L4ReleaseGateTest(unittest.TestCase):
         )
 
     def test_disabled_candidate_counter_errors_are_specific(self) -> None:
-        timing = {"cuda": {"launch_attention_gqa_decode_generated": 2}}
+        timing = {"cuda": {"launch_attention_gqa_decode_score_prework": 2}}
         errors = disabled_candidate_errors(timing, "run")
         self.assertEqual(
             [
-                "run unexpectedly used disabled candidate counter launch_attention_gqa_decode_generated"
+                "run unexpectedly used disabled candidate counter launch_attention_gqa_decode_score_prework"
             ],
             errors,
         )
@@ -867,7 +865,7 @@ class L4ReleaseGateTest(unittest.TestCase):
             str(E2B_LLAMA_TOKENS), command[command.index("--target-length") + 1]
         )
         self.assertEqual("0.7", command[command.index("--min-comparable-ratio") + 1])
-        self.assertIn("--no-require-generated-attention", command)
+        self.assertNotIn("--no-require-generated-attention", command)
         self.assertIn("--collect-only", command)
         self.assertEqual(str(MAX_TOK_S_CV), command[command.index("--max-cv") + 1])
 
