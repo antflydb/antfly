@@ -5856,6 +5856,9 @@ pub fn ensureDurableDecoderActivation(service: anytype, context: api_operation.R
 
 const CoordinatedDecoderAdmission = struct {
     readiness: ?TableTopologyProtocolReadiness = null,
+    // Keep the actual local vote through append. The roster fingerprint
+    // alone cannot distinguish a voter from a learner with the same ID.
+    local_statement_vote: ?metadata_api.TableTopologyProtocolStatus = null,
     source_mutation: bool,
 };
 
@@ -5936,6 +5939,80 @@ const DecoderProbe = enum {
         return self == .topology or self == .recovery;
     }
 };
+
+fn localTopologyDecoderStatus(group: u64, node: u64, incarnation: metadata_mod.MetadataClusterIncarnation) metadata_api.TableTopologyProtocolStatus {
+    return .{
+        .statement_decoder = true,
+        .metadata_group_id = group,
+        .table_topology_protocol_version = metadata_topology_protocol.current_version,
+        .metadata_incarnation = incarnation,
+        .metadata_raft_local_node_id = node,
+    };
+}
+
+fn hasRemoteMetadataPeer(local_node_id: u64, peers: []const ReallocationProtocolPeer) bool {
+    for (peers) |peer| if (peer.node_id != local_node_id) return true;
+    return false;
+}
+
+fn requireSoleLocalStatementVote(
+    vote: metadata_api.TableTopologyProtocolStatus,
+    group: u64,
+    local_node_id: u64,
+    conf: raft_engine.core.ConfState,
+    ready: TableTopologyProtocolReadiness,
+) !void {
+    const statement: DecoderProbe = .statement;
+    const incarnation = ready.metadata_incarnation orelse return error.TableTopologyProtocolUpgradeRequired;
+    if (group == 0 or local_node_id == 0 or !metadata_mod.incarnation.isValid(incarnation) or
+        conf.voters.len != 1 or conf.voters[0] != local_node_id or conf.voters_outgoing.len != 0 or
+        conf.learners.len != 0 or conf.learners_next.len != 0 or conf.auto_leave or
+        ready.protected_member_count != 1 or ready.required_version < statement.minimumVersion() or
+        !std.meta.eql(ready.protected_membership_fingerprint, metadata_reallocation_request.membershipFingerprint(conf.voters)) or
+        !statement.accepts(vote) or !tableTopologyProtocolCompatible(vote, group, local_node_id, incarnation, ready.required_version))
+        return error.TableTopologyProtocolUpgradeRequired;
+}
+
+test "metadata table topology protocol requires a sole local voter for an in-process statement vote" {
+    const blocked = error.TableTopologyProtocolUpgradeRequired;
+    const incarnation = "0123456789abcdef0123456789abcdef".*;
+    const vote = localTopologyDecoderStatus(17, 7, incarnation);
+    const ready = try tableTopologyProtocolReadiness(3, metadata_topology_protocol.statement_version, incarnation, &.{7});
+    var one = [_]u64{7};
+    var other = [_]u64{8};
+    var two = [_]u64{ 7, 8 };
+    const sole: raft_engine.core.ConfState = .{ .voters = &one };
+    try requireSoleLocalStatementVote(vote, 17, 7, sole, ready);
+    try std.testing.expect(!hasRemoteMetadataPeer(7, &.{.{ .node_id = 7 }}));
+    try std.testing.expect(hasRemoteMetadataPeer(7, &.{ .{ .node_id = 7 }, .{ .node_id = 8 } }));
+    for ([_]raft_engine.core.ConfState{
+        .{},
+        .{ .voters = &other },
+        .{ .voters = &two },
+        .{ .learners = &one },
+        .{ .voters = &one, .learners = &other },
+        .{ .voters = &one, .learners_next = &other },
+        .{ .voters = &one, .voters_outgoing = &one },
+        .{ .voters = &one, .auto_leave = true },
+    }) |roster| try std.testing.expectError(blocked, requireSoleLocalStatementVote(vote, 17, 7, roster, ready));
+
+    try std.testing.expectError(blocked, requireSoleLocalStatementVote(vote, 18, 7, sole, ready));
+    try std.testing.expectError(blocked, requireSoleLocalStatementVote(localTopologyDecoderStatus(17, 8, incarnation), 17, 7, sole, ready));
+    var missing = vote;
+    missing.statement_decoder = false;
+    try std.testing.expectError(blocked, requireSoleLocalStatementVote(missing, 17, 7, sole, ready));
+    var changed = ready;
+    changed.metadata_incarnation = null;
+    try std.testing.expectError(blocked, requireSoleLocalStatementVote(vote, 17, 7, sole, changed));
+    changed.metadata_incarnation = "11111111111111111111111111111111".*;
+    try std.testing.expectError(blocked, requireSoleLocalStatementVote(vote, 17, 7, sole, changed));
+    changed = ready;
+    changed.protected_membership_fingerprint = metadata_reallocation_request.membershipFingerprint(&other);
+    try std.testing.expectError(blocked, requireSoleLocalStatementVote(vote, 17, 7, sole, changed));
+    changed = ready;
+    changed.required_version = metadata_topology_protocol.native_fk_lifetime_version;
+    try std.testing.expectError(blocked, requireSoleLocalStatementVote(vote, 17, 7, sole, changed));
+}
 
 test "metadata table topology protocol requires timeline decoding before fresh CREATE" {
     const a = std.testing.allocator;
@@ -6099,7 +6176,13 @@ fn prepareCoordinatedDecoderAdmissionWithContext(service: anytype, commands: []c
     // A live statement vote already proves the numeric floor, current
     // term and the full protected roster. Only a previously admitted
     // recovery can reuse the named vote for that exact roster.
+    var local_vote: ?metadata_api.TableTopologyProtocolStatus = null;
     const readiness = if (probe != .topology) blk: {
+        if (comptime @TypeOf(service.*) == MetadataService) {
+            const local = try service.observeLocalDecoders(request, required_version, probe);
+            local_vote = local.statement_vote orelse return error.TableTopologyProtocolUpgradeRequired;
+            break :blk local.readiness;
+        }
         if (comptime @TypeOf(service.*) != MetadataHttpService) return error.TableTopologyProtocolUpgradeRequired;
         break :blk try service.probeTopologyDecoders(request, required_version, false, false, probe);
     } else if (comptime @TypeOf(service.*) == MetadataHttpService)
@@ -6110,7 +6193,7 @@ fn prepareCoordinatedDecoderAdmissionWithContext(service: anytype, commands: []c
         const intent = try @import("relation_reconciliation_command.zig").Command.decode(command.apply_relation_reconciliation);
         try validateRelationCapabilityProof(intent, readiness);
     };
-    return .{ .readiness = readiness, .source_mutation = has_source };
+    return .{ .readiness = readiness, .local_statement_vote = local_vote, .source_mutation = has_source };
 }
 
 fn validateRelationCapabilityProof(intent: @import("relation_reconciliation_command.zig").Command, readiness: TableTopologyProtocolReadiness) !void {
@@ -6159,6 +6242,11 @@ fn validateCoordinatedDecoderAdmissionLocked(service: anytype, expected: Coordin
     const incarnation = try store.getMetadataIncarnation(service.metadata_group_id);
     const current = try tableTopologyProtocolReadiness(status.hard.current_term, proof.required_version, incarnation, ids);
     if (!tableTopologyReadinessEqual(proof, current)) return error.NotLeader;
+    if (expected.local_statement_vote) |vote| {
+        if (comptime @TypeOf(service.*) != MetadataService) return error.TableTopologyProtocolUpgradeRequired;
+        if (service.has_remote_metadata_peer) return error.TableTopologyProtocolUpgradeRequired;
+        try requireSoleLocalStatementVote(vote, service.metadata_group_id, host.cfg.local_node_id, status.conf_state, current);
+    }
 }
 
 fn runtimeStatusProtocolSafeCommand(
@@ -8322,6 +8410,7 @@ pub fn applySchemaProgressBatch(backend: anytype, context: api_operation.Request
 }
 
 pub const MetadataService = struct {
+    has_remote_metadata_peer: bool = false,
     query_population_jobs: ?@import("query_population_job.zig").Port = null,
     online_merge_runtime: ?@import("online_merge_driver.zig").Runtime = null,
     alloc: std.mem.Allocator,
@@ -8419,6 +8508,7 @@ pub const MetadataService = struct {
         };
         host_deps.read_state_observer = read_tracker.observer();
         var service = MetadataService{
+            .has_remote_metadata_peer = hasRemoteMetadataPeer(host_cfg.host.local_node_id, cfg.reallocation_protocol_peers),
             .alloc = alloc,
             .metadata_group_id = metadata_group_id,
             .replica_root_dir = host_cfg.host.replica_root_dir,
@@ -8793,15 +8883,22 @@ pub const MetadataService = struct {
         if (!self.raft.host.host.isLocalLeader(self.metadata_group_id)) return error.NotLeader;
     }
 
-    /// In-process metadata peers are instantiated from this binary and do not
-    /// cross an independently deployable HTTP boundary. Local leadership is
-    /// therefore the complete decoder-capability barrier for this service
-    /// variant; the HTTP service probes every separately deployed member.
+    /// In-process numeric readiness is local. A named statement vote can
+    /// only cover a single local voter. Remote members require the HTTP probe.
     pub fn ensureTableTopologyProtocolReadyWithContext(
         self: *MetadataService,
         request: api_operation.RequestContext,
         minimum_version: u16,
     ) !TableTopologyProtocolReadiness {
+        return (try self.observeLocalDecoders(request, minimum_version, .topology)).readiness;
+    }
+
+    fn observeLocalDecoders(
+        self: *MetadataService,
+        request: api_operation.RequestContext,
+        minimum_version: u16,
+        probe: DecoderProbe,
+    ) !struct { readiness: TableTopologyProtocolReadiness, statement_vote: ?metadata_api.TableTopologyProtocolStatus = null } {
         try request.ensureActive();
         const required_version = @max(minimum_version, try schemaReaderDecoderFloor(self), try relationSourceDecoderFloor(self));
         const incarnation = try self.metadataIncarnation();
@@ -8819,12 +8916,17 @@ pub const MetadataService = struct {
             &.{},
         );
         defer self.alloc.free(required_node_ids);
-        return try tableTopologyProtocolReadiness(
+        const ready = try tableTopologyProtocolReadiness(
             raft_status.hard.current_term,
             required_version,
             incarnation,
             required_node_ids,
         );
+        if (probe == .topology) return .{ .readiness = ready };
+        if (self.has_remote_metadata_peer) return error.TableTopologyProtocolUpgradeRequired;
+        const vote = localTopologyDecoderStatus(self.metadata_group_id, local_node_id, incarnation orelse return error.TableTopologyProtocolUpgradeRequired);
+        try requireSoleLocalStatementVote(vote, self.metadata_group_id, local_node_id, raft_status.conf_state, ready);
+        return .{ .readiness = ready, .statement_vote = vote };
     }
 
     pub fn validateTableTopologyProtocolReadinessWithContext(
@@ -15107,13 +15209,7 @@ pub const MetadataHttpService = struct {
             });
             slot.node_id = node_id;
             if (node_id == local_node_id) {
-                slot.status = .{
-                    .statement_decoder = true,
-                    .metadata_group_id = self.metadata_group_id,
-                    .table_topology_protocol_version = metadata_topology_protocol.current_version,
-                    .metadata_incarnation = incarnation,
-                    .metadata_raft_local_node_id = local_node_id,
-                };
+                slot.status = localTopologyDecoderStatus(self.metadata_group_id, local_node_id, incarnation);
                 continue;
             }
             const peer = findReallocationProtocolPeer(self.reallocation_protocol_peers, node_id) orelse {
