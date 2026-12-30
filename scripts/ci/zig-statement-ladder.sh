@@ -47,6 +47,7 @@ if [[ "$stage" == release ]]; then
     targets+=(grepaf sparse-incarnation-test lite-query-reader-test lake-integration-test antfly-statement-timeline-test raft-mounted-batch-writer-test cypher-owner-readiness-test antfly-api-native-query-repository-test storage-vopr-runtime-test quepaxa-shard-http-test quepaxa-metadata-http-test quepaxa-successor-reconciliation-test source-vector-contract-test lite-reclamation-test antfly-cold-split-test history-resolution-routed-test history-resolution-owner-test opaque-read-session-test antfly-pooled-read-test
         antfly-system-catalog-projection-test antfly-standalone-privacy-binding-test cypher-cohort-domain-test
         antfly-api-graph-snapshot-test lib-api-graph-wire-test antfly-api-graph-scope-test
+        docstore-row-heap-test antfly-common-secrets-test vector-migration-test antfly-graph-metric-contract-test
         graph-runtime-test antfly-common-test antfly-system-catalog-standalone-test
         antfly-storage-owner-source-test
         antfly-api-transactions-test antfly-metadata-sql-prepared-test antfly-metadata-graph-logical-test
@@ -67,7 +68,21 @@ if [[ "$stage" == release ]]; then
         "-Dstorage-owner-source-test-filter=source owner graph replay"
         "-Dstorage-owner-source-test-filter=committed owner apply"
         "-Dstorage-owner-source-test-filter=provisioned batch lookup scan and query share one opaque live storage owner")
+    targets+=(antfly-api-sql-preparation-authority-test)
     release_checks+=(
+        "db ordered timeline SQL range activation is a durable control without row time"
+        "statement recovery never rebinds a rejected installation batch to another voter"
+        "SQL owner minter selection binds activation and capture to each relation in an authenticated transaction"
+        "graph read ownership fences detached encrypted roots through final storage close"
+        "graph read ownership drains before the manager and its resource budget disappear"
+        "core close retires cached text readers before draining a recovery-fenced store"
+        "docstore close drains the final statement fork and row heap probe before releasing storage"
+        "secret record keyring erases parsed chunks after successful and interrupted decoding"
+        "source vector migration checks a resumed private stage against the acknowledged length"
+        "distributed graph metric post processing applies max results after filter and order decoder ownership failures"
+        "distributed txn acknowledgement windows enforce direct proof authority through reply decoding"
+        "distributed reachable pins owner pages across cycles, exclusions and incoming edges"
+        "metadata route authority client bounds and strictly decodes statement grants and split deliveries"
         "statement hybrid scale authenticates 4096 placements across a cold checkpoint"
         "db portable restore binds direct edges before field contributor snapshots"
         "restore owner verified decoder protects portable staging across reopen"
@@ -374,7 +389,7 @@ require_test_passed() {
     local log=$1 required=$2
     # The test runner prints warnings between the header and the result.
     if ! awk -v required="$required" '
-        /^[0-9]+\/[0-9]+ / { selected = index($0, required "...") > 0 }
+        /^[0-9]+\/[0-9]+ / { selected = index($0, ".test." required "...") > 0 || index($0, " test." required "...") > 0 }
         selected && ($0 == "OK" || /\.\.\.OK$/) { passed = 1 }
         selected && /^(FAIL|SKIP)/ { selected = 0 }
         END { exit !passed }
@@ -656,7 +671,7 @@ for required in \
     "data runtime background worker capacity attributes completed and interrupted owner visits" \
     "data runtime background worker capacity never defers duplicate retirement without durable recovery" \
     "data runtime background worker capacity is reserved and closes with its owner" \
-    "rejects an advanced physical interval before apply" \
+    "data raft immutable image prefix rejects an advanced physical interval before apply" \
     "catalog backed router routes metadata-owned writes to placement leader api url" \
     "time series pinned pending delta reuses document descriptors over a full window of replacements" \
     "time series pinned pending delta accepts legacy rows and rejects corrupt skipped artifacts" \
@@ -678,7 +693,6 @@ for required in \
     "retained read client search cohort charges retirement followers without consuming resolution" \
     "retained read client search cohort resumes a single participant after either lost ACK" \
     "retained read client search cohort recovers a partial roster without satisfying a full index wait" \
-    "retained read client search cohort native ACK and resolve intersect both admission budgets before dispatch" \
     "participant resolution separates admission from ambiguous delivery across the owner deadline" \
     "participant resolution separates admission from ambiguous delivery" \
     "api http client transports txn resolve cancellation and visibility reason" \
@@ -765,13 +779,13 @@ for required in \
     "retained read client search cohort cold sort only defers ordinary published warmup" \
     "retained read client search cohort preserves participant catalog revision and guarded observations" \
     "retained read client search cohort confirms a newer pinned activation against the same authority" \
-    "retained read client search cohort rediscovers missing leaders only before capture" \
+    "retained read client search cohort rediscovers missing leaders only through rejected fence capture" \
     "retained read client search cohort native ACK and resolve intersect both admission budgets before dispatch" \
     "retained read client search cohort participant binds the post-quorum prefix" \
     "retained read client search cohort bounds cold admission without retrying ambiguous writes" \
     "retained read client admission retries require an exact unpublished owner rejection" \
     "retained read client preserves canonical admission, normalization and graph failures without replay" \
-    "frozen proof never waits for apply owner" \
+    "data raft read safety barrier frozen proof never waits for apply owner" \
     "statement protocol preflight parks and times out on the request clock" \
     "statement protocol preflight distinguishes busy frozen captures from bounded maintenance" \
     "statement protocol preflight reuses only the exact ordered floor on the same owner" \
@@ -779,13 +793,13 @@ for required in \
     "statement protocol preflight rejects a borrowed participant route split during vote collection" \
     "statement protocol preflight shares one authoritative route per roster" \
     "statement protocol preflight releases staged work when proposal admission stalls" \
-    "recovery rejects busy driver before catalog discovery" \
-    "ordered worker drains overlapping readers without blocking driver" \
+    "data raft read safety barrier recovery rejects busy driver before catalog discovery" \
+    "apply rw lock VOPR ordered worker drains overlapping readers without blocking driver" \
     "lsm writers finish bulk mode once when deferred work fails after publication" \
     "lsm publication keeps candidate charged through pinned snapshot retirement" \
     "retained read client search cohort revalidates caller authority before cross-runtime row and graph delivery" \
-    "keeps derived release at the coordinator through graph rebinding" \
-    "ordered late publication contention preserves the staged batch before WAL" \
+    "retained read client search cohort keeps derived release at the coordinator through graph rebinding" \
+    "lsm backend ordered late publication contention preserves the staged batch before WAL" \
     "docstore statement timeline current primary verifies receipt once and rejects a stale cut" \
     "docstore statement timeline skips retired votes and rejects a missing head" \
     "docstore statement timeline recovery distinguishes context inbox records from orphaned intents" \
@@ -795,13 +809,13 @@ for required in \
     "published Raft prefix survives driver contention but not leader or mount loss" \
     "data raft read safety barrier releases canceled decision readback" \
     "data raft read safety barrier excludes persisted but uninstalled snapshots" \
-    "recovers a completed cursor without another callback" \
-    "recovers through a delayed completed prefix" \
-    "restarts every completion phase from durable state" \
-    "isolates transient owner admission from healthy windows" \
+    "data raft read safety barrier recovers a completed cursor without another callback" \
+    "retained read client search cohort recovers through a delayed completed prefix" \
+    "retained read client search cohort restarts every completion phase from durable state" \
+    "retained read client search cohort isolates transient owner admission from healthy windows" \
     "managed raft progress driver publishes source failure" \
     "managed raft progress driver coalesces request wakes without accelerating ticks" \
-    "aligns sparse logical windows in bounded waves" \
+    "retained read client search cohort aligns sparse logical windows in bounded waves" \
     "retained read client search cohort counts work against retry cadence" \
     "retained read client search cohort isolates installing bounds and rediscovers displaced owners" \
     "retained read client search cohort bounds graph and ranked cleanup to one owner allowance" \
@@ -868,8 +882,8 @@ for required in \
     "aggregation completeness over pinned ranked rows binds one authoritative policy per descriptor batch" \
     "aggregation completeness over pinned ranked rows reclaims temporal wire scratch before delivery" \
     "aggregation completeness preserves global ranked scores and metrics after writes to two fenced owners" \
-    "joins physical windows before interval validation" \
-    "cold coordinator rejects a partial batch and recovers one instant" \
+    "retained read client search cohort joins physical windows before interval validation" \
+    "docstore statement timeline cold coordinator rejects a partial batch and recovers one instant" \
     "returned statements require a local matching identity, unused key and exact owner permit" \
     "storage.hot_standby client marker binds both outbox identities and rejects damaged links" \
     "protected owner-local statement pins across storage.hot_standby replay and promotion" \
