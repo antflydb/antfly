@@ -646,7 +646,7 @@ test "internal capabilities advertise only the serving history apply profile" {
     try std.testing.expect(protocol.maximumForHistoryApply(false) < protocol.batch_history_control_protocol_version);
     const expected = if (@import("storage_source_options").control_only) protocol.batch_protocol_version else protocol.batch_prepared_enrichments_protocol_version;
     try std.testing.expectEqual(expected, parsed.value.data_raft_batch_protocol_version);
-    try std.testing.expectEqual(protocol.statement_version, parsed.value.statement_v1);
+    try std.testing.expectEqual(protocol.statement_decoder_version, parsed.value.statement_v1);
     try std.testing.expectEqual(if (@import("storage_source_options").control_only) protocol.artifact_reader_protocol else @as(u16, 0), parsed.value.artifact_effect_protocol);
     try std.testing.expectEqual(metadata_api.catalog_route_fence_protocol_current, parsed.value.catalog_route_fence_protocol_version);
 }
@@ -6603,7 +6603,7 @@ pub const AntflyApiHandler = struct {
 
     fn internalCapabilities(_: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         return ctx.json(.{
-            .statement_v1 = @import("../common/data_raft_protocol.zig").statement_version,
+            .statement_v1 = @import("../common/data_raft_protocol.zig").statement_decoder_version,
             .data_raft_batch_protocol_version = @import("../common/data_raft_protocol.zig").maximumForHistoryApply(@import("storage_source_options").control_only),
             .artifact_effect_protocol = if (@import("storage_source_options").control_only) @import("../common/data_raft_protocol.zig").artifact_reader_protocol else @as(u16, 0),
             .catalog_route_fence_protocol_version = metadata_api.catalog_route_fence_protocol_current,

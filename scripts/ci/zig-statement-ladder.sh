@@ -43,6 +43,7 @@ fi
 # Keep the broad storage suite out of the short feedback stages.
 release_checks=()
 if [[ "$stage" == release ]]; then
+    targets+=(antfly-statement-proof-scale-test)
     targets+=(grepaf sparse-incarnation-test lite-query-reader-test lake-integration-test antfly-statement-timeline-test raft-mounted-batch-writer-test cypher-owner-readiness-test antfly-api-native-query-repository-test storage-vopr-runtime-test quepaxa-shard-http-test quepaxa-metadata-http-test quepaxa-successor-reconciliation-test source-vector-contract-test lite-reclamation-test antfly-cold-split-test history-resolution-routed-test history-resolution-owner-test opaque-read-session-test antfly-pooled-read-test
         antfly-system-catalog-projection-test antfly-standalone-privacy-binding-test cypher-cohort-domain-test
         antfly-api-graph-snapshot-test lib-api-graph-wire-test antfly-api-graph-scope-test
@@ -59,6 +60,7 @@ if [[ "$stage" == release ]]; then
         "-Dstorage-owner-source-test-filter=compiled timeline owner"
         "-Dstorage-owner-source-test-filter=committed owner apply")
     release_checks+=(
+        "statement hybrid scale authenticates 4096 placements across a cold checkpoint"
         "db dense and sparse vector searches apply stored symbolic filters before final paging"
         "db dense stored symbolic filter candidate window covers offset pagination"
         "db dense algebraic doc facts feed native dense and sparse symbolic filters"
@@ -441,6 +443,11 @@ for required in \
     "metadata raft apply store statement frontier cutover requests preserve legacy JSON and require a named decision cut" \
     "metadata raft apply store statement frontier binds both QuePaxa split cutovers to installed successor prefixes" \
     "metadata raft apply store statement frontier recovers only admitted QuePaxa split voters after a placement policy change" \
+    "metadata raft apply store statement frontier requires both enrolled keys and the exact witness" \
+    "metadata raft apply store statement frontier verifies canonical evidence pages before publication" \
+    "metadata raft apply store statement frontier resumes a paged hybrid activation after a cold checkpoint" \
+    "metadata raft apply store statement frontier carries owner evidence through the native projection encoder" \
+    "statement recovery fences every staged hybrid page on term, request and decoder" \
     "metadata raft apply store statement frontier bounds mounted split receipts at 4096 ranges" \
     "metadata raft apply store statement frontier keeps split receipt encodings disjoint" \
     "metadata raft apply store statement frontier distinguishes a voter prefix from a Raft term" \

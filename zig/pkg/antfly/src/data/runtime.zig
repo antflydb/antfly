@@ -27723,7 +27723,8 @@ pub const DataServer = struct {
                 var desc = try owner.loadDescriptorWithContext(a, group, table, statementInstallRequest(budget));
                 defer desc.deinit(a);
                 const runtime_io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
-                const identity = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, runtime_io, self.write_source.replica_root_dir);
+                var identity = try ActivationControl.StatementSigner.load(a, runtime_io, self.write_source.replica_root_dir);
+                defer identity.deinit();
                 var read = @import("quepaxa_table.zig").TableHost.StatementRead{
                     .owner = owner,
                     .table = table,
@@ -27741,19 +27742,19 @@ pub const DataServer = struct {
                         .authorize = authorizeMountedBarrier,
                         .mode = if (barrier) .order else .inspect,
                         .round = digest,
-                        .signer = identity,
+                        .signer = &identity,
                     });
                 } else if (stage == .uninstalled and !drain)
-                    try mounted.inspectInitialOwner(read, digest, identity)
+                    try mounted.inspectInitialOwner(read, digest, &identity)
                 else blk: {
                     const prepared = try self.loadDrainPreparation(a, table, table_id, digest, budget);
                     if (prepared.table != table_id) return error.InvalidTimelineOwner;
                     switch (stage) {
-                        .uninstalled => break :blk try mounted.prepareDrain(read, prepared, digest, identity),
-                        .drained => break :blk try mounted.proveDrainedOwner(read, prepared, digest, identity),
+                        .uninstalled => break :blk try mounted.prepareDrain(read, prepared, digest, &identity),
+                        .drained => break :blk try mounted.proveDrainedOwner(read, prepared, digest, &identity),
                         .installed => {
                             read.fence = try self.projectStatementGroupFence(a, table, group, budget, try prepared.timeline());
-                            break :blk try mounted.proveInstalledOwner(read, prepared, digest, identity);
+                            break :blk try mounted.proveInstalledOwner(read, prepared, digest, &identity);
                         },
                     }
                 };
@@ -27831,11 +27832,12 @@ pub const DataServer = struct {
             _ = try verifier.predecessor();
         }
         const io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
-        const signer = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        var signer = try ActivationControl.StatementSigner.load(a, io, self.write_source.replica_root_dir);
+        defer signer.deinit();
         if (!std.meta.eql(placement, try self.statementPlacement(group, before, budget) orelse return error.InvalidTimelineOwner))
             return error.InvalidTimelineOwner;
         if (budget.nowNs() >= until_ns) return error.Timeout;
-        return ActivationControl.OwnerProof.signPhase(challenge, table_id, group, placement, binding.root, before.term, signer, ready);
+        return ActivationControl.OwnerProof.signPhase(challenge, table_id, group, placement, binding.root, before.term, &signer, ready);
     }
 
     fn receiveStatementSuccessor(ptr: *anyopaque, _: std.mem.Allocator, group: u64, table: []const u8, table_id: u64, digest: [32]u8, caller: StatementBudget) anyerror!ActivationControl.Split.Installed {
@@ -27976,12 +27978,12 @@ pub const DataServer = struct {
         var verifier = owner.statementVerifier(group, table, desc, caller);
         const io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
         stage = "signer";
-        var signer = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
-        defer std.crypto.secureZero(u8, &signer.seed);
+        var signer = try ActivationControl.StatementSigner.load(a, io, self.write_source.replica_root_dir);
+        defer signer.deinit();
         if (child) verifier.split_io = if (self.write_source.backend_runtime) |runtime| runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable else std.Options.debug_io;
         if (mount) |host| {
             stage = "mounted copy";
-            return host.inspectSplitCopy(a, group, row, nonce, verifier, signer, request);
+            return host.inspectSplitCopy(a, group, row, nonce, verifier, &signer, request);
         }
         var cut = raft_cut orelse return error.InvalidTimelineOwner;
         const protocol = @import("../common/data_raft_protocol.zig");
@@ -28025,7 +28027,7 @@ pub const DataServer = struct {
         if (!std.meta.eql(cut.placement, try self.statementPlacement(group, cut.before, caller) orelse return error.InvalidTimelineOwner))
             return error.InvalidTimelineOwner;
         try request.ensureActive();
-        return Proof.sign(if (child) .destination else .source, sequence, challenge, table_id, group, cut.placement, primary, cut.before.term, signer);
+        return Proof.sign(if (child) .destination else .source, sequence, challenge, table_id, group, cut.placement, primary, cut.before.term, &signer);
     }
 
     const LocalInstallation = struct {
@@ -28149,7 +28151,8 @@ pub const DataServer = struct {
                 var descriptor = try source.loadDescriptorWithContext(alloc, group, table, statementInstallRequest(budget));
                 defer descriptor.deinit(alloc);
                 const runtime_io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
-                const identity = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, runtime_io, self.write_source.replica_root_dir);
+                var identity = try ActivationControl.StatementSigner.load(alloc, runtime_io, self.write_source.replica_root_dir);
+                defer identity.deinit();
                 phase = .apply;
                 var read = @import("quepaxa_table.zig").TableHost.StatementRead{
                     .owner = source,
@@ -28164,13 +28167,13 @@ pub const DataServer = struct {
                 // at this voter. A retry resumes from the prefix or receipt.
                 if (try mounted.baselinePhase(group) == .uninstalled) {
                     read.fence = try statementGroupFenceFromSnapshot(&snapshot, table, group, budget, null);
-                    const proof = try mounted.prepareDrain(read, intent, digest, identity);
+                    const proof = try mounted.prepareDrain(read, intent, digest, &identity);
                     if (!proof.drained or proof.replacement or !std.meta.eql(proof.placement, range.placement) or
                         proof.primary_root != range.primary_root) return error.InvalidTimelineOwner;
                     read.fence = prepared;
                 }
                 try checkStatementInstall(budget);
-                const receipt = try mounted.deliverBaseline(read, intent, digest, identity);
+                const receipt = try mounted.deliverBaseline(read, intent, digest, &identity);
                 switch (shards.route(group)) {
                     .mounted => |current| if (current != mounted) return error.ReadUnavailable,
                     else => return error.ReadUnavailable,
@@ -28211,8 +28214,9 @@ pub const DataServer = struct {
         const verifier = owner.statementVerifier(group, table, desc, budget);
         if ((try verifier.statementBinding()).root != range.primary_root) return error.InvalidTimelineOwner;
         const io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
-        const signer = try @import("antfly_local_sources").storage_db_root_signing_identity.load(alloc, io, self.write_source.replica_root_dir);
-        if (signer.root_incarnation != placement.root) return error.InvalidTimelineOwner;
+        var signer = try ActivationControl.StatementSigner.load(alloc, io, self.write_source.replica_root_dir);
+        defer signer.deinit();
+        if (signer.root.root_incarnation != placement.root) return error.InvalidTimelineOwner;
 
         // A lost reply is recovered from the compacted applied route and
         // the mounted native receipt. Never infer absence from an RPC error.
@@ -28242,7 +28246,7 @@ pub const DataServer = struct {
         defer record.deinit();
         if (!std.meta.eql(try record.value.target().admissionDigest(alloc), try target.admissionDigest(alloc)))
             return error.InvalidTimelineOwner;
-        const ack = try ActivationControl.Ack.recover(alloc, intent, digest, &record.value, placement, verifier, signer);
+        const ack = try ActivationControl.Ack.recover(alloc, intent, digest, &record.value, placement, verifier, &signer);
         try checkStatementInstall(budget);
         if (!std.meta.eql(placement, try self.statementPlacement(group, before, budget) orelse return error.InvalidTimelineOwner))
             return error.InvalidTimelineOwner;
@@ -28370,7 +28374,8 @@ pub const DataServer = struct {
         const binding = try verifier.statementBinding();
         if (!binding.namespace.eql(.{ .table_id = table_id, .shard_id = fence.route.identity_namespace.shard_id, .range_id = fence.route.identity_namespace.range_id })) return error.InvalidTimelineOwner;
         const io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
-        const signer = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
+        var signer = try ActivationControl.StatementSigner.load(a, io, self.write_source.replica_root_dir);
+        defer signer.deinit();
         const installation = SplitInstallation{
             .authority = authority,
             .delivery = delivery,
@@ -28393,7 +28398,7 @@ pub const DataServer = struct {
                 .participant = null,
                 .deadline_ns = (try request.platformDeadline()).deadline_ns.?,
                 .cancellation = request.cancellation,
-            }, installation, selected, verifier, signer);
+            }, installation, selected, verifier, &signer);
             try installation.refresh(a, table, group);
             return self.deliverSuccessorReceipt(&plan, received);
         }
@@ -28410,7 +28415,7 @@ pub const DataServer = struct {
             .bounds = @import("antfly_local_sources").storage_statement_read_fence.RankedRead.rangeDigest(projected.start_key, projected.end_key orelse ""),
         };
         _ = try plan.next.validateMountedRange(mounted);
-        if (signer.root_incarnation != placement.root) return error.InvalidTimelineOwner;
+        if (signer.root.root_incarnation != placement.root) return error.InvalidTimelineOwner;
         phase = .predecessor;
         const previous = try storePriorTarget(a, store, group, &plan);
         if (!previous.installed) {
@@ -28434,7 +28439,7 @@ pub const DataServer = struct {
         defer record.deinit();
         if (!std.meta.eql(try record.value.target().admissionDigest(a), try target.admissionDigest(a))) return error.InvalidTimelineOwner;
         phase = .receipt;
-        const ack = try parents.recover(a, &plan, mounted, &record.value, verifier, signer, null);
+        const ack = try parents.recover(a, &plan, mounted, &record.value, verifier, &signer, null);
         phase = .revalidate;
         if (!std.meta.eql(placement, try self.statementPlacement(group, before, budget) orelse return error.InvalidTimelineOwner)) return error.InvalidTimelineOwner;
         try request.ensureActive();
@@ -28774,9 +28779,9 @@ pub const DataServer = struct {
 
         if (try self.quepaxaSplitSource(group)) |host| {
             const io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
-            var signer = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
-            defer std.crypto.secureZero(u8, &signer.seed);
-            return host.orderSplitParent(a, group, self, input, signer, request);
+            var signer = try ActivationControl.StatementSigner.load(a, io, self.write_source.replica_root_dir);
+            defer signer.deinit();
+            return host.orderSplitParent(a, group, self, input, &signer, request);
         }
 
         // Prefix first. A stale metadata check cannot consume a slot
@@ -28822,8 +28827,8 @@ pub const DataServer = struct {
         const binding = try verifier.statementBinding();
         if (!binding.namespace.eql(.{ .table_id = prior.table, .shard_id = route.shard, .range_id = route.range })) return error.InvalidTimelineOwner;
         const io = (try self.ensureBackendRuntime()).apiIo() orelse return error.BackendRuntimeUnavailable;
-        var signer = try @import("antfly_local_sources").storage_db_root_signing_identity.load(a, io, self.write_source.replica_root_dir);
-        defer std.crypto.secureZero(u8, &signer.seed);
+        var signer = try ActivationControl.StatementSigner.load(a, io, self.write_source.replica_root_dir);
+        defer signer.deinit();
         const Retirement = ActivationControl.Split.Retirement;
         var mounted = route;
         mounted.placement = placement;
@@ -28841,7 +28846,7 @@ pub const DataServer = struct {
                 !std.meta.eql(placement, try self.statementPlacement(group, before, budget) orelse return error.InvalidTimelineOwner))
                 return error.InvalidTimelineOwner;
             try request.ensureActive();
-            return .{ .moved = try ActivationControl.OwnerProof.sign(request_id, table_id, group, placement, binding.root, before.term, signer) };
+            return .{ .moved = try ActivationControl.OwnerProof.sign(request_id, table_id, group, placement, binding.root, before.term, &signer) };
         }
         const lineage = (try prior.timeline()).lineage;
         const observed = try store.observeMergeMembership(a, group);
@@ -28867,7 +28872,7 @@ pub const DataServer = struct {
                 !std.meta.eql(placement, try self.raftMountPlacement(group, before, budget, use) orelse return error.InvalidTimelineOwner))
                 return error.InvalidTimelinePosition;
             try request.ensureActive();
-            return .{ .frozen = try ActivationControl.Split.Frozen.sign(&plan.?, ordinal, placement, native, head, sequence, signer) };
+            return .{ .frozen = try ActivationControl.Split.Frozen.sign(&plan.?, ordinal, placement, native, head, sequence, &signer) };
         }
         const sealing = !retire;
         // An early abort has no authority to release any seal.
@@ -28887,7 +28892,7 @@ pub const DataServer = struct {
                 if (!std.meta.eql(placement, try self.statementPlacement(group, before, budget) orelse return error.InvalidTimelineOwner))
                     return error.InvalidTimelineOwner;
                 try request.ensureActive();
-                return .{ .advanced = try ActivationControl.Split.CopyProof.sign(.advanced, copy.delta_sequence, request_id, table_id, group, placement, binding.root, before.term, signer) };
+                return .{ .advanced = try ActivationControl.Split.CopyProof.sign(.advanced, copy.delta_sequence, request_id, table_id, group, placement, binding.root, before.term, &signer) };
             }
         }
         const step = if (plan) |*change| transfer.prepare(a, store, .{ .term = before.term, .index = before.applied_index + 1, .publication = .progressive }, self, input, grant, verifier, target, point, change, route, request) catch |err| {
@@ -28895,7 +28900,7 @@ pub const DataServer = struct {
             if (!std.meta.eql(placement, try self.statementPlacement(group, before, budget) orelse return error.InvalidTimelineOwner))
                 return error.InvalidTimelineOwner;
             try request.ensureActive();
-            return .{ .ineligible = try ActivationControl.Split.CopyProof.sign(.ineligible, 0, request_id, table_id, group, placement, binding.root, before.term, signer) };
+            return .{ .ineligible = try ActivationControl.Split.CopyProof.sign(.ineligible, 0, request_id, table_id, group, placement, binding.root, before.term, &signer) };
         } else transfer.Step{};
         if (step.stage) |bytes| {
             const still = try input.load(self, a, group, request);
@@ -28944,7 +28949,7 @@ pub const DataServer = struct {
             const still = (try input.load(self, a, group, request)).descriptor;
             if (!std.mem.eql(u8, try still.encode(a), try authorization.encode(a))) return error.InvalidTableTransitionFence;
             try request.ensureActive();
-            return .{ .frozen = try ActivationControl.Split.Frozen.sign(&plan.?, ordinal, placement, native, raw, step.sequence, signer) };
+            return .{ .frozen = try ActivationControl.Split.Frozen.sign(&plan.?, ordinal, placement, native, raw, step.sequence, &signer) };
         }
         // A later close or write can overtake readback. Resample only
         // the two heads under the original deadline. Never propose twice.
@@ -28970,7 +28975,7 @@ pub const DataServer = struct {
             const mounts = try a.dupe(ActivationControl.Range, prior.ranges);
             mounts[ordinal] = mounted;
             current_prior.ranges = mounts;
-            const ack = try Retirement.sign(challenge, current_prior, ordinal, placement, before.applied_index, native, after.statement_head.?, signer);
+            const ack = try Retirement.sign(challenge, current_prior, ordinal, placement, before.applied_index, native, after.statement_head.?, &signer);
             return .{ .retired = .{ .ack = ack, .placement = placement, .primary_root = binding.root } };
         }
     }
@@ -37770,7 +37775,7 @@ pub const DataServer = struct {
             if (version != 0 and protocol.supportsRaftPortableSnapshotFloor(required_version) and !protocol.supportsRaftPortableSnapshotFloor(version))
                 return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .failure = .unsupported };
             if (mounted and version != 0 and (version != plan.statement_carrier or
-                !protocol.isMountedStatementFloor(capabilities.statement_v1)))
+                !protocol.supportsStatementDecoder(capabilities.statement_v1)))
                 return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .failure = .unsupported };
             if (version < minimum_peer_version) return .{ .conf_state_fingerprint = plan.conf_state_fingerprint, .failure = if (version == 0) .unavailable else .unsupported };
             common = @min(common, version);
@@ -83460,7 +83465,7 @@ fn consumerTests() type {
             const alloc = std.testing.allocator;
             const cleanup = @import("../common/data_raft_protocol.zig").batch_graph_cleanup_neutral_protocol_version;
             const Fake = struct {
-                const profile = @import("../common/data_raft_protocol.zig").statement_version;
+                const profile = @import("../common/data_raft_protocol.zig").statement_decoder_version;
                 versions: [3]u16 = .{ cleanup, cleanup - 1, cleanup },
                 decoders: [3]u16 = .{ profile, profile, 0 },
                 probes: [3]usize = @splat(0),
@@ -83522,7 +83527,7 @@ fn consumerTests() type {
             fake.decoders[2] = Fake.profile;
             const partial = server.dataRaftBatchProtocolPreflight(alloc, plan, required, deadline, null);
             try std.testing.expect(!partial.admitsStatementInstall(plan.conf_state_fingerprint));
-            const floor = Fake.profile;
+            const floor = @import("../common/data_raft_protocol.zig").statement_version;
             const batch = @import("../common/data_raft_protocol.zig").batch_protocol_version;
             fake.versions = @splat(batch);
             fake.versions[2] -= 1;
@@ -83531,7 +83536,7 @@ fn consumerTests() type {
             fake.versions[2] = batch;
             // Neither an obsolete statement decoder nor an unknown future
             // protocol can authorize this binary's ordered handoff.
-            for ([_]u16{ 6, 7, 20, 21, Fake.profile - 1, Fake.profile + 1 }) |incompatible| {
+            for ([_]u16{ 6, 7, 20, 21, floor - 1, floor, Fake.profile + 1 }) |incompatible| {
                 fake.decoders[2] = incompatible;
                 const mismatch = server.dataRaftBatchProtocolPreflight(alloc, plan, floor, deadline, null);
                 try std.testing.expect(!mismatch.admitsStatementInstall(plan.conf_state_fingerprint));
@@ -83557,6 +83562,13 @@ fn consumerTests() type {
                 var protected = plan;
                 protected.statement_carrier = checkpoint;
                 try std.testing.expectEqual(mounted, server.dataRaftBatchProtocolPreflight(alloc, protected, mounted, deadline, null).activatable_version);
+                try std.testing.expectEqual(0, server.dataRaftBatchProtocolPreflight(alloc, protected, Fake.profile, deadline, null).activatable_version);
+                // A voter can install the protected checkpoint without
+                // understanding the newer statement proof encoding.
+                fake.decoders[2] = mounted;
+                try std.testing.expectEqual(0, server.dataRaftBatchProtocolPreflight(alloc, protected, mounted, deadline, null).activatable_version);
+                try std.testing.expectEqual(checkpoint, server.dataRaftBatchProtocolPreflight(alloc, protected, checkpoint, deadline, null).activatable_version);
+                fake.decoders[2] = Fake.profile;
                 try std.testing.expectEqual(0, server.dataRaftBatchProtocolPreflight(alloc, plan, mounted, deadline, null).activatable_version);
                 for ([_]u16{ protocol.batch_protocol_version, protocol.quepaxa_portable_native_snapshot_protocol_version, mounted }) |other| {
                     fake.versions[2] = other;

@@ -475,12 +475,16 @@ pub const RaftApplyStore = struct {
         return base;
     }
 
+    pub fn statementSignerPin(self: *RaftApplyStore, group: u64, claim: @import("../metadata/storage/statement_activation.zig").SignerClaim, budget: ProjectionBudget) !?@import("../metadata/storage/statement_activation.zig").StatementPin {
+        return self.controlledProjection(?@import("../metadata/storage/statement_activation.zig").StatementPin, self.alloc, group, .{ .statement_signer_pin = claim }, budget);
+    }
+
     pub fn verifyStatementOwner(self: *RaftApplyStore, group: u64, table: u64, shard: u64, challenge: [32]u8, proof: @import("../metadata/storage/statement_activation.zig").OwnerProof, budget: ProjectionBudget) !void {
         const status = try self.controlledProjection(contract.StatementOwnerStatus, self.alloc, group, .{ .statement_owner_proof = .{
             .table = table,
             .shard = shard,
             .challenge = challenge,
-            .proof = proof,
+            .proof = &proof,
         } }, budget);
         switch (status) {
             .verified => {},

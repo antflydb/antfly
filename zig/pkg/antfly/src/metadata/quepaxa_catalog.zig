@@ -341,7 +341,7 @@ test "QuePaxa proof decoder advertisement gates native return preflight on every
         }
     };
     const floor = topology_protocol.native_return_cutover_version;
-    try std.testing.expectEqual(@as(u16, 395), floor);
+    try std.testing.expectEqual(@as(u16, 400), floor);
     try std.testing.expectEqual(floor, try @import("service.zig").transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_native_return_cutover = "" }));
     var f: Fixture = .{
         .log = .{ .config = .{ .group = metadata_group, .incarnation = @splat(7) } },
@@ -2116,10 +2116,11 @@ pub fn Group(comptime Peer: type) type {
             if (command == .initialize_metadata_incarnation) return error.ReservedCatalogActivation;
             const needs_statement_activation = switch (command) {
                 .advance_statement_split, .advance_statement_merge, .decide_statement_split, .publish_statement_split => true,
+                .stage_statement_page => |bytes| (try @import("storage/statement_evidence.zig").Page.read(bytes)).vector.kind != .activation,
                 .apply_sql_prepared_transaction => |bytes| @import("schema_reader_wire.zig").requiresStatementTransaction(bytes),
                 else => false,
             };
-            if (needs_statement_activation or command == .prepare_statement_timeline or command == .activate_statement_timeline or
+            if (needs_statement_activation or command == .stage_statement_page or command == .prepare_statement_timeline or command == .activate_statement_timeline or
                 try command.reservesStatementTimeline(self.peer.alloc))
             {
                 const version = topology_protocol.statement_version;

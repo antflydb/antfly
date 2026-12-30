@@ -209,6 +209,7 @@ const max_body = 16 * 1024 * 1024;
 // The leader must authorize these exact bytes against the frozen cut.
 const Intent = @import("../metadata/storage/statement_activation.zig").Intent;
 const install_format = @import("../common/data_raft_protocol.zig").statement_version;
+const successor_format = @import("../common/data_raft_protocol.zig").statement_decoder_version;
 const Install = struct {
     statement_v1: []const u8,
     table: []const u8,
@@ -281,8 +282,8 @@ const SuccessorWire = struct {
     fence: Fence,
     descriptor: Descriptor,
     decision: []const u8,
-    parent_key: [32]u8,
-    other_parent_key: ?[32]u8 = null,
+    parent_key: Activation.StatementPin,
+    other_parent_key: ?Activation.StatementPin = null,
 };
 
 pub const Replacement = struct {
@@ -293,13 +294,13 @@ pub const Replacement = struct {
 /// Only the data leader may propose these bytes after matching SSD2 and
 /// the enrolled parent key under a linearizable metadata read. Replicas
 /// use the committed copy, including arbitrary binary partition keys.
-pub fn encodeSuccessor(a: std.mem.Allocator, committed: []const u8, parent_key: [32]u8, other_parent_key: ?[32]u8, target: Target, copy_predecessor: u64) ![]u8 {
+pub fn encodeSuccessor(a: std.mem.Allocator, committed: []const u8, parent_key: Activation.StatementPin, other_parent_key: ?Activation.StatementPin, target: Target, copy_predecessor: u64) ![]u8 {
     try target.validate();
     if (committed.len > 4 * 1024 * 1024) return error.InvalidTimelineRecord;
     const encoder = std.base64.standard.Encoder;
     const encoded = try a.alloc(u8, encoder.calcSize(committed.len));
     defer a.free(encoded);
-    const bytes = try std.json.Stringify.valueAlloc(a, SuccessorWire{ .copy_predecessor = copy_predecessor, .statement_v1 = "successor", .decoder = install_format, .table = target.table, .fence = target.fence.*, .descriptor = target.descriptor, .decision = encoder.encode(encoded, committed), .parent_key = parent_key, .other_parent_key = other_parent_key }, .{});
+    const bytes = try std.json.Stringify.valueAlloc(a, SuccessorWire{ .copy_predecessor = copy_predecessor, .statement_v1 = "successor", .decoder = successor_format, .table = target.table, .fence = target.fence.*, .descriptor = target.descriptor, .decision = encoder.encode(encoded, committed), .parent_key = parent_key, .other_parent_key = other_parent_key }, .{});
     errdefer a.free(bytes);
     if (bytes.len > max_body or !changesRoute(bytes)) return error.InvalidTimelineRecord;
     return bytes;
@@ -313,7 +314,7 @@ fn decodeSuccessor(a: std.mem.Allocator, group: u64, position: Position, bytes: 
     var parsed = try std.json.parseFromSlice(SuccessorWire, a, bytes, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
     errdefer parsed.deinit();
     const raw = parsed.value;
-    if (raw.decoder != install_format or raw.fence.route.group_id != group or !std.mem.eql(u8, raw.statement_v1, "successor")) return error.InvalidTimelineRecord;
+    if (raw.decoder != successor_format or raw.fence.route.group_id != group or !std.mem.eql(u8, raw.statement_v1, "successor")) return error.InvalidTimelineRecord;
     const arena = parsed.arena.allocator();
     const decoder = std.base64.standard.Decoder;
     const size = decoder.calcSizeForSlice(raw.decision) catch return error.InvalidTimelineRecord;

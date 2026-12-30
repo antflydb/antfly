@@ -807,8 +807,9 @@ pub const CatalogProjectionRequest = union(enum) {
     statement_base: struct { incarnation: [32]u8, table: u64, ids: []const u64 },
     statement_fresh_page: u64,
     statement_split_page: u64,
-    // Return raw SSD2 bytes, empty if absent. Delivery prefixes the
-    // historical 32-byte public key. Partition keys need not be UTF-8.
+    // The raw decision is empty if absent. Delivery prefixes the
+    // count and both enrolled key pins for each selected parent.
+    // Partition keys need not be UTF-8.
     statement_split_basis: u64,
     statement_split_parents: struct { table: u64, generation: u64, activation: [32]u8, ids: []const u64 },
     statement_split_base: struct { table: u64, ids: []const u64 },
@@ -818,11 +819,18 @@ pub const CatalogProjectionRequest = union(enum) {
     statement_split_matches: StatementSplitStepCheck,
     statement_split_published: struct { table: u64, decision: [32]u8 },
     statement_activation_matches: struct { table: u64, receipt: [124]u8 },
+    statement_signer_pin: @import("statement_activation.zig").SignerClaim,
     statement_owner_proof: struct {
         table: u64,
         shard: u64,
         challenge: [32]u8,
-        proof: @import("statement_activation.zig").OwnerProof,
+        proof: *const @import("statement_activation.zig").OwnerProof,
+
+        // Borrow the large proof so every unrelated projection stays
+        // small. Serialize its value with the canonical statement codec.
+        pub fn nativeJsonStringify(self: @This(), writer: anytype) @TypeOf(writer.*).Error!void {
+            try writer.write(.{ .table = self.table, .shard = self.shard, .challenge = self.challenge, .proof = self.proof.* });
+        }
     },
     statement_preparation: u64,
     policy_create_has_capacity: void,
@@ -833,6 +841,29 @@ pub const CatalogProjectionRequest = union(enum) {
         return @import("../../system_catalog/tagged_request.zig").parse(@This(), allocator, source, options);
     }
 };
+
+test "metadata raft apply store statement frontier carries owner evidence through the native projection encoder" {
+    const a = std.testing.allocator;
+    const activation = @import("statement_activation.zig");
+    const proof: activation.OwnerProof = .{
+        .term = 9,
+        .primary_root = 11,
+        .placement = .{ .node = 1, .store = 3, .replica = 4, .version = 5, .root = 7 },
+        .signature = activation.Seal.fixture(17),
+    };
+    const Input = @FieldType(CatalogProjectionRequest, "statement_owner_proof");
+    const request: Input = .{ .table = 12, .shard = 16, .challenge = @splat(19), .proof = &proof };
+    const direct = try std.json.Stringify.valueAlloc(a, request, .{});
+    defer a.free(direct);
+    var out = std.Io.Writer.Allocating.init(a);
+    defer out.deinit();
+    var stream: std.json.Stringify = .{ .writer = &out.writer, .options = .{} };
+    try @import("antfly_local_sources").storage_db_relational_integrity_json.write(request, &stream);
+    try std.testing.expectEqualSlices(u8, direct, out.written());
+    var decoded = try std.json.parseFromSlice(Input, a, out.written(), .{});
+    defer decoded.deinit();
+    try std.testing.expectEqualDeep(proof, decoded.value.proof.*);
+}
 
 test "system catalog creation sources have a distinct strict command version" {
     const guard: system_catalog.RelationMutationGuard = .{ .target = .{ .name = "source" }, .logical_table = "source", .owner = .{ .table_id = 7, .schema_version = 1, .schema_digest = @splat(1), .kind = .table }, .incarnation = @splat(1) };

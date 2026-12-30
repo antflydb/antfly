@@ -87,6 +87,7 @@
     [null, "NativeStorage"],
     ["open", "NativeStorage"],
     ["loadProtectedGraph", "openFile"],
+    ["pinStatementClassified", "openFile"],
     ["stageProtectedPublication", "beginAtomicWrite"],
     ["writePublication", "beginAtomicWrite"],
     ["writeFileAtomicallyDurable", "createFilePortable", "writer"]

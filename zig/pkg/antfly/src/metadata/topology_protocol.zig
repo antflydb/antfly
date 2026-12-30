@@ -647,16 +647,16 @@ pub const index_command_fence_version: u16 = 393;
 /// A superseding native boot can record lost native work before its old
 /// owner is retired. Every metadata voter must understand the loss record.
 pub const lost_native_settlement_version: u16 = 394;
-/// Earlier pre-release decoders lack the complete two-parent cut or
-/// the prepared registry's indivisible visibility decision.
-pub const statement_version: u16 = 399;
 /// New native returns require every voter to understand the protected cut
 /// and its retained receipt. Historical clear entries keep their decoder.
 pub const native_return_cutover_version: u16 = 400;
 /// Private UNLOGGED foreign keys register the child's initial binding in
 /// the boot lifetime directory before acquiring parent generations.
 pub const native_fk_lifetime_version: u16 = 401;
-pub const current_version: u16 = native_fk_lifetime_version;
+/// Require every new statement voter to understand dual-pin proofs and
+/// their paged witnesses, including the two-parent publication decision.
+pub const statement_version: u16 = 402;
+pub const current_version: u16 = statement_version;
 
 pub fn indexPublicationBeginVersion(scoped: bool) u16 {
     return if (scoped) index_command_fence_version else index_publication_head_version;
@@ -956,6 +956,14 @@ test "metadata raft apply store statement frontier mounted split requires statem
     }, .{});
     defer a.free(old);
     try std.testing.expectError(error.InvalidProofActivation, decodeActivation(a, old));
+    // A named vote from a pre-proof decoder is not reusable, even if
+    // every voter and the numeric floor for another feature match.
+    for ([_]u16{ 399, native_return_cutover_version, native_fk_lifetime_version }) |former| {
+        var legacy = statement;
+        legacy.version = former;
+        try std.testing.expect(!legacy.satisfies(statement));
+        try std.testing.expect(!legacy.validStatementVotes());
+    }
     var obsolete = statement;
     obsolete.version = statement_version - 1;
     try std.testing.expect(!obsolete.satisfies(obsolete));

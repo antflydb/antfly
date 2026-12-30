@@ -767,6 +767,21 @@ signature into the ML-DSA-87 message. The classical signer is available
 only to tests. Receivers check both signatures against the enrolled root
 before admitting a new snapshot or page.
 
+[Statement activation and topology changes](../docs/design/statement-visibility.md#bounded-statement-proofs)
+require Ed25519 and ML-DSA-87 under a single store enrollment. The
+metadata owner verifies the complete ordered cover before committing a
+decision, restoring one from a checkpoint or publishing the successor.
+Above 64 ranges, bounded witness pages keep the final command within its
+4 MiB limit. A committed decision retains its witnesses through failover.
+Keep the historical verification keys until the decision is published
+and every retained snapshot that refers to them has expired. To check
+the wire limits, recovery and worker paths from `zig/`, run
+`zig build antfly-statement-frontier-test antfly-statement-frontier-worker-test -Dstrip=true -Dlocal-inference=false -j1`.
+For the full 4,096-range signing and checkpoint retry test, run
+`zig build antfly-statement-proof-scale-test -Dstrip=true -Dlocal-inference=false -j1`.
+The [statement release qualification](../scripts/ci/zig-statement-ladder.sh)
+also requires that test to pass.
+
 For optional detached signatures, `Family.admit` pairs the verifier and
 signature only when both are present. It rejects a missing signature for an
 enrolled fresh proof and an unexpected signature without a verifier.
@@ -14189,10 +14204,29 @@ and stripped Debug candidate `6abe72794353`. These checks cover released
 plaintext stores and retained seed files. They do not introduce readers
 for intermediate encrypted builds or qualify every signed proof family.
 
+#### Released embedded plaintext upgrades
+
+The `released-embedded-upgrade` focus checks the frozen v0.3.10 directory
+and Lite v7 export with the candidate CLI and native library. Run from
+the repository root, setting `ANTFLY_BIN` and `ANTFLY_LIBRARY` to those
+two build outputs.
+
+```sh
+PYTHONPATH=scripts py/packages/embedded/.venv/bin/python -m recovery.local_transport \
+  --focus released-embedded-upgrade --binary "$ANTFLY_BIN" \
+  --embedded-library "$ANTFLY_LIBRARY"
+```
+
+The runner checks the exact 28-case inventory, including interrupted
+rewrap, staged restart, rotation and post-restart backups. The receipt
+pins the released fixture, CLI, library, Python source and upgrade tests.
+The Python binding comes from the worktree. Qualify published packages
+separately.
+
 #### Local encrypted replica recovery
 
-For the 78-case encrypted replica suite and secondary index recovery, build a stripped
-Debug CLI without local inference. These tests use supplied vectors and
+For the 82 encrypted replica cases and 32 secondary index cases, build a
+stripped Debug CLI without local inference. These tests use supplied vectors and
 HTTP fixtures for embeddings. Keep the default model runtime for tests
 that exercise local models. Run from the repository root with the E2E
 Python environment installed.

@@ -33,8 +33,10 @@ pub const pre_decision_server_response_reserve_ms: u32 = 50;
 /// Relative budget for a linearizable participant-status observation. The
 /// receiving leader applies this same budget to its quorum read barrier.
 pub const status_remaining_ms_header = "X-Antfly-Txn-Status-Remaining-Ms";
-// A split successor carries both the mounted range and its signed prefix.
-pub const max_split_install_reply_bytes: usize = 1536;
+// A single owner response carries the original bounded range and position
+// fields, 9626 base64 bytes of ML-DSA-87 evidence and one compact reference.
+pub const statement_witness_text_bytes: usize = 9626;
+pub const max_split_install_reply_bytes: usize = 1536 + statement_witness_text_bytes + 256;
 // The ordinary owner receipts stay small. Only authenticated bounded
 // donor page reads can carry a full document or document-key cursor.
 pub const max_merge_page_request_bytes: usize = 6 * 1024 * 1024;

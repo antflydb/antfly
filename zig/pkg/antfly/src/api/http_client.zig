@@ -712,7 +712,7 @@ pub const ApiHttpClient = struct {
     };
 
     test "statement decoder capability is independent of numeric batch version" {
-        const current = @import("../common/data_raft_protocol.zig").statement_version;
+        const current = @import("../common/data_raft_protocol.zig").statement_decoder_version;
         for ([_][]const u8{
             "{\"data_raft_batch_protocol_version\":65535}",
             "{\"data_raft_batch_protocol_version\":82,\"statement_v1\":0}",

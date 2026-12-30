@@ -36,10 +36,10 @@ pub const MetadataRaftVoterSetFingerprint = [table_manager.voter_set_fingerprint
 /// replaced metadata group from superseding current control-plane work.
 pub const CatalogMutationStamp = @import("antfly_local_sources").metadata_catalog_mutation_stamp.CatalogMutationStamp;
 
-/// Version 1 covers timeline activation, complete split parents, and both
-/// Raft and mounted split formats. It never enables data-plane activation.
+/// Version 2 includes hybrid statement proofs and staged witnesses on both
+/// metadata backends. It never enables data-plane activation.
 pub const statement_decoder_header = "X-Antfly-Statement-Decoder";
-pub const statement_decoder_version = "1";
+pub const statement_decoder_version = "2";
 
 pub fn observedStatementDecoder(headers: anytype) bool {
     var seen = false;
@@ -52,12 +52,12 @@ pub fn observedStatementDecoder(headers: anytype) bool {
 }
 
 test "metadata table topology protocol requires one exact statement decoder vote" {
-    const H = struct { name: []const u8 = statement_decoder_header, value: []const u8 = "1" };
+    const H = struct { name: []const u8 = statement_decoder_header, value: []const u8 = statement_decoder_version };
     const vote = H{ .name = "x-antfly-statement-decoder" };
     try std.testing.expect(observedStatementDecoder(&[_]H{vote}));
     try std.testing.expect(!observedStatementDecoder(&[_]H{}));
     try std.testing.expect(!observedStatementDecoder(&[_]H{ .{}, vote }));
-    for ([_][]const u8{ "", "0", "01", "2", "1, 1", "1 " }) |invalid| {
+    for ([_][]const u8{ "", "0", "1", "01", "02", "3", "2, 2", "2 " }) |invalid| {
         try std.testing.expect(!observedStatementDecoder(&[_]H{.{ .value = invalid }}));
         try std.testing.expect(!observedStatementDecoder(&[_]H{ vote, .{ .value = invalid } }));
     }

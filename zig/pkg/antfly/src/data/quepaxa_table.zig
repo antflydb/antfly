@@ -370,7 +370,7 @@ const StatementDrain = @import("statement_route.zig").Drain;
 // A pending transition by itself never permits signing either side's cut.
 fn checkSplitCutoverGrant(phase: @FieldType(transition_state.SplitTransitionRecord, "phase"), cut: ?split_cutover.Cut, requested: ?[32]u8, decision: ?[]const u8) !void {
     if (decision) |bytes| {
-        if (phase != .cutover_pending or cut == null or !std.mem.startsWith(u8, bytes, "SSD2") or
+        if (phase != .cutover_pending or cut == null or !Activation.Split.Decision.isSplit(bytes) or
             !std.meta.eql(requested orelse return error.TopologyChanged, Activation.Split.Publication.identity(bytes)))
             return error.TopologyChanged;
         try cut.?.validate();
@@ -561,7 +561,7 @@ pub const TableHost = struct {
         return phase(entry.work.ptr, self.alloc, group);
     }
 
-    pub fn inspectInitialOwner(self: *TableHost, read: StatementRead, challenge: [32]u8, signer: signing.State) !Activation.OwnerProof {
+    pub fn inspectInitialOwner(self: *TableHost, read: StatementRead, challenge: [32]u8, signer: *const Activation.StatementSigner) !Activation.OwnerProof {
         const cut = try self.observeBaselineAt(read, .discover);
         if (cut.authority != .work) return error.InvalidTimelineOwner;
         return Activation.OwnerProof.signPrefix(challenge, read.fence.table_id, read.fence.route.group_id, cut.placement, cut.primary_root, .{
@@ -573,10 +573,10 @@ pub const TableHost = struct {
 
     // Raising the decoder floor can advance the position. The next
     // proposal must use the returned cut and the original preparation.
-    pub fn prepareDrain(self: *TableHost, read: StatementRead, plan: Activation.Intent, accepted: [32]u8, signer: signing.State) !Activation.OwnerProof {
+    pub fn prepareDrain(self: *TableHost, read: StatementRead, plan: Activation.Intent, accepted: [32]u8, signer: *const Activation.StatementSigner) !Activation.OwnerProof {
         const route = try self.preparedBaselineRange(read, plan, accepted);
         const initial = try self.observeBaseline(read);
-        if (initial.authority != .work or signer.root_incarnation != initial.placement.root or
+        if (initial.authority != .work or signer.root.root_incarnation != initial.placement.root or
             !std.meta.eql(route.quepaxa.?, initial.config)) return error.InvalidTimelineOwner;
         if (initial.placement.node != route.placement.node) {
             // A non-selected voter cannot raise the floor or drain. Allow
@@ -615,7 +615,7 @@ pub const TableHost = struct {
     /// Recover the signer of a prepared, drained range after owner loss.
     /// Re-read the quorum and local primary under this mount. Never sign
     /// a supplied cut or use the old owner's physical binding as our own.
-    pub fn proveDrainedOwner(self: *TableHost, read: StatementRead, plan: Activation.Intent, accepted: [32]u8, signer: signing.State) !Activation.OwnerProof {
+    pub fn proveDrainedOwner(self: *TableHost, read: StatementRead, plan: Activation.Intent, accepted: [32]u8, signer: *const Activation.StatementSigner) !Activation.OwnerProof {
         const fence = read.fence;
         const group = fence.route.group_id;
         var mounted_range = try self.preparedBaselineRange(read, plan, accepted);
@@ -865,7 +865,7 @@ pub const TableHost = struct {
         mode: enum { inspect, order } = .order,
         ptr: *anyopaque,
         authorize: *const fn (*anyopaque, std.mem.Allocator, @import("../metadata/http_routes.zig").StatementPreparationRequest, operation.RequestContext) anyerror!@import("../metadata/http_routes.zig").StatementBarrierGrant,
-        signer: signing.State,
+        signer: *const Activation.StatementSigner,
     };
 
     /// The coordinator samples the predecessor before requesting the
@@ -881,7 +881,7 @@ pub const TableHost = struct {
         return order(entry.work.ptr, self.alloc, &read, &before, barrier);
     }
 
-    pub fn proveInstalledOwner(self: *TableHost, read: StatementRead, plan: Activation.Intent, accepted: [32]u8, signer: signing.State) !Activation.OwnerProof {
+    pub fn proveInstalledOwner(self: *TableHost, read: StatementRead, plan: Activation.Intent, accepted: [32]u8, signer: *const Activation.StatementSigner) !Activation.OwnerProof {
         if (read.participant != null) return error.InvalidTimelineOwner;
         const entry = (try self.acquire(read.fence.route.group_id)) orelse return error.ReadUnavailable;
         defer self.release(entry);
@@ -892,10 +892,10 @@ pub const TableHost = struct {
     /// Delivery is authorized by a freshly loaded metadata preparation.
     /// A lost response is recovered on the same mount without another
     /// proposal. Failure to read the projection never implies absence.
-    pub fn deliverBaseline(self: *TableHost, read: StatementRead, plan: Activation.Intent, accepted: [32]u8, signer: signing.State) !Activation.Ack {
+    pub fn deliverBaseline(self: *TableHost, read: StatementRead, plan: Activation.Intent, accepted: [32]u8, signer: *const Activation.StatementSigner) !Activation.Ack {
         const route = try self.preparedBaselineRange(read, plan, accepted);
         if (read.participant != null or !std.meta.eql(read.fence.statement_timeline orelse return error.InvalidTimelineOwner, try plan.timeline()) or
-            signer.root_incarnation != route.placement.root) return error.InvalidTimelineOwner;
+            signer.root.root_incarnation != route.placement.root) return error.InvalidTimelineOwner;
         const entry = (try self.acquire(route.group)) orelse return error.ReadUnavailable;
         defer self.release(entry);
         const recover = entry.work.recover_baseline orelse return error.ReadUnavailable;
@@ -914,7 +914,7 @@ pub const TableHost = struct {
         return recover(entry.work.ptr, self.alloc, &read, plan, accepted, signer);
     }
 
-    pub fn recoverBaseline(self: *TableHost, read: StatementRead, plan: Activation.Intent, accepted: [32]u8, signer: signing.State) !Activation.Ack {
+    pub fn recoverBaseline(self: *TableHost, read: StatementRead, plan: Activation.Intent, accepted: [32]u8, signer: *const Activation.StatementSigner) !Activation.Ack {
         if (read.participant != null) return error.InvalidTimelineOwner;
         const entry = (try self.acquire(read.fence.route.group_id)) orelse return error.ReadUnavailable;
         defer self.release(entry);
@@ -922,7 +922,7 @@ pub const TableHost = struct {
         return recover(entry.work.ptr, self.alloc, &read, plan, accepted, signer);
     }
 
-    pub fn deliverSuccessor(self: *TableHost, a: std.mem.Allocator, read: StatementRead, install: runtime.DataServer.SplitInstallation, selected: Activation.Range, verifier: KernelOwner.StatementVerifier, signer: signing.State) !Activation.Split.Installed {
+    pub fn deliverSuccessor(self: *TableHost, a: std.mem.Allocator, read: StatementRead, install: runtime.DataServer.SplitInstallation, selected: Activation.Range, verifier: KernelOwner.StatementVerifier, signer: *const Activation.StatementSigner) !Activation.Split.Installed {
         if (read.participant != null or selected.group != read.fence.route.group_id or selected.quepaxa == null or
             !std.meta.eql(try self.preparedBaselineRange(read, install.plan.next, try install.plan.next.digest(a)), selected))
             return error.InvalidTimelineOwner;
@@ -932,14 +932,14 @@ pub const TableHost = struct {
         return deliver(entry.work.ptr, a, &read, install, selected, verifier, signer);
     }
 
-    pub fn inspectSplitCopy(self: *TableHost, a: std.mem.Allocator, group: u64, row: transition_state.SplitTransitionRecord, nonce: [32]u8, verifier: KernelOwner.StatementVerifier, signer: signing.State, context: operation.RequestContext) !Activation.Split.CopyProof {
+    pub fn inspectSplitCopy(self: *TableHost, a: std.mem.Allocator, group: u64, row: transition_state.SplitTransitionRecord, nonce: [32]u8, verifier: KernelOwner.StatementVerifier, signer: *const Activation.StatementSigner, context: operation.RequestContext) !Activation.Split.CopyProof {
         const entry = (try self.acquire(group)) orelse return error.ReadUnavailable;
         defer self.release(entry);
         const inspect = entry.work.inspect_copy orelse return error.ReadUnavailable;
         return inspect(entry.work.ptr, a, group, row, nonce, verifier, signer, context);
     }
 
-    pub fn orderSplitParent(self: *TableHost, a: std.mem.Allocator, group: u64, server: *runtime.DataServer, input: runtime.DataServer.ParentRequest, signer: signing.State, context: operation.RequestContext) !ParentReply {
+    pub fn orderSplitParent(self: *TableHost, a: std.mem.Allocator, group: u64, server: *runtime.DataServer, input: runtime.DataServer.ParentRequest, signer: *const Activation.StatementSigner, context: operation.RequestContext) !ParentReply {
         const entry = (try self.acquire(group)) orelse return error.ReadUnavailable;
         defer self.release(entry);
         const order = entry.work.order_parent orelse return error.ReadUnavailable;
@@ -947,13 +947,13 @@ pub const TableHost = struct {
     }
 
     const Work = struct {
-        inspect_copy: ?*const fn (*anyopaque, std.mem.Allocator, u64, transition_state.SplitTransitionRecord, [32]u8, KernelOwner.StatementVerifier, signing.State, operation.RequestContext) anyerror!Activation.Split.CopyProof = null,
-        order_parent: ?*const fn (*anyopaque, std.mem.Allocator, u64, *runtime.DataServer, runtime.DataServer.ParentRequest, signing.State, operation.RequestContext) anyerror!ParentReply = null,
-        deliver_successor: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, runtime.DataServer.SplitInstallation, Activation.Range, KernelOwner.StatementVerifier, signing.State) anyerror!Activation.Split.Installed = null,
+        inspect_copy: ?*const fn (*anyopaque, std.mem.Allocator, u64, transition_state.SplitTransitionRecord, [32]u8, KernelOwner.StatementVerifier, *const Activation.StatementSigner, operation.RequestContext) anyerror!Activation.Split.CopyProof = null,
+        order_parent: ?*const fn (*anyopaque, std.mem.Allocator, u64, *runtime.DataServer, runtime.DataServer.ParentRequest, *const Activation.StatementSigner, operation.RequestContext) anyerror!ParentReply = null,
+        deliver_successor: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, runtime.DataServer.SplitInstallation, Activation.Range, KernelOwner.StatementVerifier, *const Activation.StatementSigner) anyerror!Activation.Split.Installed = null,
         baseline_phase: ?*const fn (*anyopaque, std.mem.Allocator, u64) anyerror!BaselinePhase = null,
         order_barrier: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, *const StatementCut, Barrier) anyerror!Activation.OwnerProof = null,
-        installed_owner: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, Activation.Intent, [32]u8, signing.State) anyerror!Activation.OwnerProof = null,
-        recover_baseline: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, Activation.Intent, [32]u8, signing.State) anyerror!Activation.Ack = null,
+        installed_owner: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, Activation.Intent, [32]u8, *const Activation.StatementSigner) anyerror!Activation.OwnerProof = null,
+        recover_baseline: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, Activation.Intent, [32]u8, *const Activation.StatementSigner) anyerror!Activation.Ack = null,
         install_baseline: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, BaselineCut, Activation.Intent, [32]u8) anyerror!StatementCut = null,
         ensure_baseline_protocol: ?*const fn (*anyopaque, std.mem.Allocator, *const StatementRead, BaselineCut, ?StatementDrain) anyerror!BaselineCut = null,
         observe_baseline: ?*const fn (*anyopaque, *const StatementRead, BaselineRequest) anyerror!BaselineCut = null,
@@ -2072,9 +2072,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 plan.transition != row.transition_id or plan.attempt != row.attempt_epoch or plan.source != row.source_group_id or
                 plan.destination != row.destination_group_id or !std.mem.eql(u8, plan.boundary, row.split_key orelse return error.TopologyChanged) or
                 !std.mem.eql(u8, plan.end, row.source_range_end orelse "")) return error.TopologyChanged;
-            const parent = for (plan.prior.ranges, 0..) |range, i| {
-                if (range.group == plan.source) break i;
-            } else return error.InvalidTimelineOwner;
+            const parents = try Activation.Split.Parents.select(&plan, group, &decision, delivery.parent_key, delivery.other_parent_key);
+            if (parents.proofs.len != 1 or (group != plan.source and group != plan.destination)) return error.InvalidTimelineOwner;
             var mounted = for (plan.next.ranges) |range| {
                 if (range.group == group) break range;
             } else return error.InvalidTimelineOwner;
@@ -2102,7 +2101,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const binding = try verifier.statementBindingWithCancellation(platform.cancellation);
             if (!binding.namespace.eql(.{ .table_id = scope.table_id, .shard_id = mounted.shard, .range_id = mounted.range })) return error.InvalidTimelineOwner;
             mounted.primary_root = binding.root;
-            const change = try Activation.Split.successor(&plan, mounted, decision.proofs[parent], delivery.parent_key, decision.sequence, route.copy_predecessor, route.installed);
+            const change = try parents.derive(&plan, mounted, route.copy_predecessor, route.installed);
             _ = try verifier.verifyOrderedTimelineSuccessor(change.entry, change.bounds, change.parents(), change.receiver);
             const bytes = try @import("statement_route.zig").encodeSuccessor(temp, delivery.decision, delivery.parent_key, delivery.other_parent_key, route.target(), route.copy_predecessor);
             const Capture = struct {
@@ -2269,7 +2268,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             if (!std.meta.eql(current.voter, expected.voter) or !std.meta.eql(current.point, expected.point)) return error.PrefixChanged;
         }
 
-        fn inspectMountedCopy(ptr: *anyopaque, a: std.mem.Allocator, group: u64, row: transition_state.SplitTransitionRecord, nonce: [32]u8, verifier: KernelOwner.StatementVerifier, signer: signing.State, context: operation.RequestContext) !Activation.Split.CopyProof {
+        fn inspectMountedCopy(ptr: *anyopaque, a: std.mem.Allocator, group: u64, row: transition_state.SplitTransitionRecord, nonce: [32]u8, verifier: KernelOwner.StatementVerifier, signer: *const Activation.StatementSigner, context: operation.RequestContext) !Activation.Split.CopyProof {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
             const self: *Self = @ptrCast(@alignCast(ptr));
             try context.ensureActive();
@@ -2321,13 +2320,14 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     return error.SplitBootstrapIncomplete;
                 break :source copy.delta_sequence;
             };
-            // Parents durably raise the decoder floor with their ordered seal.
-            // There is no seal on the private daughter. Raise its floor before
-            // signing the copy, while failure can still roll the split back.
+            // Confirm both the parent and daughter can consume the new
+            // successor before signing, even with an existing marker.
+            try context.ensureActive();
+            try quorum.run(.admission, Peer.requireStatementCapability, .{self.peer});
+            // The private daughter has no parent seal. Raise its floor
+            // while a failed copy can still roll the split back.
             var chosen = before;
             if (child and active < protocol.statement_version) {
-                try context.ensureActive();
-                try quorum.run(.admission, Peer.requireStatementCapability, .{self.peer});
                 const barrier = try @import("raft_batch.zig").encodeProtocolBarrier(a, contract.table_name, protocol.statement_version);
                 defer a.free(barrier);
                 const entropy: std.Random.IoSource = .{ .io = self.peer.io };
@@ -2346,7 +2346,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return Proof.signPrefix(if (child) .destination else .source, sequence, challenge, contract.table_id, group, chosen.voter, primary, chosen.point, signer);
         }
 
-        fn orderMountedParent(ptr: *anyopaque, a: std.mem.Allocator, group: u64, server: *runtime.DataServer, input: runtime.DataServer.ParentRequest, signer: signing.State, context: operation.RequestContext) !ParentReply {
+        fn orderMountedParent(ptr: *anyopaque, a: std.mem.Allocator, group: u64, server: *runtime.DataServer, input: runtime.DataServer.ParentRequest, signer: *const Activation.StatementSigner, context: operation.RequestContext) !ParentReply {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
             const self: *Self = @ptrCast(@alignCast(ptr));
             const request = try context.platformDeadline();
@@ -2375,7 +2375,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             } else return error.InvalidTimelineOwner;
             const route = prior.ranges[ordinal];
             if (prior.table != input.table_id or !std.meta.eql(route.quepaxa orelse return error.InvalidTimelineOwner, before.point.config) or
-                before.voter.root != signer.root_incarnation) return error.InvalidTimelineOwner;
+                before.voter.root != signer.root.root_incarnation) return error.InvalidTimelineOwner;
             const installed = try store.installedStatementRoute(a, group);
             defer installed.deinit();
             try installed.value.verifyPreparation(a, prior, try prior.digest(a));
@@ -2488,7 +2488,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return .{ .retired = .{ .ack = ack, .placement = chosen.voter, .primary_root = binding.root } };
         }
 
-        fn deliverMountedSuccessor(ptr: *anyopaque, a: std.mem.Allocator, read: *const TableHost.StatementRead, install: runtime.DataServer.SplitInstallation, selected: Activation.Range, verifier: KernelOwner.StatementVerifier, signer: signing.State) !Activation.Split.Installed {
+        fn deliverMountedSuccessor(ptr: *anyopaque, a: std.mem.Allocator, read: *const TableHost.StatementRead, install: runtime.DataServer.SplitInstallation, selected: Activation.Range, verifier: KernelOwner.StatementVerifier, signer: *const Activation.StatementSigner) !Activation.Split.Installed {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
             const self: *Self = @ptrCast(@alignCast(ptr));
             const group = selected.group;
@@ -2509,7 +2509,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const local_member = try checkpoint.placementFor(group, config.epoch, read.fence);
             const binding = try verifier.statementBindingWithCancellation(read.cancellation);
             const mounted = try plan.next.mountedRange(group, local_member, binding.root, config);
-            if (checkpoint.owner != self.apply or signer.root_incarnation != mounted.placement.root or
+            if (checkpoint.owner != self.apply or signer.root.root_incarnation != mounted.placement.root or
                 !std.meta.eql(checkpoint.statement_config orelse return error.InvalidTimelineOwner, config))
                 return error.InvalidTimelineOwner;
             const store = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
@@ -2554,9 +2554,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 // new command may be proposed against a hidden predecessor.
                 if (!child and !self.publicServing()) return error.InvalidTimelineOwner;
                 const active = try store.raftBatchProtocolVersionForRequest(group);
-                // Both parents and the private daughter proved the same
-                // durable decoder before the copy could be signed.
+                // The activated storage marker survives a voter change. A
+                // fresh successor command also needs every current voter
+                // to decode the parent pins and signed decision.
                 if (!protocol.isMountedStatementFloor(active)) return error.UnsupportedRaftBatchProtocolVersion;
+                try quorum.run(.admission, Peer.requireStatementCapability, .{self.peer});
                 const bytes = try install.preflight(a, store, verifier, target, mounted, config.epoch, capture.prefix.cut.index);
                 _ = try quorum.run(.admission, Peer.submitAtPrefix, .{ self.peer, capture.prefix, random.int(u128) | 1, bytes, random, self.max_rounds, self.sink, self.max_entries });
             }
@@ -2575,17 +2577,17 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             return receipt;
         }
 
-        fn recoverMountedBaseline(ptr: *anyopaque, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, plan: Activation.Intent, accepted: [32]u8, signer: signing.State) !Activation.Ack {
+        fn recoverMountedBaseline(ptr: *anyopaque, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, plan: Activation.Intent, accepted: [32]u8, signer: *const Activation.StatementSigner) !Activation.Ack {
             return readInstalled(false, ptr, alloc, read, plan, accepted, signer);
         }
 
-        fn proveMountedOwner(ptr: *anyopaque, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, plan: Activation.Intent, accepted: [32]u8, signer: signing.State) !Activation.OwnerProof {
+        fn proveMountedOwner(ptr: *anyopaque, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, plan: Activation.Intent, accepted: [32]u8, signer: *const Activation.StatementSigner) !Activation.OwnerProof {
             return readInstalled(true, ptr, alloc, read, plan, accepted, signer);
         }
 
         // A lost response must never cause a new proposal. Observe a
         // quorum before and after checking the raw route and native owner.
-        fn readInstalled(comptime rebinding: bool, ptr: *anyopaque, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, plan: Activation.Intent, accepted: [32]u8, signer: signing.State) !(if (rebinding) Activation.OwnerProof else Activation.Ack) {
+        fn readInstalled(comptime rebinding: bool, ptr: *anyopaque, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, plan: Activation.Intent, accepted: [32]u8, signer: *const Activation.StatementSigner) !(if (rebinding) Activation.OwnerProof else Activation.Ack) {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
             const self: *Self = @ptrCast(@alignCast(ptr));
             const checkpoint = self.checkpoint_binding orelse return error.InvalidTimelineOwner;
@@ -2660,7 +2662,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             // authority and cannot authorize a protocol proposal.
             if (drain != null) {
                 const capability = self.peer.config;
-                if (protocol.mountedStatementDecoder(capability.decoder_version, capability.statement_decoder) < protocol.statement_version)
+                if (!protocol.supportsStatementDecoder(protocol.mountedStatementDecoder(capability.decoder_version, capability.statement_decoder)))
                     return error.ApplicationDecoderUnavailable;
             } else try quorum.run(.admission, Peer.requireStatementCapability, .{self.peer});
             const entropy: std.Random.IoSource = .{ .io = self.peer.io };
@@ -2763,7 +2765,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const proposal = try self.mountedTarget(alloc, read, prefix);
             const checkpoint = self.checkpoint_binding orelse return error.InvalidTimelineOwner;
             const voter_placement = try checkpoint.placementFor(group, prefix.config.epoch, fence);
-            if (voter_placement.root != barrier.signer.root_incarnation) return error.InvalidTimelineOwner;
+            if (voter_placement.root != barrier.signer.root.root_incarnation) return error.InvalidTimelineOwner;
             const config = checkpoint.statement_config orelse return error.InvalidTimelineOwner;
             const projection = self.apply.topology_apply_store orelse return error.StorageKernelOwnerUnavailable;
             const installed = try projection.installedStatementRoute(alloc, group);

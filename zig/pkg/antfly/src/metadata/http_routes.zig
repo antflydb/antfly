@@ -76,6 +76,8 @@ pub const StatementPreparationRequest = struct {
     }
 };
 
+const StatementPin = @import("storage/statement_activation.zig").StatementPin;
+
 pub const StatementParentReply = struct {
     donor: ?@import("storage/statement_activation.zig").Split.Donor = null,
     receiver: u64,
@@ -83,13 +85,13 @@ pub const StatementParentReply = struct {
     retirement: ?[32]u8 = null,
 
     pub fn encode(a: std.mem.Allocator, receiver: u64, bytes: []const u8, retirement: ?[32]u8) !@This() {
-        const encoded = try StatementSplitReply.encode(a, receiver, bytes, @splat(0));
+        const encoded = try StatementSplitReply.encode(a, receiver, bytes, .{ .classical = @splat(0), .pq_id = @splat(0) });
         return .{ .receiver = receiver, .descriptor_base64 = encoded.decision_base64, .retirement = retirement };
     }
 
     pub fn decode(self: @This(), a: std.mem.Allocator, receiver: u64, retire: bool) ![]u8 {
         if ((self.retirement != null) != retire) return error.InvalidTableTransitionFence;
-        const frame = StatementSplitReply{ .receiver = self.receiver, .decision_base64 = self.descriptor_base64, .parent_key = @splat(0) };
+        const frame = StatementSplitReply{ .receiver = self.receiver, .decision_base64 = self.descriptor_base64, .parent_key = .{ .classical = @splat(0), .pq_id = @splat(0) } };
         return frame.decode(a, receiver);
     }
 };
@@ -99,13 +101,13 @@ pub const StatementParentReply = struct {
 pub const StatementSplitReply = struct {
     receiver: u64,
     decision_base64: []const u8,
-    parent_key: [32]u8,
-    other_parent_key: ?[32]u8 = null,
+    parent_key: StatementPin,
+    other_parent_key: ?StatementPin = null,
 
     const limit = 4 * 1024 * 1024;
     pub const wire_limit = std.base64.standard.Encoder.calcSize(limit) + 1024;
 
-    pub fn encode(a: std.mem.Allocator, receiver: u64, bytes: []const u8, parent_key: [32]u8) !@This() {
+    pub fn encode(a: std.mem.Allocator, receiver: u64, bytes: []const u8, parent_key: StatementPin) !@This() {
         if (receiver == 0 or bytes.len == 0 or bytes.len > limit) return error.InvalidTableTransitionFence;
         const encoder = std.base64.standard.Encoder;
         const data = try a.alloc(u8, encoder.calcSize(bytes.len));
@@ -145,7 +147,7 @@ test "statement split reply binds the receiver and distinguishes freeze from ret
 test "statement split reply binds the receiver and preserves binary keys" {
     const a = std.testing.allocator;
     const raw = [_]u8{ 0, 255, 0x80, 0, 42 };
-    var reply = try StatementSplitReply.encode(a, 3, &raw, @splat(1));
+    var reply = try StatementSplitReply.encode(a, 3, &raw, .{ .classical = @splat(1), .pq_id = @splat(2) });
     const encoded = reply.decision_base64;
     defer a.free(encoded);
     const decoded = try reply.decode(a, 3);

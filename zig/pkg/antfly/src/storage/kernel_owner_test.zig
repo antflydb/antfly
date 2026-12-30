@@ -7431,8 +7431,11 @@ test "selected owner readiness compiled timeline preparation survives store repl
     const incarnation = "11111111111111111111111111111111".*;
     const enrollment = @import("../metadata/store_root_enrollment.zig");
     const timeline = @import("../metadata/storage/statement_activation.zig");
+    const protocol = @import("../metadata/topology_protocol.zig");
     const seed: [32]u8 = @splat(9);
     const key = (try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(seed)).public_key.toBytes();
+    const signer = try timeline.StatementSigner.fixture(.{ .root_incarnation = 7, .seed = seed, .public_key = key });
+    const claim: timeline.SignerClaim = .{ .node = 2, .store = 3, .root = 7, .classical = key };
     const signed = try enrollment.Request.sign(.{ .metadata_incarnation = incarnation, .node_id = 2, .store_id = 3, .root_incarnation = 7, .public_key = key }, seed);
     const registration = try std.json.Stringify.valueAlloc(a, signed, .{});
     defer a.free(registration);
@@ -7448,6 +7451,19 @@ test "selected owner readiness compiled timeline preparation survives store repl
         try store.applyStandaloneCommand(group, .{ .register_node = .{ .node_id = 2, .role = "data", .lifecycle = @import("../metadata/table_manager.zig").node_lifecycle_active } });
         try store.applyStandaloneCommand(group, .{ .register_store = .{ .store_id = 3, .node_id = 2, .reporter_incarnation = 4, .replica_root_incarnation = 7, .replica_root_public_key = key, .live = true, .role = "data" } });
         try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = registration });
+        try std.testing.expect(try store.statementSignerPin(group, claim, .{}) == null);
+        const floor = try std.json.Stringify.valueAlloc(a, protocol.Activation{
+            .version = protocol.pq_store_root_version,
+            .incarnation = incarnation,
+            .member_count = 1,
+            .membership_fingerprint = @splat(7),
+        }, .{});
+        defer a.free(floor);
+        try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = floor });
+        const hybrid = try @import("../metadata/consensus_proof_fixture.zig").hybridEnrollment(a, incarnation, claim.node, claim.store, signer.root, null);
+        defer a.free(hybrid);
+        try store.applyStandaloneCommand(group, .{ .apply_store_root_enrollment = hybrid });
+        try std.testing.expectEqualDeep(signer.pin(), (try store.statementSignerPin(group, claim, .{})).?);
         try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 9, .name = "rows", .requires_statement_timeline = true } });
         try store.applyStandaloneCommand(group, .{ .upsert_range = .{ .table_id = 9, .group_id = 301, .start_key = "", .end_key = "m" } });
         try store.applyStandaloneCommand(group, .{ .upsert_range = .{ .table_id = 9, .group_id = 302, .start_key = "m" } });
@@ -7475,6 +7491,12 @@ test "selected owner readiness compiled timeline preparation survives store repl
             .primary_root = route.group + 100,
         };
         const intent = timeline.Intent{ .table = 9, .definition = base.definition, .incarnation = incarnation, .metadata_group = group, .generation = base.generation, .baseline = 1, .ranges = &parts };
+        const digest = try intent.digest(a);
+        const observation = try timeline.OwnerProof.sign(digest, 9, parts[0].group, parts[0].placement, parts[0].primary_root, 1, &signer);
+        try store.verifyStatementOwner(group, 9, parts[0].group, digest, observation, .{});
+        var incomplete = observation;
+        incomplete.signature = incomplete.signature.compact();
+        try std.testing.expectError(error.InvalidTimelineOwner, store.verifyStatementOwner(group, 9, parts[0].group, digest, incomplete, .{}));
         const encoded = try std.json.Stringify.valueAlloc(a, intent, .{});
         errdefer a.free(encoded);
         try store.applyStandaloneCommand(group, .{ .prepare_statement_timeline = encoded });
@@ -7486,6 +7508,10 @@ test "selected owner readiness compiled timeline preparation survives store repl
     defer a.free(bytes);
     var reopened = try metadata_apply_client.RaftApplyStore.init(a, .{ .root_dir = path });
     defer reopened.deinit();
+    try std.testing.expectEqualDeep(signer.pin(), (try reopened.statementSignerPin(group, claim, .{})).?);
+    var stale = claim;
+    stale.root += 1;
+    try std.testing.expect(try reopened.statementSignerPin(group, stale, .{}) == null);
     const admission = (try reopened.snapshotBuilder().proposalAdmission(group)).?;
     try std.testing.expect(admission.ptr == @as(*anyopaque, @ptrCast(&reopened.frontier_admission)));
     try std.testing.expect(reopened.frontier_admission.activated.load(.acquire));

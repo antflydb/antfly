@@ -81,11 +81,12 @@ test "QuePaxa proof decoder advertisement matches catalog admission" {
     const mounted = topology_protocol.statement_version;
     try testing.expectEqual(@as(?u16, mounted), catalog.catalogDecoderVersion(mounted));
     try testing.expectEqual(topology_protocol.current_version, Application.decoder_version);
-    try testing.expect(mounted < topology_protocol.native_return_cutover_version);
     try testing.expect(topology_protocol.native_return_cutover_version < topology_protocol.native_fk_lifetime_version);
-    const expected = topology_protocol.native_fk_lifetime_version;
-    try testing.expectEqual(expected, Application.decoder_version);
-    try testing.expectEqual(@as(?u16, expected), catalog.topologyActivationDecoder(expected));
+    try testing.expect(topology_protocol.native_fk_lifetime_version < mounted);
+    try testing.expectEqual(mounted, Application.decoder_version);
+    for ([_]u16{ topology_protocol.native_fk_lifetime_version, mounted }) |version| {
+        try testing.expectEqual(@as(?u16, version), catalog.topologyActivationDecoder(version));
+    }
     try testing.expectEqual(@as(?u16, null), catalog.topologyActivationDecoder(topology_protocol.native_return_cutover_version));
     // A proof can be checked under a higher active floor without being an
     // independently admissible activation. Keep these two cases distinct.

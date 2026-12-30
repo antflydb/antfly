@@ -3797,6 +3797,17 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("antfly-statement-frontier-test", "Verify statement activation, placement, recovery and portable snapshots")
         .dependOn(&addFilteredTestRunArtifact(b, statement_frontier_tests).step);
 
+    // Keep full-size signing and checkpoint replay outside the quick gate.
+    const statement_scale_tests = b.addTest(.{
+        .root_module = metadata_unit_baseline_mods[8],
+        .filters = &.{"statement hybrid scale authenticates 4096 placements"},
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const statement_scale_run = addFilteredTestRunArtifact(b, statement_scale_tests);
+    statement_scale_run.addArg("--require-no-skips");
+    b.step("antfly-statement-proof-scale-test", "Verify 4096 real hybrid statement proofs across checkpoint and retry")
+        .dependOn(&statement_scale_run.step);
+
     const resolver_namespace_tests = b.addTest(.{
         .root_module = metadata_unit_baseline_mods[8],
         .filters = &.{ "resolver curation namespace propagation", "snapshot key registry covers every durable projection class" },

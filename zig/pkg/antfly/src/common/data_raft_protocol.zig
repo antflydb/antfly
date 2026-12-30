@@ -94,15 +94,23 @@ pub fn changesStatementRoute(bytes: []const u8) bool {
     return isStatementInstall(bytes) or @import("std").mem.startsWith(u8, bytes, "{\"statement_v1\":\"successor\",");
 }
 
-// One exact discriminator for ordered installation, handoff and mounted
-// work. Both engines advertise this independently of generic batch support.
+// A durable statement group retains this marker on both engines.
 // This marker covers the complete ordered language including schema and
-// index changes, owner retirement, predecessor and DAG fences. Earlier drafts
-// from 127 onward are not valid barriers.
+// index changes, owner retirement, predecessor and DAG fences. Neither
+// the generation capability (126) nor drafts 127–136 are valid barriers.
 // It grants no permission to transfer a protected checkpoint.
 // A registry-owned transaction carries its reservation on prepare and
 // the immutable registry time on commit. Do not drop either on replay.
 pub const statement_version: u16 = 137;
+
+/// A separately observed decoder can replay dual-pin successor commands.
+/// This is never a batch barrier or a checkpoint storage marker.
+pub const statement_decoder_version: u16 = 138;
+
+pub fn supportsStatementDecoder(version: u16) bool {
+    return version == statement_decoder_version;
+}
+
 /// Every replica must decode recovery-bearing document units before
 /// installing the corresponding ordered catalog.
 pub const batch_ocr_recovery_protocol_version: u16 = 83;
@@ -252,12 +260,12 @@ pub fn supportsRaftPortableSnapshotFloor(version: u16) bool {
     return version == raft_portable_native_snapshot_protocol_version;
 }
 
-// Only the named statement probe can advertise these higher floors.
-// A protected checkpoint or generation probe never grants that authority.
+// Neither the ordinary decoder, a protected checkpoint nor a generation
+// probe grants statement authority without a matching named capability.
 pub fn mountedStatementDecoder(decoder: u16, version: u16) u16 {
-    if (version != statement_version) return 0;
+    if (!supportsStatementDecoder(version)) return 0;
     return switch (decoder) {
-        batch_protocol_version, quepaxa_generation_successor_decoder_version, statement_version => statement_version,
+        batch_protocol_version, quepaxa_generation_successor_decoder_version, statement_version => statement_decoder_version,
         else => 0,
     };
 }
@@ -487,12 +495,31 @@ test "upstream split finalization and draft artifact gates use distinct protocol
     for (127..statement_version) |draft| {
         const obsolete: u16 = @intCast(draft);
         try testing.expect(!validBatchBarrier(obsolete));
-        try testing.expectEqual(@as(u16, 0), mountedStatementDecoder(obsolete, statement_version));
+        try testing.expectEqual(@as(u16, 0), mountedStatementDecoder(obsolete, statement_decoder_version));
     }
-    try testing.expectEqual(@as(u16, 0), mountedStatementDecoder(batch_protocol_version, statement_version - 1));
-    try testing.expectEqual(@as(u16, 0), mountedStatementDecoder(batch_protocol_version, statement_version + 1));
-    try testing.expectEqual(statement_version, mountedStatementDecoder(batch_protocol_version, statement_version));
-    try testing.expectEqual(statement_version, mountedStatementDecoder(statement_version, statement_version));
+}
+
+test "statement proof decoder cannot be inferred from an activated storage marker" {
+    const t = @import("std").testing;
+    try t.expectEqual(@as(u16, 137), statement_version);
+    try t.expect(isRaftDirectoryMarker(statement_version));
+    try t.expect(isQuePaxaDirectoryMarker(statement_version));
+    try t.expect(!validBatchBarrier(statement_decoder_version));
+    try t.expect(!isManagedNativeMarker(statement_decoder_version));
+    for (quepaxa_generation_successor_decoder_version..statement_version) |draft| {
+        const version: u16 = @intCast(draft);
+        try t.expect(!isRaftDirectoryMarker(version));
+        try t.expect(!isQuePaxaDirectoryMarker(version));
+    }
+    for ([_]u16{ batch_protocol_version, quepaxa_generation_successor_decoder_version, statement_version }) |carrier| {
+        for ([_]u16{ 0, batch_protocol_version, quepaxa_generation_successor_decoder_version, statement_version, statement_decoder_version + 1 }) |old| {
+            try t.expectEqual(@as(u16, 0), mountedStatementDecoder(carrier, old));
+        }
+        try t.expectEqual(statement_decoder_version, mountedStatementDecoder(carrier, statement_decoder_version));
+    }
+    for ([_]u16{ quepaxa_portable_native_snapshot_protocol_version, raft_portable_native_snapshot_protocol_version, statement_decoder_version }) |other| {
+        try t.expectEqual(@as(u16, 0), mountedStatementDecoder(other, statement_decoder_version));
+    }
 }
 /// Version 25 carries leader-planned LEANN records (`_leann_record`), which
 /// replicas persist and apply verbatim in log order. Older peers cannot

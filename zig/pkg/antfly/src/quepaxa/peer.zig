@@ -1904,7 +1904,7 @@ pub fn Peer(comptime Log: type) type {
                     else => return error.ApplicationDecoderUnavailable,
                 };
                 defer got.response.deinit(self.alloc);
-                if (!protocol.isMountedStatementFloor(got.message.statement_capability))
+                if (!protocol.supportsStatementDecoder(got.message.statement_capability))
                     return error.ApplicationDecoderUnavailable;
             }
         }

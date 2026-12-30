@@ -1359,8 +1359,9 @@ pub fn Replica(comptime voters: usize) type {
             // publishing the local admission marker, including successors.
             const protocol = @import("../common/data_raft_protocol.zig");
             const active = try options.projection.raftBatchProtocolVersionForRequest(config.group);
-            if (active >= protocol.statement_version and
-                active > protocol.mountedStatementDecoder(peer_config.decoder_version, peer_config.statement_decoder))
+            const statement_capability = protocol.mountedStatementDecoder(peer_config.decoder_version, peer_config.statement_decoder);
+            if (active > protocol.raft_portable_native_snapshot_protocol_version and
+                (!protocol.isMountedStatementFloor(active) or !protocol.supportsStatementDecoder(statement_capability)))
                 return error.ApplicationDecoderUnavailable;
             if (compacted != null or generation != null) try self.checkpoint.confirmCompactedVoting(&self.log);
             if (promote_staged_snapshot) {

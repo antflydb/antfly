@@ -1659,8 +1659,10 @@ The metadata cluster must support the entire statement protocol before
 accepting a fresh reservation. Both backends require the exact same
 ordered entry decoder from `common/data_raft_protocol.zig`. Raft reports
 it through `statement_v1` and QuePaxa through `statement_decoder`.
-Both engines persist the same exact `statement_version` barrier before
-draining a document group. A peer must also advertise a compatible batch
+Both named probes require decoder 138 for the dual-key successor format.
+Both engines persist the exact `statement_version` barrier 137 before
+draining a document group. Versions 126 through 136 and the decoder
+number 138 are invalid directory markers. A peer must also advertise a compatible batch
 decoder. Raft requires every applying peer to match the group's ordinary
 or portable batch format. QuePaxa checks each enrolled peer with its
 dedicated statement probe. A split destination can stage a copy under
@@ -1711,9 +1713,10 @@ Activation follows a durable prepare and one metadata Raft
 compare-and-swap on the table definition.
 
 1. Confirm statement support on every protected member. Raft accepts
-   exactly one `X-Antfly-Statement-Decoder` header with value `1` per
-   remote vote. The status body, numeric version and obsolete headers
-   confer no authority. QuePaxa checks the enrolled configuration.
+   exactly one `X-Antfly-Statement-Decoder` header with value `2` per
+   remote vote and requires metadata decoder 402. A numeric version alone
+   confers no authority. QuePaxa checks the enrolled configuration and
+   decoder version.
 2. Reserve a nonreusable epoch under the expected metadata incarnation,
    table generation and definition fingerprint. Replicate a pending fence
    with the ordered contiguous range cover, owner placements and baseline
@@ -1742,6 +1745,58 @@ in one read transaction. A missing enrollment stops an activation attempt
 before PREPARE. Replicated application still checks the signer and placement
 independently. A missing or displaced signer there leaves the durable state
 unchanged. Retry the marked table after enrollment, including after a restart.
+
+### Bounded statement proofs
+
+Every owner, copy, freeze and acknowledgment uses the statement
+[seal](../../zig/pkg/antfly/src/metadata/storage/statement_seal.zig).
+Both Ed25519 and ML-DSA-87 sign the same domain-separated commitment.
+Verify the classical key and the ML-DSA-87 key fingerprint against the
+same physical enrollment. A compact record has a 64-byte Ed25519
+signature and a 32-byte commitment to that signature and its witness.
+Each binary witness contains a 2,592-byte verifier and a 4,627-byte
+signature. Direct RPCs carry the complete witness as 9,626 characters of
+unpadded base64. An empty witness cannot authorize an installation.
+
+Up to 64 ranges carry inline witnesses. Larger covers use the counted
+[proof pages](../../zig/pkg/antfly/src/metadata/storage/statement_evidence.zig)
+and one compact command. The same rule applies to activation, split or
+merge decisions, publication and retirement. The number of ranges
+determines the representation. There is no classical-only command.
+
+1. Recheck the leader term, deadline and decoder admission while
+   replicating each page through the catalog. Tag 153 carries up to
+   64 witnesses plus a 57-byte header. Each page identifies its kind,
+   group, table, count, starting ordinal and command commitment.
+2. A pending upload can resume or be replaced in the same bounded slots.
+   Staging does not change the decoder floor or make a cut readable.
+   Missing, mixed and stale pages leave the operation pending.
+3. At apply, reassemble the witnesses in cover order and check each
+   signature against the enrolled signer. Commit the new authority only
+   after the complete cover verifies. A committed decision freezes its
+   pages until publication. A checkpoint can preserve a partial upload,
+   but import must verify every witness of a committed decision.
+4. A successor receives the compact decision and the one or two parent
+   witnesses selected by its route. A merge can straddle a page boundary.
+   The receiver checks its identity, parent order, original enrollment
+   and signatures. A projected delivery cannot enter the committed slot.
+   Successful activation, publication or rollback removes the completed
+   operation's pages in the same metadata transaction.
+
+At 4,096 ranges a vector uses 64 pages of 462,073 bytes each. A
+publication can temporarily coexist with the entire decision vector.
+The per-message 4 MiB bound also reserves space for both parent witnesses
+when validating a proposed freeze. A retry may have written more slots
+than the committed vector needs. Commit removes the unused slots. Restore
+checks the exact number and identity of committed pages and honors
+cancellation between pages and between signature checks.
+
+The quick test signs a 65-range activation and checks all four compact
+wire layouts at 4,096 ranges. The release test signs 4,096 distinct
+acknowledgments, takes a checkpoint with the last page missing, installs
+it in a fresh store and completes the activation after a retry. Its
+test fixture uses one enrolled signer for all placements. Run it from
+`zig/` with `zig build antfly-statement-proof-scale-test -Dstrip=true -Dlocal-inference=false -j1`.
 
 ### Recovering the activation plan
 
