@@ -2090,13 +2090,9 @@ static int retained_sum_rms_check(antfly_metal_decode_runtime *r, size_t rows, s
 
 static int prefill_columns_check(antfly_metal_decode_runtime *r, size_t seq, size_t vh) {
     @autoreleasepool {
-        // Past 2,048 rows this check qualifies the strict schedule: bit-equal to
-        // the one-column recurrence. Serving takes the shorter prompts' schedule
-        // there unless this switch is set.
-        if (seq > 2048)
-            setenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_LONG_PREFILL_RECURRENCE", "1", 1);
-        else
-            unsetenv("ANTFLY_METAL_DISABLE_LIGHTONOCR3_LONG_PREFILL_RECURRENCE");
+        // Past 2,048 rows this check qualifies the strict schedule, the route
+        // taken when the columns pipeline is missing: bit-equal to the
+        // one-column recurrence.
         size_t channels = (32 + vh) * 128;
         size_t counts[15] = {
             seq * channels, channels * 4, seq * vh,       seq * vh,       vh,           vh,
@@ -2135,6 +2131,7 @@ static int prefill_columns_check(antfly_metal_decode_runtime *r, size_t seq, siz
                     r->qwen35_recurrent_columns4_pipeline = nil;
                     r->gated_delta_strict_columns4_pipeline = nil;
                 }
+                if (mode == 1 && seq > 2048) r->qwen35_recurrent_columns4_pipeline = nil;
                 if (mode == 1 && step == 2) *selected = nil;
                 if (antfly_metal_decode_runtime_begin_frame(r) ||
                     antfly_metal_decode_runtime_qwen35_core_device(r, handles[mode], offsets, seq, 16, vh,
@@ -2644,18 +2641,15 @@ static int ocr_attention_batch_check_layout(antfly_metal_decode_runtime *r,
   id<MTLBuffer> consumed = benchmark ? nil : [r->device newBufferWithLength:rows * width * 4
                                                                      options:MTLResourceStorageModeShared];
   if (!benchmark && !consumed) return 1;
-  const char *rollback = "ANTFLY_INFERENCE_METAL_DISABLE_PAGED_ATTENTION_ENCODER_REUSE";
-  const char *previous = getenv(rollback);
-  NSString *prior_rollback = previous ? [NSString stringWithUTF8String:previous] : nil;
   const bool prior_concurrent = r->concurrent_planned_dispatch_requested;
-  double elapsed[3] = {0}, measurements[3][18] = {0};
+  double elapsed[2] = {0}, measurements[3][18] = {0};
   const size_t trials = benchmark ? (compare_layouts ? 18 : 16) : 1;
   id<MTLComputePipelineState> original_stage = r->paged_gqa_register_stage;
   id<MTLBuffer> frozen_partials = nil;
   if (compare_layouts && !original_stage) return 16;
   // Timings retain the original three-arm schedule. Correctness also submits
   // both stages through the concurrent encoder used by dense 4B serving.
-  const size_t arms = benchmark ? 3 : compare_layouts ? 5 : 8;
+  const size_t arms = compare_layouts ? (benchmark ? 3 : 5) : benchmark ? 2 : 8;
   enum { per_row, borrowed_shared, borrowed_registers, owned_shared, owned_registers };
   for (size_t trial = 0; trial < trials + (compare_layouts && benchmark); trial++)
     for (size_t m = 0; m < arms; m++) {
@@ -2663,10 +2657,12 @@ static int ocr_attention_batch_check_layout(antfly_metal_decode_runtime *r,
       // Warm each arm, then balance all ordered pairs and all positions.
       static const size_t order[6][3] = {{0,1,2},{1,2,0},{2,0,1},{2,1,0},{0,2,1},{1,0,2}};
       const size_t arm = compare_layouts ? (trial ? order[(trial-1)%6][m] : m) :
-          benchmark && (trial & 1) ? 2 - m : m;
+          benchmark && (trial & 1) ? 1 - m : m;
       const bool owned = compare_layouts && (arm == owned_shared || arm == owned_registers);
       const bool register_candidate = compare_layouts && (arm == borrowed_registers || arm == owned_registers);
-      const size_t variant = compare_layouts ? (owned ? 7 : arm != per_row) : benchmark && arm == 2 ? 5 : arm;
+      const size_t variant = compare_layouts ? (owned ? 7 : arm != per_row) : arm;
+      // Variant 5 was the encoder-reuse rollback, which no longer exists.
+      if (variant == 5) continue;
       const size_t mode = variant ? 1 : 0;
       r->paged_gqa_register_stage = register_candidate ? original_stage : nil;
       const uint64_t register_before = r->paged_gqa_register_stage_calls;
@@ -2692,8 +2688,7 @@ static int ocr_attention_batch_check_layout(antfly_metal_decode_runtime *r,
         [blit endEncoding]; [scrub commit]; [scrub waitUntilCompleted];
         if (scrub.status != MTLCommandBufferStatusCompleted) return 18;
       }
-      if (setenv(rollback, variant == 5 ? "1" : "0", 1) ||
-          antfly_metal_decode_runtime_set_concurrent_planned_dispatch(r, variant == 7)) return 13;
+      if (antfly_metal_decode_runtime_set_concurrent_planned_dispatch(r, variant == 7)) return 13;
       const uint64_t borrowed_before = r->batched_paged_attention_serial_encoder_calls;
       const uint64_t batch_kernel_before = r->lighton_attention_batch_kernel_calls;
       const uint64_t collected_rows_before = r->lighton_attention_batch_rows;
@@ -2720,7 +2715,7 @@ static int ocr_attention_batch_check_layout(antfly_metal_decode_runtime *r,
         return 2;
       if (variant == 6) antfly_metal_decode_runtime_close_planned_compute_encoder_for_transition(r);
       id<MTLComputeCommandEncoder> prior_encoder = r->active_planned_compute_encoder;
-      if ((variant == 1 || variant == 5) && (!prior_encoder || prior_encoder.dispatchType != MTLDispatchTypeSerial)) return 13;
+      if (variant == 1 && (!prior_encoder || prior_encoder.dispatchType != MTLDispatchTypeSerial)) return 13;
       if (variant == 7 && (!prior_encoder || prior_encoder.dispatchType != MTLDispatchTypeConcurrent)) return 13;
       if (mode && antfly_metal_decode_runtime_lighton_attention_batch_begin(r))
         return 3;
@@ -2746,7 +2741,7 @@ static int ocr_attention_batch_check_layout(antfly_metal_decode_runtime *r,
                 ((variant == 2 || variant == 3) ? 0 : rows)) return 5;
       }
       if (variant == 1 && (!prior_encoder || r->active_planned_compute_encoder != prior_encoder)) return 14;
-      if (variant >= 5 && r->active_planned_compute_encoder != nil) return 14;
+      if (variant >= 6 && r->active_planned_compute_encoder != nil) return 14;
       if (!benchmark && antfly_metal_decode_runtime_apply_add_device(r, (__bridge void *)result[mode], 16,
           (__bridge void *)zero, 0, rows * width, (__bridge void *)consumed, 0)) return 15;
       id<MTLCommandBuffer> cb = r->active_frame_cb;
@@ -2793,20 +2788,19 @@ static int ocr_attention_batch_check_layout(antfly_metal_decode_runtime *r,
         if (!benchmark && memcmp(out + 4, (uint32_t *)result[0].contents + 4,
                                  rows * width * sizeof(float)) != 0) return 12;
       }
-      if (variant != 1 && variant < 5 &&
+      if (variant != 1 && variant < 6 &&
           r->lighton_attention_batch_kernel_calls != batch_kernel_before)
         return 11;
       r->lightonocr3_gqa_batch_stage_pipeline = saved_batch_stage;
       r->lightonocr3_gqa_split_stage_pipeline = saved_stage;
       const double us = (cb.GPUEndTime - cb.GPUStartTime) * 1e6;
       if (compare_layouts && benchmark && trial) measurements[arm][trial - 1] = us;
-      if (variant == 0 || variant == 1 || variant == 5) elapsed[variant == 5 ? 2 : mode] += us;
+      if (variant == 0 || variant == 1) elapsed[mode] += us;
       for (size_t j = 0; j < 4; j++)
         if (out[j] != 0xdeadbeef || out[rows * width + 4 + j] != 0xdeadbeef)
           return 7;
     }
   r->paged_gqa_register_stage = original_stage;
-  if (prior_rollback) setenv(rollback, prior_rollback.UTF8String, 1); else unsetenv(rollback);
   if (antfly_metal_decode_runtime_set_concurrent_planned_dispatch(r, prior_concurrent)) return 13;
   double worst = 0, cpu_worst = 0;
   for (size_t row = 0; row < rows; row++) {
@@ -2856,9 +2850,9 @@ static int ocr_attention_batch_check_layout(antfly_metal_decode_runtime *r,
             benchmark ? "borrowed_serial" : "borrowed_serial,owned_concurrent", cpu_worst);
   } else fprintf(stderr,
           "attention_batch rows=%zu heads=%zu first_kv_tokens=%zu max_abs=%g cpu_max_abs=%g "
-          "canonical_gpu_us=%.2f batch_gpu_us=%.2f dedicated_batch_gpu_us=%.2f\n",
+          "canonical_gpu_us=%.2f batch_gpu_us=%.2f\n",
           rows, heads, first_tokens, worst, cpu_worst, elapsed[0] / trials,
-          elapsed[1] / trials, elapsed[2] / trials);
+          elapsed[1] / trials);
   if (worst > 2e-5 || cpu_worst > 2e-5)
     return 9;
   return 0;
