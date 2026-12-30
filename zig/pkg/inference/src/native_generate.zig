@@ -643,6 +643,11 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     };
     debugGenerateSetup("load model done backend={s}", .{@tagName(model.session.backend())});
     const loaded_model_at = std.Io.Timestamp.now(io, .awake);
+    {
+        const InklingOps = @import("architectures/inkling2_ops_session.zig");
+        if (InklingOps.Runtime.fromSession(model.session)) |planned|
+            return runResidentGenerate(InklingOps.Pipeline, allocator, io, opts, model, planned, &messages, config, started_at, loaded_model_at);
+    }
     if (comptime build_options.enable_cuda) {
         const Qwen4 = @import("architectures/qwen4_session.zig");
         const Inkling = @import("architectures/inkling2_session.zig");

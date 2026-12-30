@@ -19551,7 +19551,7 @@ pub const Node = struct {
                 }) catch |err|
                     return generationErrorResponse(ctx, err);
                 defer pipeline.deinit();
-                const slot = model.generation_admission.acquire(execution_control, false, runtime.scheduler.generation_admission.Limits.forRequests(self.config.max_concurrent_requests, inkling.max_active_requests)) catch |err| {
+                const slot = model.generation_admission.acquire(execution_control, pipeline.speculate, runtime.scheduler.generation_admission.Limits.forRequests(self.config.max_concurrent_requests, inkling.max_active_requests)) catch |err| {
                     if (err == error.GenerationQueueFull) return modelResourceBusyResponse(ctx);
                     return inferenceFailureResponse(ctx, err);
                 };
