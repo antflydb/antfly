@@ -3332,6 +3332,60 @@ def test_tenant_pgwire_transactions(tenant_cluster):
     c.assert_processes_alive()
 
 
+@_tenant_pgwire_backends("pgwire-rw")
+def test_tenant_mixed_commit_lost_pgwire_reply(tenant_cluster):
+    import select
+
+    psycopg = pytest.importorskip("psycopg")
+    c = tenant_cluster
+    base = _install_document_cluster(
+        c, 2, documents=True, native=True, indexed_writes=True
+    )[0]
+    password = secrets.token_urlsafe(24)
+    tables = ("tenant_docs", "native_docs", "native_rows")
+    grant, sql, command = _tenant_worker(c, base, tables, password=password)
+    grant(sql_transactions=True)
+    cursor = command("POLL TENANT CHANGES", {})["cursor"]
+    key = _native_key("t0", "unobserved")
+    metadata = not c.tenant_data_gateway
+    conn = psycopg.connect(
+        host="127.0.0.1",
+        port=c.pgwire_ports[0],
+        dbname="default",
+        user="tenant-worker",
+        password=password,
+        autocommit=True,
+        connect_timeout=10,
+    )
+    try:
+        conn.execute("BEGIN READ WRITE")
+        for table in tables:
+            conn.execute(
+                f"INSERT INTO {table} (_id,account,label,embedding) VALUES (%s,'t0','once','[1,0]')",
+                (key,),
+            )
+        # Send exactly one COMMIT. Wait for the first response byte, then
+        # kill the gateway without consuming the result or issuing a retry.
+        wire = conn.pgconn
+        wire.send_query(b"COMMIT")
+        assert wait_until(lambda: wire.flush() == 0, timeout_s=10)
+        assert select.select([wire.socket], [], [], 45)[0]
+        _stop(c, metadata, 0)
+    finally:
+        conn.close()
+
+    c.restart_crashed_node(metadata=metadata, index=0)
+    c.wait_for_metadata_work_owner(timeout_s=45)
+    assert wait_until(c.all_data_nodes_registered, timeout_s=45)
+    for table in tables:
+        result = sql(f"SELECT label FROM {table} WHERE _id=$1", [key], cold_read=True)
+        assert result["rows"] == [["once"]]
+    events = command("POLL TENANT CHANGES", {"after": cursor})["events"]
+    assert [event["keys"] for event in events] == [[key]]
+    _assert_tenant_commit_lineage(c)
+    c.assert_processes_alive()
+
+
 def _assert_tenant_commit_lineage(cluster):
     # A visible write can still leak its durable receipt if the maintainer
     # addresses the coordinator using the legacy table ID on restart.
