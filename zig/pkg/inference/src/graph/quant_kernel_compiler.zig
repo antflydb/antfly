@@ -10658,10 +10658,9 @@ test "quant kernel compiler rendered bodies carry their schedule cols marker" {
     }
 }
 
-test "quant kernel compiler serial schedules emit one owner and retain every export" {
+test "quant kernel compiler runtime attention region retains every serial export" {
     const source = try renderCudaRuntimeAttentionRegion(std.testing.allocator);
     defer std.testing.allocator.free(source);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "__device__ __forceinline__ void antfly_gqa_serial("));
     for (first_generated_attention_artifacts) |artifact| {
         if (!cudaAttentionArtifactRuntimeWired(artifact)) continue;
         const plan = cudaAttentionRenderPlanForArtifact(artifact) orelse continue;

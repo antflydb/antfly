@@ -810,22 +810,28 @@ test "catalog enforces production evidence and runtime wiring policy" {
         validateEntryAgainstArtifact(unwired_production, q4_k_artifact),
     );
 
+    // The remaining decode attention entries (score prework) carry their
+    // composite contract; dropping one of its host-owned limits must make the
+    // same entry unpromotable.
     var attention_entry_value: ?compiler.CatalogEntry = null;
+    var attention_artifact_value: ?compiler.GeneratedArtifact = null;
     for (entries) |candidate| switch (candidate.signature) {
         .attention => {
+            const candidate_artifact = compiler.generatedRegistryArtifactForKernel(candidate.target.backend, candidate.kernel_id) orelse continue;
+            const attention = candidate_artifact.attentionOp() orelse continue;
+            if (attention.kind != .decode_1x) continue;
             attention_entry_value = candidate;
+            attention_artifact_value = candidate_artifact;
             break;
         },
         else => {},
     };
     var attention_entry = attention_entry_value orelse return error.MissingCatalogEntry;
-    var attention_artifact = compiler.generatedRegistryArtifactForKernel(
-        attention_entry.target.backend,
-        attention_entry.kernel_id,
-    ) orelse return error.CatalogArtifactMissing;
+    var attention_artifact = attention_artifact_value orelse return error.CatalogArtifactMissing;
     try std.testing.expectEqual(compiler.OpKind.attention, attention_artifact.opKind());
     attention_entry.production_enabled = true;
     attention_artifact.production_enabled = true;
+    attention_artifact.op.attention.schedule.attention_tiled64_max_kv_tokens = 0;
     try std.testing.expectError(
         error.ProductionAttentionCompositeContractIncomplete,
         validateEntryAgainstArtifact(attention_entry, attention_artifact),
