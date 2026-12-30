@@ -270,6 +270,10 @@ pub const ObservationBudget = struct {
     deadline: u64,
     pause: u64 = std.time.ns_per_ms,
     owner_pause: u64 = std.time.ns_per_ms,
+    // A fresh, anonymous document proposal can only lose its exact slot
+    // before dispatch or to a different chosen value. Other gateways and
+    // background closes may keep advancing that slot under contention.
+    follow_prefix: bool = false,
 
     pub fn delay(self: *@This(), err: anyerror, now: u64) !u64 {
         if (err == error.MountedOwnerPending) {
@@ -284,6 +288,11 @@ pub const ObservationBudget = struct {
         // the slot. Preserve that fact if the short retry budget expires.
         const prefix_moved = err == error.PrefixChanged;
         const wait = self.pause;
+        if (prefix_moved and self.follow_prefix) {
+            if (self.deadline -| now <= wait) return exhausted(err);
+            self.pause = @min(16 * std.time.ns_per_ms, wait * 2);
+            return wait;
+        }
         if (!prefix_moved and !retryStatementObservation(err)) return err;
         if (wait > 4 * std.time.ns_per_ms or self.deadline -| now <= wait) return exhausted(err);
         self.pause *= 2;
@@ -297,6 +306,20 @@ pub const ObservationBudget = struct {
         };
     }
 };
+
+test "mounted document admission follows competing choices only within the original deadline" {
+    const ms = std.time.ns_per_ms;
+    var b = ObservationBudget{ .deadline = 80 * ms, .follow_prefix = true };
+    var now: u64 = 0;
+    for ([_]u64{ 1, 2, 4, 8, 16, 16, 16 }) |delay| {
+        try std.testing.expectEqual(delay * ms, try b.delay(error.PrefixChanged, now));
+        now += delay * ms;
+    }
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, b.delay(error.PrefixChanged, now + ms));
+    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, b.delay(error.RaftBatchWriteOutcomeUnknown, now));
+    try std.testing.expectError(error.Canceled, b.delay(error.Canceled, now));
+    try std.testing.expectEqual(80 * ms, b.deadline);
+}
 
 test "retained read client search cohort bounds coordinator recapture without renewing observation deadline" {
     const ms = std.time.ns_per_ms;

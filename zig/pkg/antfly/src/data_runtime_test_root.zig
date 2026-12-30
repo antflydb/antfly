@@ -34,6 +34,7 @@ test {
     _ = @import("quepaxa/handoff_client.zig");
     _ = @import("quepaxa/results.zig");
     _ = @import("data/quepaxa_table.zig");
+    _ = @import("data/statement_recovery.zig");
     _ = @import("data/quepaxa_replica.zig");
     _ = @import("data/quepaxa_successor_admission.zig");
     _ = @import("data/quepaxa_placement_retry.zig");

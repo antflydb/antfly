@@ -35251,6 +35251,46 @@ pub const DataServer = struct {
         key: ?@import("quepaxa_table.zig").RequestKey,
         authority: MountedAdmission,
     ) !void {
+        // Public HTTP always installs a process-local seed callback. Strip
+        // it before classifying ordinary effects or lending rows to a peer
+        // request. Prepared enrichment packets still take their own path.
+        var rows = incoming;
+        rows.seed_report = null;
+        if (authority == .ordinary and key == null and rows.sync_level == .write and rows.hasOnlyOrdinaryDocumentEffects()) {
+            const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+            var clock = owner.catalog.budget(owner.catalog.routeFenceDeadline(admitted_fence));
+            clock.deadline_ns = @min(clock.deadline_ns orelse std.math.maxInt(u64), clock.nowNs() +| 5 * std.time.ns_per_s);
+            clock.cancellation = admitted_fence.admission_cancellation;
+            const Runner = struct {
+                server: *DataServer,
+                host: *@import("quepaxa_table.zig").TableHost,
+
+                fn submit(ctx: @This(), a: std.mem.Allocator, name: []const u8, queued: anytype, effects: ?*bool) !void {
+                    var route = queued.fence;
+                    // Include queue residence in the original request budget.
+                    // Combined rows use the earliest translated deadline.
+                    route.admission_deadline_ns = queued.deadline;
+                    route.admission_deadline_io = queued.quorum.clock.io;
+                    return ctx.server.submitMountedStatementOnce(ctx.host, a, route, name, queued.req, queued.quorum.cancellation, null, .ordinary, effects);
+                }
+            };
+            return mounted.queueStatementRows(alloc, table, rows, admitted_fence, clock, cancellation, Runner{ .server = self, .host = mounted }, Runner.submit);
+        }
+        return self.submitMountedStatementOnce(mounted, alloc, admitted_fence, table, rows, cancellation, key, authority, null);
+    }
+
+    fn submitMountedStatementOnce(
+        self: *DataServer,
+        mounted: *@import("quepaxa_table.zig").TableHost,
+        alloc: std.mem.Allocator,
+        admitted_fence: antfly.metadata_api.CatalogRouteFence,
+        table: []const u8,
+        incoming: antfly.db.types.BatchRequest,
+        cancellation: antfly.db.types.CancellationToken,
+        key: ?@import("quepaxa_table.zig").RequestKey,
+        authority: MountedAdmission,
+        batch_effects: ?*bool,
+    ) !void {
         // An inbox must first acquire destination work. All other context
         // commands stay on the mount that planned them.
         if (incoming.context_dependency != null or incoming.group_source != null) return error.ShardWorkChanged;
@@ -35259,8 +35299,7 @@ pub const DataServer = struct {
         fence.admission_decision = null;
         const delivered_projection = fence.admission_delivered_projection;
         fence.admission_delivered_projection = false;
-        var req = incoming;
-        req.seed_report = null;
+        const req = incoming;
         if (req.transaction) |txn| {
             if (txn == .cleanup and authority != .recovery and
                 (authority != .forwarded_catalog or key != null or req.sync_level != .write)) return error.ShardWorkChanged;
@@ -35292,7 +35331,8 @@ pub const DataServer = struct {
         const remaining = until -| now;
         if (remaining == 0) return error.DeadlineExceeded;
         const deadline = self.dataRaftMonotonicNs() +| remaining;
-        var budget = ObservationBudget{ .deadline = platform_time.monotonicNs() +| remaining };
+        const ordinary = authority == .ordinary and key == null and req.hasOnlyOrdinaryDocumentEffects();
+        var budget = ObservationBudget{ .deadline = platform_time.monotonicNs() +| remaining, .follow_prefix = ordinary };
         const recovery_api = @import("statement_recovery.zig");
         const participant = try @import("statement_entry.zig").transactionId(req);
         const begins = req.transaction != null and req.transaction.? == .begin;
@@ -35371,6 +35411,7 @@ pub const DataServer = struct {
             }
             const proposal_time = self.dataRaftRealtimeNs();
             _ = mounted.submitStatement(.{
+                .batch_effects = batch_effects,
                 .owner = owner,
                 .table = table,
                 .descriptor = desc,
@@ -35405,6 +35446,8 @@ pub const DataServer = struct {
                 error.MountedOwnerPending, error.PrefixChanged => {
                     self.waitForStatementObservation(&budget, err) catch |failure| {
                         std.log.debug("mounted statement admission exhausted group_id={} cause={s} begin={}", .{ group, @errorName(err), begins });
+                        if (ordinary and err == error.PrefixChanged and failure == error.StorageReadTemporarilyUnavailable)
+                            return error.PreDispatchDecisionAdmissionUnavailable;
                         return recovery_api.mountedAdmissionFailure(begins, failure);
                     };
                     continue;

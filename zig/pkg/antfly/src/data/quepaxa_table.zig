@@ -466,6 +466,8 @@ pub const TableHost = struct {
         generation: u64,
         reads: ReadSafetyBarrier,
         writes: writes.ReplicatedBatcher,
+        statement_queue: WriteQueue = .{},
+        max_local_batch: usize,
         identified_batch: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, types.BatchRequest, types.CancellationToken, RequestKey) anyerror!void,
         issue_windowed_key: *const fn (*anyopaque, []const u8, operation.RequestContext) anyerror!WindowedKey,
         ordered_control: *const fn (*anyopaque, std.mem.Allocator, metadata.CatalogRouteFence, []const u8, MountedControl) anyerror!void,
@@ -505,6 +507,9 @@ pub const TableHost = struct {
         // The precomputed admission digest, only for a local projection
         // pass after all participants replied. Never send across an RPC.
         delivery_target: ?[32]u8 = null,
+        // Only anonymous document writes share a proposal. Set once it could
+        // have taken effect, before any fallible application or result read.
+        batch_effects: ?*bool = null,
         deadline_ns: u64,
         cancellation: types.CancellationToken = .none,
 
@@ -805,6 +810,30 @@ pub const TableHost = struct {
 
     // The caller has sampled peer votes against expected. No command can
     // inherit votes from another mount or be re-encoded on a later slot.
+    /// Queue before observing the statement prefix. Concurrent writers on
+    /// this mount then prepare against the result of the previous proposal.
+    /// Registration pins the queue, never a consensus lock or a write proof.
+    pub fn queueStatementRows(self: *TableHost, alloc: std.mem.Allocator, table: []const u8, req: types.BatchRequest, fence: metadata.CatalogRouteFence, clock: catalog.RoutingBudget, cancellation: types.CancellationToken, context: anytype, comptime submit: anytype) !void {
+        const entry = (try self.acquire(fence.route.group_id)) orelse return error.PreDispatchDecisionAdmissionUnavailable;
+        defer self.release(entry);
+        const queue = &entry.statement_queue;
+        var waiter: WriteQueue.Waiter = .{ .work = .{
+            .table = table,
+            .req = req,
+            .fence = fence,
+            .required_protocol = protocol.statement_version,
+            .deadline = clock.deadline_ns.?,
+            .quorum = .{ .io = self.io, .clock = clock, .cancellation = cancellation },
+        } };
+        const acquired = queue.acquire(&waiter) catch |err| {
+            if (waiter.state == .completed) return err;
+            return @import("../replication/write_outcome.zig").preDispatchRoutingError(err, true);
+        };
+        if (!acquired) return;
+        defer queue.release(self.io);
+        try queue.submit(alloc, table, waiter.work, entry.max_local_batch, context, submit);
+    }
+
     pub fn submitStatement(self: *TableHost, read: StatementRead, expected: StatementCut, action: StatementAction) !u64 {
         const entry = (try self.acquire(read.fence.route.group_id)) orelse return error.MountedOwnerPending;
         defer self.release(entry);
@@ -1086,6 +1115,7 @@ pub const TableHost = struct {
             .generation = generation,
             .reads = table.readSafetyBarrier(),
             .writes = table.batcher(),
+            .max_local_batch = if (@hasField(@TypeOf(table.*), "max_local_batch")) table.max_local_batch else 1,
             .identified_batch = @TypeOf(table.*).batchIdentified,
             .issue_windowed_key = @TypeOf(table.*).issueWindowedKey,
             .ordered_control = @TypeOf(table.*).submitOrderedControl,
@@ -3119,6 +3149,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         // this identity. Resolve it at a fresh applied prefix.
                         if (err == error.RequestConflict and client != null) return error.PrefixChanged;
                         if (!dispatched) return err;
+                        if (read.batch_effects) |effects| effects.* = true;
                         // The caller must be able to find the attempted slot
                         // even if delivery or the response was interrupted.
                         // Work may probe the attempted slot. An owner-control
@@ -3132,6 +3163,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             };
             // Apply may re-enter the write source. A chosen slot is never
             // reproposed to resolve local writer contention.
+            if (read.batch_effects) |effects| effects.* = true;
             read.recordChoice(prefix.config.epoch, index);
             const apply_timer = @import("antfly_local_sources").api_query_contract.operation_trace.IoTimer.begin();
             defer apply_timer.end(.consensus_apply_wait_ns);
@@ -3207,6 +3239,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 // Replays and reservations check the original keys without
                 // authorizing a new row mutation against today's DAG.
                 const record = try self.checkRouting(read.table, read.fence, &routing, rows, predecessor, ordered_control or purpose != .proposal);
+                if (read.batch_effects != null and (!plainDocumentProfile(record, false) or !hasOnlyPlainFullText(alloc, record.indexes_json)))
+                    return error.IncompatibleQueuedRows;
                 if (purpose == .client)
                     try @import("statement_entry.zig").MutationAttempt.validateFreshClient(alloc, purpose.client, .routed(routing, rows), record.schema_json, rows);
                 const reserve = purpose == .client and purpose.client != .rows;
@@ -4931,7 +4965,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 var waiter: WriteQueue.Waiter = .{ .work = .{ .req = req, .required_protocol = required_protocol, .fence = fence, .deadline = deadline, .quorum = quorum, .work_token = work_token, .proposal_receipt = proposal_receipt, .identity = identity, .control = private_control, .index_root_generation = index_root_generation } };
                 if (!try self.write_queue.acquire(&waiter)) return;
                 defer self.write_queue.release(self.peer.io);
-                try self.submitQueuedRows(a, table, waiter.work);
+                try self.write_queue.submit(a, table, waiter.work, self.max_local_batch, self, submitRows);
             }
             if (!waits_for_visibility) return;
             // The mutation is already durable. Share the request budget
@@ -4979,35 +5013,6 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 return self.submitLocalStatement(a, table, fence, .{ .control = control }, quorum, waiter.work.required_protocol);
             }
             try self.submitRows(a, table, waiter.work, null);
-        }
-
-        fn submitQueuedRows(self: *@This(), a: std.mem.Allocator, table: []const u8, first: QueuedRows) !void {
-            var batch = RowBatch.init(first);
-            self.write_queue.collect(self.peer.io, &batch, @min(self.max_local_batch, RowBatch.capacity));
-            if (batch.count == 0) return self.submitRows(a, table, first, null);
-
-            // The owner borrowed other callers' work. Their deadlines bound
-            // the shared submission even if this owner's task is canceled.
-            const protection = self.peer.io.swapCancelProtection(.blocked);
-            defer _ = self.peer.io.swapCancelProtection(protection);
-            var may_have_effects = false;
-            const shared = self.submitRows(a, table, batch.combined(), &may_have_effects);
-            if (shared) |_| {
-                for (batch.followers[0..batch.count]) |waiter| self.write_queue.complete(self.peer.io, waiter, null);
-            } else |_| {
-                if (may_have_effects) {
-                    for (batch.followers[0..batch.count]) |waiter| self.write_queue.complete(self.peer.io, waiter, error.RaftBatchWriteOutcomeUnknown);
-                    return error.RaftBatchWriteOutcomeUnknown;
-                }
-                // Retry each original route and budget after a known
-                // pre-dispatch failure or a durable rejection with no effects.
-                const first_result = self.submitRows(a, table, first, null);
-                for (batch.followers[0..batch.count]) |waiter| {
-                    const result = self.submitRows(a, table, waiter.work, null);
-                    self.write_queue.complete(self.peer.io, waiter, if (result) |_| null else |err| err);
-                }
-                return first_result;
-            }
         }
 
         fn submitRows(self: *@This(), a: std.mem.Allocator, table: []const u8, work: QueuedRows, may_have_effects: ?*bool) !void {
@@ -6356,6 +6361,36 @@ const WriteQueue = struct {
         return false;
     }
 
+    fn submit(self: *WriteQueue, a: std.mem.Allocator, table: []const u8, first: QueuedRows, limit: usize, context: anytype, comptime submitRows: anytype) !void {
+        const io = first.quorum.io;
+        var batch = RowBatch.init(first);
+        self.collect(io, &batch, @min(limit, RowBatch.capacity));
+        if (batch.count == 0) return submitRows(context, a, table, first, null);
+
+        // The owner borrowed other callers' work. Their deadlines bound
+        // the shared submission even if this owner's task is canceled.
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+        var may_have_effects = false;
+        const shared = submitRows(context, a, table, batch.combined(), &may_have_effects);
+        if (shared) |_| {
+            for (batch.followers[0..batch.count]) |waiter| self.complete(io, waiter, null);
+        } else |err| {
+            if (may_have_effects or @as(anyerror, err) == error.RaftBatchWriteOutcomeUnknown) {
+                for (batch.followers[0..batch.count]) |waiter| self.complete(io, waiter, error.RaftBatchWriteOutcomeUnknown);
+                return error.RaftBatchWriteOutcomeUnknown;
+            }
+            // Retry each original route and budget after a known
+            // pre-dispatch failure or a durable rejection with no effects.
+            const first_result = submitRows(context, a, table, first, null);
+            for (batch.followers[0..batch.count]) |waiter| {
+                const result = submitRows(context, a, table, waiter.work, null);
+                self.complete(io, waiter, if (result) |_| null else |failure| failure);
+            }
+            return first_result;
+        }
+    }
+
     fn collect(self: *WriteQueue, io: std.Io, batch: *RowBatch, limit: usize) void {
         if (limit <= 1 or batch.first.singleKey() == null) return;
         if (self.profile) |cached| if (cached.revision != 0 and cached.revision == batch.first.fence.catalog_revision and !cached.compatible) return;
@@ -6447,6 +6482,7 @@ pub const RequestIdentity = union(enum) {
 };
 
 const QueuedRows = struct {
+    table: []const u8 = "",
     // Carry admission through retries. A second command classifier here can
     // silently lose a decoder requirement before protocol activation.
     required_protocol: u16,
@@ -6467,6 +6503,7 @@ const QueuedRows = struct {
         if (self.identity != null or self.work_token != null or self.ordered_control != null or req.sql_lock != null or req.transaction != null or req.relational_topology != null or req.sync_level != .write or req.timestamp_ns != 0 or req.commit_requires != null or
             req.row_policy_principal_proof.len != 0 or req.row_policy_database.len != 0 or req.row_policy_admitted_at_seconds != 0 or
             self.quorum.cancellation.check_fn != null or fence.admission_cancellation.check_fn != null or
+            fence.admission_decision != null or fence.admission_delivered_projection or
             fence.native_participant != null or fence.admission_sql_relation_owner != null or
             fence.admission_relation_minter != null or fence.admission_relation_grant.len != 0 or
             fence.admission_trigger_minter != null or fence.admission_trigger_grant.len != 0 or
@@ -6489,7 +6526,10 @@ const QueuedRows = struct {
         if (transform.upsert) return false;
         var increments = false;
         for (transform.operations) |op| {
-            if (op.value_json == null or op.path.len == 0 or op.path[0] == '_' or std.mem.indexOfAny(u8, op.path, ".[]") != null) return false;
+            // Match the storage transform path syntax. A JSON root prefix
+            // does not turn a top-level counter into a nested mutation.
+            const path = if (std.mem.startsWith(u8, op.path, "$.")) op.path[2..] else op.path;
+            if (op.value_json == null or path.len == 0 or path[0] == '_' or path[0] == '$' or std.mem.indexOfAny(u8, path, ".[]") != null) return false;
             switch (op.op) {
                 .inc => increments = true,
                 .set => {},
@@ -6502,7 +6542,10 @@ const QueuedRows = struct {
     fn matches(self: QueuedRows, other: QueuedRows) bool {
         const a = self.fence;
         const b = other.fence;
-        return self.req.source_producer == other.req.source_producer and
+        return std.mem.eql(u8, self.table, other.table) and
+            a.requires_statement_timeline == b.requires_statement_timeline and
+            std.meta.eql(a.statement_timeline, b.statement_timeline) and
+            self.req.source_producer == other.req.source_producer and
             self.req.document_version_scheme == other.req.document_version_scheme and
             a.protocol == b.protocol and a.metadata_group_id == b.metadata_group_id and
             std.meta.eql(a.metadata_incarnation, b.metadata_incarnation) and
@@ -6605,7 +6648,7 @@ test "QuePaxa coalesces ordered counter transforms without crossing a same-key b
     };
     var next: WriteQueue.Waiter = .{ .work = first };
     next.work.req.transforms = &.{.{ .key = "hot", .operations = &.{
-        .{ .op = .inc, .path = "count", .value_json = "2" },
+        .{ .op = .inc, .path = "$.count", .value_json = "2" },
         .{ .op = .set, .path = "writer", .value_json = "2" },
     } }};
     var batch = RowBatch.init(first);
@@ -6632,6 +6675,10 @@ test "QuePaxa coalesces ordered counter transforms without crossing a same-key b
     try std.testing.expect(!batch.tryAppend(&blocked));
     blocked.work.req.transforms = &.{.{ .key = "hot", .operations = &.{.{ .op = .inc, .path = "_edges.x", .value_json = "1" }} }};
     try std.testing.expect(!batch.tryAppend(&blocked));
+    for ([_][]const u8{ "$", "$.", "$._private", "$.nested.counter", "$.values[0]" }) |path| {
+        blocked.work.req.transforms = &.{.{ .key = "hot", .operations = &.{.{ .op = .inc, .path = path, .value_json = "1" }} }};
+        try std.testing.expect(!batch.tryAppend(&blocked));
+    }
     blocked.work.req = first.req;
     blocked.work.fence.catalog_revision += 1;
     try std.testing.expect(!batch.tryAppend(&blocked));
@@ -6849,6 +6896,65 @@ test "QuePaxa mounted delivered projection reuses only the unchanged unsplit quo
     try std.testing.expectError(error.DeadlineExceeded, TableHost.validateDelivery(barrier, 7, proof, 42, cert, 0, .none));
     try std.testing.expectEqual(5, fixture.local_checks);
     try std.testing.expectEqual(8, fixture.quorum_checks);
+}
+
+test "QuePaxa statement queue separates histories and never replays ambiguous followers" {
+    const io = std.testing.io;
+    const first: QueuedRows = .{
+        .table = "docs",
+        .required_protocol = protocol.statement_version,
+        .req = .{ .deletes = &.{"a"}, .sync_level = .write },
+        .fence = .{
+            .metadata_group_id = 1,
+            .catalog_revision = 2,
+            .table_id = 3,
+            .topology_epoch = 4,
+            .statement_timeline = .{ .lineage = @splat(1), .activation_epoch = 1 },
+            .route = .{ .group_id = 5, .range_id = 6, .identity_namespace = .{ .table_id = 3, .shard_id = 5, .range_id = 6 } },
+        },
+        .deadline = 100,
+        .quorum = .{ .io = io, .clock = catalog.RoutingBudget.initIo(100, io), .cancellation = .none },
+    };
+    var next = first;
+    next.req.deletes = &.{"b"};
+    next.fence.statement_timeline.?.activation_epoch += 1;
+    try std.testing.expect(!next.matches(first));
+    next.fence = first.fence;
+    next.table = "other";
+    try std.testing.expect(!next.matches(first));
+    next.table = first.table;
+    const Attempt = struct {
+        calls: u8 = 0,
+        failure: enum { pre_dispatch, dispatched, unknown },
+
+        fn submit(self: *@This(), _: std.mem.Allocator, _: []const u8, work: QueuedRows, effects: ?*bool) !void {
+            self.calls += 1;
+            if (effects) |flag| {
+                try std.testing.expectEqual(2, work.req.deletes.len);
+                if (self.failure == .unknown) return error.RaftBatchWriteOutcomeUnknown;
+                flag.* = self.failure == .dispatched;
+                return error.StorageReadTemporarilyUnavailable;
+            }
+            try std.testing.expectEqual(1, work.req.deletes.len);
+        }
+    };
+    for ([_]@FieldType(Attempt, "failure"){ .pre_dispatch, .dispatched, .unknown }) |failure| {
+        var queue: WriteQueue = .{ .held = true };
+        var follower: WriteQueue.Waiter = .{ .work = next };
+        queue.pending.append(&follower.node);
+        var ctx: Attempt = .{ .failure = failure };
+        const result = queue.submit(std.testing.allocator, first.table, first, 32, &ctx, Attempt.submit);
+        try std.testing.expect(follower.ready.isSet() and follower.state == .completed);
+        if (failure != .pre_dispatch) {
+            try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, result);
+            try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, follower.failure.?);
+            try std.testing.expectEqual(1, ctx.calls);
+        } else {
+            try result;
+            try std.testing.expect(follower.failure == null);
+            try std.testing.expectEqual(3, ctx.calls);
+        }
+    }
 }
 
 test "QuePaxa coalesces passive cancellation and preserves the earliest deadline" {

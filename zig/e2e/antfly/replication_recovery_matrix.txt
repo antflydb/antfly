@@ -85,6 +85,7 @@ test_relational_integrity_recovery.py::test_truncate_child_retires_external_pare
 test_relational_sessions.py::test_constrained_sessions_defer_reject_and_rollback_across_owners[{engine}]
 test_replication_conformance.py::test_identified_increment_survives_lost_reply_and_restart[{engine}]
 test_replication_conformance.py::test_identified_insert_replays_after_schema_change[{engine}-False]
+test_replication_conformance.py::test_concurrent_ordinary_increments_survive_recovery[{engine}]
 test_replication_conformance.py::test_concurrent_identified_increment_survives_recovery[{engine}]
 test_replication_conformance.py::test_identified_increment_across_graph_admission[{engine}]
 test_replication_conformance.py::test_concurrent_statement_consistency[{engine}]

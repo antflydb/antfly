@@ -143,6 +143,7 @@ RECOVERY_ROLES = {
         for case in (
             "test_identified_increment_survives_lost_reply_and_restart[{engine}]",
             "test_identified_insert_replays_after_schema_change[{engine}-False]",
+            "test_concurrent_ordinary_increments_survive_recovery[{engine}]",
             "test_concurrent_identified_increment_survives_recovery[{engine}]",
             "test_identified_increment_across_graph_admission[{engine}]",
         )
