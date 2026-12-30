@@ -1016,9 +1016,10 @@ pub const ProjectorStore = struct {
     diffusion_source: bool = false,
     diffusion_checkpoint: bool = false,
     /// Run the tower on the shared vision encoder block's RMS sandwich
-    /// layers through a plan. `false` is the dev CLI's qualification arm
-    /// for the source tower until that is deleted.
-    sandwich_tower: bool = true,
+    /// layers through a plan; null takes the backend's default
+    /// (`sandwichTowerDefault`). The dev CLI sets it for its `--tower`
+    /// qualification arms.
+    sandwich_tower: ?bool = null,
     /// Run the audio encoder's layers and output projection as one planned
     /// forward over the ops; null takes the backend's default
     /// (`plannedAudioDefault`). The dev CLI sets it for its `--tower`
@@ -14850,7 +14851,7 @@ fn encodeSandwichTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, 
 /// Whether this request's tower runs on the shared block.
 fn sandwichTowerSelected(store: *const ProjectorWeights, cfg: Config) bool {
     const owner = store.owner orelse return false;
-    if (!owner.sandwich_tower) return false;
+    if (!(owner.sandwich_tower orelse sandwichTowerDefault(store.cb.kind()))) return false;
     return store.gguf != null and !store.huggingface and !store.diffusionSource() and !store.metalDiffusionSource() and
         !cfg.embedding_gemma2_f32_attention and !cfg.require_prepared_vision and !cfg.direct_unified;
 }
@@ -14872,6 +14873,23 @@ test "the Gemma 4 audio encoder is planned by default on Metal and native, captu
     try std.testing.expect(!plannedAudioDefault(.cuda));
     // A store takes the backend's default unless a caller chose an arm.
     try std.testing.expect(@FieldType(ProjectorStore, "planned_audio") == ?bool);
+}
+
+/// Whether a backend runs the Gemma 4 GGUF vision tower planned by default.
+/// CUDA keeps the source tower until a planned forward relaunches its
+/// recorded graph: the plan re-records it every request (270 tokens on a GB10: E2B 86.3 against 83.5 ms, E4B 85.6 against 83.7 ms, the same rows).
+/// Metal and native are at parity or faster planned.
+fn sandwichTowerDefault(kind: ops.BackendKind) bool {
+    return kind != .cuda;
+}
+
+test "the Gemma 4 vision tower is planned by default on Metal and native, the source tower on CUDA" {
+    try built_architectures.skipUnless(.gpt);
+    try std.testing.expect(sandwichTowerDefault(.metal));
+    try std.testing.expect(sandwichTowerDefault(.native));
+    try std.testing.expect(!sandwichTowerDefault(.cuda));
+    // A store takes the backend's default unless a caller chose an arm.
+    try std.testing.expect(@FieldType(ProjectorStore, "sandwich_tower") == ?bool);
 }
 
 /// Plans of the audio encoder's layers, one per clip length.
