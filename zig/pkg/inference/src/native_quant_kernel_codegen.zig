@@ -821,9 +821,10 @@ test "quant kernel codegen sources map to compiler artifacts" {
     const sources = try generatedFiles(std.testing.allocator);
     defer freeGeneratedFiles(std.testing.allocator, sources);
 
-    // The header and four manifests follow the sources; the WGSL kernels trail them.
+    // The four manifests follow the sources. The Metal parameter header and the
+    // WGSL kernels are written by tile-kernel-codegen.
     try std.testing.expectEqual(generatedSourceFileCount() + 4, sources.len);
-    const manifests = sources[generatedSourceFileCount() + 1 ..][0..4];
+    const manifests = sources[generatedSourceFileCount()..][0..4];
     for (quant_kernel_compiler.first_generated_artifacts, sources[0..quant_kernel_compiler.first_generated_artifacts.len]) |artifact, source| {
         try std.testing.expectEqualStrings(artifact.source_path, source.path);
         try std.testing.expect(source.data.len != 0);
@@ -987,8 +988,8 @@ test "quant kernel codegen emits a self-contained microkernel source per microke
             },
         }
     }
-    // The manifests follow the header.
-    try std.testing.expectEqualStrings(quant_kernel_compiler.first_spec_manifest_path, sources[generatedSourceFileCount() + 1].path);
+    // The manifests follow the sources.
+    try std.testing.expectEqualStrings(quant_kernel_compiler.first_spec_manifest_path, sources[generatedSourceFileCount()].path);
 }
 
 test "quant kernel codegen resolves package-root source paths" {
