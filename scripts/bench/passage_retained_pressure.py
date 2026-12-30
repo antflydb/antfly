@@ -61,6 +61,25 @@ def files(root):
     return grouped, signature.hexdigest()
 
 
+def pressure_counters(read):
+    """Read cgroup v2 totals when supported. PSI can be disabled on Linux."""
+    result = {}
+    for name, pattern, key in [
+        ("cpu.stat", r"^usage_usec (\d+)$", "cpu_us"),
+        ("io.pressure", r"^full .*\btotal=(\d+)$", "io_stall_us"),
+        ("memory.pressure", r"^full .*\btotal=(\d+)$", "memory_stall_us"),
+    ]:
+        try:
+            rows = read(name)
+        except (FileNotFoundError, PermissionError):
+            continue
+        values = [int(m[1]) for s in rows if (m := re.match(pattern, s))]
+        if len(values) != 1:
+            raise ValueError(f"invalid cgroup counter {name}")
+        result[key] = values[0]
+    return result
+
+
 def counters(device):
     def read(name):
         return (Path("/sys/fs/cgroup") / name).read_text().splitlines()
@@ -70,9 +89,14 @@ def counters(device):
     if len(row) > 1:
         raise ValueError("ambiguous target device")
     io = dict(v.split("=", 1) for v in row[0]) if row else {}
-    return {k: int(io.get(k, 0)) for k in ("rios", "rbytes", "wios", "wbytes")} | {
-        k: memory[k] for k in ("anon", "file", "pgmajfault", "workingset_refault_file")
-    }
+    return (
+        pressure_counters(read)
+        | {k: int(io.get(k, 0)) for k in ("rios", "rbytes", "wios", "wbytes")}
+        | {
+            k: memory[k]
+            for k in ("anon", "file", "pgmajfault", "workingset_refault_file")
+        }
+    )
 
 
 class PageHistory:
@@ -97,6 +121,94 @@ class PageHistory:
 
 def percentile(times, p):
     return sorted(times)[math.ceil(len(times) * p / 100) - 1]
+
+
+def validate_memory(samples, count, passes, stride, tracked):
+    if not 0 < stride <= count or passes < 1:
+        raise ValueError("invalid memory schedule")
+    counters = {"workspace", "postings", "directory", "completed"}
+    optional = {"charged", "lsm", "maps", "hbc"}
+    totals = {"live", "small", "medium", "large", "unclassified"}
+    fields = counters | optional | totals | {"origins"}
+    if any(not isinstance(s, dict) or set(s) != fields for s in samples):
+        raise ValueError("incomplete memory observation")
+    expected = [0] + [
+        j * count + min(start + stride, count)
+        for j in range(passes)
+        for start in range(0, count, stride)
+    ]
+    if [s["completed"] for s in samples] != expected:
+        raise ValueError("unexpected memory boundary")
+    for s in samples:
+        required = counters | (totals if tracked else set())
+        if any(
+            type(s[k]) is not int or s[k] < 0
+            for k in required | optional
+            if k in required or s[k] is not None
+        ):
+            raise ValueError("invalid memory observation")
+        if any((samples[0][key] is None) != (s[key] is None) for key in optional):
+            raise ValueError("inconsistent cache observations")
+        if tracked:
+            sizes = [s[k] for k in ("small", "medium", "large")]
+            if (
+                s["live"] != sum(sizes)
+                or not isinstance(s["origins"], list)
+                or len(s["origins"]) != 16
+                or any(type(x) is not int or x < 0 for x in s["origins"])
+                or sum(s["origins"]) + s["unclassified"] != sum(sizes[1:])
+            ):
+                raise ValueError("inconsistent live allocation ledger")
+        elif any(s[k] is not None for k in totals | {"origins"}):
+            raise ValueError("unexpected allocation tracking")
+
+
+def validate_admission(samples, memory, cache_mib):
+    if type(cache_mib) is not int or not 0 <= cache_mib <= 1024:
+        raise ValueError("invalid cache budget")
+    if not cache_mib and not samples:
+        return
+    if not cache_mib or not memory or len(memory) != len(samples):
+        raise ValueError("incomplete admission counters")
+    fields = {
+        "completed",
+        "high_io",
+        "high_memory",
+        "first",
+        "reuse",
+        "scan",
+        "hits",
+        "misses",
+        "transient",
+    }
+    # Older receipts have only data-block counters. Require table-index
+    # samples at every boundary if the worker supplied any.
+    if isinstance(samples[0], dict) and "table" in samples[0]:
+        fields.add("table")
+    for i, (row, observed) in enumerate(zip(samples, memory, strict=True)):
+        if (
+            not isinstance(row, dict)
+            or set(row) != fields
+            or observed["lsm"] is None
+            or row["completed"] != observed["completed"]
+            or any(
+                type(v) is not int or v < 0 or (i and v < samples[i - 1][k])
+                for k, v in row.items()
+                if k != "table"
+            )
+        ):
+            raise ValueError("invalid admission counters")
+        if "table" in fields:
+            table = row["table"]
+            counts = {"hits", "misses", "loads", "evictions"}
+            if (
+                not isinstance(table, dict)
+                or set(table) != counts | {"bytes", "data_bytes"}
+                or any(type(v) is not int or v < 0 for v in table.values())
+                or table["bytes"] + table["data_bytes"] > observed["lsm"]
+                or (i and any(table[k] < samples[i - 1]["table"][k] for k in counts))
+            ):
+                raise ValueError("invalid SST index counters")
 
 
 def stage_totals(rows):
@@ -178,6 +290,11 @@ def measure(args):
     ):
         raise ValueError("invalid probe dimensions")
     targets, stamp = files(root)
+    drop_vectors = os.environ.get("ANTFLY_BENCH_RETAINED_DROP_VECTORS") == "1"
+    if drop_vectors and not (args.disposable and args.cold):
+        raise ValueError("vector eviction requires a cold disposable copy")
+    release_ns = 0
+    released_pages = 0
     dev = os.environ["ANTFLY_BENCH_DENSE_IO_DEVICE"]
     if not re.fullmatch(r"[0-9]+:[0-9]+", dev) or args.iops <= 0:
         raise ValueError("invalid device or cap")
@@ -218,6 +335,13 @@ def measure(args):
         )
 
     samples = []
+    memory = []
+    admission = []
+    cache_mib = int(os.environ.get("ANTFLY_BENCH_RETAINED_CACHE_MIB", "0"))
+    ledger = os.environ.get("ANTFLY_BENCH_RETAINED_ALLOCATIONS") == "1"
+    monitor = (
+        ledger or cache_mib > 0 or os.environ.get("ANTFLY_BENCH_RETAINED_MEMORY") == "1"
+    )
     sample("start", 0)
     runner = dict(
         os.environ,
@@ -225,6 +349,7 @@ def measure(args):
         ANTFLY_BENCH_RETAINED_PLAN=str(args.plan),
         ANTFLY_BENCH_RETAINED_QUERIES=str(args.queries),
         ANTFLY_BENCH_RETAINED_PASSES=str(args.passes),
+        ANTFLY_BENCH_RETAINED_MEMORY_STRIDE=str(args.stride if monitor else 0),
     )
     with subprocess.Popen(
         [args.binary, "--require-no-skips"],
@@ -245,12 +370,31 @@ def measure(args):
 
         try:
             for line in process.stdout:
-                if "retained_open " in line:
+                if "retained_admission " in line:
+                    admission.append(
+                        json.loads(line.split("retained_admission ", 1)[1])
+                    )
+                elif "retained_memory " in line:
+                    memory.append(json.loads(line.split("retained_memory ", 1)[1]))
+                elif "retained_open " in line:
                     if opened:
                         raise ValueError("multiple database opens")
                     opened = True
                     open_ns = int(line.split("retained_open ", 1)[1])
                     sample("open", 0, process.pid)
+                    if drop_vectors:
+                        before = samples[-1]["groups"]["vector"]["resident"]
+                        started = time.monotonic_ns()
+                        for path in targets["vector"]:
+                            with path.open("rb") as f:
+                                os.posix_fadvise(
+                                    f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED
+                                )
+                        release_ns = time.monotonic_ns() - started
+                        _, mask = file_pages(targets["vector"])
+                        released_pages = before - mask.bit_count()
+                        if released_pages <= 0:
+                            raise ValueError("no validation pages released")
                     time.sleep(args.idle)
                     sample("idle", 0, process.pid)
                     resume()
@@ -284,7 +428,15 @@ def measure(args):
         )
     if files(root)[1] != stamp:
         raise ValueError("changed snapshot")
+    if monitor or memory:
+        validate_memory(memory, args.queries, args.passes, args.stride, ledger)
+    validate_admission(admission, memory, cache_mib)
     result = dict(
+        release_ns=release_ns,
+        released_pages=released_pages,
+        memory=memory,
+        admission=admission,
+        cache_mib=cache_mib,
         stamp=stamp,
         samples=samples,
         passes=passes,

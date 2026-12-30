@@ -2792,3 +2792,202 @@ identify the owner of that additional memory.
 This is one paired comparison on an archived tree. The repeat tail rules
 out promoting the experiment on this evidence. The cold-open probe excludes
 live checkpoint publication and does not establish post-ingestion latency.
+
+### Retained-tree memory observations
+
+Use `ANTFLY_BENCH_RETAINED_MEMORY=1` with the disposable Linux probe.
+The worker records a sample at open and after each observation stride,
+including the last partial stride of every pass. A sample follows result
+teardown. The first pass and repeat share one open database. The observer
+measures process anonymous RSS, cgroup file refaults and device reads.
+Peak values are sampled and can miss temporary workspaces.
+
+* `ANTFLY_BENCH_RETAINED_ALLOCATIONS=1` also tracks requested bytes through
+  the instrumented database allocator. Keep this separate from timing runs.
+  The 16 origin counters use the linked allocation probe's eight owner
+  scopes, first for 32 KiB–1 MiB and then for larger allocations. Scope
+  identifies the operation that allocated the bytes. It cannot determine
+  whether a query allocation is still scratch or became persistent state.
+  Resource charges, mapped metadata, requested bytes and RSS overlap.
+* `ANTFLY_BENCH_RETAINED_CACHE_MIB=128` adds a shared LSM cache. Without it
+  this read-only probe has no shared cache. Hold that budget fixed in both
+  arms, sample pressure between queries, enable
+  `ANTFLY_EXPERIMENT_IO_PRESSURE=1` in both and vary
+  `ANTFLY_EXPERIMENT_TRANSIENT_ADMISSION`. Check the first-use bypass and
+  reuse counters to distinguish a policy that ran from one that stayed idle.
+* `ANTFLY_BENCH_RETAINED_DROP_VECTORS=1` is a diagnostic for clean pages
+  read during validation. Use only with a cold, isolated disposable copy.
+  The fixture drops exclusive translations after validation. The observer
+  advises the kernel to discard clean vector file data before the idle
+  interval and verifies a decrease in resident pages. Include the separate
+  advice duration when comparing startup. None of these steps reads a
+  query or warms a result before measurement.
+
+On the same 3.9M-vector archive, 68 evenly spaced queries, two passes per
+open, 6,000 read IOPS and reversed order, the ranges across two runs were
+
+| Limit | Prefix table | First reads | First p95 ms | Repeat p95 ms |
+|---|---|---:|---:|---:|
+| 2 GiB | Off | 262,689–269,056 | 1,708–1,764 | 398–406 |
+| 2 GiB | On | 187,463–189,072 | 1,472–1,587 | 365–398 |
+| 3.375 GiB | Off | 114,306–115,292 | 815–838 | 65–69 |
+| 3.375 GiB | On | 68,059–68,752 | 702–703 | 65 |
+| 5.75 GiB | Off | 51,405–57,220 | 685–793 | 153–398 |
+| 5.75 GiB | On | 52,207–53,276 | 682–702 | 177–180 |
+
+The first two limits show a repeatable reduction in first-pass reads.
+At the largest limit the ranges overlap. At the end of the repeat with
+prefixes on, vector files occupied about 3.2 GiB at the largest limit
+and under 400 MiB at 3.375 GiB. Repeat file refaults rose from 491–532 to
+207,270–212,451. All arms checked eligibility, archived projected pages
+and ordered result digests. These trials isolate a previously built tree.
+They exclude concurrent ingestion and do not qualify shipping defaults.
+
+A separate two-pass allocation run used all 408 queries, a 2 GiB
+limit and 12-request observation intervals. The first-pass control and
+prefix p95 were 706 and 465 ms. Reads fell from 1,112,997 to 724,700.
+Repeat p95 was 308 and 290 ms, and repeat p99 was 3,459 and 595 ms.
+This reverses the previous repeat-tail result. The instrumented allocator
+can change timing and memory layout, so the disagreement remains open.
+
+Both arms retained exactly 569,326,978 requested bytes after each pass,
+including 208 MiB in allocations larger than 1 MiB first requested under
+query scope. Packed pages used an additional 15.7 MiB outside that ledger.
+Sampled anonymous peaks were 870 MiB without prefixes and 840 MiB with
+them. This fails to reproduce the earlier 200 MiB gap. It does not rule
+out peaks between samples or retention in uninstrumented allocators.
+
+The validation-page experiment ran two pairs in opposite order at
+5.75 GiB with packed prefixes. Both passes kept the same ordering.
+
+| Action at open | Additional startup ms | First reads | First p95 ms | Repeat reads | Repeat p95 ms |
+|---|---:|---:|---:|---:|---:|
+| Retain | 0 | 50,712–51,745 | 674–686 | 26,755–30,956 | 111–187 |
+| Discard | 142–143 | 66,948–67,088 | 709–721 | 0 | 65–67 |
+
+Discarding 616,515 clean vector pages let the repeat run from memory
+at the cost of more first-pass reads. Do not discard all vector pages
+by default. The advice time excludes the diagnostic residency check.
+
+The optional LSM cache changes the lookup path as well as capacity.
+Without a shared cache the backend can retain run indexes locally.
+For a controlled comparison, set the budget in both arms and measure
+the data block hit and miss counts separately from SST index loads and
+evictions. The report subtracts opening counts and keeps the last
+occupancy in each pass. It also reports complete observation intervals
+before the first bypass, excluding the interval in which bypass began.
+Cgroup CPU time and full I/O and memory stall times are in microseconds
+when available. They cover the worker and observer, so they cannot be
+added to request times.
+
+With a shared 128 MiB cache under the 2 GiB limit the read-only probe
+already used 123 MiB of that cache at open. In both pressure-admission
+runs the first 12 requests accumulated 110,601 block misses before the
+first observed bypass. The two passes eventually bypassed 22,300–24,658
+blocks. Across all four runs the repeat pass added 28,024 misses and
+zero data-block hits. Pressure admission did not resolve the slow start.
+
+| 128 MiB cache | First reads | First p95 ms | Repeat reads | Repeat p95 ms | Sampled peak anonymous MiB |
+|---|---:|---:|---:|---:|---:|
+| Ordinary | 224,896–227,179 | 18,254–18,767 | 140,808–149,157 | 1,212–1,612 | 544–560 |
+| Pressure admission | 225,927–235,649 | 18,231–18,391 | 150,320–156,057 | 1,214–1,532 | 562–613 |
+
+A separate diagnostic took six evenly spaced requests and repeated them
+on the same open database, with pressure admission disabled. The instrumented
+worker counted successful cache inserts and transient table-index serves
+as loads. Each pass excludes open. CPU time is for the cgroup, including
+the observer. With six requests use the maximum as a diagnostic only.
+
+| Cache MiB | Index MiB after one query | First / repeat index loads | First / repeat CPU s | First / repeat device reads | First / repeat max ms |
+|---:|---:|---:|---:|---:|---:|
+| 128 | 120.3 | 15,566 / 3,181 | 78.10 / 16.24 | 24,409 / 14 | 24,930 / 11,174 |
+| 384 | 354.5 | 57 / 23 | 3.94 / 1.68 | 24,219 / 41 | 2,056 / 149 |
+| 512 | 409.5 | 16 / 0 | 3.63 / 1.51 | 23,959 / 5 | 2,058 / 76 |
+
+At 128 MiB the first query alone loaded 4,858 SST indexes. The first
+pass evicted 15,581. At 512 MiB the two passes evicted none. Similar
+first-pass physical reads mask large differences in the CPU cost of
+reloading indexes. This identifies table-index churn in the constrained
+fixture. It does not attribute latency on a larger post-ingestion server
+without those counters.
+
+Back on the 68-query schedule, one 384 MiB run recorded 2,060 / 2,096 ms
+first / repeat p95, 231,040 / 142,332 reads and 807 MiB peak sampled
+anonymous memory. With a 512 MiB ceiling the worker recorded 1,450 /
+351 ms, 196,610 / 121,137 reads and 860 MiB peak sampled anonymous
+memory. It used 448 MiB of shared cache after each pass, including
+409.5 MiB of indexes, loaded 16 SST indexes after open and evicted none.
+Only the 512 MiB arm had the extra SST and cgroup instrumentation on
+this schedule. Both used the same archive and checked the same rankings.
+Treat this as a sizing diagnostic. It does not establish a global default.
+
+### Consolidation at the eight-delta limit
+
+`ANTFLY_EXPERIMENT_TIERED_POSTING_DELTAS=1` lets a normal WAL checkpoint
+retain the base and older deltas, combining the newest three or four files
+with the captured WAL. It only considers a full chain of compatible native
+segments. Input sizes in the selected suffix must be within a factor of
+two and fit with the WAL in the base size. Total delta and WAL debt above
+three times the base falls back to a full rewrite. The existing tiny-chain
+fold, explicit overrides, repair, native row and readiness paths keep
+their own policy.
+
+The writer walks winners newest first, resolves patches through all
+dependencies, and emits complete values or tombstones. It copies current
+scan rows from retiring files. Staging and publication check the complete
+source segment sequence. The successor uses ordinary manifest descriptors
+and retains the WAL tail. This changes no on-disk encoding.
+
+Build the Linux `install-checkpoint-layout-bench` fixture. For example,
+with the Docker volume on `/dev/vdb`, major 253 minor 16, run from the
+repository root with `BENCH` set to the binary path.
+
+```sh
+python3 scripts/bench/hbc_tier.py "$BENCH" /dev/vdb 253:16 tier4 --batch 4
+python3 scripts/bench/hbc_tier.py "$BENCH" /dev/vdb 253:16 planned4 --batch 4 --plan-against tier4/summary.json
+python3 scripts/bench/hbc_tier.py "$BENCH" /dev/vdb 253:16 stages4 --batch 4 --plan-against tier4/summary.json --stages-only
+```
+
+The synthetic fixture uses 4,096 vectors, 384 dimensions, four-bit HBC,
+eight full top-100 comparisons at ten boundaries and after reopen. Nine
+equal insert batches follow the initial build. The fixture evicts the
+chain before checkpointing and the successor before the first search.
+Two control runs bracket two experimental runs. Planned full rewrites
+were measured separately using the same binary, query-order proof and
+control sizes. They enable deferred patch resolution, overlay, topology,
+scan and directory plans together. Time below covers the final build
+and publication at 300 read IOPS. The search column covers the next
+eight queries. Retained size includes all current posting segments.
+
+| Inserts per batch | Strategy | Written bytes | Retained bytes | Checkpoint reads | Wall ms | Search reads |
+|---:|---|---:|---:|---:|---:|---:|
+| 4 | Full | 1,509,624 | 1,509,624 | 128 | 398–407 | 65 |
+| 4 | Tier | 856,816 | 2,867,510 | 160 | 499–507 | 89 |
+| 4 | Planned full | 1,509,624 | 1,509,624 | 69 | 213–218 | 65 |
+| 8 | Full | 1,509,624 | 1,509,624 | 164 | 508–512 | 65 |
+| 8 | Tier | 1,404,652 | 3,959,652 | 260 | 804–807 | 97 |
+| 8 | Planned full | 1,509,624 | 1,509,624 | 92 | 313–317 | 65 |
+| 16 | Full | 1,509,624 | 1,509,624 | 187 | 589–592 | 65 |
+| 16 | Forced tier | 2,197,746 | 5,547,093 | 377 | 1,185–1,186 | 107 |
+| 16 | Planned full | 1,509,624 | 1,509,624 | 96 | 283–294 | 65 |
+
+Use `--force` only to measure a fixed four-delta suffix independently of
+the policy, as in the 16-row stress case. The two smaller batches used
+automatic selection. All runs preserved order within each workload and
+recovered 502 of 800 ground-truth hits. Synthetic recall does not estimate
+OfficeQA recall. The tier saves some writes but increases device reads,
+retained size and the first search cost. Keep it disabled. Planned full
+rewrites deserve a sustained test before a change to defaults.
+
+Use `--stages-only` to select the four flags in the sustained
+VectorDBBench `flatten_stages` policy. The planned rows above also
+include overlay read-ahead. In six additional runs without that flag,
+the four-flag plan still saved 37–41% of checkpoint reads against the
+same full controls. At batch sizes 4, 8 and 16 respectively it issued
+80, 104 and 110 reads, taking 219–225, 306–315 and 294–302 ms. The
+overlay flag saved a further 11–14 operations. Its timing benefit was
+inconsistent. The next search used 65 reads in every planned run.
+Output size, ordered results and recovery checks matched the controls.
+These runs were sequential additions to the original comparison. Test
+the four-flag policy under sustained ingestion and require that the
+planner actually runs on a published full checkpoint.

@@ -17,7 +17,12 @@
 
 import math
 
-from passage_retained_pressure import KINDS, stage_totals
+from passage_retained_pressure import (
+    KINDS,
+    stage_totals,
+    validate_admission,
+    validate_memory,
+)
 
 
 def totals(sample, before, keys):
@@ -25,6 +30,20 @@ def totals(sample, before, keys):
     if any(n < 0 for n in out.values()):
         raise ValueError("counter reset")
     return out
+
+
+def admission_burst(samples):
+    """Count only complete observation intervals before the first bypass."""
+    base = samples[0]
+    last = base
+    for row in samples[1:]:
+        if any(row[k] > base[k] for k in ("first", "scan")):
+            break
+        last = row
+    return dict(
+        activated=last is not samples[-1],
+        **totals(last, base, ("completed", "hits", "misses")),
+    )
 
 
 def summarize_probe(probe):
@@ -41,6 +60,14 @@ def summarize_probe(probe):
     rows = probe["samples"]
     if [r["phase"] for r in rows[:3]] != ["start", "open", "idle"]:
         raise ValueError("missing startup boundaries")
+    pages = probe.get("released_pages", 0)
+    release = probe.get("release_ns", 0)
+    if (
+        any(type(v) is not int or v < 0 for v in (pages, release))
+        or bool(pages) != bool(release)
+        or pages > rows[1]["groups"]["vector"]["resident"]
+    ):
+        raise ValueError("inconsistent validation page release")
     observed = {}
     for name in KINDS.values():
         initial = rows[0]["groups"][name]
@@ -80,6 +107,13 @@ def summarize_probe(probe):
         "pgmajfault",
         "workingset_refault_file",
     )
+    for key in ("cpu_us", "io_stall_us", "memory_stall_us"):
+        series = [r["memory_io"].get(key) for r in rows]
+        if all(v is None for v in series):
+            continue
+        if any(type(v) is not int or v < 0 for v in series) or series != sorted(series):
+            raise ValueError("inconsistent cgroup counters")
+        metrics += (key,)
 
     def phase(lo, hi):
         start = rows[lo]["memory_io"]
@@ -107,6 +141,17 @@ def summarize_probe(probe):
 
     passes = []
     offset = 2
+    memory = probe.get("memory", [])
+    admission = probe.get("admission", [])
+    validate_admission(admission, memory, probe.get("cache_mib", 0))
+    if memory:
+        validate_memory(
+            memory,
+            probe["passes"][0]["requests"],
+            len(probe["passes"]),
+            probe["stride"],
+            memory[0].get("live") is not None,
+        )
     for i, p in enumerate(probe["passes"], 1):
         if (
             p["ordered_mismatches"]
@@ -157,7 +202,40 @@ def summarize_probe(probe):
         )
     if not passes or offset != len(rows) - 1:
         raise ValueError("incomplete measurement")
+    # Each sample follows query teardown. Retained cache charges and
+    # requested allocator bytes overlap, so expose them separately.
+    if memory:
+        start = 0
+        for summary in passes:
+            end = start + math.ceil(summary["requests"] / probe["stride"])
+            observed = memory[start : end + 1]
+            summary["allocation"] = dict(
+                before=memory[start],
+                after=memory[end],
+                sampled_peak={
+                    key: max(r[key] for r in observed)
+                    for key in memory[start]
+                    if key not in {"origins", "completed"}
+                    and memory[start][key] is not None
+                },
+            )
+            if admission:
+                summary["before_bypass"] = admission_burst(admission[start : end + 1])
+                summary["admission"] = totals(
+                    admission[end],
+                    admission[start],
+                    admission[start].keys() - {"table"},
+                )
+                if "table" in admission[start]:
+                    first, last = admission[start]["table"], admission[end]["table"]
+                    summary["table"] = totals(
+                        last, first, ("hits", "misses", "loads", "evictions")
+                    ) | {"bytes": last["bytes"], "data_bytes": last["data_bytes"]}
+            start = end
     return dict(
+        cache_mib=probe.get("cache_mib", 0),
+        release_ns=release,
+        released_pages=pages,
         open_ns=probe["open_ns"],
         idle_s=probe["idle_s"],
         page_size=probe["page_size"],
@@ -173,6 +251,16 @@ def summarize_probe(probe):
 def comparison(probes):
     if not probes:
         raise ValueError("no probes")
+    if (
+        len({bool(x.get("memory")) for x in probes}) != 1
+        or len(
+            {x["memory"][0].get("live") is not None for x in probes if x.get("memory")}
+        )
+        > 1
+    ):
+        raise ValueError("different allocation instrumentation")
+    if len({"table" in s for x in probes for s in x.get("admission", [])}) > 1:
+        raise ValueError("different SST instrumentation")
     if len({p.get("stage_io") is not None for x in probes for p in x["passes"]}) != 1:
         raise ValueError("inconsistent stage sampling")
     first = probes[0]

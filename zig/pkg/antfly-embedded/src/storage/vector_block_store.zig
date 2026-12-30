@@ -6638,6 +6638,10 @@ const catalog_limit = 192 * 1024 * 1024;
 const aggregate_limit = 2 * catalog_limit;
 var metadata_used = std.atomic.Value(usize).init(0);
 
+pub fn retainedMetadataBytes() usize {
+    return metadata_used.load(.monotonic);
+}
+
 fn reserveMetadata(counter: *std.atomic.Value(usize), bytes: usize) bool {
     return reserveWithin(counter, bytes, aggregate_limit);
 }
@@ -7257,6 +7261,14 @@ fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vecto
     if ((resident or prefixes) and use_metadata) validation.used.store(retainedMetadata(blocks), .monotonic);
     @import("cold_recovery.zig").run(&validation);
     admitted = !validation.failed.load(.monotonic);
+    // Diagnostic only. On the disposable read-only fixture the observer
+    // can now advise away clean vector pages without tearing down the DB.
+    // Never alter an existing serving owner's shared translations.
+    if (builtin.is_test and builtin.os.tag == .linux and admitted and
+        @import("antfly_platform").env.getenvBool("ANTFLY_BENCH_RETAINED_DROP_VECTORS"))
+    {
+        for (blocks) |block| block.discardResidentPages();
+    }
     // Workers never free mappings through a caller-owned allocator.
     if (admitted and use_metadata) for (blocks, readers) |block, reader| {
         const shared = block.shared;

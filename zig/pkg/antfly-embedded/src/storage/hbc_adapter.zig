@@ -6864,7 +6864,9 @@ fn collectExperimentalPostingStreamingCompactionValues(
     try collectExperimentalPostingLatestValues(alloc, generation, latest, scan);
     const root = experimentalPostingRootState(generation) orelse return error.Corrupted;
     var segment_index = root.segments.len;
-    while (segment_index > 1) {
+    // Only collect changes above the retained prefix. Deferred patches
+    // still resolve through the entire pinned chain, including that prefix.
+    while (segment_index > 1 + scan.retainedDeltas()) {
         segment_index -= 1;
         const reader = &root.segments[segment_index];
         const pending = try alloc.alloc(PendingPostingRead, @min(reader.reader.entry_count, (8 * 1024 * 1024) / @sizeOf(PendingPostingRead)));
@@ -9128,7 +9130,8 @@ const ExperimentalPostingCheckpointBuild = struct {
             .manager = self.resource_manager,
             .pacing = &self.pacing,
         });
-        const staged = try staged_writer.finish(finish.admission_checksum);
+        var staged = try staged_writer.finish(finish.admission_checksum);
+        staged.prefix = self.pacing.prefix;
         self.delta_finish_ns = elapsedSince(finish_start);
         if (staged.bytes != finish.bytes) return error.InvalidStagedPostingSegment;
         result.segment_len = staged.bytes;
@@ -9177,6 +9180,7 @@ const PostingFinishControl = struct {
 // Only the checkpoint builder touches the time slice. The publication owner
 // may force progress at any time, and shutdown has precedence over both.
 const PostingCheckpointPacing = struct {
+    prefix: ?posting_segment_store_mod.RetainedPrefix = null,
     stop: std.atomic.Value(bool) = .init(false),
     pause_for_close: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     // Test-only samples taken by the builder. Capture counters before the
@@ -9221,6 +9225,11 @@ const PostingCheckpointPacing = struct {
 // Map scans can span the entire retained WAL and delta chain before writing
 // the first row. Amortize traffic and clock checks across cheap key visits.
 const PostingCheckpointScan = struct {
+    fn retainedDeltas(self: *const @This()) usize {
+        const pacing = self.pacing orelse return 0;
+        return if (pacing.prefix) |p| p.count else 0;
+    }
+
     manager: ?*resource_manager_mod.ResourceManager = null,
     pacing: ?*PostingCheckpointPacing = null,
     visited: u8 = 0,
@@ -9357,6 +9366,40 @@ fn shouldFoldPostingSuffix(state: ?*const ExperimentalPostingReadState, delta_co
     var suffix_bytes = wal_bytes;
     for (root.retained_segments[1..]) |segment| suffix_bytes +|= segment.bytes().len;
     return suffix_bytes <= limit;
+}
+
+/// Merge only a contiguous tier at the tip. A single oversized delta,
+/// too little fan-in, or accumulated retained debt forces a full rewrite.
+/// The next tier cannot repeatedly absorb new rows without growing into
+/// one of these limits. Input bytes are a planning bound, not an estimate
+/// of output size after resolving patches.
+fn postingTierPrefix(base: u64, deltas: []const u64, wal: u64) ?u8 {
+    if (deltas.len != managedPostingMaxDeltaSegments or base == 0 or wal == 0) return null;
+    var debt: u64 = wal;
+    for (deltas) |size| debt +|= size;
+    if (debt > base *| 3) return null;
+    var sum = wal;
+    var smallest: u64 = std.math.maxInt(u64);
+    var largest: u64 = 0;
+    var count: u8 = 0;
+    while (count < 4) : (count += 1) {
+        const size = deltas[deltas.len - 1 - count];
+        smallest = @min(smallest, size);
+        largest = @max(largest, size);
+        sum +|= size;
+        if (smallest == 0 or largest > smallest *| 2 or sum > base) break;
+    }
+    return if (count >= 3) @intCast(deltas.len - count) else null;
+}
+
+test "checkpoint patch window limits the newest posting tier by size, debt and fan-in" {
+    const sizes = [_]u64{ 364, 309, 370, 357, 312, 268, 335, 283 };
+    try std.testing.expectEqual(@as(?u8, 4), postingTierPrefix(1652, &sizes, 207));
+    try std.testing.expectEqual(@as(?u8, 5), postingTierPrefix(1200, &sizes, 207));
+    try std.testing.expectEqual(null, postingTierPrefix(1000, &sizes, 207));
+    try std.testing.expectEqual(null, postingTierPrefix(1652, sizes[1..], 207));
+    try std.testing.expectEqual(null, postingTierPrefix(1652, &.{ 364, 309, 370, 357, 312, 650, 335, 283 }, 207));
+    try std.testing.expectEqual(null, postingTierPrefix(1652, &.{ 4000, 309, 370, 357, 312, 268, 335, 283 }, 207));
 }
 
 /// Check breadth across the complete uncheckpointed prefix. Counting
@@ -9569,6 +9612,7 @@ pub const HBCIndex = struct {
     after_sync_test: if (builtin.is_test) ?PostingFrontier else void = if (builtin.is_test) null else {},
     idle_row_sample_test: if (builtin.is_test) ?struct { now: u64, total: u64, excess: u64 } else void = if (builtin.is_test) null else {},
     compose_checkpoint_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
+    keep_deltas_test: if (builtin.is_test) ?u8 else void = if (builtin.is_test) null else {},
     hot_logical_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     pause_checkpoint_for_close_test: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     lifecycle_test: if (builtin.is_test) struct {
@@ -14336,11 +14380,29 @@ pub const HBCIndex = struct {
             break :choose choice == .bootstrap or choice == .cheaper;
         } else (broad_eligible or (flat_eligible and experiments.enabled("ANTFLY_EXPERIMENT_FLAT_BASE_REWRITE"))) and
             experiments.enabledDefault("ANTFLY_EXPERIMENT_BROAD_POSTING_REWRITE", true);
+        const prefix: ?posting_segment_store_mod.RetainedPrefix = plan: {
+            const state = root orelse break :plan null;
+            if (builtin.is_test) if (self.keep_deltas_test) |keep|
+                break :plan posting_segment_store_mod.RetainedPrefix.capture(checkpoint, state.retained_segments, posting_store.root_dir, keep);
+            if (kind_override != null or trigger != .wal or checkpoint.delta_segment_count != managedPostingMaxDeltaSegments or
+                !experiments.enabled("ANTFLY_EXPERIMENT_TIERED_POSTING_DELTAS") or
+                experiments.enabledOverride("ANTFLY_EXPERIMENT_COMPACT_POSTING_DELTAS") != null or
+                compact_obsolete_scans or self.external_vector_projection_build_required or
+                self.generationRepairPending() or self.treeLinkRepairPending() or
+                self.resource_manager == null or self.resource_manager.?.dense_posting_row_deltas or
+                state.row_manifests.count() != 0 or state.vector_directory == null or state.vector_directory.?.entryCount() == 0 or
+                state.retained_segments.len != managedPostingMaxDeltaSegments + 1 or
+                shouldFoldPostingSuffix(state, checkpoint.delta_segment_count, source_wal_bytes)) break :plan null;
+            var sizes: [managedPostingMaxDeltaSegments]u64 = undefined;
+            for (state.retained_segments[1..], &sizes) |segment, *size| size.* = segment.bytes().len;
+            const keep = postingTierPrefix(state.retained_segments[0].bytes().len, &sizes, source_wal_bytes) orelse break :plan null;
+            break :plan posting_segment_store_mod.RetainedPrefix.capture(checkpoint, state.retained_segments, posting_store.root_dir, keep);
+        };
         const kind = kind_override orelse if (broad)
             ExperimentalPostingCheckpointKind.full
         else if (would_append_delta)
             ExperimentalPostingCheckpointKind.delta
-        else if (shouldFoldPostingSuffix(root, checkpoint.delta_segment_count, source_wal_bytes))
+        else if (prefix != null or shouldFoldPostingSuffix(root, checkpoint.delta_segment_count, source_wal_bytes))
             ExperimentalPostingCheckpointKind.compact_deltas
         else
             ExperimentalPostingCheckpointKind.full;
@@ -14418,6 +14480,7 @@ pub const HBCIndex = struct {
             .owner_alloc = self.alloc,
             .bench_arm = self.bench_arm,
             .pacing = .{
+                .prefix = prefix,
                 .compose = if (builtin.is_test) self.compose_checkpoint_test else {},
                 .pause_for_close = if (builtin.is_test) self.pause_checkpoint_for_close_test else {},
                 .pause = .{ .short_writes = kind == .delta and @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DELTA_WRITE_SLICE") },
@@ -17393,10 +17456,11 @@ pub const HBCIndex = struct {
             if (reuse_delta_rows) {
                 // Acceleration-only deltas need not contain a logical state
                 // record, so their rows are absent from `latest`.
-                var rows = root.delta_scan_blocks.keyIterator();
-                while (rows.next()) |id| {
+                var rows = root.delta_scan_blocks.iterator();
+                while (rows.next()) |row| {
                     try scan.visit();
-                    try changed.put(alloc, id.*, {});
+                    if (row.value_ptr.segment_index <= scan.retainedDeltas()) continue;
+                    try changed.put(alloc, row.key_ptr.*, {});
                 }
             }
             var payload_checks: u64 = 0;
@@ -17808,6 +17872,10 @@ pub const HBCIndex = struct {
                 if (if (posting_rows.isManifest(value_bytes)) null else experimentalPostingSegmentPatchKind(record_kind)) |patch_kind| {
                     const lookup_start = nowNs();
                     const patch = encode: {
+                        // An all-delta fold can diff against the original base.
+                        // With a retained prefix the base may be shadowed, so
+                        // emit the complete resolved value instead.
+                        if (scan.retainedDeltas() != 0) break :encode null;
                         if (builtin.is_test) if (pacing) |worker| if (worker.fixture_wal) |wal| {
                             // Only skip the optional diff. The pinned value is
                             // authoritative even when a later mutation exists.
@@ -35778,6 +35846,11 @@ fn testCheckpointDuringCapture(commit: bool) !void {
 }
 
 test "native suffix checkpoint preserves pinned readers tombstones and a concurrent WAL tail across restart" {
+    try exerciseSuffixCheckpoint(0);
+    try exerciseSuffixCheckpoint(4);
+}
+
+fn exerciseSuffixCheckpoint(keep: u8) !void {
     var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
     defer allocator_state.deinit();
     const alloc = allocator_state.allocator();
@@ -35915,7 +35988,7 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
         try Fixture.checkpoint(&idx, .full);
         try std.testing.expect(idx.nativePostingBaseHasVectors());
         const fold_override = @import("dense_perf_experiments.zig").enabledOverride("ANTFLY_EXPERIMENT_COMPACT_POSTING_DELTAS");
-        const expect_fold = fold_override orelse true;
+        const expect_fold = keep != 0 or (fold_override orelse true);
         {
             // Simulate eight small physical updates at one applied sequence.
             const original = idx.retainCurrentExperimentalPostingReadGeneration().?;
@@ -35926,6 +35999,7 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
                 var txn = try idx.beginWriteTxn();
                 defer txn.abort();
                 try idx.putMetadata(&txn, 1, if (i % 2 == 0) "first" else "latest");
+                if (keep != 0 and i == 1) try idx.putMetadata(&txn, 2, "prefix-only");
                 try idx.finishWriteTxn(&txn);
                 try idx.persistExperimentalPostingSidecarAtAppliedSequence(2, .{});
                 try Fixture.checkpoint(&idx, .delta);
@@ -35938,7 +36012,26 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
             // delta files put the combined input over the limit.
             const wal_budget = root.retained_segments[0].bytes().len / 8;
             try std.testing.expectEqual(fold_override orelse false, shouldFoldPostingSuffix(root, managedPostingMaxDeltaSegments, wal_budget));
+            if (keep != 0) {
+                idx.keep_deltas_test = keep;
+                const store = &idx.experimental_posting_write_store.?;
+                const current = store.checkpoint.?;
+                var stale = posting_segment_store_mod.RetainedPrefix.capture(current, root.retained_segments, store.root_dir, keep) orelse return error.MissingTier;
+                // Even a change in a segment selected for retirement invalidates
+                // the prepared output. Reject before changing any WAL or file.
+                stale.source[current.delta_segment_count].checksum ^= 1;
+                const next = current.latestSegmentGeneration() + 1;
+                const receipt: posting_segment_store_mod.StagedCheckpointSegment = .{
+                    .generation = next,
+                    .bytes = 1,
+                    .checksum = 0,
+                    .admission_checksum = 0,
+                    .prefix = stale,
+                };
+                try std.testing.expectError(error.InvalidStagedPostingSegment, store.prepareStagedReceiptPreservingWalTail(next, 2, 0, receipt, .compact_deltas));
+            }
             try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, null));
+            idx.keep_deltas_test = null;
             const build = idx.experimental_posting_checkpoint_build.?;
             try std.testing.expectEqual(if (expect_fold) ExperimentalPostingCheckpointKind.compact_deltas else .full, build.kind);
             build.awaitCompletion();
@@ -35947,8 +36040,17 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
             const installed = idx.retainCurrentExperimentalPostingReadGeneration().?;
             defer installed.release();
             try std.testing.expectEqual(expect_fold, base_bytes == experimentalPostingRootState(installed).?.retained_segments[0].bytes().ptr);
-            try std.testing.expectEqual(@as(usize, @intFromBool(expect_fold)), idx.experimental_posting_write_store.?.deltaSegmentCount());
+            try std.testing.expectEqual(@as(usize, @intFromBool(expect_fold)) + keep, idx.experimental_posting_write_store.?.deltaSegmentCount());
+            const retained = experimentalPostingRootState(installed).?.retained_segments;
+            var sum: u64 = 0;
+            for (retained, 0..) |segment, i| {
+                sum += segment.bytes().len;
+                if (i < @as(usize, keep) + 1 and expect_fold)
+                    try std.testing.expectEqual(root.retained_segments[i].bytes().ptr, segment.bytes().ptr);
+            }
+            try std.testing.expectEqual(sum, idx.experimental_posting_write_store.?.segment_bytes);
             try std.testing.expectEqualStrings("latest", (try installed.value(1, .vector_metadata)).?);
+            if (keep != 0) try std.testing.expectEqualStrings("prefix-only", (try installed.value(2, .vector_metadata)).?);
             try std.testing.expectEqualStrings("document", (try original.value(1, .vector_metadata)).?);
         }
 
@@ -35961,7 +36063,7 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
         try Fixture.insert(&idx, 4);
         try idx.persistExperimentalPostingSidecarAtAppliedSequence(4, .{});
         try Fixture.checkpoint(&idx, .delta);
-        try std.testing.expectEqual(@as(usize, if (expect_fold) 3 else 2), idx.experimental_posting_write_store.?.deltaSegmentCount());
+        try std.testing.expectEqual(@as(usize, if (expect_fold) 3 else 2) + keep, idx.experimental_posting_write_store.?.deltaSegmentCount());
 
         // Give the fold real WAL debt. A scan-only build cannot free WAL
         // capacity and must not enter the replay handoff lane.
@@ -35978,7 +36080,11 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
         const before = idx.retainCurrentExperimentalPostingReadGeneration().?;
         defer before.release();
         const retained_base = experimentalPostingRootState(before).?.retained_segments[0].bytes().ptr;
+        // The retained prefix still contains vector 1. Its tombstone must
+        // survive a second suffix fold and an independently appended tail.
+        if (keep != 0) idx.keep_deltas_test = keep;
         try std.testing.expect(try idx.startExperimentalPostingCheckpointBuild(&idx.experimental_posting_write_store.?, .compact_deltas));
+        idx.keep_deltas_test = null;
         // Deterministic handoff gate: the source commit below must not race
         // publication and accidentally skip the staged-reader/rebase checks.
         idx.experimental_posting_checkpoint_build.?.awaitCompletion();
@@ -36074,7 +36180,7 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
             manager.dense_checkpoint_yield = false;
             manager.dense_checkpoint_during_capture = false;
         }
-        try std.testing.expectEqual(@as(usize, 1), idx.experimental_posting_write_store.?.deltaSegmentCount());
+        try std.testing.expectEqual(@as(usize, 1) + keep, idx.experimental_posting_write_store.?.deltaSegmentCount());
         try std.testing.expectEqual(@as(u64, 4), idx.experimental_posting_write_store.?.checkpoint.?.covered_source_sequence);
         try std.testing.expect(idx.experimental_posting_write_store.?.wal_committed_bytes > 0);
         const after = idx.retainCurrentExperimentalPostingReadGeneration().?;
@@ -36172,6 +36278,7 @@ test "native suffix checkpoint preserves pinned readers tombstones and a concurr
     defer txn.abort();
     try std.testing.expect((try reopened.getMetadataInTxn(&txn, 1)) == null);
     try std.testing.expectEqualStrings("document", (try reopened.getMetadataInTxn(&txn, 5)).?);
+    if (keep != 0) try std.testing.expectEqualStrings("prefix-only", (try reopened.getMetadataInTxn(&txn, 2)).?);
 
     // Hold a prepared fold in the slot until the stable-tip owner requests a
     // full checkpoint. The join must finish with a flat, readable generation.
@@ -47978,7 +48085,11 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
         }
 
         pub fn publish(idx: *HBCIndex, layout: Layout, through: usize, collapse: bool) !fixture.CheckpointCost {
-            if (collapse and idx.experimental_posting_write_store.?.deltaSegmentCount() != 3) return error.MissingDeltaChain;
+            const tier = collapse and platform.env.getenvBool("ANTFLY_BENCH_TIER_BOUNDARY");
+            if (collapse and idx.experimental_posting_write_store.?.deltaSegmentCount() != @as(usize, if (tier) 8 else 3)) return error.MissingDeltaChain;
+            const partial = tier and platform.env.getenvBool("ANTFLY_BENCH_FORCE_TIER");
+            if (partial) idx.keep_deltas_test = 4;
+            defer idx.keep_deltas_test = null;
             const kind: ExperimentalPostingCheckpointKind = if (layout == .full) .full else .delta;
             const cold_chain = layout == .delta and platform.env.getenvBool("ANTFLY_BENCH_COLD_PATCH_CHAIN");
             const transition = layout == .rows and platform.env.getenvBool("ANTFLY_BENCH_ROW_TRANSITION") and idx.experimental_posting_write_store.?.deltaSegmentCount() == 3;
@@ -47999,9 +48110,11 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
             else
                 null;
             const started = nowNs();
-            const trigger: HBCIndex.CheckpointTrigger = if (layout == .rows) .wal else .explicit;
-            if (!try idx.startPostingCheckpointFor(&idx.experimental_posting_write_store.?, kind, trigger)) return error.BuildNotStarted;
+            const trigger: HBCIndex.CheckpointTrigger = if (layout == .rows or tier) .wal else .explicit;
+            if (!try idx.startPostingCheckpointFor(&idx.experimental_posting_write_store.?, if (tier) null else kind, trigger)) return error.BuildNotStarted;
             const build = idx.experimental_posting_checkpoint_build.?;
+            const retained = if (build.pacing.prefix) |p| p.count else 0;
+            const folded = build.kind == .compact_deltas;
             build.awaitCompletion();
             if (build.build_error) |err| return err;
             const prepared = nowNs();
@@ -48036,7 +48149,7 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                 const last_io = try device_io.Device.sample() orelse return error.MissingBenchmarkDevice;
                 const delta = try last_io.difference(first);
                 if (!cold_suffix and (delta.reads == 0 or delta.bytes == 0)) return error.MissingColdBaseReads;
-                if (collapse) {
+                if (collapse and !tier) {
                     var prior = first;
                     for (phase_io ++ [_]?device_io.Device{last_io}, [_][]const u8{ "overlay", "topology", "scans", "directory", "seal_readers_publish" }) |sample, name| {
                         const boundary = sample orelse return error.MissingPhaseCounter;
@@ -48144,7 +48257,14 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                     through, result.scan_build.pending_checked, patches.member_hints, result.scan_build.discovery_ns, patches.scan_padding_bytes, platform.env.getenvBool("ANTFLY_BENCH_TIGHT_SCAN_EDGES"),
                 });
             }
-            if (collapse) {
+            if (tier) {
+                if (partial and retained != 4) return error.IncompleteFold;
+                if (segments.len != 1 + @as(usize, @intFromBool(folded)) + retained) return error.IncompleteFold;
+                var retained_bytes: u64 = 0;
+                for (gen.root.?.retained_segments) |segment| retained_bytes += segment.bytes().len;
+                if (retained_bytes != idx.experimental_posting_write_store.?.segment_bytes) return error.BadSegmentAccounting;
+                std.debug.print("checkpoint_tier through={} kept={} depth={} retained_bytes={} wal={} written={} build_ns={} publish_ns={}\n", .{ through, retained, segments.len - 1, retained_bytes, wal, result.segment_len, prepared - started, installed - prepared });
+            } else if (collapse) {
                 if (segments.len != 1) return error.IncompleteFlatten;
                 if (platform.env.getenvBool("ANTFLY_BENCH_FLATTEN_HASH")) {
                     const bytes_on_disk = gen.root.?.retained_segments[0].bytes();

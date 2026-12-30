@@ -20,7 +20,7 @@ import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
 import passage_retained_pressure as pressure
-from passage_retained_report import comparison
+from passage_retained_report import admission_burst, comparison
 
 
 def fixture():
@@ -84,6 +84,148 @@ def fixture():
 
 
 class RetainedPressureTest(unittest.TestCase):
+    def test_release_requires_positive_cost_and_observed_pages(self):
+        for observation in [
+            dict(released_pages=1),
+            dict(release_ns=1),
+            dict(release_ns=1, released_pages=1),  # Nothing resident at open.
+            dict(release_ns=-1, released_pages=0),
+        ]:
+            with self.assertRaises(ValueError):
+                comparison([fixture() | observation])
+
+    def test_psi_optional_but_monotonic_when_observed(self):
+        def read(name):
+            if name == "cpu.stat":
+                return ["usage_usec 120", "system_usec 10"]
+            if name == "memory.pressure":
+                raise FileNotFoundError
+            return ["some avg10=0.10 total=3", "full avg10=0.00 total=1"]
+
+        self.assertEqual(
+            {"cpu_us": 120, "io_stall_us": 1}, pressure.pressure_counters(read)
+        )
+        with self.assertRaises(ValueError):
+            pressure.pressure_counters(lambda _: ["usage_usec invalid"])
+        probe = fixture()
+        for i, row in enumerate(probe["samples"]):
+            row["memory_io"].update(cpu_us=100 * i, io_stall_us=i)
+        interval = comparison([probe])[0]["passes"][0]["interval"]
+        self.assertEqual((200, 2), (interval["cpu_us"], interval["io_stall_us"]))
+        probe["samples"][3]["memory_io"]["cpu_us"] = 0
+        with self.assertRaises(ValueError):
+            comparison([probe])
+        del probe["samples"][3]["memory_io"]["cpu_us"]
+        with self.assertRaises(ValueError):
+            comparison([probe])
+
+    def test_before_bypass_excludes_open_and_partial_stride(self):
+        samples = [
+            dict(completed=6 * i, first=2, scan=int(i == 2), hits=3, misses=5 + 8 * i)
+            for i in range(3)
+        ]
+        self.assertEqual(
+            dict(activated=True, completed=6, hits=0, misses=8),
+            admission_burst(samples),
+        )
+        self.assertFalse(admission_burst(samples[:2])["activated"])
+        self.assertEqual(0, admission_burst(samples[1:])["misses"])
+
+    def test_memory_boundaries_and_ledger(self):
+        def sample(n):
+            return dict(
+                completed=n,
+                small=13,
+                medium=27,
+                large=10,
+                live=50,
+                origins=[35] + [0] * 15,
+                unclassified=2,
+                charged=7,
+                lsm=None,
+                maps=0,
+                hbc=3,
+                workspace=n,
+                postings=0,
+                directory=2,
+            )
+
+        series = [sample(n) for n in (0, 3, 5, 8, 10)]
+        pressure.validate_memory(series, 5, 2, 3, True)
+        for bad in [series[1:], series[:-1], [*series, sample(11)]]:
+            with self.assertRaises(ValueError):
+                pressure.validate_memory(bad, 5, 2, 3, True)
+        for changes in [
+            dict(live=51),
+            dict(origins=None),
+            dict(origins=[35]),
+            dict(maps=False),
+            dict(large=None),
+            dict(lsm=0),
+            dict(directory=-1),
+            dict(unclassified=1),
+        ]:
+            with self.assertRaises(ValueError):
+                pressure.validate_memory(
+                    [*series[:-1], series[-1] | changes], 5, 2, 3, True
+                )
+        probe = fixture() | {"memory": [sample(i) for i in range(5)]}
+        report = comparison([probe])[0]["passes"]
+        self.assertEqual(report[1]["allocation"]["before"]["completed"], 2)
+        self.assertEqual(report[1]["allocation"]["sampled_peak"]["workspace"], 4)
+        with self.assertRaises(ValueError):
+            comparison([probe, fixture()])
+        plain = [
+            row
+            | dict.fromkeys(
+                ("live", "small", "medium", "large", "origins", "unclassified")
+            )
+            for row in probe["memory"]
+        ]
+        pressure.validate_memory(plain, 2, 2, 1, False)
+        with self.assertRaises(ValueError):
+            comparison([probe, probe | {"memory": plain}])
+
+    def test_admission_counters_require_active_cache_and_monotonic_samples(self):
+        memory = [dict(completed=i, lsm=8) for i in (0, 3)]
+        counters = [
+            dict(
+                completed=i,
+                high_io=1,
+                high_memory=0,
+                first=1,
+                reuse=i,
+                scan=i,
+                hits=i,
+                misses=i,
+                transient=i,
+            )
+            for i in (0, 3)
+        ]
+        pressure.validate_admission(counters, memory, 64)
+        for invalid in [
+            [],
+            counters[:1],
+            [counters[0], counters[1] | {"first": 0}],
+            [counters[0], counters[1] | {"completed": 2}],
+        ]:
+            with self.assertRaises(ValueError):
+                pressure.validate_admission(invalid, memory, 64)
+        with self.assertRaises(ValueError):
+            pressure.validate_admission(counters, memory, 0)
+
+        table = dict(hits=6, misses=8, loads=4, evictions=2, bytes=5, data_bytes=3)
+        first = counters[0] | {"table": table}
+        last = counters[1] | {"table": table | {"loads": 5, "bytes": 3}}
+        pressure.validate_admission([first, last], memory, 64)
+        for malformed in [
+            counters[1],
+            last | {"table": table | {"loads": 3}},
+            last | {"table": table | {"data_bytes": 4}},
+        ]:
+            with self.assertRaises(ValueError):
+                pressure.validate_admission([first, malformed], memory, 64)
+
     def test_stage_accounting(self):
         row = dict(
             stage_io=dict(
@@ -117,6 +259,54 @@ class RetainedPressureTest(unittest.TestCase):
                     "payload": row["stage_io"]["payload"] | {key: bad}
                 }
                 pressure.stage_totals([row | {"stage_io": broken}])
+
+    def test_index_report_subtracts_counters_but_preserves_gauges(self):
+        probe = fixture() | dict(cache_mib=128, memory=[], admission=[])
+        for i in range(5):
+            probe["admission"].append(
+                dict(
+                    completed=i,
+                    high_io=0,
+                    high_memory=0,
+                    first=0,
+                    reuse=0,
+                    scan=0,
+                    hits=i,
+                    misses=i,
+                    transient=0,
+                    table=dict(
+                        hits=i,
+                        misses=i * 2,
+                        evictions=i,
+                        loads=50 + i,
+                        bytes=6 - i,
+                        data_bytes=i,
+                    ),
+                )
+            )
+            probe["memory"].append(
+                dict(
+                    completed=i,
+                    live=None,
+                    small=None,
+                    medium=None,
+                    large=None,
+                    origins=None,
+                    unclassified=None,
+                    charged=8,
+                    lsm=8,
+                    maps=0,
+                    hbc=0,
+                    workspace=0,
+                    postings=0,
+                    directory=0,
+                )
+            )
+        report = comparison([probe])[0]["passes"]
+        self.assertEqual(2, report[1]["table"]["loads"])
+        self.assertEqual(2, report[1]["table"]["bytes"])
+        self.assertEqual(4, report[1]["table"]["data_bytes"])
+        self.assertEqual(2, report[1]["before_bypass"]["misses"])
 
     def test_returns_are_distinct_from_io(self):
         [report] = comparison([fixture()])
