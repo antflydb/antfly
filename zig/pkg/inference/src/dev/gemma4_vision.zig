@@ -78,6 +78,10 @@ pub fn vision(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
     defer store.close();
     store.sandwich_tower = sandwich;
     store.planned_audio = sandwich;
+    // As a loaded model's projector does: the tower's BF16 matrices bind in
+    // place and keep their prepared slots between passes.
+    store.provider_slot_sources = model.session.backend() == .metal and
+        @import("../execution/gemma4_native_plan.zig").metalProjectorProviderSlotsAllowed();
     if (max_tokens) |cap| store.max_image_tokens = cap;
     var images: [8][]const u8 = undefined;
     @memset(images[0..batch], bytes);
