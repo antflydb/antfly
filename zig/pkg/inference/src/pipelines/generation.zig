@@ -504,6 +504,9 @@ pub const GenerationConfig = struct {
     /// Measurement: planned rounds run one at a time instead of launching
     /// the next before the current one is read.
     speculation_unpipelined: bool = false,
+    /// Measurement: a forced draft on the planned route runs planned rounds
+    /// (`plannedRoundsRequested`) instead of planned greedy decode.
+    planned_rounds: bool = false,
     /// Explicit calibration state for auto speculative decoding. Unknown Gemma4
     /// MTP buckets stay target-only unless callers opt into probing or provide
     /// a previously positive calibration result.
@@ -2309,12 +2312,14 @@ pub fn plannedSpeculationRequested(backend: ops.BackendKind, target: gpt_mod.Con
 }
 
 /// Whether a request on the planned route (`plannedSpeculationRequested`)
-/// drafts as planned rounds: when it forces speculation. Auto speculation
-/// there decodes as planned greedy steps and never loads the assistant,
-/// since rounds trail greedy decode at every measured context
-/// (docs/design/inference/plan-execution.md, "Planned speculative rounds").
+/// drafts as planned rounds: only a measurement that forces speculation and
+/// asks for them (`planned_rounds`). Every other request there decodes as
+/// planned greedy steps, with the same tokens, and never loads the
+/// assistant: at the Gemma 4 assistants' acceptance (0.36-0.42 at k = 2)
+/// rounds trail planned greedy decode at every measured context
+/// (docs/design/inference/plan-execution.md, "Forced drafts on the planned route").
 pub fn plannedRoundsRequested(config: GenerationConfig) bool {
-    return config.planned_speculation and config.speculation_policy == .force;
+    return config.planned_speculation and config.planned_rounds and config.speculation_policy == .force;
 }
 
 const requiresCudaDecodeGraphBeforeEagerFallback = decoder_routes.requiresCudaDecodeGraphBeforeEagerFallback;

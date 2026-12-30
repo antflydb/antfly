@@ -20004,6 +20004,23 @@ pub const Node = struct {
                     draft_gpt_config = draft_cfg;
                     load_draft_backend = false;
                 }
+            } else if (config.speculation_policy == .force) planned_route: {
+                // A forced Gemma 4 assistant draft for a target on planned
+                // steps decodes as planned greedy steps, with the same
+                // tokens, as the CLI's does (`generation.plannedRoundsRequested`):
+                // the assistant is not loaded.
+                var draft_manifest = self.loadBoundManifest(ctx.allocator, draft_model_path, false, self.bindModelSelection(draft_model_path_selection, execution_control)) catch break :planned_route;
+                defer draft_manifest.deinit();
+                const draft_cfg = session_factory.loadGptConfigFromModelDir(ctx.allocator, draft_model_path, draft_manifest) catch break :planned_route;
+                const target_kind: ops.BackendKind = switch (backend_kind) {
+                    .native => .native,
+                    .metal => .metal,
+                    .cuda => .cuda,
+                };
+                if (generation.plannedSpeculationRequested(target_kind, gpt_config, draft_cfg, config)) {
+                    draft_gpt_config = draft_cfg;
+                    load_draft_backend = false;
+                }
             }
             if (load_draft_backend) {
                 draft_model_handle = if (backend_selection.native_choice != .auto) blk: {
