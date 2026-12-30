@@ -10390,7 +10390,8 @@ What changed (code, read and measured as noted):
   loads Inkling 2 on the ops forward instead of the resident session
   (CUDA or Metal, safetensors only), through a plan by default
   (`ANTFLY_INKLING2_OPS_PLAN=0` turns the plan off). One request at a
-  time; no DSpark, prompt lookup or KV matching yet.
+  time; no DSpark or KV matching yet. (Updated: prompt lookup drafts,
+  verified by several-row steps, landed in 4e0d3c8bfe.)
 - **Backend fixes found on the way:** CUDA `indexedRowRms` norms each run
   of consecutive ids in one launch (a block of stack rows was one launch a
   row) and gathers long scattered id lists by device ids; Metal's takes
@@ -10620,7 +10621,8 @@ tensor-core prefill tiles use at most 2 (about 390 MB to save).
 - **Answer agreement counts** for the ops session against vLLM and
   llama.cpp, and the GGUF/mmproj pair on the ops path (safetensors only).
 - **Serving features** of the resident session absent from the ops one:
-  DSpark, prompt lookup, KV matching, concurrent requests, admission.
+  DSpark, KV matching, concurrent requests, admission. (Prompt lookup
+  landed later, in 4e0d3c8bfe.)
 
 ### Batched decode on the ops session: design, 2026-12-28
 
@@ -12303,11 +12305,12 @@ executor, not kernels: the 4,096-word row, which is GPU-bound, is within
 
 **Not done.**
 
-- The plan is not the default (`planned_by_default = false`): CUDA is 25 to
-  55% behind the direct path at 80 and 384 words and 2–7% behind on the
-  long rows; Metal is level or ahead except 80 words (5% behind). Until
-  that holds, the direct path, the `relative_boundary` region and the
-  captured program path stay; nothing was deleted.
+- (Updated: superseded by c85f6c443b, which deleted the `relative_boundary`
+  region and GLiNER2.5's direct path; the plan is the only extraction
+  route.) At the time the plan was not the default (`planned_by_default =
+  false`): CUDA was 25 to 55% behind the direct path at 80 and 384 words
+  and 2–7% behind on the long rows; Metal was level or ahead except 80
+  words (5% behind).
 - The `relative_boundary` region also serves Laya and GLiNER fine-tuning
   (`finetune/seeded_device_state.zig`, `finetune/gliner/boundary_train_step.zig`)
   and the resident preparation of the Metal owner (`publishDerived`); those
@@ -15130,8 +15133,11 @@ The planned forward is the default wherever the backend has the ops
 serving session and in `generate`; `ANTFLY_DIFFUSIONGEMMA_PLANNED=0` keeps
 the resident forward. Removed: the direct-call flash adapters as public
 functions (now private to the op) and the phase-1 forward with host
-routes. Not removed: the resident forward, because Metal still serves from
-it (below) and it is the `=0` control.
+routes. Not removed then: the resident forward, because Metal still served
+from it (below) and it was the `=0` control. (Updated: since ca48830974
+Metal serves from the planned forward too, streaming its BF16 expert
+banks; the resident forward and the switch were deleted afterwards, see
+DiffusionGemma: the planned forward is the only text forward.)
 
 ### Tests
 
@@ -17847,10 +17853,9 @@ peak memory goes.
   (above).
 - The planned decoder's peak memory is 14 to 152 MiB over the eager
   one's. Small's is 14% over PyTorch's (1,010 against 884 MiB).
-- The non-plan Whisper code shared with Native and Metal is not deleted,
-  because Metal's float16 and quantized checkpoints and Native still need
-  it. That code includes the `profile.assigned` branches, the slot paths
-  and the CUDA dense-program opt-out.
+- (Updated.) The non-plan Whisper code shared with Native and Metal was
+  deleted the next day; the plan is the only Whisper decoder on every
+  backend (see Whisper on every backend: the plan is the only decoder).
 
 
 ## Whisper on every backend: the plan is the only decoder, 2026-12-28
@@ -18592,17 +18597,6 @@ tests, GPT plain KV steps through a plan, and the plan rewrite tests.
   prefill is still on the resident sessions, not the ops/plan forward,
   which is where further image work belongs.
 
-- **Whisper on CUDA** (see Whisper on CUDA: planned decode steps
-  relaunch one recording): the planned decoder relaunches one CUDA graph
-  per step. It is at or ahead of the eager one and of the fastest
-  reference on every size and clip, with two dense-clip exceptions: small
-  against whisper.cpp (which returns 24 words) and large-v3-turbo against
-  PyTorch). The dense clip's dropped words are fixed for every backend
-  (re-decoding a context-limited window without the previous text,
-  openai-whisper's prompt reset, and faster-whisper's choice of a failed
-  window): word error is now ahead of the best reference on every size but
-  tiny (74.3% against whisper.cpp's 70.8%). The plan's peak memory is 14 to 152 MiB over the eager
-  decoder's, and small's is 14% over PyTorch's.
 - **CUDA reference rows on the GB10** (see that section): behind the
   fastest reference are Whisper at every size and clip (3.9 to 6.1 times;
   float32 one-row projections and encoder attention), the Nemotron 3
