@@ -6847,13 +6847,9 @@ pub const NativeGenerationPipeline = struct {
     /// Whether a prompt chunk runs as a planned forward over the sequence's
     /// paged KV views (`plannedPrefillChunk`): where its decode steps will be
     /// planned, for chunks whose output is the KV, the last row's logits or
-    /// its greedy token. Metal by default; `ANTFLY_GPT_PLANNED_PREFILL=0`
-    /// turns it off and `=1` asks for it on other backends.
+    /// its greedy token, on Metal.
     fn plannedPrefillServes(self: *const NativeGenerationPipeline, decode_state: *const NativeDecodeState, request: decoder_prefill.ChunkRequest) bool {
-        const choice = platform.env.getenv("ANTFLY_GPT_PLANNED_PREFILL");
-        if (choice) |value| {
-            if (std.mem.eql(u8, value, "0")) return false;
-        } else if (self.cb.kind() != .metal) return false;
+        if (self.cb.kind() != .metal) return false;
         if (!self.plainKvEnabled() or self.compiledWholeModel() or self.draft_cb != null) return false;
         // A recurrent model's slots would advance over a chunk's rerun.
         if (self.gpt_config.family == .qwen3_5 or decode_state.recurrent_state_cache != null) return false;
