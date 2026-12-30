@@ -996,7 +996,7 @@ test "serverless multiprovider indexed root selection uses relative version two 
             _ = try selected.indexed.?.truncatePrefix("docs", 2);
             const collector = try a.create(Collector);
             defer a.destroy(collector);
-            collector.* = Collector.init(a, selected.indexed.?, std.testing.io);
+            collector.init(a, selected.indexed.?, std.testing.io);
             collector.step_interval_ns = 0;
             var finished = false;
             for (0..1024) |_| {

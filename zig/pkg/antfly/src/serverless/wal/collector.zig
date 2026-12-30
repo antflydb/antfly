@@ -70,7 +70,7 @@ pub const Collector = struct {
     io: std.Io,
     owner: [16]u8,
     versions: ?bool = null,
-    hints: [64]Hint = @splat(.{}),
+    hints: [64]Hint,
     hint_hand: usize = 0,
     last_now_ns: u64 = 0,
     next_work_ns: u64 = 0,
@@ -145,13 +145,15 @@ pub const Collector = struct {
         return .{ .owner = self.owner, .hint = hint, .root_len = root_len, .versions = self.versions, .last_now_ns = self.last_now_ns };
     }
     /// Keep the collector at a stable address after its first operation.
-    pub fn init(a: A, wal: *Wal, io: std.Io) Collector {
+    pub fn init(self: *Collector, a: A, wal: *Wal, io: std.Io) void {
         var owner: [16]u8 = undefined;
         io.random(&owner);
         if (std.mem.allEqual(u8, &owner, 0)) owner[0] = 1;
         var client = wal.client;
         client.allocator = a;
-        return .{ .alloc = a, .wal = wal, .client = client, .io = io, .owner = owner };
+        // Avoid materializing the entire hint directory as a static literal.
+        self.* = .{ .alloc = a, .wal = wal, .client = client, .io = io, .owner = owner, .hints = undefined };
+        @memset(&self.hints, .{});
     }
     pub fn wake(self: *@This(), namespace: []const u8) void {
         @import("antfly_platform").sync.lockYielding(&self.mutex);
@@ -754,7 +756,7 @@ test "serverless multiprovider native collector reclaims retired pages and retai
     defer before.deinit(a);
     const collector = try a.create(Collector);
     defer a.destroy(collector);
-    collector.* = Collector.init(a, &wal, std.testing.io);
+    collector.init(a, &wal, std.testing.io);
     collector.step_interval_ns = 0;
     var finished = false;
     var deleted: usize = 0;
@@ -815,7 +817,7 @@ const TestFixture = struct {
         self.wal.managed_reads = true;
         self.wal.read_clock = .{ .ptr = &self.now_ns, .now_fn = clock };
         self.collector = try a.create(Collector);
-        self.collector.* = Collector.init(a, &self.wal, self.io);
+        self.collector.init(a, &self.wal, self.io);
         self.collector.step_interval_ns = 0;
     }
     fn deinit(self: *@This()) void {
@@ -828,7 +830,7 @@ const TestFixture = struct {
     fn reopen(self: *@This()) !void {
         std.testing.allocator.destroy(self.collector);
         self.collector = try std.testing.allocator.create(Collector);
-        self.collector.* = Collector.init(std.testing.allocator, &self.wal, self.io);
+        self.collector.init(std.testing.allocator, &self.wal, self.io);
         self.collector.step_interval_ns = 0;
     }
     fn waitForSweep(self: *@This()) !void {
@@ -989,7 +991,7 @@ test "serverless multiprovider native collection preserves current HEADs with op
         _ = try wal.truncatePrefix("docs", 2);
         const collector = try a.create(Collector);
         defer a.destroy(collector);
-        collector.* = Collector.init(a, &wal, std.testing.io);
+        collector.init(a, &wal, std.testing.io);
         collector.step_interval_ns = 0;
         var finished = false;
         for (0..1024) |_| {
@@ -1377,7 +1379,8 @@ test "serverless multiprovider unified WAL collector traces large payloads acros
     var finished = false;
     var deleted: usize = 0;
     for (0..5000) |_| {
-        var collector = Collector.init(a, &wal, std.testing.io);
+        var collector: Collector = undefined;
+        collector.init(a, &wal, std.testing.io);
         if (state) |value| collector.restoreState(value);
         const result = try collector.step("docs", null);
         state = collector.suspendState("docs");
