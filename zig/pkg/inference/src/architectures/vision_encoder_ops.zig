@@ -178,8 +178,12 @@ pub const Encoder = struct {
     }
 
     fn layerBf16(self: Encoder, hidden: CT, l: *const Layer) !CT {
-        if (l.q == null or l.k == null or l.v == null or l.attention_scale == null or l.mlp_scale == null) return error.InvalidShape;
         const cb = self.cb;
+        // Consumed on every return: freed here on errors until the attention
+        // residual takes it.
+        var hidden_live = true;
+        errdefer if (hidden_live) cb.free(hidden);
+        if (l.q == null or l.k == null or l.v == null or l.attention_scale == null or l.mlp_scale == null) return error.InvalidShape;
         const rows = self.shape.rows;
         const w = self.config.width;
         var normalized = try self.norm(hidden, l.attention_norm, rows);
@@ -207,11 +211,13 @@ pub const Encoder = struct {
         };
         self.mark(.projections);
         const after_attention = blk: {
+            hidden_live = false;
             defer cb.free(update);
             defer cb.free(hidden);
             break :blk try self.scaledResidual(hidden, update, l.attention_scale.?);
         };
-        errdefer cb.free(after_attention);
+        var after_live = true;
+        errdefer if (after_live) cb.free(after_attention);
         normalized = try self.norm(after_attention, l.mlp_norm, rows);
         self.mark(.other);
         const wide = blk: {
@@ -223,6 +229,7 @@ pub const Encoder = struct {
             break :blk try self.linear(wide, l.down, rows, self.config.inner, w, .none);
         };
         self.mark(.projections);
+        after_live = false;
         defer cb.free(down);
         defer cb.free(after_attention);
         defer self.mark(.other);
@@ -234,9 +241,17 @@ pub const Encoder = struct {
     pub fn layers(self: Encoder, hidden: CT, all: []const Layer, consume: bool) !CT {
         var h = hidden;
         for (all, 0..) |*l, index| {
-            try self.cb.checkExecutionControl();
+            // Rows a layer made are the encoder's until returned; a layer
+            // that fails has already released its input.
+            self.cb.checkExecutionControl() catch |err| {
+                if (h != hidden) self.cb.free(h);
+                return err;
+            };
             h = try self.layerOwned(h, l, consume or index != 0);
-            if (self.capture) |c| try c.call(c.context, index, h);
+            if (self.capture) |c| c.call(c.context, index, h) catch |err| {
+                self.cb.free(h);
+                return err;
+            };
         }
         return h;
     }
@@ -460,4 +475,25 @@ pub fn encodePlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, key
             else => return failure,
         }
     }
+}
+
+test "a consuming BF16 layer releases its input when it fails before the attention residual" {
+    const native_compute = @import("../ops/native_compute.zig");
+    const allocator = std.testing.allocator;
+    var store = native_compute.WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
+    defer native_compute.deinitPrefetchQueue(&store);
+    var compute = native_compute.NativeCompute.init(allocator, &store, null);
+    defer compute.deinit();
+    const cb = ComputeBackend{ .ptr = &compute, .vtable = &native_compute.vtable_impl };
+    const weight = try cb.fromFloat32Shape(&.{ 1, 0, 0, 1 }, &.{ 2, 2 });
+    defer cb.free(weight);
+    const norm: Norm = .{ .gamma = weight, .beta = weight };
+    const projection: Linear = .{ .weight = weight };
+    // No Q/K/V projections: the layer refuses the shape before any stage.
+    const layer: Layer = .{ .attention_norm = norm, .out = projection, .mlp_norm = norm, .up = projection, .down = projection };
+    const e: Encoder = .{ .cb = &cb, .config = .{ .width = 2, .heads = 1, .head_dim = 2, .inner = 2, .epsilon = 1e-6 }, .shape = .{ .rows = 2 } };
+    // Two layers: the first input is the caller's, consumed on the error
+    // too; std.testing.allocator reports the leak otherwise.
+    const hidden = try cb.fromFloat32Shape(&.{ 1, 2, 3, 4 }, &.{ 2, 2 });
+    try std.testing.expectError(error.InvalidShape, e.layers(hidden, &.{ layer, layer }, true));
 }
