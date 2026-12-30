@@ -8407,7 +8407,9 @@ test "quant kernel compiler generated artifact manifest maps to route candidates
                 } else {
                     try std.testing.expect(!artifact.production_enabled);
                     if (cudaRuntimeWiredDevCandidate(artifact)) {
-                        try std.testing.expect(artifactRuntimeGateEnv(artifact) != null);
+                        // CUDA candidates follow the device route defaults; no
+                        // environment variable gates them.
+                        try std.testing.expect(artifactRuntimeGateEnv(artifact) == null);
                     } else {
                         try std.testing.expect(!artifactRuntimeWired(artifact));
                     }
