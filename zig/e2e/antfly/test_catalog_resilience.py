@@ -64,10 +64,10 @@ def catalog_cluster(request):
     )
     setup_complete = False
     try:
-        if backend == "quepaxa":
-            cluster.enroll_topology_voters(cluster.data_nodes)
-        else:
+        if backend != "quepaxa":
             wait_for_catalog_protocol(cluster)
+        if backend:
+            cluster.enroll_topology_voters(cluster.data_nodes)
         setup_complete = True
         yield cluster
     finally:
