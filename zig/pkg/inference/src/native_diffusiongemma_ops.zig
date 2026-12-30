@@ -35,17 +35,28 @@ const arithmetic = @import("architectures/diffusion_gemma_arithmetic.zig");
 const diffusion_media = @import("pipelines/diffusion_media.zig");
 const CudaCompute = if (build_options.enable_cuda) @import("ops/cuda/cuda_compute.zig").CudaCompute else void;
 
-const Backend = enum { cuda };
+const Backend = enum { cuda, metal };
+const MetalCompute = if (build_options.enable_metal) @import("ops/metal_compute.zig").MetalCompute else void;
+const HostedStore = @import("ops/gpu_hosted_store.zig").WeightStore;
 
 const Opened = struct {
     cb: ops.ComputeBackend,
-    store: *native.WeightStore,
-    compute: *if (build_options.enable_cuda) CudaCompute else void,
+    store: ?*native.WeightStore = null,
+    compute: *if (build_options.enable_cuda) CudaCompute else void = undefined,
+    metal: ?*MetalCompute = null,
+    hosted: ?*HostedStore = null,
 
     fn close(self: *Opened, allocator: std.mem.Allocator) void {
+        if (self.metal) |metal| {
+            if (comptime build_options.enable_metal) metal.deinit();
+            allocator.destroy(metal);
+            self.hosted.?.lazy_weights.deinit(allocator);
+            allocator.destroy(self.hosted.?);
+            return;
+        }
         compute_factory.closeCuda(allocator, self.compute);
-        self.store.deinitOwned();
-        allocator.destroy(self.store);
+        self.store.?.deinitOwned();
+        allocator.destroy(self.store.?);
     }
 };
 
@@ -66,6 +77,16 @@ fn open(allocator: std.mem.Allocator, backend: Backend) !Opened {
             try compute.attachLazyHostStore(store);
             const cb = try compute_factory.acquireCuda(compute, null);
             return .{ .cb = cb, .store = store, .compute = compute };
+        },
+        .metal => {
+            if (comptime !build_options.enable_metal) return error.MetalNotEnabled;
+            const hosted = try allocator.create(HostedStore);
+            errdefer allocator.destroy(hosted);
+            hosted.* = .{ .allocator = allocator, .prefix = "", .lazy_weights = .empty };
+            const metal = try allocator.create(MetalCompute);
+            errdefer allocator.destroy(metal);
+            metal.* = try MetalCompute.init(allocator, hosted, null);
+            return .{ .cb = metal.computeBackend(), .metal = metal, .hosted = hosted };
         },
     }
 }
