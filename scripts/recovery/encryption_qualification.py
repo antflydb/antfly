@@ -104,6 +104,7 @@ AUTHORIZATION_TESTS = (
     "statement participant protocol preflight skips busy voters inside one fenced observation",
     "distributed graph metric post processing applies max results after filter and order decoder ownership failures",
     "distributed txn acknowledgement windows enforce direct proof authority through reply decoding",
+    "distributed txn acknowledgement windows reject compact or revoked owner replies before serialization",
     "distributed reachable pins owner pages across cycles, exclusions and incoming edges",
     "metadata route authority client bounds and strictly decodes statement grants and split deliveries",
     "statement recovery never rebinds a rejected installation batch to another voter",

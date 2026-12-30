@@ -23,7 +23,7 @@ identify the builds tested. Earlier results stay attached to those builds.
 
 Merge `60f12d25ad` includes main through `7c57786b03`. The
 [release runner](../../scripts/recovery/encryption_release.py) requires
-29 engine regressions, including bounded proof recovery for 4,096 ranges
+30 engine regressions, including bounded proof recovery for 4,096 ranges
 and independent tests of storage ownership, revocation and expiry. A
 successful compile or a skipped case cannot supply a passing receipt.
 The [declaration check](../../scripts/ci/test_zig_scratch_policy.py)

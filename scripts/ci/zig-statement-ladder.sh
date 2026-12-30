@@ -81,6 +81,7 @@ if [[ "$stage" == release ]]; then
         "source vector migration checks a resumed private stage against the acknowledged length"
         "distributed graph metric post processing applies max results after filter and order decoder ownership failures"
         "distributed txn acknowledgement windows enforce direct proof authority through reply decoding"
+        "distributed txn acknowledgement windows reject compact or revoked owner replies before serialization"
         "distributed reachable pins owner pages across cycles, exclusions and incoming edges"
         "metadata route authority client bounds and strictly decodes statement grants and split deliveries"
         "statement hybrid scale authenticates 4096 placements across a cold checkpoint"

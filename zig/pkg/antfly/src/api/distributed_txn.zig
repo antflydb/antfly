@@ -324,19 +324,28 @@ const StatementInstallRequest = struct {
     }
 };
 
+// Keep the owner RPC's deadline error stable on both sides of dispatch.
+// RoutingBudget also checks revocation first, including when already expired.
+fn checkInstallBudget(budget: InstallBudget) !void {
+    budget.checkpoint() catch |err| switch (err) {
+        error.CatalogRoutingSnapshotTimeout => return error.Timeout,
+        else => return err,
+    };
+    if (budget.deadline_ns == null) return error.Timeout;
+}
+
 pub fn installStatement(installer: StatementInstaller, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, body: []const u8, budget: table_catalog.RoutingBudget) !InstallationReply {
     if (body.len > contract.max_merge_page_request_bytes) return error.InvalidInstallRequest;
     const parsed = record_reader.parseFromSlice(StatementInstallRequest, alloc, body, .{}) catch return error.InvalidInstallRequest;
     defer parsed.deinit();
     try parsed.value.validate(group_id, table_name);
-    try budget.checkpoint();
-    if (budget.deadline_ns == null) return error.Timeout;
+    try checkInstallBudget(budget);
     if (parsed.value.action != .merge_page and body.len > 4096) return error.InvalidInstallRequest;
     const reply = try dispatchStatementInstall(installer, alloc, parsed.value, budget);
     errdefer if (reply == .merge_page) alloc.free(reply.merge_page);
     // Owner work can outlive its authority. A compact staged receipt cannot
     // cross the direct RPC boundary even when a local callback returns it.
-    try budget.checkpoint();
+    try checkInstallBudget(budget);
     if (reply != .merge_page) try reply.requireDirectEvidence();
     return reply;
 }
@@ -9791,6 +9800,9 @@ fn implementationTests() type {
             try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 42, "docs", body, budget));
             owner.mode = .revoke;
             try std.testing.expectError(error.Canceled, installStatement(installer, a, 42, "docs", body, budget));
+            var expired = budget;
+            expired.deadline_ns = 0;
+            try std.testing.expectError(error.Canceled, installStatement(installer, a, 42, "docs", body, expired));
             owner.stop.store(false, .release);
             request.action = .{ .merge_page = .{ .index = 1, .copy = @splat(2) } };
             const page_body = try std.json.Stringify.valueAlloc(a, request, .{});
@@ -9858,6 +9870,7 @@ fn implementationTests() type {
             defer a.free(body);
             try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 43, "docs", body, .init(deadline)));
             try std.testing.expectError(error.InvalidInstallRequest, installStatement(installer, a, 42, "other", body, .init(deadline)));
+            try std.testing.expectError(error.Timeout, installStatement(installer, a, 42, "docs", body, .init(null)));
             try std.testing.expectError(error.Timeout, installStatement(installer, a, 42, "docs", body, .init(0)));
             try std.testing.expectEqual(0, receiver.calls);
             const ack = try installStatement(installer, a, 42, "docs", body, .init(deadline));
