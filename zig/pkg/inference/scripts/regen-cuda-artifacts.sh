@@ -433,7 +433,6 @@ required_symbols=(
   antfly_cluster_screen_select
   antfly_cluster_screen_candidates
   antfly_cluster_screen_final
-  antfly_probability_top8_f32_128
   antfly_gemma4_mtp_verify_commit_u32
   antfly_linear_q8_0_argmax_rows_stage1_tile4
   antfly_linear_q4_0_argmax_rows_stage1_tile4
@@ -526,6 +525,9 @@ required_symbols=(
 # Retire unreachable epilogues and the duplicate GELU export. Model adapters
 # share one GELU product; no-bias and Q4_K/Q8 epilogues remain reachable.
 retired_symbols=(
+  antfly_probability_top8_f32_128
+  antfly_rotary_table_products_bf16_f32
+  antfly_gather_weighted_pairs8_bf16_f32
   antfly_q4_0_mmv_f32_v1
   antfly_q4_0_mm_f32_v1
   antfly_q4_0_pair_mmv_f32_v1
