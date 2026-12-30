@@ -7483,7 +7483,7 @@ pub const Node = struct {
             } else cb.deinit();
         }
 
-        const kv_pool_config = decoder_storage.poolPlan(backend_kind, kv_dtype, &gpt_config, .{ .force_sliding_trim = decoder_storage.slidingTrimForced() });
+        const kv_pool_config = decoder_storage.generationPoolPlan(backend_kind, kv_dtype, &gpt_config);
         // Prefix cache activation mirrors the HTTP generate route: the cache's
         // own KV manager and (on GPU backends) its device storage replace the
         // request-local pool so cached blocks are addressable by the decode.
@@ -7495,7 +7495,7 @@ pub const Node = struct {
             const prompt_cache_config = self.config.prompt_cache.runtimeConfig(self.config.prompt_cache_resource_usage_observer);
             self.model_manager.rebalancePromptCaches(model, prompt_cache_config);
             const cache_ready = if (backend_kind == .metal or backend_kind == .cuda) blk: {
-                const ensured = model.prompt_prefix_cache.ensureStorage(kv_pool_config) catch |err| {
+                const ensured = decoder_storage.ensurePromptCacheStorage(&model.prompt_prefix_cache, kv_pool_config, &gpt_config) catch |err| {
                     self.model_manager.cancelPromptCacheActivation(model, prompt_cache_config);
                     std.log.warn("prompt cache storage activation failed; using request-local KV: {s}", .{@errorName(err)});
                     break :blk false;
@@ -19740,7 +19740,7 @@ pub const Node = struct {
         // Queued callers own neither scheduler work nor device KV/scratch.
         // Exclusive requests fence the shared backend's cache/graph lifetime.
         const queued_cached_tokens = if (config.prompt_cache_enabled and config.prompt_cache_key != null and !generateMessagesHaveMedia(effective_messages) and prompt_tokens <= prompt_estimate.encoded.ids.len)
-            model.prompt_prefix_cache.peekLongestPrefixForPool(config.prompt_cache_key.?, prompt_estimate.encoded.ids[0..prompt_tokens], prompt_tokens -| 16, decoder_storage.poolPlan(backend_kind, kv_dtype, &gpt_config, .{ .force_sliding_trim = decoder_storage.slidingTrimForced() }))
+            model.prompt_prefix_cache.peekLongestPrefixForPool(config.prompt_cache_key.?, prompt_estimate.encoded.ids[0..prompt_tokens], prompt_tokens -| 16, decoder_storage.generationPoolPlan(backend_kind, kv_dtype, &gpt_config))
         else
             0;
         const generation_slot = model.generation_admission.acquireWithWork(
@@ -20474,7 +20474,7 @@ pub const Node = struct {
         var pool_config = if (native_transfer != null)
             decoder_storage.checkpointPool(kv_dtype, gpt_config)
         else
-            decoder_storage.poolPlan(backend_kind, kv_dtype, &gpt_config, .{ .force_sliding_trim = decoder_storage.slidingTrimForced() });
+            decoder_storage.generationPoolPlan(backend_kind, kv_dtype, &gpt_config);
 
         // The compiled runtime owns numerical KV. Outer request storage only
         // coordinates logical positions and must not allocate a second mirror.
@@ -20498,7 +20498,7 @@ pub const Node = struct {
                 prompt_cache_config,
             );
             const cache_ready = if (backend_kind == .metal or backend_kind == .cuda) blk: {
-                const ensured = model.prompt_prefix_cache.ensureStorage(pool_config) catch |err| {
+                const ensured = decoder_storage.ensurePromptCacheStorage(&model.prompt_prefix_cache, pool_config, &gpt_config) catch |err| {
                     self.model_manager.cancelPromptCacheActivation(model, prompt_cache_config);
                     std.log.warn("prompt cache storage activation failed; using request-local KV: {s}", .{@errorName(err)});
                     break :blk false;
@@ -22914,7 +22914,7 @@ pub const Node = struct {
 
                 var kv_manager = runtime.kv.manager.KvManager.init(ctx.allocator);
                 defer kv_manager.deinit();
-                const kv_pool_config = decoder_storage.poolPlan(backend_kind, kv_dtype, &gpt_config, .{ .force_sliding_trim = decoder_storage.slidingTrimForced() });
+                const kv_pool_config = decoder_storage.generationPoolPlan(backend_kind, kv_dtype, &gpt_config);
                 const pool_id = kv_manager.addPool(decoder_storage.requestMetadataPool(kv_pool_config)) catch |err| {
                     for (group_indices.items) |idx| {
                         if (!pending[idx]) continue;
