@@ -233,6 +233,10 @@ class Recorder:
             cluster = item.funcargs.get("tenant_cluster")
         if cluster is None:
             cluster = item.funcargs.get("managed_enrollment_cluster")
+        if cluster is None:
+            backend = item.funcargs.get("replication_backend")
+            if backend is not None and backend.name in ("raft", "quepaxa"):
+                cluster = backend.owner
         if cluster is not None:
             with self.observe_cluster(item, cluster):
                 yield

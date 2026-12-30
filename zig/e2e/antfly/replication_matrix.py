@@ -124,7 +124,24 @@ def gateway_outcome_failures(routes, cases):
 _READ_DOCUMENT = f"GET {_TABLE}/documents/{{key}}"
 _ARTIFACT_REPLAY = "test_distributed_artifact_replay.py::test_distributed_"
 _REPROCESS_JOB = _TABLE + "/artifacts/{artifactName}/reprocess-jobs/{jobId}"
+_CONFORMANCE = "test_replication_conformance.py::"
 RECOVERY_ROLES = {
+    **{
+        _CONFORMANCE + case: {"data": (_BATCH, _READ_DOCUMENT)}
+        for case in (
+            "test_identified_increment_survives_lost_reply_and_restart[{engine}]",
+            "test_identified_insert_replays_after_schema_change[{engine}-False]",
+            "test_concurrent_identified_increment_survives_recovery[{engine}]",
+            "test_identified_increment_across_graph_admission[{engine}]",
+        )
+    },
+    _CONFORMANCE + "test_concurrent_statement_consistency[{engine}]": {
+        "data": (_BATCH, f"POST {_TABLE}/query"),
+    },
+    "test_graph.py::test_identified_dag_reservation_rejects_after_index_removal"
+    "[identified_graph_admission-{engine}]": {
+        "data": (f"DELETE {_INDEX}", _READ_DOCUMENT),
+    },
     # Require both the model change and a successful advance of its job.
     # Creating the original enrichment cannot stand in for the PATCH.
     **{

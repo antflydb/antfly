@@ -52,7 +52,12 @@ def test_public_route_match_preserves_encoded_keys_and_action_suffixes():
 
 @pytest.mark.parametrize(
     "fixture",
-    ["three_by_three_backup_cluster", "tenant_cluster", "managed_enrollment_cluster"],
+    [
+        "three_by_three_backup_cluster",
+        "tenant_cluster",
+        "managed_enrollment_cluster",
+        "replication_backend",
+    ],
 )
 @pytest.mark.parametrize("failure", [None, "call", "teardown"])
 def test_replication_report_pairs_only_successful_same_scenario_requests(
@@ -90,7 +95,12 @@ def test_replication_report_pairs_only_successful_same_scenario_requests(
             host="localhost",
             additional_data_ports={7: (8001, 8002)},
         )
-        item = SimpleNamespace(nodeid=nodeid, funcargs={fixture: cluster})
+        value = (
+            SimpleNamespace(name=metadata, owner=cluster)
+            if fixture == "replication_backend"
+            else cluster
+        )
+        item = SimpleNamespace(nodeid=nodeid, funcargs={fixture: value})
         hook = recorder.pytest_runtest_call(item)
         next(hook)
         request = requests.Request(
@@ -198,6 +208,20 @@ def _add_catalog_dispatch(routes, matrix):
             row["matched_by_role"][role] = [matrix.CATALOG_DISPATCH]
 
 
+@pytest.mark.parametrize("name", ["standalone", "hot_standby"])
+def test_conformance_excludes_deployment_only_fixtures(tmp_path, name):
+    recorder = Recorder(tmp_path / "report.json", Coverage({DOCUMENT: {"get": {}}}))
+    item = SimpleNamespace(
+        nodeid=f"test_conformance[{name}]",
+        funcargs={"replication_backend": SimpleNamespace(name=name, owner=object())},
+    )
+    hook = recorder.pytest_runtest_call(item)
+    next(hook)
+    with pytest.raises(StopIteration):
+        next(hook)
+    assert not recorder.pending
+
+
 def test_catalog_dispatch_matrix_requires_each_listener_on_both_engines():
     import replication_matrix as matrix
 
@@ -244,7 +268,7 @@ def test_backup_dispatch_requires_the_actual_listener_to_recover_the_reply():
         roles[role] = [case]
 
 
-def test_lost_reply_requires_the_configured_submission_and_recovery_listeners():
+def test_recovery_requires_the_configured_submission_and_recovery_listeners():
     import replication_matrix as matrix
 
     cases = matrix.scenarios(include_recovery=True)
