@@ -221416,12 +221416,18 @@ test "db DAG staged publication preview fences upload incarnations" {
 }
 
 test "db DAG catalog activation on a fresh root enforces field edges after reopen" {
-    try testDagFieldActivation(false, false);
-    try testDagFieldActivation(true, false);
-    try testDagFieldActivation(true, true);
+    try testDagFieldActivation(.empty);
+    try testDagFieldActivation(.populated);
+    try testDagFieldActivation(.promotion);
 }
 
-fn testDagFieldActivation(populated: bool, promote: bool) !void {
+test "db DAG catalog activation promotes an adopted graph generation without losing its physical identity" {
+    try testDagFieldActivation(.repaired);
+}
+
+fn testDagFieldActivation(origin: enum { empty, populated, promotion, repaired }) !void {
+    const populated = origin != .empty;
+    const promote = origin == .promotion or origin == .repaired;
     const alloc = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -221439,12 +221445,27 @@ fn testDagFieldActivation(populated: bool, promote: bool) !void {
     const cfg: types.IndexConfig = .{ .kind = .graph, .name = "taxonomy", .coverage_generation = 41, .config_json =
         \\{"edge_types":[{"name":"broader","field":"parents","topology":"dag"}]}
     };
+    var adopted: ?[]u8 = null;
+    defer if (adopted) |pointer| alloc.free(pointer);
     if (promote) {
         var old = cfg;
         old.config_json =
             \\{"edge_types":[{"name":"broader","field":"parents"}]}
         ;
         try db.addIndex(old);
+        if (origin == .repaired) {
+            var repair = try db.repairArtifactIssuesWithRequest(alloc, .{
+                .target = .index,
+                .artifact_kind = .graph,
+                .index_name = cfg.name,
+                .limit = 1,
+                .force = true,
+            });
+            defer repair.deinit(alloc);
+            try std.testing.expectEqual(1, repair.indexes_rebuilt);
+            try std.testing.expect(!try db.hasPendingIndexRepairIntents(alloc));
+            adopted = (try db.core.index_manager.captureActiveIndexRootPointer(cfg.name)) orelse return error.TestUnexpectedResult;
+        }
         try std.testing.expectError(error.GraphConstraintNotReady, db.admitManagedIndex(cfg));
     } else try std.testing.expectError(error.GraphConstraintNotReady, db.addIndex(cfg));
     const candidate: effects.CandidateRequest = .{ .namespace = ns, .index_name = cfg.name, .generation = cfg.coverage_generation, .config_json = cfg.config_json };
@@ -221525,6 +221546,13 @@ fn testDagFieldActivation(populated: bool, promote: bool) !void {
     } else try db.addIndex(cfg);
     db.close();
     db = try DB.open(alloc, source_path, options);
+    if (adopted) |pointer| {
+        const reopened = (try db.core.index_manager.captureActiveIndexRootPointer(cfg.name)) orelse return error.TestUnexpectedResult;
+        defer alloc.free(reopened);
+        try std.testing.expectEqualStrings(pointer, reopened);
+        try std.testing.expect(db.core.index_manager.failedIndexLoadSnapshot(cfg.name) == null);
+        try std.testing.expect(db.core.graphIndex(cfg.name) != null);
+    }
     {
         var read = try db.core.store.beginReadTxn();
         defer read.abort();
