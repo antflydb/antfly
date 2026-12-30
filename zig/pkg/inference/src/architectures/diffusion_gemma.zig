@@ -492,6 +492,12 @@ pub const TextModel = struct {
     pub fn loadGguf(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, store: stores.TensorStore) !TextModel {
         if (@import("build_options").enable_cuda and arithmetic.cudaActive(cb)) {
             try @import("../ops/cuda/cuda_compute.zig").prepareBf16SourceOperations(cb);
+        } else if (@import("build_options").enable_cuda and cb.isDirect(.cuda)) {
+            // Without BF16 source arithmetic the self-conditioning product is
+            // an F32 contraction with the [vocab, hidden] table: the vendor
+            // GEMM reads that layout in place instead of a transposed copy.
+            const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
+            try compute.enableGraphBlas(false);
         }
         const cfg = try @import("model_definition.zig").diffusionGemmaBackboneFromStore(allocator, store);
         const file = store.ggufFile() orelse return error.InvalidCheckpoint;
