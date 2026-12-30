@@ -1612,7 +1612,7 @@ pub fn build(b: *std.Build) void {
             else if (std.mem.eql(u8, suite[0], "decider-metal"))
                 &.{ suite[1], "Metal packed depthwise gated delta" }
             else if (std.mem.eql(u8, suite[0], "lightonocr3"))
-                &.{ suite[1], "Qwen3-VL", "media residency Qwen3 VL", "plan compute", "a plan segment", "PlannedBatch", "Qwen 3.5 decode RoPE" }
+                &.{ suite[1], "Qwen3-VL", "media residency Qwen3 VL", "plan compute", "a plan segment", "PlannedBatch", "Qwen 3.5 decode RoPE", "CUDA argmaxTokenTensor", "CUDA shared decode" }
             else
                 &.{suite[1]},
             .root_module = b.createModule(.{
