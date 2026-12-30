@@ -1052,7 +1052,18 @@ test "QuePaxa HTTP catalog recovers guarded relation changes and index publicati
 
     const context: antfly.public_api.operation.RequestContext = .{ .setting_admin = true };
     const Result = struct { schema_version: u32, stamp: ?antfly.metadata.api.CatalogMutationStamp };
+    // This is the first guarded replacement. A lagging voter must block
+    // activation, and the same request can proceed once it catches up.
+    const naming = antfly.metadata.topology_protocol.constraint_occupancy_decoder_version;
+    {
+        const last = &cluster.peers[2];
+        CatalogProbe.decoder(last, naming - 1);
+        defer CatalogProbe.decoder(last, antfly.metadata.topology_protocol.statement_version);
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, call(source.ptr, tmp, context, describe));
+        if (try first_store.topologyActivation(group)) |active| try std.testing.expect(active.version < naming);
+    }
     const description_json = try call(source.ptr, tmp, context, describe);
+    try std.testing.expect((try first_store.topologyActivation(group)).?.version >= naming);
     const described = try std.json.parseFromSliceLeaky(Result, tmp, description_json, .{});
     try std.testing.expectEqual(@as(u32, 0), described.schema_version);
     try std.testing.expectEqual((try first_store.latestCheckpoint(group)).?.commit_index, described.stamp.?.index);
@@ -5174,6 +5185,9 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
             .campaign_allowed = false,
         }, true);
         a.free(upgraded);
+        // Enrollment advances the registration floor beyond the initial
+        // split-vector probe when all voters support lifetime evidence.
+        try std.testing.expectEqual(wire.native_fk_lifetime_version, try client.storeRootActivatedVersion(leader_uri));
         // Once the proof decoder is active, an unenrolled root still has no
         // authority even when it supplies both signatures.
         var other_store = enrollment.identity;
@@ -5394,7 +5408,8 @@ fn runSigned(history: SignedHistory, phase: *[]const u8) !void {
     const capabilities = try client.fetchCapabilities(follower_uri, null);
     try std.testing.expect(capabilities.supportsCatalogRouting(antfly.metadata_api.catalog_routing_protocol_current));
     if (history == .paired_root) {
-        try std.testing.expectEqual(enrollment_floor, try client.storeRootActivatedVersion(follower_uri));
+        try std.testing.expectEqual(wire.native_fk_lifetime_version, try client.storeRootActivatedVersion(follower_uri));
+        try std.testing.expectEqual(registration_cut.index, (try hosts[1].?.voter.catalog.readCut()).index);
         var downgraded = signed_retirement_page;
         downgraded.mldsa87 = null;
         try std.testing.expectError(error.Forbidden, client.retirementPage(follower_uri, downgraded, 5000));

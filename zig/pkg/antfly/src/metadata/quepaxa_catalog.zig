@@ -216,6 +216,10 @@ pub fn preparedCatalogDecoder(a: std.mem.Allocator, command: storage.TransitionC
         .compare_and_replace_table => |change| blk: {
             const wire = @import("schema_reader_wire.zig");
             var version = @max(wire.retirementDecoderVersion(change.expected), wire.retirementDecoderVersion(change.replacement));
+            if (change.relation_guard) |guard| {
+                if (guard.constraint_name_admission != null)
+                    version = @max(version, topology_protocol.constraint_occupancy_decoder_version);
+            }
             if (isGuardedDocumentViewTable(change.expected) or isGuardedDocumentViewTable(change.replacement)) version = @max(version, document_views);
             break :blk if (version == 0) null else version;
         },
@@ -251,6 +255,7 @@ pub fn isNativeRelationDecoder(version: u16) bool {
 }
 
 pub fn topologyActivationDecoder(version: u16) ?u16 {
+    if (version == topology_protocol.constraint_occupancy_decoder_version) return version;
     if (isStatementDecoder(version) or version == topology_protocol.stream_progress_version) return version;
     if (@import("catalog_lifecycle.zig").supportsDecoder(version) or isNativeRelationDecoder(version)) return version;
     return if (version <= table_topology_version)
@@ -614,6 +619,29 @@ test "QuePaxa native relation decoder activation matches named CREATE admission"
         prefix ++ "\"annotation\":{\"constraint_name_admission\":{\"namespace_id\":2}}}",
         "{\"version\":2,\"sql_catalog_admission\":{},\"constraint_name_admission\":{\"namespace_id\":2}}",
     }) |bytes| try std.testing.expectEqual(@as(?u16, null), try preparedCatalogDecoder(a, .{ .apply_system_catalog = bytes }));
+}
+
+test "QuePaxa native relation decoder activation checks naming evidence on guarded replacements" {
+    const a = std.testing.allocator;
+    const floor = topology_protocol.constraint_occupancy_decoder_version;
+    const table: @import("table_manager.zig").TableRecord = .{ .table_id = 7, .name = "items" };
+    var command: storage.TransitionCommand = .{ .compare_and_replace_table = .{
+        .expected = table,
+        .replacement = table,
+        .relation_guard = .{
+            .target = .{ .name = table.name },
+            .logical_table = table.name,
+            .owner = .{ .table_id = table.table_id, .schema_version = 1, .schema_digest = @splat(1), .kind = .table },
+            .incarnation = @splat(1),
+        },
+    } };
+    try std.testing.expectEqual(@as(?u16, null), try preparedCatalogDecoder(a, command));
+    const guard = &command.compare_and_replace_table.relation_guard.?;
+    guard.constraint_name_admission = .{ .namespace_id = 2, .names = &.{.{ .name = "items_id_check", .kind = .check }} };
+    try guard.validate();
+    try std.testing.expectEqual(floor, try @import("service.zig").transitionRequiredCoordinatedDecoderVersion(a, command));
+    try std.testing.expectEqual(@as(?u16, floor), try preparedCatalogDecoder(a, command));
+    try std.testing.expectEqual(@as(?u16, floor), catalogDecoderVersion(floor));
 }
 
 test "QuePaxa native relation decoder activation scopes generated partition names to the replicated parent" {

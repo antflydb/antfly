@@ -3937,6 +3937,21 @@ fn carriesConstraintNameAdmission(bytes: []const u8) bool {
     return @import("constraint_name_wire.zig").requiresOccupancy(bytes, relation_catalog.max_command_bytes);
 }
 
+test "relation mutation admission separates catalog envelope revisions from constraint name reservations" {
+    const a = std.testing.allocator;
+    const protocol = metadata_topology_protocol;
+    const Command = metadata_storage.raft_apply_store.SystemCatalogCommand;
+    for (1..Command.max_envelope_version + 1) |version| {
+        const plain = try std.json.Stringify.valueAlloc(a, .{ .version = version, .constraint_name_admission = @as(?u64, null) }, .{});
+        defer a.free(plain);
+        try std.testing.expect(try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_system_catalog = plain }) < protocol.constraint_occupancy_decoder_version);
+    }
+    const named = "{\"version\":2,\"constraint_name_admission\":{\"namespace_id\":2}}";
+    try std.testing.expectEqual(protocol.constraint_occupancy_decoder_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_system_catalog = named }));
+    for ([_][]const u8{ "{\"version\":0}", "{\"version\":65535}", "{\"version\":2,\"constraint_name_admission\":{}}" }) |invalid|
+        try std.testing.expectEqual(protocol.current_version, try transitionRequiredCoordinatedDecoderVersion(a, .{ .apply_system_catalog = invalid }));
+}
+
 test "relation mutation admission projects naming capability without materializing schema bytes" {
     const a = std.testing.allocator;
     const large = try a.alloc(u8, 64 * 1024);
@@ -4027,8 +4042,10 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
             // SQL catalog envelopes can carry an operation-specific command
             // without a generic resource mutation.
             const Header = struct {
+                version: u16 = 1,
                 mutation: ?Mutation = null,
                 topology: ?CatalogTopologyFeatures = null,
+                constraint_name_admission: ?struct { namespace_id: u64 } = null,
                 sql_security_label: ?struct { selinux_approval: ?struct {} = null } = null,
             };
             var parsed = std.json.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
@@ -4036,6 +4053,14 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
                 else => return metadata_topology_protocol.current_version,
             };
             defer parsed.deinit();
+            // A catalog revision identifies its SQL operation. It is not the
+            // version of a foreign-key plan. Project the naming proof directly
+            // while reading the header and fail closed on unknown envelopes.
+            const CatalogCommand = metadata_storage.raft_apply_store.SystemCatalogCommand;
+            if (parsed.value.version == 0 or parsed.value.version > CatalogCommand.max_envelope_version)
+                return metadata_topology_protocol.current_version;
+            if (parsed.value.constraint_name_admission != null)
+                required = @max(required, metadata_topology_protocol.constraint_occupancy_decoder_version);
             if (@import("schema_reader_wire.zig").requiresIndexRetirement(bytes))
                 required = @max(required, metadata_topology_protocol.index_command_fence_version);
             // A second catalog capability cannot lower the SELinux floor.
@@ -4158,7 +4183,7 @@ pub fn transitionRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, encoded
     if (required < metadata_topology_protocol.constraint_occupancy_decoder_version) {
         const named = switch (command) {
             .compare_and_replace_table => |cas| if (cas.relation_guard) |guard| guard.constraint_name_admission != null else false,
-            .apply_system_catalog, .apply_fk_initial_create, .apply_fk_generation_publication, .apply_restore_staging => |bytes| carriesConstraintNameAdmission(bytes),
+            .apply_fk_initial_create, .apply_fk_generation_publication, .apply_restore_staging => |bytes| carriesConstraintNameAdmission(bytes),
             .create_restore_job_with_staging => |request| carriesConstraintNameAdmission(request.plan_json),
             else => false,
         };
