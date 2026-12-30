@@ -246,6 +246,8 @@ pub fn Host(comptime DB: type) type {
             var fence = (try self.root.tryStatementReadFence()) orelse return error.CypherSnapshotNotReady;
             var fenced = true;
             defer if (fenced) fence.release();
+            var key_pin = @import("statement_read_generation.zig").pinPrimary(self.root);
+            defer key_pin.deinit();
             statement.pinned = .{ .source = self.root, .core = self.root.core, .cut = try self.root.captureCypherPinnedSnapshot(owned, &fence, graph, self.table) };
             defer statement.pinned.cut.deinit();
             for (graph.labels, statement.tables) |label, *table| table.* = .{ .name = label.table, .db = &statement.pinned };

@@ -11240,6 +11240,146 @@ class StorageKeyPolicy(unittest.TestCase):
             controls.index("file.writeStreamingAll("),
         )
 
+    def test_statement_pins_outlive_each_retained_reader_and_native_cursor(self):
+        api = ROOT / "antfly/src/api"
+        local = ROOT / "antfly-embedded/src"
+        storage = local / "storage"
+        drained = function_flow(
+            (storage / "lsm_backend.zig").read_text(), "generationReadersDrained"
+        )
+        self.assertIn("self.statement_key_readers.load(.acquire)==0", drained)
+        lease = (
+            (api / "kernel_owner_source.zig")
+            .read_text()
+            .split("const Lease = struct", 1)[1]
+        )
+        self.assertIn(
+            "readers.key_pin=key.pin()", function_flow(lease, "shareStatement")
+        )
+        release = function_flow(lease, "deinit")
+        self.assertLess(
+            release.index("readers.refs.fetchSub("),
+            release.index("readers.key_pin.deinit()"),
+        )
+        self.assertLess(
+            release.index("readers.key_pin.deinit()"),
+            release.index("self.source.release("),
+        )
+
+        reads = (api / "table_reads.zig").read_text()
+        bound = reads.split("const BoundTableReadSource = struct", 1)[1]
+        snapshot = function_flow(bound, "openRelationalStatementSnapshot")
+        self.assertLess(
+            snapshot.index("KeyGeneration.pinPrimary("),
+            snapshot.index("captureRelationalStatementSnapshotAtFence("),
+        )
+        self.assertIn("errdeferkey_pin.deinit()", snapshot)
+        self.assertIn(
+            "KeyGeneration.pinPrimary(", function_flow(bound, "openRelationalStatement")
+        )
+        for owner, cleanup in (
+            ("RetainedStatementRead", "CursorCleanup.releaseViews("),
+            ("DynamicStatementSnapshot", "self.snapshot.deinit()"),
+        ):
+            close = function_flow(bound.split(f"const {owner} = struct", 1)[1], "close")
+            self.assertLess(close.index(cleanup), close.index("self.key_pin.deinit()"))
+        ranked = reads.split("fn RankedRead(", 1)[1].split("const Owner = struct", 1)[1]
+        self.assertIn("KeyGeneration.pinPrimary(", function_flow(ranked, "init"))
+        close = function_flow(ranked, "deinit")
+        self.assertLess(
+            close.index("self.key_pin.deinit()"), close.index("self.handle.deinit()")
+        )
+
+    def test_embedded_sql_and_graph_share_pins_for_physical_statement_owners(self):
+        local = ROOT / "antfly-embedded/src"
+        sql = (
+            (local / "capi/sql.zig").read_text().split("const Statement = struct", 1)[1]
+        )
+        opened = function_flow(sql, "openStatement")
+        self.assertEqual(1, opened.count("KeyGeneration.OwnerPins.init("))
+        self.assertLess(
+            opened.index("errdeferkey_pins.deinit("),
+            opened.index("errdeferfor(cursors["),
+        )
+        self.assertIn("key_pins.covers(selected_adapter.db)", opened)
+        self.assertIn("&key_pins)", opened)
+        close = function_flow(sql, "close")
+        self.assertLess(
+            close.index("cursor.close("), close.index("self.key_pins.deinit(")
+        )
+
+        graph = (
+            (local / "capi/cypher.zig")
+            .read_text()
+            .split("pub const Read = struct", 1)[1]
+        )
+        pin = function_flow(graph, "pin")
+        self.assertIn("KeyGeneration.OwnerPins.init(", pin)
+        self.assertLess(
+            pin.index("held.covers(owner)"), pin.index("captureCypherPinnedSnapshot(")
+        )
+        release = function_flow(graph, "unpin")
+        self.assertLess(
+            release.index("entry.cut.deinit()"), release.index("self.key_pins.deinit(")
+        )
+        direct = function_flow(
+            (local / "storage/single_source_cypher.zig").read_text(), "queryJson"
+        )
+        self.assertLess(
+            direct.index("deferkey_pin.deinit()"),
+            direct.index("captureCypherPinnedSnapshot("),
+        )
+
+    def test_native_timeline_remount_needs_verified_cut_and_private_generation(self):
+        server = ROOT / "antfly/src"
+        local = ROOT / "antfly-embedded/src/storage"
+        install = function_flow(
+            (server / "capi/server_owner.zig").read_text(),
+            "prepareNativeStorageSnapshotWithContext",
+        )
+        self.assertLess(
+            install.index("trystatement_route.decode("),
+            install.index("snapshot_receiver.prepareStream("),
+        )
+        self.assertLess(
+            install.index("trystatement_route.verifyPrimary("),
+            install.index("transfer.installStaged("),
+        )
+        receive = function_flow(
+            (server / "raft/storage/native_snapshot_receiver.zig").read_text(),
+            "prepareStream",
+        )
+        repair = receive.index("trydb.DB.repairVerifiedPrimarySnapshotWithKeys(")
+        for check in (
+            "tryverify(&candidate,expected,receipt)",
+            "expected.originorelsereturnerror.InvalidTimelineOwner",
+            "std.meta.eql(cut.position,origin.applied",
+            "std.meta.eql(cut.position,applied",
+            ".cancellation=cancellation",
+        ):
+            self.assertLess(receive.index(check), repair)
+        restore = function_flow(
+            (local / "db/db.zig").read_text(), "finishSnapshotRuntimeRepair"
+        )
+        self.assertLess(
+            restore.index("opts.staged_generationorelsereturn"),
+            restore.index("trytransactions_mod.remountNativeTimeline("),
+        )
+        transactions = (local / "transactions.zig").read_text()
+        move = function_flow(transactions, "remountNativeTimeline")
+        for check in (
+            "trystaged.validatePath(path)",
+            "staged.sealedorstaged.published",
+            "trymount.cancellation.check()",
+        ):
+            self.assertLess(move.index(check), move.index("trymount.stageHead("))
+        pages = function_flow(transactions, "remountNativeRetirements")
+        self.assertLess(
+            pages.index("tryRetirement.decode("), pages.index("trystore.putBatch(")
+        )
+        self.assertIn("trystore.scanPrefixPageBytes(", pages)
+        self.assertGreaterEqual(pages.count("trymount.cancellation.check()"), 2)
+
     def test_cold_replica_reads_share_key_checks_and_disable_creation(self):
         server = ROOT / "antfly/src"
         protection = (server / "storage/replica_protection.zig").read_text()

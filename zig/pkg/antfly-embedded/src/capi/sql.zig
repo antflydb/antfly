@@ -19,6 +19,7 @@ const std = @import("std");
 const storage_root = @import("antfly_storage_root");
 const dependencies = (if (@hasDecl(storage_root, "runtime_impl")) storage_root.runtime_impl else storage_root).capi_dependencies;
 const catalog = dependencies.sql_catalog;
+const KeyGeneration = @import("../storage/statement_read_generation.zig");
 const ast = dependencies.sql_ast;
 pub const compiler = dependencies.sql_compiler;
 pub const runtime = dependencies.sql_runtime;
@@ -1080,9 +1081,11 @@ pub fn Adapter(comptime native: type) type {
         const Statement = struct {
             alloc: std.mem.Allocator,
             cursors: []catalog.Cursor,
+            key_pins: KeyGeneration.OwnerPins,
             fn close(ptr: *anyopaque) void {
                 const self: *@This() = @ptrCast(@alignCast(ptr));
                 for (self.cursors) |cursor| cursor.close(cursor.ptr);
+                self.key_pins.deinit(self.alloc);
                 self.alloc.free(self.cursors);
                 self.alloc.destroy(self);
             }
@@ -1095,8 +1098,6 @@ pub fn Adapter(comptime native: type) type {
             errdefer alloc.destroy(statement);
             const cursors = try alloc.alloc(catalog.Cursor, requests.len);
             errdefer alloc.free(cursors);
-            var initialized: usize = 0;
-            errdefer for (cursors[0..initialized]) |cursor| cursor.close(cursor.ptr);
             // All aliases share this handle's capture interval. Independent
             // cursors then retain their snapshots after writers are released.
             const io = self.db.backend_runtime.io() orelse return error.SqlStatementReadUnavailable;
@@ -1182,16 +1183,24 @@ pub fn Adapter(comptime native: type) type {
                 held = 0;
                 if (std.Io.Clock.awake.now(io).nanoseconds >= deadline.nanoseconds) return error.SqlStatementReadUnavailable;
             }
+            // Capture once per physical owner while the complete set of
+            // fences is held. Aliases, graph cuts and delayed search hydration
+            // borrow this scope until all cursors close, including on failure.
+            var key_pins = try KeyGeneration.OwnerPins.init(alloc, owners[0..owner_count]);
+            errdefer key_pins.deinit(alloc);
+            var initialized: usize = 0;
+            errdefer for (cursors[0..initialized]) |cursor| cursor.close(cursor.ptr);
             for (requests, prepared, cursors) |request, *search, *cursor| {
                 if (request.table.graph) |binding| {
-                    cursor.* = try @import("sql_graph.zig").open(self, alloc, binding.*, request.request, owners[0..owner_count], fences[0..held]);
+                    cursor.* = try @import("sql_graph.zig").open(self, alloc, binding.*, request.request, owners[0..owner_count], fences[0..held], &key_pins);
                 } else if (search.*) |*owned| {
                     var selected_adapter = try self.selected(request.table.physical_name);
+                    if (!key_pins.covers(selected_adapter.db)) return error.PreparedGenerationChanged;
                     cursor.* = try selected_adapter.openSearch(alloc, request.table, request.request, owned.*);
-                } else cursor.* = (try open(ptr, alloc, request.table, request.request)) orelse return error.SqlStatementSnapshotRequired;
+                } else cursor.* = (try openScan(ptr, alloc, request.table, request.request, &key_pins)) orelse return error.SqlStatementSnapshotRequired;
                 initialized += 1;
             }
-            statement.* = .{ .alloc = alloc, .cursors = cursors };
+            statement.* = .{ .alloc = alloc, .cursors = cursors, .key_pins = key_pins };
             return .{ .ptr = statement, .cursors = cursors, .close = Statement.close };
         }
 
@@ -1835,6 +1844,7 @@ pub fn Adapter(comptime native: type) type {
 
         const Cursor = struct {
             session: *DB.RelationalReadSession,
+            key_pin: KeyGeneration.Pin,
             alloc: std.mem.Allocator,
             projection: dependencies.sql_document_row.Projection,
             fn next(ptr: *anyopaque, alloc: std.mem.Allocator, limit: u32) !catalog.Page {
@@ -1850,6 +1860,7 @@ pub fn Adapter(comptime native: type) type {
             fn close(ptr: *anyopaque) void {
                 const self: *Cursor = @ptrCast(@alignCast(ptr));
                 self.session.deinit();
+                self.key_pin.deinit();
                 self.projection.deinit(self.alloc);
                 self.alloc.destroy(self);
             }
@@ -1857,6 +1868,7 @@ pub fn Adapter(comptime native: type) type {
 
         const DocumentCursor = struct {
             session: *DB.DocumentReadSession,
+            key_pin: KeyGeneration.Pin,
             alloc: std.mem.Allocator,
             fn countRows(ptr: *anyopaque) !?u64 {
                 const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -1873,14 +1885,20 @@ pub fn Adapter(comptime native: type) type {
             fn close(ptr: *anyopaque) void {
                 const self: *@This() = @ptrCast(@alignCast(ptr));
                 self.session.deinit();
+                self.key_pin.deinit();
                 self.alloc.destroy(self);
             }
         };
 
-        fn openNative(ptr: *anyopaque, alloc: std.mem.Allocator, table: catalog.Table, request: catalog.Scan) !?catalog.Cursor {
+        fn openNative(ptr: *anyopaque, alloc: std.mem.Allocator, table: catalog.Table, request: catalog.Scan, parent: ?*const KeyGeneration.OwnerPins) !?catalog.Cursor {
             const adapter_owner: *Self = @ptrCast(@alignCast(ptr));
             var selected_adapter = try adapter_owner.selected(table.physical_name);
             const self = &selected_adapter;
+            var key_pin: KeyGeneration.Pin = .{};
+            if (parent) |held| {
+                if (!held.covers(self.db)) return error.PreparedGenerationChanged;
+            } else key_pin = KeyGeneration.pinPrimary(self.db);
+            errdefer key_pin.deinit();
             var scratch = std.heap.ArenaAllocator.init(alloc);
             defer scratch.deinit();
             const temporary = scratch.allocator();
@@ -1903,7 +1921,7 @@ pub fn Adapter(comptime native: type) type {
                 });
                 errdefer session.deinit();
                 const cursor = try alloc.create(DocumentCursor);
-                cursor.* = .{ .alloc = alloc, .session = session };
+                cursor.* = .{ .alloc = alloc, .session = session, .key_pin = key_pin };
                 return .{ .ptr = cursor, .next = DocumentCursor.next, .count_rows = DocumentCursor.countRows, .close = DocumentCursor.close };
             }
             const session = try self.db.openRelationalReadSession(alloc, from, to, .{
@@ -1917,14 +1935,18 @@ pub fn Adapter(comptime native: type) type {
             const projection = try dependencies.sql_document_row.Projection.init(alloc, table, request.fields);
             errdefer projection.deinit(alloc);
             const cursor = try alloc.create(Cursor);
-            cursor.* = .{ .session = session, .alloc = alloc, .projection = projection };
+            cursor.* = .{ .session = session, .alloc = alloc, .projection = projection, .key_pin = key_pin };
             return .{ .ptr = cursor, .next = Cursor.next, .close = Cursor.close };
         }
 
         fn open(ptr: *anyopaque, alloc: std.mem.Allocator, table: catalog.Table, request: catalog.Scan) !?catalog.Cursor {
+            return openScan(ptr, alloc, table, request, null);
+        }
+
+        fn openScan(ptr: *anyopaque, alloc: std.mem.Allocator, table: catalog.Table, request: catalog.Scan, parent: ?*const KeyGeneration.OwnerPins) !?catalog.Cursor {
             if (request.search != null) return error.SqlStatementSnapshotRequired;
             const self: *Self = @ptrCast(@alignCast(ptr));
-            const native_cursor = (try openNative(ptr, alloc, table, request)) orelse return null;
+            const native_cursor = (try openNative(ptr, alloc, table, request, parent)) orelse return null;
             errdefer native_cursor.close(native_cursor.ptr);
             if (self.transaction) |session| if (session.active) return try @import("sql_overlay.zig").open(alloc, native_cursor, session, table, request);
             return native_cursor;

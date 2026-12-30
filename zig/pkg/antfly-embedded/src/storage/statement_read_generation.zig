@@ -55,3 +55,42 @@ pub const Pin = struct {
         std.debug.assert(previous != 0);
     }
 };
+
+/// Capture exactly one key generation for each distinct physical statement
+/// owner. Inputs are the already deduplicated owners of the write fences,
+/// not the aliases, search relations or graph labels read under those fences.
+pub const OwnerPins = struct {
+    pins: []Pin = &.{},
+
+    pub fn init(alloc: std.mem.Allocator, owners: anytype) !OwnerPins {
+        var pins: []Pin = &.{};
+        for (owners, 0..) |owner, index| {
+            const generation = fromPrimary(owner) orelse continue;
+            // Plaintext and Lite owners need no extra allocation. Reserve
+            // every slot before retaining the first protected generation.
+            if (pins.len == 0) {
+                pins = try alloc.alloc(Pin, owners.len);
+                @memset(pins, .{});
+            }
+            pins[index] = generation.pin();
+        }
+        return .{ .pins = pins };
+    }
+
+    /// The same store ID can reappear after restore. Only the live reader
+    /// counter identifies the backend incarnation admitted by this statement.
+    pub fn covers(self: OwnerPins, db: anytype) bool {
+        const current = fromPrimary(db) orelse return true;
+        for (self.pins) |held| {
+            const generation = held.generation orelse continue;
+            if (generation.readers == current.readers) return true;
+        }
+        return false;
+    }
+
+    pub fn deinit(self: *OwnerPins, alloc: std.mem.Allocator) void {
+        for (self.pins) |*held| held.deinit();
+        alloc.free(self.pins);
+        self.* = .{};
+    }
+};

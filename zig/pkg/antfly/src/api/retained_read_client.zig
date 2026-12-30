@@ -1104,6 +1104,7 @@ pub const Client = struct {
         var current = try request.platformDeadline();
         const deadline = @min(self.deadline_ns, current.deadline_ns orelse self.deadline_ns);
         current.deadline_ns = deadline;
+        if (self.poisoned.load(.acquire)) return error.RetainedReadRestartRequired;
         try current.ensureDeadlineActive();
         errdefer self.poisoned.store(true, .release);
         var response = try self.callUntil(self.alloc, .{ .operation = .next, .schema_version = self.schema_version, .token = self.token, .sequence = self.sequence, .limit = limit }, current.deadlineCancellation(), deadline, null);
@@ -1112,7 +1113,9 @@ pub const Client = struct {
         var page = try rpc.decodePage(alloc, response.body, self.sequence, self.schema_version, limit);
         errdefer page.deinit();
         try current.ensureActive();
-        try self.checkDelivery(deadline, null);
+        // A renewal cannot extend this Execute. A cursor deadline that
+        // expired while decoding must also fence the already consumed page.
+        try self.checkDelivery(@min(deadline, self.deadline_ns), null);
         self.sequence += 1;
         return page;
     }
@@ -2532,6 +2535,8 @@ fn consumerTests() type {
             const late = try other.open(alloc, "", "", .{ .relational_query = .{ .fields = &.{ "n", "j" } }, .sql_document_preimage = true, .include_content_hashes = true, .include_range_proofs = true });
             // Return a valid encoded page after the caller's deadline. The
             // page arena must unwind and this cursor must never advance again.
+            var late_live = true;
+            defer if (late_live) late.deinit();
             const raw = reads.RelationalReadView.Controlled.ownerFor(late, &Client.cursor_methods) orelse return error.TestUnexpectedResult;
             const expired: *Client = @ptrCast(@alignCast(raw));
             fixture.expire_page = expired;
@@ -2540,6 +2545,7 @@ fn consumerTests() type {
             try std.testing.expectError(error.RetainedReadRestartRequired, late.next(alloc, 1));
             try std.testing.expectEqual(3, fixture.advances);
             late.deinit();
+            late_live = false;
             try std.testing.expectEqual(2, fixture.cursor_closed);
         }
     };

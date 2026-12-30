@@ -139,7 +139,7 @@ fn unavailableIdentity(_: *anyopaque, _: A, _: []const u8, _: bool) !cypher.valu
 fn unavailableCommit(_: *anyopaque, _: A, _: []const cypher.backend.Mutation) !void {
     return error.CypherMutationsUnavailable;
 }
-pub fn open(adapter: anytype, a: A, binding: catalog.graph_relation.Binding, request: catalog.Scan, owners: []const *DB, fences: []const DB.StatementReadFence) !catalog.Cursor {
+pub fn open(adapter: anytype, a: A, binding: catalog.graph_relation.Binding, request: catalog.Scan, owners: []const *DB, fences: []const DB.StatementReadFence, key_pins: *const @import("../storage/statement_read_generation.zig").OwnerPins) !catalog.Cursor {
     const handle = adapter.handle orelse return error.UnsupportedSqlExecution;
     const self = try a.create(Cursor);
     errdefer a.destroy(self);
@@ -164,7 +164,7 @@ pub fn open(adapter: anytype, a: A, binding: catalog.graph_relation.Binding, req
     self.read = .{ .handle = handle, .graph = binding.graph, .owners = saved_owners, .leases = leases, .tables = tables, .schemas = schemas, .root_lease = &self.root_lease };
     try self.read.watch(a);
     errdefer self.read.unwatch();
-    try self.read.pin(a, owners, fences);
+    try self.read.pin(a, owners, fences, key_pins);
     errdefer self.read.unpin();
     var provider = self.read.pinnedBackend();
     if (adapter.transaction) |session| if (session.active) {
