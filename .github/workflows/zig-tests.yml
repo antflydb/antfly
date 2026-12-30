@@ -425,6 +425,8 @@ jobs:
             scripts/test_managed_lifecycle.py \
             scripts/encryption_operation.py \
             scripts/test_encryption_operation_schema.py \
+            scripts/test_encryption_plan_schema.py \
+            docs/operations/encryption-operation-plan-v1.schema.json \
             docs/operations/encryption-operation-report-v1.schema.json \
             ':(glob)scripts/test_operation*.py' \
             scripts/test_recovery_authority.py \
@@ -2619,8 +2621,10 @@ jobs:
           python-version: ${{ steps.toolchain.outputs.python_build }}
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      - name: Check the encryption controller report contract
-        run: uv run --locked --project scripts python scripts/test_encryption_operation_schema.py
+      - name: Check the encryption controller plan and report contracts
+        run: |
+          uv run --locked --project scripts python scripts/test_encryption_plan_schema.py
+          uv run --locked --project scripts python scripts/test_encryption_operation_schema.py
       - name: Verify encryption dependency reports and recovery with the candidate CLI
         env:
           ANTFLY_BIN: zig/zig-out/bin/antfly
