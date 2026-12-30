@@ -776,6 +776,41 @@ sequence's reserved blocks. The decode state reserves KV 256 tokens ahead
 (`BackendTraits.planned_step_reserve_tokens`), so the table changes size
 only at those boundaries.
 
+A relaunch also needs its inputs to have the element counts, lengths and
+types that were recorded, not only the same addresses. A kernel that plans
+its launch from an input's size launches with that size. A frame whose
+inputs changed size is refused and recorded again.
+
+A step entry must plan every launch from what the frame keeps, never from
+the step's own range. Inkling 2's KV append was planned from the step's
+page count, not from its page table. That count was baked into the
+recording. A relaunch on a page the recording did not have (length 49
+after a recording at 37) skipped the append, and the steps after it chose
+wrong tokens. Relaunch limits 8 and 16 bisected this against an eager run.
+
+A frame result that views a tensor is made again on relaunch in two cases:
+
+- It views a plain tensor the frame made (a reshape or a row range), and
+  that tensor's references are the results' views of it plus its own when
+  it is a result too. The relaunch makes the tensor's header over its place
+  and the views over that.
+- It views a frame input that the frame does not free. The relaunch makes
+  the view over that input at its recorded address.
+
+Diagnostics:
+
+- `ANTFLY_INFERENCE_PLAN_STATS=1` logs the first relaunches, with each
+  frame's step, its inputs and its results, and the views among them. It
+  also names why a result could not be made again: the header field, or a
+  view's parent and its holders.
+- `ANTFLY_INFERENCE_PLAN_CUDA_RELAUNCH_LIMIT=<n>` relaunches at most `n`
+  frames. Bisecting `n` against an eager run finds the first relaunch that
+  changes a result.
+- `ANTFLY_INFERENCE_PLAN_ESCAPE_TRACE=1` logs the arena's escaped-slot takes
+  and releases.
+
+All three are diagnostics, never defaults.
+
 ### Plans and backend contexts
 
 A plan reports the kind of the backend it wraps, so policy written against

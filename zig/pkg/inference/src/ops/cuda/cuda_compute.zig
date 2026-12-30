@@ -16778,6 +16778,125 @@ test "CUDA plan rehearsal gives an unframed segment the step words and reserved 
     try std.testing.expectEqual(@as(u64, 3), compute.plan_frame.stats.rehearsed);
 }
 
+test "a CUDA plan frame result that views a tensor of the frame, as its last reference, is made again over that tensor's place" {
+    var compute = CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    const values = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    const source = try cb.fromFloat32Shape(&values, &.{ 1, 6 });
+    const whole = try reshape2dOp(&compute, source, 2, 3);
+    const rows = try sliceRows2DOp(&compute, source, 1, 1, 3);
+    defer cb.free(rows);
+    try std.testing.expect(tensorFromCt(whole).resident_parent != null);
+    // The source and the other view still hold it.
+    try std.testing.expectEqualStrings("resident_references", plan_frame_mod.resultDifference(&compute, tensorFromCt(rows), &.{rows}).?);
+    cb.free(source);
+    try std.testing.expectEqualStrings("resident_references", plan_frame_mod.resultDifference(&compute, tensorFromCt(whole), &.{whole}).?);
+    cb.free(whole);
+    try std.testing.expectEqual(@as(?[]const u8, null), plan_frame_mod.resultDifference(&compute, tensorFromCt(rows), &.{rows}));
+    // The row range sits three values into its parent's storage.
+    const storage = plan_frame_mod.resultStorage(tensorFromCt(rows));
+    const view = storage.view orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u64, 3 * @sizeOf(f32)), view.offset);
+    try std.testing.expectEqual(@as(u64, 3 * @sizeOf(f32)), view.len);
+    try std.testing.expectEqual(@as(usize, 6), view.parent_elem_count);
+    try std.testing.expectEqual(tensorFromCt(rows).buffer.ptr - view.offset, storage.buffer.ptr);
+    // A parent held by two views among the results, and by itself as one.
+    const again = try cb.fromFloat32Shape(&values, &.{ 1, 6 });
+    const head = try sliceRows2DOp(&compute, again, 0, 1, 3);
+    const tail = try sliceRows2DOp(&compute, again, 1, 1, 3);
+    defer cb.free(head);
+    defer cb.free(tail);
+    try std.testing.expectEqual(@as(?[]const u8, null), plan_frame_mod.resultDifference(&compute, tensorFromCt(head), &.{ head, tail, again }));
+    try std.testing.expectEqual(@as(?[]const u8, null), plan_frame_mod.resultDifference(&compute, tensorFromCt(again), &.{ head, tail, again }));
+    // Without the parent among them it has a holder outside the results.
+    try std.testing.expectEqualStrings("resident_references", plan_frame_mod.resultDifference(&compute, tensorFromCt(head), &.{ head, tail }).?);
+    cb.free(again);
+    try std.testing.expectEqual(@as(?[]const u8, null), plan_frame_mod.resultDifference(&compute, tensorFromCt(tail), &.{ head, tail }));
+}
+
+test "CUDA step row words serve only a one-row step's own row, and step values name the launches that must break a step" {
+    var compute = CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;
+    defer compute.deinit();
+    const ctx: *anyopaque = &compute;
+    try std.testing.expect(!plan_frame_mod.stepTakes(&compute, 9));
+    try plan_frame_mod.rehearse(ctx, .{ .position = 8, .length = 9 });
+    try std.testing.expect(plan_frame_mod.stepRowScalars(&compute, 8, 1) != null);
+    try std.testing.expect(plan_frame_mod.stepRowScalars(&compute, 8, 2) == null);
+    try std.testing.expect(plan_frame_mod.stepTakes(&compute, 9) and plan_frame_mod.stepTakes(&compute, 8));
+    try std.testing.expect(!plan_frame_mod.stepTakes(&compute, 1500));
+    try plan_frame_mod.rehearse(ctx, null);
+    // A step of three rows from position 8: the words' row is 10, not 8.
+    try plan_frame_mod.rehearse(ctx, .{ .position = 8, .length = 11 });
+    try std.testing.expect(plan_frame_mod.stepRowScalars(&compute, 8, 1) == null);
+    try plan_frame_mod.rehearse(ctx, null);
+}
+
+test "CUDA cache row write of a several-row step's first row writes that row" {
+    var compute = CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;
+    defer compute.deinit();
+    const ctx: *anyopaque = &compute;
+    const cb = compute.computeBackend();
+    const cols = 4;
+    const zeros: [16 * cols]f32 = @splat(0);
+    const ones = [_]f32{ 1, 2, 3, 4 };
+    for ([_]usize{ 9, 11 }) |length| {
+        const cache = try cb.fromFloat32Shape(&zeros, &.{ 16, cols });
+        defer cb.free(cache);
+        const values = try cb.fromFloat32Shape(&ones, &.{ 1, cols });
+        defer cb.free(values);
+        // A one-row step from row 8, then a three-row step's first row.
+        try plan_frame_mod.rehearse(ctx, .{ .position = 8, .length = length });
+        try cacheWriteOp(ctx, cache, values, 8, 1, cols);
+        try plan_frame_mod.rehearse(ctx, null);
+        const got = try cb.toFloat32(cache, std.testing.allocator);
+        defer std.testing.allocator.free(got);
+        for (0..16) |row| {
+            const none: [cols]f32 = @splat(0);
+            const want: []const f32 = if (row == 8) &ones else &none;
+            try std.testing.expectEqualSlices(f32, want, got[row * cols ..][0..cols]);
+        }
+    }
+}
+
+test "CUDA step frames break on a row view at a step's row and on batched lanes" {
+    var compute = CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;
+    defer compute.deinit();
+    const ctx: *anyopaque = &compute;
+    const cb = compute.computeBackend();
+    const values: [16 * 4]f32 = @splat(0);
+    const source = try cb.fromFloat32Shape(&values, &.{ 16, 4 });
+    defer cb.free(source);
+    const inputs = [_]CT{source};
+    const dying = [_]bool{false};
+    var lanes_step: ops.ComputeBackend.PlanStep = .{ .position = 8, .length = 9, .lane_count = 2 };
+    lanes_step.lanes[0] = .{ .position = 8, .length = 9, .window_start = 0 };
+    lanes_step.lanes[1] = .{ .position = 20, .length = 21, .window_start = 0 };
+    const Case = struct { step: ops.ComputeBackend.PlanStep, start: usize, broken: bool };
+    for ([_]Case{
+        .{ .step = .{ .position = 8, .length = 9 }, .start = 0, .broken = false },
+        .{ .step = .{ .position = 8, .length = 9 }, .start = 8, .broken = true },
+        .{ .step = lanes_step, .start = 0, .broken = true },
+    }, 0..) |case, index| {
+        // A frame logs inside a replayed forward: record an empty one first.
+        const forward_key: u64 = 0x51cf0 + index;
+        _ = plan_arena.beginForward(ctx, forward_key);
+        plan_arena.endForward(ctx, true);
+        if (!plan_arena.beginForward(ctx, forward_key)) return error.SkipZigTest;
+        defer plan_arena.endForward(ctx, true);
+        const frame: ops.ComputeBackend.PlanSegmentFrame = .{ .key = 0x51ce0 + index, .relaunchable = true, .step = case.step, .inputs = &inputs, .dying = &dying };
+        if (!try plan_frame_mod.beginFrame(ctx, &frame)) return error.SkipZigTest;
+        const view = try sliceRows2DOp(ctx, source, case.start, 1, 4);
+        defer cb.free(view);
+        const broken = if (compute.plan_frame.log) |log| log.broken else {
+            plan_frame_mod.submitFrame(ctx, null) catch {};
+            return error.SkipZigTest;
+        };
+        plan_frame_mod.submitFrame(ctx, null) catch {};
+        try std.testing.expectEqual(case.broken, broken);
+    }
+}
+
 test "a CUDA plan frame whose capture misses a cuBLASLt plan fails, and captures once the plan is cached" {
     var compute = CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;
     defer compute.deinit();
@@ -16864,22 +16983,34 @@ test "a CUDA plan arena serves a result its recording kept past the forward from
         try std.testing.expectEqual(@as(u64, 0), history.ptr);
     }
     try std.testing.expectEqual(@as(u64, 0), plan_arena.divergence(&compute).count);
-    // Still held when the next replay asks: that replay allocates as
-    // usual and says where it parted.
+    // Still held when the next replay asks (the next step reads it): that
+    // replay takes the slot's other buffer, so the two alternate.
     try std.testing.expect(plan_arena.beginForward(ctx, 0xe5c));
     var held = try allocDeviceBuffer(&compute, 1 << 16);
     var history = try allocDeviceBuffer(&compute, 6144);
     releaseDeviceBuffer(&compute, &held);
     plan_arena.endForward(ctx, true);
+    try std.testing.expectEqual(first_address, history.ptr);
     try std.testing.expect(plan_arena.beginForward(ctx, 0xe5c));
     var s2 = try allocDeviceBuffer(&compute, 1 << 16);
     var other = try allocDeviceBuffer(&compute, 6144);
     releaseDeviceBuffer(&compute, &s2);
     plan_arena.endForward(ctx, true);
     try std.testing.expect(other.ptr != history.ptr);
+    try std.testing.expect(!compute.plan_arena.planner.?.owns(other.ptr));
+    try std.testing.expectEqual(@as(u64, 0), plan_arena.divergence(&compute).count);
+    // Both sides held: the replay allocates as usual and says where it
+    // parted.
+    try std.testing.expect(plan_arena.beginForward(ctx, 0xe5c));
+    var s3 = try allocDeviceBuffer(&compute, 1 << 16);
+    var third = try allocDeviceBuffer(&compute, 6144);
+    releaseDeviceBuffer(&compute, &s3);
+    plan_arena.endForward(ctx, true);
+    try std.testing.expect(third.ptr != history.ptr and third.ptr != other.ptr);
     try std.testing.expectEqual(@import("../../plan/layout.zig").Planner.Miss.unplanned, plan_arena.divergence(&compute).first.?.why);
     releaseDeviceBuffer(&compute, &history);
     releaseDeviceBuffer(&compute, &other);
+    releaseDeviceBuffer(&compute, &third);
 }
 
 test "a CUDA plan arena idle on an idle stream gives its buffer up while a new forward is recorded" {
@@ -24155,6 +24286,10 @@ pub fn sliceRows2DOp(
     cols: usize,
 ) anyerror!CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    // A view's first row is its address: one at a step's own row would be
+    // baked into the frame. (A view of a cache's live rows from row 0 keeps
+    // its address; its consumers read the length from the step's words.)
+    if (start_row != 0 and plan_frame_mod.stepTakes(self, start_row)) plan_frame_mod.breakStepFor(self, "row view at a step value");
     const input_tensor = tensorFromCt(input);
     // A row range of dense F32, F16 or BF16 storage (BF16 weights slice by
     // layer, as EmbeddingGemma 2's per-layer projection does) is a view of
@@ -31830,7 +31965,10 @@ fn pagedRelativeAttentionOp(ctx: *anyopaque, request: *const ops.PagedRelativeAt
     const page_ids = tensorFromCt(request.page_ids).buffer;
     const planes: hybrid.Planes = .{ .key = staged[0].buffer, .value = staged[1].buffer };
     if (replay) |r| {
-        try self.relative_attention.appendReplay(&self.ctx, view, r.bank, page_ids, planes, q.kv_heads, q.window);
+        // Planned from the page table, as the attention is: the step's
+        // own page count would be baked in, and a step on a page the
+        // recording did not have would append nothing.
+        try self.relative_attention.appendReplay(&self.ctx, .{ .planes = view.planes, .range = r.plan.range }, r.bank, page_ids, planes, q.kv_heads, q.window);
     } else try self.relative_attention.appendStaged(&self.ctx, view, page_ids, planes, q.start, channels * 2);
     const geometry = if (replay) |r| r.plan.query else q;
     const run_view: hybrid.StagedView = if (replay) |r| .{ .planes = view.planes, .range = r.plan.range } else view;
@@ -35816,6 +35954,9 @@ fn crossAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, enc_mask: ?[]co
         // every length, so its schedule cannot change with the length.
         return denseSplitCrossAttention(self, q_ct, k_ct, v_ct, enc_mask, batch, dec_seq, enc_seq, num_heads, head_dim);
     }
+    // These launches take the key count as an argument: a step's own
+    // length (a self cache's live prefix) would be baked into its frame.
+    if (plan_frame_mod.stepTakes(self, enc_seq)) plan_frame_mod.breakStepFor(self, "cross attention key count");
     const q_tensor = tensorFromCt(q_ct);
     const k_tensor = tensorFromCt(k_ct);
     const v_tensor = tensorFromCt(v_ct);
