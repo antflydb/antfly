@@ -20792,12 +20792,22 @@ and the span widening (f75bdd9811) never runs here.
 
 Of the 8 requests where the two disagree, planned is nearer llama.cpp's text
 on 3, prepared on 3, and 2 tie. After the deletions the planned outputs are
-the same 36 of 36 (b13 against b12). The image first token is behind
-llama.cpp because of the tower (about 545 ms of it the planned tower itself,
-the rest preprocessing): its projection weights are copied to private
-buffers on every request. The tower agent (ad4c54ee1d77187fc) has that and
-the memory: at the peak the image process holds 1,267 MB of `MALLOC_LARGE`
-host heap against 241 MB on a text request, where llama-server holds 202 MB.
+the same 36 of 36 (b13 against b12).
+
+With the tower's weights kept on the device between requests (d80d5ae213,
+on plan-2106 e5747dd9cc; b14, the same session as llama-server), the 36
+outputs are again the same 36 of 36, and:
+
+| A4B, 36 image requests, medians | planned (plan), b14 | llama.cpp |
+|---|---|---|
+| vision tower (`multimodal_prepare`) | 405.5 ms | |
+| image rows' prefill | 394 ms | |
+| image + prompt, to the first token | 799.5 ms | 779 ms (`prompt_ms`) |
+| decode, 48 tokens | 454.5 ms | 437.5 ms |
+| peak footprint | 1,052 MB (the process, each image) | 2,383 MB (the server, the set) |
+
+The first token is 2.6% and the decode 3.9% behind llama.cpp; memory is
+less than half of llama-server's.
 
 ### References at the divergences
 
@@ -20854,8 +20864,8 @@ After the deletions (b13) the 3k text ids and times equal b12's (prefill
 - Short prompts: planned prefill at 31 tokens is about twice llama.cpp's
   (184-199 against 84-122 ms); 3k prefill and decode are 2-3% behind; not
   attributed.
-- The image tower's per-request weight copies and host heap (above); the
-  tower agent has them.
+- Image requests: 2.6% behind llama.cpp to the first token and 3.9% on
+  decode (above); not attributed further.
 
 ### Tests
 
