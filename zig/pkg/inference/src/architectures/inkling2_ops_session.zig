@@ -24,8 +24,11 @@
 //! `max_active_requests` requests run at once: each prefills alone, and
 //! plain greedy requests then decode together, one batched step of every
 //! waiting request a token (`inkling2_ops.stepBatch`). Greedy requests may
-//! instead draft from the prompt (`prompt_lookup`): a several-row step
-//! verifies each proposal. No DSpark speculation or KV matching yet.
+//! instead draft from the prompt (`prompt_lookup`) or with the checkpoint's
+//! DSpark drafter (`inkling2_dspark_ops.zig`, one request at a time): a
+//! several-row step verifies each proposal and keeps the prefix greedy
+//! chooses. Each request admits its KV, the drafter's state and its append
+//! and image workspace before it allocates them.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -44,6 +47,8 @@ const Control = @import("../execution_control.zig").InferenceExecutionControl;
 const Tokenizer = @import("inference_tokenizer").Tokenizer;
 const opener = @import("../native_inkling2_ops.zig");
 const Lookup = @import("../pipelines/resident_prompt_lookup.zig").State;
+const dspark = @import("inkling2_dspark_ops.zig");
+const round = @import("../execution/speculative_round.zig");
 const sync = platform.sync;
 const clock = platform.time;
 
@@ -61,6 +66,10 @@ const Slot = struct {
 /// Rows of one prompt append: the widest the paged attention's prefill
 /// tiles take.
 pub const prefill_rows = 2304;
+
+/// Rows of one prompt append when the wide append's workspace is not
+/// admitted.
+pub const fallback_rows = 256;
 
 pub const ChatOptions = chat.ChatOptions;
 
@@ -80,6 +89,14 @@ pub const Runtime = struct {
     config_path: []u8,
     shard_path: []u8,
     eos: u32,
+    /// The checkpoint's DSpark drafter (`mtp.safetensors`), when the
+    /// manifest has one. It holds one request's context at a time
+    /// (`draft_lock`).
+    draft: ?dspark.Draft = null,
+    draft_lock: std.atomic.Mutex = .unlocked,
+    /// Device bytes of the decoder's weights (and the drafter's), from the
+    /// checkpoint files; the tower's are admitted by its first request.
+    resident_bytes: usize = 0,
     /// Held for every device call: prefill, a step, a sequence's setup and
     /// release.
     gate: std.atomic.Mutex = .unlocked,
@@ -112,6 +129,13 @@ pub const Runtime = struct {
         errdefer self.opened.close(allocator);
         self.model = try inkling2.Model.load(&self.opened.cb, allocator, &source);
         errdefer self.model.deinit(&self.opened.cb);
+        self.resident_bytes = source.reader.file_bytes.len -| vision_ops.weightBytes();
+        if (source.config.value.mtp_config) |draft_config| if (manifest.inkling2_draft_path) |draft_path| {
+            const dir = std.fs.path.dirname(draft_path) orelse ".";
+            self.draft = try dspark.Draft.load(&self.opened.cb, allocator, dir, draft_config, &self.model);
+            self.resident_bytes +|= dspark.weightBytes(self.model.text.vocab_size);
+        };
+        errdefer if (self.draft) |*draft| draft.deinit(&self.opened.cb);
         if (platform.env.getenvBoolDefault("ANTFLY_INKLING2_OPS_PLAN", true)) {
             var options = plan_mod.optionsFor(&self.opened.cb);
             options.adopt_foreign = true;
@@ -218,8 +242,9 @@ pub const Runtime = struct {
         for (slots, chosen) |slot, id| slot.result = id;
     }
 
-    fn executionCapabilities(_: *anyopaque) @import("../backends/session.zig").ExecutionCapabilities {
-        return .{ .max_active_requests = max_active_requests };
+    fn executionCapabilities(ptr: *anyopaque) @import("../backends/session.zig").ExecutionCapabilities {
+        const self: *Runtime = @ptrCast(@alignCast(ptr));
+        return .{ .measured_resident_weights = self.resident_bytes, .max_active_requests = max_active_requests };
     }
 
     fn run(_: *anyopaque, _: []const backends.Tensor, _: std.mem.Allocator) anyerror![]backends.Tensor {
@@ -241,6 +266,7 @@ pub const Runtime = struct {
     fn close(ptr: *anyopaque) void {
         const self: *Runtime = @ptrCast(@alignCast(ptr));
         if (self.plan) |plan| plan.destroy();
+        if (self.draft) |*draft| draft.deinit(self.cb());
         if (self.tower) |*tower| tower.deinit(self.cb());
         self.model.deinit(self.cb());
         self.opened.close(self.allocator);
@@ -259,6 +285,8 @@ pub const Pipeline = struct {
     prompt: chat.Prompt,
     context_tokens: u32,
     options: ChatOptions,
+    /// DSpark drafts each greedy step (`speculation_requested`).
+    speculate: bool = false,
     reasoning_ctx: ?*anyopaque = null,
     reasoning_callback: ?generation.TokenCallback = null,
     continue_ctx: ?*anyopaque = null,
@@ -271,8 +299,7 @@ pub const Pipeline = struct {
     pub fn initChat(allocator: std.mem.Allocator, model: *Runtime, session: backends.Session, tokenizer: Tokenizer, control: Control, messages: []const generation.Message, config: generation.GenerationConfig, input_limit: ?usize, chat_options: ChatOptions) !Pipeline {
         if (config.grammar != null or config.cache_dtype != null or
             config.kv_cache_mode != .exact_hybrid or config.cache_compaction_ratio != null or
-            config.prompt_cache_enabled or config.draft_model != null or config.token_observer != null or
-            (config.speculation_requested and config.speculation_policy == .force))
+            config.prompt_cache_enabled or config.draft_model != null or config.token_observer != null)
             return error.UnsupportedInkling2Request;
         try control.check();
         const options = try chat_options.withRequestEffort(config.reasoning_effort);
@@ -281,6 +308,10 @@ pub const Pipeline = struct {
         if (input_limit) |limit| if (prompt.count() > limit) return error.InferenceInputTokensExceeded;
         if (config.prompt_lookup and config.speculation_requested) return error.ConflictingDraftSources;
         const context = try chat.contextCapacity(prompt.count(), config.max_tokens, model.model.text.model_max_length);
+        const speculate = config.speculation_requested and config.speculation_policy != .off;
+        if (speculate and (model.draft == null or !chat.usesUnpenalizedGreedy(config) or config.speculative_k == 0 or
+            config.speculative_k > dspark.proposal_rows)) return error.UnsupportedInkling2Speculation;
+        if (speculate and context + inkling2.max_step_rows > model.draft.?.max_capacity) return error.InvalidInkling2Context;
         return .{
             .allocator = allocator,
             .model = model,
@@ -290,6 +321,7 @@ pub const Pipeline = struct {
             .prompt = prompt,
             .context_tokens = context,
             .options = options,
+            .speculate = speculate,
         };
     }
 
@@ -360,26 +392,116 @@ pub const Pipeline = struct {
         return choices[0..kept];
     }
 
+    /// Device bytes a wide append's temporaries take per row: the
+    /// projections, routed experts and depth mixes of 2,304 rows peaked
+    /// about 4.6 GB over the sequence on the GB10 (2048x1536 image).
+    const append_bytes_per_row: usize = 2 * 1024 * 1024;
+
+    /// What a request admits before it allocates: its sequence (KV planes
+    /// and step state), the drafter's context, the widest append's
+    /// temporaries, and for images the tower's workspace (and weights until
+    /// the first image request loads them). Narrows the append to
+    /// `fallback_rows` when the wide one does not fit.
+    fn admit(self: *Pipeline, session: backends.Session, capacity: u32, step_rows: u32, drafting: bool, host_extra: usize) !struct { permit: @import("../backends/session.zig").RunPermit, append_rows: u32 } {
+        const model = self.model;
+        const text = model.model.text;
+        var image_workspace: usize = 0;
+        var media_host: usize = 0;
+        for (self.prompt.media) |item| {
+            const geometry = vision_ops.Geometry.fromDimensions(item.image.width, item.image.height);
+            image_workspace = @max(image_workspace, vision_ops.WorkspacePlan.init(geometry).bytes);
+            media_host = @max(media_host, @as(usize, item.image.width) * item.image.height * 11);
+        }
+        if (self.prompt.media.len != 0 and model.tower == null) image_workspace +|= vision_ops.weightBytes();
+        var rows: u32 = @max(step_rows, @min(prefill_rows, capacity));
+        while (true) {
+            var state = try inkling2.Sequence.deviceBytes(text, capacity, step_rows, rows);
+            if (drafting) state +|= dspark.requestBytes(capacity, @max(step_rows, rows));
+            const workspace = image_workspace +| @as(usize, rows) * append_bytes_per_row;
+            const host = media_host +| host_extra;
+            const narrow = rows <= fallback_rows;
+            if (narrow or try session.fitsRetainedStateWithWorkspace(host, state, workspace)) {
+                const attempt = if (narrow) session else session.withAdmissionFailure(null);
+                if (attempt.admitRetainedStateWithWorkspace(host, state, workspace)) |permit| {
+                    return .{ .permit = permit, .append_rows = rows };
+                } else |err| {
+                    if (narrow or (err != error.ResourceTemporarilyUnavailable and err != error.ResourceLimitExceeded)) return err;
+                }
+            }
+            rows = @max(step_rows, fallback_rows);
+        }
+    }
+
+    /// One DSpark round: the drafter proposes `count` tokens after `last`,
+    /// one several-row step verifies `last` and the proposal (capturing the
+    /// drafter's features), the rows up to the first disagreement are kept
+    /// and staged as the drafter's context. Returns the kept rows' greedy
+    /// choices, the last of them the bonus or correction.
+    fn draftRound(self: *Pipeline, seq: *inkling2.Sequence, draft: *dspark.Draft, last: u32, count: u32, choices: *[inkling2.max_step_rows]u32) ![]const u32 {
+        const model = self.model;
+        const cb = model.cb();
+        const proposal = try draft.proposeOn(cb, model.plan, last, count);
+        var tokens: [inkling2.max_step_rows]u32 = undefined;
+        tokens[0] = last;
+        @memcpy(tokens[1..][0..count], proposal[0..count]);
+        const rows = count + 1;
+        const features = &draft.features.?;
+        var pending = if (model.plan) |plan|
+            try inkling2.stepRowsPlanned(cb, plan, self.allocator, &model.model, seq, tokens[0..rows], features)
+        else
+            try inkling2.stepRows(cb, self.allocator, &model.model, seq, tokens[0..rows], features);
+        defer pending.deinit();
+        const ids = (try cb.argmaxRows(pending.logits.?, 0, rows, model.model.text.unpadded_vocab_size, self.allocator)) orelse return error.UnsupportedOperation;
+        defer self.allocator.free(ids);
+        var kept: u32 = 1;
+        while (kept < rows and ids[kept - 1] == tokens[kept]) kept += 1;
+        try pending.commit(kept);
+        try draft.stageContextOn(cb, model.plan, @intCast(seq.position() - kept), kept);
+        @memcpy(choices[0..kept], ids[0..kept]);
+        return choices[0..kept];
+    }
+
     fn decode(self: *Pipeline, config: generation.GenerationConfig, callback_ctx: ?*anyopaque, callback: ?generation.TokenCallback) !generation.GenerationResult {
         try self.check();
         const started = clock.monotonicNs();
         const model = self.model;
         const cb = model.cb();
         const greedy = chat.usesUnpenalizedGreedy(config);
+        // The drafter holds one request's context: a forced request waits
+        // for it, an automatic one decodes plainly while another drafts.
+        const draft: ?*dspark.Draft = blk: {
+            if (!self.speculate) break :blk null;
+            if (config.speculation_policy == .force) {
+                sync.lockYielding(&model.draft_lock);
+                break :blk &model.draft.?;
+            }
+            break :blk if (model.draft_lock.tryLock()) &model.draft.? else null;
+        };
+        defer if (draft != null) model.draft_lock.unlock();
         var lookup = try Lookup.init(config, inkling2.max_step_rows - 1, if (!greedy) "non_greedy" else null);
         defer lookup.deinit(self.allocator);
         // A greedy sequence may lead a batched step of every active request.
-        const step_rows: u32 = if (lookup.enabled()) inkling2.max_step_rows else if (greedy) max_active_requests else 1;
+        const step_rows: u32 = if (draft != null or lookup.enabled()) inkling2.max_step_rows else if (greedy) max_active_requests else 1;
+        // A verification of up to eight rows may run past the last token.
+        const capacity: u32 = self.context_tokens + if (draft != null) @as(u32, inkling2.max_step_rows) else 0;
+        var admitted = try self.admit(self.session.withAdmissionControl(self.control), capacity, step_rows, draft != null, lookup.hostBytes(capacity + 1));
+        defer admitted.permit.deinit();
         sync.lockYielding(&model.gate);
         var gated = true;
         defer if (gated) model.gate.unlock();
         const tower: ?*const vision_ops.Vision = if (self.prompt.media.len != 0) try model.loadTower() else null;
-        var seq = try inkling2.Sequence.initAppend(cb, self.allocator, &model.model, self.context_tokens, step_rows, @max(step_rows, @min(prefill_rows, self.context_tokens)));
+        var seq = try inkling2.Sequence.initAppend(cb, self.allocator, &model.model, capacity, step_rows, admitted.append_rows);
         defer {
             if (!gated) sync.lockYielding(&model.gate);
             seq.deinit(cb);
             if (!gated) model.gate.unlock();
         }
+        if (draft) |d| try d.beginRequest(cb, capacity, admitted.append_rows);
+        defer if (draft) |d| {
+            if (!gated) sync.lockYielding(&model.gate);
+            d.endRequest(cb);
+            if (!gated) model.gate.unlock();
+        };
         var history: std.ArrayList(i64) = .empty;
         defer history.deinit(self.allocator);
         if (!chat.usesUnpenalizedGreedy(config)) {
@@ -388,7 +510,7 @@ pub const Pipeline = struct {
         }
         try lookup.start(self.allocator, self.prompt.suffix, @intCast(config.max_tokens));
         var timing: prompt_ops.Timing = .{};
-        const prefill_logits = try prompt_ops.prefill(cb, model.plan, self.allocator, &model.model, tower, &seq, self.prompt, prefill_rows, &timing);
+        const prefill_logits = try prompt_ops.prefill(cb, model.plan, self.allocator, &model.model, tower, &seq, self.prompt, admitted.append_rows, &timing, draft);
         var last = try self.choose(config, &history, prefill_logits);
         model.gate.unlock();
         gated = false;
@@ -408,18 +530,46 @@ pub const Pipeline = struct {
             .tools = self.options.tools,
         };
         defer output.deinit();
-        while (true) {
+        var stats: generation.SpeculativeDecodeStats = .{
+            .speculation_policy = config.speculation_policy,
+            .speculation_policy_decision = if (draft == null) .disabled_unavailable else if (config.speculation_policy == .force) .forced else .active,
+            .mtp_enabled = draft != null,
+            .mtp_disabled_reason = if (self.speculate and draft == null) "inkling_draft_busy" else null,
+        };
+        decode_loop: while (true) {
             try self.check();
             if (!config.ignore_eos and (last == model.eos or (channels == null and last == turn_end))) break;
             try output.append(last);
             lookup.commit(last);
-            if (output.tokens.items.len == limit) break;
+            const remaining = limit - output.tokens.items.len;
+            if (remaining == 0) break;
             if (!chat.usesUnpenalizedGreedy(config)) try history.append(self.allocator, last);
+            if (draft) |d| if (remaining > 1) {
+                const count: u32 = @intCast(@min(config.speculative_k, remaining - 1));
+                var choices: [inkling2.max_step_rows]u32 = undefined;
+                const kept = blk: {
+                    sync.lockYielding(&model.gate);
+                    defer model.gate.unlock();
+                    break :blk try self.draftRound(&seq, d, last, count, &choices);
+                };
+                stats.rounds += 1;
+                stats.drafted_tokens += count;
+                stats.matched_draft_tokens += kept.len - 1;
+                stats.accepted_tokens += kept.len - 1;
+                stats.correction_tokens += @intFromBool(kept.len <= count);
+                stats.bonus_tokens += @intFromBool(kept.len > count);
+                for (kept[0 .. kept.len - 1]) |id| {
+                    if (!config.ignore_eos and (id == model.eos or (channels == null and id == turn_end))) break :decode_loop;
+                    try output.append(id);
+                }
+                last = kept[kept.len - 1];
+                continue;
+            };
             if (lookup.pending()) |next| {
                 last = next;
                 continue;
             }
-            if (lookup.propose(limit - output.tokens.items.len)) |proposed| {
+            if (lookup.propose(remaining)) |proposed| {
                 var choices: [inkling2.max_step_rows]u32 = undefined;
                 {
                     sync.lockYielding(&model.gate);
@@ -430,7 +580,13 @@ pub const Pipeline = struct {
                 continue;
             }
             const before = lookup.ordinaryStart(output.tokens.items.len);
-            if (greedy and !lookup.enabled()) {
+            if (draft != null) {
+                // The last token of a drafting request: a step that also
+                // captures the drafter's features is not needed past it.
+                sync.lockYielding(&model.gate);
+                defer model.gate.unlock();
+                last = try self.choose(config, &history, try self.step(&seq, last));
+            } else if (greedy and !lookup.enabled()) {
                 last = try model.stepGreedy(self.allocator, &seq, last);
             } else {
                 sync.lockYielding(&model.gate);
@@ -441,7 +597,7 @@ pub const Pipeline = struct {
         }
         var result = try output.finalize(self.options, self.prompt.count(), limit);
         result.timing_ms = .{ .prefill = (decoded_at -| started) / std.time.ns_per_ms, .decode = (clock.monotonicNs() -| decoded_at) / std.time.ns_per_ms };
-        result.speculative = lookup.stats;
+        result.speculative = if (lookup.stats) |value| value else if (self.speculate) stats else null;
         return result;
     }
 };
