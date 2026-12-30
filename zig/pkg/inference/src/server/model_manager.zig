@@ -13398,11 +13398,12 @@ fn checkManagedPackedProjectionHead(comptime count: usize, comptime rows: usize,
             outputs[0] = pair.first;
             outputs[1] = pair.second;
         } else {
-            // Metal intentionally leaves this generic hook absent: its public
-            // fallback is Q + a KV pair, which does NOT read the triple pack.
-            try std.testing.expect(target.cb.vtable.linearNoBiasQkv == null);
+            // Metal's generic hook projects through the weights' linear slots
+            // as the slot region's fused triple, so it reads the same triple
+            // pack: the frame retains the packed owner once, here.
+            try std.testing.expect(target.cb.vtable.linearNoBiasQkv != null);
             generic_qkv = try target.cb.linearNoBiasQkv(resident, weights[0], weights[1], weights[2], rows, width, width, width);
-            try std.testing.expectEqual(owner_references, cached.owner.references);
+            try std.testing.expectEqual(owner_references + 1, cached.owner.references);
             // This is the actual grouped-QKV compatibility consumer used by
             // the production Metal partition executor, with its real slots.
             const triple = (try target.cb.decoderRuntimeApplyLinearQkv(&.{
