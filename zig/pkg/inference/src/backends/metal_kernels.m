@@ -42342,6 +42342,14 @@ void antfly_metal_decode_runtime_set_row_invariant_kernels(antfly_metal_decode_r
 
 static bool antfly_metal_parallel_rms_norm_rows(antfly_metal_decode_runtime *runtime, size_t rows, size_t hidden_size) {
     id<MTLComputePipelineState> pipeline = runtime->rms_norm_rows_simd4_reduce_pipeline;
+    // A runtime holding every routed expert keeps the serial sum order for
+    // prompt rows past the few-row bound (schedule property
+    // `prefill_rms_ordered`): its qualified prompts depend on that order, and
+    // a planned chunk then gives the executor's tokens (A4B at 32,227 tokens
+    // left them at the fourth token with the SIMD4 reduce). The staged
+    // scalar kernel costs nothing measurable there.
+    if (rows > 32u && antfly_metal_resident_experts_for(runtime) && !antfly_metal_a4b_schedule_off("prefill_rms_ordered"))
+        return false;
     // Any row count: a prefill chunk of hundreds of rows otherwise scans each
     // hidden vector twice on one scalar lane.
     return antfly_metal_parallel_row_kernels(runtime) && rows >= 1u && rows <= 32768u &&

@@ -65751,6 +65751,63 @@ test "metal_compute: the post-norm, residual add and next pre-norm in one kernel
     }
 }
 
+test "metal_compute: a resident-experts runtime keeps the serial row-norm order for prompt rows inside a parallel-row frame" {
+    if (!build_options.enable_metal or !metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const rows = 96;
+    const hidden = 2816;
+    const eps: f32 = 1e-6;
+
+    var store = testMetalWeightStoreInit(allocator);
+    defer store.lazy_weights.deinit(allocator);
+    var compute = try MetalCompute.init(allocator, &store, null);
+    defer compute.deinit();
+    compute.upload_f32_inputs = true;
+    var cb = compute.computeBackend();
+    const runtime = compute.provider_impl.raw_decode_runtime orelse return error.SkipZigTest;
+    metal_runtime_mod.antfly_metal_decode_runtime_set_resident_experts(runtime, true);
+    defer metal_runtime_mod.antfly_metal_decode_runtime_set_resident_experts(runtime, false);
+
+    const x_data = try allocator.alloc(f32, rows * hidden);
+    defer allocator.free(x_data);
+    var w_data: [hidden]f32 = undefined;
+    for (x_data, 0..) |*x, i| x.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 37) % 1013)) - 506)) * 0.0031;
+    for (&w_data, 0..) |*x, i| x.* = 0.6 + @as(f32, @floatFromInt(i % 17)) * 0.025;
+    const x = try cb.fromFloat32Shape(x_data, &.{ rows, hidden });
+    defer cb.free(x);
+    const w = try cb.fromFloat32Shape(&w_data, &.{hidden});
+    defer cb.free(w);
+
+    // The executor's eager rows: no parallel-row frame.
+    const eager = try cb.rmsNorm(x, w, hidden, eps);
+    defer cb.free(eager);
+    const want = try cb.toFloat32(eager, allocator);
+    defer allocator.free(want);
+
+    // A plan frame asks for the parallel row kernels.
+    try std.testing.expect(try cb.decoderRuntimeBeginFrame());
+    defer cb.decoderRuntimeCancelFrame() catch {};
+    cb.decoderRuntimeSetParallelRowKernels(true);
+    defer cb.decoderRuntimeSetParallelRowKernels(false);
+    const framed = try cb.rmsNorm(x, w, hidden, eps);
+    defer cb.free(framed);
+    try cb.decoderRuntimeSubmitAndWaitFrame();
+    const got = try cb.toFloat32(framed, allocator);
+    defer allocator.free(got);
+    try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(want)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got)));
+
+    // Without resident experts the frame takes the SIMD4 reduce, whose sums
+    // differ in the last bits: the test above is not vacuous.
+    metal_runtime_mod.antfly_metal_decode_runtime_set_resident_experts(runtime, false);
+    try std.testing.expect(try cb.decoderRuntimeBeginFrame());
+    const parallel = try cb.rmsNorm(x, w, hidden, eps);
+    defer cb.free(parallel);
+    try cb.decoderRuntimeSubmitAndWaitFrame();
+    const reduced = try cb.toFloat32(parallel, allocator);
+    defer allocator.free(reduced);
+    try std.testing.expect(!std.mem.eql(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(reduced)));
+}
+
 test "metal_compute: fused Q/K/V head norms match the split head norms and the norm-add output scale (host or device) matches norm-add then scale" {
     if (!build_options.enable_metal or !metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
     const allocator = std.testing.allocator;
