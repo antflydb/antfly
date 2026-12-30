@@ -1559,6 +1559,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             var dag_merge_copy: ?@import("../artifact_input_capture.zig").DagMergeCopy = null;
             const vector_proof = @import("timeline_vector_proof.zig");
             var timeline_producers = vector_proof.Prepared{ .alloc = S.ownerField(self, "alloc").* };
+            var timeline_graphs = @import("online_graph_artifacts.zig").Timeline{};
             var timeline_cursor: ?[]u8 = null;
             defer if (timeline_cursor) |value| S.ownerField(self, "alloc").*.free(value);
             var merge_page_value: ?[]u8 = null;
@@ -1573,14 +1574,21 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 return error.InvalidBatchRequest;
             if (timeline_merge) {
                 const core = S.ownerField(self, "core").*;
-                var read = try core.store.beginProbeTxn();
+                // Ordered DAG enrollment enumerates all producer domains.
+                // A point probe cannot prove that the set is complete.
+                var read = try core.store.beginReadTxn();
                 defer read.abort();
-                timeline_cursor = try @import("merge_contract.zig").TimelineCopy.advancePageAlloc(S.ownerField(self, "alloc").*, &read, core.byteRange(), core.identity_namespace, incoming_req);
+                var copy = (try @import("merge_contract.zig").TimelineCopy.load(S.ownerField(self, "alloc").*, &read)) orelse return error.MergeCopyFenced;
+                defer copy.deinit(S.ownerField(self, "alloc").*);
+                timeline_cursor = try copy.advancePageAlloc(S.ownerField(self, "alloc").*, core.byteRange(), core.identity_namespace, incoming_req);
+                if (try copy.remoteDag(S.ownerField(self, "alloc").*, &read, core.identity_namespace)) |proof| {
+                    if (opts.ordered_apply_receipt == null or opts.transaction_resolution != null) return error.InvalidMergePage;
+                    dag_merge_copy = .{ .timeline = proof };
+                }
                 if (incoming_req.timeline_merge_vectors.len != 0) {
-                    var copy = (try @import("merge_contract.zig").TimelineCopy.load(S.ownerField(self, "alloc").*, &read)) orelse return error.MergeCopyFenced;
-                    defer copy.deinit(S.ownerField(self, "alloc").*);
                     const namespace = @import("online_source_contract.zig").namespaceBytes(core.identity_namespace);
                     try timeline_producers.init(preparation.effects_arena.allocator(), core.index_manager, &read, namespace, copy, opts.ordered_apply_receipt.?.index);
+                    timeline_graphs = try @import("online_graph_artifacts.zig").Timeline.capture(preparation.effects_arena.allocator(), &read, namespace);
                 }
             } else if (req.merge_replication) |replication| if (req.merge_checkpoint == null) {
                 const raw = try merge_state_mod.loadRawAlloc(S.ownerField(self, "alloc").*, S.ownerField(self, "core").*.store);
@@ -1659,11 +1667,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                     if (!enrollment.authority().eql(next.receiver_namespace)) {
                                         if (opts.ordered_apply_receipt == null or opts.transaction_resolution != null)
                                             return error.InvalidMergePage;
-                                        dag_merge_copy = .{
+                                        dag_merge_copy = .{ .page = .{
                                             .source = next.source,
                                             .receiver = next.receiver_namespace,
                                             .transition_id = next.transition_id,
-                                        };
+                                        } };
                                     }
                                 }
                                 merge_page_value = try pages.encode(S.ownerField(self, "alloc").*, next);
@@ -2400,7 +2408,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
                 if (profile) |active_profile| recordProfileNs(profile, &active_profile.extract_mapper_ns, mapper_extract_start_ns);
                 const graph_field_extract_start_ns = monotonicTimeNs();
-                if (!use_preprepared_rows) {
+                // The sealed image includes the exact graph postimage. A
+                // fresh extraction could recreate a removed edge or replace
+                // its weight, timestamp, source priority or generation.
+                if (!timeline_merge and !use_preprepared_rows) {
                     if (prepared_relational) |*prepared|
                         try augmentExtractedWriteWithGraphFieldEdgesParsed(self, S.ownerField(self, "alloc").*, write.key, prepared.parsedValue(), &extracted[i])
                     else if (if (prepared_document) |prepared| prepared.roots[i] else null) |root|
@@ -2434,6 +2445,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     if (!std.mem.eql(u8, source.key, write.key) or !std.mem.eql(u8, source.value, write.value))
                         return error.InvalidMergePage;
                     for (source.vectors) |sidecar| {
+                        if (sidecar.isGraph()) {
+                            const record = try timeline_graphs.importArtifact(group_alloc, sidecar.key, sidecar.value);
+                            try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = record.key, .value = record.value.? });
+                            continue;
+                        }
                         if (vector_proof.Frame.tagged(sidecar.value)) {
                             const exact = try timeline_producers.add(group_alloc, source, sidecar);
                             try write_buffers.store_writes.append(S.ownerField(self, "alloc").*, .{ .key = sidecar.key, .value = exact });
@@ -2481,7 +2497,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     effects.graph_writes.clearRetainingCapacity();
                     try write_buffers.graph_artifact_clears.appendSlice(S.ownerField(self, "alloc").*, effects.graph_clears.items);
                     effects.graph_clears.clearRetainingCapacity();
-                } else {
+                } else if (!timeline_merge) {
                     for (extracted[i].graph_writes) |graph_write| {
                         const generation = (S.ownerField(self, "core").*.index_manager.graphIndex(graph_write.index_name) orelse return error.IndexNotFound).config.coverage_generation;
                         const graph_entry = S.ownerField(self, "core").*.index_manager.graphIndex(graph_write.index_name) orelse return error.IndexNotFound;
@@ -6241,7 +6257,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             try plan.*.appendIndexFieldEmbeddingsFromParsedToExtractedWrite(a, row.key, root, &extracted);
             var check = AuthoredMergeRow{};
             for (row.vectors) |vector| {
-                if (@import("timeline_vector_proof.zig").Frame.tagged(vector.value)) continue;
+                if (vector.isGraph() or @import("timeline_vector_proof.zig").Frame.tagged(vector.value)) continue;
                 if (!try check.attach(a, a, manager, catalog, row.key, &extracted, vector)) continue;
                 // Only active authored outputs mint a local receipt.
                 if (require_receipts and (row.timestamp == null or row.timestamp.?.version == 0))

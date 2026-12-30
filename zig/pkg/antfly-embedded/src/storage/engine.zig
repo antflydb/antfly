@@ -352,6 +352,7 @@ pub const VTable = struct {
     checkTimelineMergeVectors: *const fn (*DB, Allocator, u64, []const @import("db/merge_contract.zig").TimelineDocument) Outcome(void),
     timelineMergeDigest: *const fn (*DB, Allocator, u64, types.ByteRange, ?u64, @import("db/merge_contract.zig").VectorPublication, u64) Outcome([32]u8),
     timelineMergeDocumentsPage: *const fn (*DB, Allocator, u64, types.ByteRange, ?[]const u8) Outcome(@import("db/merge_contract.zig").TimelinePage),
+    timelineMergeCohort: *const fn (*DB, Allocator, u64, types.ByteRange, @import("db/merge_contract.zig").TimelineMergeScope) Outcome(@import("db/merge_contract.zig").TimelineCohort),
     timelineMergeProgress: *const fn (*DB, Allocator, u64) Outcome(?@import("db/merge_contract.zig").TimelineCopy),
     mergeDocumentsPage: *const fn (self: *DB, alloc: std.mem.Allocator, byte_range: types.ByteRange, after_key: ?[]const u8) Outcome([]types.BatchWrite),
     mergeCleanupKeysPage: *const fn (self: *DB, alloc: std.mem.Allocator, byte_range: types.ByteRange, after_key: ?[]const u8) Outcome([]types.BatchWrite),

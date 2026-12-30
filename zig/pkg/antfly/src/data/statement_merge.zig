@@ -317,21 +317,34 @@ fn copyFailure(cause: anyerror, verifier: anytype, point: visibility.Progress, b
 fn prepareStep(a: std.mem.Allocator, publication_mode: contract.VectorPublication, server: anytype, input: anytype, grant: Split.ParentGrant, verifier: anytype, target: entries.Target, point: visibility.Progress, plan: *const Split.Prepared, route: activation.Range, request: Request) !Step {
     const freeze = grant.descriptor.frozen;
     if (plan.kind != .merge) return .{ .sequence = freeze.sequence };
+    if (route.group != plan.source and route.group != plan.destination) return .{};
     const cut = freeze.split;
+    const pair = plan.prior.ranges[plan.parent_start..][0..2];
+    const donor_ordinal = plan.parent_start + 1 - plan.receiver_slot;
+    const donor = pair[1 - plan.receiver_slot];
+    const scope = contract.TimelineMergeScope{
+        .transition = plan.transition,
+        .donor = namespace(plan.prior.table, donor),
+        .receiver = namespace(plan.prior.table, pair[plan.receiver_slot]),
+    };
     if (route.group == plan.source) {
         if (input.retire) return .{};
-        const copy = if (point.seal) |seal| seal.copy else try verifier.mergeDigest(a, interval(cut, true), null, publication_mode);
+        const copy = if (point.seal) |seal| seal.copy else blk: {
+            const source = interval(cut, true);
+            const cohort = try verifier.mergeCohort(a, source, scope);
+            break :blk cohort.bind(try verifier.mergeDigest(a, source, null, publication_mode));
+        };
         if (!std.meta.eql(point, try verifier.drainedParent(point.owner.lineage, route.bounds)))
             return error.InvalidTimelinePosition;
         return .{ .copy = copy };
     }
-    if (route.group != plan.destination) return .{};
-    const donor_ordinal = plan.parent_start + 1 - plan.receiver_slot;
-    const donor = plan.prior.ranges[donor_ordinal];
     const held = try verifier.mergeProgress(a);
     if (held == null) {
         if (point.seal != null) return error.InvalidTimelineOwner;
         if (input.retire) return .{};
+        // The projection checks the command encoding, but only the mounted
+        // primary can prove that it may actually install the checkpoint.
+        _ = try verifier.mergeCohort(a, interval(cut, false), scope);
         const endpoint = grant.donor orelse return error.InvalidTimelineOwner;
         const certificate = try server.readMergeCertificate(a, input, donor, endpoint, request);
         try certificate.verify(plan, donor_ordinal, 0, endpoint.key);
@@ -386,7 +399,8 @@ fn prepareStep(a: std.mem.Allocator, publication_mode: contract.VectorPublicatio
     }
     // Detect an incomplete or corrupt image before submitting the final
     // checkpoint. Every replica also verifies it during ordered apply.
-    const actual = try verifier.mergeDigest(a, source, transfer.floor, publication_mode);
+    const cohort = try verifier.mergeCohort(a, interval(cut, false), scope);
+    const actual = cohort.bind(try verifier.mergeDigest(a, source, transfer.floor, publication_mode));
     if (!std.meta.eql(actual, transfer.copy)) return error.InvalidMergeCheckpoint;
     return .{ .stage = try entries.MergeCopy.encode(a, target, point, route.bounds, transfer.checkpoint(.bootstrap_complete)) };
 }

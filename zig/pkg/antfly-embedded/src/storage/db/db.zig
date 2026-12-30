@@ -10331,9 +10331,35 @@ pub const DB = struct {
         return row_commit;
     }
 
-    fn requireTimelineMergeRange(self: *DB, txn: *docstore_mod.DocStore.Txn, active: types.ByteRange) !void {
+    fn timelineArtifactCohort(self: *DB, txn: *docstore_mod.DocStore.Txn, scope: TimelineMergeScope) !TimelineCohort {
+        const identity = self.core.identity_namespace;
+        try scope.requireParticipant(identity);
+        const inventory = @import("artifact_inventory.zig");
+        const dag = @import("../../graph/dag_authority.zig");
+        if (try dag.SourceFence.read(txn) != null or try dag.ActivationJobUpdate.hasPending(txn))
+            return error.GraphConstraintBusy;
+        const bytes = @import("online_source_contract.zig").namespaceBytes;
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const graphs = try TimelineGraph.capture(arena.allocator(), txn, bytes(identity));
+        const enrollment = try inventory.dagMergeEnrollmentForTransition(
+            self.alloc,
+            txn,
+            bytes(identity),
+            scope.transition,
+            bytes(scope.donor),
+            bytes(scope.receiver),
+            .ordered,
+        ) orelse return .{ .graph = graphs.digest };
+        // All producers are drained and sealed by this same statement cut.
+        // Moving the authority itself additionally requires its ledger.
+        if (graphs.digest == null or !enrollment.survives(scope.donor, scope.receiver)) return error.UnsupportedTimelineEffect;
+        return .{ .graph = graphs.digest, .dag = enrollment.digest };
+    }
+
+    fn requireTimelineMergeRange(self: *DB, txn: *docstore_mod.DocStore.Txn, active: types.ByteRange, scope: TimelineMergeScope) !TimelineCohort {
         try self.core.shard_manager.requireUnsealedRange();
-        try self.requireSupportedRelationalTopology();
+        try self.requireTransferableSchema();
         if (self.sql_persistence != null or self.core.table_catalog.storage_mode != .document)
             return error.UnsupportedTimelineEffect;
         var manager = try self.core.initTxnManager();
@@ -10350,6 +10376,7 @@ pub const DB = struct {
         defer range_state_mod.freeRange(self.alloc, durable);
         if (!std.mem.eql(u8, active.start, durable.start) or !std.mem.eql(u8, active.end, durable.end))
             return error.InvalidTimelineOwner;
+        return self.timelineArtifactCohort(txn, scope);
     }
 
     // Only replicated checkpoints move this fence. Pages use the ordinary
@@ -10394,7 +10421,7 @@ pub const DB = struct {
             if (prior != null) try txn.delete(TimelineCopy.key);
         } else {
             if (checkpoint.kind == .bootstrap_complete and prior == null) return error.MergeCopyFenced;
-            try self.requireTimelineMergeRange(&txn, active);
+            _ = try self.requireTimelineMergeRange(&txn, active, next.scope(binding.namespace));
             _ = try visibility.drainedParent(&txn, .{
                 .lineage = lineage,
                 .incarnation = binding.domain() orelse return error.InvalidTimelineOwner,
@@ -30844,6 +30871,10 @@ pub const DB = struct {
 
     fn requireSupportedRelationalTopology(self: *DB) !void {
         try self.requireDagRangeTransferSupported();
+        try self.requireTransferableSchema();
+    }
+
+    fn requireTransferableSchema(self: *DB) !void {
         if (self.local_execution.row_policy_gate.currentPhase() != .disabled) return error.RowPolicyTopologyUnsupported;
         var view = self.core.acquireSchemaView();
         defer if (view) |*pinned| pinned.release();
@@ -32819,6 +32850,23 @@ pub const DB = struct {
         return copy;
     }
 
+    /// Run the same native admission checks as checkpoint application before
+    /// proposing a seal or allocating an ordered copy cursor. A local refusal
+    /// must never become an unappliable committed entry.
+    pub fn timelineMergeCohort(self: *DB, alloc: Allocator, group: u64, range: types.ByteRange, scope: TimelineMergeScope) !TimelineCohort {
+        if (comptime storage_engine.enabled) return storage_engine.call("timelineMergeCohort", .{ self, alloc, group, range, scope });
+        try self.lockApplySharedForPortableRuntime();
+        defer self.core.unlockApplyShared();
+        var txn = try self.core.store.beginReadTxn();
+        defer txn.abort();
+        var prior = try self.timelineMergeRead(alloc, &txn, group);
+        defer if (prior) |*copy| copy.deinit(alloc);
+        if (prior) |copy| {
+            if (!std.meta.eql(copy.scope(self.core.identity_namespace), scope)) return error.MergeCopyFenced;
+        }
+        return self.requireTimelineMergeRange(&txn, range, scope);
+    }
+
     pub fn timelineMergeProgress(self: *DB, alloc: Allocator, group: u64) !?TimelineCopy {
         if (comptime storage_engine.enabled) return storage_engine.call("timelineMergeProgress", .{ self, alloc, group });
         try self.lockApplySharedForPortableRuntime();
@@ -32862,6 +32910,7 @@ pub const DB = struct {
             .catalog = try TimelineProducer.Catalog.capture(a, self.core.index_manager, &txn, namespace, null),
             .cut = TimelineProducer.Cut.init(copy),
         };
+        const graphs = try TimelineGraph.capture(a, &txn, namespace);
         const catalog = try @import("merge_contract.zig").TimelineVectorCatalog.capture(a, self.core.index_manager, prepared.catalog);
         const require_receipts = catalog.targets.count() != 0 and try @import("artifact_publication.zig").authority(&txn) != null;
         if (copy.last_key) |last| if (!std.mem.lessThan(u8, last, rows[0].key)) return error.InvalidTimelinePosition;
@@ -32888,7 +32937,13 @@ pub const DB = struct {
             };
             for (supplied) |slot| try TimelineProducer.requireBaseGeneration(scratch.allocator(), &txn, slot.document, slot.name);
             for (row.vectors) |sidecar| {
-                if (TimelineProducer.Frame.tagged(sidecar.value)) {
+                if (sidecar.isGraph()) {
+                    // Reject stale or foreign graph payloads before proposal.
+                    _ = graphs.importArtifact(scratch.allocator(), sidecar.key, sidecar.value) catch |err| switch (err) {
+                        error.OutOfMemory, error.UnsupportedTimelineEffect => return err,
+                        else => return error.InvalidMergePage,
+                    };
+                } else if (TimelineProducer.Frame.tagged(sidecar.value)) {
                     _ = try prepared.add(a, row, sidecar);
                     const record = prepared.records.getLast();
                     try TimelineProducer.requireBaseGeneration(a, &txn, row.key, record.donor.producer_name);
@@ -89363,7 +89418,10 @@ fn rebaseRangeCoverageMetadata(
 }
 
 const TimelineCopy = @import("merge_contract.zig").TimelineCopy;
+const TimelineMergeScope = @import("merge_contract.zig").TimelineMergeScope;
+const TimelineCohort = @import("merge_contract.zig").TimelineCohort;
 const TimelineDocument = @import("merge_contract.zig").TimelineDocument;
+const TimelineGraph = @import("online_graph_artifacts.zig").Timeline;
 const TimelineVector = @import("merge_contract.zig").TimelineVector;
 const TimelineProducer = @import("timeline_vector_proof.zig");
 
@@ -89371,6 +89429,7 @@ const TimelineProducer = @import("timeline_vector_proof.zig");
 /// corresponding projection policy before releasing the shared apply lock.
 const TimelineVectorRead = struct {
     arena: std.heap.ArenaAllocator,
+    graphs: TimelineGraph = .{},
     catalog: @import("merge_contract.zig").TimelineVectorCatalog = .{},
     root: ?u128 = null,
 
@@ -89381,6 +89440,7 @@ const TimelineVectorRead = struct {
     fn capture(self: *TimelineVectorRead, db: *DB, txn: *docstore_mod.DocStore.Txn, cut: ?TimelineProducer.Cut) !void {
         self.cut = cut;
         const namespace = @import("online_source_contract.zig").namespaceBytes(db.core.identity_namespace);
+        self.graphs = try TimelineGraph.capture(self.arena.allocator(), txn, namespace);
         self.generated = try TimelineProducer.Catalog.capture(self.arena.allocator(), db.core.index_manager, txn, namespace, if (cut == null) self.publication_mode else null);
         self.catalog = try @import("merge_contract.zig").TimelineVectorCatalog.capture(self.arena.allocator(), db.core.index_manager, self.generated);
         if (self.catalog.targets.count() != 0 and try @import("artifact_publication.zig").authority(txn) != null)
@@ -89688,7 +89748,8 @@ fn verifyTimelineMergeRows(alloc: Allocator, db: *DB, txn: *docstore_mod.DocStor
         if (after) |key| alloc.free(key);
         after = keys.pop().?;
     }
-    if (!std.meta.eql(hash.final(copy.version_floor), copy.donor_copy)) return error.InvalidTimelineBaseline;
+    const cohort = try db.timelineArtifactCohort(txn, copy.scope(db.core.identity_namespace));
+    if (!std.meta.eql(cohort.bind(hash.final(copy.version_floor)), copy.donor_copy)) return error.InvalidTimelineBaseline;
     // Copied primary rows were intentionally outside the serving range.
     // Bind their source revision to the last page of the verified cut.
     if (replay) |journal| if (journal.pages.getLastOrNull()) |last| {
@@ -89815,10 +89876,12 @@ fn scanTimelineMergeRows(
         while (item) |raw| {
             if (!std.mem.startsWith(u8, raw.key, prefix)) break;
             if (output == .image and monotonicTimeNs() >= output.image.deadline_ns) return error.DeadlineExceeded;
-            if (!internal_keys.isEmbeddingArtifactKey(raw.key)) return error.UnsupportedTimelineEffect;
+            const graph = @import("online_graph_artifacts.zig").isKey(raw.key);
+            if (!graph and !internal_keys.isEmbeddingArtifactKey(raw.key)) return error.UnsupportedTimelineEffect;
+
             const payload = @import("../artifact_payload.zig");
-            const meta = payload.Metadata.decode(raw.value) catch return error.InvalidMergePage;
-            const exact_len = @as(usize, meta.header.payload_len) +| enrichment_artifact_codec.header_len;
+            const meta = if (graph) null else payload.Metadata.decode(raw.value) catch return error.InvalidMergePage;
+            const exact_len = if (meta) |m| @as(usize, m.header.payload_len) +| enrichment_artifact_codec.header_len else raw.value.len;
             const amount = 8 +| raw.key.len +| exact_len;
             count += 1;
             row_bytes +|= amount;
@@ -89857,17 +89920,23 @@ fn scanTimelineMergeRows(
             }
             _ = vector_scratch.reset(.retain_capacity);
             const a = vector_scratch.allocator();
-            const exact = if (meta.reference) |ref| blk: {
+            // The journal uses the local physical key. Only the digest and
+            // the transferred page use the generation-independent image.
+            const exported = if (graph) vectors.graphs.exportArtifact(a, raw.key, raw.value) catch |err| switch (err) {
+                error.OutOfMemory, error.UnsupportedTimelineEffect => return err,
+                else => return error.InvalidMergePage,
+            } else null;
+            const exact = if (exported) |entry| entry.value.? else if (meta.?.reference) |ref| blk: {
                 const session = txn.payload_session orelse return error.InvalidMergePage;
                 const value = try session.getAlloc(a, raw.key, raw.value);
                 if (value.len != exact_len or !std.meta.eql(try payload.Reference.forArtifact(raw.key, value), ref))
                     return error.InvalidMergePage;
                 break :blk value;
             } else raw.value;
-            const sidecar = TimelineVector{ .key = raw.key, .value = exact };
+            const sidecar = TimelineVector{ .key = if (exported) |entry| entry.key else raw.key, .value = exact };
             try sidecar.validate(a, document);
-            const verified = try vectors.inspectGenerated(a, txn, document, source_digest, timestamp, sidecar);
-            const supplied = if (verified == null) try vectors.requireCurrent(a, txn, document, source_digest, timestamp, sidecar) else null;
+            const verified = if (graph) null else try vectors.inspectGenerated(a, txn, document, source_digest, timestamp, sidecar);
+            const supplied = if (!graph and verified == null) try vectors.requireCurrent(a, txn, document, source_digest, timestamp, sidecar) else null;
             if ((verified != null or supplied != null) and include and output == .proof and output.proof.keys != null)
                 output.proof.generated.verified.set(output.proof.artifacts.items.len - 1);
             if (verified) |issued| {
@@ -89980,9 +90049,9 @@ const SourceRebase = struct {
                 if (!std.meta.eql(self.bounds, digest)) return error.InvalidTimelineOwner;
                 return .{ .binding = binding, .progress = try apply_receipts.visibility.Progress.load(&probe, self.entry.owner) };
             }
-            try db.requireTimelineMergeRange(&probe, active);
             var staged = try TimelineCopy.load(db.alloc, &probe) orelse return error.MergeCopyFenced;
             errdefer staged.deinit(db.alloc);
+            _ = try db.requireTimelineMergeRange(&probe, active, staged.scope(binding.namespace));
             try staged.verifyParents(active, self.bounds, self.parents, self.receiver.retained);
             if (checking) {
                 try db.core.index_manager.validateRangeTransition(staged.state.merged_range.?);
@@ -187567,7 +187636,7 @@ const TimelineMergeTest = struct {
             .doc = doc,
             // Split siblings share their identity namespace. Independently
             // created ranges may have different shard and range identities.
-            .source = if (retain_left) namespace else .{ .table_id = 3, .shard_id = 12, .range_id = 12 },
+            .source = .{ .table_id = 3, .shard_id = 12, .range_id = 12 },
             .proof = hash.final(source_floor),
             .context = .{
                 .transition_id = 4,
@@ -188084,6 +188153,10 @@ test "db ordered timeline merge verifies the complete frozen donor and publishes
             try std.testing.expect(try db.timelineMergeProgress(a, f.context.receiver_group_id) == null);
             try std.testing.expectError(error.MergeCopyFenced, db.timelineMergeDocumentsPage(a, f.context.receiver_group_id, f.donor, null));
             try std.testing.expectError(error.MergeCopyFenced, F.apply(&db, 2, page));
+            var self_copy = f;
+            self_copy.source = F.namespace;
+            try std.testing.expectError(error.InvalidTimelineOwner, F.apply(&db, 2, self_copy.control(.begin_copy)));
+            try std.testing.expect(try db.timelineMergeProgress(a, f.context.receiver_group_id) == null);
             try F.apply(&db, 2, f.control(.begin_copy));
             var outside = page;
             outside.writes = &.{.{ .key = live, .value = F.payload }};

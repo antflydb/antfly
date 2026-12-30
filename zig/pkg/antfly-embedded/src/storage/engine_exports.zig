@@ -1213,6 +1213,10 @@ fn timelineMergeDocumentsPage(self: *DB, alloc: Allocator, group: u64, range: ty
     return .{ .value = self.timelineMergeDocumentsPage(alloc, group, range, after_key) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
+fn timelineMergeCohort(self: *DB, alloc: Allocator, group: u64, range: types.ByteRange, scope: @import("db/merge_contract.zig").TimelineMergeScope) engine.Outcome(@import("db/merge_contract.zig").TimelineCohort) {
+    return .{ .value = self.timelineMergeCohort(alloc, group, range, scope) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
 fn timelineMergeProgress(self: *DB, alloc: Allocator, group: u64) engine.Outcome(?@import("db/merge_contract.zig").TimelineCopy) {
     return .{ .value = self.timelineMergeProgress(alloc, group) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }

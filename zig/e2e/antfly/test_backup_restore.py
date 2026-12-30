@@ -6074,6 +6074,7 @@ def _exercise_online_document_merge(
     restore_before_merge=False,
     after_accept=None,
     before_merge=None,
+    before_submit=None,
     expect_online=None,
     expect_statement=False,
     statement_transition_id: int | None = None,
@@ -6257,6 +6258,9 @@ def _exercise_online_document_merge(
             cluster.data_node_ids,
             transition_id=nomination["transition_id"],
         )
+    if before_submit is not None:
+        before_submit(table_id, donor, receiver)
+
     # A lost reply converges through the admitted pair or its exact successor.
 
     def submit_merge(remaining):

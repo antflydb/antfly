@@ -52,6 +52,15 @@ pub const Target = struct {
     }
 
     // Prepared bytes may only be reused for the exact admitted catalog.
+    /// Handoff controls run under the installed route. The current mounted
+    /// schema may have advanced since installation. Check its physical
+    /// identity, but never stamp newer catalog bytes with an older revision.
+    pub fn forHandoff(installed: Target, a: std.mem.Allocator, mounted: Target) !struct { target: Target, digest: [32]u8 } {
+        const digest = try installed.admissionDigest(a);
+        if (!std.meta.eql(digest, try mounted.admissionDigest(a))) return error.InvalidTimelineOwner;
+        return .{ .target = installed, .digest = digest };
+    }
+
     pub fn catalogDigest(self: Target, a: std.mem.Allocator) ![32]u8 {
         const projection = try encode(a, self, .{ .close = local.storage_statement_read_fence.timeline.Time.tick(1) }, null);
         defer a.free(projection);
@@ -3715,6 +3724,20 @@ fn checkOrderedRows(a: std.mem.Allocator, initial: Target) !void {
         var wrong_root = baseline;
         wrong_root.descriptor.lsm_root_generation += 1;
         try std.testing.expectError(error.InvalidTimelineOwner, decode(a, wrong_root, entry));
+        // A freshly mounted index need not be present at the frozen route's
+        // catalog revision. The serialized control must replay on that route.
+        var mounted = updated;
+        mounted.fence = baseline.fence;
+        const mixed = try encode(a, mounted, schema_close, null);
+        defer a.free(mixed);
+        try std.testing.expectError(error.InvalidTimelineOwner, decode(a, baseline, mixed));
+        const handoff = try baseline.forHandoff(a, mounted);
+        try std.testing.expectEqual(try baseline.admissionDigest(a), handoff.digest);
+        const control = try encode(a, handoff.target, schema_close, null);
+        defer a.free(control);
+        var decoded_control = try decode(a, baseline, control);
+        defer decoded_control.deinit(a);
+        try std.testing.expectError(error.InvalidTimelineOwner, baseline.forHandoff(a, wrong_root));
         updated.descriptor.schema_json = "invalid";
         const invalid = try encode(a, updated, schema_close, null);
         defer a.free(invalid);

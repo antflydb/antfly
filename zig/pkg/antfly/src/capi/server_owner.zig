@@ -13213,6 +13213,16 @@ pub fn storageOwnerRelationalTransitionRead(owner_ptr: ?*anyopaque, request: *co
             };
             antfly.capi_dependencies.storage_db_relational_integrity_json.write(result, &stream) catch |err| return storageOwnerStatusFromError(err);
         },
+        .timeline_merge_cohort => |query| {
+            if (query.group == 0 or query.group != handle.storage_owner_group_id)
+                return storageOwnerStatusFromError(error.IdentityNamespaceMismatch);
+            const cohort = handle.db.timelineMergeCohort(alloc, query.group, query.range, query.scope) catch |err| switch (err) {
+                error.UnsupportedTimelineEffect, error.CoordinatedConstraintTopologyUnsupported, error.RowPolicyTopologyUnsupported => null,
+                error.MergeCopyFenced => return storageOwnerStatusFromError(error.InvalidTimelinePosition),
+                else => return storageOwnerStatusFromError(err),
+            };
+            antfly.capi_dependencies.storage_db_relational_integrity_json.write(cohort, &stream) catch |err| return storageOwnerStatusFromError(err);
+        },
         .timeline_merge_progress => |group| {
             if (group == 0 or group != handle.storage_owner_group_id)
                 return storageOwnerStatusFromError(error.IdentityNamespaceMismatch);

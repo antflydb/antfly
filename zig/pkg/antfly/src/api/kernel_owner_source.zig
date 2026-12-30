@@ -12858,6 +12858,19 @@ pub const ProvisionedKernelOwnerSource = struct {
             return page;
         }
 
+        pub fn mergeCohort(self: StatementVerifier, a: std.mem.Allocator, range: db_types.ByteRange, scope: @import("antfly_local_sources").storage_db_merge_contract.TimelineMergeScope) !@import("antfly_local_sources").storage_db_merge_contract.TimelineCohort {
+            try self.readControls().check();
+            var held = TransitionLease{ .lease = try self.acquireOwner() };
+            defer held.deinit();
+            const cohort = try held.relationalRead(?@import("antfly_local_sources").storage_db_merge_contract.TimelineCohort, a, .{ .timeline_merge_cohort = .{
+                .group = self.group,
+                .range = range,
+                .scope = scope,
+            } });
+            try self.readControls().check();
+            return cohort orelse error.UnsupportedTimelineEffect;
+        }
+
         pub fn mergeProgress(self: StatementVerifier, a: std.mem.Allocator) !?@import("antfly_local_sources").storage_db_merge_contract.TimelineCopy {
             var held = TransitionLease{ .lease = try self.acquireOwner() };
             defer held.deinit();

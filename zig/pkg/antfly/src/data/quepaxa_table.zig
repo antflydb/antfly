@@ -2406,8 +2406,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 .cancellation = request.cancellation,
             };
             _ = try self.statementWait(&read);
-            const admission = try self.mountedTarget(a, &read, before.admitted);
-            const digest = try admission.admissionDigest(a);
+            const mounted_target = try self.mountedTarget(a, &read, before.admitted);
+            const handoff = try installed.value.target().forHandoff(a, mounted_target);
+            const admission = handoff.target;
+            const digest = handoff.digest;
             const verifier = owner.statementVerifier(group, input.table, desc, .{ .deadline_ns = deadline, .cancellation = request.cancellation });
             const binding = try verifier.statementBindingWithCancellation(request.cancellation);
             if (!binding.namespace.eql(.{ .table_id = prior.table, .shard_id = route.shard, .range_id = route.range })) return error.InvalidTimelineOwner;

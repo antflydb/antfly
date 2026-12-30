@@ -1099,7 +1099,7 @@ test "relational index system online merge proves active graph footprint against
     try std.testing.expect(try Fetch.eligible(&db, request));
 }
 
-test "relational index system online merge verifies a DAG enrollment on both roots" {
+test "relational index system online merge verifies a DAG enrollment on both roots for db ordered timeline merge pages" {
     try testDagMergeEnrollment(false);
     try testDagMergeEnrollment(true);
 }
@@ -1190,6 +1190,41 @@ fn testDagMergeEnrollment(third_shard: bool) !void {
     const proof = (try Enroll.evidence(&survivor, receiver_ns, scope)).?;
     try std.testing.expect(proof.survives(donor_ns, receiver_ns));
     try std.testing.expectEqual(authority_namespace, proof.authority_namespace);
+    {
+        const Copy = @import("merge_contract.zig").TimelineCopy;
+        var copy: Copy = .{
+            .state = .{
+                .transition_id = scope.fence.transition_id,
+                .donor_group_id = 2,
+                .receiver_group_id = 3,
+                .phase = .accepting,
+                .receiver_base_range = .{ .start = "m", .end = "z" },
+                .merged_range = .{ .start = "a", .end = "z" },
+                .bootstrap_applied_index = 37,
+                .copy_attempt = .{ .donor_term = 4, .sequence = 1 },
+            },
+            .donor_namespace = donor_ns,
+            .donor_copy = @splat(88),
+            .version_floor = 1,
+        };
+        var txn = try survivor.core.store.beginWriteTxn();
+        defer txn.abort();
+        const remote = try copy.remoteDag(a, &txn, receiver_ns);
+        try std.testing.expectEqual(third_shard, remote != null);
+        if (remote) |sealed| {
+            try std.testing.expectEqual(proof.digest, sealed.enrollment);
+            try std.testing.expectError(error.MergeCopyFenced, sealed.requireCurrent(a, &txn, receiver));
+            try copy.store(a, &txn);
+            try sealed.requireCurrent(a, &txn, receiver);
+            try std.testing.expectError(error.IdentityNamespaceMismatch, sealed.requireCurrent(a, &txn, contract.namespaceBytes(donor_ns)));
+            var forged = sealed;
+            forged.enrollment[0] ^= 1;
+            try std.testing.expectError(error.MergeCopyFenced, forged.requireCurrent(a, &txn, receiver));
+            copy.state.copy_attempt.sequence += 1;
+            try copy.store(a, &txn);
+            try std.testing.expectError(error.MergeCopyFenced, sealed.requireCurrent(a, &txn, receiver));
+        }
+    }
     try std.testing.expectEqualDeep(@as(?inventory.DagMergeEnrollment, proof), try Enroll.evidence(&donor, donor_ns, scope));
     try std.testing.expect(!std.meta.eql(proof, (try Enroll.evidence(&stale, donor_ns, scope)).?));
     var reverse = scope;
