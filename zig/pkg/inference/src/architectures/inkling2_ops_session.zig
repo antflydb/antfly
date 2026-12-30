@@ -523,6 +523,7 @@ pub const Pipeline = struct {
                     }
                 }
             }
+            std.log.info("inkling2 ops admission narrows the prompt appends: {d} rows did not fit (state={d} workspace={d} host={d})", .{ rows, state, workspace, host });
             rows = @max(step_rows, fallback_rows);
         }
     }
