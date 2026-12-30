@@ -8,6 +8,7 @@ on:
       - 'zig/build_support/openapi.zig'
       - 'zig/build_support/build.zig.zon'
       - 'zig/lib/json/bench/*.zig'
+      - 'zig/pkg/antfly-embedded/src/common/stable_sort.zig'
       - 'zig/lib/json/src/record_layout.zig'
       - 'zig/pkg/antfly-client/src/openapi/generated/antfly_client_openapi/*.zig'
       - 'zig/pkg/antfly-server-api/src/openapi/generated/antfly_public_server_openapi/*.zig'
@@ -109,7 +110,7 @@ jobs:
       - name: Compare nested collection readers
         if: ${{ !cancelled() }}
         run: python3 zig/tools/measure_json_wire.py HEAD --operation collections --rounds 31 --summary "$GITHUB_STEP_SUMMARY"
-      - name: Compare placement maps and stable sort specializations
+      - name: Compare placement maps and stable sorting
         if: ${{ !cancelled() }}
         run: python3 zig/tools/measure_json_wire.py HEAD --operation structures --rounds 31 --summary "$GITHUB_STEP_SUMMARY"
       - name: Rank isolated Debug units and their largest symbol families

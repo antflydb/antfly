@@ -24,15 +24,20 @@ fn less(_: void, a: Row, b: Row) bool {
     return a.group < b.group;
 }
 
-fn sortProbe(comptime now: fn () u64, comptime count: usize) !void {
+fn sortProbe(comptime now: fn () u64, comptime count: usize, shape: enum { random, sorted, reverse, ties }) !void {
     var input: [count]Row = undefined;
     var rows: [count]Row = undefined;
     var state: u64 = 123;
     for (&input, 0..) |*row, i| {
         state = state *% 6364136223846793005 +% 1;
-        row.* = .{ .group = (state >> 32) % (count / 4), .ordinal = i };
+        row.* = .{ .group = switch (shape) {
+            .random => (state >> 32) % (count / 4),
+            .sorted => i,
+            .reverse => count - i,
+            .ties => (state >> 32) % 5,
+        }, .ordinal = i };
     }
-    const rounds = (if (builtin.mode == .debug) 8192 else 65536) / count;
+    const rounds = @max(1, (if (builtin.mode == .debug) 8192 else 65536) / count);
     const start = now();
     for (0..rounds) |i| {
         @memcpy(&rows, &input);
@@ -45,7 +50,7 @@ fn sortProbe(comptime now: fn () u64, comptime count: usize) !void {
                         return a.group < b.group;
                     }
                 };
-                std.mem.sort(Row, &rows, {}, if (baseline) local.compare else less);
+                if (baseline) std.mem.sort(Row, &rows, {}, local.compare) else @import("stable").sort(Row, &rows, {}, less);
             },
         }
         std.mem.doNotOptimizeAway(&rows);
@@ -54,7 +59,7 @@ fn sortProbe(comptime now: fn () u64, comptime count: usize) !void {
     for (rows[1..], rows[0 .. count - 1]) |row, prev| {
         if (row.group < prev.group or (row.group == prev.group and row.ordinal <= prev.ordinal)) return error.UnstableOrder;
     }
-    std.debug.print("sort-{d} {d} {d}\n", .{ count, elapsed / rounds, std.hash.Wyhash.hash(0, std.mem.asBytes(&rows)) });
+    std.debug.print("sort-{d}-{s} {d} {d}\n", .{ count, @tagName(shape), elapsed / rounds, std.hash.Wyhash.hash(0, std.mem.asBytes(&rows)) });
 }
 
 const Intent = struct { group: u64, rank: u8 };
@@ -110,7 +115,8 @@ fn placementProbe(comptime now: fn () u64) !void {
 }
 
 pub fn run(comptime now: fn () u64) !void {
-    try sortProbe(now, 64);
-    try sortProbe(now, 4096);
+    inline for (.{ 8, 64, 512, 4096, 32768 }) |n| {
+        inline for (.{ .random, .sorted, .reverse, .ties }) |shape| try sortProbe(now, n, shape);
+    }
     try placementProbe(now);
 }

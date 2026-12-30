@@ -15,6 +15,8 @@
 
 //! Canonical physical dependencies, available only to source session backends.
 //! Keep private session implementation files out of this shared namespace.
+pub const record_reader = @import("antfly-json").records;
+pub const stable_sort = @import("../common/stable_sort.zig");
 pub const mapper = @import("db/document_mapper.zig");
 pub const row_policy_bundle = @import("db/row_policy_bundle.zig");
 pub const row_policy_gate = @import("db/row_policy_gate.zig");

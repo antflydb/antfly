@@ -132,8 +132,11 @@ fn measureKeys(comptime name: []const u8, raw: []const u8) !void {
     std.debug.print("keys-{s} {d} {d}\n", .{ name, (nowNs() - start) / count, checksum });
 }
 
-fn measureCollection(comptime T: type, comptime existing: bool, name: []const u8, raw: []const u8) !void {
-    const read = if (baseline and !existing) std.json.parseFromSlice else @import("json").openApi.parseFromSlice;
+fn measureCollection(comptime T: type, comptime reader: enum { existing, generated, record }, name: []const u8, raw: []const u8) !void {
+    const read = if (baseline and reader != .existing) std.json.parseFromSlice else switch (reader) {
+        .existing, .generated => @import("json").openApi.parseFromSlice,
+        .record => @import("json").records.parseFromSlice,
+    };
     var buf: [65536]u8 = undefined;
     var pool = std.heap.FixedBufferAllocator.init(&buf);
     const a = pool.allocator();
@@ -166,9 +169,12 @@ pub fn main() !void {
         ;
         // Both builds already use the generated reader for direct record slices.
         // Measure the incremental cost of admitting nested collections.
-        try measureCollection([]const Item, true, "direct", "[{\"key\":\"one\",\"id\":1}]");
-        try measureCollection(?[]const [2]?Item, false, "nullable", payload);
-        try measureCollection([]const []const ?Item, false, "nested", payload);
+        try measureCollection([]const Item, .existing, "direct", "[{\"key\":\"one\",\"id\":1}]");
+        try measureCollection(?[]const [2]?Item, .generated, "nullable", payload);
+        try measureCollection([]const []const ?Item, .generated, "nested", payload);
+        try measureCollection(struct { key: []const u8 }, .record, "single", "{\"key\":\"one\"}");
+        try measureCollection(Item, .record, "pair", "{\"key\":\"one\",\"id\":1}");
+        try measureCollection(?[]const [2]?Item, .record, "fixed", payload);
         return;
     }
     if (@import("options").structures) return @import("structures.zig").run(nowNs);

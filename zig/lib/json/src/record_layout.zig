@@ -82,14 +82,14 @@ pub const Layout = struct {
     }
 
     pub fn find(self: *const Layout, name: []const u8) ?u6 {
-        return findField(self.fields, self.slots, name);
+        return findField(u6, self.fields, self.slots, name);
     }
 
-    pub inline fn findField(fields: anytype, slots: []const u8, name: []const u8) ?u6 {
+    pub inline fn findField(comptime Index: type, fields: anytype, slots: []const u8, name: []const u8) ?Index {
         const mask = slots.len - 1;
         var i = bucket(name, mask);
         while (slots[i] != 0) : (i = (i + 1) & mask) {
-            const index: u6 = @intCast(slots[i] - 1);
+            const index: Index = @intCast(slots[i] - 1);
             if (std.mem.eql(u8, name, fields[index].name)) return index;
         }
         return null;

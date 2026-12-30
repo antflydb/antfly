@@ -37,7 +37,14 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
-    b.step("test", "Check the native JSON paths on the benchmark host").dependOn(&b.addRunArtifact(tests).step);
+    const test_step = b.step("test", "Check JSON and stable sorting on the benchmark host");
+    test_step.dependOn(&b.addRunArtifact(tests).step);
+    const stable = b.createModule(.{
+        .root_source_file = workspace.path(b, "pkg/antfly-embedded/src/common/stable_sort.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = stable })).step);
     const baseline = b.option(bool, "baseline", "Use reference types and std.json parsing") orelse false;
     const existing = b.option(bool, "existing", "Use reference antfly-json instead of std.json") orelse false;
     const components = b.option(bool, "components", "Isolate SIMD indexing and typed decoding") orelse false;
@@ -61,6 +68,7 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "collections", b.option(bool, "collections", "Compare generated collection readers") orelse false);
     opts.addOption(bool, "structures", b.option(bool, "structures", "Measure metadata maps and stable sorts") orelse false);
     root.addOptions("options", opts);
+    root.addImport("stable", stable);
     if (internal) {
         root.addImport("json", b.createModule(.{ .root_source_file = workspace.path(b, "lib/json/src/mod.zig") }));
     } else if (reader) |variant| {

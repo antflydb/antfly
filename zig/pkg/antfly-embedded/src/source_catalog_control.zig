@@ -92,6 +92,7 @@ pub const common_credential_safety = @import("common/credential_safety.zig");
 pub const common_credential_source_identity = @import("common/credential_source_identity.zig");
 pub const common_dense_native_storage_phase = @import("common/dense_native_storage_phase.zig");
 pub const common_full_text_index_defaults = @import("common/full_text_index_defaults.zig");
+pub const common_stable_sort = @import("common/stable_sort.zig");
 pub const common_group_ids = @import("common/group_ids.zig");
 pub const common_http_http_common = @import("common/http/http_common.zig");
 pub const common_http_peer_disconnect_observer = @import("common/http/peer_disconnect_observer.zig");

@@ -21,12 +21,20 @@ const Allocator = std.mem.Allocator;
 const Error = json.ParseError(json.Scanner);
 const Writer = json.Stringify;
 
+// A zero slot terminates a probe, leaving 255 possible field indices.
+// Keep one word on the specialized release path.
+const debug = @import("builtin").mode == .debug;
+const Mask = [if (debug) 4 else 1]u64;
+const Index = if (debug) u8 else u6;
+
 fn plain(comptime T: type) bool {
+    @setEvalBranchQuota(100_000);
     if (@typeInfo(T) != .@"struct") return false;
     const info = @typeInfo(T).@"struct";
-    if (info.layout != .auto or info.is_tuple or info.field_names.len < 2 or info.field_names.len > 64) return false;
+    if (info.layout != .auto or info.is_tuple or info.field_names.len == 0 or info.field_names.len > (if (debug) 255 else 64)) return false;
     // Small sync envelopes still benefit when both fields are batches.
-    if (info.field_names.len == 2) {
+    if (!debug and info.field_names.len < 3) {
+        if (info.field_names.len == 1) return false;
         for (info.field_types) |F| {
             if (@typeInfo(F) != .pointer or @typeInfo(F).pointer.size != .slice or
                 @typeInfo(@typeInfo(F).pointer.child) != .@"struct") return false;
@@ -58,10 +66,10 @@ const Field = struct {
 const Layout = struct {
     fields: []const Field,
     slots: []const u8,
-    required: u64,
+    required: Mask,
 
-    inline fn lookup(self: *const Layout, key: []const u8) ?u6 {
-        return Record.findField(self.fields, self.slots, key);
+    inline fn lookup(self: *const Layout, key: []const u8) ?Index {
+        return Record.findField(Index, self.fields, self.slots, key);
     }
 };
 const Record = @import("record_layout.zig").Layout;
@@ -74,6 +82,17 @@ fn rowSlice(comptime T: type) bool {
 
 fn readableRows(comptime T: type) bool {
     return rowSlice(T) and !std.meta.hasFn(@typeInfo(T).pointer.child, "jsonParse");
+}
+
+fn collection(comptime T: type) bool {
+    if (!debug) return readableRows(T);
+    const Child = switch (@typeInfo(T)) {
+        .optional => |o| o.child,
+        .array => |a| if (a.sentinel() == null) a.child else return false,
+        .pointer => |p| if (p.size == .slice and (T == []p.child or T == []const p.child)) p.child else return false,
+        else => return false,
+    };
+    return (plain(Child) and !std.meta.hasFn(Child, "jsonParse")) or collection(Child);
 }
 
 // Keep the scanner on the parent stream. A byte buffer per alignment shares
@@ -105,7 +124,23 @@ fn parse(comptime T: type, a: Allocator, scanner: *json.Scanner, opts: json.Pars
         const bytes = try readRows(.of(Child), a, scanner, opts, &schema[0], std.mem.asBytes(&schema[1]));
         return @as([*]Child, @ptrCast(bytes.ptr))[0 .. bytes.len / @sizeOf(Child)];
     }
-    if (comptime @typeInfo(T) == .optional and (plain(@typeInfo(T).optional.child) or readableRows(@typeInfo(T).optional.child))) {
+    if (comptime debug and @typeInfo(T) == .array and collection(T)) {
+        if (try scanner.next() != .array_begin) return error.UnexpectedToken;
+        var result: T = undefined;
+        for (&result) |*item| item.* = try parse(@typeInfo(T).array.child, a, scanner, opts);
+        if (try scanner.next() != .array_end) return error.UnexpectedToken;
+        return result;
+    }
+    if (comptime debug and @typeInfo(T) == .pointer and collection(T)) {
+        const Child = @typeInfo(T).pointer.child;
+        if (try scanner.next() != .array_begin) return error.UnexpectedToken;
+        var rows: std.ArrayList(Child) = .empty;
+        errdefer rows.deinit(a);
+        while (try scanner.peekNextTokenType() != .array_end) try rows.append(a, try parse(Child, a, scanner, opts));
+        _ = try scanner.next();
+        return rows.toOwnedSlice(a);
+    }
+    if (comptime @typeInfo(T) == .optional and (plain(@typeInfo(T).optional.child) or collection(@typeInfo(T).optional.child))) {
         if (try scanner.peekNextTokenType() == .null) {
             _ = try scanner.next();
             return null;
@@ -127,11 +162,11 @@ fn inputSchema(comptime T: type) struct { Layout, T } {
         const capacity = std.math.ceilPowerOfTwoAssert(usize, 2 * n);
         var fields: [n]Field = undefined;
         var slots: [capacity]u8 = @splat(0);
-        var required: u64 = 0;
+        var required: Mask = @splat(0);
         var initial: T = undefined;
         for (info.field_names, info.field_types, info.field_attrs, 0..) |name, F, attrs, i| {
             fields[i] = .{ .name = name, .offset = @offsetOf(T, name), .read = Field.reader(F) };
-            if (attrs.defaultValue(F)) |v| @field(initial, name) = v else required |= @as(u64, 1) << @intCast(i);
+            if (attrs.defaultValue(F)) |v| @field(initial, name) = v else required[i / 64] |= @as(u64, 1) << @intCast(i % 64);
             var slot = Record.bucket(name, capacity - 1);
             while (slots[slot] != 0) slot = (slot + 1) & (capacity - 1);
             slots[slot] = i + 1;
@@ -159,7 +194,7 @@ fn completeRows(comptime T: type, scratch: Allocator, a: Allocator, input: []con
 }
 
 pub inline fn parseFromSlice(comptime T: type, a: Allocator, input: []const u8, opts: json.ParseOptions) Error!json.Parsed(T) {
-    if (comptime readableRows(T)) {
+    if (comptime collection(T)) {
         const arena = try a.create(std.heap.ArenaAllocator);
         errdefer a.destroy(arena);
         arena.* = std.heap.ArenaAllocator.init(a);
@@ -174,7 +209,7 @@ pub inline fn parseFromSlice(comptime T: type, a: Allocator, input: []const u8, 
 }
 
 pub inline fn parseFromSliceLeaky(comptime T: type, a: Allocator, input: []const u8, opts: json.ParseOptions) Error!T {
-    if (comptime readableRows(T)) return completeRows(T, a, a, input, opts);
+    if (comptime collection(T)) return completeRows(T, a, a, input, opts);
     if (comptime !plain(T) or std.meta.hasFn(T, "jsonParse")) return json.parseFromSliceLeaky(T, a, input, opts);
     const schema = comptime inputSchema(T);
     var result = schema[1];
@@ -228,7 +263,7 @@ noinline fn finishKey(source: *json.Scanner, a: Allocator, first: []const u8, li
 
 noinline fn readObject(a: Allocator, scanner: *json.Scanner, opts: json.ParseOptions, layout: *const Layout, dest: [*]u8) Error!void {
     if (try scanner.next() != .object_begin) return error.UnexpectedToken;
-    var seen: u64 = 0;
+    var seen: Mask = @splat(0);
     while (true) {
         const token = try nextKey(scanner, a, opts.max_value_len.?);
         const index = switch (token) {
@@ -245,15 +280,16 @@ noinline fn readObject(a: Allocator, scanner: *json.Scanner, opts: json.ParseOpt
             try scanner.skipValue();
             continue;
         };
-        const bit = @as(u64, 1) << i;
-        const duplicate = seen & bit != 0;
+        const bit = @as(u64, 1) << @as(u6, @truncate(i));
+        const word = &seen[@as(usize, i) / 64];
+        const duplicate = word.* & bit != 0;
         if (duplicate and opts.duplicate_field_behavior == .@"error") return error.DuplicateField;
         const field = &layout.fields[i];
         // Even ignored duplicates must decode successfully.
         try field.read(a, scanner, opts, if (duplicate and opts.duplicate_field_behavior == .use_first) null else dest + field.offset);
-        seen |= bit;
+        word.* |= bit;
     }
-    if (seen & layout.required != layout.required) return error.MissingField;
+    for (seen, layout.required) |present, required| if (present & required != required) return error.MissingField;
 }
 
 const Output = struct {
@@ -546,4 +582,43 @@ test "record slices preserve alignment, owned strings, defaults and failure clea
         try std.testing.expectEqualDeep(expected, actual);
         try std.testing.expectEqualStrings(try Writer.valueAlloc(arena.allocator(), expected, opts), try valueAlloc(arena.allocator(), actual, opts));
     }
+}
+
+test "nested internal records retain defaults, fixed lengths and string ownership" {
+    const Item = struct { key: []const u8, n: u32 = 9 };
+    const Rows = ?[]const [2]?Item;
+    const a = std.testing.allocator;
+    var input = "[[null,{\"key\":\"ok\"}]]".*;
+    const decoded = try parseFromSlice(Rows, a, &input, .{ .allocate = .alloc_always });
+    defer decoded.deinit();
+    @memset(&input, 0);
+    try std.testing.expectEqualDeep(Item{ .key = "ok" }, decoded.value.?[0][1].?);
+    try std.testing.expect(decoded.value.?[0][0] == null);
+    try std.testing.expectError(error.UnexpectedToken, parseFromSlice(Rows, a, "[[null]]", .{}));
+    try std.testing.expectError(error.MissingField, parseFromSlice(Rows, a, "[[{},null]]", .{}));
+    try std.testing.expectError(error.DuplicateField, parseFromSlice(Rows, a, "[[null,{\"key\":\"x\",\"key\":\"y\"}]]", .{}));
+}
+
+test "wide internal records track required and duplicate fields beyond the first word" {
+    const Wide = comptime blk: {
+        @setEvalBranchQuota(200_000);
+        const info = @typeInfo(struct { n: u32 = 7, required: u32 }).@"struct";
+        var names: [131]@TypeOf(info.field_names[0]) = undefined;
+        var attrs: [131]@TypeOf(info.field_attrs[0]) = @splat(info.field_attrs[0]);
+        for (&names, 0..) |*name, i| name.* = std.fmt.comptimePrint("n{d}", .{i});
+        attrs[130] = info.field_attrs[1];
+        break :blk @Struct(.auto, null, &names, &@as([131]type, @splat(u32)), &attrs);
+    };
+    const a = std.testing.allocator;
+    const raw =
+        \\{"n0":1,"n64":2,"n130":3,"n64":4}
+    ;
+    try std.testing.expectError(error.MissingField, parseFromSlice(Wide, a, "{\"n2\":15}", .{}));
+    try std.testing.expectError(error.DuplicateField, parseFromSlice(Wide, a, raw, .{}));
+    const parsed = try parseFromSlice(Wide, a, raw, .{ .duplicate_field_behavior = .use_last });
+    defer parsed.deinit();
+    try std.testing.expectEqual(1, parsed.value.n0);
+    try std.testing.expectEqual(4, parsed.value.n64);
+    try std.testing.expectEqual(7, parsed.value.n128);
+    try std.testing.expectEqual(3, parsed.value.n130);
 }
