@@ -334,8 +334,10 @@ pub const Parser = struct {
     fn skipKey(self: *Parser) json.ParseError(json.Scanner)!void {
         if (self.atEnd() or self.input[self.pos] != '"') return error.SyntaxError;
         try self.skipString();
-        self.skipWhitespace();
-        if (!self.consume(':')) return error.SyntaxError;
+        if (!self.consume(':')) {
+            self.skipWhitespace();
+            if (!self.consume(':')) return error.SyntaxError;
+        }
         self.skipWhitespace();
     }
 
@@ -1126,12 +1128,9 @@ pub const Parser = struct {
     }
 
     fn skipNumberLike(self: *Parser) json.ParseError(json.Scanner)!void {
-        const start = self.pos;
-        const end = self.findPrimitiveEnd();
-        const slice = self.input[start..end];
-        try validateNumberLikeSlice(slice);
-        if (slice.len > self.max_value_len) return error.ValueTooLong;
-        self.pos = end;
+        const len = try numberLength(self.input[self.pos..]);
+        if (len > self.max_value_len) return error.ValueTooLong;
+        self.pos += len;
     }
 
     fn parseNumberLikeSlice(self: *Parser) json.ParseError(json.Scanner)![]const u8 {
@@ -1372,7 +1371,8 @@ pub const Parser = struct {
     }
 };
 
-fn validateNumberLikeSlice(slice: []const u8) json.ParseError(json.Scanner)!void {
+// Scan and validate once. The caller owns the delimiter and container state.
+fn numberLength(slice: []const u8) json.ParseError(json.Scanner)!usize {
     if (slice.len == 0) return error.UnexpectedToken;
 
     var i: usize = 0;
@@ -1410,7 +1410,11 @@ fn validateNumberLikeSlice(slice: []const u8) json.ParseError(json.Scanner)!void
         while (i < slice.len and std.ascii.isDigit(slice[i])) : (i += 1) {}
     }
 
-    if (i != slice.len) return error.UnexpectedToken;
+    if (i < slice.len) switch (slice[i]) {
+        ',', '}', ']', ' ', '\n', '\r', '\t' => {},
+        else => return error.UnexpectedToken,
+    };
+    return i;
 }
 
 fn fillDefaults(comptime T: type, result: *T, seen: []bool) json.ParseFromValueError!void {

@@ -13,8 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Share object loops for internal request payloads. These callers are already
-//! inside a JSON token stream, so keep consuming that scanner directly.
+//! Shared object loops for internal records. Nested payloads continue on
+//! the caller's scanner. Complete messages share setup and error cleanup.
 const std = @import("std");
 const json = std.json;
 const Allocator = std.mem.Allocator;
@@ -68,7 +68,14 @@ fn parse(comptime T: type, a: Allocator, scanner: *json.Scanner, opts: json.Pars
         return try parse(@typeInfo(T).optional.child, a, scanner, opts);
     }
     if (comptime !plain(T) or std.meta.hasFn(T, "jsonParse")) return json.innerParse(T, a, scanner, opts);
-    const schema: struct { Layout, T } = comptime blk: {
+    const schema = comptime inputSchema(T);
+    var result: T = schema[1];
+    try readObject(a, scanner, opts, &schema[0], @ptrCast(&result));
+    return result;
+}
+
+fn inputSchema(comptime T: type) struct { Layout, T } {
+    return comptime blk: {
         @setEvalBranchQuota(100_000);
         const info = @typeInfo(T).@"struct";
         const n = info.field_names.len;
@@ -88,9 +95,41 @@ fn parse(comptime T: type, a: Allocator, scanner: *json.Scanner, opts: json.Pars
         const table = slots;
         break :blk .{ Layout{ .fields = &values, .slots = &table, .required = required }, initial };
     };
-    var result: T = schema[1];
-    try readObject(a, scanner, opts, &schema[0], @ptrCast(&result));
+}
+
+pub inline fn parseFromSlice(comptime T: type, a: Allocator, input: []const u8, opts: json.ParseOptions) Error!json.Parsed(T) {
+    if (comptime !plain(T) or std.meta.hasFn(T, "jsonParse")) return json.parseFromSlice(T, a, input, opts);
+    const schema = comptime inputSchema(T);
+    var result: json.Parsed(T) = .{ .arena = undefined, .value = schema[1] };
+    result.arena = try readOwned(a, input, opts, &schema[0], @ptrCast(&result.value));
     return result;
+}
+
+pub inline fn parseFromSliceLeaky(comptime T: type, a: Allocator, input: []const u8, opts: json.ParseOptions) Error!T {
+    if (comptime !plain(T) or std.meta.hasFn(T, "jsonParse")) return json.parseFromSliceLeaky(T, a, input, opts);
+    const schema = comptime inputSchema(T);
+    var result = schema[1];
+    try readComplete(a, a, input, opts, &schema[0], @ptrCast(&result));
+    return result;
+}
+
+fn readOwned(a: Allocator, input: []const u8, opts: json.ParseOptions, layout: *const Layout, dest: [*]u8) Error!*std.heap.ArenaAllocator {
+    const arena = try a.create(std.heap.ArenaAllocator);
+    errdefer a.destroy(arena);
+    arena.* = std.heap.ArenaAllocator.init(a);
+    errdefer arena.deinit();
+    try readComplete(a, arena.allocator(), input, opts, layout, dest);
+    return arena;
+}
+
+fn readComplete(scratch: Allocator, a: Allocator, input: []const u8, opts: json.ParseOptions, layout: *const Layout, dest: [*]u8) Error!void {
+    var scanner = json.Scanner.initCompleteInput(scratch, input);
+    defer scanner.deinit();
+    var resolved = opts;
+    resolved.max_value_len = opts.max_value_len orelse input.len;
+    resolved.allocate = opts.allocate orelse .alloc_if_needed;
+    try readObject(a, &scanner, resolved, layout, dest);
+    if (try scanner.next() != .end_of_document) return error.SyntaxError;
 }
 
 pub inline fn innerParse(comptime T: type, a: Allocator, source: anytype, opts: json.ParseOptions) json.ParseError(@TypeOf(source.*))!T {
@@ -175,20 +214,39 @@ fn writable(comptime T: type) bool {
     return true;
 }
 
+fn outputFields(comptime T: type) []const Output {
+    return comptime blk: {
+        @setEvalBranchQuota(100_000);
+        const info = @typeInfo(T).@"struct";
+        var entries: [info.field_names.len]Output = undefined;
+        for (info.field_names, info.field_types, 0..) |name, F, i| {
+            entries[i] = .{ .name = "\"" ++ name ++ "\"", .offset = @offsetOf(T, name), .emit = Output.emitter(F) };
+        }
+        const fields = entries;
+        break :blk &fields;
+    };
+}
+
+pub inline fn valueAlloc(a: Allocator, value: anytype, opts: Writer.Options) Allocator.Error![]u8 {
+    @setEvalBranchQuota(100_000);
+    const T = @TypeOf(value);
+    if (comptime !writable(T)) return Writer.valueAlloc(a, value, opts);
+    return allocateObject(a, @ptrCast(&value), comptime outputFields(T), opts);
+}
+
+fn allocateObject(a: Allocator, ptr: [*]const u8, fields: []const Output, opts: Writer.Options) Allocator.Error![]u8 {
+    var output: std.Io.Writer.Allocating = .init(a);
+    defer output.deinit();
+    var writer: Writer = .{ .writer = &output.writer, .options = opts };
+    writeObject(&writer, ptr, fields) catch return error.OutOfMemory;
+    return output.toOwnedSlice();
+}
+
 pub fn write(w: *Writer, ptr: anytype) Writer.Error!void {
     @setEvalBranchQuota(100_000);
     const T = @TypeOf(ptr.*);
     if (comptime writable(T)) {
-        const fields = comptime blk: {
-            @setEvalBranchQuota(100_000);
-            const info = @typeInfo(T).@"struct";
-            var entries: [info.field_names.len]Output = undefined;
-            for (info.field_names, info.field_types, 0..) |name, F, i| {
-                entries[i] = .{ .name = "\"" ++ name ++ "\"", .offset = @offsetOf(T, name), .emit = Output.emitter(F) };
-            }
-            break :blk entries;
-        };
-        return writeObject(w, @ptrCast(ptr), &fields);
+        return writeObject(w, @ptrCast(ptr), comptime outputFields(T));
     }
     if (comptime @typeInfo(T) == .optional and writable(@typeInfo(T).optional.child)) {
         if (ptr.*) |*value| return write(w, value);
@@ -327,4 +385,33 @@ test "internal key errors match standard scanner limits and syntax" {
             return error.TestUnexpectedResult;
         } else |err| try std.testing.expectError(err, json.parseFromSlice(Wrapped, a, raw, opts));
     }
+}
+
+fn completeRoundTrip(a: Allocator) !void {
+    var input = "{\"axc\":\"owned\",\"a\\u0062c\":42,\"limit\":null}".*;
+    const parsed = try parseFromSlice(Example, a, &input, .{ .allocate = .alloc_always });
+    defer parsed.deinit();
+    @memset(&input, ' ');
+    try std.testing.expectEqualStrings("owned", parsed.value.axc);
+    const options = Writer.Options{ .emit_null_optional_fields = false, .whitespace = .indent_2 };
+    const bytes = try valueAlloc(a, parsed.value, options);
+    defer a.free(bytes);
+    const expected = try Writer.valueAlloc(a, parsed.value, options);
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, bytes);
+}
+
+test "complete records retain ownership, options and failure cleanup" {
+    const a = std.testing.allocator;
+    try std.testing.checkAllAllocationFailures(a, completeRoundTrip, .{});
+    const input =
+        \\{"abc":1,"axc":"borrowed","extra":[1,2],"abc":2}
+    ;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const record = try parseFromSliceLeaky(Example, arena.allocator(), input, .{ .ignore_unknown_fields = true, .duplicate_field_behavior = .use_last });
+    try std.testing.expectEqual(2, record.abc);
+    try std.testing.expect(record.axc.ptr == input.ptr + 16);
+    try std.testing.expectError(error.SyntaxError, parseFromSlice(Example, a, "{\"abc\":1,\"axc\":\"a\"}{}", .{}));
+    try std.testing.expectError(error.MissingField, parseFromSlice(Example, a, "{}", .{}));
 }

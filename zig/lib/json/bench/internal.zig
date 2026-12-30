@@ -43,6 +43,7 @@ fn wrapped(comptime T: type) type {
     };
 }
 fn measure(comptime T: type, comptime name: []const u8, raw: []const u8) !void {
+    try measureOwned(T, name, raw);
     const W = wrapped(T);
     var buf: [65536]u8 = undefined;
     var pool = std.heap.FixedBufferAllocator.init(&buf);
@@ -70,6 +71,40 @@ fn measure(comptime T: type, comptime name: []const u8, raw: []const u8) !void {
     const hash = std.hash.Wyhash.hash(0, check.buffered());
     std.debug.print("read-{s} {d} {d}\nwrite-{s} {d} {d}\n", .{ name, (mid - start) / count, hash, name, (stop - write_start) / count, hash });
 }
+fn measureOwned(comptime T: type, comptime name: []const u8, raw: []const u8) !void {
+    const read = if (baseline) std.json.parseFromSlice else shared.parseFromSlice;
+    const emit = if (baseline) std.json.Stringify.valueAlloc else shared.valueAlloc;
+    var buf: [65536]u8 = undefined;
+    var pool = std.heap.FixedBufferAllocator.init(&buf);
+    const a = pool.allocator();
+    const count = if (builtin.mode == .debug) 1500 else 12000;
+    const start = nowNs();
+    for (0..count) |_| {
+        pool.reset();
+        const decoded = try read(T, a, raw, .{ .allocate = .alloc_always });
+        defer decoded.deinit();
+        std.mem.doNotOptimizeAway(&decoded);
+    }
+    const mid = nowNs();
+    const input = try std.json.parseFromSlice(T, std.heap.page_allocator, raw, .{});
+    defer input.deinit();
+    const writing = nowNs();
+    for (0..count) |_| {
+        pool.reset();
+        const bytes = try emit(a, input.value, .{});
+        defer a.free(bytes);
+        std.mem.doNotOptimizeAway(bytes);
+    }
+    const stop = nowNs();
+    pool.reset();
+    const decoded = try read(T, a, raw, .{ .allocate = .alloc_always });
+    defer decoded.deinit();
+    const bytes = try emit(a, decoded.value, .{});
+    defer a.free(bytes);
+    const hash = std.hash.Wyhash.hash(0, bytes);
+    std.debug.print("owned-read-{s} {d} {d}\nowned-write-{s} {d} {d}\n", .{ name, (mid - start) / count, hash, name, (stop - writing) / count, hash });
+}
+
 fn measureKeys(comptime name: []const u8, raw: []const u8) !void {
     var buf: [4096]u8 = undefined;
     var pool = std.heap.FixedBufferAllocator.init(&buf);

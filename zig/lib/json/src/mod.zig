@@ -1279,3 +1279,25 @@ test "dynamic numbers preserve integer, decimal and negative zero semantics" {
     try std.testing.expectError(error.InvalidNumber, openApi.parseFromSlice(T, a, "{\"data\":1.}", .{}));
     try std.testing.expectError(error.ValueTooLong, openApi.parseFromSlice(T, a, "{\"data\":1234567}", .{ .max_value_len = 6 }));
 }
+
+test "number scan validates skipped fractions, exponents and delimiters" {
+    const Row = struct { id: u64 };
+    const a = std.testing.allocator;
+    const opts = ParseOptions{ .ignore_unknown_fields = true };
+    const decoded = try openApi.parseFromSlice(Row, a,
+        \\{"extra" : [-0,1.5e-12,{"n":1E+20},23 ],"id":42}
+    , opts);
+    defer decoded.deinit();
+    try std.testing.expectEqual(42, decoded.value.id);
+    for ([_][]const u8{ "1.", "1e", "01", "-01", "1e+", "1.1.1", "1x", "1:", "1[", "+2", "--2" }) |bad| {
+        const raw = try std.fmt.allocPrint(a, "{{\"id\":1,\"extra\":[{s}]}}", .{bad});
+        defer a.free(raw);
+        if (openApi.parseFromSlice(Row, a, raw, opts)) |unexpected| {
+            unexpected.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| switch (err) {
+            error.UnexpectedToken, error.InvalidNumber, error.SyntaxError => {},
+            else => return err,
+        }
+    }
+}

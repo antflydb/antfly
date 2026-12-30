@@ -206,7 +206,7 @@ def measure(mode, op, baseline, rounds, cache, reader=None, source=None):
             "write": 4,
             "read": 6,
             "existing": 6,
-            "internal": 10,
+            "internal": 18,
             "corpus": 1,
             "components": 7,
             **dict.fromkeys(ENDPOINTS, 1),
