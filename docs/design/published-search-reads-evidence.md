@@ -61,6 +61,58 @@ immutable. A subsequent repair that rolls back must recover both
 the predecessor root and the exact cursor belonging to that root.
 Test an altered manifest separately from an ordinary policy change.
 
+On bc498d1a0c, 12 graph reopen and integrity tests, 236 participant
+tests and 170 ranked tests passed. The prebuilt QuePaxa server also
+passed `graph:stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting`
+in isolation. This does not explain the earlier pending response.
+On 5eaf45c9ae, corrupting the replacement after its clean checkpoint
+left the selected predecessor unusable. On 371abb258b, a lost participant
+release reply raced another worker's retirement and returned
+`CommitDecisionUnknown` even after a proven anonymous full-index write.
+The expanded graph filters on b99dab5da5 through 371abb258b were rejected
+by the fixed statement target's inventory. They produced no graph result.
+
+The follow-up requires the predecessor's projection epoch and journal
+suffix to survive through rollback. Exercise a rewind between the two
+retirement samples and repeat cleanup after both pointer loss and a
+well-formed pointer to a missing replacement. A completed successor must
+permit reclamation. Exercise lost release and handoff replies with and
+without repair debt. A confirmed anonymous outcome need not imply
+retirement. An identified or session operation still needs its receipt.
+
+On 7f23962cab the missing-pointer case passed, but both canonical and
+adopted predecessors still failed rollback. The native store deletes
+**through** its requested sequence and Lite deletes **before** it.
+Giving both stores the consumer's exclusive limit N + 1 allowed native
+cleanup to delete the first unapplied entry. 876e8c1dd8 translates the
+limit to the physical store's boundary *before* clamping the requested
+watermark. Truncating the request itself would leak its final eligible
+entry. A durable rewind invalidates any outstanding sample that paired
+the successor cursor with a released rollback pin.
+
+On 7ecd40c1ed the targeted `statement-admission-test` run passed
+25 cases with no skips or detected leaks, including both rollbacks,
+the malformed and missing pointer tests, and physical deletion with
+a slower managed or external consumer. The earlier `graph-admission-test`
+filter on a160edc4dc did not select these tests. The intervening
+`count` name collision prevented runs through 98f5481ea8. Neither
+kind of build failure counts as exercising a test.
+
+On a160edc4dc the extended participant test reproduced another false
+negative after a lost routed acknowledgment. On 7ecd40c1ed both
+transaction suites passed all 236 cases without skips or leaks. The
+resolved graph case covers timeout before dispatch, a lost release
+reply, leader unavailability and a lost final handoff. It checks both
+a satisfied index barrier and an exact repair result. No roster release
+is issued after expiry. Session commits, ownership conflicts and an
+incomplete barrier cannot use this shortcut.
+
+Reproduce the recovery checks under `zig/` with
+`python3 tools/run_bounded_zig_build.py -- build statement-admission-test antfly-api-transactions-test -Dstatement-terminal-trace=true -Dstatement-test-faults=true -Dlocal-inference=false -Dstrip=true -j1`.
+The 25-case subset selects DAG activation and graph transaction cases,
+repair pins, shadow cleanup and both stores' retirement checks. Run the
+complete target for release.
+
 ### Inference-free clients
 
 On 711cd51df3 the native Sources checks passed all 12 tests. The runner
@@ -93,6 +145,43 @@ an unrelated Zig process starting at batch 1,171. Exclude the entire
 trial from latency comparisons. Of 565 admissions at or above 20 ms,
 533 needed to pin readers again. Analyze alignment and initial catalog
 binding separately before assigning a cause.
+
+The clean repeat `2127m130timer2` used the same binary and timer,
+120,000 documents, 16 shards, a 5 ms control tick and four readers at
+100 ms periods. All 7,768 slots produced correct responses. There were
+5,826 materialized reads, including 439 corrected for pending changes,
+1,942 forced scans and 1,200 confirmed writes. No host or timing
+exclusions were reported. The timer caps throughput at about 40 reads/s.
+This is a control for the fixture on c05aa09e80. The native-main
+comparison uses independently identified optimized binaries.
+
+| Measurement | Samples | p99 in ms | Objective in ms |
+| --- | ---: | ---: | ---: |
+| Statement acquisition | 7,768 | 52.055 | < 20 |
+| Materialized response | 5,826 | 79.500 | < 50 |
+| Forced exact response | 1,942 | 101.165 | < 200 |
+| Fully indexed confirmation | 1,200 | 313.017 | < 250 |
+
+Of the 584 acquisitions at or above 20 ms, 556 acquired readers again.
+The 6,655 first attempts without repinning had a 17.38 ms p99. The
+1,098 first attempts with repinning had a 77.47 ms p99 and another 15
+needed multiple attempts. Across slow admissions, alignment waiting
+accounted for at least half of elapsed time in 245 requests and capture
+backoff in 188. These timings describe overlapping phases. All 3,378
+selective repins followed disjoint visibility intervals. This does not
+attribute the delay to opening the readers. Compare the responsible
+waits and the owner apply path before changing admission policy.
+
+The comparison driver now stores the delay between each assigned slot
+and actual dispatch. It checks the 50 ms and 200 ms client budgets
+against that delay plus the corresponding end-to-end response. It also
+recomputes the 3:1 admission percentile from the original nanoseconds.
+An admission cannot exceed its own buffered HTTP duration. When legacy
+reports lack delivery clocks entirely, only the outer client duration
+can be checked. Missing live fixture processes, probe errors and
+unreadable competing process clocks disqualify new timing runs. Linux
+uses process CPU ticks instead of whole seconds. Earlier control data
+cannot establish these additional checks retroactively.
 
 ## Follow-up recovery on main
 

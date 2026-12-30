@@ -22,7 +22,7 @@ if [[ $# -gt 1 ]] || ! [[ "$stage" =~ ^(component|small|medium|isolation|recover
     exit 2
 fi
 cd "$(dirname "$0")/../../zig"
-build=(python3 tools/run_bounded_zig_build.py -- build)
+build=(python3 tools/run_bounded_zig_build.py -- build -Dlocal-inference=false)
 # Keep developer benchmark controls and fault markers out of the
 # component executables as well as the later server processes. Only
 # individual cases below opt into delays or alternate diagnostics.
@@ -156,6 +156,7 @@ if [[ "$stage" == release ]]; then
         "distributed txn rewrite admission closes current and historical dependencies before any pin"
         "SQL TRUNCATE derives fresh document timelines and preserves predecessor identities in a mixed cohort"
         "httpx inference gateway native delivery never drops a projection after rejection"
+        "system catalog direct read carries identity and deadline without a discovery RPC"
         "metadata http client preserves unrecognized server outcomes for forwarded table mutations"
         "graph expand remote rejects downgrade in one RPC"
         "graph hydrate and edges remote reject downgrade in one RPC"
@@ -243,6 +244,18 @@ if [[ "$stage" == release ]]; then
         "db ordered timeline DAG activation records stale plans and resumes without changing row visibility"
         "db graph transaction effects atomically recover source rows edges and endpoint guards across cold commit abort and lost reply"
         "db graph schema NONE protected prepare pins actual absence through cold atomic resolution"
+        "distributed txn external coordinator freezes authority and resumes every lost phase reply"
+        "db DAG catalog activation accepts only the promoted receiver and physical graph generation"
+        "db DAG catalog activation promotes an adopted graph generation without losing its physical identity"
+        "db DAG catalog activation retains the lagging canonical graph during successor cleanup"
+        "repair shadow cleanup revalidates a pointer published after inventory"
+        "repair shadow cleanup rechecks the rollback inventory before collecting an orphan"
+        "repair shadow cleanup isolates malformed pointer ownership"
+        "db replay truncation waits for repair pins through borrowed VoprIo"
+        "db repair replay pin applies hard-pressure write backpressure"
+        "WS5 DocStore serviceRetirement keeps the first unapplied entry for every consumer"
+        "WS5 serviceRetirement clamps to durably-applied consumer progress, never the raw requested ceiling"
+        "WS5 serviceRetirement also clamps to a registered extra-consumer (enrichment/resolution) watermark"
         "db DAG catalog activation admits a fresh graph while a read-only vote holds its schema"
         "db DAG catalog activation on a fresh root enforces field edges after reopen"
         "db ordered timeline DAG catalog races persist only the source fence and withdrawal decisions"
@@ -372,6 +385,7 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     2>&1 | tee -a "$reports/component.log"
 "${build[@]}" antfly-data-runtime-test "${flags[@]}" \
     -Dtest-filter="data server registered data raft uses wal state backend by default" \
+    -Dtest-filter="system catalog remote reads survive elections without skipping peers or extending budgets" \
     -Dtest-filter="remote routing point reads" \
     -Dtest-filter="privacy remote read bindings pin metadata identity and never fall back to full catalogs" \
     -Dtest-filter="remote graph cold snapshot affinity wait honors cancellation and deadline" \
@@ -660,6 +674,9 @@ for required in \
     "data raft read safety barrier parks a published reader only until its own applied epoch changes" \
     "retained read client search cohort preserves hot ranges across slower idle closes" \
     "retained read client search cohort closes rejected remote replacements once and orders mixed refresh failures" \
+    "catalog timings admit only complete nested durations and combine multiple reads" \
+    "system catalog remote reads survive elections without skipping peers or extending budgets" \
+    "retained read client search cohort wakes a watchable owner tied with a remote minimum" \
     "retained read client search cohort treats a limiting applied wake as a hint only" \
     "retained read client search cohort releases all owners when selective alignment stalls" \
     "retained read client search cohort bounds recovery fanout independently of hint hash" \

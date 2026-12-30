@@ -59,11 +59,11 @@ on the same candidate before promoting it.
 | [Recovery owner](published-search-reads-evidence.md#follow-up-recovery-on-main) | cbb802bdf1 stopped the stale worker before retirement and allowed the owner to resume. | Repeat lost replies and successor races with both quorum protocols. |
 | [Vote read](published-search-reads-evidence.md#lost-vote-observation) | A dropped reply produced HTTP 500. Both trials on fb8fee26a3 recovered the identical vote from a surviving voter under one client submission. | Verify the full suite with that fault active. |
 | [Graph discovery](published-search-reads-evidence.md#busy-graph-binding-after-cycle-rejection) | On 711cd51df3 both protocols recovered the forced busy read under one POST. | Require the same catalog fence and read controls on the release build. |
-| [Delivery](published-search-reads-evidence.md#recovery-and-graph-integrity) | The public suite passed 80 of 81. The lost delivery regression failed on a5939a073c and passed on ece91eda8a. | Repeat reparenting and all 16 shared cases. Prove PREPARE and handoff reply loss against active, resolved and retired operations. |
-| [Graph policy](published-search-reads-evidence.md#recovery-and-graph-integrity) | All ten cold graph checks passed on 580ff9f6b9. An eleventh case with an adopted repair root failed on ece91eda8a. | Verify manifest identity, rollback to the original cursor, reopen and snapshot restore. |
+| [Delivery](published-search-reads-evidence.md#recovery-and-graph-integrity) | The public suite passed 80 of 81. Reparenting passed in isolation on bc498d1a0c. All 236 participant cases passed on 7ecd40c1ed after the lost-release regressions on 371abb258b and a160edc4dc. | Repeat the suite including all 16 shared cases. Preserve exact outcomes through PREPARE, delivery, release and handoff reply loss without inventing a receipt. |
+| [Graph policy](published-search-reads-evidence.md#recovery-and-graph-integrity) | On 7ecd40c1ed all 25 graph, repair and journal tests passed, including the two previously failing rollback cases. | Repeat with the complete release ladder. Require continued replay after cleanup and eventual reclamation after successful replacement. |
 | [Provider checks](published-search-reads-evidence.md#inference-free-clients) | Native Sources and grepaf passed together on 711cd51df3 with synthetic data. | Verify live permissions and revocation independently. |
-| [Readiness](published-search-reads-evidence.md#ready-readers-and-close-delivery) | All 170 ranked cases passed on 4a2635c349, including both failed controls. | Bound retries after unrelated notifications and preserve ready order under load. |
-| [Measurement](published-search-reads-evidence.md#timer-control) | The new timer missed 17 of 7,636 starts. A competing compiler invalidated timings. | Compare clean optimized main and candidate builds on an idle host. Account for every offer. |
+| [Readiness](published-search-reads-evidence.md#ready-readers-and-close-delivery) | All 170 ranked cases passed on 7f23962cab. Catalog timing and admission checks passed on b025d01c83. | Bound retries after unrelated notifications and preserve ready order under load. |
+| [Measurement](published-search-reads-evidence.md#timer-control) | The clean timer control on c05aa09e80 served all 7,768 offers. Only exact scans met the latency objective. | Compare clean optimized main and candidate builds on an idle host. Reconstruct the weighted admission percentile and each slot deadline from raw times. |
 
 See [earlier public checks](published-search-reads-evidence.md#earlier-public-recovery-and-placement-checks)
 for failover and topology results. The earlier [medium 504 and ambiguous metadata outcomes](published-search-reads-evidence.md#main-run-2127k4)
@@ -429,6 +429,16 @@ response has been encoded. It separates reader checks, local authority,
 current policy and pin release. Missing values indicate unmeasured stages.
 The full post-execution interval can also include encoding, caller
 authorization, delivery and cleanup.
+
+With `ANTFLY_SLOW_OPERATION_MS=0`, the public binding also reports
+`preparation.catalog`. Compare RPC attempts and total RPC time with
+the accepted catalog owner's local durations for identity validation,
+the metadata barrier, projection and encoding. Apply wait is a subset
+of projection. Count it only when the owner supplied a sample. Rejected
+peers contribute to transport time but cannot supply accepted owner
+timings. If no peer supplied a complete profile, leave the missing clocks
+unknown. Neither peer clocks nor elapsed durations authorize a read.
+Record this diagnostic separately from a tracing-disabled comparison.
 
 The diagnostic report groups terminal events in `logged_execution` by
 the route that supplied the result. Each successful sample partitions its
