@@ -3033,7 +3033,7 @@ test "prepared pattern filters evaluate scalar and nested ordinal cells" {
 /// Keys borrow the pattern request JSON and therefore must outlive the cache.
 pub const PreparedPatternFilterCache = struct {
     alloc: Allocator,
-    entries: std.StringHashMapUnmanaged(*PreparedPatternFilter) = .empty,
+    entries: @import("../string_pointer_map.zig").StringPointerMap(PreparedPatternFilter) = .empty,
     /// The request's parsed filters; a node filter found here is compiled
     /// from its parsed pattern tree instead of parsing the string.
     parsed: ?*const @import("predicate.zig").ParsedSet = null,
@@ -3047,10 +3047,10 @@ pub const PreparedPatternFilterCache = struct {
     }
 
     pub fn deinit(self: *PreparedPatternFilterCache) void {
-        var it = self.entries.valueIterator();
+        var it = self.entries.iterator();
         while (it.next()) |prepared| {
-            prepared.*.deinit();
-            self.alloc.destroy(prepared.*);
+            prepared.value.deinit();
+            self.alloc.destroy(prepared.value);
         }
         self.entries.deinit(self.alloc);
         self.* = undefined;

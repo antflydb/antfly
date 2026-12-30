@@ -2379,7 +2379,7 @@ const ReembedChunkSourceCache = struct {
         sources: ChunkEmbeddingSourceSet,
         by_key: std.StringHashMapUnmanaged(usize) = .empty,
     };
-    entries: std.StringHashMapUnmanaged(*Entry) = .empty,
+    entries: @import("../string_pointer_map.zig").StringPointerMap(Entry) = .empty,
     bytes: usize = 0,
     builds: usize = 0,
     pressure_reclaims: usize = 0,
@@ -2435,11 +2435,11 @@ const ReembedChunkSourceCache = struct {
     fn deinit(self: *ReembedChunkSourceCache, alloc: Allocator) void {
         var it = self.entries.iterator();
         while (it.next()) |item| {
-            const entry = item.value_ptr.*;
+            const entry = item.value;
             entry.by_key.deinit(alloc);
             entry.sources.deinit(alloc);
             alloc.destroy(entry);
-            alloc.free(item.key_ptr.*);
+            alloc.free(item.key);
         }
         self.entries.deinit(alloc);
         self.entries = .empty;
