@@ -240,6 +240,21 @@ and both rows at or above the returned revision. The restart variant
 preserves the preexisting unconstrained graph and checks traversal in
 both directions even after the new DAG correctly rejects the cycle.
 
+### Sources and viewer checks
+
+On c05aa09e80 the same debug server passed all twelve native Sources
+tests with four stream subtests and two transcript subtests. Run
+`scripts/ci/check_source_native.py --no-build --binary "$ANTFLY_BIN"`
+with `ANTFLY_SOURCES_KNOWLEDGE_SCALE=6`. All eight cases required by
+the release script executed. These include contribution ACLs, private and
+shared reopening, scoped text reads, external vector search and rejection
+after removal of a recipe receipt.
+
+On a0f382403f a separate Go run passed 32 top-level provider, federation,
+cancellation and reader checks. The catalog pagination test skipped
+without `GREPAF_TEST_BINARY`. All of these checks use synthetic data.
+Live provider consent and search remain separate deployment checks.
+
 ## Main runs 2127m93 onward
 
 Use the bounded wrapper in the Zig directory. Each build uses
