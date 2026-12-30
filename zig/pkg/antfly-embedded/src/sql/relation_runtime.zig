@@ -192,7 +192,7 @@ pub fn scanProtection(node: *const binding.Node, scans: []const catalog.Statemen
     const demanded = scan.demanded orelse return physical;
     physical.private_cells = 0;
     for (node.columns, demanded) |column, required| {
-        if (required and column.managed_private) physical.private_cells += 1;
+        if (required and column.private_sources != 0) physical.private_cells += 1;
     }
     return physical;
 }
@@ -1435,10 +1435,10 @@ fn Engine(comptime Context: type) type {
             };
         }
         fn publicLineage(self: *Self, node: *const binding.Node, position: usize) ?binding.ScanColumn {
-            if (position >= node.columns.len or node.columns[position].managed_private) return null;
+            if (position >= node.columns.len or node.columns[position].private_sources != 0 or node.private_rows != 0) return null;
             const lineage = binding.scanColumn(node, position) orelse return null;
-            // A derived alias can lose the output marker. Check the physical
-            // field before using source statistics or negotiating a filter.
+            // Independently check the physical field before using source
+            // statistics or negotiating a filter, including rebuilt plans.
             if (self.managed_sources) {
                 const relation = self.context.binding.relation orelse return null;
                 if (lineage.scan_index >= relation.scans.len) return null;
@@ -1464,6 +1464,8 @@ fn Engine(comptime Context: type) type {
             for (node.columns, 0..) |column, i| {
                 if (node.operation == .scan) {
                     if (node.operation.scan.demanded) |required| if (!required[i]) continue;
+                } else if (node.operation == .query) {
+                    if (node.operation.query.output_needed) |required| if (!required[i]) continue;
                 }
                 const statistics = self.columnStatistics(node, i);
                 const bytes: u64 = if (statistics != null and statistics.?.average_bytes != null) statistics.?.average_bytes.? else switch (column.type) {
@@ -1474,7 +1476,7 @@ fn Engine(comptime Context: type) type {
                     else => 64,
                 };
                 width +|= bytes;
-                if (column.managed_private) private_bytes +|= bytes;
+                if (column.private_sources != 0) private_bytes +|= bytes;
             }
             // Cost the private value and authenticated transport, using only
             // types and demand. The allocator enforces actual live bytes.
@@ -1482,7 +1484,18 @@ fn Engine(comptime Context: type) type {
             return @max(8, width);
         }
         fn protectionFor(self: *Self, node: *const binding.Node) costs.Protection {
-            if (node.operation != .scan) return .{};
+            if (node.operation != .scan) {
+                // A computed value retains private bytes but carries no
+                // additional authenticated frame after the physical scan.
+                var private_cells: u64 = 0;
+                for (node.columns, 0..) |column, i| {
+                    if (node.operation == .query) {
+                        if (node.operation.query.output_needed) |required| if (!required[i]) continue;
+                    }
+                    if (column.private_sources != 0) private_cells += 1;
+                }
+                return .{ .managed = private_cells != 0 or node.private_rows != 0, .private_cells = private_cells };
+            }
             const relation = self.context.binding.relation orelse return .{};
             return scanProtection(node, relation.scans);
         }
@@ -3026,6 +3039,12 @@ fn Engine(comptime Context: type) type {
                 return null;
             }
             pub fn sampleReduction(self: *Iterator, key_columns: []const u32) !bool {
+                // Cost sampling must not derive a distinct count from
+                // protected keys or from a privately selected population.
+                if (self.node.private_rows != 0) return false;
+                if (self.engine.managed_sources) for (key_columns) |position| {
+                    if (self.engine.publicLineage(self.node, position) == null) return false;
+                };
                 std.debug.assert(self.sampled == null and self.sample_arena == null);
                 self.sample_arena = .init(self.engine.context.alloc);
                 const a = self.sample_arena.?.allocator();
@@ -5229,7 +5248,7 @@ test "SQL managed nested build costs distinguish physical bounds from residual e
     var alias = join.left.operation.join.left.*;
     const renamed = try arena.allocator().dupe(binding.Column, alias.columns);
     renamed[0].name = "alias";
-    renamed[0].managed_private = false;
+    renamed[0].private_sources = 0;
     alias.columns = renamed;
     try std.testing.expect(owner.engine.publicLineage(&alias, 0) == null);
     try std.testing.expect(owner.engine.publicLineage(&alias, 1) != null);

@@ -2724,7 +2724,9 @@ const OwnedRead = struct {
         // prepared epoch on that same snapshot before binding or reading rows.
         var opening: CursorAdmission = .{ .out = arena, .adapter = adapter, .native = &self.native_adapter, .credential = credential, .admitted = admitted_revision, .lease_epoch = tenure, .expected_columns = request.expected_stream_columns, .expected_tables = if (self.guarded.allow_revision_advance) self.guarded.expected_guard else null };
         opening.install(&stream_backend);
-        const managed_plaintext = self.native_adapter.managed_read.projections.len != 0;
+        // A bare star has zero expressions in the AST. Keep the
+        // same page budget as an explicit projection.
+        const managed_plaintext = self.native_adapter.managed_read.bind_inputs;
         const default_limits: @import("antfly_local_sources").sql_runtime.Limits = .{};
         var limits = server.cfg.sqlLimits(.{
             .result_rows = if (plan.compiled().statement == .copy_to) std.math.maxInt(usize) else request.limit,

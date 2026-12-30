@@ -3059,6 +3059,8 @@ test "managed join stars omit protected operands and merged keys but retain expl
     for ([_][]const u8{
         "SELECT * FROM private_only a JOIN private_only b USING (notes)",
         "SELECT a.* FROM private_only a JOIN docs b ON a.notes = b.notes",
+        "SELECT * FROM (SELECT notes AS tag FROM docs) d",
+        "WITH d AS (SELECT octet_length(notes) AS derived_len FROM docs) SELECT d.* FROM d",
     }) |sql| {
         var compiled = try compiler.compile(a, sql, .{});
         defer compiled.deinit();
@@ -3067,6 +3069,9 @@ test "managed join stars omit protected operands and merged keys but retain expl
     const Case = struct { sql: []const u8, columns: []const []const u8 };
     for ([_]Case{
         .{ .sql = "SELECT * FROM docs a JOIN docs b ON a.notes = b.notes", .columns = &.{ "n", "n" } },
+        .{ .sql = "SELECT d.* FROM (SELECT n,notes AS tag FROM docs) d", .columns = &.{"n"} },
+        .{ .sql = "WITH d AS MATERIALIZED (SELECT n,octet_length(notes) AS derived_len FROM docs) SELECT * FROM d", .columns = &.{"n"} },
+        .{ .sql = "SELECT * FROM (SELECT n,count(notes) AS note_count FROM docs GROUP BY n) d", .columns = &.{"n"} },
         .{ .sql = "SELECT a.*, b.* FROM docs a JOIN docs b USING (notes)", .columns = &.{ "n", "n" } },
         .{ .sql = "SELECT * FROM docs a NATURAL JOIN docs b", .columns = &.{"n"} },
         .{ .sql = "SELECT * FROM labels a FULL JOIN docs b USING (notes)", .columns = &.{ "n", "n" } },

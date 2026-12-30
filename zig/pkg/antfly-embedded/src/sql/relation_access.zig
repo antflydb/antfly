@@ -90,6 +90,7 @@ pub const Graph = struct {
         // or dynamic join filter may cross a security-barrier view.
         if (node.restrictsPushdown()) return null;
         const ordinal = columnOrdinal(node.columns, name) orelse return null;
+        if (node.columns[ordinal].private_sources != 0) return null;
         const result: ?Lineage = switch (node.operation) {
             .scan => |scan| .{ .scan = scan.index, .column = scan.source_columns[ordinal] },
             .join => |join| try self.joinLineage(node, join.left, join.right, join.kind, name, skip_nullable, depth),
@@ -639,7 +640,7 @@ const State = struct {
         var ordinal: usize = op.column;
         var parent = owner;
         while (true) {
-            if (source.restrictsPushdown()) return null;
+            if (source.restrictsPushdown() or source.columns[ordinal].private_sources != 0) return null;
             const index = self.graph.nodeIndex(source) orelse return null;
             if (!self.graph.dominates(parent, index)) return null;
             if (source.operation == .scan) break;
@@ -949,6 +950,338 @@ fn managedJoinBackend(context: *anyopaque) catalog.Backend {
         fn checkpoint(_: *anyopaque) !void {}
     };
     return .{ .ptr = context, .supports_expression_access_hints = true, .vtable = &.{ .resolve = Fixture.resolve, .scan = Fixture.scan, .mutate = Fixture.mutate, .checkpoint = Fixture.checkpoint } };
+}
+
+test "SQL relation access detects hidden producers before choosing a managed read path" {
+    const compiler = @import("compiler.zig");
+    const Case = struct { sql: []const u8, structured: bool = true };
+    for ([_]Case{
+        .{ .sql = "SELECT visits FROM reports WHERE visits > 0", .structured = false },
+        .{ .sql = "SELECT octet_length(r.notes) FROM reports r", .structured = false },
+        .{ .sql = "SELECT row_number() OVER (PARTITION BY balance ORDER BY visits) FROM reports" },
+        .{ .sql = "SELECT visits FROM reports ORDER BY dense_rank() OVER (ORDER BY balance)" },
+        .{ .sql = "SELECT visits FROM reports WINDOW w AS (ORDER BY balance)" },
+        .{ .sql = "SELECT CASE WHEN visits > 0 THEN (SELECT max(balance) FROM reports) ELSE 0 END FROM reports" },
+        .{ .sql = "SELECT visits FROM reports WHERE visits IN (SELECT balance FROM reports)" },
+        .{ .sql = "SELECT visits FROM reports WHERE EXISTS (SELECT 1 FROM reports WHERE balance > 0)" },
+        .{ .sql = "SELECT q.visits FROM (SELECT visits FROM reports) q" },
+        .{ .sql = "WITH q AS (SELECT visits FROM reports) SELECT visits FROM q" },
+        .{ .sql = "SELECT visits FROM reports UNION ALL SELECT balance FROM reports" },
+        .{ .sql = "SELECT a.visits FROM reports a JOIN reports b USING (balance)" },
+        .{ .sql = "VALUES (1), (2)" },
+    }) |case| {
+        errdefer std.debug.print("failed SQL {s}\n", .{case.sql});
+        var compiled = try compiler.compile(std.testing.allocator, case.sql, .{});
+        defer compiled.deinit();
+        try std.testing.expectEqual(case.structured, binding.requiresStructuredRead(compiled.statement.select));
+    }
+}
+
+test "SQL relation access authorizes each alias before projecting live managed fields" {
+    const compiler = @import("compiler.zig");
+    const describe = @import("describe.zig");
+    const Fixture = struct {
+        grants: u64 = 3,
+        paths: []const []const u8 = &.{ "notes", "amount" },
+        seen: [4]u64 = @splat(0),
+        calls: usize = 0,
+        revoked: bool = false,
+
+        fn resolve(raw: *anyopaque, _: A, name: @import("ast.zig").Name, _: catalog.Action) !catalog.Table {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const restricted = std.mem.eql(u8, name.table, "restricted_reports");
+            const scoped = std.mem.eql(u8, name.table, "records");
+            const namespace = name.namespace orelse "research";
+            const archived = scoped and std.mem.eql(u8, namespace, "archive");
+            return .{
+                .id = if (restricted) 2 else if (archived) 3 else if (scoped) 4 else 1,
+                .scope = if (scoped) .{ .database = "medical", .namespace = namespace, .name = name.table, .revision = 9 } else null,
+                .physical_name = if (archived) "archive.records" else name.table,
+                .schema_version = 1,
+                .managed_relational = .{ .policy_id = @splat(1), .generation = 3, .catalog_epoch = 5 },
+                .managed_private_columns = self.paths,
+                .managed_read_pending = true,
+                .requires_join_equality = true,
+                .managed_read_grants = if (restricted) self.grants & 1 else self.grants,
+                .columns = &.{
+                    .{ .name = "visits", .path = "visits", .type = .integer },
+                    .{ .name = "balance", .path = "amount", .type = .integer },
+                    .{ .name = "notes", .path = "notes", .type = .bytea },
+                },
+            };
+        }
+
+        fn authorize(raw: *anyopaque, _: A, table: *const catalog.Table) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try table.requireManagedAdmission();
+            try std.testing.expectEqual(5, table.managed_relational.?.catalog_epoch);
+            try std.testing.expectEqual(3, table.columns.len);
+            if (self.revoked) return error.CatalogGenerationChanged;
+            var mask: u64 = 0;
+            for (table.managed_private_projections) |path| {
+                if (std.mem.eql(u8, "notes", path)) {
+                    try std.testing.expectEqual(0, mask);
+                    mask = 1;
+                } else {
+                    try std.testing.expectEqualStrings("amount", path);
+                    try std.testing.expect(mask < 2);
+                    mask |= 2;
+                }
+            }
+            if (self.calls == self.seen.len) return error.UnexpectedAuthorization;
+            self.seen[self.calls] = mask;
+            self.calls += 1;
+        }
+    };
+    const a = std.testing.allocator;
+    var fixture: Fixture = .{};
+    var backend = managedJoinBackend(&fixture);
+    var methods = backend.vtable.*;
+    methods.resolve = Fixture.resolve;
+    backend.vtable = &methods;
+    backend.managed_read_authorizer = .{ .ptr = &fixture, .authorize = Fixture.authorize };
+    const Case = struct { sql: []const u8, grants: []const u64, pruned: bool = false, public_star: bool = false };
+    for ([_]Case{
+        .{ .sql = "SELECT * FROM reports", .grants = &.{0}, .public_star = true },
+        .{ .sql = "SELECT * FROM reports WHERE octet_length(notes) > 0 ORDER BY balance", .grants = &.{3}, .public_star = true },
+        .{ .sql = "COPY reports TO STDOUT", .grants = &.{0}, .public_star = true },
+        .{ .sql = "COPY reports (notes) TO STDOUT", .grants = &.{1} },
+        .{ .sql = "SELECT visits AS balance FROM reports ORDER BY balance", .grants = &.{0} },
+        .{ .sql = "SELECT visits FROM reports WHERE balance > 0", .grants = &.{2} },
+        .{ .sql = "SELECT CASE WHEN balance > 0 THEN octet_length(notes) ELSE 0 END FROM reports", .grants = &.{3} },
+        .{ .sql = "SELECT visits FROM reports ORDER BY balance", .grants = &.{2} },
+        .{ .sql = "SELECT DISTINCT ON (balance) visits FROM reports ORDER BY balance", .grants = &.{2} },
+        .{ .sql = "SELECT DISTINCT * FROM reports", .grants = &.{0}, .public_star = true },
+        .{ .sql = "SELECT sum(visits) FILTER (WHERE balance > 0) FROM reports", .grants = &.{2} },
+        .{ .sql = "SELECT count(*) FROM reports GROUP BY balance", .grants = &.{2} },
+        .{ .sql = "SELECT row_number() OVER (ORDER BY balance) AS n FROM reports", .grants = &.{2} },
+        .{ .sql = "SELECT a.visits FROM reports a JOIN reports b USING (balance)", .grants = &.{ 2, 2 } },
+        .{ .sql = "SELECT count(*) FROM reports a NATURAL JOIN reports b", .grants = &.{ 3, 3 } },
+        .{ .sql = "SELECT count(*) FROM records a NATURAL JOIN archive.records b", .grants = &.{ 3, 3 } },
+        .{ .sql = "SELECT l.visits FROM records l JOIN archive.records r ON l.balance=r.visits WHERE l.notes IS NOT NULL ORDER BY r.balance", .grants = &.{ 3, 2 } },
+        .{ .sql = "SELECT r.visits FROM records JOIN archive.records r ON sha256(research.records.notes)=sha256(r.notes) ORDER BY r.balance", .grants = &.{ 1, 3 } },
+        .{ .sql = "SELECT r.visits FROM research.records JOIN archive.records r ON sha256(medical.research.records.notes)=sha256(r.notes)", .grants = &.{ 1, 1 } },
+        .{ .sql = "SELECT l.visits FROM reports l LEFT JOIN reports r ON pg_catalog.sha256(r.notes) = sha256(CASE WHEN l.balance IS NULL THEN l.notes ELSE l.notes END) AND (r.balance IS NOT NULL OR l.visits=r.visits)", .grants = &.{ 3, 3 } },
+        .{ .sql = "SELECT d.visits FROM (SELECT visits,notes FROM reports) d JOIN (SELECT notes AS other_note FROM reports) p ON sha256(notes) = sha256(other_note)", .grants = &.{ 1, 1 } },
+        .{ .sql = "SELECT a.notes,b.visits FROM reports a JOIN reports b ON a.visits=b.visits WHERE b.balance>0", .grants = &.{ 1, 2 } },
+        .{ .sql = "SELECT a.balance FROM reports a JOIN restricted_reports b ON a.visits=b.visits", .grants = &.{ 2, 0 } },
+        .{ .sql = "WITH q AS MATERIALIZED (SELECT visits,notes FROM reports) SELECT a.notes,b.visits FROM q a JOIN q b ON a.visits=b.visits", .grants = &.{1} },
+        .{ .sql = "SELECT q.visits FROM (SELECT visits,notes FROM reports) q", .grants = &.{1}, .pruned = true },
+        .{ .sql = "SELECT r.visits,(SELECT max(balance) FROM reports) FROM reports r", .grants = &.{ 0, 2 } },
+        .{ .sql = "SELECT EXISTS(SELECT 1 FROM reports WHERE balance>0) FROM reports r", .grants = &.{ 0, 2 } },
+        // Scalar membership binds a distinct-value scan and a second
+        // count/non-null summary. Each reads the private balance column.
+        .{ .sql = "SELECT visits FROM reports WHERE visits IN (SELECT balance FROM reports)", .grants = &.{ 0, 2, 2 } },
+        .{ .sql = "SELECT visits FROM reports WHERE visits NOT IN (SELECT balance FROM reports)", .grants = &.{ 0, 2, 2 } },
+        .{ .sql = "SELECT CASE WHEN visits>0 THEN (SELECT max(balance) FROM reports) ELSE 0 END FROM reports", .grants = &.{ 0, 2 } },
+    }) |case| {
+        errdefer std.debug.print("failed SQL {s}\n", .{case.sql});
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const owned = arena.allocator();
+        fixture = .{};
+        var compiled = try compiler.compile(a, case.sql, .{});
+        defer compiled.deinit();
+        const bound = try describe.bind(owned, backend, &compiled, &.{});
+        try bound.requireManagedAdmission();
+        try std.testing.expectEqualSlices(u64, case.grants, fixture.seen[0..fixture.calls]);
+        if (bound.relation) |relation| {
+            var owners: usize = 0;
+            for (relation.scans) |scan| {
+                if (scan.table.managed_relational != null) owners += 1;
+            }
+            try std.testing.expectEqual(owners, fixture.calls);
+        }
+        if (case.public_star) {
+            try std.testing.expectEqual(1, bound.columns.len);
+            try std.testing.expectEqualStrings("visits", bound.columns[0].name);
+            if (case.grants[0] == 0) {
+                fixture = .{ .grants = 0 };
+                const public = try describe.bind(owned, backend, &compiled, &.{});
+                try std.testing.expectEqual(1, public.columns.len);
+                try std.testing.expectEqualStrings("visits", public.columns[0].name);
+                try std.testing.expect(!public.projectsManagedPlaintext());
+                try std.testing.expectEqual(1, fixture.calls);
+            }
+        }
+        if (case.pruned) {
+            const scan = bound.relation.?.scans[0];
+            try std.testing.expectEqualStrings("notes", scan.table.managed_private_projections[0]);
+            try std.testing.expectEqualDeep(@as([]const []const u8, &.{"visits"}), scan.request.fields);
+        }
+        try @import("execution_prepare.zig").validate(owned, backend, bound);
+        var required: u64 = 0;
+        for (case.grants) |mask| required |= mask;
+        for ([_]u64{ 1, 2 }) |revoke| if (required & revoke != 0) {
+            // Removing one grant must reject the whole statement, even
+            // when only its last alias references that private field.
+            fixture = .{ .grants = 3 & ~revoke };
+            try std.testing.expectError(error.Forbidden, describe.bind(owned, backend, &compiled, &.{}));
+            try std.testing.expectEqual(0, fixture.calls);
+        };
+    }
+
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const owned = arena.allocator();
+    // Resolve each operand on the real columns before admitting an equality
+    // join. A constant, mixed operand, disjunction or same-side comparison
+    // cannot be the witness, however many protected expressions it contains.
+    for ([_][]const u8{
+        "sha256(l.notes)=sha256(l.notes)",
+        "l.visits=l.balance",
+        "r.visits=r.balance",
+        "l.balance::integer=l.visits::integer",
+        "abs(l.balance)=abs(42)",
+        "sha256(l.notes)=sha256(coalesce(r.notes,l.notes))",
+        "sha256(l.notes)=sha256(r.notes) OR l.visits=r.visits",
+    }) |condition| {
+        const sql = try std.mem.concat(owned, u8, &.{ "SELECT l.visits FROM reports l JOIN reports r ON ", condition });
+        errdefer std.debug.print("join witness SQL {s}\n", .{sql});
+        var rejected = try compiler.compile(a, sql, .{});
+        defer rejected.deinit();
+        fixture = .{};
+        try std.testing.expectError(error.UnsupportedSqlExecution, describe.bind(owned, backend, &rejected, &.{}));
+        try std.testing.expectEqual(0, fixture.calls);
+    }
+    var cross = try compiler.compile(a, "SELECT a.visits FROM reports a CROSS JOIN (SELECT max(balance) AS n FROM reports) b", .{});
+    defer cross.deinit();
+    fixture = .{};
+    try std.testing.expectError(error.UnsupportedSqlExecution, describe.bind(owned, backend, &cross, &.{}));
+    try std.testing.expectEqual(0, fixture.calls);
+    var ambiguous = try compiler.compile(a, "SELECT balance FROM reports a JOIN reports b ON a.visits=b.visits", .{});
+    defer ambiguous.deinit();
+    fixture = .{};
+    try std.testing.expectError(error.AmbiguousSqlColumn, describe.bind(owned, backend, &ambiguous, &.{}));
+    fixture = .{ .grants = 1 };
+    try std.testing.expectError(error.Forbidden, describe.bind(owned, backend, &ambiguous, &.{}));
+    var restricted = try compiler.compile(a, "SELECT balance FROM reports a JOIN reports b ON a.visits=b.visits JOIN restricted_reports c ON a.visits=c.visits", .{});
+    defer restricted.deinit();
+    fixture = .{};
+    try std.testing.expectError(error.Forbidden, describe.bind(owned, backend, &restricted, &.{}));
+    var hidden_key = try compiler.compile(a, "SELECT DISTINCT ON (balance) a.visits FROM reports a JOIN restricted_reports b ON a.visits=b.visits", .{});
+    defer hidden_key.deinit();
+    try std.testing.expectError(error.Forbidden, describe.bind(owned, backend, &hidden_key, &.{}));
+    try std.testing.expectEqual(0, fixture.calls);
+    var compiled = try compiler.compile(a, "SELECT visits FROM reports", .{});
+    defer compiled.deinit();
+    fixture = .{ .grants = 0 };
+    const shape = try describe.bindProjectionInput(owned, backend, &compiled, &.{});
+    try std.testing.expectError(error.Forbidden, shape.requireManagedAdmission());
+    try std.testing.expectError(error.Forbidden, @import("execution_prepare.zig").validate(owned, backend, shape));
+    try std.testing.expectEqual(0, fixture.calls);
+    _ = try describe.bind(owned, backend, &compiled, &.{});
+    try std.testing.expectEqual(1, fixture.calls);
+    fixture = .{ .grants = 4 };
+    try std.testing.expectError(error.InvalidSqlBackendResponse, describe.bind(owned, backend, &compiled, &.{}));
+    fixture = .{ .paths = &.{ "notes", "notes" } };
+    try std.testing.expectError(error.InvalidSqlBackendResponse, describe.bind(owned, backend, &compiled, &.{}));
+    fixture = .{ .paths = &.{ "notes", "missing" } };
+    try std.testing.expectError(error.InvalidSqlBackendResponse, describe.bind(owned, backend, &compiled, &.{}));
+    fixture = .{ .revoked = true };
+    try std.testing.expectError(error.CatalogGenerationChanged, describe.bind(owned, backend, &compiled, &.{}));
+    fixture = .{};
+    backend.managed_read_authorizer = null;
+    try std.testing.expectError(error.Forbidden, describe.bind(owned, backend, &compiled, &.{}));
+    try std.testing.expectError(error.Forbidden, binding.bindDefinition(owned, backend, compiled.statement.select));
+}
+
+test "SQL relation access direct and nested plans share private value and selection contracts" {
+    var fixture: u8 = 0;
+    const backend = managedJoinBackend(&fixture);
+    const a = std.testing.allocator;
+    for ([_][]const u8{
+        "SELECT visits,CASE WHEN balance>0 THEN 1 ELSE 0 END AS flag FROM records WHERE private_tag IS NOT NULL",
+        "SELECT q.visits,q.flag FROM (SELECT visits,CASE WHEN balance>0 THEN 1 ELSE 0 END AS flag FROM records WHERE private_tag IS NOT NULL) q",
+    }, 0..) |sql, index| {
+        errdefer std.debug.print("failed SQL {s}\n", .{sql});
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var compiled = try @import("compiler.zig").compile(a, sql, .{});
+        defer compiled.deinit();
+        const bound = try @import("describe.zig").bind(arena.allocator(), backend, &compiled, &.{});
+        const protection = bound.projectionProtection();
+        try std.testing.expectEqual(index != 0, bound.relation != null);
+        try std.testing.expectEqualSlices(u64, &.{ 0, 1 }, protection.outputs);
+        try std.testing.expectEqual(1, protection.rows);
+        const parent: @import("describe.zig").BoundStatement = .{
+            .table = null,
+            .action = .write,
+            .columns = &.{},
+            .parameter_types = &.{},
+            .json_literals = .empty,
+            .insert_source = &bound,
+        };
+        try std.testing.expect(parent.projectsManagedPlaintext());
+        if (bound.relation) |relation| {
+            try std.testing.expectEqualDeep(protection, relation.root.operation.query.binding.projectionProtection());
+            try std.testing.expect(relation.root.operation.query.binding.projectsManagedPlaintext());
+        }
+    }
+}
+
+test "SQL relation access retains managed input provenance across expression and operator boundaries" {
+    var fixture: u8 = 0;
+    const backend = managedJoinBackend(&fixture);
+    const a = std.testing.allocator;
+    const Case = struct { sql: []const u8, outputs: []const u64, rows: u64 = 0 };
+    for ([_]Case{
+        .{
+            .sql = "SELECT q.visible,q.total FROM (SELECT a.visits AS visible, CASE WHEN a.balance>0 THEN b.visits ELSE b.balance END AS total FROM records a JOIN records b ON a.visits=b.visits) q",
+            .outputs = &.{ 0, 3 },
+        },
+        .{
+            .sql = "WITH q AS MATERIALIZED (SELECT visits,octet_length(notes) AS note_len FROM records) SELECT a.visits,b.note_len FROM q a JOIN q b ON a.visits=b.visits",
+            .outputs = &.{ 0, 1 },
+        },
+        .{
+            .sql = "SELECT g.total,g.n FROM (SELECT sum(visits) FILTER (WHERE balance>0) AS total,count(*) AS n FROM records) g",
+            .outputs = &.{ 1, 0 },
+        },
+        .{
+            .sql = "SELECT g.visits,g.n FROM (SELECT visits,count(*) AS n FROM records WHERE balance>0 GROUP BY visits) g ORDER BY g.visits",
+            .outputs = &.{ 0, 1 },
+            .rows = 1,
+        },
+        .{
+            .sql = "SELECT q.n FROM (SELECT visits AS n FROM records UNION ALL SELECT balance AS n FROM records) q",
+            .outputs = &.{2},
+        },
+        .{
+            .sql = "SELECT q.n FROM (SELECT row_number() OVER (ORDER BY balance) AS n FROM records) q",
+            .outputs = &.{1},
+        },
+        .{
+            .sql = "SELECT s.score,(SELECT max(balance) FROM records) AS amount FROM scores s",
+            .outputs = &.{ 0, 2 },
+        },
+        .{
+            .sql = "SELECT s.item,EXISTS(SELECT 1 FROM records WHERE balance>0) AS present FROM scores s",
+            .outputs = &.{ 0, 2 },
+            .rows = 2,
+        },
+        .{
+            .sql = "SELECT q.visits FROM (SELECT visits FROM records ORDER BY balance LIMIT 2) q",
+            .outputs = &.{0},
+            .rows = 1,
+        },
+        .{
+            .sql = "SELECT a.visits,b.visits FROM records a JOIN records b ON a.balance=b.balance",
+            .outputs = &.{ 0, 0 },
+            .rows = 3,
+        },
+    }) |case| {
+        errdefer std.debug.print("failed SQL {s}\n", .{case.sql});
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var compiled = try @import("compiler.zig").compile(a, case.sql, .{});
+        defer compiled.deinit();
+        const bound = try @import("describe.zig").bind(arena.allocator(), backend, &compiled, &.{});
+        const plan = bound.relation orelse return error.ExpectedBoundRelation;
+        try std.testing.expectEqualSlices(u64, case.outputs, plan.protection.outputs);
+        try std.testing.expectEqual(case.rows, plan.protection.rows);
+        try std.testing.expect(bound.projectsManagedPlaintext());
+    }
 }
 
 test "SQL relation access filters managed joins before decryption and preserves per-alias grants" {

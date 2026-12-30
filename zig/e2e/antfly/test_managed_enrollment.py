@@ -9490,11 +9490,66 @@ def test_clustered_managed_relational_range_reads(
             (scan,) = [node for node in runtime["nodes"] if node.get("managed_access")]
             return runtime["result_rows"], scan["managed_work"]
 
+        def nested_values(minimum=5):
+            return reads.execute(
+                "WITH chosen AS MATERIALIZED (SELECT visits, notes AS payload "
+                "FROM range_records WHERE visits >= %s) "
+                "SELECT visits, octet_length(payload) FROM chosen ORDER BY visits",
+                (minimum,),
+                prepare=True,
+            ).fetchall()
+
+        def nested_public(minimum=5):
+            # The unused value still requires its grant at bind. Its bytes
+            # need not enter the physical result or the outer sort.
+            return reads.execute(
+                "SELECT x.visits FROM (SELECT visits, notes AS ignored "
+                "FROM range_records WHERE visits >= %s) x ORDER BY x.visits",
+                (minimum,),
+                prepare=True,
+            ).fetchall()
+
+        def nested_scalar(minimum=5):
+            return reads.execute(
+                "SELECT (SELECT max(octet_length(notes)) FROM range_records "
+                "WHERE visits >= %s) AS secret_length",
+                (minimum,),
+                prepare=True,
+            ).fetchall()
+
+        def nested_rank(minimum=5):
+            return reads.execute(
+                "SELECT visits, row_number() OVER (PARTITION BY notes ORDER BY visits) "
+                "FROM range_records WHERE visits >= %s ORDER BY visits",
+                (minimum,),
+                prepare=True,
+            ).fetchall()
+
+        def nested_join():
+            return reads.execute(
+                "WITH chosen AS (SELECT visits, notes FROM range_records) "
+                "SELECT c.id, octet_length(x.notes) FROM chosen x JOIN range_counts c "
+                "ON x.visits = c.visits",
+                prepare=True,
+            ).fetchall()
+
+        def check_nested_reads():
+            assert nested_values() == [(5, len(rows[-1][2]))]
+            assert nested_public() == [(5,)]
+            assert nested_scalar() == [(len(rows[-1][2]),)]
+            assert nested_rank() == [(5, 1)]
+            assert nested_join() == [("three", len(rows[0][2]))]
+
         def check_bare_denied():
             # An empty filtered point must still check the decrypt grant.
             with pytest.raises(psycopg.errors.InsufficientPrivilege):
                 private_point(split_key, 6)
             for query in (
+                lambda: nested_values(100),
+                lambda: nested_scalar(100),
+                lambda: nested_public(100),
+                lambda: nested_rank(100),
+                nested_join,
                 lambda: protected_cast_group(100),
                 lambda: explain_sparse(100),
                 lambda: read_length(ranked_lengths, 3),
@@ -9531,6 +9586,7 @@ def test_clustered_managed_relational_range_reads(
             private_rows()
 
         change_grant(2, grant=True)
+        check_nested_reads()
         for key, visits, notes in rows:
             assert private_point(key, visits) == [(notes,)]
             assert private_point(key, visits + 1) == []
@@ -12573,6 +12629,7 @@ def test_clustered_managed_relational_range_reads(
         assert read_after_election(joined_private) == expected_private
         assert read_after_election(joined_rows) == expected_join
         check_private_keys()
+        read_after_election(check_nested_reads)
         assert read_after_election(protected_cast_group) == grouped
         assert read_after_election(explain_sparse)
         change_grant(4, grant=True)
