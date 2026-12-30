@@ -52,36 +52,6 @@ SIZES = {
 }
 
 
-def verified_read_probes(metrics, rounds):
-    """Recheck the raw pre-write, post-write and changed-row evidence on replay."""
-    receipts = metrics.get("sentinel_receipts")
-    if (
-        metrics.get("initial") != "ok"
-        or metrics.get("final") != ["ok", "ok"]
-        or metrics.get("sentinel") != ["ok", "ok"]
-        or type(rounds) is not int
-        or rounds <= 0
-        or not isinstance(receipts, list)
-        or len(receipts) != 1
-        or not isinstance(receipts[0], dict)
-    ):
-        return False
-    # A 202 is only acceptable after confirm_batch has checked visibility.
-    # This unmeasured receipt never counts toward full_index commit latency.
-    receipt = receipts[0]
-    ack, end = receipt.get("ack_ns"), receipt.get("confirmed_ns")
-    return (
-        type(receipt.get("batch")) is int
-        and receipt["batch"] == rounds + 1
-        and type(receipt.get("rows")) is int
-        and receipt["rows"] == 1
-        and receipt.get("status") in ("committed", "committed_pending")
-        and type(ack) is int
-        and type(end) is int
-        and 0 < ack <= end
-    )
-
-
 def fixture_arm(arm):
     # Artifact identity is independent of the database contract. Native main
     # and the candidate must both prove activation, progress and admission.
@@ -692,6 +662,36 @@ def workload_mismatches(manifest, arm, metrics):
     if manifest["size"] == "release" and not verified_read_probes(metrics, rounds):
         mismatches.append("read_probes")
     return mismatches
+
+
+def verified_read_probes(metrics, rounds):
+    """Recheck the raw pre-write, post-write and changed-row evidence on replay."""
+    receipts = metrics.get("sentinel_receipts")
+    if (
+        metrics.get("initial") != "ok"
+        or metrics.get("final") != ["ok", "ok"]
+        or metrics.get("sentinel") != ["ok", "ok"]
+        or type(rounds) is not int
+        or rounds <= 0
+        or not isinstance(receipts, list)
+        or len(receipts) != 1
+        or not isinstance(receipts[0], dict)
+    ):
+        return False
+    # A 202 is only acceptable after confirm_batch has checked visibility.
+    # This unmeasured receipt never counts toward full_index commit latency.
+    receipt = receipts[0]
+    ack, end = receipt.get("ack_ns"), receipt.get("confirmed_ns")
+    return (
+        type(receipt.get("batch")) is int
+        and receipt["batch"] == rounds + 1
+        and type(receipt.get("rows")) is int
+        and receipt["rows"] == 1
+        and receipt.get("status") in ("committed", "committed_pending")
+        and type(ack) is int
+        and type(end) is int
+        and 0 < ack <= end
+    )
 
 
 def covered_metrics(run):
