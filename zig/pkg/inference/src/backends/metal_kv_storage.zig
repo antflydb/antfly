@@ -307,24 +307,6 @@ pub const MetalKvStorage = struct {
         return self.slot_map.getPtr(key).?;
     }
 
-    fn flagValueEnabled(value: []const u8) bool {
-        return value.len != 0 and
-            !std.mem.eql(u8, value, "0") and
-            !std.ascii.eqlIgnoreCase(value, "false") and
-            !std.ascii.eqlIgnoreCase(value, "no") and
-            !std.ascii.eqlIgnoreCase(value, "off");
-    }
-
-    fn envFlagEnabled(name: [*:0]const u8) bool {
-        const value = std.c.getenv(name) orelse return false;
-        return flagValueEnabled(std.mem.span(value));
-    }
-
-    pub fn splitSwaKvRingEnabled() bool {
-        return !envFlagEnabled("ANTFLY_METAL_DISABLE_SPLIT_SWA_KV_RING") and
-            !envFlagEnabled("ANTFLY_METAL_DISABLE_PAGED_SLOT_ATTENTION");
-    }
-
     fn requestedRingPageCount(
         page_size_tokens: u16,
         sliding_window: usize,
@@ -332,10 +314,7 @@ pub const MetalKvStorage = struct {
         allow_swa_ring: bool,
     ) !usize {
         if (!allow_swa_ring or sliding_window == 0 or max_inflight_tokens == 0 or page_size_tokens == 0) return 0;
-        // Production requests opt in through the typed KV policy. Keep only a
-        // hard rollback flag here.
-        if (envFlagEnabled("ANTFLY_METAL_DISABLE_SPLIT_SWA_KV_RING")) return 0;
-        if (envFlagEnabled("ANTFLY_METAL_DISABLE_PAGED_SLOT_ATTENTION")) return 0;
+        // Production requests opt in through the typed KV policy.
         return storage_runtime.swaRingPageCount(page_size_tokens, sliding_window, max_inflight_tokens, allow_swa_ring);
     }
 
@@ -362,7 +341,7 @@ pub const MetalKvStorage = struct {
                 page_size_tokens,
                 ring_page_count,
                 needed_blocks,
-                !envFlagEnabled("ANTFLY_METAL_DISABLE_CYCLIC_PAGE_TABLE_CACHE"),
+                true,
             );
         }
         return self.cyclic_page_table_cache.getMapped(self.allocator, logical_blocks, needed_blocks, page_size_tokens);
@@ -430,7 +409,7 @@ pub const MetalKvStorage = struct {
         if (required_tokens <= current) return;
         if (self.capacity_owners[slot][0] != null or self.capacity_owners[slot][1] != null) return error.DeviceKvCapacityAdmissionRequired;
         self.capacity_epoch = try std.math.add(u64, self.capacity_epoch, 1);
-        const exact = ring_page_count > 0 or envFlagEnabled("ANTFLY_METAL_DISABLE_GEOMETRIC_KV_GROWTH");
+        const exact = ring_page_count > 0;
         if (!exact) if (requestBackingCapacity(self.prefill_backing_capacity, required_tokens, page_size_tokens)) |known| {
             // A refusal leaves the ordinary growth step below in charge.
             if (metal_runtime.antfly_metal_decode_runtime_reserve_attention_span_slot_buffers(self.runtime, slot, @backingInt(self.format), known, key_row_bytes, v_row_stride) == 0) {
@@ -1097,7 +1076,7 @@ pub const MetalKvStorage = struct {
             const keys = info.encoded_key_handle orelse return error.DeviceKvCapacityLayoutChanged;
             const values = info.v_handle orelse return error.DeviceKvCapacityLayoutChanged;
             const current = self.slot_buffer_capacity_tokens[slot];
-            const target = if (minimum_tokens <= current) current else if (envFlagEnabled("ANTFLY_METAL_DISABLE_GEOMETRIC_KV_GROWTH")) minimum_tokens else requestBackingCapacity(self.prefill_backing_capacity, minimum_tokens, page) orelse try storage_runtime.geometricKvTokenCapacity(current, minimum_tokens, page);
+            const target = if (minimum_tokens <= current) current else requestBackingCapacity(self.prefill_backing_capacity, minimum_tokens, page) orelse try storage_runtime.geometricKvTokenCapacity(current, minimum_tokens, page);
             const value_row = try std.math.mul(usize, info.v_row_stride, if (self.format == .f16) @as(usize, 2) else @as(usize, 4));
             // Reused slots can retain unequal K/V spans. Admit and replace
             // only a plane whose actual visible capacity cannot cover target.
@@ -1970,16 +1949,6 @@ pub const MetalKvStorage = struct {
         position_offset: usize = 0,
     };
 };
-
-test "Metal KV rollout flags recognize common false values" {
-    try std.testing.expect(!MetalKvStorage.flagValueEnabled(""));
-    try std.testing.expect(!MetalKvStorage.flagValueEnabled("0"));
-    try std.testing.expect(!MetalKvStorage.flagValueEnabled("false"));
-    try std.testing.expect(!MetalKvStorage.flagValueEnabled("NO"));
-    try std.testing.expect(!MetalKvStorage.flagValueEnabled("Off"));
-    try std.testing.expect(MetalKvStorage.flagValueEnabled("1"));
-    try std.testing.expect(MetalKvStorage.flagValueEnabled("true"));
-}
 
 test "Metal KV binding only covers successfully encoded tokens" {
     var binding = SlotBinding{
