@@ -1019,9 +1019,10 @@ pub const ProjectorStore = struct {
     /// layers through a plan. `false` is the dev CLI's qualification arm
     /// for the source tower until that is deleted.
     sandwich_tower: bool = true,
-    /// Run the audio encoder's layers as one planned forward over the ops
-    /// (the dev CLI's `--tower planned` arm until it qualifies).
-    planned_audio: bool = false,
+    /// Run the audio encoder's layers and output projection as one planned
+    /// forward over the ops. `false` is the dev CLI's `--tower source`
+    /// qualification arm until the source route is deleted.
+    planned_audio: bool = true,
     /// Soft tokens an image may take (one of `image_token_budgets`); a model
     /// sets it from its processor's `max_soft_tokens`. Video frames keep
     /// `video_tokens_per_frame`.
