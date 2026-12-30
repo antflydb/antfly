@@ -1460,11 +1460,14 @@ test "SQL prepared native retirement scopes participant acknowledgements to one 
     };
     const catalog = @import("../../table_catalog.zig").emptyCatalogSource();
     var routes = @import("../../table_router.zig").CatalogBackedGroupRouter.init(catalog, 1);
+    // Keep the router live throughout the test. Only the first delivery
+    // pass expires, regardless of elapsed time or the platform clock epoch.
+    const route_deadline: u64 = std.math.maxInt(u64) - 1;
     for ([_]bool{ false, true }) |hosted| {
         var server = http.ApiHttpServer.init(std.testing.allocator, .{
             .imported_runtime_io = .{ .api = std.testing.io },
             .deployment_mode = if (hosted) .distributed else .standalone,
-            .session_router = routes.router().withBudget(.{ .clock = .{ .deadline_ns = 7 } }),
+            .session_router = routes.router().withBudget(.{ .clock = .{ .deadline_ns = route_deadline } }),
             .session_executor = .{ .ptr = &routes, .vtable = &.{ .execute = Probe.send } },
         }, .{ .ptr = &routes, .vtable = &.{ .status = Probe.status } }, null, .{ .ptr = &routes, .vtable = &.{ .batch = Probe.batch } });
         defer server.deinit();
@@ -1473,19 +1476,22 @@ test "SQL prepared native retirement scopes participant acknowledgements to one 
         try std.testing.expectEqual(hosted, transport.hosted);
         if (hosted) try std.testing.expectEqual(@as(?u64, 0), transport.hosted_worker.router.budget.clock.deadline_ns);
         const participant = transport.worker();
-        try std.testing.expectError(error.CommitDecisionUnknown, participant.acknowledgeGroup(std.testing.allocator, 1, "child", .{ .txn_id = @splat(1), .participant = "parent" }));
-        try std.testing.expectError(error.CommitDecisionUnknown, participant.acknowledgeManyGroup(std.testing.allocator, 1, "child", .{ .txn_id = @splat(1), .participants = &.{"parent"} }));
+        // Expiry stops ACK admission before dispatch. The durable decision
+        // remains known and its receipt can be delivered by a later pass.
+        try std.testing.expectError(error.DeadlineExceeded, participant.acknowledgeGroup(std.testing.allocator, 1, "child", .{ .txn_id = @splat(1), .participant = "parent" }));
+        try std.testing.expectError(error.DeadlineExceeded, participant.acknowledgeManyGroup(std.testing.allocator, 1, "child", .{ .txn_id = @splat(1), .participants = &.{"parent"} }));
 
         // A later retry gets its own cutoff and the original router budget.
-        for ([_]?u64{ 10, null }) |limit| {
+        for ([_]?u64{ route_deadline + 1, null }) |limit| {
             try transport.init(&server, limit);
             try std.testing.expectEqual(limit, transport.local_worker.recovery_deadline_ns);
             if (hosted) {
                 try std.testing.expectEqual(limit, transport.hosted_worker.recovery_deadline_ns);
-                try std.testing.expectEqual(@as(?u64, 7), transport.hosted_worker.router.budget.clock.deadline_ns);
+                try std.testing.expectEqual(@as(?u64, route_deadline), transport.hosted_worker.router.budget.clock.deadline_ns);
+                try transport.hosted_worker.router.budget.clock.checkpoint();
             }
         }
-        try std.testing.expectEqual(@as(?u64, 7), server.cfg.session_router.?.budget.clock.deadline_ns);
+        try std.testing.expectEqual(@as(?u64, route_deadline), server.cfg.session_router.?.budget.clock.deadline_ns);
     }
 }
 

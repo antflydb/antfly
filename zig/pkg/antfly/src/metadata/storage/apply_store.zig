@@ -118793,7 +118793,11 @@ fn runManagedHiddenTableRecovery() !void {
         }
     }
 
-    const other_table: metadata.TableRecord = .{ .table_id = 8, .name = "other" };
+    // The competing table is an ordinary document table. This fixture uses
+    // standalone apply to model a replicated catalog, so carry the same
+    // timeline reservation that a replicated CREATE would require. An
+    // unmarked document makes the entire image standalone-only.
+    const other_table: metadata.TableRecord = .{ .table_id = 8, .name = "other", .requires_statement_timeline = true };
     const conflicting = [_]metadata.RangeRecord{.{ .group_id = data_group, .table_id = other_table.table_id, .range_id = data_group, .start_key = "" }};
     try store.applyStandaloneCommand(group, .{ .apply_table_topology = .{ .create = .{
         .expected_transition_generation = 0,
@@ -118817,7 +118821,7 @@ fn runManagedHiddenTableRecovery() !void {
         try std.testing.expect((try registry.legacy.getEntry(claim.key)) == null);
         try std.testing.expect((try registry.getClaim(claim.key)) == null);
     }
-    try std.testing.expectError(error.CatalogAlreadyExists, store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 7, .name = request.logical_name } }));
+    try std.testing.expectError(error.CatalogAlreadyExists, store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 7, .name = request.logical_name, .requires_statement_timeline = true } }));
     try verifyRelationRecoveryForTest(&store, a, group);
     _ = try publishLiveRelationRootForTest(&store, a, group);
     try verifyRelationRecoveryForTest(&store, a, group);
@@ -118850,8 +118854,10 @@ fn runManagedHiddenTableRecovery() !void {
     }
     var buf: [128]u8 = undefined;
     const plan_key = try pending.value.key(&buf);
+    var init_buf: [192]u8 = undefined;
+    const other_init = try statementInitializationKey(&init_buf, group, other_table.table_id);
     var incomplete: std.ArrayList(docstore.OwnedKVPair) = .empty;
-    for ([_][]const u8{ plan_key, range_claim_key }) |missing| {
+    for ([_][]const u8{ plan_key, range_claim_key, other_init }) |missing| {
         incomplete.clearRetainingCapacity();
         for (rows) |row| if (!std.mem.eql(u8, row.key, missing)) try incomplete.append(scratch, row);
         try std.testing.expectEqual(rows.len - 1, incomplete.items.len);

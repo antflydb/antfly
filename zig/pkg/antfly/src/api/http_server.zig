@@ -47903,6 +47903,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
         range_statement: ?RangeStatement = null,
         capture_mask: u4 = 0,
         captured_matches: u4 = 0,
+        captured_visits: u4 = 0,
         confirmation_mask: u4 = 0,
         closed_mask: u4 = 0,
         change_join_revision: bool = false,
@@ -47920,6 +47921,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
             self.advance_second_range = advance_second_range;
             self.capture_mask = 0;
             self.captured_matches = 0;
+            self.captured_visits = 0;
             self.confirmation_mask = 0;
             self.closed_mask = 0;
             self.change_join_revision = false;
@@ -47964,6 +47966,7 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                 var result = try backend.vtable.execute(backend.context, alloc, login, request);
                 defer result.deinit();
                 try self.requireConfirmed();
+                try std.testing.expectEqual(@as(u4, 0b1100), self.captured_visits);
                 try std.testing.expectEqual(@as(usize, 2), result.rowCount());
                 try std.testing.expectEqualStrings("row", (try result.cell(alloc, 0, 0)).value.string);
                 try std.testing.expectEqual(@as(i64, 5), (try result.cell(alloc, 1, 1)).value.integer);
@@ -48338,6 +48341,15 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                         try std.testing.expectEqual(@as(u4, 0), self.confirmation_mask);
                         try std.testing.expect(self.capture_mask & bit == 0);
                         self.capture_mask |= bit;
+                        // The projection belongs to the retained handle. The
+                        // page request cannot widen it, even on a self-join.
+                        if (read.public_columns) |columns| {
+                            try std.testing.expect(columns.len <= 1);
+                            for (columns) |name| {
+                                try std.testing.expectEqualStrings("visits", name);
+                                self.captured_visits |= bit;
+                            }
+                        } else self.captured_visits |= bit;
                         proof.token = token;
                         const visits: i64 = if (second) 5 else 3;
                         var matches = true;
@@ -48367,12 +48379,19 @@ test "HTTP managed table principal issues live document and typed SQL point gran
                     },
                 }
             }
+            const is_page = read.retained != null and read.retained.? == .page;
+            const matched = is_page and self.captured_matches & bit != 0;
+            const public = if (self.captured_visits & bit == 0) "{}" else if (second) "{\"visits\":5}" else "{\"visits\":3}";
+            if (is_page) proof.work = .{
+                .records_examined = 1,
+                .projected_bytes = if (matched) @intCast(public.len) else 0,
+            };
             try proof.write(&wire.writer);
-            if (read.retained != null and read.retained.? == .page and self.captured_matches & bit != 0) {
+            if (matched) {
                 const row: range.Row = .{
                     .key = if (second) "trip" else "row",
                     .version = observed_version,
-                    .json = if (second) "{\"visits\":5}" else "{\"visits\":3}",
+                    .json = public,
                     .private_value = if (decrypt) if (second) "trip\x00\xff" else "notes\x00\xff" else null,
                 };
                 try row.write(&wire.writer);
