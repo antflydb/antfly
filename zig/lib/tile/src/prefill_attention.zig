@@ -994,7 +994,10 @@ pub const cuda_paged_causal_tiles =
     \\    #pragma unroll
     \\    for (unsigned r = 0; r < 2; ++r) {
     \\        if (!valid[r]) continue;
-    \\        const float inverse = denom[r] > 0.0f ? 1.0f / denom[r] : 0.0f;
+    \\        // A NaN score among the row's visible keys reached its sum: the row is
+    \\        // NaN, as in SDPA (bit test, safe under fast math). A row with no
+    \\        // visible key keeps its zero.
+    \\        const float inverse = denom[r] > 0.0f ? 1.0f / denom[r] : ((__float_as_uint(denom[r]) & 0x7fffffffu) > 0x7f800000u ? denom[r] : 0.0f);
     \\        #pragma unroll
     \\        for (unsigned d = 0; d < HeadDim / 8; ++d) {
     \\            const size_t idx = query_head[r] * HeadDim + d * 8 + pair;
@@ -1177,7 +1180,10 @@ pub const cuda_paged_causal_tiles =
     \\    #pragma unroll
     \\    for (unsigned r = 0; r < 2; ++r) {
     \\        if (!valid[r]) continue;
-    \\        const float inverse = denom[r] > 0.0f ? 1.0f / denom[r] : 0.0f;
+    \\        // A NaN score among the row's visible keys reached its sum: the row is
+    \\        // NaN, as in SDPA (bit test, safe under fast math). A row with no
+    \\        // visible key keeps its zero.
+    \\        const float inverse = denom[r] > 0.0f ? 1.0f / denom[r] : ((__float_as_uint(denom[r]) & 0x7fffffffu) > 0x7f800000u ? denom[r] : 0.0f);
     \\        #pragma unroll
     \\        for (unsigned d = 0; d < HeadDim / 8; ++d) {
     \\            const size_t idx = query_head[r] * HeadDim + d * 8 + pair;
@@ -1270,4 +1276,9 @@ test "causal paged prefill renders its entries" {
     const source = comptime renderCudaPagedCausalSource(&.{.{ .name = "antfly_paged_causal_prefill_f16_d128_m128n64", .head_dim = 128 }});
     try std.testing.expect(std.mem.indexOf(u8, source, "antfly_paged_causal_prefill_f16::tile<128>(") != null);
     try std.testing.expect(std.mem.indexOf(u8, source, "m16n8k16.row.col.f32.f16.f16.f32") != null);
+}
+
+test "the CUDA paged causal prefill keeps a NaN row sum as SDPA does" {
+    const source = comptime renderCudaPagedCausalSource(&.{.{ .name = "antfly_paged_causal_prefill_f16_d128_m128n64", .head_dim = 128 }});
+    try std.testing.expect(std.mem.indexOf(u8, source, "(__float_as_uint(denom[r]) & 0x7fffffffu) > 0x7f800000u ? denom[r] : 0.0f") != null);
 }
