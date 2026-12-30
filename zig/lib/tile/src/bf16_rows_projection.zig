@@ -34,8 +34,7 @@
 //! operand). A block's warps split one tile's width and add their partial
 //! tiles in warp order (`Schedule`, chosen by the call's width only).
 //!
-//! Launch contract (`antfly_bf16_rows_projection_{f32,bf16}_split8[_tiles4]`,
-//! `_split32`):
+//! Launch contract (`antfly_bf16_rows_projection_{f32,bf16}_split32[_rows16,_rows24]`):
 //!
 //! | buffers | grid | threads |
 //! |---------|------|---------|
@@ -58,15 +57,17 @@ pub const Schedule = struct {
     split: u32,
     tiles: u32,
 
-    /// From the GB10 bench (plan-execution.md, Inkling 2 DSpark): up to 512
-    /// outputs, thirty-two warps over one
-    /// tile; below 8000, eight warps over one tile; up to 16384, eight warps
-    /// over four tiles (four tiles share each activation load); wider (a
-    /// vocabulary head), thirty-two warps over one tile.
+    /// Thirty-two warps over one tile at every width (GB10, weights read from
+    /// DRAM as a decode step reads them: eight rotating copies, rows 1, 8
+    /// and 24). Against the earlier eight-warp and eight-warp four-tile
+    /// schedules, one row at 2304 x 8600 takes 173 instead of 198 us, at
+    /// 2304 x 6552 134 instead of 146, at 3072 x 2304 67 instead of 68, the
+    /// router (128 outputs) 4.5 instead of 5.1 and the vocabulary head
+    /// 3867 instead of 3923 (plan-execution.md, the shared MoE block,
+    /// 2026-12-29). `call_width` stays in the signature: a stacked
+    /// projection's planes must keep one schedule.
     pub fn choose(call_width: usize) Schedule {
-        if (call_width <= 512) return .{ .split = 32, .tiles = 1 };
-        if (call_width < 8000) return .{ .split = 8, .tiles = 1 };
-        if (call_width <= 16384) return .{ .split = 8, .tiles = 4 };
+        _ = call_width;
         return .{ .split = 32, .tiles = 1 };
     }
 
@@ -136,8 +137,40 @@ pub const cuda_source =
     \\    for (unsigned i = 0; i < tiles; ++i)
     \\        #pragma unroll
     \\        for (unsigned j = 0; j < groups; ++j) acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.0f;
-    \\    if (n0 < n) {
-    \\        const unsigned chunks = k / 32;
+    \\    const unsigned chunks = k / 32;
+    \\    if (n0 < n && groups == 1) {
+    \\        // One column group: a warp loads two of its chunks before either
+    \\        // multiplies, then multiplies them in chunk order (the same
+    \\        // products and sums as the loop below).
+    \\        for (unsigned base = warp; base < chunks; base += 2 * split) {
+    \\            uint4 v[2][groups], a[2][tiles], b[2][tiles];
+    \\            #pragma unroll
+    \\            for (unsigned d = 0; d < 2; ++d) {
+    \\                const unsigned chunk = base + d * split;
+    \\                const bool ok = chunk < chunks;
+    \\                const unsigned at = chunk * 4 + t;
+    \\                #pragma unroll
+    \\                for (unsigned j = 0; j < groups; ++j) v[d][j] = ok && live_x[j] ? __ldg(xg[j] + at) : zero;
+    \\                #pragma unroll
+    \\                for (unsigned i = 0; i < tiles; ++i) {
+    \\                    a[d][i] = ok && row_a[i] ? __ldg(wa[i] + at) : zero;
+    \\                    b[d][i] = ok && row_b[i] ? __ldg(wb[i] + at) : zero;
+    \\                }
+    \\            }
+    \\            #pragma unroll
+    \\            for (unsigned d = 0; d < 2; ++d) {
+    \\                if (base + d * split >= chunks) break;
+    \\                #pragma unroll
+    \\                for (unsigned i = 0; i < tiles; ++i) {
+    \\                    #pragma unroll
+    \\                    for (unsigned j = 0; j < groups; ++j) {
+    \\                        antfly_bf16_rows_mma(acc[i][j], a[d][i].x, b[d][i].x, a[d][i].y, b[d][i].y, v[d][j].x, v[d][j].y);
+    \\                        antfly_bf16_rows_mma(acc[i][j], a[d][i].z, b[d][i].z, a[d][i].w, b[d][i].w, v[d][j].z, v[d][j].w);
+    \\                    }
+    \\                }
+    \\            }
+    \\        }
+    \\    } else if (n0 < n) {
     \\        #pragma unroll 2
     \\        for (unsigned chunk = warp; chunk < chunks; chunk += split) {
     \\            const unsigned at = chunk * 4 + t;
@@ -189,31 +222,16 @@ pub const cuda_source =
     \\    unsigned rows, unsigned k, unsigned n, unsigned has_bias \
     \\) { antfly_bf16_rows::antfly_bf16_rows_projection<f32, split, tiles, groups>(out, x, w, bias, rows, k, n, has_bias); }
     \\
-    \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split8, true, 8, 1, 1, float)
-    \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split8_rows16, true, 8, 1, 2, float)
-    \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split8_rows24, true, 8, 1, 3, float)
-    \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split8_tiles4, true, 8, 4, 1, float)
-    \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split8_tiles4_rows16, true, 8, 4, 2, float)
-    \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split8_tiles4_rows24, true, 8, 4, 3, float)
     \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split32, true, 32, 1, 1, float)
     \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split32_rows16, true, 32, 1, 2, float)
     \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split32_rows24, true, 32, 1, 3, float)
-    \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split8, false, 8, 1, 1, __nv_bfloat16)
-    \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split8_rows16, false, 8, 1, 2, __nv_bfloat16)
-    \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split8_rows24, false, 8, 1, 3, __nv_bfloat16)
-    \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split8_tiles4, false, 8, 4, 1, __nv_bfloat16)
-    \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split8_tiles4_rows16, false, 8, 4, 2, __nv_bfloat16)
-    \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split8_tiles4_rows24, false, 8, 4, 3, __nv_bfloat16)
     \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split32, false, 32, 1, 1, __nv_bfloat16)
     \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split32_rows16, false, 32, 1, 2, __nv_bfloat16)
     \\ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split32_rows24, false, 32, 1, 3, __nv_bfloat16)
     \\
 ;
 
-const base_entries = [_][]const u8{
-    "antfly_bf16_rows_projection_f32_split8",  "antfly_bf16_rows_projection_f32_split8_tiles4",  "antfly_bf16_rows_projection_f32_split32",
-    "antfly_bf16_rows_projection_bf16_split8", "antfly_bf16_rows_projection_bf16_split8_tiles4", "antfly_bf16_rows_projection_bf16_split32",
-};
+const base_entries = [_][]const u8{ "antfly_bf16_rows_projection_f32_split32", "antfly_bf16_rows_projection_bf16_split32" };
 
 pub const entries = blk: {
     var all: [3 * base_entries.len][]const u8 = undefined;

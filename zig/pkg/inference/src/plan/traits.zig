@@ -179,6 +179,8 @@ pub fn entry(comptime op: Op) Entry {
         .softcappedSumArgmax => .{ .behavior = .write },
         .copyRows => .{ .behavior = .write },
         .transducerGreedyAdvance => .{ .behavior = .write },
+        .transducerBiasedAdvance => .{ .behavior = .write },
+        .transducerCheckpointRows => .{ .behavior = .write },
         .lstmStepMasked => .{ .behavior = .write },
         .transducerJointInput => .{ .behavior = .pure },
         .transducerJointHead => .{ .behavior = .pure },

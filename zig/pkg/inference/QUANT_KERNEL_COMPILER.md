@@ -112,12 +112,15 @@ Metal flash-prefill routes under `op_kind = .attention` (the generated Metal
 decode-1x candidate `antfly_paged_attention_1x_generated_msl_v1` was deleted on
 2026-12-29: 134 against 157-160 tok/s on Gemma 4 E2B short decode, M4 Max),
 with `AttentionSchedule` and the shared Metal attention renderer providing the
-lowering. CUDA also has a typed `AttentionRenderPlan` for dense GQA decode,
-specialized to `q_seq_len=1`, `head_dim=256`, and the nullable device-scalar ABI.
-Its standalone `.cu`, manifest launch contract, and runtime-bundle body are
-drift-checked from the same renderer. The CUDA route is gated by
-`ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE=1`, fails closed when its
-symbol is missing, and records `launch_attention_gqa_decode_generated`.
+lowering. CUDA has a typed `AttentionRenderPlan` for the paged score-prework
+GQA decode route (default-on automatic selection, rollback
+`ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK=0`). The dense
+serial/split-KV CUDA decode candidates
+(`ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE`) were deleted on
+2026-12-29: same tokens and no gain on GB10 Gemma 4 E2B/E4B decode through the
+plan path. The SM89 split-K online decode family
+(`ANTFLY_INFERENCE_CUDA_GQA_DECODE_PROFILE`) was deleted the same day; the plan
+path never reached it.
 Because attention feeds the whole model, their correctness gate is
 **bit-identical model tokens** (`scripts/gemma4/compare_metal_gemma4_e4b_qat.sh` oracle
 text + greedy token-id prefix), not raw-float conformance — argmax is robust to

@@ -62199,10 +62199,7 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
                 peer_replay: bool = false,
                 reentries: usize = 0,
                 worker_reentries: usize = 0,
-                // BEGIN OPTIONAL_DSO138_RECORD
-                optional_dso_calls: usize = 0,
                 packed_host_preparations: u64 = 0,
-                // END OPTIONAL_DSO138_RECORD
             };
         }
         const Collector = struct {
@@ -62354,18 +62351,13 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
             std.debug.print("UNIFIED_READER_H1024 original_error={s} graph_enabled={d} stage={s}\n", .{ @errorName(err), @intFromBool(graph_enabled), stage });
             return err;
         }
-        // BEGIN OPTIONAL_DSO138_WRAPPER
         fn run(path: []const u8, graph_enabled: bool) !Record(original_tokens_per_page) {
             return runMode(path, graph_enabled, false);
         }
-        // END OPTIONAL_DSO138_WRAPPER
         fn runMode(path: []const u8, graph_enabled: bool, comptime resident_text_prefix: bool) !Record(if (resident_text_prefix) mixed_tokens_per_page else original_tokens_per_page) {
-            return runWithDsoRequirement(path, graph_enabled, resident_text_prefix, resident_text_prefix);
+            return runScenario(path, graph_enabled, resident_text_prefix, false);
         }
-        fn runWithDsoRequirement(path: []const u8, graph_enabled: bool, comptime resident_text_prefix: bool, comptime require_dso: bool) !Record(if (resident_text_prefix) mixed_tokens_per_page else original_tokens_per_page) {
-            return runScenario(path, graph_enabled, resident_text_prefix, require_dso, false);
-        }
-        fn runScenario(path: []const u8, graph_enabled: bool, comptime resident_text_prefix: bool, comptime require_dso: bool, comptime scalar: bool) !Record(if (scalar) scalar_tokens_per_page else if (resident_text_prefix) mixed_tokens_per_page else original_tokens_per_page) {
+        fn runScenario(path: []const u8, graph_enabled: bool, comptime resident_text_prefix: bool, comptime scalar: bool) !Record(if (scalar) scalar_tokens_per_page else if (resident_text_prefix) mixed_tokens_per_page else original_tokens_per_page) {
             const rows: usize = if (scalar) 1 else 2;
             // The pinned decoder has 128 positions. On GB10, the ordinary
             // scalar attention splits every 32 keys and KV pages hold 16.
@@ -62423,14 +62415,12 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
             // Two actual sequences; room for one joining, not-yet-executed PAGE.
             try factory.describeKv(prefix_tokens, tokens_per_page, 4, dtype);
             defer factory.deinitKv();
-            // BEGIN OPTIONAL_DSO138_PLAN
             const Plan = @import("../architectures/qwen3vl_plan.zig");
             var text_plan: ?Plan.RequestPlan = if (resident_text_prefix)
                 try Plan.buildRequestPlan(allocator, &@as([prefix_tokens]u8, @splat(Plan.text_modality)), &.{}, cfg.vision_spatial_merge_size, .{ .max_input_tokens = prefix_tokens, .max_images = 0, .max_visual_tokens = 0 })
             else
                 null;
             defer if (text_plan) |*value| value.deinit();
-            // END OPTIONAL_DSO138_PLAN
             var pool: [2]PoolLease = undefined;
             var page: [2]Context.PageLease = undefined;
             var index: [2]usize = undefined;
@@ -62533,18 +62523,11 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
             var result = Record(tokens_per_page){};
             const captures_before = compute.bounded_decode_graph.captures;
             const replays_before = compute.bounded_decode_graph.replays;
-            // BEGIN OPTIONAL_DSO138_COUNTER_BEFORE
-            const optional_dso_before = if (resident_text_prefix)
-                (if (compute.lighton.recurrent.bf16_prefill) |*value| value.calls else if (require_dso) return error.ActualOptionalPrefillLibraryMissing else 0)
-            else
-                0;
             const packed_host_before = executor.packed_host_preparations;
-            // END OPTIONAL_DSO138_COUNTER_BEFORE
             var prompts: [2][prefix_tokens]i64 = undefined;
             for (&prompts, 0..) |*prompt, row| for (prompt, 0..) |*id, token| {
                 id.* = @intCast(1 + 4 * row + token % 4);
             };
-            // BEGIN OPTIONAL_DSO138_MIXED
             if (resident_text_prefix) {
                 // Keep the original four-token geometry. First page enters
                 // normally; then one real resident TEXT prefix and its peer's
@@ -62639,7 +62622,6 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
                     try std.testing.expectEqual(@as(usize, prefix_tokens), state[row].total_tokens);
                 }
             }
-            // END OPTIONAL_DSO138_MIXED
             var count: usize = if (resident_text_prefix) 2 else 1;
             var replay_before_peer: u64 = 0;
             while (count < tokens_per_page) {
@@ -62713,17 +62695,11 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
             result.replays = compute.bounded_decode_graph.replays - replays_before;
             result.reentries = probe.numerical;
             result.worker_reentries = probe.worker_reentries;
-            // BEGIN OPTIONAL_DSO138_COUNTER_AFTER
             if (resident_text_prefix) {
-                result.optional_dso_calls = (if (compute.lighton.recurrent.bf16_prefill) |*value| value.calls else @as(usize, 0)) - optional_dso_before;
                 result.packed_host_preparations = executor.packed_host_preparations - packed_host_before;
                 try std.testing.expect(result.packed_host_preparations > 0);
-                // Module.calls increments ONLY after external execute succeeds;
-                // generic ragged_batch_calls also counts the F32 fallback.
-                if (require_dso) try std.testing.expect(result.optional_dso_calls > 0);
-                std.debug.print("UNIFIED_READER_H1024 optional_dso_successes={d} packed_host_preparations={d} require_dso={d} graph_enabled={d} resident_text_prefix=true\n", .{ result.optional_dso_calls, result.packed_host_preparations, @intFromBool(require_dso), @intFromBool(graph_enabled) });
+                std.debug.print("UNIFIED_READER_H1024 packed_host_preparations={d} graph_enabled={d} resident_text_prefix=true\n", .{ result.packed_host_preparations, @intFromBool(graph_enabled) });
             }
-            // END OPTIONAL_DSO138_COUNTER_AFTER
             if (graph_enabled) {
                 std.debug.print("UNIFIED_READER_H1024 captures={d} replays={d} attempts={d} declines={any} phase={s} reentries={d}\n", .{ result.captures, result.replays, executor.lighton_graph_attempts, executor.lighton_graph_declines, @tagName(compute.bounded_decode_graph.phase), result.reentries });
                 try std.testing.expect(result.captures > 0 and result.replays > 0);
@@ -62803,8 +62779,8 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
         }
     };
     if (platform.env.getenvBool("ANTFLY_CUDA_LIGHTON_SINGLETON_GRAPH")) {
-        const eager_scalar = try Harness.runScenario(model_path, false, false, false, true);
-        const captured_scalar = try Harness.runScenario(model_path, true, false, false, true);
+        const eager_scalar = try Harness.runScenario(model_path, false, false, true);
+        const captured_scalar = try Harness.runScenario(model_path, true, false, true);
         try std.testing.expectEqual(@as(u64, 0), eager_scalar.replays);
         try std.testing.expectEqualSlices(u32, &eager_scalar.tokens[0], &captured_scalar.tokens[0]);
         try std.testing.expectEqualSlices(u8, &eager_scalar.kv_digest, &captured_scalar.kv_digest);
@@ -62814,31 +62790,16 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
     try std.testing.expectEqual(@as(u64, 0), ordinary.replays);
     const captured = try Harness.run(model_path, true);
     for (ordinary.tokens, captured.tokens) |expected, actual| try std.testing.expectEqualSlices(u32, &expected, &actual);
-    // The same mandatory mixed-host path runs even without an optional DSO.
-    // It retains the original token oracle and all actual supplier/gate probes.
-    const packed_control = try Harness.runWithDsoRequirement(model_path, false, true, false);
-    const packed_captured = try Harness.runWithDsoRequirement(model_path, true, true, false);
+    // The mandatory mixed-host path retains the original token oracle and
+    // all actual supplier/gate probes.
+    const packed_control = try Harness.runMode(model_path, false, true);
+    const packed_captured = try Harness.runMode(model_path, true, true);
     for (ordinary.tokens, packed_control.tokens, packed_captured.tokens) |expected, actual, replayed| {
         try std.testing.expectEqualSlices(u32, &expected, actual[0..Harness.original_tokens_per_page]);
         try std.testing.expectEqualSlices(u32, &expected, replayed[0..Harness.original_tokens_per_page]);
         try std.testing.expectEqualSlices(u32, &actual, &replayed);
     }
     try std.testing.expect(packed_control.packed_host_preparations > 0 and packed_captured.packed_host_preparations > 0);
-    // BEGIN OPTIONAL_DSO138_SCENARIOS
-    if (platform.env.getenv("ANTFLY_CUDA_LIGHTON_PREFILL_LIBRARY") != null and
-        platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_BATCHED_RECURRENT") and
-        platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_RAGGED_RECURRENT"))
-    {
-        const mixed = try Harness.runMode(model_path, false, true);
-        const mixed_captured = try Harness.runMode(model_path, true, true);
-        for (ordinary.tokens, mixed.tokens, mixed_captured.tokens) |expected, actual, replayed| {
-            try std.testing.expectEqualSlices(u32, &expected, actual[0..Harness.original_tokens_per_page]);
-            try std.testing.expectEqualSlices(u32, &expected, replayed[0..Harness.original_tokens_per_page]);
-            try std.testing.expectEqualSlices(u32, &actual, &replayed);
-        }
-        try std.testing.expect(mixed.optional_dso_calls > 0 and mixed_captured.optional_dso_calls > 0);
-    }
-    // END OPTIONAL_DSO138_SCENARIOS
 }
 
 test "grouped embedding request applies image security before model loading" {
@@ -63025,11 +62986,10 @@ test "standalone embedding HTTP revision parser and acknowledgements" {
         try std.testing.expectError(error.InvalidEmbeddingRevision, parseEmbedRequest(invalid.value));
     }
 }
-test "CUDA actual standalone generation original admission and optional attention preserve raw control logits bitwise" {
+test "CUDA actual standalone generation original admission preserves raw control logits bitwise" {
     if (comptime !build_options.enable_cuda) return error.SkipZigTest;
     const model_path = platform.env.getenv("ANTFLY_UNIFIED_QWEN_READER_PACKET_FIXTURE") orelse return error.SkipZigTest;
-    if (platform.env.getenv("ANTFLY_CUDA_LIGHTON_PREFILL_LIBRARY") == null or
-        !platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_BATCHED_RECURRENT") or
+    if (!platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_BATCHED_RECURRENT") or
         !platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_RAGGED_RECURRENT")) return error.SkipZigTest;
     const a = std.testing.allocator;
     const fixture_files = .{
@@ -63049,9 +63009,8 @@ test "CUDA actual standalone generation original admission and optional attentio
     }
     const Harness = struct {
         const Arch = @import("../execution/architecture_session.zig");
-        const Cuda = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
         const Cleanup = @import("../execution/cleanup_context.zig").Context;
-        const Result = struct { logits: ?[]f32, attention_calls: usize };
+        const Result = struct { logits: ?[]f32 };
         const limits = runtime.tier.memory.Limits{ .host_limit_bytes = 512 * 1024 * 1024, .backend_limit_bytes = 2 * 1024 * 1024 * 1024, .scratch_limit_bytes = 2 * 1024 * 1024 * 1024 };
         const Probe = struct {
             model_gate: ?*std.atomic.Mutex = null,
@@ -63167,8 +63126,6 @@ test "CUDA actual standalone generation original admission and optional attentio
             var cb = if (locked) |request| try request.acquireBackend(allocator, &budget) else try session_factory.getComputeBackend(session, allocator);
             defer if (locked) |request| request.closeBackend(&cb) else cb.deinitWithCleanup(.{ .boundary = raw_cleanup.epoch() });
             const current = Cleanup{ .boundary = if (locked) |request| request.cleanupOwner().epoch() else raw_cleanup.epoch(), .operation = cb.operationToken() };
-            const compute: *Cuda = @ptrCast(@alignCast(cb.ptr)); // actual canonical factory-produced CUDA backend
-            const before_calls = if (compute.lighton.recurrent.bf16_prefill) |*library| (if (library.attention) |*attention| attention.calls else return error.ActualOptionalAttentionLibraryMissing) else return error.ActualOptionalPrefillLibraryMissing;
             var manager = runtime.kv.manager.KvManager.init(allocator);
             defer manager.deinit();
             const pool_config = decoder_storage.poolPlan(.cuda, dtype, &cfg, .{});
@@ -63203,8 +63160,6 @@ test "CUDA actual standalone generation original admission and optional attentio
             try std.testing.expectEqual(@as(usize, 1), rows.len);
             try std.testing.expectEqual(@as(usize, cfg.vocab_size), rows[0].len);
             for (rows[0]) |value| try std.testing.expect(std.math.isFinite(value));
-            const calls = compute.lighton.recurrent.bf16_prefill.?.attention.?.calls - before_calls;
-            try std.testing.expect(calls > 0);
             if (managed) for (state.recurrent_state_cache.?.layers, 0..) |layer, index| if (cfg.layerUsesQwen35LinearAttention(index)) {
                 try std.testing.expect(layer.device_only and layer.cuda_device.ctx != null and layer.cuda_device.admission == null and layer.cuda_device.temporary_budget == null);
             };
@@ -63214,16 +63169,16 @@ test "CUDA actual standalone generation original admission and optional attentio
                 // Compare and destroy managed host backing while its ORIGINAL
                 // whole-task lease remains alive; no vector escapes that floor.
                 try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(reference orelse return error.MissingRawGenerationOracle), std.mem.sliceAsBytes(rows[0]));
-                return .{ .logits = null, .attention_calls = calls };
+                return .{ .logits = null };
             }
             rows_moved = true; // explicit raw/unmanaged caller-owned host result
-            return .{ .logits = rows[0], .attention_calls = calls };
+            return .{ .logits = rows[0] };
         }
     };
     const raw = try Harness.run(model_path, false, null);
     defer a.free(raw.logits.?);
     const admitted = try Harness.run(model_path, true, raw.logits.?);
-    try std.testing.expect(raw.attention_calls > 0 and admitted.attention_calls > 0 and admitted.logits == null);
+    try std.testing.expect(admitted.logits == null);
 }
 
 test "Native generation cold recurrent state uses same additive primary actual F32 math reset cancel cap and foreign B" {

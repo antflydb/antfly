@@ -68,7 +68,6 @@ class PairBenchmarkAccountingTest(unittest.TestCase):
                     "graph_capture_persistent_replays": 8,
                     "graph_capture_discards": 0,
                     "graph_capture_capacity_skips": 0,
-                    "launch_attention_gqa_decode_generated": 1,
                     "lm_head_argmax_fused_q4_0_q8_1": 1,
                     "lm_head_argmax_q4_0_q8_1_fallbacks": int(os.environ.get("FAKE_LM_FALLBACKS", "0")),
                     "q4_0_q8_1_prefill_pair_rows8_c2_hits": 11,
@@ -175,11 +174,11 @@ class PairBenchmarkAccountingTest(unittest.TestCase):
         )
         self.assertEqual("0", comparison["antfly_cuda_profile_prefill_ops"])
         self.assertEqual("0", comparison["antfly_rms_norm_bf16_mirror"])
-        self.assertEqual("0", comparison["antfly_generated_attention_decode"])
         self.assertEqual("1", comparison["antfly_q4_0_q8_1_lm_head_argmax"])
         for removed in (
             "antfly_q4_0_pair_activation_q8_1_rows8_c2",
             "antfly_q4_0_pair_activation_q8_1_rows16_c1",
+            "antfly_generated_attention_decode",
         ):
             self.assertNotIn(removed, comparison)
         self.assertFalse(

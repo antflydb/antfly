@@ -94,9 +94,6 @@ FROZEN_PROFILE = {
     "ANTFLY_INFERENCE_CUDA_TEMP_SLOT_SKIP": "0",
     "ANTFLY_CUDA_TEMP_SLOT_SKIP": "0",
     "antfly_cuda_temp_slot_skip": "0",
-    "ANTFLY_GENERATED_ATTENTION_DECODE": "0",
-    "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE": "0",
-    "antfly_generated_attention_decode": "0",
     # ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK is deliberately
     # absent: the production default is the automatic selector, expressed by
     # leaving the variable unset.  release_environment() scrubs any inherited
@@ -111,7 +108,6 @@ FROZEN_PROFILE = {
     "ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX": "1",
     "antfly_q4_0_q8_1_lm_head_argmax": "1",
     "REQUIRE_GRAPH_REPLAY": "1",
-    "REQUIRE_GENERATED_ATTENTION": "0",
     "REQUIRE_LM_HEAD_ARGMAX": "1",
     "ANTFLY_Q4_0_Q8_1_PREFILL_ROWS": "1",
     # ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE is deliberately absent: the
@@ -864,7 +860,6 @@ def matrix_command(args: argparse.Namespace) -> list[str]:
         "--max-cv",
         str(MAX_TOK_S_CV),
         "--require-graph-replay",
-        "--no-require-generated-attention",
         "--collect-only",
     ]
 
@@ -1013,7 +1008,6 @@ def e2b_pair_contract_errors(pair: dict[str, Any]) -> list[str]:
         "antfly_cache_dtype": "f32",
         "llama_cache_type_k": "f32",
         "llama_cache_type_v": "f32",
-        "antfly_generated_attention_decode": "0",
         "antfly_q4_0_q8_1_lm_head_argmax": "1",
     }
     for key, value in expected.items():
@@ -1042,11 +1036,6 @@ def e2b_pair_contract_errors(pair: dict[str, Any]) -> list[str]:
             if value is not None and value <= 0:
                 errors.append(
                     f"E2B sample {index} did not use required Q8_1 prefill route {key}"
-                )
-        for key in ("antfly_generated_attention",):
-            if int_value(row.get(key)) != 0:
-                errors.append(
-                    f"E2B sample {index} unexpectedly used disabled candidate counter {key}"
                 )
     return errors
 
@@ -1131,7 +1120,6 @@ def run_generation_case(
 def disabled_candidate_errors(timing: dict[str, Any], label: str) -> list[str]:
     cuda = timing.get("cuda") if isinstance(timing.get("cuda"), dict) else {}
     counters = (
-        "launch_attention_gqa_decode_generated",
         # Score-prework is production default-on via the automatic selector,
         # but its qualification is F16-KV-only; the frozen F32-cache release
         # profile must never select it, so any launch here signals a selector

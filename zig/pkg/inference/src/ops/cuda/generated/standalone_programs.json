@@ -615,18 +615,7 @@
       "antfly_residual_training_select_three",
       "antfly_residual_training_normalize_controller_pair",
       "antfly_residual_training_controller_value",
-      "antfly_residual_training_plain_rms",
-      "antfly_mix_residual_blocks_row8_bf16",
-      "antfly_controller_pair_down_row8_bf16",
-      "antfly_controller_gates_blend_f32",
-      "antfly_rms_norm_row8_f32_bf16",
-      "antfly_controller_blend_rms_row8_f32_bf16",
-      "antfly_mix_residual_blocks_input_vjp_row8_bf16_f32",
-      "antfly_controller_blend_rms_input_vjp_row8_f32",
-      "antfly_normalized_pair_accumulate_input_vjp_row8_f32",
-      "antfly_controller_pair_down_three_row8_bf16",
-      "antfly_controller_gates_blend_three_f32",
-      "antfly_rms_norm_three_row8_f32_bf16"
+      "antfly_residual_training_plain_rms"
     ],
     "nvcc_flags": [
       "--fmad=false",
@@ -815,25 +804,13 @@
   {
     "family": "bf16_rows_projection",
     "file": "bf16_rows_projection.ptx",
-    "entry": "antfly_bf16_rows_projection_f32_split8",
+    "entry": "antfly_bf16_rows_projection_f32_split32",
     "producer": "bf16_rows_projection.cu",
     "exports": [
-      "antfly_bf16_rows_projection_f32_split8",
-      "antfly_bf16_rows_projection_f32_split8_tiles4",
       "antfly_bf16_rows_projection_f32_split32",
-      "antfly_bf16_rows_projection_bf16_split8",
-      "antfly_bf16_rows_projection_bf16_split8_tiles4",
       "antfly_bf16_rows_projection_bf16_split32",
-      "antfly_bf16_rows_projection_f32_split8_rows16",
-      "antfly_bf16_rows_projection_f32_split8_rows24",
-      "antfly_bf16_rows_projection_f32_split8_tiles4_rows16",
-      "antfly_bf16_rows_projection_f32_split8_tiles4_rows24",
       "antfly_bf16_rows_projection_f32_split32_rows16",
       "antfly_bf16_rows_projection_f32_split32_rows24",
-      "antfly_bf16_rows_projection_bf16_split8_rows16",
-      "antfly_bf16_rows_projection_bf16_split8_rows24",
-      "antfly_bf16_rows_projection_bf16_split8_tiles4_rows16",
-      "antfly_bf16_rows_projection_bf16_split8_tiles4_rows24",
       "antfly_bf16_rows_projection_bf16_split32_rows16",
       "antfly_bf16_rows_projection_bf16_split32_rows24"
     ],
@@ -1145,7 +1122,10 @@
       "antfly_lstm_step_masked_f16w",
       "antfly_transducer_joint_input_f16w",
       "antfly_transducer_greedy_advance_f16t",
-      "antfly_transducer_joint_head_f16w"
+      "antfly_transducer_joint_head_f16w",
+      "antfly_transducer_biased_advance_f32",
+      "antfly_transducer_biased_advance_f16t",
+      "antfly_transducer_checkpoint_rows_f32"
     ],
     "nvcc_flags": [
       "--fmad=false",

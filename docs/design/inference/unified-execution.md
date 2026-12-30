@@ -136,10 +136,11 @@ The reusable CUDA operation bindings are `resident_structured.zig`; numerical
 programs, deterministic profiles and F32/BF16 gates remain unchanged.
 
 LightOnOCR and Qwen hybrid execution use operation-named retained native owners:
-`bounded_decode_graph.zig`, `recurrent_prefill.zig`,
-`paged_prefill_attention.zig` and `recurrent_device_policy.zig`. These own their
+`bounded_decode_graph.zig` and `recurrent_device_policy.zig`. These own their
 existing graph/SDK/storage lifetimes and admitted schedules. Historical device
-exports, optional-library ABI names and telemetry remain compatibility names.
+exports and telemetry remain compatibility names. (The optional FlashInfer
+prefill DSO owners `recurrent_prefill.zig` and `paged_prefill_attention.zig`
+were removed on 2026-12-29.)
 The migration does not apply Gemma4's shared-KV policy to other architectures.
 Whisper keeps encoder-decoder/cross-attention state; Qwen keeps its own dense or
 recurrent state, rotary geometry and cache contracts.

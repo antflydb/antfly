@@ -140,7 +140,6 @@ The tuned profile currently uses these conservative defaults:
 
 - Q4_0 x Q8_1 generated LM-head argmax: on.
 - Generated Q6_K x Q8_1 LM-head argmax: off.
-- Generated decode attention: off.
 - Generated paged score-prework attention: evidence-bound automatic selection
   on qualified SM89 Gemma 4 F16 routes; explicit off remains the rollback.
 - BF16 cuBLASLt first-use tuning profile: off.
@@ -323,26 +322,23 @@ of execution compatibility.
 `production_enabled` records benchmark qualification; it does not imply
 runtime-default dispatch. The five qualified Q4_0 routes require their positive
 runtime opt-ins, and the master disable gate remains authoritative. The
-1536-wide FFN, Q4_K, Q6_K argmax, and generated-attention entries remain
+1536-wide FFN, Q4_K, and Q6_K argmax entries remain
 candidates; the 2560 x 10240 FFN pair/down entries are production-qualified but
 runtime-default-off. Q4_K candidates are not runtime-wired. The Q6_K argmax
 stage-1 candidates are runtime-wired behind a disabled opt-in and must pass
-device parity and target-specific performance gates before promotion. The dense split-KV attention route remains dev-only
-because its reordered partial-softmax merge does not satisfy the long-output
-parity contract. The paged score-prework route instead parallelizes only QK
-scores and retains the production chronological softmax recurrence.
+device parity and target-specific performance gates before promotion. The
+paged score-prework route parallelizes only QK scores and retains the
+production chronological softmax recurrence.
 
-Generated attention remains opt-in through
-`ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE=1`; the standard server and
-tuned CLI profile leave that gate off. Its default split-KV threshold is 512,
-and `ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SPLIT_KV_MIN_TOKENS` can select
-another threshold for an explicit experiment. Set
-`ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SPLIT_KV_SPLITS` to `2`, `4`, or `8`
-to select a dev-only reduction schedule; it defaults to `8`. Each split count
-uses a distinct CUDA graph replay key, and none is production-enabled. Do not
-enable split-KV in a production profile or promote the dense split-KV
-generated-attention catalog entries until a long-output, multi-model parity
-corpus passes; only the exact score-prework composites carry promotion.
+The generated serial/split-KV decode-attention route
+(`ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE`, with its
+`ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SPLIT_KV_MIN_TOKENS` and
+`ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SPLIT_KV_SPLITS` knobs) was deleted
+on 2026-12-29: it gave the same tokens and no gain on GB10 Gemma 4 E2B/E4B
+decode through the plan path. The SM89 split-K online decode profile
+(`ANTFLY_INFERENCE_CUDA_GQA_DECODE_PROFILE=splitk-online-sm89`) was deleted the
+same day; the plan path never reached it. The `quant-kernel-cuda-attention-diff`
+harness, which covered only the split-KV candidates, went with them.
 
 The paged TurboQuant candidate uses a typed, fail-closed selector. With
 `ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK` unset, automatic
@@ -367,44 +363,17 @@ chronological alpha/beta sequence in bounded shared memory, one block barrier
 publishes it, and every output lane replays the original value recurrence. This
 replaces two whole-block barriers per visible key with one barrier per head
 without reordering any floating-point operation that contributes to the result.
-The module-level buffer remains the larger legacy split-workspace reservation
-so enabling a candidate cannot perturb allocation/graph topology; each exact
-launch validates and exposes only its typed 16/128-KiB active score slice.
-The split-K score/counter workspace is currently module-owned, which is valid
-only for batch one with continuous batching disabled and a serialized stream;
-a genuinely concurrent runtime must make that workspace request- or
-stream-owned instead before split-K decode can be promoted.
+The module-level score workspace is allocated once at load so enabling the
+route cannot perturb allocation/graph topology; each exact launch validates and
+exposes only its typed 16/128-KiB active score slice.
 
-Exact score-prework takes precedence over the numerically divergent
-split-summary experiment. CUDA graph replay keys aggregate a route bit for
-every observed attention policy (fallback, explicit F32 control, Gemma 4 F16
-local, and Gemma 4 F16 global). The split schedule remains in the key whenever
-any policy still uses it and is normalized away only when every policy uses
-score-prework. This makes the 511-to-512 automatic crossover, F16/F32 storage
+CUDA graph replay keys aggregate a route bit for every observed attention
+policy (fallback, explicit F32 control, Gemma 4 F16 local, and Gemma 4 F16
+global). This makes the 511-to-512 automatic crossover, F16/F32 storage
 change, local/global workspace topology, and mixed local/global models explicit
 replay boundaries. The shared tuning wrapper leaves the variable absent so the
 qualified automatic selector remains authoritative; release controls can pin
 it to `0`, and explicit candidate qualification can pin it to `1`.
-
-For raw numerical diagnosis, use the differential harness. It bypasses runtime
-routing and graph replay, launches the handwritten fast decode kernel alongside
-generated serial and split-KV kernels directly, and reports bitwise mismatches,
-maximum absolute/relative error, and maximum F32 ULP distance. The default
-corpus covers head dimensions 256 and 512 with random, near-tie softmax, and
-cancellation-heavy inputs:
-
-```sh
-cd zig/pkg/inference
-../../../.tools/zig-x86_64-linux-0.17.0/zig build \
-  quant-kernel-cuda-attention-diff -Dcuda=true -Dmetal=false \
-  -Dcuda-artifacts=sm89 -Doptimize=fast -- --kv-len 1024
-```
-
-Use `--head-dim`, `--heads`, `--kv-heads`, `--pattern`, and
-`--split-count 2|4|8|all` to isolate a dense topology and reduction schedule.
-`--query-position` and `--sliding-window` isolate individual split boundaries.
-`--max-abs`, `--max-ulp`, and `--require-bitwise` turn the report into a
-failure gate; `--json` emits `antfly.cuda_attention_diff.v2` for automation.
 
 For the production paged-KV ABI, use the score-prework differential. The build
 step compiles both generated candidates with the pinned CUDA 13.2 toolkit,
@@ -473,13 +442,6 @@ python3 scripts/gemma4/validate_gemma4_cuda_candidate.py \
 > Durable decisions from it are in Model-Neutral Kernel Catalog (the generated
 > attention / split-KV promotion policy) in this document.
 
-The raw harness isolates the source of dense split-KV drift: generated serial
-matches the handwritten fast kernel bitwise, and each split partition's local
-recurrence is also bitwise. The first mismatch occurs when stage 2 merges a
-multi-token partition summary into the preceding online-softmax state. The
-paged score-prework route avoids that merge by parallelizing only score
-calculation, then applying the canonical chronological softmax/value recurrence.
-
 Inventory `coverage.complete`, `cuda_route_complete`, and
 `metal_route_complete` describe semantic/runtime-route availability, not exact
 AOT promotion. The legacy `*_catalog_complete` fields are compatibility aliases
@@ -525,9 +487,8 @@ WARMUPS=1 REPEATS=3 PROMPT='Here is a sentence about ants:' \
 ANTFLY_TOKENS=255 LLAMA_TOKENS=256 \
 ANTFLY_CACHE_DTYPE=f32 LLAMA_CACHE_TYPE_K=f32 LLAMA_CACHE_TYPE_V=f32 \
 ANTFLY_DECODE_GRAPH_REPLAY=required REQUIRE_GRAPH_REPLAY=1 \
-ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE=0 \
 ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX=1 \
-REQUIRE_GENERATED_ATTENTION=0 REQUIRE_LM_HEAD_ARGMAX=1 \
+REQUIRE_LM_HEAD_ARGMAX=1 \
 MIN_LLAMA_THROUGHPUT_RATIO=0 MIN_COMPARABLE_THROUGHPUT_RATIO=0 \
 MIN_ANTFLY_TOK_S=0 MAX_ANTFLY_TOK_S_CV=0.02 \
   zig/pkg/inference/scripts/gemma4/gemma4_qat_llamacpp_pair_benchmark.sh
@@ -550,24 +511,19 @@ targets:
 zig/pkg/inference/scripts/gemma4/benchmark_gemma4_cuda_matrix.py \
   --lengths 64 128 256 512 --target-length 256 \
   --min-antfly-tok-s 0 --min-comparable-ratio 0 --max-cv 1 \
-  --no-require-generated-attention --collect-only
+  --collect-only
 ```
 
 The matrix still evaluates healthy persistent graph replay by default;
-`--collect-only` records a failed check without exiting nonzero. Generated
-attention is not required because the production profile keeps it off.
+`--collect-only` records a failed check without exiting nonzero.
 
 The following are aspirational gates, not current achieved values:
 
 ```sh
 zig/pkg/inference/scripts/gemma4/benchmark_gemma4_cuda_matrix.py \
   --lengths 64 128 256 512 --target-length 256 \
-  --min-antfly-tok-s 120 --min-comparable-ratio 0.95 --max-cv 0.02 \
-  --no-require-generated-attention
+  --min-antfly-tok-s 120 --min-comparable-ratio 0.95 --max-cv 0.02
 ```
-
-Use `--require-generated-attention` only for an explicit attention candidate
-run after exact-token parity has passed.
 
 ## Candidate Validation
 

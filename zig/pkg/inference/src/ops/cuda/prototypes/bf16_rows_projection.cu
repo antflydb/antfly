@@ -69,8 +69,40 @@ __device__ __forceinline__ void antfly_bf16_rows_projection(
     for (unsigned i = 0; i < tiles; ++i)
         #pragma unroll
         for (unsigned j = 0; j < groups; ++j) acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.0f;
-    if (n0 < n) {
-        const unsigned chunks = k / 32;
+    const unsigned chunks = k / 32;
+    if (n0 < n && groups == 1) {
+        // One column group: a warp loads two of its chunks before either
+        // multiplies, then multiplies them in chunk order (the same
+        // products and sums as the loop below).
+        for (unsigned base = warp; base < chunks; base += 2 * split) {
+            uint4 v[2][groups], a[2][tiles], b[2][tiles];
+            #pragma unroll
+            for (unsigned d = 0; d < 2; ++d) {
+                const unsigned chunk = base + d * split;
+                const bool ok = chunk < chunks;
+                const unsigned at = chunk * 4 + t;
+                #pragma unroll
+                for (unsigned j = 0; j < groups; ++j) v[d][j] = ok && live_x[j] ? __ldg(xg[j] + at) : zero;
+                #pragma unroll
+                for (unsigned i = 0; i < tiles; ++i) {
+                    a[d][i] = ok && row_a[i] ? __ldg(wa[i] + at) : zero;
+                    b[d][i] = ok && row_b[i] ? __ldg(wb[i] + at) : zero;
+                }
+            }
+            #pragma unroll
+            for (unsigned d = 0; d < 2; ++d) {
+                if (base + d * split >= chunks) break;
+                #pragma unroll
+                for (unsigned i = 0; i < tiles; ++i) {
+                    #pragma unroll
+                    for (unsigned j = 0; j < groups; ++j) {
+                        antfly_bf16_rows_mma(acc[i][j], a[d][i].x, b[d][i].x, a[d][i].y, b[d][i].y, v[d][j].x, v[d][j].y);
+                        antfly_bf16_rows_mma(acc[i][j], a[d][i].z, b[d][i].z, a[d][i].w, b[d][i].w, v[d][j].z, v[d][j].w);
+                    }
+                }
+            }
+        }
+    } else if (n0 < n) {
         #pragma unroll 2
         for (unsigned chunk = warp; chunk < chunks; chunk += split) {
             const unsigned at = chunk * 4 + t;
@@ -122,21 +154,9 @@ extern "C" __global__ void __launch_bounds__(split * 32) name( \
     unsigned rows, unsigned k, unsigned n, unsigned has_bias \
 ) { antfly_bf16_rows::antfly_bf16_rows_projection<f32, split, tiles, groups>(out, x, w, bias, rows, k, n, has_bias); }
 
-ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split8, true, 8, 1, 1, float)
-ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split8_rows16, true, 8, 1, 2, float)
-ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split8_rows24, true, 8, 1, 3, float)
-ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split8_tiles4, true, 8, 4, 1, float)
-ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split8_tiles4_rows16, true, 8, 4, 2, float)
-ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split8_tiles4_rows24, true, 8, 4, 3, float)
 ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split32, true, 32, 1, 1, float)
 ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split32_rows16, true, 32, 1, 2, float)
 ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_f32_split32_rows24, true, 32, 1, 3, float)
-ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split8, false, 8, 1, 1, __nv_bfloat16)
-ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split8_rows16, false, 8, 1, 2, __nv_bfloat16)
-ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split8_rows24, false, 8, 1, 3, __nv_bfloat16)
-ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split8_tiles4, false, 8, 4, 1, __nv_bfloat16)
-ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split8_tiles4_rows16, false, 8, 4, 2, __nv_bfloat16)
-ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split8_tiles4_rows24, false, 8, 4, 3, __nv_bfloat16)
 ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split32, false, 32, 1, 1, __nv_bfloat16)
 ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split32_rows16, false, 32, 1, 2, __nv_bfloat16)
 ANTFLY_BF16_ROWS_ENTRY(antfly_bf16_rows_projection_bf16_split32_rows24, false, 32, 1, 3, __nv_bfloat16)

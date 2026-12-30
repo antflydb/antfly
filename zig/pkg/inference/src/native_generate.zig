@@ -1879,10 +1879,9 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                         },
                     );
                     print(
-                        "cuda_generate_attention_launch_breakdown: gqa_decode={d} gqa_generated={d} gqa_score_prework={d} gqa_score_prework_serial={d} gqa_score_prework_serial_hd256={d} gqa_score_prework_serial_hd512={d} gqa_score_prework_tiled64={d} gqa_score_prework_tiled64_hd256={d} gqa_score_prework_tiled64_hd512={d} gqa_score_prework_tiled64_fallbacks={d} gqa_score_prework_tiled64_forbidden_routes={d} gqa_score_prework_tiled64_symbol_fallbacks={d} gqa_fast={d} gqa_wide={d} gqa_shared={d} gqa_fast_fallbacks={d} gqa_prefill_fast={d} gqa_prefill_tiled={d} gqa_prefill_mma={d} gqa_prefill_mma_m32={d} gqa_prefill_paged_f16_d256={d} gqa_prefill_tiled_f16_exact={d} gqa_prefill_tiled_f16_exact_hd256={d} gqa_prefill_tiled_f16_exact_hd512={d} gqa_prefill_tiled_f16_warp={d} gqa_prefill_tiled_f16_warp_hd256={d} gqa_prefill_tiled_f16_warp_hd512={d}",
+                        "cuda_generate_attention_launch_breakdown: gqa_decode={d} gqa_score_prework={d} gqa_score_prework_serial={d} gqa_score_prework_serial_hd256={d} gqa_score_prework_serial_hd512={d} gqa_score_prework_tiled64={d} gqa_score_prework_tiled64_hd256={d} gqa_score_prework_tiled64_hd512={d} gqa_score_prework_tiled64_fallbacks={d} gqa_score_prework_tiled64_forbidden_routes={d} gqa_score_prework_tiled64_symbol_fallbacks={d} gqa_fast={d} gqa_wide={d} gqa_shared={d} gqa_fast_fallbacks={d} gqa_prefill_fast={d} gqa_prefill_tiled={d} gqa_prefill_mma={d} gqa_prefill_mma_m32={d} gqa_prefill_paged_f16_d256={d} gqa_prefill_tiled_f16_exact={d} gqa_prefill_tiled_f16_exact_hd256={d} gqa_prefill_tiled_f16_exact_hd512={d} gqa_prefill_tiled_f16_warp={d} gqa_prefill_tiled_f16_warp_hd256={d} gqa_prefill_tiled_f16_warp_hd512={d}",
                         .{
                             generate_stats.launch_attention_gqa_decode,
-                            generate_stats.launch_attention_gqa_decode_generated,
                             generate_stats.launch_attention_gqa_decode_score_prework,
                             generate_stats.launch_attention_gqa_decode_score_prework_serial,
                             generate_stats.launch_attention_gqa_decode_score_prework_serial_hd256,
@@ -1926,18 +1925,6 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                             generate_stats.launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd512_q512,
                             generate_stats.launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd512_q3,
                             generate_stats.launch_attention_gqa_scalar,
-                        },
-                    );
-                    print(
-                        "cuda_generate_decode_splitk_online_sm89: active={d} hd256={d} hd512={d} fallbacks={d} ineligible_fallbacks={d} symbol_fallbacks={d} forbidden_routes={d}\n",
-                        .{
-                            generate_stats.launch_attention_gqa_decode_splitk_online_sm89,
-                            generate_stats.launch_attention_gqa_decode_splitk_online_sm89_hd256,
-                            generate_stats.launch_attention_gqa_decode_splitk_online_sm89_hd512,
-                            generate_stats.launch_attention_gqa_decode_splitk_online_sm89_fallbacks,
-                            generate_stats.launch_attention_gqa_decode_splitk_online_sm89_ineligible_fallbacks,
-                            generate_stats.launch_attention_gqa_decode_splitk_online_sm89_symbol_fallbacks,
-                            generate_stats.launch_attention_gqa_decode_splitk_online_sm89_forbidden_routes,
                         },
                     );
                     print(
@@ -2190,10 +2177,9 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                     },
                 );
                 print(
-                    "cuda_attention_launch_breakdown: gqa_decode={d} gqa_generated={d} gqa_score_prework={d} gqa_score_prework_serial={d} gqa_score_prework_serial_hd256={d} gqa_score_prework_serial_hd512={d} gqa_score_prework_tiled64={d} gqa_score_prework_tiled64_hd256={d} gqa_score_prework_tiled64_hd512={d} gqa_score_prework_tiled64_fallbacks={d} gqa_score_prework_tiled64_forbidden_routes={d} gqa_score_prework_tiled64_symbol_fallbacks={d} gqa_fast={d} gqa_wide={d} gqa_shared={d} gqa_fast_fallbacks={d} gqa_prefill_fast={d} gqa_prefill_tiled={d} gqa_prefill_mma={d} gqa_prefill_mma_m32={d} gqa_prefill_paged_f16_d256={d} gqa_prefill_tiled_f16_exact={d} gqa_prefill_tiled_f16_exact_hd256={d} gqa_prefill_tiled_f16_exact_hd512={d} gqa_prefill_tiled_f16_warp={d} gqa_prefill_tiled_f16_warp_hd256={d} gqa_prefill_tiled_f16_warp_hd512={d}",
+                    "cuda_attention_launch_breakdown: gqa_decode={d} gqa_score_prework={d} gqa_score_prework_serial={d} gqa_score_prework_serial_hd256={d} gqa_score_prework_serial_hd512={d} gqa_score_prework_tiled64={d} gqa_score_prework_tiled64_hd256={d} gqa_score_prework_tiled64_hd512={d} gqa_score_prework_tiled64_fallbacks={d} gqa_score_prework_tiled64_forbidden_routes={d} gqa_score_prework_tiled64_symbol_fallbacks={d} gqa_fast={d} gqa_wide={d} gqa_shared={d} gqa_fast_fallbacks={d} gqa_prefill_fast={d} gqa_prefill_tiled={d} gqa_prefill_mma={d} gqa_prefill_mma_m32={d} gqa_prefill_paged_f16_d256={d} gqa_prefill_tiled_f16_exact={d} gqa_prefill_tiled_f16_exact_hd256={d} gqa_prefill_tiled_f16_exact_hd512={d} gqa_prefill_tiled_f16_warp={d} gqa_prefill_tiled_f16_warp_hd256={d} gqa_prefill_tiled_f16_warp_hd512={d}",
                     .{
                         cuda_stats.launch_attention_gqa_decode,
-                        cuda_stats.launch_attention_gqa_decode_generated,
                         cuda_stats.launch_attention_gqa_decode_score_prework,
                         cuda_stats.launch_attention_gqa_decode_score_prework_serial,
                         cuda_stats.launch_attention_gqa_decode_score_prework_serial_hd256,
@@ -2237,18 +2223,6 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
                         cuda_stats.launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd512_q512,
                         cuda_stats.launch_attention_gqa_prefill_flash_f16_sm89_fallback_hd512_q3,
                         cuda_stats.launch_attention_gqa_scalar,
-                    },
-                );
-                print(
-                    "cuda_decode_splitk_online_sm89: active={d} hd256={d} hd512={d} fallbacks={d} ineligible_fallbacks={d} symbol_fallbacks={d} forbidden_routes={d}\n",
-                    .{
-                        cuda_stats.launch_attention_gqa_decode_splitk_online_sm89,
-                        cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_hd256,
-                        cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_hd512,
-                        cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_fallbacks,
-                        cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_ineligible_fallbacks,
-                        cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_symbol_fallbacks,
-                        cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_forbidden_routes,
                     },
                 );
                 print(
@@ -4782,7 +4756,6 @@ fn writeJsonTiming(
                 \\"launch_rope":{d},
                 \\"launch_attention":{d},
                 \\"launch_attention_gqa_decode":{d},
-                \\"launch_attention_gqa_decode_generated":{d},
                 \\"launch_attention_gqa_decode_score_prework":{d},
                 \\"launch_attention_gqa_decode_score_prework_serial":{d},
                 \\"launch_attention_gqa_decode_score_prework_serial_hd256":{d},
@@ -4816,7 +4789,6 @@ fn writeJsonTiming(
                     cuda_stats.launch_rope,
                     cuda_stats.launch_attention,
                     cuda_stats.launch_attention_gqa_decode,
-                    cuda_stats.launch_attention_gqa_decode_generated,
                     cuda_stats.launch_attention_gqa_decode_score_prework,
                     cuda_stats.launch_attention_gqa_decode_score_prework_serial,
                     cuda_stats.launch_attention_gqa_decode_score_prework_serial_hd256,
@@ -4846,24 +4818,10 @@ fn writeJsonTiming(
                 allocator,
                 &cuda_out,
                 \\"launch_attention_gqa_decode_wide":{d},
-                \\"launch_attention_gqa_decode_splitk_online_sm89":{d},
-                \\"launch_attention_gqa_decode_splitk_online_sm89_hd256":{d},
-                \\"launch_attention_gqa_decode_splitk_online_sm89_hd512":{d},
-                \\"launch_attention_gqa_decode_splitk_online_sm89_fallbacks":{d},
-                \\"launch_attention_gqa_decode_splitk_online_sm89_ineligible_fallbacks":{d},
-                \\"launch_attention_gqa_decode_splitk_online_sm89_symbol_fallbacks":{d},
-                \\"launch_attention_gqa_decode_splitk_online_sm89_forbidden_routes":{d},
                 \\
             ,
                 .{
                     cuda_stats.launch_attention_gqa_decode_wide,
-                    cuda_stats.launch_attention_gqa_decode_splitk_online_sm89,
-                    cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_hd256,
-                    cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_hd512,
-                    cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_fallbacks,
-                    cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_ineligible_fallbacks,
-                    cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_symbol_fallbacks,
-                    cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_forbidden_routes,
                 },
             );
             try appendFmt(
@@ -5618,7 +5576,6 @@ fn writeJsonTiming(
                 \\"launch_norm_head_rope":{d},
                 \\"launch_attention":{d},
                 \\"launch_attention_gqa_decode":{d},
-                \\"launch_attention_gqa_decode_generated":{d},
                 \\"launch_attention_gqa_decode_score_prework":{d},
                 \\"launch_attention_gqa_decode_score_prework_serial":{d},
                 \\"launch_attention_gqa_decode_score_prework_serial_hd256":{d},
@@ -5653,7 +5610,6 @@ fn writeJsonTiming(
                     cuda_stats.launch_norm_head_rope,
                     cuda_stats.launch_attention,
                     cuda_stats.launch_attention_gqa_decode,
-                    cuda_stats.launch_attention_gqa_decode_generated,
                     cuda_stats.launch_attention_gqa_decode_score_prework,
                     cuda_stats.launch_attention_gqa_decode_score_prework_serial,
                     cuda_stats.launch_attention_gqa_decode_score_prework_serial_hd256,
@@ -5694,24 +5650,10 @@ fn writeJsonTiming(
                 allocator,
                 &cuda_generate_out,
                 \\"launch_attention_gqa_decode_wide":{d},
-                \\"launch_attention_gqa_decode_splitk_online_sm89":{d},
-                \\"launch_attention_gqa_decode_splitk_online_sm89_hd256":{d},
-                \\"launch_attention_gqa_decode_splitk_online_sm89_hd512":{d},
-                \\"launch_attention_gqa_decode_splitk_online_sm89_fallbacks":{d},
-                \\"launch_attention_gqa_decode_splitk_online_sm89_ineligible_fallbacks":{d},
-                \\"launch_attention_gqa_decode_splitk_online_sm89_symbol_fallbacks":{d},
-                \\"launch_attention_gqa_decode_splitk_online_sm89_forbidden_routes":{d},
                 \\
             ,
                 .{
                     cuda_stats.launch_attention_gqa_decode_wide,
-                    cuda_stats.launch_attention_gqa_decode_splitk_online_sm89,
-                    cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_hd256,
-                    cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_hd512,
-                    cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_fallbacks,
-                    cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_ineligible_fallbacks,
-                    cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_symbol_fallbacks,
-                    cuda_stats.launch_attention_gqa_decode_splitk_online_sm89_forbidden_routes,
                 },
             );
             try appendFmt(

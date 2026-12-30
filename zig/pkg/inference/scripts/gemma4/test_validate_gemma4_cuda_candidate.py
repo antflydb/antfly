@@ -36,23 +36,19 @@ from validate_gemma4_cuda_candidate import (
     CUBLASLT_BF16_PREFILL_SM89_KERNEL_ID,
     DEFAULT_CAPTURE_KV_PROMPT_HEADROOM,
     GEMMA4_LONG_CONTEXT_WORKLOAD,
-    GENERATED_ATTENTION_KERNEL_ID,
-    GENERATED_ATTENTION_SPLIT_KV_MIN_TOKENS_ENV,
-    GENERATED_ATTENTION_SPLIT_KV_SPLITS_ENV,
-    GQA_DECODE_SPLITK_ONLINE_SM89_KERNEL_ID,
     GQA_PREFILL_FLASH_F16_SM89_KERNEL_ID,
     GQA_PREFILL_TILED_F16_EXACT_KERNEL_ID,
     GQA_PREFILL_TILED_F16_WARP_KERNEL_ID,
     QUALIFICATION_PROFILES,
     PLE_GATE_BF16_MIRROR_FIRST_COMPARISON_ENVIRONMENT,
     PLE_GATE_BF16_MIRROR_FIRST_SM89_E2B_KERNEL_ID,
+    Q4_0_Q8_1_LM_HEAD_ARGMAX_KERNEL_ID,
     REQUIRED_CUDA_ARTIFACTS,
     RUNTIME_CAPTURE_KV_CAPACITY_ENV,
     SCORE_PREWORK_ATTENTION_COMPARISON_ENVIRONMENT,
     SCORE_PREWORK_ATTENTION_KERNEL_ID,
     SCORE_PREWORK_TILED64_ATTENTION_COMPARISON_ENVIRONMENT,
     SCORE_PREWORK_TILED64_ATTENTION_KERNEL_ID,
-    SPLITK_ONLINE_SM89_COMPARISON_ENVIRONMENT,
     TOKEN_IDS_RE,
     CandidateKind,
     CandidateSpec,
@@ -74,7 +70,7 @@ from validate_gemma4_cuda_candidate import (
     paired_throughput,
     paired_latency,
     pair_attestation,
-    parse_args,
+    parse_args as validator_parse_args,
     parse_candidate_environment,
     parse_candidate_environment_list,
     parse_common_environment,
@@ -234,7 +230,6 @@ def strict_provenance_fixture() -> dict:
 
 def timing(
     *,
-    generated: int = 0,
     score_prework: int = 0,
     score_prework_serial: int = 0,
     score_prework_serial_hd256: int = 0,
@@ -244,13 +239,6 @@ def timing(
     score_prework_tiled64_fallbacks: int = 0,
     score_prework_tiled64_forbidden_routes: int = 0,
     score_prework_tiled64_symbol_fallbacks: int = 0,
-    splitk_online: int = 0,
-    splitk_online_hd256: int = 0,
-    splitk_online_hd512: int = 0,
-    splitk_online_fallbacks: int = 0,
-    splitk_online_ineligible_fallbacks: int = 0,
-    splitk_online_symbol_fallbacks: int = 0,
-    splitk_online_forbidden_routes: int = 0,
     decode_fast: int = 0,
     decode_fast_fallbacks: int = 0,
     lm_argmax: int = 0,
@@ -295,7 +283,6 @@ def timing(
             ),
             "graph_capture_discards": 0,
             "graph_capture_capacity_skips": 0,
-            "launch_attention_gqa_decode_generated": generated,
             "launch_attention_gqa_decode_score_prework": score_prework,
             "launch_attention_gqa_decode_score_prework_serial": score_prework_serial,
             "launch_attention_gqa_decode_score_prework_serial_hd256": score_prework_serial_hd256,
@@ -305,13 +292,6 @@ def timing(
             "launch_attention_gqa_decode_score_prework_tiled64_fallbacks": score_prework_tiled64_fallbacks,
             "launch_attention_gqa_decode_score_prework_tiled64_forbidden_routes": score_prework_tiled64_forbidden_routes,
             "launch_attention_gqa_decode_score_prework_tiled64_symbol_fallbacks": score_prework_tiled64_symbol_fallbacks,
-            "launch_attention_gqa_decode_splitk_online_sm89": splitk_online,
-            "launch_attention_gqa_decode_splitk_online_sm89_hd256": splitk_online_hd256,
-            "launch_attention_gqa_decode_splitk_online_sm89_hd512": splitk_online_hd512,
-            "launch_attention_gqa_decode_splitk_online_sm89_fallbacks": splitk_online_fallbacks,
-            "launch_attention_gqa_decode_splitk_online_sm89_ineligible_fallbacks": splitk_online_ineligible_fallbacks,
-            "launch_attention_gqa_decode_splitk_online_sm89_symbol_fallbacks": splitk_online_symbol_fallbacks,
-            "launch_attention_gqa_decode_splitk_online_sm89_forbidden_routes": splitk_online_forbidden_routes,
             "launch_attention_gqa_decode_fast": decode_fast,
             "launch_attention_gqa_decode_fast_fallbacks": decode_fast_fallbacks,
             "lm_head_argmax_fused_q4_0_q8_1": lm_argmax,
@@ -338,11 +318,35 @@ def timing(
     }
 
 
+CANDIDATE_SELECTION_FLAGS = (
+    "--candidate",
+    "--kernel-id",
+    "--catalog-id",
+    "--catalog-kernel-id",
+)
+
+
+def parse_args():
+    """The validator requires a candidate; tests about other options pick the
+    Q4_0 LM-head candidate unless they select one themselves."""
+    if any(flag in sys.argv for flag in CANDIDATE_SELECTION_FLAGS):
+        return validator_parse_args()
+    with mock.patch.object(
+        sys, "argv", [*sys.argv, "--candidate", "q4-0-q8-1-lm-head-argmax"]
+    ):
+        return validator_parse_args()
+
+
 class CandidateParityTest(unittest.TestCase):
-    def test_default_candidate_remains_generated_attention(self):
+    def test_candidate_selection_is_required(self):
+        with mock.patch.object(sys, "argv", ["validate_gemma4_cuda_candidate.py"]):
+            with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+                validator_parse_args()
+
+    def test_cli_defaults_with_q4_0_q8_1_lm_head_argmax(self):
         with mock.patch.object(sys, "argv", ["validate_gemma4_cuda_candidate.py"]):
             args = parse_args()
-            self.assertEqual(CandidateKind.GENERATED_ATTENTION, args.candidate)
+            self.assertEqual(CandidateKind.Q4_0_Q8_1_LM_HEAD_ARGMAX, args.candidate)
             self.assertEqual(1, args.repeats)
             self.assertEqual(0.0, args.min_candidate_ratio)
             self.assertEqual(1.0, args.max_cv)
@@ -1159,7 +1163,7 @@ class CandidateParityTest(unittest.TestCase):
             [
                 "validate_gemma4_cuda_candidate.py",
                 "--candidate-env",
-                "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SPLIT_KV_MIN_TOKENS=128",
+                "ANTFLY_TEST_SCHEDULE_MIN_TOKENS=128",
                 "--candidate-env",
                 "ANTFLY_TEST_SCHEDULE=split=8",
                 "--capture-kv-capacity",
@@ -1169,7 +1173,7 @@ class CandidateParityTest(unittest.TestCase):
             args = parse_args()
         self.assertEqual(
             (
-                (GENERATED_ATTENTION_SPLIT_KV_MIN_TOKENS_ENV, "128"),
+                ("ANTFLY_TEST_SCHEDULE_MIN_TOKENS", "128"),
                 ("ANTFLY_TEST_SCHEDULE", "split=8"),
             ),
             resolve_candidate_environment(args, resolve_candidate_spec(args)),
@@ -1293,112 +1297,6 @@ class CandidateParityTest(unittest.TestCase):
             {counter.name for counter in spec.forbidden_route_counters},
         )
         self.assertEqual(GEMMA4_LONG_CONTEXT_WORKLOAD, spec.qualification_workload)
-
-    def test_splitk_online_catalog_locks_e2b_profile_routes_and_fallbacks(self):
-        with mock.patch.object(
-            sys,
-            "argv",
-            [
-                "validate_gemma4_cuda_candidate.py",
-                "--kernel-id",
-                GQA_DECODE_SPLITK_ONLINE_SM89_KERNEL_ID,
-            ],
-        ):
-            args = parse_args()
-            spec = resolve_candidate_spec(args)
-        self.assertEqual(
-            CANDIDATE_CATALOG[GQA_DECODE_SPLITK_ONLINE_SM89_KERNEL_ID], spec
-        )
-        self.assertEqual(
-            "ANTFLY_INFERENCE_CUDA_GQA_DECODE_PROFILE", spec.environment_variable
-        )
-        self.assertEqual("off", spec.baseline_gate_value)
-        self.assertEqual("required-splitk-online-sm89", spec.candidate_gate_value)
-        self.assertEqual(GEMMA4_LONG_CONTEXT_WORKLOAD, spec.qualification_workload)
-        self.assertEqual(
-            SPLITK_ONLINE_SM89_COMPARISON_ENVIRONMENT,
-            resolve_common_environment(args, spec, ()),
-        )
-        self.assertEqual(
-            [
-                "launch_attention_gqa_decode_splitk_online_sm89",
-                "launch_attention_gqa_decode_splitk_online_sm89_hd256",
-                "launch_attention_gqa_decode_splitk_online_sm89_hd512",
-            ],
-            [counter.name for counter in spec.required_route_counters],
-        )
-        self.assertEqual(
-            [140, 112, 28],
-            [item.exact_count for item in spec.qualification_route_counts],
-        )
-        self.assertTrue(spec.require_persistent_replay)
-        with mock.patch.object(
-            sys,
-            "argv",
-            [
-                "validate_gemma4_cuda_candidate.py",
-                "--kernel-id",
-                GQA_DECODE_SPLITK_ONLINE_SM89_KERNEL_ID,
-                "--no-require-persistent-replay",
-            ],
-        ):
-            replay_disabled = parse_args()
-        with self.assertRaisesRegex(
-            ValueError, "requires persistent replay validation"
-        ):
-            validate_qualification_contract(replay_disabled)
-        fixed_environment = dict(spec.fixed_comparison_environment)
-        self.assertEqual(
-            "1",
-            fixed_environment[
-                "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK"
-            ],
-        )
-        self.assertEqual(
-            "required-tiled64",
-            fixed_environment[
-                "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK_CONSUMER"
-            ],
-        )
-        self.assertEqual(
-            [
-                "launch_attention_gqa_decode_score_prework_tiled64_hd256",
-                "launch_attention_gqa_decode_score_prework_tiled64_hd512",
-            ],
-            [counter.name for counter in spec.required_baseline_route_counters],
-        )
-        self.assertIn(
-            "launch_attention_gqa_decode_splitk_online_sm89_forbidden_routes",
-            {counter.name for counter in spec.forbidden_route_counters},
-        )
-
-        baseline = timing(
-            score_prework=140,
-            score_prework_tiled64_hd256=112,
-            score_prework_tiled64_hd512=28,
-            tokens=300,
-            persistent_replays=295,
-        )
-        candidate = timing(
-            splitk_online=140,
-            splitk_online_hd256=112,
-            splitk_online_hd512=28,
-            tokens=300,
-            persistent_replays=295,
-        )
-        self.assertEqual(
-            [],
-            validate_pair(
-                baseline, candidate, 300, spec, require_full_route_coverage=True
-            ),
-        )
-        candidate["cuda"][
-            "launch_attention_gqa_decode_splitk_online_sm89_symbol_fallbacks"
-        ] = 1
-        errors = validate_pair(
-            baseline, candidate, 300, spec, require_full_route_coverage=True
-        )
-        self.assertTrue(any("symbol fallbacks" in error for error in errors))
 
     def test_gqa_prefill_catalog_profiles_require_both_gemma4_head_dims(self):
         expected = {
@@ -1620,10 +1518,7 @@ class CandidateParityTest(unittest.TestCase):
             "required-flash-f16-sm89",
             fixed["ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE"],
         )
-        self.assertEqual(
-            "required-splitk-online-sm89",
-            fixed["ANTFLY_INFERENCE_CUDA_GQA_DECODE_PROFILE"],
-        )
+        self.assertNotIn("ANTFLY_INFERENCE_CUDA_GQA_DECODE_PROFILE", fixed)
         self.assertEqual(
             [
                 "ple_gate_prefill_bf16_mirror_first_hits",
@@ -1725,7 +1620,7 @@ class CandidateParityTest(unittest.TestCase):
             [
                 "validate_gemma4_cuda_candidate.py",
                 "--candidate-env",
-                "ANTFLY_GENERATED_ATTENTION_DECODE=0",
+                "ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX=0",
             ],
         ):
             args = parse_args()
@@ -1736,7 +1631,7 @@ class CandidateParityTest(unittest.TestCase):
 
     def test_common_environment_cannot_override_gate_or_capture_capacity(self):
         for name in (
-            "ANTFLY_GENERATED_ATTENTION_DECODE",
+            "ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX",
             CAPTURE_KV_CAPACITY_ENV,
             RUNTIME_CAPTURE_KV_CAPACITY_ENV,
         ):
@@ -1864,87 +1759,26 @@ class CandidateParityTest(unittest.TestCase):
             {"tokens": 4096, "source": "explicit"}, config["capture_kv_capacity"]
         )
 
-    def test_candidate_environment_metadata_records_split_threshold_provenance(self):
-        attention = candidate_spec(CandidateKind.GENERATED_ATTENTION)
+    def test_candidate_environment_metadata_records_overrides(self):
+        argmax = candidate_spec(CandidateKind.Q4_0_Q8_1_LM_HEAD_ARGMAX)
         metadata = candidate_environment_metadata(
-            attention,
-            (
-                (GENERATED_ATTENTION_SPLIT_KV_MIN_TOKENS_ENV, "128"),
-                (GENERATED_ATTENTION_SPLIT_KV_SPLITS_ENV, "4"),
-                ("ANTFLY_TEST_SCHEDULE", "split8"),
-            ),
+            argmax,
+            (("ANTFLY_TEST_SCHEDULE", "split8"),),
+            (("ANTFLY_INFERENCE_CUDA_ASYNC_I32_DOWNLOAD_STAGING", "0"),),
         )
-        self.assertEqual(
-            {attention.environment_variable: "0"}, metadata["baseline_gate"]
-        )
-        self.assertEqual(
-            {attention.environment_variable: "1"}, metadata["candidate_gate"]
-        )
-        self.assertEqual(
-            "128",
-            metadata["generated_attention_split_kv_min_tokens"]["value"],
-        )
-        self.assertEqual(
-            "candidate-env",
-            metadata["generated_attention_split_kv_min_tokens"]["source"],
-        )
-        self.assertEqual("4", metadata["generated_attention_split_kv_splits"]["value"])
-        self.assertEqual(
-            "candidate-env", metadata["generated_attention_split_kv_splits"]["source"]
-        )
+        self.assertEqual({argmax.environment_variable: "0"}, metadata["baseline_gate"])
+        self.assertEqual({argmax.environment_variable: "1"}, metadata["candidate_gate"])
         self.assertEqual(
             "split8", metadata["candidate_overrides"]["ANTFLY_TEST_SCHEDULE"]
         )
-
-        common = candidate_environment_metadata(
-            attention,
-            (),
-            (
-                (GENERATED_ATTENTION_SPLIT_KV_MIN_TOKENS_ENV, "512"),
-                (GENERATED_ATTENTION_SPLIT_KV_SPLITS_ENV, "2"),
-                ("ANTFLY_INFERENCE_CUDA_ASYNC_I32_DOWNLOAD_STAGING", "0"),
-            ),
-        )
-        self.assertEqual(
-            "512",
-            common["generated_attention_split_kv_min_tokens"]["value"],
-        )
-        self.assertEqual(
-            "common-env",
-            common["generated_attention_split_kv_min_tokens"]["source"],
-        )
-        self.assertEqual("2", common["generated_attention_split_kv_splits"]["value"])
-        self.assertEqual(
-            "common-env", common["generated_attention_split_kv_splits"]["source"]
-        )
         self.assertEqual(
             "0",
-            common["common_overrides"][
+            metadata["common_overrides"][
                 "ANTFLY_INFERENCE_CUDA_ASYNC_I32_DOWNLOAD_STAGING"
             ],
         )
-
-        with mock.patch.dict(
-            os.environ,
-            {
-                GENERATED_ATTENTION_SPLIT_KV_MIN_TOKENS_ENV: "384",
-                GENERATED_ATTENTION_SPLIT_KV_SPLITS_ENV: "8",
-            },
-            clear=False,
-        ):
-            inherited = candidate_environment_metadata(attention, ())
-        self.assertEqual(
-            "384", inherited["generated_attention_split_kv_min_tokens"]["value"]
-        )
-        self.assertEqual(
-            "inherited-environment",
-            inherited["generated_attention_split_kv_min_tokens"]["source"],
-        )
-        self.assertEqual("8", inherited["generated_attention_split_kv_splits"]["value"])
-        self.assertEqual(
-            "inherited-environment",
-            inherited["generated_attention_split_kv_splits"]["source"],
-        )
+        self.assertNotIn("generated_attention_split_kv_min_tokens", metadata)
+        self.assertNotIn("generated_attention_split_kv_splits", metadata)
 
     def test_parses_cli_token_ids(self):
         match = TOKEN_IDS_RE.search("timing\ntoken_ids: 4 -2 17\ndone\n")
@@ -1955,7 +1789,7 @@ class CandidateParityTest(unittest.TestCase):
 
     def test_accepts_equal_tokens_and_expected_routes(self):
         self.assertEqual(
-            [], validate_pair(timing(generated=0), timing(generated=7), 64)
+            [], validate_pair(timing(lm_argmax=0), timing(lm_argmax=7), 64)
         )
 
     def test_accepts_score_prework_with_dedicated_route_counter(self):
@@ -2174,19 +2008,19 @@ class CandidateParityTest(unittest.TestCase):
         )
 
     def test_rejects_token_mismatch(self):
-        candidate = timing(generated=7)
+        candidate = timing(lm_argmax=7)
         candidate["token_ids"][10] = 999
         self.assertIn(
             "token IDs differ at index 10",
-            validate_pair(timing(generated=0), candidate, 64),
+            validate_pair(timing(lm_argmax=0), candidate, 64),
         )
 
     def test_rejects_route_and_replay_failures(self):
-        candidate = timing(generated=0)
+        candidate = timing(lm_argmax=0)
         candidate["cuda"]["graph_capture_persistent_replays"] = 0
-        errors = validate_pair(timing(generated=0), candidate, 64)
+        errors = validate_pair(timing(lm_argmax=0), candidate, 64)
         self.assertTrue(any("persistent replays" in error for error in errors))
-        self.assertIn("candidate did not use generated attention", errors)
+        self.assertIn("candidate did not use Q4_0 x Q8_1 LM-head argmax", errors)
 
     def test_accepts_lm_head_candidate_with_exact_tokens_and_route(self):
         spec = candidate_spec(CandidateKind.Q4_0_Q8_1_LM_HEAD_ARGMAX)
@@ -2258,25 +2092,25 @@ class CandidateParityTest(unittest.TestCase):
 
     def test_candidate_metadata_preserves_primary_counter_and_lists_all(self):
         attention = candidate_metadata(
-            candidate_spec(CandidateKind.GENERATED_ATTENTION)
+            candidate_spec(CandidateKind.Q4_0_Q8_1_LM_HEAD_ARGMAX)
         )
-        self.assertEqual(GENERATED_ATTENTION_KERNEL_ID, attention["kernel_id"])
+        self.assertEqual(Q4_0_Q8_1_LM_HEAD_ARGMAX_KERNEL_ID, attention["kernel_id"])
         self.assertEqual(attention["kernel_id"], attention["catalog_id"])
-        self.assertEqual(
-            "launch_attention_gqa_decode_generated", attention["route_counter"]
-        )
+        self.assertEqual("lm_head_argmax_fused_q4_0_q8_1", attention["route_counter"])
         self.assertEqual([attention["route_counter"]], attention["route_counters"])
         self.assertEqual(
             attention["route_counters"], attention["required_route_counters"]
         )
-        self.assertEqual([], attention["candidate_forbidden_counters"])
-        self.assertEqual([], attention["forbidden_route_counters"])
+        self.assertEqual(
+            ["lm_head_argmax_q4_0_q8_1_fallbacks"],
+            attention["forbidden_route_counters"],
+        )
         self.assertEqual("0", attention["baseline_gate_value"])
         self.assertEqual("1", attention["candidate_gate_value"])
         self.assertEqual("decode", attention["route_phase"])
 
     def test_candidate_environment_only_changes_selected_route(self):
-        attention = CANDIDATE_SPECS[CandidateKind.GENERATED_ATTENTION]
+        attention = CANDIDATE_CATALOG[SCORE_PREWORK_ATTENTION_KERNEL_ID]
         lm_argmax = CANDIDATE_SPECS[CandidateKind.Q4_0_Q8_1_LM_HEAD_ARGMAX]
         env = {
             attention.environment_variable: "inherited-attention",
@@ -2293,7 +2127,7 @@ class CandidateParityTest(unittest.TestCase):
         self.assertEqual("candidate-only", env["ANTFLY_TEST_OVERRIDE"])
 
     def test_common_environment_applies_to_baseline_and_candidate(self):
-        attention = CANDIDATE_SPECS[CandidateKind.GENERATED_ATTENTION]
+        attention = CANDIDATE_SPECS[CandidateKind.Q4_0_Q8_1_LM_HEAD_ARGMAX]
         common = (("ANTFLY_TEST_COMMON", "shared"),)
         candidate_only = (("ANTFLY_TEST_CANDIDATE", "candidate"),)
         baseline = {}
@@ -2335,8 +2169,8 @@ class CandidateParityTest(unittest.TestCase):
     def test_run_case_applies_common_and_candidate_environment_with_explicit_capture_capacity(
         self,
     ):
-        attention = candidate_spec(CandidateKind.GENERATED_ATTENTION)
-        overrides = ((GENERATED_ATTENTION_SPLIT_KV_MIN_TOKENS_ENV, "128"),)
+        attention = candidate_spec(CandidateKind.Q4_0_Q8_1_LM_HEAD_ARGMAX)
+        overrides = (("ANTFLY_TEST_SCHEDULE_MIN_TOKENS", "128"),)
         common = (("ANTFLY_INFERENCE_CUDA_ASYNC_I32_DOWNLOAD_STAGING", "0"),)
         seen_environments = []
 
@@ -2357,7 +2191,7 @@ class CandidateParityTest(unittest.TestCase):
                 seen_environments.append(kwargs["env"])
                 timing_path = pathlib.Path(command[command.index("--json-timing") + 1])
                 timing_path.write_text(
-                    json.dumps(timing(generated=1)), encoding="utf-8"
+                    json.dumps(timing(lm_argmax=1)), encoding="utf-8"
                 )
                 return subprocess.CompletedProcess(
                     command,
@@ -2396,13 +2230,9 @@ class CandidateParityTest(unittest.TestCase):
                 )
 
         self.assertEqual("0", seen_environments[0][attention.environment_variable])
-        self.assertNotIn(
-            GENERATED_ATTENTION_SPLIT_KV_MIN_TOKENS_ENV, seen_environments[0]
-        )
+        self.assertNotIn("ANTFLY_TEST_SCHEDULE_MIN_TOKENS", seen_environments[0])
         self.assertEqual("1", seen_environments[1][attention.environment_variable])
-        self.assertEqual(
-            "128", seen_environments[1][GENERATED_ATTENTION_SPLIT_KV_MIN_TOKENS_ENV]
-        )
+        self.assertEqual("128", seen_environments[1]["ANTFLY_TEST_SCHEDULE_MIN_TOKENS"])
         self.assertEqual(
             "0",
             seen_environments[0]["ANTFLY_INFERENCE_CUDA_ASYNC_I32_DOWNLOAD_STAGING"],
@@ -2421,7 +2251,7 @@ class CandidateParityTest(unittest.TestCase):
         self.assertEqual([10, 11, 12], candidate["prompt_token_ids"])
 
     def test_relative_launch_paths_are_absolute_before_repo_root_subprocess(self):
-        attention = candidate_spec(CandidateKind.GENERATED_ATTENTION)
+        attention = candidate_spec(CandidateKind.Q4_0_Q8_1_LM_HEAD_ARGMAX)
         seen_commands = []
         with tempfile.TemporaryDirectory() as temp_dir:
             invocation_dir = pathlib.Path(temp_dir) / "invocation"
@@ -2466,7 +2296,7 @@ class CandidateParityTest(unittest.TestCase):
                 seen_commands.append(command)
                 timing_path = pathlib.Path(command[command.index("--json-timing") + 1])
                 timing_path.write_text(
-                    json.dumps(timing(generated=1)), encoding="utf-8"
+                    json.dumps(timing(lm_argmax=1)), encoding="utf-8"
                 )
                 return subprocess.CompletedProcess(command, 0, "token_ids: 0 1 2\n")
 
@@ -2669,8 +2499,8 @@ class CandidateParityTest(unittest.TestCase):
         self.assertEqual((False, True), execution_order(2))
 
     def test_locked_fixture_requires_exact_prompt_token_count_and_parity(self):
-        baseline = timing(generated=0)
-        candidate = timing(generated=7)
+        baseline = timing(lm_argmax=0)
+        candidate = timing(lm_argmax=7)
         self.assertEqual(
             [],
             validate_pair(baseline, candidate, 64, expected_prompt_tokens=3),
@@ -2773,8 +2603,8 @@ class CandidateParityTest(unittest.TestCase):
         )
 
     def test_full_route_coverage_and_attestation_are_explicit(self):
-        baseline = timing(generated=0, tokens=64)
-        candidate = timing(generated=7, tokens=64)
+        baseline = timing(lm_argmax=0, tokens=64)
+        candidate = timing(lm_argmax=7, tokens=64)
         self.assertEqual([], validate_pair(baseline, candidate, 64))
         self.assertEqual(
             [],
@@ -2786,7 +2616,7 @@ class CandidateParityTest(unittest.TestCase):
             ),
         )
         attestation = pair_attestation(baseline, candidate, 64)
-        route = attestation["required_routes"]["launch_attention_gqa_decode_generated"]
+        route = attestation["required_routes"]["lm_head_argmax_fused_q4_0_q8_1"]
         self.assertEqual(7, route["candidate"])
         self.assertTrue(route["observed_during_candidate_graph_construction"])
         self.assertTrue(route["stable_replay_coverage"])
@@ -2934,7 +2764,7 @@ class CandidateParityTest(unittest.TestCase):
         )
 
     def test_non_positive_throughput_fails_pair_validation(self):
-        candidate = timing(generated=1, tok_s=0.0)
+        candidate = timing(lm_argmax=1, tok_s=0.0)
         self.assertIn(
             "candidate reported non-positive decode throughput",
             validate_pair(timing(), candidate, 64),

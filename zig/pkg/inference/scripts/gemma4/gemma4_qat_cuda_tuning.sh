@@ -69,17 +69,6 @@ gemma4_qat_cuda_tuning_env() {
         ;;
     esac
   fi
-  # Decode split-K is shape-specific (Gemma 4 E2B GQA 8:1 on SM89), so the
-  # shared tuning profile must never enable it implicitly for E4B/12B or other
-  # attention topologies. Versioned E2B qualification profiles opt in.
-  local gqa_decode_profile="${ANTFLY_INFERENCE_CUDA_GQA_DECODE_PROFILE:-off}"
-  case "$gqa_decode_profile" in
-    off|splitk-online-sm89|required-splitk-online-sm89) ;;
-    *)
-      echo "invalid ANTFLY_INFERENCE_CUDA_GQA_DECODE_PROFILE=$gqa_decode_profile" >&2
-      return 2
-      ;;
-  esac
   # PLE mirror-first is a bounded SM89/E2B prefill candidate. Keep the shared
   # profile default off; a qualification run must opt in with the canonical
   # typed value, while decode remains on the existing fused Q4 route.
@@ -124,10 +113,6 @@ gemma4_qat_cuda_tuning_env() {
     echo "direct BF16 residency and hybrid Q4+BF16 prefill mirrors are mutually exclusive" >&2
     return 2
   fi
-  # Generated decode attention is a dev candidate: its split-KV reduction has
-  # long-output parity drift, so production stays on the handwritten route
-  # unless an explicit candidate run opts in.
-  local generated_attention="${antfly_generated_attention_decode:-${ANTFLY_GENERATED_ATTENTION_DECODE:-${ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE:-0}}}"
   # Omission means the runtime's evidence-bound automatic mode (qualified
   # Gemma 4 F16 geometry, sm_89, and long-context crossover). Explicit 0/1 is
   # reserved for control and candidate qualification runs.
@@ -154,7 +139,6 @@ gemma4_qat_cuda_tuning_env() {
     ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION_CHUNK="$turboquant_split_attention_chunk"
     ANTFLY_INFERENCE_CUDA_Q4_0_GATE_UP_ACTIVATION_PRECOMPUTE=1
     ANTFLY_INFERENCE_CUDA_Q4_0_Q8_1_PREFILL_ROWS="$q4_rows"
-    ANTFLY_INFERENCE_CUDA_GQA_DECODE_PROFILE="$gqa_decode_profile"
     ANTFLY_INFERENCE_CUDA_PLE_GATE_PREFILL_PROFILE="$ple_gate_prefill_profile"
     ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_Q8_1_TILE4_W8=1
     ANTFLY_INFERENCE_CUDA_Q4_0_LINEAR_Q8_1_TILE4_W8_MIN_IN_DIM="$tile4_w8_min"
@@ -191,7 +175,6 @@ gemma4_qat_cuda_tuning_env() {
     ANTFLY_INFERENCE_CUDA_TEMP_SLOT_PERIOD="$temp_slot_period"
     ANTFLY_INFERENCE_CUDA_TEMP_SLOT_SKIP="$temp_slot_skip"
     ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY="$capacity"
-    ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE="$generated_attention"
     ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX="$q4_0_q8_1_lm_head_argmax"
   )
 

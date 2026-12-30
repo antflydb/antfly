@@ -72,19 +72,10 @@ accepted. Parent environment variables are scrubbed to a small execution
 allowlist; fixed comparison values and the selected catalog gate are then
 applied explicitly.
 
-The SM89 Gemma 4 E2B split-K online decode candidate is selected with
-`--kernel-id cuda.attention.gqa.decode.splitk_online_sm89`. Its catalog
-contract compares `ANTFLY_INFERENCE_CUDA_GQA_DECODE_PROFILE=off` against
-`required-splitk-online-sm89` while holding the score-prework baseline at
-`required-tiled64`. The locked 2,051-token/300-output case uses F16 KV,
-prefill chunk 512, and capture capacity 2,432. Candidate evidence must report
-exactly 140 split-K launches (112 HD256 and 28 HD512), no split-K fallback or
-forbidden-route counters, and persistent graph replay without capture discards
-or capacity skips. These totals are specific to the fresh-process CLI gate:
-four host-visible graph-construction decode evaluations each traverse 35 Gemma
-layers (28 local HD256 and 7 global HD512); the subsequent 295 captured graph
-launches are reported by the independent persistent-replay counter. The
-baseline must exercise both tiled64 head-dimension routes.
+The SM89 Gemma 4 E2B split-K online decode candidate
+(`cuda.attention.gqa.decode.splitk_online_sm89`,
+`ANTFLY_INFERENCE_CUDA_GQA_DECODE_PROFILE`) was deleted on 2026-12-29: the
+plan path never reached it.
 
 The warm-server benchmark has a deliberately different evidence scope. It
 parses process-lifetime, bounded route telemetry and requires one observation

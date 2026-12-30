@@ -170,6 +170,9 @@ pub const transducer_step_entries = .{
     .joint_f16 = "antfly_transducer_joint_input_f16w",
     .advance_f16 = "antfly_transducer_greedy_advance_f16t",
     .head_f16 = "antfly_transducer_joint_head_f16w",
+    .biased = "antfly_transducer_biased_advance_f32",
+    .biased_f16 = "antfly_transducer_biased_advance_f16t",
+    .checkpoint = "antfly_transducer_checkpoint_rows_f32",
 };
 pub const transducer_step = nativeProfile("transducer_step", "transducer_step.ptx", "transducer_step.cu", 75, transducer_step_entries, &.{ "--fmad=false", "-std=c++17" }).withThreads(256);
 pub const pooled_selection_entries = .{
@@ -287,17 +290,6 @@ pub const residual_block_mix_entries = .{
     .training_normalize_controller_pair = "antfly_residual_training_normalize_controller_pair",
     .training_controller_value = "antfly_residual_training_controller_value",
     .training_plain_rms = "antfly_residual_training_plain_rms",
-    .mix_row8 = "antfly_mix_residual_blocks_row8_bf16",
-    .pair_down_row8 = "antfly_controller_pair_down_row8_bf16",
-    .gates_blend = "antfly_controller_gates_blend_f32",
-    .norm_row8_f32 = "antfly_rms_norm_row8_f32_bf16",
-    .blend_row8 = "antfly_controller_blend_rms_row8_f32_bf16",
-    .mix_input_vjp_row8 = "antfly_mix_residual_blocks_input_vjp_row8_bf16_f32",
-    .blend_input_vjp_row8 = "antfly_controller_blend_rms_input_vjp_row8_f32",
-    .pair_input_vjp_row8 = "antfly_normalized_pair_accumulate_input_vjp_row8_f32",
-    .pair_down_three_row8 = "antfly_controller_pair_down_three_row8_bf16",
-    .gates_blend_three = "antfly_controller_gates_blend_three_f32",
-    .norm_three_row8_f32 = "antfly_rms_norm_three_row8_f32_bf16",
 };
 pub const residual_block_mix = nativeProfile("residual_block_mix_bf16", "residual_block_mix_bf16.ptx", "residual_block_mix_bf16.cu", 80, residual_block_mix_entries, &.{ "--fmad=false", "-std=c++17" });
 pub const patch_transformer_entries = .{
@@ -412,22 +404,10 @@ pub const block_decoder_bf16_entries = .{
     .argmax_merge = "antfly_argmax_merge_tiles_f32",
 };
 pub const bf16_rows_projection_entries = .{
-    .f32_split8 = "antfly_bf16_rows_projection_f32_split8",
-    .f32_split8_tiles4 = "antfly_bf16_rows_projection_f32_split8_tiles4",
     .f32_split32 = "antfly_bf16_rows_projection_f32_split32",
-    .bf16_split8 = "antfly_bf16_rows_projection_bf16_split8",
-    .bf16_split8_tiles4 = "antfly_bf16_rows_projection_bf16_split8_tiles4",
     .bf16_split32 = "antfly_bf16_rows_projection_bf16_split32",
-    .f32_split8_rows16 = "antfly_bf16_rows_projection_f32_split8_rows16",
-    .f32_split8_rows24 = "antfly_bf16_rows_projection_f32_split8_rows24",
-    .f32_split8_tiles4_rows16 = "antfly_bf16_rows_projection_f32_split8_tiles4_rows16",
-    .f32_split8_tiles4_rows24 = "antfly_bf16_rows_projection_f32_split8_tiles4_rows24",
     .f32_split32_rows16 = "antfly_bf16_rows_projection_f32_split32_rows16",
     .f32_split32_rows24 = "antfly_bf16_rows_projection_f32_split32_rows24",
-    .bf16_split8_rows16 = "antfly_bf16_rows_projection_bf16_split8_rows16",
-    .bf16_split8_rows24 = "antfly_bf16_rows_projection_bf16_split8_rows24",
-    .bf16_split8_tiles4_rows16 = "antfly_bf16_rows_projection_bf16_split8_tiles4_rows16",
-    .bf16_split8_tiles4_rows24 = "antfly_bf16_rows_projection_bf16_split8_tiles4_rows24",
     .bf16_split32_rows16 = "antfly_bf16_rows_projection_bf16_split32_rows16",
     .bf16_split32_rows24 = "antfly_bf16_rows_projection_bf16_split32_rows24",
 };

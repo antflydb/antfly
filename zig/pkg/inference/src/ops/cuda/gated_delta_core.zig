@@ -242,7 +242,6 @@ pub fn gatedDeltaLinearCoreRaggedBatch(cb: *const ops.ComputeBackend, states: []
     defer if (!planned) releaseDeviceBuffer(self, &scratch);
     var packets: [2]@import("gated_delta.zig").RaggedParams = undefined;
     var packet_rows: [2]u32 = @splat(0);
-    var packet_scratch: [2]usize = @splat(0);
     var packet_count: usize = 0;
     var first: usize = 0;
     var row_offset: usize = 0;
@@ -281,49 +280,13 @@ pub fn gatedDeltaLinearCoreRaggedBatch(cb: *const ops.ComputeBackend, states: []
         row_offset += group_rows;
         first = end;
     }
-    var workspace_bytes: usize = 0;
-    if (!only_decode and !planned and verified == null) {
-        const admitted_prefill = self.managed_external_prefill_publication or self.ctx.video_cache_budget.admission != null;
-        if (admitted_prefill and !self.lighton.recurrent.bf16_prefill_configured) {
-            // Managed entry cannot dlopen a new opaque runtime beneath
-            // numerical ownership. The actual unpublished ctor resolves it.
-            self.external_prefill_declines += 1;
-        } else try self.lighton.recurrent.configureBf16Prefill(&self.ctx, platform.env.getenv("ANTFLY_CUDA_LIGHTON_PREFILL_LIBRARY"));
-        if (self.lighton.recurrent.bf16_prefill) |*prefill| {
-            if (admitted_prefill) prefill.managed = true;
-            if (!fused_decode) return error.LightOnPrefillRequiresFusedDecode;
-            for (packets[0..packet_count], 0..) |*params, index| {
-                packet_scratch[index] = prefill.workspaceBytes(params) catch |err| {
-                    if (err != error.RecurrentPrefillColdPreparationRequired) return err;
-                    self.external_prefill_declines += 1;
-                    @memset(&packet_scratch, 0);
-                    workspace_bytes = 0;
-                    break; // no DSO state update has been queued
-                };
-                workspace_bytes = @max(workspace_bytes, packet_scratch[index]);
-            }
-        }
-    }
-    // The extra working set has an independent retained lease. One
-    // stream-ordered buffer serves both packets and survives GPU consumers.
-    // Admission/ABI/shape failures above have not consumed any page state.
-    const workspace = if (workspace_bytes != 0)
-        self.lighton.recurrent.bf16_prefill.?.reserveForExecution(&self.ctx, workspace_bytes) catch |err| decline: {
-            if (err != error.RecurrentPrefillColdPreparationRequired) return err;
-            self.external_prefill_declines += 1;
-            workspace_bytes = 0;
-            @memset(&packet_scratch, 0);
-            break :decline buffer_mod.DeviceBuffer{};
-        }
-    else
-        buffer_mod.DeviceBuffer{};
     const layer_records = if (verified) |pair| try pair.bindLayer(states) else null;
     for (states) |state| state.failed = true;
     const owner = &self.bounded_decode_graph;
     const pages = if (planned and only_decode) try owner.nextRecurrentPageLayer(states.len) else null;
     const page_bytes = @sizeOf(@import("gated_delta.zig").BatchPage);
     var page_offset: usize = 0;
-    for (packets[0..packet_count], packet_rows[0..packet_count], packet_scratch[0..packet_count]) |*params, count, required| {
+    for (packets[0..packet_count], packet_rows[0..packet_count]) |*params, count| {
         if (layer_records) |records| {
             const page_index = page_offset / page_bytes;
             const stride = verified.?.page_record_bytes;
@@ -335,7 +298,7 @@ pub fn gatedDeltaLinearCoreRaggedBatch(cb: *const ops.ComputeBackend, states: []
             self.lighton.recurrent.ragged_batch_calls += 1;
             self.lighton.recurrent.ragged_query_rows += count;
             page_offset += packet_bytes;
-        } else try self.lighton.recurrent.runRaggedWithPrefill(&self.ctx, params, count, fused_decode, workspace.ptr, if (required != 0) workspace_bytes else 0);
+        } else try self.lighton.recurrent.runRaggedWithDecodeFusion(&self.ctx, params, count, fused_decode);
     }
     if (verified) |pair| {
         pair.submitted = pair.bound;

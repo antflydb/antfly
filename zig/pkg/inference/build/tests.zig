@@ -479,7 +479,7 @@ pub fn addDefault(ctx: Context, suite: Suite, checks: Checks) *std.Build.Step {
         paged_relative_root.link_libc = true;
         const paged_relative_test = b.addTest(.{
             .root_module = paged_relative_root,
-            .filters = &.{ "CUDA paged relative attention", "CUDA four-tap convolution", "CUDA reference L2 clipping", "CUDA row-of-eight residual" },
+            .filters = &.{ "CUDA paged relative attention", "CUDA four-tap convolution", "CUDA reference L2 clipping" },
             .test_runner = .{ .path = ctx.path("src/test_runner_filter.zig"), .mode = .simple },
         });
         const run_paged_relative = ctx.addRunArtifact(paged_relative_test);

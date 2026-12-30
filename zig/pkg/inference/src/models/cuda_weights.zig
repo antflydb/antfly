@@ -1026,7 +1026,7 @@ pub fn prepareWithOptions(
         cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1;
     cuda_compute.decider.stream_mapped_upload = c_file.supports_posix_file_advice and model_manifest.decider_declared and !decider_fp32;
     if (model_manifest.memorilla_profile != null and
-        (cuda_compute.kernels.gqa_decode_profile != .off or cuda_compute.kernels.gqa_prefill_profile != .automatic or cuda_compute.kernels.gqa_attention_decode_splitk_online_workspace.ptr != 0 or
+        (cuda_compute.kernels.gqa_prefill_profile != .automatic or
             cuda_compute.kernels.attention_match_repeat_scratch.ptr != 0)) return error.UnsupportedMemorillaCudaPolicy;
     if (model_manifest.memorilla_profile != null and
         (cuda_compute.ctx.info.compute_major != 12 or cuda_compute.ctx.info.compute_minor != 1))

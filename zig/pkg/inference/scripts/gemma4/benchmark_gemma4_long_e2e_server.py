@@ -140,7 +140,6 @@ GEMMA4_E2B_SM89_FLASH_COMMON_ENV = {
     "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN": "1",
     "ANTFLY_INFERENCE_CUDA_TEMP_SLOT_PERIOD": "0",
     "ANTFLY_INFERENCE_CUDA_TEMP_SLOT_SKIP": "0",
-    "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE": "0",
     "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK": "1",
     "ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_SCORE_PREWORK_CONSUMER": "required-tiled64",
     "ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX": "1",
@@ -234,36 +233,9 @@ CUDA_EXECUTION_PROFILES = {
             },
         },
     },
-    "gemma4-e2b-sm89-flash-splitk-v1": {
-        "name": "antfly.gemma4_e2b_sm89_flash_splitk_online_server.v1",
-        "environment": {
-            **GEMMA4_E2B_SM89_FLASH_COMMON_ENV,
-            "ANTFLY_INFERENCE_CUDA_GQA_DECODE_PROFILE": "required-splitk-online-sm89",
-        },
-        # Both kernels remain opt-in candidates until the locked 300-token
-        # exactness and paired warm-server promotion gate is attested.
-        "allow_enforced_experimental_prefill": False,
-        "lock_environment": True,
-        "route_contract": {
-            "prefill": {
-                "profile": "required-flash-f16-sm89",
-                "route": "prefill-flash-f16-sm89",
-                "gemma4_head_dims": [256, 512],
-                "gemma4_query_lengths": [3, 512],
-                "forbid_fallback": True,
-            },
-            "decode": {
-                "profile": "required-splitk-online-sm89",
-                "route": "decode-splitk-online-sm89",
-                "gemma4_head_dims": [256, 512],
-                "forbid_fallback": True,
-            },
-        },
-    },
 }
 CUDA_GQA_PREFILL_LOG_MARKER = "cuda_gqa_prefill_profile:"
 CUDA_GQA_SCORE_PREWORK_LOG_MARKER = "cuda_gqa_score_prework_consumer:"
-CUDA_GQA_DECODE_LOG_MARKER = "cuda_gqa_decode_profile:"
 CUDA_GQA_PREFILL_PROFILES = (
     "off",
     "fast",
@@ -477,14 +449,6 @@ def validate_cuda_profile_value(name: str, value: str) -> None:
         raise ValueError(
             f"{name} must be one of: {', '.join(CUDA_GQA_PREFILL_PROFILES)}"
         )
-    if name == "ANTFLY_INFERENCE_CUDA_GQA_DECODE_PROFILE" and value not in {
-        "off",
-        "splitk-online-sm89",
-        "required-splitk-online-sm89",
-    }:
-        raise ValueError(
-            f"{name} must be off, splitk-online-sm89, or required-splitk-online-sm89"
-        )
     if name in {
         "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN",
         "ANTFLY_INFERENCE_CUDA_PREFILL_FIRST_TOKEN",
@@ -559,38 +523,12 @@ def resolve_antfly_execution_profile(
         "ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY": str(capacity),
     }
     effective = dict(defaults)
-    locked_environment = bool(profile_spec.get("lock_environment"))
-    default_source = (
-        "reviewed_versioned_profile" if locked_environment else "model_neutral_default"
-    )
-    sources = {name: default_source for name in defaults}
+    sources = {name: "model_neutral_default" for name in defaults}
     for name, value in inherited_material_env.items():
-        if locked_environment and is_antfly_env_override(name):
-            if name not in defaults:
-                raise ValueError(
-                    f"locked CUDA execution profile forbids unreviewed environment variable {name}"
-                )
-            if value != defaults[name]:
-                raise ValueError(
-                    f"locked CUDA execution profile forbids overriding {name}: "
-                    f"expected {defaults[name]!r}, observed {value!r} from process environment"
-                )
-            continue
         effective[name] = value
         sources[name] = "process_environment"
     for raw in args.antfly_env:
         name, value = parse_antfly_env_override(raw)
-        if locked_environment:
-            if name not in defaults:
-                raise ValueError(
-                    f"locked CUDA execution profile forbids unreviewed environment variable {name}"
-                )
-            if value != defaults[name]:
-                raise ValueError(
-                    f"locked CUDA execution profile forbids overriding {name}: "
-                    f"expected {defaults[name]!r}, observed {value!r} from command line"
-                )
-            continue
         effective[name] = value
         sources[name] = "command_line"
     for name, value in effective.items():
@@ -1721,84 +1659,6 @@ def cuda_gqa_score_prework_observation(
     }
 
 
-def parse_cuda_gqa_decode_telemetry(log_path: pathlib.Path) -> dict[str, Any]:
-    """Extract bounded typed split-K decode evidence from a server log."""
-
-    events = parse_key_value_log_events(log_path, CUDA_GQA_DECODE_LOG_MARKER)
-    active_events = [event for event in events if event.get("status") == "active"]
-    fallback_events = [event for event in events if event.get("status") == "fallback"]
-    rejected_events = [event for event in events if event.get("status") == "rejected"]
-    observations = []
-    for profile, route in sorted(
-        {
-            (event.get("profile"), event.get("route"))
-            for event in active_events
-            if event.get("profile") and event.get("route")
-        }
-    ):
-        matching = [
-            event
-            for event in active_events
-            if event.get("profile") == profile and event.get("route") == route
-        ]
-        observations.append(
-            {
-                "profile": profile,
-                "route": route,
-                "active_count": len(matching),
-                "gemma4_head_dims": sorted(
-                    {
-                        int(event["head_dim"])
-                        for event in matching
-                        if event.get("head_dim", "").isdigit()
-                        and int(event["head_dim"]) in {256, 512}
-                    }
-                ),
-            }
-        )
-    return {
-        "events": events,
-        "configured_profiles": sorted(
-            {
-                event["profile"]
-                for event in events
-                if event.get("status") == "configured" and event.get("profile")
-            }
-        ),
-        "active_routes": sorted(
-            {event["route"] for event in active_events if event.get("route")}
-        ),
-        "active_count": len(active_events),
-        "route_observations": observations,
-        "fallback_count": len(fallback_events),
-        "rejected_count": len(rejected_events),
-        "fallback_reasons": sorted(
-            {
-                event["reason"]
-                for event in fallback_events + rejected_events
-                if event.get("reason")
-            }
-        ),
-    }
-
-
-def cuda_gqa_decode_route_observation(
-    telemetry: dict[str, Any],
-    contract: dict[str, Any],
-) -> dict[str, Any]:
-    for observation in telemetry.get("route_observations") or []:
-        if observation.get("profile") == contract.get("profile") and observation.get(
-            "route"
-        ) == contract.get("route"):
-            return observation
-    return {
-        "profile": contract.get("profile"),
-        "route": contract.get("route"),
-        "active_count": 0,
-        "gemma4_head_dims": [],
-    }
-
-
 def run_engine_sample(
     args: argparse.Namespace,
     fixture: PromptFixture,
@@ -1913,11 +1773,6 @@ def run_engine_sample(
         if engine == "antfly" and args.backend == "cuda"
         else None
     )
-    cuda_gqa_decode_telemetry = (
-        parse_cuda_gqa_decode_telemetry(log_path)
-        if engine == "antfly" and args.backend == "cuda"
-        else None
-    )
 
     if not warmups:
         raise RuntimeError(
@@ -1961,8 +1816,6 @@ def run_engine_sample(
         measured["cuda_gqa_prefill_telemetry"] = cuda_gqa_prefill_telemetry
     if cuda_gqa_score_prework_telemetry is not None:
         measured["cuda_gqa_score_prework_telemetry"] = cuda_gqa_score_prework_telemetry
-    if cuda_gqa_decode_telemetry is not None:
-        measured["cuda_gqa_decode_telemetry"] = cuda_gqa_decode_telemetry
     write_json(run_dir / "stream_events.json", events)
     write_json(run_dir / "sample.json", measured)
     return measured
@@ -3115,85 +2968,44 @@ def evaluate(
                     performance=True,
                 )
                 decode_contract = cuda_route_contract(args)["decode"]
-                if "profile" in decode_contract:
-                    decode_telemetry = sample.get("cuda_gqa_decode_telemetry") or {}
-                    decode_observation = cuda_gqa_decode_route_observation(
-                        decode_telemetry, decode_contract
+                decode_telemetry = sample.get("cuda_gqa_score_prework_telemetry") or {}
+                decode_observation = cuda_gqa_score_prework_observation(
+                    decode_telemetry, decode_contract
+                )
+                configured_modes = decode_telemetry.get("configured_modes") or []
+                expected_configured = str(decode_contract["configured"])
+                expected_consumer = str(decode_contract["consumer"])
+                expected_decode_head_dims = list(decode_contract["gemma4_head_dims"])
+                expected_decode_routes = dict(decode_contract["routes_by_head_dim"])
+                observed_decode_head_dims = (
+                    decode_observation.get("gemma4_head_dims") or []
+                )
+                observed_decode_routes = (
+                    decode_observation.get("routes_by_head_dim") or {}
+                )
+                decode_fallbacks = int(decode_telemetry.get("fallback_count") or 0)
+                decode_rejections = int(decode_telemetry.get("rejected_count") or 0)
+                check(
+                    f"pair_{row['pair']}_antfly_gqa_score_prework_consumer_contract",
+                    expected_configured in configured_modes
+                    and decode_observation.get("consumer") == expected_consumer
+                    and observed_decode_head_dims == expected_decode_head_dims
+                    and observed_decode_routes == expected_decode_routes
+                    and (
+                        not decode_contract.get("forbid_fallback")
+                        or decode_fallbacks == 0
                     )
-                    configured_profiles = (
-                        decode_telemetry.get("configured_profiles") or []
-                    )
-                    expected_decode_profile = str(decode_contract["profile"])
-                    expected_decode_route = str(decode_contract["route"])
-                    expected_decode_head_dims = list(
-                        decode_contract["gemma4_head_dims"]
-                    )
-                    observed_decode_head_dims = (
-                        decode_observation.get("gemma4_head_dims") or []
-                    )
-                    decode_fallbacks = int(decode_telemetry.get("fallback_count") or 0)
-                    decode_rejections = int(decode_telemetry.get("rejected_count") or 0)
-                    check(
-                        f"pair_{row['pair']}_antfly_gqa_splitk_online_decode_contract",
-                        expected_decode_profile in configured_profiles
-                        and decode_observation.get("route") == expected_decode_route
-                        and observed_decode_head_dims == expected_decode_head_dims
-                        and (
-                            not decode_contract.get("forbid_fallback")
-                            or decode_fallbacks == 0
-                        )
-                        and decode_rejections == 0,
-                        "the required split-K online profile must launch both Gemma 4 head dimensions "
-                        "without fallback or rejection; "
-                        f"configured={configured_profiles!r} expected_profile={expected_decode_profile!r} "
-                        f"route={decode_observation.get('route')!r} expected_route={expected_decode_route!r} "
-                        f"head_dims={observed_decode_head_dims!r} expected_head_dims={expected_decode_head_dims!r} "
-                        f"fallbacks={decode_fallbacks} rejections={decode_rejections}",
-                        performance=True,
-                    )
-                else:
-                    decode_telemetry = (
-                        sample.get("cuda_gqa_score_prework_telemetry") or {}
-                    )
-                    decode_observation = cuda_gqa_score_prework_observation(
-                        decode_telemetry, decode_contract
-                    )
-                    configured_modes = decode_telemetry.get("configured_modes") or []
-                    expected_configured = str(decode_contract["configured"])
-                    expected_consumer = str(decode_contract["consumer"])
-                    expected_decode_head_dims = list(
-                        decode_contract["gemma4_head_dims"]
-                    )
-                    expected_decode_routes = dict(decode_contract["routes_by_head_dim"])
-                    observed_decode_head_dims = (
-                        decode_observation.get("gemma4_head_dims") or []
-                    )
-                    observed_decode_routes = (
-                        decode_observation.get("routes_by_head_dim") or {}
-                    )
-                    decode_fallbacks = int(decode_telemetry.get("fallback_count") or 0)
-                    decode_rejections = int(decode_telemetry.get("rejected_count") or 0)
-                    check(
-                        f"pair_{row['pair']}_antfly_gqa_score_prework_consumer_contract",
-                        expected_configured in configured_modes
-                        and decode_observation.get("consumer") == expected_consumer
-                        and observed_decode_head_dims == expected_decode_head_dims
-                        and observed_decode_routes == expected_decode_routes
-                        and (
-                            not decode_contract.get("forbid_fallback")
-                            or decode_fallbacks == 0
-                        )
-                        and decode_rejections == 0,
-                        "the configured score-prework consumer must launch the exact local/global Gemma 4 "
-                        "routes for both head dimensions without fallback or rejection; "
-                        f"configured={configured_modes!r} expected_configured={expected_configured!r} "
-                        f"consumer={decode_observation.get('consumer')!r} "
-                        f"expected_consumer={expected_consumer!r} head_dims={observed_decode_head_dims!r} "
-                        f"expected_head_dims={expected_decode_head_dims!r} routes={observed_decode_routes!r} "
-                        f"expected_routes={expected_decode_routes!r} fallbacks={decode_fallbacks} "
-                        f"rejections={decode_rejections}",
-                        performance=True,
-                    )
+                    and decode_rejections == 0,
+                    "the configured score-prework consumer must launch the exact local/global Gemma 4 "
+                    "routes for both head dimensions without fallback or rejection; "
+                    f"configured={configured_modes!r} expected_configured={expected_configured!r} "
+                    f"consumer={decode_observation.get('consumer')!r} "
+                    f"expected_consumer={expected_consumer!r} head_dims={observed_decode_head_dims!r} "
+                    f"expected_head_dims={expected_decode_head_dims!r} routes={observed_decode_routes!r} "
+                    f"expected_routes={expected_decode_routes!r} fallbacks={decode_fallbacks} "
+                    f"rejections={decode_rejections}",
+                    performance=True,
+                )
             if args.profile == "headline":
                 check(
                     f"pair_{row['pair']}_{engine}_authoritative_completion_usage",

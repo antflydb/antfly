@@ -2226,12 +2226,6 @@ by ClipClap, GLiNER2, and DeBERTa reranker sessions:
   runtime-default-off behind positive per-kernel opt-ins, with per-kernel and
   master disable gates; see `QUANT_KERNEL_COMPILER.md` (Current CUDA State) for
   measured speedups, qualification evidence, and exact gate names
-- an opt-in generated GQA decode-attention candidate specialized for
-  `q_seq_len=1`, `head_dim=256`, and the nullable device-scalar ABI. Enable it
-  with `ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE=1`; module loading
-  fails closed if the generated symbol is missing. On an NVIDIA L4 it measured
-  modestly faster than the hand-written route with exact token parity; it
-  remains opt-in pending broader model, context-length, and masking coverage.
 - GLiNER-oriented DeBERTa attention/head helper kernels
 
 Required common kernels are loaded eagerly when the CUDA module is loaded. If a
@@ -2472,9 +2466,12 @@ CUDA-present tests:
 
 ## Generated Decode And Continuous Batching
 
-Gemma 4 CUDA decode can opt into the generated head-dimension-256 online
-softmax attention kernel with
-`ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE=1`.
+The generated serial/split-KV GQA decode-attention route
+(`ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE`) and the SM89 split-K
+online decode profile (`ANTFLY_INFERENCE_CUDA_GQA_DECODE_PROFILE`) were deleted
+on 2026-12-29: the generated route gave the same tokens and no gain on GB10
+Gemma 4 E2B/E4B decode through the plan path, and the split-K online route was
+never reached by the plan path.
 
 Server continuous batching is typed configuration and defaults off:
 

@@ -8285,6 +8285,8 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .argmaxOp = &primArgMaxOp,
     .transducerJointInput = &transducerJointInputOp,
     .transducerGreedyAdvance = &transducerGreedyAdvanceOp,
+    .transducerBiasedAdvance = &transducerBiasedAdvanceOp,
+    .transducerCheckpointRows = &transducerCheckpointRowsOp,
     .lstmStepMasked = &lstmStepMaskedOp,
     .transducerJointHead = &transducerJointHeadOp,
     .reshapeOp = &primReshapeOp,
@@ -42551,6 +42553,54 @@ fn transducerGreedyAdvanceOp(_: *anyopaque, request: *const ops.TransducerAdvanc
     if (half_table) |values| {
         transducer_step.greedyAdvanceBatch(f16, logits, values, state, log, input, advance_params);
     } else transducer_step.greedyAdvanceBatch(f32, logits, table, state, log, input, advance_params);
+    return true;
+}
+
+fn transducerBiasedAdvanceOp(_: *anyopaque, request: *const ops.TransducerBiasedAdvanceRequest) anyerror!bool {
+    const logits = try getDataChecked(request.logits);
+    const half_table = transducerHalf(request.table);
+    const table: []const f32 = if (half_table == null) try getDataChecked(request.table) else &.{};
+    const table_len = @max(table.len, if (half_table) |x| x.len else 0);
+    const state = try getDataChecked(request.state);
+    const log = try getDataChecked(request.log);
+    const input = try getDataChecked(request.input);
+    const phrases = try getDataChecked(request.phrases);
+    const block = try getDataChecked(request.block);
+    const capacity = request.phrase_capacity;
+    if (request.duration_count == 0 or request.duration_count > transducer_step.max_durations or request.outputs != request.vocab + request.duration_count or
+        request.batch == 0 or request.batch > transducer_step.max_batch or capacity == 0 or capacity > transducer_step.Dictionary.max_phrases or
+        logits.len < request.batch * request.window * request.outputs or state.len < request.batch * transducer_step.State.len or
+        log.len < request.batch * request.log_capacity * transducer_step.log_stride or input.len < request.batch * request.width or table_len < request.vocab * request.width or
+        phrases.len < request.batch * capacity * transducer_step.Dictionary.stride or block.len < request.batch * transducer_step.Dictionary.blockLen(capacity))
+        return error.InvalidTensorShape;
+    const params: transducer_step.BiasedAdvanceParams = .{ .advance = .{
+        .batch = @intCast(request.batch),
+        .window = @intCast(request.window),
+        .vocab = @intCast(request.vocab),
+        .outputs = @intCast(request.outputs),
+        .blank = @intCast(request.blank),
+        .max_symbols = @intCast(request.max_symbols),
+        .duration_count = @intCast(request.duration_count),
+        .width = @intCast(request.width),
+        .log_capacity = @intCast(request.log_capacity),
+        .durations = request.durations,
+    }, .phrase_capacity = @intCast(capacity) };
+    if (half_table) |values| {
+        transducer_step.biasedAdvanceBatch(f16, logits, values, state, log, input, phrases, block, params);
+    } else transducer_step.biasedAdvanceBatch(f32, logits, table, state, log, input, phrases, block, params);
+    return true;
+}
+
+fn transducerCheckpointRowsOp(_: *anyopaque, request: *const ops.TransducerCheckpointRowsRequest) anyerror!bool {
+    const hidden = try getDataChecked(request.hidden);
+    const cell = try getDataChecked(request.cell);
+    const saved = try getDataChecked(request.saved);
+    const state = try getDataChecked(request.state);
+    const w = request.width;
+    const batch = request.batch;
+    if (w == 0 or batch == 0 or batch > transducer_step.max_batch or hidden.len < batch * w or cell.len < batch * w or saved.len < batch * 2 * w or
+        state.len < batch * transducer_step.State.len) return error.InvalidTensorShape;
+    transducer_step.checkpointRows(hidden, cell, saved, state, .{ .width = @intCast(w), .batch = @intCast(batch) });
     return true;
 }
 

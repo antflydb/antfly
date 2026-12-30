@@ -1398,14 +1398,6 @@ pub const RuntimeStats = struct {
     attention_tiles_f16_launches: usize = 0,
     launch_qwen3vl_vision_attention: usize = 0,
     launch_attention_gqa_decode: usize = 0,
-    launch_attention_gqa_decode_generated: usize = 0,
-    launch_attention_gqa_decode_splitk_online_sm89: usize = 0,
-    launch_attention_gqa_decode_splitk_online_sm89_hd256: usize = 0,
-    launch_attention_gqa_decode_splitk_online_sm89_hd512: usize = 0,
-    launch_attention_gqa_decode_splitk_online_sm89_fallbacks: usize = 0,
-    launch_attention_gqa_decode_splitk_online_sm89_ineligible_fallbacks: usize = 0,
-    launch_attention_gqa_decode_splitk_online_sm89_symbol_fallbacks: usize = 0,
-    launch_attention_gqa_decode_splitk_online_sm89_forbidden_routes: usize = 0,
     launch_attention_gqa_decode_score_prework: usize = 0,
     launch_attention_gqa_decode_score_prework_serial: usize = 0,
     launch_attention_gqa_decode_score_prework_serial_hd256: usize = 0,
@@ -1737,30 +1729,6 @@ fn noteGqaFlashPrefillStats(
     if (head_dim == 256 and q_seq_len == 3) stats.launch_attention_gqa_prefill_flash_f16_sm89_hd256_q3 += 1;
     if (head_dim == 512 and q_seq_len == 512) stats.launch_attention_gqa_prefill_flash_f16_sm89_hd512_q512 += 1;
     if (head_dim == 512 and q_seq_len == 3) stats.launch_attention_gqa_prefill_flash_f16_sm89_hd512_q3 += 1;
-}
-
-fn noteGqaSplitkOnlineDecodeStats(
-    stats: *RuntimeStats,
-    launch_kind: kernels_mod.GqaAttentionLaunchKind,
-    head_dim: usize,
-) void {
-    switch (launch_kind) {
-        .decode_splitk_online_sm89 => {
-            stats.launch_attention_gqa_decode_splitk_online_sm89 += 1;
-            if (head_dim == 256) stats.launch_attention_gqa_decode_splitk_online_sm89_hd256 += 1;
-            if (head_dim == 512) stats.launch_attention_gqa_decode_splitk_online_sm89_hd512 += 1;
-        },
-        .decode_splitk_online_sm89_ineligible_fallback => {
-            stats.launch_attention_gqa_decode_splitk_online_sm89_fallbacks += 1;
-            stats.launch_attention_gqa_decode_splitk_online_sm89_ineligible_fallbacks += 1;
-            stats.launch_attention_gqa_decode_splitk_online_sm89_forbidden_routes += 1;
-        },
-        .decode_splitk_online_sm89_symbol_fallback => {
-            stats.launch_attention_gqa_decode_splitk_online_sm89_fallbacks += 1;
-            stats.launch_attention_gqa_decode_splitk_online_sm89_symbol_fallbacks += 1;
-        },
-        else => unreachable,
-    }
 }
 
 fn noteTopTransferSize(sizes: *[RuntimeStats.top_transfer_size_count]usize, counts: *[RuntimeStats.top_transfer_size_count]usize, bytes: usize) void {
@@ -2393,16 +2361,6 @@ pub const CudaCompute = struct {
     fn invalidateLightOnNormCatalog(self: *CudaCompute) void {
         if (self.lighton.norm_catalog_published) self.lighton.norm_catalog_valid.store(false, .release);
     }
-    /// Actual cold weight-load owner ONLY, before publishing this Session.
-    /// Records contain copied names/numeric identities, never borrowed map keys.
-    /// No SDK, stream, quota callback or numerical work occurs here.
-    /// Actual unpublished compute owner only: resolve immutable DSO callbacks
-    /// before Session/Reader lanes. No tensor packet or numerical work occurs.
-    pub fn configureOptionalPrefillOutsideExecution(self: *CudaCompute) !void {
-        if (self.capability_profile != .lightonocr3 or !self.lighton.ragged_recurrent_enabled or !self.lighton.recurrent_batch_enabled) return;
-        try self.lighton.recurrent.configureBf16Prefill(&self.ctx, platform.env.getenv("ANTFLY_CUDA_LIGHTON_PREFILL_LIBRARY"));
-    }
-
     /// Same immutable resident identities used by the actual BF16 producers.
     /// Prefix/original/bare lookup order matches getModelWeight; an ineligible
     /// first existing operand declines the whole optional concatenation.
@@ -2839,56 +2797,6 @@ pub const CudaCompute = struct {
         for (self.recordsForBuffer(device)) |*record| if (record.eligible and record.header == header and record.dimension == dimension) return record;
         return error.PreparedCachePlanChanged;
     }
-    fn externalAttentionRequest(self: *const CudaCompute) ?@import("prefill_workspace.zig").Request {
-        if (self.capability_profile != .lightonocr3) return null;
-        const prefill = if (self.lighton.recurrent.bf16_prefill) |*value| value else return null;
-        const attention = if (prefill.attention) |*value| value else return null;
-        const A = @import("paged_prefill_attention.zig");
-        return .{ .kind = .attention, .library_identity = @intFromPtr(attention.make_plan), .geometry_hash = 0, .device_bytes = A.device_bytes, .host_bytes = A.host_bytes + A.host_plan_bytes };
-    }
-    /// Fixed library scratch is optional independently charged backing. The
-    /// exact runtime storage predicate remains at the original numerical call;
-    /// unused potential storage is only a READY token, never SDK/cache credit.
-    pub fn appendExternalPrefillWorkload(self: *const CudaCompute, config: ?gpt_model.Config, builder: *@import("prepared_cache.zig").Builder) !void {
-        if (self.capability_profile != .lightonocr3) return;
-        const request = self.externalAttentionRequest() orelse return;
-        const cfg = config orelse return;
-        if (!((cfg.num_attention_heads == 8 and cfg.effectiveKVHeads() == 2) or (cfg.num_attention_heads == 16 and cfg.effectiveKVHeads() == 4)) or cfg.headDim() != 256) return;
-        try builder.add(.{ .external_prefill = request });
-    }
-    pub fn externalPrefillHeaderMiss(self: *const CudaCompute, request: @import("prefill_workspace.zig").Request, desired: ?@import("video_cache_budget.zig").Admission) !bool {
-        const expected = self.externalAttentionRequest() orelse return error.PreparedCachePlanChanged;
-        if (!std.meta.eql(request, expected)) return error.PreparedCachePlanChanged;
-        const snapshot = self.lighton.recurrent.bf16_prefill.?.attention.?.storageSnapshot();
-        if (snapshot.closing) return error.PreparedCachePlanChanged;
-        if (!sameCacheAdmission(self.constant_policy, desired) or !snapshot.ready or snapshot.failed) return true;
-        if (desired) |policy| {
-            if (!snapshot.has_lease) return error.MissingCacheRetirementLease;
-            if (snapshot.controller != policy.controller) return error.ForeignAdmissionDomain;
-        }
-        return false;
-    }
-    /// Called only by the original actual attention operation (or its exact
-    /// Reader precommit descriptor), with this request's already-bound Funding.
-    fn prepareExternalAttentionFromBoundFunding(self: *CudaCompute) !void {
-        const request = self.externalAttentionRequest() orelse return error.RecurrentPrefillColdPreparationRequired;
-        const fast = &self.lighton.recurrent.bf16_prefill.?.attention.?;
-        const snapshot = fast.storageSnapshot();
-        if (snapshot.ready and !snapshot.failed and !snapshot.closing) return;
-        const funding = self.ctx.prepared_cache_funding orelse return error.RecurrentPrefillColdPreparationRequired;
-        if (funding.state != .bound or funding.deny_cold_misses) return error.RecurrentPrefillColdPreparationRequired;
-        var found = false;
-        for (funding.entries) |entry| if (entry.request == .external_prefill and std.meta.eql(entry.request.external_prefill, request)) {
-            if (!entry.miss or entry.optional_declined or entry.state != .ready) return error.RecurrentPrefillColdPreparationRequired;
-            found = true;
-            break;
-        };
-        if (!found) return error.RecurrentPrefillColdPreparationRequired;
-        if (snapshot.failed) try fast.clearWithCleanup(&self.ctx, .{ .boundary = funding.boundary });
-        var token = try funding.take(.{ .external_prefill = request }, request.amounts());
-        errdefer if (token.owner != null) token.cancelBeforeSdk() catch platform.inference_process_supervisor.restartWorker();
-        try fast.reservePrepared(&self.ctx, &token, request, .{ .boundary = funding.boundary });
-    }
     pub fn lightOnNormMetadataAvailable(self: *const CudaCompute) !void {
         // The same idle/deferred envelope belongs to both OCR profiles.
         // Actual adjusted-norm operands remain strictly LightOn-only below.
@@ -2905,7 +2813,6 @@ pub const CudaCompute = struct {
             // ceiling. A new caller need not replace a smaller pressure result.
             return false;
         }
-        if (request == .external_prefill) return self.externalPrefillHeaderMiss(request.external_prefill, desired);
         if (request == .auxiliary) return self.auxiliaryCacheMissLocked(request, desired);
         if (request == .derived_weight) {
             try self.validateDerivedWeight(request.derived_weight, false);
@@ -3266,7 +3173,7 @@ pub const CudaCompute = struct {
         if (self.ctx.info.compute_major != 12 or self.ctx.info.compute_minor != 1 or heads != 8 or kv_heads != 2 or dim != 256 or
             !self.lighton.cached_recurrent_gates or !self.lighton.fused_gdn_decode_enabled or self.gemma4.native_plan != null or
             (cb.call_context != null and cb.call_context.?.recurrent_state != null) or
-            self.kernels.gqa_decode_profile != .off or self.kernels.gqa_score_prework_mode == .explicit or self.kernels.gqa_score_prework_consumer_mode != .serial or
+            self.kernels.gqa_score_prework_mode == .explicit or self.kernels.gqa_score_prework_consumer_mode != .serial or
             !self.runtime_policy.splitAttentionEnabled(true, self.ctx.info.compute_major) or
             self.kernels.decode_scalars_advance == null or self.kernels.kv_write_suffix_turboquant_f32 == null or
             self.kernels.gqa_attention_decode_turboquant_split_stage2_f32 == null) return null;
@@ -3780,159 +3687,6 @@ pub const CudaCompute = struct {
         }
         try self.retireCapturedGraph(current, reason);
     }
-    pub fn externalPrefillEnabled(cb: *const ops.ComputeBackend) bool {
-        if (!acceptsPhysicalImplementation(cb.vtable)) return false;
-        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        return self.capability_profile == .lightonocr3 and self.lighton.recurrent.bf16_prefill != null;
-    }
-    pub const ExternalPrefillDecision = enum { ready, outside, unavailable };
-    fn externalPrefillSnapshot(self: *const CudaCompute) @import("prefill_phase.zig").Snapshot {
-        const owner = &self.lighton.recurrent.bf16_prefill.?;
-        var result = @import("prefill_phase.zig").Snapshot{
-            .recurrent_revision = owner.revision,
-            .recurrent_ptr = owner.scratch.ptr,
-            .recurrent_bytes = owner.scratch.len,
-            .recurrent_quota = owner.quota,
-            .library_identity = @intFromPtr(owner.workspace),
-            .query = owner.geometry_workspace,
-        };
-        if (owner.attention) |*attention| {
-            result.attention_revision = attention.revision;
-            result.attention_device = attention.device.ptr;
-            result.attention_host = if (attention.host.ptr) |ptr| @intFromPtr(ptr) else 0;
-            result.attention_quota = attention.quota;
-        }
-        return result;
-    }
-    pub fn inspectExternalPrefillPhase(cb: *const ops.ComputeBackend, phase: *@import("prefill_phase.zig").Phase, current: CacheCleanup) !ExternalPrefillDecision {
-        if (!acceptsPhysicalImplementation(cb.vtable)) return error.UnsupportedReaderEpochBackend;
-        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        if (current.outside_execution or current.boundary == null or try current.boundary.?.isSealed()) return error.MissingCurrentCleanupEpoch;
-        if (self.capability_profile != .lightonocr3 or self.lazy_host_store != null or self.resident_training_cache or self.lighton.recurrent.bf16_prefill == null) return .unavailable;
-        if (phase.cold != null or phase.bound) return error.InvalidPreparedCacheState;
-        const owner = &self.lighton.recurrent.bf16_prefill.?;
-        if (phase.descriptor.packet_count == 0 and !phase.descriptor.attention) {
-            // Pure decode cannot invoke either optional prefill operation.
-            // No SDK capture query, heap metadata or supplier on this path.
-            owner.managed = true;
-            if (owner.attention) |*attention| attention.managed = true;
-            return .ready;
-        }
-        if (self.execution_scope != null or try self.ctx.streamCaptureActive()) return error.EmbeddingStageBusy;
-        if (phase.descriptor.attention) self.prepareExternalAttentionFromBoundFunding() catch |err| {
-            if (err != error.RecurrentPrefillColdPreparationRequired) return err;
-        };
-        phase.expected_compute = @intFromPtr(self);
-        phase.admission = self.ctx.video_cache_budget.admission;
-        phase.old = self.externalPrefillSnapshot();
-        if (phase.declined) {
-            owner.managed = true;
-            owner.managed_decline = true;
-            if (owner.attention) |*attention| attention.managed = true;
-            return .ready;
-        }
-        const hash = phase.descriptor.hash();
-        if (phase.descriptor.packet_count != 0 and !phase.queried) {
-            var same_geometry = owner.planned_geometry_hash != null and owner.planned_geometry_hash.? == hash and owner.planned_packet_count == phase.descriptor.packet_count and owner.planned_attention == phase.descriptor.attention;
-            if (same_geometry) for (phase.descriptor.packets[0..phase.descriptor.packet_count], owner.planned_geometry[0..owner.planned_packet_count]) |expected, actual| {
-                same_geometry = same_geometry and std.meta.eql(expected, actual);
-            };
-            if (same_geometry) {
-                phase.queried = true;
-                phase.recurrent_bytes = owner.planned_workspace_bytes;
-                phase.packet_bytes = owner.planned_packet_bytes;
-            } else if (owner.geometry_workspace != null) {
-                phase.mode = .query;
-                return .outside;
-            } else {
-                // Old DSO has no values-only query. Observable precommit
-                // decline; never fabricate live device addresses for it.
-                owner.managed = true;
-                owner.managed_decline = true;
-                phase.declined = true;
-                self.external_prefill_declines += 1;
-            }
-        }
-        phase.request_count = 0;
-        if (!phase.declined and phase.recurrent_bytes != 0 and (owner.failed or phase.recurrent_bytes > owner.scratch.len)) {
-            try owner.clearRecurrentWorkspaceWithCleanup(&self.ctx, current);
-            phase.requests[phase.request_count] = .{ .external_prefill = .{ .kind = .recurrent, .library_identity = @intFromPtr(owner.workspace), .geometry_hash = hash, .device_bytes = phase.recurrent_bytes } };
-            phase.request_count += 1;
-        }
-        if (phase.descriptor.attention) if (owner.attention) |*attention| {
-            if (attention.device.ptr == 0 or attention.failed) {
-                try attention.clearWithCleanup(&self.ctx, current);
-                const A = @import("paged_prefill_attention.zig");
-                phase.requests[phase.request_count] = .{ .external_prefill = .{ .kind = .attention, .library_identity = @intFromPtr(owner.workspace), .geometry_hash = hash, .device_bytes = A.device_bytes, .host_bytes = A.host_bytes + A.host_plan_bytes } };
-                phase.request_count += 1;
-            }
-        };
-        phase.old = self.externalPrefillSnapshot(); // checked old storage died BEFORE outside funding
-        if (phase.request_count != 0) {
-            phase.mode = .fund;
-            return .outside;
-        }
-        owner.managed = true;
-        owner.managed_decline = phase.declined;
-        if (!phase.declined) {
-            owner.planned_geometry_hash = hash;
-            owner.planned_packet_count = phase.descriptor.packet_count;
-            owner.planned_packet_bytes = phase.packet_bytes;
-            @memcpy(owner.planned_geometry[0..phase.descriptor.packet_count], phase.descriptor.packets[0..phase.descriptor.packet_count]);
-            owner.planned_attention = phase.descriptor.attention;
-            owner.planned_workspace_bytes = phase.recurrent_bytes;
-        }
-        if (owner.attention) |*attention| attention.managed = true;
-        phase.mode = .none;
-        return .ready;
-    }
-    pub fn bindExternalPrefillPhase(cb: *const ops.ComputeBackend, phase: *@import("prefill_phase.zig").Phase, current: CacheCleanup) !bool {
-        if (!acceptsPhysicalImplementation(cb.vtable) or @intFromPtr(cb.ptr) != phase.expected_compute) return error.UnsupportedReaderEpochBackend;
-        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        if (current.outside_execution or current.boundary == null or try current.boundary.?.isSealed()) return error.MissingCurrentCleanupEpoch;
-        if (self.execution_scope != null or try self.ctx.streamCaptureActive()) return error.EmbeddingStageBusy;
-        if (self.lighton.recurrent.bf16_prefill == null or !sameCacheAdmission(self.ctx.video_cache_budget.admission, phase.admission) or !std.meta.eql(self.externalPrefillSnapshot(), phase.old)) return error.PreparedCachePlanChanged;
-        const owner = &self.lighton.recurrent.bf16_prefill.?;
-        switch (phase.mode) {
-            .query => {
-                phase.mode = .none;
-                return false;
-            },
-            .fund => {
-                try phase.bindFunding(current);
-                errdefer phase.close(current) catch platform.inference_process_supervisor.restartWorker();
-                const funding = try phase.preparedFunding();
-                for (phase.requests[0..phase.request_count]) |request| {
-                    const role = request.external_prefill;
-                    var lease = try funding.take(request, role.amounts());
-                    errdefer if (lease.owner != null) lease.cancelBeforeSdk() catch platform.inference_process_supervisor.restartWorker();
-                    // Each persistent Module publishes quota before any SDK
-                    // allocation; unknown frees preserve it there for retry.
-                    switch (role.kind) {
-                        .recurrent => _ = try owner.reservePrepared(&self.ctx, &lease, role, current),
-                        .attention => try owner.attention.?.reservePrepared(&self.ctx, &lease, role, current),
-                    }
-                }
-                self.external_prefill_preparations += 1;
-                owner.managed = true;
-                owner.managed_decline = phase.declined;
-                if (owner.attention) |*attention| attention.managed = true;
-                if (!phase.declined) {
-                    owner.planned_geometry_hash = phase.descriptor.hash();
-                    owner.planned_packet_count = phase.descriptor.packet_count;
-                    owner.planned_packet_bytes = phase.packet_bytes;
-                    @memcpy(owner.planned_geometry[0..phase.descriptor.packet_count], phase.descriptor.packets[0..phase.descriptor.packet_count]);
-                    owner.planned_attention = phase.descriptor.attention;
-                    owner.planned_workspace_bytes = phase.recurrent_bytes;
-                }
-                try phase.close(current); // heap metadata only; no phase loan escapes into math
-                phase.mode = .none;
-                return true;
-            },
-            .none => return error.InvalidPreparedCacheState,
-        }
-    }
-
     /// Ordinary F32 projection outputs use the same tracked stream and
     /// temporary-buffer retirement as existing borrowed row-copy callers.
     /// Capture requires its separate pinned-root owner and remains unchanged.
@@ -5005,9 +4759,6 @@ pub const CudaCompute = struct {
     ocr_deferred_free_budget_bytes: ?usize = null,
     lighton: lightonocr_family.State = .{},
     gemma_decode_head: @import("gemma_decode_head.zig").Module = .{},
-    managed_external_prefill_publication: bool = false,
-    external_prefill_declines: usize = 0,
-    external_prefill_preparations: usize = 0,
     temp_scan_profile: OcrTempScanProfile = .{},
     dense_gate_schedules_observed: [2][2]u32 = @splat(@splat(0)),
     ocr_pinned_inputs_enabled: bool = false,
@@ -5736,7 +5487,6 @@ pub const CudaCompute = struct {
         }
         if (!current.outside_execution and current.boundary != null) {
             self.managed_derived_weight_publication = true;
-            self.managed_external_prefill_publication = true;
         }
         if (!std.meta.eql(self.ctx.video_cache_budget.admission, admission)) {
             try self.validateCacheCleanup(current); // before ANY policy/SDK mutation
@@ -5744,7 +5494,6 @@ pub const CudaCompute = struct {
             for (&auxiliary_quotas) |*quota| try quota.releaseAfterSdkDeath(current);
             try self.clearCapturedGraphWithCleanup(current);
             self.bounded_decode_graph.epoch_id = 0;
-            if (self.lighton.recurrent.bf16_prefill) |*prefill| try prefill.clearWorkspaceWithCleanup(&self.ctx, current);
             try self.embedding_gemma2.execution.clearWithCleanup(self.allocator, &self.ctx, current);
             try self.embedding_gemma2.resize.clearWithCleanup(&self.ctx, current);
             try self.clearEmbeddingGemma2ConstantsWithCleanup(false, current);
@@ -6328,7 +6077,7 @@ pub const CudaCompute = struct {
                 }
                 return .{ .miss = true, .amounts = .{ .backend_scratch_bytes = bytes }, .victims = .{ .video = self.ctx.video_decoder_cache != null or self.ctx.video_cache_budget.bytes != 0 } };
             },
-            .ocr_retention, .auxiliary, .derived_weight, .captured_storage, .captured_arena, .external_prefill => return error.UnsupportedPreparedCacheWorkload,
+            .ocr_retention, .auxiliary, .derived_weight, .captured_storage, .captured_arena => return error.UnsupportedPreparedCacheWorkload,
             .resize => |geometry| {
                 const cache = &self.embedding_gemma2.resize;
                 const key: @import("families/embedding_gemma2/resize.zig").Key = .{ .width = geometry.width, .height = geometry.height, .target_width = geometry.target_width, .target_height = geometry.target_height, .resident = geometry.resident };
@@ -7334,7 +7083,6 @@ pub const CudaCompute = struct {
         try self.ocr_pinned_metadata_arena.quota.validateCleanup(current);
         try self.ocr_pinned_input.quota.validateCleanup(current);
         try self.lighton.burst_readback.quota.validateCleanup(current);
-        if (self.lighton.recurrent.bf16_prefill) |*prefill| try prefill.validateCleanup(current);
     }
     pub fn deinitWithBoundary(self: *CudaCompute, boundary: ?*const @import("../../execution/retirement_sink.zig").Epoch) void {
         self.deinitWithCleanup(.{ .boundary = boundary });
@@ -7539,12 +7287,6 @@ pub const CudaCompute = struct {
             std.debug.print("LIGHTONOCR3 cuda_packed_state_calls={d} cuda_rms_norm_bf16_mirror_hits={d} activation_mirror_hits={d}\n", .{ self.lighton.packed_state_calls, self.stats.rms_norm_bf16_mirror_hits, self.stats.bf16_cublaslt_activation_mirror_hits });
         if (self.capability_profile == .lightonocr3 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
             std.debug.print("LIGHTONOCR3 cuda_fused_gdn_decode_calls={d} cuda_fused_gdn_decode_pages={d}\n", .{ self.lighton.recurrent.fused_decode_calls, self.lighton.recurrent.fused_decode_pages });
-        if (self.lighton.recurrent.bf16_prefill) |*prefill| {
-            if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) std.debug.print("CUDA external_prefill_preparations={d} external_prefill_declines={d}\n", .{ self.external_prefill_preparations, self.external_prefill_declines });
-            if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) if (prefill.attention) |fast| std.debug.print("LIGHTONOCR3 cuda_native_prefill_attention_calls={d} plans={d} metadata_slots={d} slot_reuses={d}\n", .{ fast.calls, fast.plans, @import("paged_prefill_attention.zig").metadata_slots, fast.slot_reuses });
-            if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-                std.debug.print("LIGHTONOCR3 cuda_bf16_recurrent_prefill_calls={d} workspace_peak={d}\n", .{ prefill.calls, prefill.workspace_peak });
-        }
         self.lighton.recurrent.deinitWithCleanup(&self.ctx, current) catch platform.inference_process_supervisor.restartWorker();
         if (self.vendor_convolution) |*module| {
             if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) std.debug.print("FLORENCE2 cuda_conv_cudnn_calls={d}\n", .{module.calls});
@@ -8174,9 +7916,7 @@ pub const CudaCompute = struct {
         // These qualified profiles retain exactly the default model-owned
         // kernel workspace. Operator-selected attention workspaces require a
         // separate residency profile, rather than an unexplained allowance.
-        if (self.kernels.gqa_decode_profile != .off or
-            self.kernels.gqa_attention_decode_splitk_online_workspace.ptr != 0 or
-            self.kernels.attention_match_repeat_scratch.ptr != 0)
+        if (self.kernels.attention_match_repeat_scratch.ptr != 0)
             return error.InvalidMemorillaCleanupState;
         const kernel_bytes = self.kernels.gqa_attention_generated_workspace.allocation_bytes +
             self.kernels.value_splitk_workspace.allocation_bytes;
@@ -18334,36 +18074,6 @@ fn debugCudaGraphPrepareDecodeScalars(
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (!cudaDebugGraphCaptureDeviceScalarsEnabled(self)) return false;
     if (self.debug_cuda_graph_capture_active) return error.InvalidCudaState;
-    if (self.kernels.gqaSplitkOnlineDecodeProfileSelected()) {
-        const splitk_profile_name = if (self.kernels.gqaSplitkOnlineDecodeProfileFailClosed())
-            "required-splitk-online-sm89"
-        else
-            "splitk-online-sm89";
-        const replay_capacity = cudaDebugGraphForcedKvReplayCapacityTokens(self) orelse {
-            std.log.err(
-                "cuda_gqa_decode_profile: status=rejected profile={s} reason=missing-forced-replay-capacity",
-                .{splitk_profile_name},
-            );
-            disarmSplitkOnlineDecodeReplay(self);
-            if (self.kernels.gqaSplitkOnlineDecodeProfileFailClosed()) return error.InvalidCudaState;
-            return false;
-        };
-        if (!kernels_mod.gqaSplitkOnlineDecodeReplayScalarsEligible(
-            query_position_offset,
-            kv_seq_len,
-            total_sequence_len,
-            kv_position_offset,
-            replay_capacity,
-        )) {
-            std.log.err(
-                "cuda_gqa_decode_profile: status=rejected profile={s} reason=replay-scalars-outside-qualified-capacity query_position_offset={d} kv_seq_len={d} total_sequence_len={d} kv_position_offset={d} capacity={d}",
-                .{ splitk_profile_name, query_position_offset, kv_seq_len, total_sequence_len, kv_position_offset, replay_capacity },
-            );
-            disarmSplitkOnlineDecodeReplay(self);
-            if (self.kernels.gqaSplitkOnlineDecodeProfileFailClosed()) return error.InvalidCudaState;
-            return false;
-        }
-    }
     self.debug_cuda_graph_decode_kv_seq_len = kv_seq_len;
     if (self.debug_cuda_decode_scalars.ptr == 0) {
         self.debug_cuda_decode_scalars = try buffer_mod.DeviceBuffer.alloc(&self.ctx, 5 * @sizeOf(u32));
@@ -18551,21 +18261,6 @@ fn invalidateDebugFinalHiddenGraphWithCleanup(self: *CudaCompute, current: Cache
     self.debug_cuda_graph_prepared_output_kind = .tensor;
 }
 
-fn disarmSplitkOnlineDecodeReplay(self: *CudaCompute) void {
-    // Optional candidate rejection must return to eager execution, not leave a
-    // prepared exec that callers can replay with the previous token's device
-    // scalars. Destroy all request-local graph slots and make scalar readiness
-    // false before returning from the preparation hook.
-    invalidateDebugFinalHiddenGraph(self);
-    self.debug_cuda_graph_capture_disabled = true;
-    self.debug_cuda_decode_scalars_host_valid = false;
-    self.debug_cuda_decode_scalars_device_valid = false;
-    self.debug_cuda_decode_scalars_upload_deferred = false;
-    self.debug_cuda_decode_scalars_auto_advance_blocked = false;
-    self.debug_cuda_graph_decode_kv_seq_len = 0;
-    self.debug_cuda_graph_capture_inhibit_once = true;
-}
-
 test "a plan segment's failed recording leaves decode graph capture on" {
     var self = metadataOnlyTestCompute();
     self.debug_cuda_graph_capture_disabled = false;
@@ -18578,48 +18273,6 @@ test "a plan segment's failed recording leaves decode graph capture on" {
     // A decode-graph capture that meets the same work stops capturing.
     self.plan_frame.active = false;
     try std.testing.expectError(error.CudaGraphCaptureUnsafeTempAlloc, allocRetainedDeviceBuffer(&self, 64));
-    try std.testing.expect(self.debug_cuda_graph_capture_disabled);
-}
-
-test "split-K replay rejection cannot leave a prepared graph or stale scalars" {
-    var self = metadataOnlyTestCompute();
-
-    self.runtime_policy = @import("runtime_policy.zig").Policy.resolve();
-
-    self.allocator = std.testing.allocator;
-    self.debug_cuda_graph_slots = @as([max_cuda_graph_replay_slots]CudaGraphReplaySlot, @splat(.{}));
-    self.debug_cuda_graph_slots[1].valid = true;
-    self.debug_cuda_graph_slots[1].kv_replay_capacity_valid = true;
-    self.debug_cuda_graph_slots[1].kv_replay_capacity_tokens = 2432;
-    self.debug_cuda_graph_active_slot = 1;
-    self.debug_cuda_graph_prepared_slot = 1;
-    self.debug_cuda_decode_scalars_host_valid = true;
-    self.debug_cuda_decode_scalars_device_valid = true;
-    self.debug_cuda_decode_scalars_upload_deferred = true;
-    self.debug_cuda_decode_scalars_auto_advance_blocked = false;
-    self.debug_cuda_graph_decode_kv_seq_len = 2433;
-    self.debug_cuda_graph_capture_inhibit_once = false;
-    self.debug_cuda_graph_capture_disabled = false;
-
-    disarmSplitkOnlineDecodeReplay(&self);
-
-    try std.testing.expectEqual(@as(?usize, null), self.debug_cuda_graph_active_slot);
-    try std.testing.expectEqual(@as(?usize, null), self.debug_cuda_graph_prepared_slot);
-    try std.testing.expect(!self.debug_cuda_graph_slots[1].valid);
-    try std.testing.expect(self.debug_cuda_graph_slots[1].exec == null);
-    try std.testing.expect(!self.debug_cuda_decode_scalars_host_valid);
-    try std.testing.expect(!self.debug_cuda_decode_scalars_device_valid);
-    try std.testing.expect(!self.debug_cuda_decode_scalars_upload_deferred);
-    try std.testing.expect(!self.debug_cuda_decode_scalars_auto_advance_blocked);
-    try std.testing.expectEqual(@as(usize, 0), self.debug_cuda_graph_decode_kv_seq_len);
-    try std.testing.expect(self.debug_cuda_graph_capture_inhibit_once);
-    try std.testing.expect(self.debug_cuda_graph_capture_disabled);
-
-    // The immediate capture attempt is consumed as an eager-only operation;
-    // the request-scoped disabled latch prevents any later stale recapture.
-    self.debug_cuda_graph_capture_active = false;
-    try std.testing.expect(!(try debugCudaGraphCaptureBegin(&self, "splitk-rejected")));
-    try std.testing.expect(!self.debug_cuda_graph_capture_inhibit_once);
     try std.testing.expect(self.debug_cuda_graph_capture_disabled);
 }
 
@@ -19008,7 +18661,6 @@ fn generatedGqaAttentionTopologyForConsumerMode(
 ) [3]u8 {
     var score_route_mask: u8 = 0;
     var score_consumer_mask: u8 = 0;
-    var every_policy_uses_score_prework = templates.len != 0;
     for (templates) |template| {
         var request = template;
         request.q_seq_len = 1;
@@ -19016,14 +18668,8 @@ fn generatedGqaAttentionTopologyForConsumerMode(
         request.mask_len = 0;
         request.physical_token_capacity = @max(request.physical_token_capacity, kv_seq_len);
         if (request.block_count != 0) {
-            if (request.page_size_tokens == 0) {
-                every_policy_uses_score_prework = false;
-                continue;
-            }
-            const rounded = std.math.add(usize, kv_seq_len, request.page_size_tokens - 1) catch {
-                every_policy_uses_score_prework = false;
-                continue;
-            };
+            if (request.page_size_tokens == 0) continue;
+            const rounded = std.math.add(usize, kv_seq_len, request.page_size_tokens - 1) catch continue;
             request.block_count = rounded / request.page_size_tokens;
         }
         const route = kernels_mod.generatedGqaScorePreworkSelectionWithConsumerFor(
@@ -19032,24 +18678,16 @@ fn generatedGqaAttentionTopologyForConsumerMode(
             consumer_mode,
             compute_major,
             compute_minor,
-        ) orelse {
-            every_policy_uses_score_prework = false;
-            continue;
-        };
+        ) orelse continue;
         const shift: u3 = @intCast(@backingInt(route.route));
         score_route_mask |= @as(u8, 1) << shift;
         const consumer_shift: u3 = @intCast(@backingInt(route.consumer));
         score_consumer_mask |= @as(u8, 1) << consumer_shift;
     }
 
-    // Score-prework takes precedence over the split-summary launch only when
-    // every observed attention policy selects it. Mixed models retain both
-    // pieces of topology in the key.
-    const split_schedule_tag = if (every_policy_uses_score_prework)
-        0
-    else
-        kernels_mod.generatedGqaDecodeScheduleTag(kv_seq_len);
-    return .{ split_schedule_tag, score_route_mask, score_consumer_mask };
+    // Slot 0 held the generated split-KV decode schedule, deleted 2026-12-29;
+    // it stays zero so the replay key layout is unchanged.
+    return .{ 0, score_route_mask, score_consumer_mask };
 }
 
 fn generatedGqaAttentionTopology(self: *const CudaCompute, kv_seq_len: usize) [3]u8 {
@@ -19063,13 +18701,9 @@ fn generatedGqaAttentionTopology(self: *const CudaCompute, kv_seq_len: usize) [3
     );
 }
 
-test "CUDA graph replay key separates generated attention schedules" {
+test "CUDA graph replay key separates score-prework attention topologies" {
     const label = "gpt.final_hidden_decode";
     const base = cudaGraphReplayKey(label);
-    const serial = cudaGraphReplayKeyWithAttentionTopology(label, .{ @backingInt(kernels_mod.GeneratedGqaDecodeSchedule.serial), 0, 0 });
-    const split2 = cudaGraphReplayKeyWithAttentionTopology(label, .{ @backingInt(kernels_mod.GeneratedGqaDecodeSchedule.split2), 0, 0 });
-    const split4 = cudaGraphReplayKeyWithAttentionTopology(label, .{ @backingInt(kernels_mod.GeneratedGqaDecodeSchedule.split4), 0, 0 });
-    const split8 = cudaGraphReplayKeyWithAttentionTopology(label, .{ @backingInt(kernels_mod.GeneratedGqaDecodeSchedule.split8), 0, 0 });
     const local_route_mask = @as(u8, 1) << @backingInt(kernels_mod.GeneratedGqaScorePreworkRoute.gemma4_f16_local);
     const global_route_mask = @as(u8, 1) << @backingInt(kernels_mod.GeneratedGqaScorePreworkRoute.gemma4_f16_global);
     const serial_consumer_mask = @as(u8, 1) << @backingInt(kernels_mod.GeneratedGqaScorePreworkConsumer.serial);
@@ -19079,20 +18713,10 @@ test "CUDA graph replay key separates generated attention schedules" {
     const score_global = cudaGraphReplayKeyWithAttentionTopology(label, .{ 0, global_route_mask, serial_consumer_mask });
 
     try std.testing.expectEqual(base, cudaGraphReplayKeyWithAttentionTopology(label, .{ 0, 0, 0 }));
-    try std.testing.expect(base != serial);
-    try std.testing.expect(base != split2);
-    try std.testing.expect(base != split4);
-    try std.testing.expect(base != split8);
-    try std.testing.expect(serial != split2);
-    try std.testing.expect(serial != split4);
-    try std.testing.expect(serial != split8);
-    try std.testing.expect(split2 != split4);
-    try std.testing.expect(split2 != split8);
-    try std.testing.expect(split4 != split8);
+    try std.testing.expect(base != score_local);
+    try std.testing.expect(base != score_global);
     try std.testing.expect(score_local != score_global);
     try std.testing.expect(score_local != score_local_tiled64);
-    try std.testing.expect(score_local != split8);
-    try std.testing.expect(score_global != split8);
 }
 
 test "CUDA graph topology retains score route and consumer masks" {
@@ -32151,32 +31775,6 @@ fn gatedResidualOp(ctx: *anyopaque, request: *const ops.GatedResidualRequest) an
     const pair = try scratch.borrowRange(plane, plane);
     const gate_values = try scratch.borrowRange(2 * plane, 2 * plane);
     const rank_rows = try scratch.borrowRange(4 * plane, rank_bytes);
-    if (self.residual_mix.row8 and residual_mix.Module.controllerAdmits(request.width, request.rank)) row8: {
-        var output = try bf16Output(self, rows, width, false);
-        defer output.deinit();
-        self.residual_mix.controller(&self.ctx, .{
-            .shape = shape,
-            .rank = request.rank,
-            .first = tensorFromCt(request.bank_first).buffer,
-            .second = tensorFromCt(request.bank_second).buffer,
-            .query = tensorFromCt(request.query).buffer,
-            .destination = tensorFromCt(request.destination).buffer,
-            .down = tensorFromCt(request.down).buffer,
-            .gates = tensorFromCt(request.gates).buffer,
-            .gamma = tensorFromCt(request.gamma).buffer,
-            .epsilon = request.epsilon,
-            .rank_rows = try rank_rows.borrowRange(0, rows * rank * 2),
-            .message = try message.borrowRange(0, rows * width * 4),
-            .blended = try pair.borrowRange(0, rows * width * 4),
-            .output = output.buffer,
-        }) catch |err| switch (err) {
-            error.InvalidShape => break :row8,
-            else => return err,
-        };
-        const result = output.intoTensor();
-        tensorFromCt(result).dtype = .bf16;
-        return result;
-    }
     var output = try bf16Output(self, rows, width, false);
     defer output.deinit();
     const destination = tensorFromCt(request.destination).buffer;
@@ -32215,41 +31813,6 @@ fn gatedResidualThreeOp(ctx: *anyopaque, request: *const ops.GatedResidualThreeR
     const group: mix.RowGroup = .{ .width = request.width, .broadcast_destination = true };
     var messages = try allocDeviceBuffer(self, 3 * width * 4);
     defer releaseDeviceBuffer(self, &messages);
-    if (self.residual_mix.row8 and mix.Module.controllerAdmits(request.width, request.rank)) row8: {
-        var rank_rows = try allocDeviceBuffer(self, 3 * rank * 2);
-        defer releaseDeviceBuffer(self, &rank_rows);
-        var blended = try allocDeviceBuffer(self, 3 * width * 4);
-        defer releaseDeviceBuffer(self, &blended);
-        var output = try bf16Output(self, 3, width, false);
-        defer output.deinit();
-        const b = struct {
-            fn of(t: CT) buffer_mod.DeviceBuffer {
-                return tensorFromCt(t).buffer;
-            }
-        }.of;
-        self.residual_mix.controllerThree(&self.ctx, .{
-            .width = request.width,
-            .rank = request.rank,
-            .first = b(request.bank_first),
-            .second = b(request.bank_second),
-            .destination = b(request.destination),
-            .queries = .{ b(request.query0), b(request.query1), b(request.query2) },
-            .downs = .{ b(request.down0), b(request.down1), b(request.down2) },
-            .gates = .{ b(request.gates0), b(request.gates1), b(request.gates2) },
-            .gammas = .{ b(request.gamma0), b(request.gamma1), b(request.gamma2) },
-            .epsilon = request.epsilon,
-            .rank_rows = rank_rows,
-            .messages = messages,
-            .blended = blended,
-            .output = output.buffer,
-        }) catch |err| switch (err) {
-            error.InvalidShape => break :row8,
-            else => return err,
-        };
-        const result = output.intoTensor();
-        tensorFromCt(result).dtype = .bf16;
-        return result;
-    }
     var pairs = try allocDeviceBuffer(self, 3 * 2 * width * 2);
     defer releaseDeviceBuffer(self, &pairs);
     var rank_rows = try allocDeviceBuffer(self, 3 * rank * 2);
@@ -34257,30 +33820,15 @@ fn gqaDenseAttentionHostFallback(
     return uploadOwnedHost(self, output, q_tensor.shape);
 }
 
-fn noteGqaAttentionLaunch(self: *CudaCompute, comptime compressed_paged: bool, launch_kind: kernels_mod.GqaAttentionLaunchKind, head_dim: usize, query_sequence_len: usize) void {
+fn noteGqaAttentionLaunch(self: *CudaCompute, launch_kind: kernels_mod.GqaAttentionLaunchKind, head_dim: usize, query_sequence_len: usize) void {
     switch (launch_kind) {
         .decode => {
             self.stats.launch_attention += 1;
             self.stats.launch_attention_gqa_decode += 1;
         },
-        .decode_generated => {
-            self.stats.launch_attention += 1;
-            self.stats.launch_attention_gqa_decode += 1;
-            self.stats.launch_attention_gqa_decode_generated += 1;
-        },
-        .decode_splitk_online_sm89,
-        .decode_splitk_online_sm89_ineligible_fallback,
-        .decode_splitk_online_sm89_symbol_fallback,
-        => {
-            self.stats.launch_attention += 1;
-            self.stats.launch_attention_gqa_decode += 1;
-            if (compressed_paged and launch_kind != .decode_splitk_online_sm89) unreachable;
-            noteGqaSplitkOnlineDecodeStats(&self.stats, launch_kind, head_dim);
-        },
         .decode_generated_score_prework => {
             self.stats.launch_attention += 1;
             self.stats.launch_attention_gqa_decode += 1;
-            self.stats.launch_attention_gqa_decode_generated += 1;
             self.stats.launch_attention_gqa_decode_score_prework += 1;
             self.stats.launch_attention_gqa_decode_score_prework_serial += 1;
             if (head_dim == 256) self.stats.launch_attention_gqa_decode_score_prework_serial_hd256 += 1;
@@ -34289,7 +33837,6 @@ fn noteGqaAttentionLaunch(self: *CudaCompute, comptime compressed_paged: bool, l
         .decode_generated_score_prework_tiled64 => {
             self.stats.launch_attention += 1;
             self.stats.launch_attention_gqa_decode += 1;
-            self.stats.launch_attention_gqa_decode_generated += 1;
             self.stats.launch_attention_gqa_decode_score_prework += 1;
             self.stats.launch_attention_gqa_decode_score_prework_tiled64 += 1;
             if (head_dim == 256) self.stats.launch_attention_gqa_decode_score_prework_tiled64_hd256 += 1;
@@ -34298,7 +33845,6 @@ fn noteGqaAttentionLaunch(self: *CudaCompute, comptime compressed_paged: bool, l
         .decode_generated_score_prework_tiled64_ineligible_fallback => {
             self.stats.launch_attention += 1;
             self.stats.launch_attention_gqa_decode += 1;
-            self.stats.launch_attention_gqa_decode_generated += 1;
             self.stats.launch_attention_gqa_decode_score_prework += 1;
             self.stats.launch_attention_gqa_decode_score_prework_serial += 1;
             self.stats.launch_attention_gqa_decode_score_prework_tiled64_fallbacks += 1;
@@ -34309,7 +33855,6 @@ fn noteGqaAttentionLaunch(self: *CudaCompute, comptime compressed_paged: bool, l
         .decode_generated_score_prework_tiled64_symbol_fallback => {
             self.stats.launch_attention += 1;
             self.stats.launch_attention_gqa_decode += 1;
-            self.stats.launch_attention_gqa_decode_generated += 1;
             self.stats.launch_attention_gqa_decode_score_prework += 1;
             self.stats.launch_attention_gqa_decode_score_prework_serial += 1;
             self.stats.launch_attention_gqa_decode_score_prework_tiled64_fallbacks += 1;
@@ -34539,7 +34084,7 @@ fn gqaDenseAttention(
         }
         return err;
     };
-    noteGqaAttentionLaunch(self, false, attention_launch, head_dim, q_seq_len);
+    noteGqaAttentionLaunch(self, attention_launch, head_dim, q_seq_len);
     if (q_seq_len > 1) {
         const phase_kernel_id: []const u8 = switch (attention_launch) {
             .prefill_fast => "antfly_gqa_attention_prefill_fast_f32",
@@ -34558,13 +34103,6 @@ fn gqaDenseAttention(
             .prefill_flash_f16_sm89_symbol_fallback => "antfly_gqa_attention_decode_turboquant_f32",
             .scalar => "antfly_gqa_attention_scalar_f32",
             .decode => "antfly_gqa_attention_decode_f32",
-            .decode_generated => "antfly_gqa_attention_decode_generated_f32",
-            .decode_splitk_online_sm89 => if (head_dim == 256)
-                quant_kernel_compiler.first_decode_splitk_online_cuda_hd256_kernel_id
-            else
-                quant_kernel_compiler.first_decode_splitk_online_cuda_hd512_kernel_id,
-            .decode_splitk_online_sm89_ineligible_fallback => "antfly_gqa_attention_decode_turboquant_f32",
-            .decode_splitk_online_sm89_symbol_fallback => "antfly_gqa_attention_decode_turboquant_f32",
             .decode_generated_score_prework => "antfly_gqa_attention_decode_generated_score_prework_serial_f32",
             .decode_generated_score_prework_tiled64 => "antfly_gqa_attention_decode_generated_score_prework_tiled64_f32",
             .decode_generated_score_prework_tiled64_ineligible_fallback => "antfly_gqa_attention_decode_generated_score_prework_tiled64_ineligible_fallback_f32",
@@ -34900,7 +34438,7 @@ fn gqaPagedAttentionInto(
     const a4b_warp_decode = self.gemma4.a4b_inference != null and
         self.kernels.f16WarpSplitSelected(num_heads, num_kv_heads, head_dim, paged.format, layer.value_format);
     const plain_step_shape = batch == 1 and attention.query_sequence_len == 1 and bias_mode == 0 and mask_len == 0 and
-        attention.kv_position_offset == 0 and !score_prework_selected and !scalar_graph and !self.kernels.gqaSplitkOnlineDecodeProfileSelected();
+        attention.kv_position_offset == 0 and !score_prework_selected and !scalar_graph;
     // A planned decode step's attention reads its length and position from
     // the step's words, so its arguments are the same every step. A model
     // whose eager decode takes the F16 warp split (A4B, a native Gemma 4
@@ -34922,7 +34460,6 @@ fn gqaPagedAttentionInto(
         null;
     const split_scalars = if (step_split) plan_bank.? else decode_scalars;
     if ((step_scalars == null or step_split) and
-        !self.kernels.gqaSplitkOnlineDecodeProfileSelected() and
         !score_prework_selected and
         self.runtime_policy.splitAttentionEnabled(native_warp_decode or a4b_warp_decode or (self.capability_profile == .lightonocr3 and !self.resident_training_cache and self.lazy_host_store == null), self.ctx.info.compute_major) and
         batch == 1 and
@@ -35048,51 +34585,6 @@ fn gqaPagedAttentionInto(
     // The kernels below take this step's length as host values.
     if (step_split) plan_frame_mod.breakStepFor(self, "split attention declined");
     if (self.bounded_decode_graph.active and self.bounded_decode_graph.scalar_partition != null) return error.InvalidExecutionPlan;
-    // Optional mixed-precision library only. Retain the original default,
-    // decode kernels, and unsupported storage/layout routes. KV suffixes have
-    // already been appended exactly once; failures here fail the claim.
-    if (self.capability_profile == .lightonocr3 and (@import("paged_prefill_attention.zig").Shape{
-        .batch = batch,
-        .rows = attention.query_sequence_len,
-        .tokens = attention.kv_sequence_len,
-        .total_tokens = attention.total_sequence_len,
-        .kv_position_offset = attention.kv_position_offset,
-        .sliding_window = attention.sliding_window,
-        .mask_len = mask_len,
-        .bias_mode = bias_mode,
-        .heads = num_heads,
-        .kv_heads = num_kv_heads,
-        .head_dim = head_dim,
-        .page_size = paged.page_size_tokens,
-        .key_f16 = paged.format == cuda_kv_format_f16,
-        .value_f16 = layer.value_format == cuda_kv_value_format_f16,
-        .key_row_bytes = paged.key_row_bytes,
-        .base_key_row_bytes = paged.base_key_row_bytes,
-        .value_row_bytes = paged.v_row_stride,
-    }).supported() and
-        !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active)
-    {
-        if (self.lighton.recurrent.bf16_prefill) |*prefill| if (prefill.attention) |*fast| fast_library: {
-            const admitted_prefill = self.managed_external_prefill_publication or self.ctx.video_cache_budget.admission != null;
-            if (admitted_prefill) fast.managed = true;
-            if (admitted_prefill) self.prepareExternalAttentionFromBoundFunding() catch |err| {
-                if (err != error.RecurrentPrefillColdPreparationRequired) return err;
-                // A missing workspace declines before any DSO state mutation.
-            };
-            fast.reserveForExecution(&self.ctx) catch |err| {
-                if (err != error.RecurrentPrefillColdPreparationRequired) return err;
-                self.external_prefill_declines += 1;
-                break :fast_library;
-            };
-            try self.kernels.launchF32ToF16(&self.ctx, fast.query(), q_tensor.buffer, q_count);
-            const block_count = (attention.kv_sequence_len + 15) / 16;
-            if (logical_blocks.len < block_count) return error.InvalidPagedKvState;
-            try fast.run(&self.ctx, output.buffer, layer.k, layer.v, attention.query_sequence_len, attention.kv_sequence_len, num_heads, num_kv_heads, logical_blocks[0..block_count], layer.k.len / (16 * h_kv * 2));
-            self.stats.launch_attention += 1;
-            self.stats.launch_attention_gqa_prefill_fast += 1;
-            return output.intoTensor();
-        };
-    }
     var prefill_or_decode: kernels_mod.GqaAttentionRequest = .{
         .dst = output.buffer,
         .q = q_tensor.buffer,
@@ -35151,10 +34643,7 @@ fn gqaPagedAttentionInto(
     if (launch_result.shared) self.stats.launch_attention_gqa_decode_shared += 1;
     // Only the wide decode kernel is known to take every value from the words.
     if (step_scalars != null and launch_kind != .decode_wide) plan_frame_mod.breakStepFor(self, "paged attention kernel without step words");
-    if (launch_result.splitk_online_fallback) |fallback| {
-        noteGqaSplitkOnlineDecodeStats(&self.stats, fallback, head_dim);
-    }
-    noteGqaAttentionLaunch(self, true, launch_kind, head_dim, attention.query_sequence_len);
+    noteGqaAttentionLaunch(self, launch_kind, head_dim, attention.query_sequence_len);
     if (cudaKvValueFormatCompressed(layer.value_format)) {
         self.stats.device_kv_compressed_v_reads += 1;
         self.stats.device_kv_compressed_v_bytes += try checkedMul(attention.kv_sequence_len, layer.value_row_bytes);
@@ -35888,7 +35377,7 @@ fn tryPagedDenseInto(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT, attention
         .query_position_offset = attention.total_sequence_len - 1,
         .total_sequence_len = attention.total_sequence_len,
     }, null);
-    noteGqaAttentionLaunch(self, false, launch, dim, 1);
+    noteGqaAttentionLaunch(self, launch, dim, 1);
     self.stats.device_kv_reads += 1;
     self.stats.device_kv_successes += 1;
     return true;
@@ -38843,6 +38332,8 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .embeddingLookupTensor = &embeddingLookupTensor,
     .transducerJointInput = &@import("transducer_core.zig").jointInputOp,
     .transducerGreedyAdvance = &@import("transducer_core.zig").greedyAdvanceOp,
+    .transducerBiasedAdvance = &@import("transducer_core.zig").biasedAdvanceOp,
+    .transducerCheckpointRows = &@import("transducer_core.zig").checkpointRowsOp,
     .lstmStepMasked = &@import("transducer_core.zig").lstmStepMaskedOp,
     .transducerJointHead = &@import("transducer_core.zig").jointHeadOp,
     .embeddingLookupTensorScaled = &embeddingLookupTensorScaled,
@@ -42479,7 +41970,7 @@ const DenseAssignedAttention = struct {
                 result.kv_bytes = try checkedMul(try checkedMul(try checkedMul(capacity, result.kv_heads), result.dimension), 4);
                 // Keep explicit schedule overrides and the eager kernel's
                 // short-context decline. Only a single final query can split.
-                if (native_warp and result.queries == 1 and !self.kernels.gqaSplitkOnlineDecodeProfileSelected() and
+                if (native_warp and result.queries == 1 and
                     self.runtime_policy.splitAttentionEnabled(true, self.ctx.info.compute_major))
                 {
                     const visible = if (result.sliding_window == 0) result.keys else @min(result.keys, result.sliding_window);
@@ -42619,7 +42110,7 @@ fn runAssignedDenseAttention(self: *CudaCompute, request: ops.kernel_descriptor.
             const launched = try self.kernels.launchGqaAttentionDecodeTurboquantF32(&self.ctx, &r);
             break :compact launched.kind;
         } else try self.kernels.launchGqaAttentionF32(&self.ctx, &r);
-        if (plan.compact_kv) noteGqaAttentionLaunch(self, true, launch, plan.dimension, plan.queries) else noteGqaAttentionLaunch(self, false, launch, plan.dimension, plan.queries);
+        noteGqaAttentionLaunch(self, launch, plan.dimension, plan.queries);
     } else if (plan.causal) {
         try self.kernels.launchAttentionF32(&self.ctx, output.buffer, q, k, v, .{}, .{}, 1, plan.queries, plan.heads, plan.dimension, true, false, 0, false);
         self.stats.launch_attention += 1;
@@ -47853,33 +47344,6 @@ fn checkCudaRecurrentBatch(fused_decode: bool) !void {
     try std.testing.expectEqual(@as(usize, 6), compute.lighton.recurrent.parallel_prefix_calls);
 }
 
-test "LightOnOCR3 CUDA optional BF16 prefill scratch preserves admission across reuse and denial" {
-    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
-    const path = platform.env.getenv("ANTFLY_CUDA_LIGHTON_PREFILL_LIBRARY") orelse return error.SkipZigTest;
-    const memory = @import("../../runtime/tier/memory.zig");
-    var compute = try CudaCompute.testing.init(std.testing.allocator);
-    defer compute.deinit();
-    if (compute.ctx.info.compute_major != 12 or compute.ctx.info.compute_minor != 1) return error.SkipZigTest;
-    var prefill = try @import("recurrent_prefill.zig").Module.init(path);
-    defer prefill.deinit(&compute.ctx);
-    var controller = memory.AdmissionController{};
-    compute.ctx.video_cache_budget.admission = .{ .controller = &controller, .limits = .{ .backend_limit_bytes = 1023, .scratch_limit_bytes = 1023 }, .check_live_memory = false };
-    const before = compute.ctx.device_allocations.snapshot().live;
-    try std.testing.expectError(error.RecurrentPrefillColdPreparationRequired, prefill.reserveForExecution(&compute.ctx, 1024));
-    if (prefill.attention) |*attention| try std.testing.expectError(error.RecurrentPrefillColdPreparationRequired, attention.reserveForExecution(&compute.ctx));
-    try std.testing.expectEqual(before, compute.ctx.device_allocations.snapshot().live);
-    compute.ctx.video_cache_budget.admission = null;
-    const full = try prefill.reserveForExecution(&compute.ctx, 1024);
-    const reused = try prefill.reserveForExecution(&compute.ctx, 512);
-    try std.testing.expectEqual(full.ptr, reused.ptr);
-    try std.testing.expectEqual(@as(usize, 0), controller.snapshot().backend_scratch_bytes);
-    try std.testing.expectEqual(before + 1024, compute.ctx.device_allocations.snapshot().live);
-    try prefill.clearWorkspace(&compute.ctx);
-    try std.testing.expectEqual(before, compute.ctx.device_allocations.snapshot().live);
-    try std.testing.expectEqual(@as(usize, 0), controller.snapshot().backend_scratch_bytes);
-    try std.testing.expectEqual(@as(usize, 0), prefill.calls);
-}
-
 test "bounded CUDA graph borrows token and embedding tensors without storage custody" {
     var token_view: CudaCompute.BoundedDecodeClaim.TensorView = undefined;
     const token = tensorFromCt(try token_view.bind(.{ .ptr = 0x1000, .len = 16 }, 2, 2, .i32));
@@ -48347,72 +47811,6 @@ test "LightOnOCR3 CUDA bounded GEMM refresh drains at an exclusive boundary and 
     try output.copyToHost(&compute.ctx, std.mem.sliceAsBytes(&actual));
     try compute.ctx.synchronize();
     for (actual) |value| try std.testing.expectEqual(@as(f32, 1), value);
-}
-
-test "LightOnOCR3 CUDA optional paged prefill owner declines unprepared admission and wraps unadmitted staging" {
-    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
-    const memory = @import("../../runtime/tier/memory.zig");
-    const module = @import("paged_prefill_attention.zig");
-    var compute = try CudaCompute.testing.init(std.testing.allocator);
-    defer compute.deinit();
-    const NoPlan = struct {
-        fn drop(value: ?*anyopaque) callconv(.c) void {
-            std.debug.assert(value == null);
-        }
-    };
-    var owner = module.Module{ .make_plan = undefined, .execute = undefined, .drop = NoPlan.drop };
-    defer owner.clear(&compute.ctx) catch {};
-    var controller = memory.AdmissionController{};
-    const gpu_bytes = 64 * 1024 * 1024 + 128 * 1024 + 4096 * 16 * 256 * 2 + 4096;
-    const host_bytes = 64 * (128 * 1024 + 4096) + 64 * 1024;
-    compute.ctx.video_cache_budget.admission = .{ .controller = &controller, .limits = .{
-        .backend_limit_bytes = gpu_bytes - 1,
-        .host_limit_bytes = host_bytes,
-        .scratch_limit_bytes = gpu_bytes + host_bytes,
-    }, .check_live_memory = false };
-    const before = compute.ctx.device_allocations.snapshot().live;
-    try std.testing.expectError(error.RecurrentPrefillColdPreparationRequired, owner.reserveForExecution(&compute.ctx));
-    try std.testing.expectEqual(before, compute.ctx.device_allocations.snapshot().live);
-    compute.ctx.video_cache_budget.admission = null;
-    try owner.reserveForExecution(&compute.ctx);
-    const first = owner.device.ptr;
-    try owner.reserveForExecution(&compute.ctx);
-    try std.testing.expectEqual(first, owner.device.ptr);
-    try std.testing.expectEqual(before + gpu_bytes, compute.ctx.device_allocations.snapshot().live);
-    try std.testing.expectEqual(@as(usize, 0), controller.snapshot().backend_scratch_bytes);
-    try std.testing.expectEqual(@as(usize, 0), controller.snapshot().host_scratch_bytes);
-    // Reuse every pinned slot repeatedly while GPU readers remain queued.
-    // Independent D2D snapshots catch overwrites of an earlier DMA source.
-    const turns = 3 * module.metadata_slots + 5;
-    var audit = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, (turns + 4) * 4);
-    defer audit.free(&compute.ctx);
-    const sentinels: [turns + 4]u32 = @splat(0x5a5a5a5a);
-    try audit.copyFromHost(&compute.ctx, std.mem.sliceAsBytes(&sentinels));
-    for (0..turns) |turn| {
-        const slot = try owner.acquireSlot(&compute.ctx);
-        try std.testing.expectEqual(turn % module.metadata_slots, slot);
-        try std.testing.expectError(error.InvalidExecutionPlan, owner.acquireSlot(&compute.ctx));
-        const host = owner.hostSlot(slot)[0..4];
-        std.mem.writeInt(u32, host[0..4], @intCast(turn + 1), .little);
-        try owner.device.copyFromHost(&compute.ctx, host);
-        try owner.finishSlotCopy(&compute.ctx, slot);
-        try std.testing.expectError(error.InvalidExecutionPlan, owner.finishSlotCopy(&compute.ctx, slot));
-        const result = compute.ctx.driver.fns.cuMemcpyDtoDAsync(audit.ptr + turn * 4, owner.device.ptr, 4, compute.ctx.stream);
-        try compute.ctx.driver.check(result);
-    }
-    var actual: [turns + 4]u32 = undefined;
-    try audit.copyToHost(&compute.ctx, std.mem.sliceAsBytes(&actual));
-    try compute.ctx.synchronize();
-    for (0..turns) |turn| try std.testing.expectEqual(@as(u32, @intCast(turn + 1)), actual[turn]);
-    for (actual[turns..]) |guard| try std.testing.expectEqual(@as(u32, 0x5a5a5a5a), guard);
-    try std.testing.expectEqual(@as(usize, turns - module.metadata_slots), owner.slot_reuses);
-    try owner.clear(&compute.ctx);
-    audit.free(&compute.ctx);
-    try std.testing.expectEqual(before, compute.ctx.device_allocations.snapshot().live);
-    try std.testing.expectEqual(@as(usize, 0), controller.snapshot().backend_scratch_bytes);
-    try std.testing.expectEqual(@as(usize, 0), controller.snapshot().host_scratch_bytes);
-    try std.testing.expectEqual(@as(usize, 0), owner.device.ptr);
-    for (owner.copy_pending) |pending| try std.testing.expect(!pending);
 }
 
 test "LightOnOCR3 CUDA BF16 vision bias epilogue preserves F32 boundaries and read only inputs" {
@@ -60354,202 +59752,6 @@ test "CUDA reserved paged read rejects copied foreign hooks and invalid runtime 
     try std.testing.expect(CudaCompute.lightOnGraphKvBackingAvailable(&backend, &storage));
     try std.testing.expect(try CudaCompute.lightOnGraphKvWords(&backend, &storage, 1, 16, 16, &.{0}, &graph_words) == null);
     try std.testing.expect(other.layers.count() == 0); // no phantom allocation/publication
-}
-
-test "CUDA optional recurrent prefill actual DSO cold geometry funds real retained SDK storage outside Model and reuses funded addresses" {
-    const CacheFunding = @import("prepared_cache.zig");
-    if (comptime !cuda_enabled) return error.SkipZigTest;
-    const path = platform.env.getenv("ANTFLY_UNIFIED_CUDA_PREFILL_GEOMETRY_LIBRARY") orelse return error.SkipZigTest;
-    const F = @import("prefill_phase.zig");
-    const S = @import("../../backends/session.zig").Session;
-    const Sink = @import("../../execution/retirement_sink.zig");
-    for ([_]bool{ false, true }) |replace_policy| {
-        const domain = try @import("../../runtime/tier/admission_domain.zig").Domain.create();
-        defer domain.release();
-        var gate: std.atomic.Mutex = .unlocked;
-        const Probe = struct {
-            gate: *std.atomic.Mutex,
-            metadata: [2]?*std.atomic.Mutex = @splat(null),
-            violation: bool = false,
-            next: usize = 1,
-            tokens: [16]bool = @splat(false),
-            fn check(self: *@This()) void {
-                if (self.gate.tryLock()) self.gate.unlock() else self.violation = true;
-                for (self.metadata) |entry| if (entry) |mutex| {
-                    if (mutex.tryLock()) mutex.unlock() else self.violation = true;
-                };
-            }
-            fn reserve(raw: *anyopaque, _: @import("../../runtime/tier/memory.zig").AdmissionAmounts) @import("../../runtime/tier/memory.zig").AdmissionResourceError!usize {
-                const self: *@This() = @ptrCast(@alignCast(raw));
-                self.check();
-                const token = self.next;
-                self.next += 1;
-                std.debug.assert(token < self.tokens.len);
-                self.tokens[token] = true;
-                return token;
-            }
-            fn retain(raw: *anyopaque, token: usize, _: @import("../../runtime/tier/memory.zig").AdmissionAmounts) @import("../../runtime/tier/memory.zig").AdmissionResourceError!void {
-                const self: *@This() = @ptrCast(@alignCast(raw));
-                self.check();
-                std.debug.assert(self.tokens[token]);
-            }
-            fn release(raw: *anyopaque, token: usize) void {
-                const self: *@This() = @ptrCast(@alignCast(raw));
-                self.check();
-                std.debug.assert(self.tokens[token]);
-                self.tokens[token] = false;
-            }
-            fn close(_: *anyopaque) void {}
-        };
-        var probe: Probe = .{ .gate = &gate };
-        try domain.controller.configureResourceBudget(.{ .context = &probe, .try_reserve = Probe.reserve, .retain = Probe.retain, .release = Probe.release });
-        defer domain.controller.configureResourceBudget(null) catch @panic("external DSO fixture quota leak");
-        var compute = try CudaCompute.testing.init(std.testing.allocator);
-        defer compute.deinit();
-        if (compute.ctx.info.compute_major != 12 or compute.ctx.info.compute_minor != 1) return error.SkipZigTest;
-        compute.capability_profile = .lightonocr3; // actual cache-owner profile; no model/numerical claim
-        compute.lighton.ragged_recurrent_enabled = true;
-        compute.lighton.recurrent_batch_enabled = true;
-        compute.ctx.video_cache_budget.admission = .{ .controller = &domain.controller, .limits = .{}, .check_live_memory = false };
-        try compute.lighton.recurrent.configureBf16Prefill(&compute.ctx, path);
-        const owner = &compute.lighton.recurrent.bf16_prefill.?;
-        probe.metadata[0] = &owner.metadata_mutex;
-        probe.metadata[1] = if (owner.attention) |*attention| &attention.metadata_mutex else null;
-        if (owner.geometry_workspace == null) return error.RecurrentPrefillColdGeometryUnavailable;
-        var model: S.ModelLifetime = .{ .owner = &compute, .destroy_fn = Probe.close, .admission_domain = domain.pin() };
-        defer model.release();
-        var cb = compute.computeBackend();
-        const descriptor = try F.Descriptor.init(16, 16, &.{ 17, 1, 7, 1 }, true, owner.attention != null);
-        const actual_bytes = try owner.coldWorkspaceBytes(&descriptor.packets[0]);
-        try std.testing.expect(actual_bytes > 0);
-        const before = compute.ctx.device_allocations.snapshot();
-        // Exercise the SAME fixed-attention cold Header inventory used by
-        // non-Executor NativeGenerationPipeline requests. It prepares potential
-        // backing outside gates; the exact actual producer consumes it below.
-        var header_desired = compute.ctx.video_cache_budget.admission.?;
-        if (replace_policy) header_desired.limits.host_limit_bytes = 1024 * 1024 * 1024;
-        var header_funding: ?*CacheFunding.Funding = null;
-        defer if (header_funding) |value| value.finishOutsideExecution();
-        if (owner.attention != null) {
-            compute.constant_policy = compute.ctx.video_cache_budget.admission;
-            var request_slots: [2]CacheFunding.Request = undefined;
-            var builder: CacheFunding.Builder = .{ .storage = &request_slots };
-            var cfg: gpt_model.Config = .{ .hidden_size = 1024, .num_attention_heads = 8, .num_key_value_heads = 2, .attention_head_dim = 256 };
-            try compute.appendExternalPrefillWorkload(cfg, &builder);
-            try std.testing.expectEqual(@as(usize, 1), builder.len);
-            cfg.attention_head_dim = 32;
-            try compute.appendExternalPrefillWorkload(cfg, &builder); // unsupported adds nothing
-            try std.testing.expectEqual(@as(usize, 1), builder.len);
-            try builder.add(try compute.lightOnRetentionRequest(header_desired, @bitSizeOf(usize)));
-            const value = try CacheFunding.Funding.create(builder.workload());
-            header_funding = value;
-            try compute.snapshotLightOnNormFunding(value, header_desired);
-            var pin = model.retainAdmissionDomain(&domain.controller).?;
-            defer pin.release();
-            try value.fundLightOnOutsideExecution(&pin);
-        }
-        var reference = try Sink.Ref.create();
-        defer reference.release();
-        var publication = try reference.enter();
-        defer publication.finish();
-        var a = try publication.retainEpoch();
-        defer a.release();
-        if (header_funding) |value| {
-            try std.testing.expect(gate.tryLock());
-            var held = true;
-            defer if (held) gate.unlock();
-            var requests: [2]CacheFunding.Request = undefined;
-            for (value.entries, 0..) |entry, index| requests[index] = entry.request;
-            try CudaCompute.beginLightOnNormFunding(&compute, .{ .requests = &requests }, value, &a, header_desired);
-            var bound = true;
-            defer if (bound) CudaCompute.unbindCacheFunding(&cb, &compute, value);
-            if (replace_policy) try compute.configureCacheAdmissionWithCleanup(header_desired, .{ .boundary = &a });
-            try compute.prepareExternalAttentionFromBoundFunding();
-            try std.testing.expect(owner.attention.?.quota == .prepared);
-            CudaCompute.unbindCacheFunding(&cb, &compute, value);
-            bound = false;
-            gate.unlock();
-            held = false;
-        }
-        var phase: F.Phase = undefined;
-        try phase.initInto(descriptor);
-        defer phase.destroyOutside();
-        var complete = false;
-        for (0..8) |_| {
-            try std.testing.expect(gate.tryLock());
-            var held = true;
-            defer if (held) gate.unlock();
-            const decision = try CudaCompute.inspectExternalPrefillPhase(&cb, &phase, .{ .boundary = &a });
-            if (decision == .unavailable) return error.ExpectedActualPrefillModule;
-            if (decision == .ready) {
-                complete = true;
-                break;
-            }
-            gate.unlock();
-            held = false;
-            const sdk_before_cold = compute.ctx.device_allocations.snapshot();
-            try phase.prepareOutside(&model);
-            try std.testing.expectEqualDeep(sdk_before_cold, compute.ctx.device_allocations.snapshot());
-            try std.testing.expect(gate.tryLock());
-            held = true;
-            if (try CudaCompute.bindExternalPrefillPhase(&cb, &phase, .{ .boundary = &a })) {
-                complete = true;
-                break;
-            }
-        }
-        try std.testing.expect(complete and phase.cold == null and !phase.bound);
-        try std.testing.expect(owner.quota == .prepared and owner.scratch.ptr != 0 and owner.scratch.len == actual_bytes);
-        publication.finish();
-        const paid = domain.controller.snapshot();
-        const device_after = compute.ctx.device_allocations.snapshot();
-        try std.testing.expect(device_after.live > before.live and paid.backend_scratch_bytes >= actual_bytes);
-        var consumer = try reference.enter();
-        defer consumer.finish();
-        var b = try consumer.retainEpoch();
-        defer b.release();
-        var warm: F.Phase = undefined;
-        try warm.initInto(descriptor);
-        defer warm.destroyOutside();
-        try std.testing.expect(gate.tryLock());
-        var held = true;
-        defer if (held) gate.unlock();
-        try std.testing.expectEqual(CudaCompute.ExternalPrefillDecision.ready, try CudaCompute.inspectExternalPrefillPhase(&cb, &warm, .{ .boundary = &b }));
-        try std.testing.expect(warm.cold == null);
-        try std.testing.expectEqual(owner.scratch.ptr, (try owner.reserveForExecution(&compute.ctx, actual_bytes)).ptr);
-        if (owner.attention) |*attention| try attention.reserveForExecution(&compute.ctx);
-        try std.testing.expectEqualDeep(device_after, compute.ctx.device_allocations.snapshot());
-        try std.testing.expectEqualDeep(paid, domain.controller.snapshot());
-        try std.testing.expect(compute.ctx.driver.fns.cuStreamIsCapturing != null);
-        const syncs = compute.ctx.stats.stream_syncs;
-        try compute.ctx.beginStreamCapture(driver_mod.CU_STREAM_CAPTURE_MODE_RELAXED);
-        var capturing = true;
-        defer if (capturing) {
-            compute.ctx.debug_graph_capture_active = true;
-            var graph = compute.ctx.endStreamCapture() catch platform.inference_process_supervisor.restartWorker();
-            compute.ctx.destroyGraphChecked(&graph) catch platform.inference_process_supervisor.restartWorker();
-        };
-        compute.ctx.debug_graph_capture_active = false;
-        compute.debug_cuda_graph_capture_active = false;
-        var blocked: F.Phase = undefined;
-        try blocked.initInto(descriptor);
-        try std.testing.expectError(error.EmbeddingStageBusy, CudaCompute.inspectExternalPrefillPhase(&cb, &blocked, .{ .boundary = &b }));
-        try std.testing.expectError(error.CudaGraphCaptureUnsafeTempAlloc, owner.clearWorkspaceWithCleanup(&compute.ctx, .{ .boundary = &b }));
-        try std.testing.expectEqual(syncs, compute.ctx.stats.stream_syncs);
-        try std.testing.expectEqualDeep(device_after, compute.ctx.device_allocations.snapshot());
-        compute.ctx.debug_graph_capture_active = true;
-        var graph = try compute.ctx.endStreamCapture();
-        capturing = false;
-        try compute.ctx.destroyGraphChecked(&graph);
-        try owner.clearWorkspaceWithCleanup(&compute.ctx, .{ .boundary = &b });
-        try std.testing.expectEqual(before.live, compute.ctx.device_allocations.snapshot().live);
-        try std.testing.expectEqualDeep(paid, domain.controller.snapshot()); // actual final B, not publication A
-        gate.unlock();
-        held = false;
-        consumer.finish();
-        try std.testing.expectEqualDeep(@import("../../runtime/tier/memory.zig").AdmissionAmounts{}, domain.controller.snapshot());
-        try std.testing.expect(!probe.violation);
-        for (probe.tokens) |live| try std.testing.expect(!live);
-    }
 }
 
 test "CUDA image cold recipe shares exact checked producer geometry and follows rotating source index before SDK" {

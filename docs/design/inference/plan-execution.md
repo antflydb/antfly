@@ -790,9 +790,10 @@ normalization. Against the host front end the largest difference is 5e-5.
   and the host reads an eight-float decode state once per forward, so no
   token needs a host decision. Windows decode in batches of up to eight,
   reading the weights once per iteration for all of them. Tokens and step
-  counts equal the step loop's (`tdtGreedy`), which remains for dictionary
-  biasing and for backends without the programs (WebGPU). See "Parakeet's
-  TDT decode on the device, 2026-12-26".
+  counts equal the former host step loop's (`tdtGreedy`, deleted). Dictionary
+  biasing runs in the same programs (see "Parakeet dictionary biasing on
+  the planned TDT decoder"), and WebGPU's CPU decoder runs them as Wasm.
+  See "Parakeet's TDT decode on the device, 2026-12-26".
 - **Greedy CTC.** `parakeet.rowArgmax` takes each frame's argmax with the
   backend's `argmaxOp` (native, Metal) inside the plan and reads back T
   indices instead of T x V logits. Collapsing repeats and blanks stays a
@@ -897,7 +898,7 @@ with the same transcript.
 |---|---|---|
 | TransNet V2 (`native_transnetv2.zig`) | one per window length; weights adopted from the backend | `ANTFLY_INFERENCE_PLAN`, `ModelOptions.plan` |
 | Nemotron 3 and Sortformer diarization (`native_nemotron3_diarization.zig`, `web/diarization_api.zig`) | `embedPcm` (raw audio) or `embed` per frame count, `stepLogits` per row count | `ANTFLY_INFERENCE_PLAN`, `ANTFLY_DIARIZATION_DEVICE_FRONTEND` |
-| Parakeet (`native_parakeet.zig`, `web/parakeet_api.zig`) | `encodePcm`: front end, subsampling and encoder to host hidden states; the TDT decode as `k`-iteration forwards per batch width (`DeviceDecoder`) | `ANTFLY_INFERENCE_PLAN`, `ANTFLY_PARAKEET_DEVICE_FRONTEND`, `ANTFLY_PARAKEET_ENCODE_AHEAD`, `ANTFLY_PARAKEET_TDT_PLAN` |
+| Parakeet (`native_parakeet.zig`, `web/parakeet_api.zig`) | `encodePcm`: front end, subsampling and encoder to host hidden states; the TDT decode as `k`-iteration forwards per batch width (`DeviceDecoder`) | `ANTFLY_INFERENCE_PLAN`, `ANTFLY_PARAKEET_DEVICE_FRONTEND`, `ANTFLY_PARAKEET_ENCODE_AHEAD`; `parakeet transcribe --decoder-eager` |
 
 The device front end exists only when plans are on. It then defaults on for
 Metal, CUDA and WebGPU and off for the native CPU backend, where the host
@@ -19450,7 +19451,111 @@ the eager arm.
 - Timing: biased requests at least as fast as `tdtGreedy` today, and
   unbiased requests unchanged against the current planned decode.
 
-**Not done.** Everything above is design; nothing is implemented yet.
+### Implementation and results, 2026-12-30
+
+Option 2 is implemented. `ANTFLY_PARAKEET_TDT_PLAN` is gone, and
+`tdtGreedy`, its host prediction network, `DictionarySearch` and
+`parakeet_dictionary.State` are deleted (416 lines). `parakeet_dictionary`
+keeps only the compiler. Every Parakeet TDT decode, biased or not, runs on
+`DeviceDecoder`: native, Metal, CUDA and the browser's CPU `WasmCompute`.
+
+- **`lib/tile` `transducer_step`.**
+  - `biasedAdvance` is `greedyAdvance` plus the step loop's dictionary
+    rules, with a reference and Metal and CUDA lowerings (F32 and F16
+    label tables).
+  - Matches live in a dense slot per phrase token, `q * 33 + 1 + t`, as
+    (flag, debt). The step loop scanned its match list in order. Its tie
+    rule is reproduced exactly by the order (candidate, plain token, more
+    tokens matched, lower phrase), because the list was always ordered by
+    tokens matched and then phrase.
+  - The workgroup's threads own phrases: advance and copy run in place per
+    phrase, and only the pick, the completion and the any-match flag
+    reduce.
+  - The decode checkpoint (frame, symbols, count, plain token, duration,
+    step) and the rejected-step count sit in the window's block header.
+    `State.checkpoint` and `State.pending` use the state row's two unused
+    floats.
+  - A rewind happens in the same iteration that decides it: the saved
+    state comes back and the plain token is taken.
+  - `checkpointRows` copies one layer's hidden and cell rows into a
+    `[batch, 2h]` checkpoint or back. The label input row needs no
+    checkpoint: a rewind writes the plain token's row, and a blank leaves
+    the LSTM masked.
+- **Ops.** `transducerBiasedAdvance` and `transducerCheckpointRows` run on
+  native, Metal, CUDA and Wasm. Native and Wasm run the reference.
+  `WasmCompute` also gained `lstmStepMasked`, `transducerJointInput` and
+  `transducerGreedyAdvance`. The CUDA text was source commit 3c8ec203c2,
+  with the exports in 0b099c6141 and the image in b68cea81f0.
+- **`DeviceDecoder`.**
+  - `Window.dictionary` carries a window's phrases. A batch with any
+    dictionary runs the biased iterations; a batch with none runs the
+    unbiased ones, unchanged.
+  - Phrase tables grow by 16 phrases, and growing destroys the plan.
+  - `Options.planned` (default `plan.requested()`) and `setPlanned` give
+    the eager arm. `ANTFLY_INFERENCE_PLAN=0` and `--decoder-eager` select
+    it.
+  - `decodeHidden` and `transcribeFeaturesWithOptions` take the decoder.
+    Biased calls go through the batched path and prepare no window for
+    another call.
+- **Bug found.** `@min(alignForward(n, 16), 1024)` narrowed the phrase
+  capacity to `u11`, and `capacity * 33` overflowed. It is typed `usize`
+  now.
+- **60 s chunks on Metal and CUDA.** `encodeSequencesClocked` declined
+  (`UnsupportedOperation`) a multi-sequence batch whose longest sequence
+  the 96 MB position cache could not hold. A batch of three 52 s windows
+  needs 129 MB, so the dev CLI's default 60 s chunks failed for unbiased
+  requests at the base. Biased ones only worked because they took the
+  host loop. Without a cache, each layer now projects the table over the
+  longest sequence once and gives each sequence its center rows, as the
+  cache does. Served windows are 30 s and never hit this.
+
+**Identity.** Measured with Debug test binaries, before the deletion, with
+`tdtGreedy` as the oracle:
+
+| check | native | Metal (wolfspider) | CUDA (glowworm) |
+|---|---|---|---|
+| unbiased windows (4, 11, 30 and 60 s), tokens and steps vs `tdtGreedy` | equal | equal | equal |
+| biased windows (a 24 s recording, three noisy hearings of it, a 60 s window; dictionaries of another hearing's words and near spellings), tokens and steps vs `tdtGreedy` | equal (one window 50 tokens against 54 plain, 4 rejected steps) | equal | equal |
+| biased window inside a batch with unbiased ones | equal | equal | equal |
+| walk programs vs the step-loop oracle, 200 random dictionaries | equal (231 rewinds, 7 windows at the 12-step limit) | equal (same) | equal |
+
+The lib/tile reference was also checked over 200 rounds of a stand-in
+decoder against the step loop's rules: equal tokens, steps and rejected
+steps, with rewinds and the limit hit.
+
+After the deletion, the model tests compare each backend's planned
+decoder with the native decoder run eagerly, and include 60 s windows,
+biased and unbiased; they pass on native, Metal and CUDA. The batched
+encoder test gained 52 s and 45 s pieces (past the position cache):
+batched rows within 1.1e-6 of each piece's own forward on CUDA and equal
+on Metal, with equal tokens. Before the fix this batch declined on both.
+
+**Timing.** 157 s of synthetic English speech (the macOS `say` voice)
+with 19 names, decoded in 30 s chunks; the dictionary is those 19 names.
+ReleaseFast dev CLI, `parakeet transcribe --repeat 4`, three interleaved
+rounds. The figures are medians of the warm repetitions, in ms of
+`timing_ms.decode` for the whole recording. The base is plan-2106
+f00fd424c2 plus the CLI flags; the branch arm is plan.
+
+| backend | request | base (path) | branch (path) | steps |
+|---|---|---|---|---|
+| Metal M4 Max | no dictionary | 41.9 (plan) | 41.8 (plan) | 1147 |
+| Metal M4 Max | 19-name dictionary | 1393 (host `tdtGreedy`) | 45.8 (plan) | 1173 |
+| Metal M4 Max | 19-name dictionary, `--decoder-eager` | | 232 (eager ops) | 1173 |
+| CUDA GB10 | no dictionary | 46.3 (plan) | 47.1 (plan) | 1147 |
+| CUDA GB10 | 19-name dictionary | 417.1 (host `tdtGreedy`) | 49.7 (plan) | 1173 |
+
+Transcripts are identical across arms on each backend. A biased request
+now costs about 10% more decode than an unbiased one: Metal 45.8 against
+41.8, CUDA 49.7 against 47.1. The host loop cost 33 times (Metal) and 8.9
+times (CUDA) more. The CUDA arms ran in the exclusive priority lane, on a
+quiet GPU (3 samples at or below 5%) outside a gate window. The unbiased
+CUDA difference (47.1 against 46.3, 1.7%) is within the run's spread (the
+base's warm repetitions ran from 44.0 to 47.5 across rounds, the branch's
+from 46.4 to 47.7); it was not investigated further.
+
+**Not done.** Biased timing on the browser build is not measured; its CPU
+decoder runs the same reference as native.
 
 ## DiffusionGemma: the planned forward is the only text forward, 2026-12-30
 

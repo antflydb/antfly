@@ -285,10 +285,6 @@ pub fn snapshotLightOnNormFunding(self: *const CudaCompute, funding: *@import(".
             if (miss) try funding.noteMiss(index, .{ .backend_scratch_bytes = bytes }, 0);
             continue;
         }
-        if (entry.request == .external_prefill) {
-            if (miss) try funding.noteMiss(index, entry.request.external_prefill.amounts(), 0);
-            continue;
-        }
         if (entry.request == .auxiliary) {
             if (miss) try funding.noteMiss(index, entry.request.auxiliary.amounts(), 0);
             continue;
@@ -323,10 +319,6 @@ pub fn validateLightOnNormFundingForEpoch(cb: *const ops.ComputeBackend, expecte
             if (expected.resident_training_cache) return error.PreparedCachePlanChanged;
             continue;
         }
-        if (request == .external_prefill) {
-            _ = try expected.externalPrefillHeaderMiss(request.external_prefill, desired);
-            continue;
-        }
         if (request == .auxiliary) {
             if (expected.auxiliaryCacheRequest(request.auxiliary.kind) == null) return error.PreparedCachePlanChanged;
             continue;
@@ -352,7 +344,7 @@ pub fn validateLightOnNormFundingForEpoch(cb: *const ops.ComputeBackend, expecte
         } else {
             const entry = funding.entries[index];
             if (!std.meta.eql(request, entry.request)) return error.PreparedCachePlanChanged;
-            if (entry.optional_declined and (request == .constant or request == .auxiliary or request == .derived_weight or request == .external_prefill)) continue;
+            if (entry.optional_declined and (request == .constant or request == .auxiliary or request == .derived_weight)) continue;
             if (entry.state == .published) {
                 if ((funding.state == .bound or funding.state == .unbound) and !miss) continue;
                 return error.PreparedCachePlanChanged; // spent token cannot fund a new miss

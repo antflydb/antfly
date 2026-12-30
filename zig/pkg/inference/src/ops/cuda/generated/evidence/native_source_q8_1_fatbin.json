@@ -21,7 +21,7 @@
   "changed_instructions": [],
   "changed_resources": [],
   "original_image_sha256": "09ea2626191cf7f2f2f785ba816a4bc7c4e8da605ace4b82d78277b5919282ea",
-  "candidate_image_sha256": "a438217edc26b77abdc2f6c7881ce32e66780c813152afdac331b9d589967ed1",
+  "candidate_image_sha256": "c171a04d27f035919f75abbdf412a7b596c989d19ddb091fab615a46ef9a5e49",
   "programs": [
     {
       "arch": "sm_100",
@@ -89,7 +89,7 @@
       "measured": true,
       "output_digests_identical": true,
       "timing_not_slower": true,
-      "measurement": "GB10 (sm_121), driver R580: bench-cuda --warmup-iters 20 --measure-iters 200 --quant-compiler-repeat-runs 5, three rounds on a quiet GPU outside any gate window, candidate = the sm_121 native program of this fatbin (cuobjdump -xelf), baseline = the production rows=1 route antfly_linear_q4_0_q8_1_f32_row_w8 from the same image: bit_identical=true every round (output sha256 2aee2f82878b4857e5054c757a60f156ee4caf30023619ec012222b8cd8df9cb), baseline 24634-24680 ns vs candidate 17781-17986 ns (speedup 1.372-1.385) for E4B FFN down q8_1 rows=1 in=10240 out=2560"
+      "measurement": "GB10 (sm_121), driver R580: bench-cuda --warmup-iters 20 --measure-iters 200 --quant-compiler-repeat-runs 5, three rounds on a quiet GPU outside any gate window, candidate = the sm_121 native program of this fatbin (cuobjdump -xelf), baseline = the production rows=1 route antfly_linear_q4_0_q8_1_f32_row_w8 from the same image: bit_identical=true every round (output sha256 2aee2f82878b4857e5054c757a60f156ee4caf30023619ec012222b8cd8df9cb), baseline 24634-24680 ns vs candidate 17781-17986 ns (speedup 1.372-1.385) for E4B FFN down q8_1 rows=1 in=10240 out=2560; the r2 image's sm_121 program is instruction- and resource-identical to that r1 image's (check_cuda_native_programs.py --strict, r1 cb1f2a5cef fatbin vs this one)"
     }
   ]
 }

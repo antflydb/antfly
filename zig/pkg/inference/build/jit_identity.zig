@@ -189,8 +189,6 @@ fn add(b: *std.Build, tool: *std.Build.Step.Compile, root: std.Build.LazyPath, b
         "src/ops/cuda/prototypes/vision_f16_programs.cu",
         "../../lib/tile/src/templates/cuda_attention_scalar_phases.cuh",
         "../../lib/tile/src/templates/cuda_gqa_flash_prefill_f16_sm89.cuh",
-        "../../lib/tile/src/templates/cuda_gqa_decode_splitk_online_sm89.cuh",
-        "../../lib/tile/src/templates/cuda_gqa_split_decode_f32.cuh",
         "../../lib/tile/src/templates/cuda_gqa_score_prework_f32.cuh",
         "../../lib/tile/src/templates/cuda_paged_f16_warp_key_score.cuh",
         "src/ops/cuda/launch_abi.zig",

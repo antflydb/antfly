@@ -47,8 +47,6 @@ Environment overrides:
   MIN_ANTFLY_TOK_S        fail below this Antfly median decode rate (default: 0)
   MAX_ANTFLY_TOK_S_CV     fail above this coefficient of variation (default: 1)
   REQUIRE_GRAPH_REPLAY    require persistent replay with no discards/skips (default: 0)
-  REQUIRE_GENERATED_ATTENTION
-                          require generated decode-attention hits (default: 0)
   REQUIRE_LM_HEAD_ARGMAX  require generated Q4_0 x Q8_1 LM-head hits (default: 1)
   ANTFLY_Q4_0_Q8_1_PREFILL_ROWS
                           1 to enable row-batched Q8_1 QAT prefill kernels (default: 1)
@@ -133,7 +131,6 @@ min_comparable_throughput_ratio="${MIN_COMPARABLE_THROUGHPUT_RATIO:-0}"
 min_antfly_tok_s="${MIN_ANTFLY_TOK_S:-0}"
 max_antfly_tok_s_cv="${MAX_ANTFLY_TOK_S_CV:-1}"
 require_graph_replay="${REQUIRE_GRAPH_REPLAY:-0}"
-require_generated_attention="${REQUIRE_GENERATED_ATTENTION:-0}"
 require_lm_head_argmax="${REQUIRE_LM_HEAD_ARGMAX:-1}"
 antfly_q4_0_q8_1_prefill_rows="${ANTFLY_Q4_0_Q8_1_PREFILL_ROWS:-1}"
 # The legacy GQA prefill booleans (ANTFLY_GQA_PREFILL_FAST/TILED/MMA and their
@@ -315,7 +312,6 @@ case "${ANTFLY_GQA_PREFILL_USE_RUNTIME_DEFAULT:-0}" in
   1|true|yes|on) effective_gqa_prefill_profile=automatic ;;
   *) effective_gqa_prefill_profile="$(tuning_value ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE)" ;;
 esac
-effective_generated_attention="$(tuning_value ANTFLY_INFERENCE_CUDA_GENERATED_ATTENTION_DECODE)"
 effective_lm_head_argmax="$(tuning_value ANTFLY_INFERENCE_CUDA_Q4_0_LM_HEAD_Q8_1_ARGMAX)"
 
 run_antfly_command() {
@@ -404,9 +400,9 @@ python3 - "$out_dir" "$repeats" "$require_antfly_win" "$min_win_ms" \
   "$antfly_cuda_profile_prefill_ops" "$antfly_rms_norm_bf16_mirror" \
   "$require_qat_prefill_rows4" "$require_qat_prefill_linear_rows8_c4" \
   "$min_llama_throughput_ratio" "$min_comparable_throughput_ratio" "$min_antfly_tok_s" \
-  "$max_antfly_tok_s_cv" "$require_graph_replay" "$require_generated_attention" \
+  "$max_antfly_tok_s_cv" "$require_graph_replay" \
   "$require_lm_head_argmax" \
-  "$effective_generated_attention" "$effective_lm_head_argmax" <<'PY'
+  "$effective_lm_head_argmax" <<'PY'
 import json
 import math
 import pathlib
@@ -446,10 +442,8 @@ min_comparable_throughput_ratio = float(sys.argv[29])
 min_antfly_tok_s = float(sys.argv[30])
 max_antfly_tok_s_cv = float(sys.argv[31])
 require_graph_replay = sys.argv[32].lower() not in {"0", "false", "off", "no"}
-require_generated_attention = sys.argv[33].lower() not in {"0", "false", "off", "no"}
-require_lm_head_argmax = sys.argv[34].lower() not in {"0", "false", "off", "no"}
-effective_generated_attention = sys.argv[35]
-effective_lm_head_argmax = sys.argv[36]
+require_lm_head_argmax = sys.argv[33].lower() not in {"0", "false", "off", "no"}
+effective_lm_head_argmax = sys.argv[34]
 expected_llama_eval_runs = llama_tokens - 1
 
 llama_patterns = {
@@ -519,7 +513,6 @@ for index in range(1, repeats + 1):
     antfly_persistent_replays = int(cuda.get("graph_capture_persistent_replays") or 0)
     antfly_discards = int(cuda.get("graph_capture_discards") or 0)
     antfly_capacity_skips = int(cuda.get("graph_capture_capacity_skips") or 0)
-    antfly_generated_attention = int(cuda.get("launch_attention_gqa_decode_generated") or 0)
     antfly_lm_head_argmax = int(cuda.get("lm_head_argmax_fused_q4_0_q8_1") or 0)
     antfly_lm_head_argmax_fallbacks = int(cuda.get("lm_head_argmax_q4_0_q8_1_fallbacks") or 0)
     antfly_precompute = int(cuda.get("gated_down_fused_q4_0_precompute") or 0)
@@ -622,7 +615,6 @@ for index in range(1, repeats + 1):
             "antfly_persistent_replays": antfly_persistent_replays,
             "antfly_discards": antfly_discards,
             "antfly_capacity_skips": antfly_capacity_skips,
-            "antfly_generated_attention": antfly_generated_attention,
             "antfly_lm_head_argmax": antfly_lm_head_argmax,
             "antfly_lm_head_argmax_fallbacks": antfly_lm_head_argmax_fallbacks,
             "antfly_gated_down_precompute": antfly_precompute,
@@ -696,7 +688,6 @@ summary = {
         "antfly_cuda_prefill_first_token_coalesce_tokens": antfly_cuda_prefill_first_token_coalesce_tokens,
         "antfly_cuda_profile_prefill_ops": antfly_cuda_profile_prefill_ops,
         "antfly_rms_norm_bf16_mirror": antfly_rms_norm_bf16_mirror,
-        "antfly_generated_attention_decode": effective_generated_attention,
         "antfly_q4_0_q8_1_lm_head_argmax": effective_lm_head_argmax,
     },
     "antfly_total_ms": stats(antfly_totals),
@@ -759,9 +750,6 @@ summary["ok_graph_replay"] = (not require_graph_replay) or all(
     and row["antfly_capacity_skips"] == 0
     for row in rows
 )
-summary["ok_generated_attention"] = (not require_generated_attention) or all(
-    row["antfly_generated_attention"] > 0 for row in rows
-)
 summary["ok_lm_head_argmax"] = (not require_lm_head_argmax) or all(
     row["antfly_lm_head_argmax"] > 0 and row["antfly_lm_head_argmax_fallbacks"] == 0
     for row in rows
@@ -772,7 +760,7 @@ summary["ok"] = all((
     summary["ok_qat_prefill_linear_rows8_c4"], summary["ok_llama_throughput_ratio"],
     summary["ok_comparable_throughput_ratio"], summary["ok_antfly_tok_s"],
     summary["ok_antfly_tok_s_cv"], summary["ok_graph_replay"],
-    summary["ok_generated_attention"], summary["ok_lm_head_argmax"],
+    summary["ok_lm_head_argmax"],
 ))
 
 (out_dir / "paired_summary.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -788,7 +776,6 @@ with (out_dir / "paired_summary.tsv").open("w", encoding="utf-8") as f:
         "antfly_persistent_replays",
         "antfly_discards",
         "antfly_capacity_skips",
-        "antfly_generated_attention",
         "antfly_lm_head_argmax",
         "antfly_lm_head_argmax_fallbacks",
         "antfly_gated_down_precompute",
@@ -905,8 +892,6 @@ if not summary["ok"]:
         )
     if not summary["ok_graph_replay"]:
         print("CUDA graph replay gate failed: insufficient persistent replays or nonzero discard/capacity skip", file=sys.stderr)
-    if not summary["ok_generated_attention"]:
-        print("Generated attention gate failed: expected nonzero generated decode-attention hits", file=sys.stderr)
     if not summary["ok_lm_head_argmax"]:
         print("LM-head gate failed: expected generated Q4_0 x Q8_1 argmax hits with zero fallbacks", file=sys.stderr)
     raise SystemExit(1)
