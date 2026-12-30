@@ -14928,6 +14928,9 @@ fn plannedAudioEncoder(cb: *const ComputeBackend, allocator: std.mem.Allocator, 
     if (cb.kind() == .native or !plan_mod.requested()) return forward.run(cb);
     var options = plan_mod.optionsFor(cb);
     options.adopt_foreign = true;
+    // Its rows and the request's weight handles are new tensors each
+    // request: named by first use, one recording guides every request.
+    options.foreign_by_order = true;
     // As for the vision tower: the backend's norm and residual fusions
     // change the encoder's bits.
     options.rewrites = &.{};
