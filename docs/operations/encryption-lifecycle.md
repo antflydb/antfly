@@ -87,9 +87,22 @@ with public and decryption grants.
 For a [local cohort](../../scripts/recovery/operation_fleet.py), `spec` contains
 only `members`, an ordered list of 1–32 complete local plans. Use distinct
 IDs, disjoint directories, limits within the parent's budget and a common
-operation, table and rewrap scope where applicable. **Publication and
-reclamation proceed one member at a time.** Fence the cohort and resume
-only the parent.
+operation, table and rewrap scope where applicable. Fence the cohort and
+resume only the parent.
+
+- Execution and cancellation rotate through unfinished members. A turn
+  writes at most one member. A lost reply retries that same member.
+  Publication and reclamation follow the approved order, one member at a time.
+- All work in a call shares one deadline. A writer reuses the row and
+  memory budgets. Cold verification checks the whole cohort. For restores,
+  set the parent `max_rows` to cover the sum of all probes. Two members
+  with two probes each require at least four.
+- Set the parent `max_bytes` to cover all cold inputs together. Count each
+  restore member's largest archive, declared expansion or restored tree.
+  For managed files include every generation the operation must open,
+  including historical predecessors. The controller checks measured growth
+  before acknowledging a native batch. Reserve separate disk headroom for
+  the batch itself.
 
 ## Rewrap or rotate a portable archive
 
@@ -112,6 +125,22 @@ antfly_operation() {
 antfly_operation plan
 antfly_operation status
 ```
+
+To avoid writing another copy of an approved plan, supply `--plan -` and
+stream one JSON document from a private pipe. Close the pipe to finish input.
+The 1 MiB limit and command deadline include this read. Supply the same plan
+on every invocation. The controller binds the canonical JSON digest to the
+checkpoint, so switching between file and pipe preserves operation identity.
+Keep secrets in their separate files. Plans contain paths and fingerprints.
+
+Validate controller output against the
+[lifecycle report schema](encryption-operation-report-v1.schema.json).
+The schema accepts exactly one of three response types. A durable operation
+report carries `plan.version`. Both the capability list and a compact
+invocation error carry a top-level `version`. If the CLI returns only an
+invocation error, fetch `status` again before deciding whether to retry.
+The controller authenticates the checkpoint and admits each turn. Schema
+validation alone cannot prove that recovery succeeded.
 
 Review `plan.plan_sha256` and the scope, dependencies, estimates and
 prerequisites under `plan`. A preview creates no checkpoint. Copy the reviewed
@@ -151,6 +180,7 @@ has no rejoin step.
 | Need to cancel | While `publication_started=false`, repeat `cancel --if-match "$CHECKPOINT"` with the latest digest until `cancelled`. Inspect `evidence.cancel` for retained staging or changed envelopes. Keep both keyrings and verify any required rejoin. |
 | `publication_started=true` | Cancellation is closed from the first publication intent. Reconcile the original job or file under the same operation. |
 | Timeout, busy controller, lost reply or stale digest | Read `status` without `--if-match`. Compare the plan, revision and checkpoint to the last receipt. A `claimed` turn may already have written data. Retry the same operation with the fresh digest. Never resubmit manually. |
+| `observation_unavailable` | Hold the current checkpoint. Restore the live observer, read status and retry the same turn. No earlier observation can authorize a retry. |
 | `rejected`, changed inputs or missing checkpoint | Hold the fence. Investigate identity, permissions, quorum and evidence freshness. Reconcile existing writes before approving replacement work. |
 | `finished=true` | Check `phase`. Only `complete` indicates success. Archive the report and retain the authenticated checkpoint. |
 

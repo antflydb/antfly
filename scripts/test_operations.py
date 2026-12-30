@@ -28,6 +28,20 @@ import pytest
 from recovery import operations as ops
 
 
+def test_streamed_plan_needs_eof_before_the_deadline():
+    import encryption_operation as cli
+    from recovery.evidence import RecoveryDeadlineExceeded
+
+    reader, writer = os.pipe()
+    try:
+        os.write(writer, b"{}")
+        with pytest.raises(RecoveryDeadlineExceeded):
+            cli._streamed_plan(reader, time.monotonic() + 0.02)
+    finally:
+        os.close(reader)
+        os.close(writer)
+
+
 class Crash(BaseException):
     pass
 

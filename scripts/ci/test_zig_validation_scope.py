@@ -1085,6 +1085,11 @@ class ZigValidationScopeTests(unittest.TestCase):
                 "\n      - name: ", 1
             )[0]
 
+        contract = step("Check the encryption controller report contract")
+        self.assertIn(
+            "uv run --locked --project scripts python scripts/test_encryption_operation_schema.py",
+            contract,
+        )
         proofs = step("Verify managed Raft proofs and terminal journal retirement")
         self.assertIn('python_bin="$(uv run --locked --project e2e/antfly ', proofs)
         self.assertIn('ANTFLY_RETAINED_TEST_PYTHON="$python_bin"', proofs)
@@ -1163,6 +1168,8 @@ class ZigValidationScopeTests(unittest.TestCase):
             "scripts/pgwire_drivers/rust/src/main.rs",
             "scripts/test_pgwire_drivers.py",
             "scripts/recovery/checkpoint_archive.py",
+            "scripts/test_encryption_operation_schema.py",
+            "docs/operations/encryption-operation-report-v1.schema.json",
             "scripts/test_checkpoint_archive.py",
             "scripts/test_checkpoint_journal_retention.py",
             "scripts/bench/cluster_portable_backup.py",

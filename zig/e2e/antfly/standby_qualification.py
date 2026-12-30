@@ -159,8 +159,9 @@ def _controller(home, plan):
     state.mkdir(mode=0o700)
     secret = home / "controller"
     _secret(secret)
-    source = home / "plan"
-    source.write_text(json.dumps(plan))
+    # Feed each controller the same plan without persisting a second
+    # copy of the topology. The journal pins its canonical digest.
+    source = json.dumps(plan, allow_nan=False).encode()
     command = [
         sys.executable,
         "-B",
@@ -168,7 +169,7 @@ def _controller(home, plan):
         _RECOVERY_WORKER,
         _SCRIPTS,
         "--plan",
-        source,
+        "-",
         "--state-dir",
         state,
         "--controller-secret-file",
@@ -179,7 +180,7 @@ def _controller(home, plan):
 
     def turn(action, *options):
         reply = subprocess.run(
-            [*command, action, *options], capture_output=True, timeout=130
+            [*command, action, *options], input=source, capture_output=True, timeout=130
         )
         assert reply.stdout, (action, reply.returncode)
         report = json.loads(reply.stdout)
@@ -245,7 +246,7 @@ def _confirm_rejoin(cluster, plan, turn, report, ready):
                 raise
             current = turn("status")
             assert current["phase"] == "retire" and current["claimed"]
-            assert current["error"] == "rejected"
+            assert current["error"] == "observation_unavailable"
             assert current["attempts"] == report["attempts"] + 1
             for field in ("plan", "evidence", "progress_sha256", "turns"):
                 assert current[field] == report[field], field

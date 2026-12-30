@@ -1,0 +1,307 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:antfly:schema:encryption-operation-report:v1",
+  "title": "Antfly encryption lifecycle report v1",
+  "description": "One JSON document on stdout from scripts/encryption_operation.py. Inspect the process exit status and error, including on retries. Validation describes the public report shape. The controller verifies the authenticated checkpoint, adapter evidence and live admission separately.",
+  "oneOf": [
+    { "$ref": "#/$defs/operationReport" },
+    { "$ref": "#/$defs/invocationError" },
+    { "$ref": "#/$defs/capabilities" }
+  ],
+  "$defs": {
+    "backend": { "enum": ["local", "raft", "quepaxa", "hot_standby"] },
+    "operation": { "enum": ["migrate", "rotate", "rewrap", "recover", "restore", "reconcile", "retire"] },
+    "gate": { "enum": ["resume", "retirement_approval", "stopped_recovery", "cold_rejoin"] },
+    "error": { "enum": ["deadline", "interrupted", "busy", "rejected", "io", "adapter", "observation_unavailable"] },
+    "sha256": { "type": "string", "minLength": 64, "maxLength": 64, "pattern": "^[0-9a-f]{64}$" },
+    "counter": { "type": "integer", "minimum": 0, "maximum": 9223372036854775807 },
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "not": { "pattern": "[\\u0000-\\u001f\\u007f-\\u009f]" }
+    },
+    "invocationError": {
+      "description": "The invocation failed without a report for a durable turn. Recheck status before retrying.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "error", "finished"],
+      "properties": {
+        "version": { "const": 1 },
+        "error": { "$ref": "#/$defs/error" },
+        "finished": { "const": false }
+      }
+    },
+    "capabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "phases", "actions", "terminal", "gates", "capabilities"],
+      "properties": {
+        "version": { "const": 1 },
+        "phases": { "const": ["plan", "validate", "prepare", "execute", "verify", "publish", "retire"] },
+        "actions": { "const": ["plan", "status", "advance", "pause", "resume", "cancel"] },
+        "terminal": { "const": ["complete", "cancelled"] },
+        "gates": {
+          "type": "array",
+          "minItems": 4,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/gate" }
+        },
+        "capabilities": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["backend", "operation", "scope", "spec_scope", "cold_rejoin", "cohort"],
+            "properties": {
+              "backend": { "$ref": "#/$defs/backend" },
+              "operation": { "$ref": "#/$defs/operation" },
+              "scope": { "$ref": "#/$defs/text" },
+              "spec_scope": {
+                "description": "Omit spec.scope when this is null. Otherwise supply this exact selector.",
+                "anyOf": [{ "$ref": "#/$defs/text" }, { "type": "null" }]
+              },
+              "cold_rejoin": { "type": "boolean" },
+              "cohort": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    "plan": {
+      "description": "The controller's public plan description. Each adapter supplies its scope, dependencies, nonnegative estimates and prerequisites.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "operation_id", "operation", "backend", "plan_sha256", "limits", "scope", "dependencies", "estimated", "prerequisites"],
+      "properties": {
+        "version": { "const": 1 },
+        "operation_id": {
+          "type": "string",
+          "minLength": 32,
+          "maxLength": 32,
+          "pattern": "^[0-9a-f]{32}$",
+          "not": { "const": "00000000000000000000000000000000" }
+        },
+        "operation": { "$ref": "#/$defs/operation" },
+        "backend": { "$ref": "#/$defs/backend" },
+        "plan_sha256": { "$ref": "#/$defs/sha256" },
+        "limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["max_rows", "memory_bytes", "max_bytes", "concurrency"],
+          "properties": {
+            "max_rows": { "type": "integer", "minimum": 1, "maximum": 256 },
+            "memory_bytes": { "type": "integer", "minimum": 4194304, "maximum": 1125899906842624 },
+            "max_bytes": { "$ref": "#/$defs/counter", "minimum": 1 },
+            "concurrency": { "const": 1 }
+          }
+        },
+        "scope": { "$ref": "#/$defs/text" },
+        "dependencies": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/text" } },
+        "estimated": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": { "$ref": "#/$defs/text" },
+          "additionalProperties": { "$ref": "#/$defs/counter" }
+        },
+        "prerequisites": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/text" } }
+      }
+    },
+    "progress": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "rows": { "$ref": "#/$defs/counter" },
+        "files": { "$ref": "#/$defs/counter" },
+        "bytes": { "$ref": "#/$defs/counter" },
+        "members": { "$ref": "#/$defs/counter" },
+        "batches": { "$ref": "#/$defs/counter" },
+        "job_id": { "type": "string", "pattern": "^[1-9][0-9]{0,18}$", "not": { "pattern": "[^0-9]" } },
+        "stopped_verified": { "const": true }
+      }
+    },
+    "receipt": {
+      "description": "An adapter-specific public receipt. The aggregate private checkpoint, including receipts, is bounded to 256 KiB by the controller. Preserve additional receipt fields.",
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": { "$ref": "#/$defs/text" },
+      "properties": {
+        "requires_cold_rejoin": { "type": "boolean" },
+        "requires_stopped_recovery": { "type": "boolean" }
+      },
+      "additionalProperties": true
+    },
+    "operationReport": {
+      "description": "All lifecycle actions return this shape, including durable errors. The phase names the next step. Only complete indicates success. Compare checkpoint_sha256 before another turn.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "plan", "phase", "revision", "attempts", "turns", "claimed", "paused", "publication_started",
+        "evidence", "error", "checkpoint_sha256", "progress_sha256", "progress", "finished", "wait_for"
+      ],
+      "properties": {
+        "plan": { "$ref": "#/$defs/plan" },
+        "phase": { "type": "string" },
+        "revision": { "$ref": "#/$defs/counter" },
+        "attempts": { "$ref": "#/$defs/counter" },
+        "turns": { "$ref": "#/$defs/counter" },
+        "claimed": { "type": "boolean" },
+        "paused": { "type": "boolean" },
+        "publication_started": { "type": "boolean" },
+        "error": { "anyOf": [{ "$ref": "#/$defs/error" }, { "type": "null" }] },
+        "checkpoint_sha256": { "$ref": "#/$defs/sha256" },
+        "progress_sha256": { "$ref": "#/$defs/sha256" },
+        "progress": { "$ref": "#/$defs/progress" },
+        "finished": { "type": "boolean" },
+        "wait_for": { "anyOf": [{ "$ref": "#/$defs/gate" }, { "type": "null" }] },
+        "required_approval": { "$ref": "#/$defs/sha256" },
+        "evidence": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "verify": { "$ref": "#/$defs/receipt" },
+            "publish": { "$ref": "#/$defs/receipt" },
+            "retire": { "$ref": "#/$defs/receipt" },
+            "cancel": { "$ref": "#/$defs/receipt" }
+          }
+        }
+      },
+      "allOf": [
+        { "$ref": "#/$defs/phaseEvidence" },
+        { "$ref": "#/$defs/externalGate" },
+        {
+          "if": { "properties": { "phase": { "enum": ["complete", "cancelled"] } } },
+          "then": { "properties": { "finished": { "const": true }, "paused": { "const": false }, "claimed": { "const": false } } },
+          "else": { "properties": { "finished": { "const": false } } }
+        },
+        {
+          "if": { "properties": { "claimed": { "const": false } } },
+          "then": { "properties": { "error": { "type": "null" } } }
+        },
+        {
+          "if": { "properties": { "progress": { "required": ["job_id"] } } },
+          "then": {
+            "properties": {
+              "plan": {
+                "properties": {
+                  "backend": { "enum": ["raft", "quepaxa", "hot_standby"] },
+                  "operation": { "enum": ["restore", "migrate"] }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "phaseEvidence": {
+      "description": "Require exactly the receipts for the durable phase. Publication may take multiple turns.",
+      "oneOf": [
+        {
+          "properties": {
+            "phase": { "enum": ["plan", "validate", "prepare", "execute", "verify", "cancel"] },
+            "publication_started": { "const": false },
+            "evidence": { "maxProperties": 0 }
+          },
+          "if": { "properties": { "phase": { "const": "plan" } } },
+          "then": { "properties": { "claimed": { "const": false } } }
+        },
+        {
+          "properties": {
+            "phase": { "const": "publish" },
+            "evidence": { "required": ["verify"], "maxProperties": 1 }
+          },
+          "if": { "properties": { "claimed": { "const": true } } },
+          "then": { "properties": { "publication_started": { "const": true } } }
+        },
+        {
+          "properties": {
+            "phase": { "const": "retire" },
+            "publication_started": { "const": true },
+            "evidence": { "required": ["verify", "publish"], "maxProperties": 2 }
+          }
+        },
+        {
+          "properties": {
+            "phase": { "const": "complete" },
+            "publication_started": { "const": true },
+            "evidence": { "required": ["verify", "publish", "retire"], "maxProperties": 3 }
+          }
+        },
+        {
+          "properties": {
+            "phase": { "const": "cancelled" },
+            "publication_started": { "const": false },
+            "evidence": { "required": ["cancel"], "maxProperties": 1 }
+          }
+        }
+      ]
+    },
+    "needsRejoin": {
+      "properties": {
+        "phase": { "const": "retire" },
+        "plan": { "properties": { "operation": { "not": { "const": "retire" } } } },
+        "evidence": {
+          "properties": {
+            "publish": {
+              "required": ["requires_cold_rejoin"],
+              "properties": { "requires_cold_rejoin": { "const": true } }
+            }
+          }
+        }
+      }
+    },
+    "stoppedCheck": {
+      "properties": {
+        "evidence": {
+          "properties": {
+            "publish": {
+              "required": ["requires_stopped_recovery"],
+              "properties": { "requires_stopped_recovery": { "const": true } }
+            }
+          }
+        }
+      }
+    },
+    "externalGate": {
+      "description": "A pause takes precedence over any pending operator action. Approval remains bound to the same publication during a pause.",
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "phase": { "const": "retire" },
+              "plan": { "properties": { "operation": { "const": "retire" } } }
+            }
+          },
+          "then": { "required": ["required_approval"] },
+          "else": { "not": { "required": ["required_approval"] } }
+        },
+        {
+          "if": { "properties": { "progress": { "required": ["stopped_verified"] } } },
+          "then": { "allOf": [{ "$ref": "#/$defs/needsRejoin" }, { "$ref": "#/$defs/stoppedCheck" }] }
+        },
+        {
+          "if": { "properties": { "paused": { "const": true } } },
+          "then": { "properties": { "wait_for": { "const": "resume" } } },
+          "else": {
+            "if": { "required": ["required_approval"] },
+            "then": { "properties": { "wait_for": { "const": "retirement_approval" } } },
+            "else": {
+              "if": { "$ref": "#/$defs/needsRejoin" },
+              "then": {
+                "if": {
+                  "$ref": "#/$defs/stoppedCheck",
+                  "properties": { "progress": { "not": { "required": ["stopped_verified"] } } }
+                },
+                "then": { "properties": { "wait_for": { "const": "stopped_recovery" } } },
+                "else": { "properties": { "wait_for": { "const": "cold_rejoin" } } }
+              },
+              "else": { "properties": { "wait_for": { "type": "null" } } }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

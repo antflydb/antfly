@@ -219,7 +219,8 @@ class _RollingRewrap:
                 assert (
                     action == "advance"
                     and report["claimed"]
-                    and report["error"] in ("rejected", "deadline", "io", "busy")
+                    and report["error"]
+                    in ("rejected", "observation_unavailable", "deadline", "io", "busy")
                 ), (action, report["phase"], report["error"])
                 return None
             return report

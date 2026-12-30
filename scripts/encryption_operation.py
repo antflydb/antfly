@@ -24,7 +24,9 @@ cloud client or background job is started by this command.
 import argparse
 import json
 import math
+import os
 import re
+import select
 import sys
 import time
 from collections.abc import Callable
@@ -34,7 +36,7 @@ from pathlib import Path
 from managed_lifecycle import read_secret
 from recovery import operations
 from recovery.authority import pin_file, read_bytes
-from recovery.evidence import VerificationError, unique_fields
+from recovery.evidence import VerificationError, remaining_seconds, unique_fields
 from recovery.generations import current_generations
 from recovery.operations import require
 
@@ -220,10 +222,33 @@ def implementation(plan, checkpoint):
     return route.factory(plan, checkpoint)
 
 
+_MAX_PLAN_BYTES = 1024 * 1024
+
+
+def _streamed_plan(descriptor, deadline):
+    """Read one bounded plan from a private pipe under the invocation deadline."""
+    require(not os.isatty(descriptor), "expected non-interactive plan input")
+    poll = select.poll()
+    poll.register(descriptor, select.POLLIN)
+    data = bytearray()
+    while True:
+        # Drain a final partial write before accepting EOF. A producer which
+        # still holds the pipe open must not outlive the controller deadline.
+        timeout = math.ceil(min(remaining_seconds(deadline), 60) * 1000)
+        if not poll.poll(timeout):
+            continue
+        remaining_seconds(deadline)
+        chunk = os.read(descriptor, min(65536, _MAX_PLAN_BYTES + 1 - len(data)))
+        if not chunk:
+            return data
+        data.extend(chunk)
+        require(len(data) <= _MAX_PLAN_BYTES, "plan exceeds size limit")
+
+
 def run(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=(*operations.ACTIONS, "capabilities"))
-    parser.add_argument("--plan", type=Path)
+    parser.add_argument("--plan", type=Path, help="plan file, or - for a private pipe")
     parser.add_argument("--state-dir", type=Path)
     parser.add_argument("--controller-secret-file", type=Path)
     parser.add_argument("--timeout-seconds", type=float, default=60)
@@ -251,11 +276,18 @@ def run(argv=None):
         "invalid turn limit",
     )
     deadline = time.monotonic() + args.timeout_seconds
-    plan_pin = pin_file(args.plan)
     operator_pin = pin_file(args.controller_secret_file)
-    plan = json.loads(
-        read_bytes(plan_pin, limit=1024 * 1024), object_pairs_hook=unique_fields
+    # The plan is a snapshot at EOF. Every retry must still match the
+    # canonical digest in the authenticated operation journal.
+    plan_pin = () if args.plan == Path("-") else pin_file(args.plan)
+    raw = (
+        read_bytes(plan_pin, limit=_MAX_PLAN_BYTES)
+        if plan_pin
+        else _streamed_plan(sys.stdin.fileno(), deadline)
     )
+    remaining_seconds(deadline)
+    plan = json.loads(raw, object_pairs_hook=unique_fields)
+    del raw
     require(
         type(plan) is dict
         and isinstance(plan.get("operation_id"), str)
