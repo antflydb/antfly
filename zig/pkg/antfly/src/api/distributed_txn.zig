@@ -21,6 +21,7 @@ const transactions_mod = @import("antfly_local_sources").storage_transactions;
 const tracing = @import("antfly_local_sources").tracing_antfly_trace_writer;
 const http_common = @import("antfly_local_sources").common_http_http_common;
 const write_outcome = @import("../replication/write_outcome.zig");
+const read_errors = @import("read_operational_errors.zig");
 const raft_host = @import("../raft/host.zig");
 const http_client_mod = @import("http_client.zig");
 const http_route_helpers = @import("http_route_helpers.zig");
@@ -2593,19 +2594,15 @@ fn retainedBeginOutcomeUnknown(err: anyerror) bool {
         isTransportUnavailable(err);
 }
 
+// A closed stream can fail over an observation or leave a mutation
+// ambiguous. Only delivery evidence can authorize another proposal.
 fn isTransportUnavailable(err: anyerror) bool {
+    if (read_errors.isReadEndpointFailure(err)) return true;
     return switch (err) {
         error.Timeout,
         error.ConnectionTimeout,
         error.ConnectionTimedOut,
-        error.ConnectionFailed,
-        error.ConnectionRefused,
-        error.ConnectionReset,
-        error.ConnectionResetByPeer,
-        error.ConnectionClosed,
-        error.NetworkUnreachable,
         error.NetworkDown,
-        error.HostUnreachable,
         error.DnsResolutionFailed,
         error.TemporaryNameServerFailure,
         error.NameServerFailure,
@@ -7045,6 +7042,7 @@ fn admittedCachedRoutes(authority: table_catalog.CatalogSource, names: []const [
 /// Only call after the decision authority confirmed the abort. A participant
 /// may have voted before losing its routing view, even on a read error.
 pub fn prepareFailureAfterAbort(err: anyerror) anyerror {
+    if (read_errors.isReadEndpointFailure(err)) return error.TransactionPrepareAbortedUnavailable;
     return switch (err) {
         error.RowPolicyDenied => error.TransactionPrepareAbortedRowPolicyDenied,
         error.StorageReadTemporarilyUnavailable,

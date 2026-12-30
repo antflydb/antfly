@@ -33770,8 +33770,6 @@ pub const DataServer = struct {
             error.ReadUnavailable,
             error.StorageReadTemporarilyUnavailable,
             error.GenerationTransitionActive,
-            error.EndOfStream,
-            error.HttpConnectionClosing,
             error.ReadIndexTimeout,
             error.CatalogRoutingSnapshotTimeout,
             error.TopologyChanged,
@@ -33882,7 +33880,7 @@ pub const DataServer = struct {
                     };
                     std.log.debug("DAG evidence read deferred group={d} node={d} err={s}", .{ group_id, target.remote.node_id, @errorName(err) });
                     const transport = @import("../api/read_operational_errors.zig");
-                    if (transport.isReadEndpointFailure(err) or err == error.UpstreamResponseTruncated or err == error.EndOfStream) {
+                    if (transport.isReadEndpointFailure(err)) {
                         if (router.vtable.observe_read_endpoint_failure) |observe| {
                             // Evidence reads are side effect free. Resolve another
                             // replica under the same budget and catalog fence.
