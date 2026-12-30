@@ -924,7 +924,7 @@ pub const TableHost = struct {
 
     pub fn deliverSuccessor(self: *TableHost, a: std.mem.Allocator, read: StatementRead, install: runtime.DataServer.SplitInstallation, selected: Activation.Range, verifier: KernelOwner.StatementVerifier, signer: *const Activation.StatementSigner) !Activation.Split.Installed {
         if (read.participant != null or selected.group != read.fence.route.group_id or selected.quepaxa == null or
-            !std.meta.eql(try self.preparedBaselineRange(read, install.plan.next, try install.plan.next.digest(a)), selected))
+            !std.meta.eql(try self.preparedBaselineRange(read, install.plan.next, install.plan.next_preparation), selected))
             return error.InvalidTimelineOwner;
         const entry = (try self.acquire(selected.group)) orelse return error.ReadUnavailable;
         defer self.release(entry);
@@ -2094,8 +2094,9 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const scope = request.scope;
             const group = request.group();
             const expected = request.expected_cut orelse return error.InvalidQuePaxaSplitCutover;
-            const decision = try Activation.Split.Decision.read(temp, delivery.decision);
-            const plan = try decision.split.prepare(temp, Activation.Receipt.from(decision.prior), decision.prior);
+            const opened = try Activation.Split.Decision.readPrepared(temp, delivery.decision);
+            const decision = opened.decision;
+            const plan = opened.plan;
             if (plan.next.metadata_group != scope.metadata_group or plan.next.table != scope.table_id or
                 !std.meta.eql(plan.next.incarnation, scope.metadata_incarnation) or decision.sequence != scope.sequence or
                 plan.transition != row.transition_id or plan.attempt != row.attempt_epoch or plan.source != row.source_group_id or
@@ -2407,9 +2408,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 before.voter.root != signer.root.root_incarnation) return error.InvalidTimelineOwner;
             const installed = try store.installedStatementRoute(a, group);
             defer installed.deinit();
-            try installed.value.verifyPreparation(a, prior, try prior.digest(a));
             const plan = if (early) null else try authorization.frozen.split.prepare(a, Activation.Receipt.from(prior), prior);
-            if (plan) |*prepared| try installed.value.verifySplitSide(a, prepared, .prior);
+            if (plan) |*prepared| {
+                try installed.value.verifySplitSide(a, prepared, .prior);
+            } else {
+                try installed.value.verifyPreparation(a, prior, try prior.digest(a));
+            }
             const until = owner.catalog.budget(null).nowNs() +| (deadline -| @import("antfly_platform").time.monotonicNs());
             var desc = try owner.loadDescriptorWithDeadline(a, group, input.table, until);
             defer desc.deinit(a);

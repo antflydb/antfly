@@ -142,9 +142,8 @@ pub const Mounted = struct {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
         const temp = arena.allocator();
-        const decoded = try Split.Decision.read(temp, decision_bytes);
-        const plan = try decoded.split.prepare(temp, activation.Receipt.from(decoded.prior), decoded.prior);
-        return fromPrepared(&plan, decoded.sequence, Split.Publication.identity(decision_bytes), record, owners);
+        const opened = try Split.Decision.readPrepared(temp, decision_bytes);
+        return fromPrepared(&opened.plan, opened.decision.sequence, Split.Publication.identity(decision_bytes), record, owners);
     }
 
     /// Apply already has a validated plan and identity for the durable

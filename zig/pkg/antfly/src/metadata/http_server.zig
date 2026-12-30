@@ -1025,8 +1025,7 @@ pub const AdminSource = struct {
         const action = input.parent orelse return error.InvalidTableTransitionFence;
         const term = try svc.statementLeaderTerm(request);
         const grant = try service.MetadataHttpService.statementParentGrant(svc, alloc, term, input.table, input.name, receiver, input.digest, action == .retire, request);
-        var reply = try routes.StatementParentReply.encode(alloc, receiver, try grant.descriptor.encode(alloc), grant.retirement);
-        reply.donor = grant.donor;
+        const reply = try routes.StatementParentReply.encode(alloc, receiver, try grant.descriptor.encode(alloc), grant.retirement, grant.donor);
         if (try svc.statementLeaderTerm(request) != term) return error.NotLeader;
         try request.ensureActive();
         return reply;

@@ -340,8 +340,9 @@ pub const Intent = struct {
         for ([_]u64{ self.metadata_group, self.table, self.generation, self.baseline, self.ranges.len }) |n| number(&hash, n);
         for (self.ranges) |r| {
             const p = r.placement;
+            const domain = try r.domain(self.table);
             if ((try groups.getOrPut(a, r.group)).found_existing or
-                (try domains.getOrPut(a, try r.domain(self.table))).found_existing)
+                (try domains.getOrPut(a, domain)).found_existing)
                 return error.InvalidTableTransitionFence;
             number(&hash, @intFromBool(r.quepaxa != null));
             if (r.quepaxa) |config| try config.bind(&hash);
@@ -354,7 +355,6 @@ pub const Intent = struct {
             if (p.root == 0) return error.InvalidTimelineOwner;
             std.mem.writeInt(u128, &signer, p.root, .big);
             hash.update(&signer);
-            const domain = try r.domain(self.table);
             hash.update(&domain);
         }
         var out: [32]u8 = undefined;
@@ -632,6 +632,23 @@ pub const Split = struct {
         parent_key: StatementPin,
         other_parent_key: ?StatementPin = null,
 
+        /// Request-local only. Carry the validated cut through the worker
+        /// so accepting the cluster identity and installing the successor
+        /// do not parse the full cover again. The wire remains unchanged.
+        pub const Checked = struct {
+            delivery: Delivery,
+            decision: Decision,
+            plan: Prepared,
+        };
+
+        pub fn checkInArena(self: Delivery, a: std.mem.Allocator, table: u64, group: u64, expected: [32]u8) !Checked {
+            if (!std.meta.eql(Publication.identity(self.decision), expected)) return error.InvalidTableTransitionFence;
+            const parsed = try Decision.readPrepared(a, self.decision);
+            if (parsed.decision.prior.table != table) return error.InvalidTableTransitionFence;
+            try Parents.verifyDelivery(&parsed.plan, group, &parsed.decision, self.parent_key, self.other_parent_key);
+            return .{ .delivery = self, .decision = parsed.decision, .plan = parsed.plan };
+        }
+
         // The owner boundary carries a counted key vector in delivery order.
         // An unaffected range in a merge still verifies only one predecessor.
         pub fn encodeProjection(self: Delivery, a: std.mem.Allocator) ![]u8 {
@@ -719,6 +736,10 @@ pub const Split = struct {
         receiver_slot: usize = 0,
         plan: [32]u8,
         prior_cut: [32]u8,
+        // Retain the physical digests that formed plan. A later replay
+        // compares against them instead of hashing each side twice.
+        prior_preparation: [32]u8,
+        next_preparation: [32]u8,
         prior_epoch: u64,
         next_epoch: u64,
         // Borrow the already checked activation cover. Never deserialize
@@ -1189,6 +1210,19 @@ pub const Split = struct {
             return buf.toOwnedSlice();
         }
 
+        /// Both values borrow the same arena. Parsing reconstructs the
+        /// physical plan to validate the proof window and its positions.
+        /// This is never decoded from the peer as a Prepared object.
+        pub const Parsed = struct {
+            decision: Decision,
+            plan: Prepared,
+
+            fn takeDecision(self: Parsed, a: std.mem.Allocator) Decision {
+                a.free(self.plan.next.ranges);
+                return self.decision;
+            }
+        };
+
         /// Arena-owned. Reconstruct omitted fields from the authenticated
         /// cut. Apply must still compare the live fence and verify every
         /// signature against the enrolled placement in its metadata txn.
@@ -1201,15 +1235,19 @@ pub const Split = struct {
         pub fn readForDelivery(a: std.mem.Allocator, bytes: []const u8, receiver: ?u64) !Decision {
             const projection = try evidence_pages.Projection.read(bytes);
             if (projection.receiver != null) return error.InvalidTableTransitionFence;
-            return decodeDecision(a, bytes, projection, receiver);
+            return (try decodeDecision(a, bytes, projection, receiver)).takeDecision(a);
         }
 
         pub fn read(a: std.mem.Allocator, bytes: []const u8) !Decision {
+            return (try readPrepared(a, bytes)).takeDecision(a);
+        }
+
+        pub fn readPrepared(a: std.mem.Allocator, bytes: []const u8) !Parsed {
             const projection = try evidence_pages.Projection.read(bytes);
             return decodeDecision(a, bytes, projection, projection.receiver);
         }
 
-        fn decodeDecision(a: std.mem.Allocator, bytes: []const u8, projection: evidence_pages.Projection, receiver: ?u64) !Decision {
+        fn decodeDecision(a: std.mem.Allocator, bytes: []const u8, projection: evidence_pages.Projection, receiver: ?u64) !Parsed {
             const merge = std.mem.startsWith(u8, projection.compact, "SMD1");
             if (bytes.len > limit or !hasHeader(bytes)) return error.InvalidTableTransitionFence;
             var r: std.Io.Reader = .fixed(projection.compact[4..]);
@@ -1220,7 +1258,7 @@ pub const Split = struct {
             };
         }
 
-        fn parse(a: std.mem.Allocator, r: *std.Io.Reader, merge: bool, projection: evidence_pages.Projection, receiver: ?u64) !Decision {
+        fn parse(a: std.mem.Allocator, r: *std.Io.Reader, merge: bool, projection: evidence_pages.Projection, receiver: ?u64) !Parsed {
             const header = try Freeze.parseHeader(a, r, true, merge);
             const freeze = header.request;
             const prior = freeze.prior;
@@ -1241,7 +1279,7 @@ pub const Split = struct {
                 route.* = try readRange(&record);
             }
             const plan = try cut.prepare(a, Receipt.from(prior), prior);
-            defer a.free(plan.next.ranges);
+            errdefer a.free(plan.next.ranges);
             const delivered_to = if (count > evidence_pages.per_page) receiver else null;
             const span = if (delivered_to) |id|
                 try evidence_pages.Window.parents(&plan, id)
@@ -1271,7 +1309,10 @@ pub const Split = struct {
                 _ = try Frozen.validatePair(&plan, sequence, proofs[parent..][0..2].*);
             }
             try projection.attach(&plan, proofs);
-            return .{ .prior = prior, .split = cut, .sequence = sequence, .proofs = proofs, .delivered_to = delivered_to };
+            return .{
+                .decision = .{ .prior = prior, .split = cut, .sequence = sequence, .proofs = proofs, .delivered_to = delivered_to },
+                .plan = plan,
+            };
         }
     };
 
@@ -1988,6 +2029,8 @@ pub const Split = struct {
             .receiver_slot = receiver_slot,
             .plan = plan,
             .prior_cut = active.digest,
+            .prior_preparation = prior,
+            .next_preparation = prepared,
             .prior_epoch = self.prior_epoch,
             .next_epoch = self.next_epoch,
             .prior = current,
@@ -2237,7 +2280,9 @@ pub const Ack = struct {
         } else if (route.quepaxa != null) return error.InvalidTimelineOwner;
         if (!std.meta.eql(route.placement, placement) or signer.root.root_incarnation != placement.root) return error.InvalidTimelineOwner;
         const installed = try verifyInstalled(intent, record, route, db);
-        return signOrdered(a, intent, ordinal, installed, signer, prefix);
+        // verifyPreparation above already compared the complete immutable
+        // intent with the accepted digest, including every placement.
+        return signChecked(accepted, intent, ordinal, installed, signer, prefix);
     }
 
     /// A voter can already hold the installed cut when a sibling loses
@@ -2585,7 +2630,16 @@ test "metadata raft apply store statement frontier binds one native merge decisi
             const decoded = try Split.Delivery.decodeProjection(a, encoded, digest);
             try std.testing.expectEqualDeep(delivery, decoded);
             const recipient = if (decoded.other_parent_key != null) plan.destination else read.prior.ranges[0].group;
-            try Split.Parents.verifyDelivery(plan, recipient, &read, decoded.parent_key, decoded.other_parent_key);
+            const checked = try decoded.checkInArena(a, read.prior.table, recipient, digest);
+            try std.testing.expectEqualDeep(read, checked.decision);
+            try std.testing.expectEqualDeep(plan.*, checked.plan);
+            try std.testing.expectEqual(try read.prior.digest(a), checked.plan.prior_preparation);
+            try std.testing.expectEqual(try plan.next.digest(a), checked.plan.next_preparation);
+            try std.testing.expectError(error.InvalidTableTransitionFence, decoded.checkInArena(a, read.prior.table + 1, recipient, digest));
+            try std.testing.expectError(error.InvalidTableTransitionFence, decoded.checkInArena(std.testing.failing_allocator, read.prior.table, recipient, @splat(0)));
+            var changed = decoded;
+            changed.parent_key.pq_id[0] ^= 1;
+            try std.testing.expectError(error.InvalidTimelineOwner, changed.checkInArena(a, read.prior.table, recipient, digest));
             try std.testing.expectError(error.StorageKernelFailure, Split.Delivery.decodeProjection(a, encoded[0..32], digest));
             try std.testing.expectError(error.InvalidTableTransitionFence, Split.Delivery.decodeProjection(a, encoded, @splat(0)));
             encoded[0] = 3;
@@ -3003,7 +3057,12 @@ const StatementCoverFixture = struct {
         try t.expectError(error.InvalidTableTransitionFence, Split.Freeze.pendingDestination(projected, true));
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
-        const selected = try Split.Decision.read(arena.allocator(), projected);
+        const delivery = Split.Delivery{ .decision = projected, .parent_key = signer.pin(), .other_parent_key = signer.pin() };
+        const expected = Split.Publication.identity(packed_body.body);
+        const checked = try delivery.checkInArena(arena.allocator(), prior.table, receiver.group, expected);
+        const selected = checked.decision;
+        try t.expectEqualDeep(plan, checked.plan);
+        try t.expectError(error.InvalidTimelineOwner, delivery.checkInArena(arena.allocator(), prior.table, prior.ranges[0].group, expected));
         try t.expectEqual(receiver.group, selected.delivered_to.?);
         try t.expectEqual(2, selected.proofs.len);
         try t.expectEqualDeep(proofs[plan.parent_start..][0..2].*, selected.proofs[0..2].*);

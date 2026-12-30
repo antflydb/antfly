@@ -592,7 +592,8 @@ pub const MetadataHttpClient = struct {
         return .{ .descriptor = descriptor, .retirement = reply.value.retirement, .donor = donor };
     }
 
-    pub fn fetchStatementSplitDelivery(self: *MetadataHttpClient, base_uri: []const u8, table: u64, name: []const u8, group: u64, digest: [32]u8, budget: RequestBudget) !@import("storage/statement_activation.zig").Split.Delivery {
+    /// The delivery and its checked plan share the request arena.
+    pub fn fetchStatementSplitDeliveryInArena(self: *MetadataHttpClient, a: std.mem.Allocator, base_uri: []const u8, table: u64, name: []const u8, group: u64, digest: [32]u8, budget: RequestBudget) !@import("storage/statement_activation.zig").Split.Delivery.Checked {
         const activation = @import("storage/statement_activation.zig");
         if (self.internal_service == null) return error.Unauthorized;
         try ensureRoutingBudget(budget);
@@ -602,18 +603,14 @@ pub const MetadataHttpClient = struct {
         defer self.alloc.free(body);
         var reply = try self.fetchCatalogReadAt(routes.StatementSplitReply, base_uri, .POST, routes.Routes.internal_statement_preparation, body, budget);
         defer reply.deinit();
-        const decision = try reply.value.decode(self.alloc, group);
-        errdefer self.alloc.free(decision);
-        if (!std.meta.eql(activation.Split.Publication.identity(decision), digest)) return error.InvalidTableTransitionFence;
-        var arena = std.heap.ArenaAllocator.init(self.alloc);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const cut = try activation.Split.Decision.read(a, decision);
-        if (cut.prior.table != table) return error.InvalidTableTransitionFence;
-        const plan = try cut.split.prepare(a, activation.Receipt.from(cut.prior), cut.prior);
-        try activation.Split.Parents.verifyDelivery(&plan, group, &cut, reply.value.parent_key, reply.value.other_parent_key);
+        const delivery = activation.Split.Delivery{
+            .decision = try reply.value.decode(a, group),
+            .parent_key = reply.value.parent_key,
+            .other_parent_key = reply.value.other_parent_key,
+        };
+        const checked = try delivery.checkInArena(a, table, group, digest);
         try ensureRoutingBudget(budget);
-        return .{ .decision = decision, .parent_key = reply.value.parent_key, .other_parent_key = reply.value.other_parent_key };
+        return checked;
     }
 
     pub fn fetchStatementPreparation(self: *MetadataHttpClient, base_uri: []const u8, table: u64, name: []const u8, digest: [32]u8, budget: RequestBudget) !std.json.Parsed(@import("storage/statement_activation.zig").Intent) {

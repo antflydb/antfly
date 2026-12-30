@@ -6655,6 +6655,14 @@ test "shard state snapshot recovers the installed statement route after owner re
             const other_route = try stale_epoch.prepare(a, active, intent);
             defer a.free(other_route.next.ranges);
             try std.testing.expectError(error.InvalidTableTransitionFence, prepareSplitSealTxn(&txn, a, 91, other_route, request.predecessor, request.ack));
+            // The logical route and epoch can still match when a caller
+            // substitutes a different physical signer after preparation.
+            var drifted = prepared;
+            var substituted = intent.ranges[0];
+            substituted.placement.root += 1;
+            drifted.prior.ranges = &.{substituted};
+            try std.testing.expectEqual(active.digest, drifted.prior.logicalDigest());
+            try std.testing.expectError(error.InvalidTableTransitionFence, prepareSplitSealTxn(&txn, a, 91, drifted, request.predecessor, request.ack));
             const seal = try prepareSplitSealTxn(&txn, a, 91, prepared, request.predecessor, request.ack);
             try std.testing.expectEqualDeep(bounds, seal.bounds);
             var stale = request;

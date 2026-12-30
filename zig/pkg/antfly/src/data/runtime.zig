@@ -27590,8 +27590,8 @@ pub const DataServer = struct {
                     },
                 };
                 defer response.deinit();
+                // fetchStatementPreparation matched the table and full digest.
                 const intent = response.value;
-                if (intent.table != table_id or !std.meta.eql(try intent.digest(alloc), self.digest)) return error.InvalidTableTransitionFence;
                 try remote.acceptMetadataIdentityWithBudget(intent.metadata_group, intent.incarnation, budget);
                 try request.ensureActive();
                 remote.noteMetadataAuthoritySuccess(index);
@@ -27886,8 +27886,11 @@ pub const DataServer = struct {
         local: struct { svc: *antfly.metadata_service.MetadataHttpService, term: u64 },
         remote: *RemoteMetadataSource,
 
-        fn load(self: @This(), a: std.mem.Allocator, table: []const u8, table_id: u64, group: u64, expected: [32]u8, request: antfly.public_api.operation.RequestContext) !ActivationControl.Split.Delivery {
-            if (self == .local) return self.local.svc.loadStatementSplitDelivery(a, self.local.term, table_id, group, expected, request);
+        fn load(self: @This(), a: std.mem.Allocator, table: []const u8, table_id: u64, group: u64, expected: [32]u8, request: antfly.public_api.operation.RequestContext) !ActivationControl.Split.Delivery.Checked {
+            if (self == .local) {
+                const delivery = try self.local.svc.loadStatementSplitDelivery(a, self.local.term, table_id, group, expected, request);
+                return delivery.checkInArena(a, table_id, group, expected);
+            }
             const source = self.remote;
             const until = try RemoteMetadataSource.requestDeadlineOnClock(request, source.awakeNs(), remote_metadata_linearizable_snapshot_timeout_ns);
             const cancellation = antfly.raft.transport.http_common.RequestCancellation.fromToken(request.cancellation);
@@ -27898,7 +27901,7 @@ pub const DataServer = struct {
                 try request.ensureActive();
                 const index = endpoints.index(attempt);
                 var client = source.metadataClient(a);
-                const delivery = client.fetchStatementSplitDelivery(source.base_uris[index], table_id, table, group, expected, budget) catch |err| switch (err) {
+                const checked = client.fetchStatementSplitDeliveryInArena(a, source.base_uris[index], table_id, table, group, expected, budget) catch |err| switch (err) {
                     error.OutOfMemory, error.Canceled, error.Cancelled, error.DeadlineExceeded, error.InvalidTableTransitionFence, error.InvalidTimelineOwner, error.InvalidTimelineRecord => return err,
                     else => {
                         // A follower cannot explain a failed authority read.
@@ -27906,13 +27909,11 @@ pub const DataServer = struct {
                         continue;
                     },
                 };
-                if (!std.meta.eql(ActivationControl.Split.Publication.identity(delivery.decision), expected)) return error.InvalidTableTransitionFence;
-                const cut = try ActivationControl.Split.Decision.read(a, delivery.decision);
-                if (cut.prior.table != table_id) return error.InvalidTableTransitionFence;
-                try source.acceptMetadataIdentityWithBudget(cut.prior.metadata_group, cut.prior.incarnation, budget);
+                const prior = checked.decision.prior;
+                try source.acceptMetadataIdentityWithBudget(prior.metadata_group, prior.incarnation, budget);
                 try request.ensureActive();
                 source.noteMetadataAuthoritySuccess(index);
-                return delivery;
+                return checked;
             }
             return last_error;
         }
@@ -28307,7 +28308,11 @@ pub const DataServer = struct {
 
         pub fn refresh(self: @This(), a: std.mem.Allocator, table: []const u8, group: u64) !void {
             try self.request.ensureActive();
-            const latest = try self.authority.load(a, table, self.plan.next.table, group, self.expected, self.request);
+            // Obtain fresh authority after preflight. Never reuse a prior
+            // response or retain the new decoded cover after the comparison.
+            var scratch = std.heap.ArenaAllocator.init(a);
+            defer scratch.deinit();
+            const latest = (try self.authority.load(scratch.allocator(), table, self.plan.next.table, group, self.expected, self.request)).delivery;
             if (!std.meta.eql(latest.parent_key, self.delivery.parent_key) or !std.meta.eql(latest.other_parent_key, self.delivery.other_parent_key) or
                 !std.mem.eql(u8, latest.decision, self.delivery.decision)) return error.InvalidTableTransitionFence;
         }
@@ -28343,10 +28348,11 @@ pub const DataServer = struct {
         var phase: enum { decision, descriptor, barrier, binding, mounted, predecessor, proposal, installed, receipt, revalidate } = .decision;
         errdefer if (trace_statement_rounds and phase != .barrier)
             std.log.warn("statement successor deferred group={d} phase={s}", .{ group, @tagName(phase) });
-        const delivery = try authority.load(a, table, table_id, group, expected, request);
-        const decision = try ActivationControl.Split.Decision.read(a, delivery.decision);
+        const checked = try authority.load(a, table, table_id, group, expected, request);
+        const delivery = checked.delivery;
+        const decision = checked.decision;
         const prior = decision.prior;
-        const plan = try decision.split.prepare(a, ActivationControl.Receipt.from(prior), prior);
+        const plan = checked.plan;
         const child = plan.kind == .split and group == plan.destination;
         const ordinal = (try plan.predecessors(group)).primary;
         const parent = prior.ranges[ordinal].group;
@@ -28839,7 +28845,14 @@ pub const DataServer = struct {
 
         const record = try store.installedStatementRoute(a, group);
         defer record.deinit();
-        try record.value.verifyPreparation(a, prior, try prior.digest(a));
+        const early = authorization == .aborting;
+        if (early and !retire) return error.InvalidTableTransitionFence;
+        const plan = if (early) null else try authorization.frozen.split.prepare(a, ActivationControl.Receipt.from(prior), prior);
+        if (plan) |*prepared| {
+            try record.value.verifySplitSide(a, prepared, .prior);
+        } else {
+            try record.value.verifyPreparation(a, prior, try prior.digest(a));
+        }
         const target = record.value.target();
         const digest = try target.admissionDigest(a);
         if (!std.mem.eql(u8, table, target.table)) return error.InvalidTimelineOwner;
@@ -28858,11 +28871,7 @@ pub const DataServer = struct {
         var mounted = route;
         mounted.placement = placement;
         mounted.primary_root = binding.root;
-        const early = authorization == .aborting;
-        if (early and !retire) return error.InvalidTableTransitionFence;
         if (early and !std.meta.eql(mounted, route)) return error.StatementPlacementChanged;
-        const plan = if (early) null else try authorization.frozen.split.prepare(a, ActivationControl.Receipt.from(prior), prior);
-        if (plan) |*prepared| try record.value.verifySplitSide(a, prepared, .prior);
         if (!retire and !std.meta.eql(mounted, route)) {
             if (readback != null) return error.TopologyChanged;
             // Never reinterpret a seal against a replacement plan. A

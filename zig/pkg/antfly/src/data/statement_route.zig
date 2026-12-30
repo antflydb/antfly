@@ -94,7 +94,7 @@ pub const Record = struct {
         const intent = if (side == .prior) plan.prior else plan.next;
         const epoch = if (side == .prior) plan.prior_epoch else plan.next_epoch;
         if (self.fence.topology_epoch != epoch) return error.InvalidTableTransitionFence;
-        try self.verifyPreparation(a, intent, try intent.digest(a));
+        try self.verifyPreparation(a, intent, if (side == .prior) plan.prior_preparation else plan.next_preparation);
     }
 
     pub fn target(self: *const Record) Target {
@@ -322,15 +322,16 @@ fn decodeSuccessor(a: std.mem.Allocator, group: u64, position: Position, bytes: 
     const body = try a.alloc(u8, size);
     defer a.free(body);
     decoder.decode(body, raw.decision) catch return error.InvalidTimelineRecord;
-    const cut = try Split.Decision.read(arena, body);
-    const plan = try cut.split.prepare(arena, Activation.Receipt.from(cut.prior), cut.prior);
+    const opened = try Split.Decision.readPrepared(arena, body);
+    const cut = opened.decision;
+    const plan = opened.plan;
     const parents = try Split.Parents.select(&plan, group, &cut, raw.parent_key, raw.other_parent_key);
     const mounted = for (plan.next.ranges) |r| {
         if (r.group == group) break r;
     } else return error.InvalidTimelineOwner;
     const successor = try parents.derive(&plan, mounted, raw.copy_predecessor, position);
     const target = Target{ .table = raw.table, .fence = &raw.fence, .descriptor = raw.descriptor };
-    var record = try Record.fromPreparation(a, plan.next, try plan.next.digest(a), target, position);
+    var record = try Record.fromPreparation(a, plan.next, plan.next_preparation, target, position);
     record.copy_predecessor = raw.copy_predecessor;
     if (raw.fence.topology_epoch != plan.next_epoch) return error.InvalidTableTransitionFence;
     return .{ .backing = .{ .successor = parsed }, .intent = plan.next, .record = record, .predecessor = successor.entry.predecessor, .authorization = Split.Publication.identity(body), .replacement = .{ .plan = plan, .parents = parents } };
