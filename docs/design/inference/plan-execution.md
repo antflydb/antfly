@@ -557,6 +557,129 @@ on this prompt, and left E4B where it was. The executor keeps the ordered
 kernels: the family's qualified token histories depend on their summation
 order, and 2.5% on one checkpoint does not pay for requalifying them.
 
+### Metal environment switches, 2026-12-30
+
+Every case on Metal now takes one path. At 2ad8251590,
+`zig/pkg/inference/src` and `zig/lib/tile` held 737 distinct quoted
+`"ANTFLY_METAL_*"` literals. Not all of them were switches: some were ABI
+macro names, stats fields, name tables or test fixtures. Each literal read at
+runtime was put in one of four classes:
+
+- (a) diagnostics: traces, stats, compare and bisect harnesses;
+- (b) route or kernel switches;
+- (c) tuning thresholds;
+- (d) dead names, set nowhere and read nowhere that matters.
+
+A route switch was folded to its default: the behaviour with the variable
+unset. The other arm was then deleted along with its helpers, harness modes
+and tests. A threshold became a named constant, or the existing shape rule
+where the code already chose by shape. Read helpers that took a variable name
+reduce to the capability or preset they defaulted to:
+
+- `appleSimdgroupFeatureEnabled(X, d)` becomes `appleSimdgroupDeviceDefault()`
+  (the Apple7 family check), with no device-name gate;
+- the LightOnOCR-3 per-feature variables become the `ANTFLY_LIGHTONOCR3_THROUGHPUT`
+  preset.
+
+| Class | Literals at 2ad8251590 | Outcome |
+| --- | ---: | --- |
+| (b) route and kernel switches | 500 or more | deleted: default path kept, other arm removed |
+| (c) tuning thresholds | about 25 | baked: named constants or the existing shape rule |
+| (d) dead names | about 15 | deleted |
+| (a) diagnostics | 113 | kept (list below) |
+| Not environment variables | 21 | kept: `QUANT_FORMAT_*`, `GENERATED_QUANT_EPILOGUE_*`, JIT slot names, `DEPLOYMENT_TARGET`, test fixtures |
+| Out of scope | 77 | kept: the whole-model route and live executor (`decoder_*_runtime.zig`, `gemma4_runtime.zig`, `graph/metal_executor.zig`, `native_generate.zig`'s live-executor switches, `DISABLE_LIVE_WHOLE_MODEL_EXECUTOR`), and the A4B residency and schedule switches (`*A4B*`, `RESIDENCY_KEEP_ALIVE_S`) A4B still uses. These go when the whole-model route is deleted. |
+| Measured | 5 | see below |
+
+In total, 525 of the 737 literals are gone from the source. The split between
+(b), (c) and (d) is approximate: the per-name sheets were lost to a scratch
+wipe, and these figures were rebuilt from the four parts' reports.
+
+Notable deletions:
+
+- **Generated small-batch routes.** All 25 `ENABLE_ANTFLY_*_SMALL_BATCH*`
+  gates are gone, along with `GENERATED_QUANT`,
+  `ENABLE/DISABLE_ANTFLY_GENERATED_QUANT` and the 12
+  `DISABLE_ANTFLY_*_SMALL_BATCH` names. The generated pipelines were off by
+  default and stay reachable through the kernel JIT, keyed by JIT slot:
+  `antfly_metal_runtime_candidate_gate` takes an `ANTFLY_METAL_JIT_SLOT_*`.
+  Metal artifacts in `quant_kernel_artifacts.json` carry no
+  `runtime_gate_env`.
+- **LightOnOCR-3 frame switch table** (`antfly_metal_frame_env_names`, 50
+  entries), the Qwen3.5 core and prefill switches, and the OCR policy-round A/B
+  harness in `server.zig`.
+- **Qwen3-VL prepared prefill fast path.** Both of its variables defaulted to
+  false and nothing set them, so the served route is unchanged.
+- **Gemma 4 vision and audio towers.** Frames, stream-ahead, lead frame,
+  deferred wait and MPP are always on. `ANTFLY_GEMMA4_AUDIO_HOST_OPS` stays.
+- **Metal compute and the partition executor:** 115 route switches, the
+  experimental output pools, resident-input promotion, and the decode
+  compare and dump harnesses.
+- **No measurement needed:**
+  - `DISABLE_PLANNED_COMPUTE_BARRIERS`: barriers always encode;
+  - `PARALLEL_ROW_KERNELS`: it only forced rows on the non-plan executor,
+    and plan frames already request them.
+- **`ROUTED_EXPERT_MMA`'s prompt-row widening** in the resident Inkling 2
+  Metal session. On the laptop (Inkling 2 Mini, 16 greedy tokens,
+  interleaved, identical text) the 4,106-token time to first token had a
+  median of 34.7 s off and 113.6 s on, with "on" slower in every pair. At
+  16,121 tokens the medians were 163.5 s off and 85.4 s on. The host was
+  loaded (load 15–22), so both rows are noisy. "On" was not faster at every
+  size, so the widening is deleted. A quiet 16K rerun is the open question
+  for the ops session.
+
+Diagnostics kept, all cheap when off:
+
+- stage timing: `STAGE_TIMING*`, `STAGE_DETAIL_MOE_*`;
+- traces: command-buffer and encoder timing (`TRACE_COMMAND_BUFFERS`,
+  `TRACE_ENCODER_TIMING*`), planned-step and prefill GPU busy, and the
+  partition op stats, loop profile, progress and residency stats;
+- `PLANNED_ACCESS_PROFILE`, `FORCE_DIAGNOSTIC_COMMAND_BUFFERS`, and the
+  owned-allocation peak snapshots;
+- reference and evidence hooks: the quantized-linear reference oracle
+  (`REFERENCE_RUNTIME_QUANT_LINEAR`), raw-logit and teacher-forced evidence
+  (`DUMP_GENERATE_LOGITS_F32`, `TEACHER_FORCE_TOKEN_IDS`), and the
+  per-family `TRACE_*` decline and route reasons.
+
+`ANTFLY_GEMMA4_AUDIO_HOST_OPS` (not an `ANTFLY_METAL_` name) is the audio
+encoder's bisect switch, and it stays.
+
+- **`ENABLE_LIGHTONOCR3_PREFILL_FFN`** (LightOnOCR-3 4B) is deleted, along
+  with its MPP BF16 gate/up fixed library and the `projection.direct` tile
+  entries that only it used. It also needed BF16 prefill inputs, which were
+  already folded off. Measured on stinkbug (ReleaseFast, `read` p50, text
+  identical in every arm), it was never faster than the F32 default:
+
+  | Rows | F32 default | BF16 inputs | BF16 inputs + fused FFN |
+  | ---: | ---: | ---: | ---: |
+  | 131 | 179.7 ms | +11.6% | +15.0% |
+  | 235 | 275.7 ms | +7.9% | +6.7% |
+  | 428 | 477.8 ms | +4.0% | +2.5% |
+  | 652 | 725.4 ms | +2.7% | +1.4% |
+
+- **`Q4_0_BATCH_INVARIANT` / `Q4_0_BATCH_FUSED_TAILS`** are not yet removed.
+  Several-row ops must match their one-row forms bit for bit, so the plan is
+  for the row-invariant cohort kernels to become the only 2–8-row Q4_0 path.
+  That change is on branch `plan-2106-metalenv-q4inv` (ba0241a6da), with text
+  identical everywhere it was checked. It is held because E4B prefill came out
+  slower on stinkbug, with head slower in 5 of 5 pairs at both sizes:
+  - +0.4% at 4,613 tokens (5.745 → 5.767 s);
+  - +0.57% at 18,437 tokens (23.745 → 23.880 s).
+
+  The cohort path reads the weights once per row, not once per chunk. In the
+  OCR cohort route (4 images × 256 tokens), invariant plus fused tails measured
+  −4.1% wall time on E2B and −7.2% on E4B, with batch text identical to
+  singleton text. Default serving runs no multirow Q4_0 decode.
+
+Still open: the GLiNER2 LoRA perf gate relies on two opt-ins,
+`ENABLE_DEBERTA_ENCODER_LAYER_LORA_REGION` and `FRAME_CHUNK_OPS`. They stay
+until that gate is measured without them.
+
+Text identity on Metal, base 2ad8251590 against the swept tree, greedy
+decoding with the switches unset: identical for Gemma 4 E2B (text, image,
+audio), Gemma 4 E4B (image), LightOnOCR-3 0.8B and 4B (receipt and letter
+pages), and Qwen3-0.6B text.
+
 ### Backend traits
 
 Architecture code asks `cb.traits()` (`ops.BackendTraits`) for what it used
