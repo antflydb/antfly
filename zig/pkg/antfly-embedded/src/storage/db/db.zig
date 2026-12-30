@@ -203760,10 +203760,18 @@ test "db graph fact enrichment observes pending graph replay" {
     try db.batch(.{ .graph_writes = &.{.{ .index_name = "g", .source = "a", .target = "b", .edge_type = "R", .edge_id = "f", .owner_document = "f" }}, .sync_level = .write });
     const pending = db.core.nextDerivedSequence();
     const graph_checkpoint = try db.core.loadAppliedSequence(alloc, "g");
-    try db.enrichment_runtime.?.catchUpUntilForDrain(pending);
-    // Source refresh must not certify this consumer while its producer runs.
+    // Read the producer's view before it can publish its generated batch.
+    // Refreshing this view must not certify a pending graph consumer.
+    try std.testing.expect(graph_checkpoint < pending);
+    {
+        const source_cap = db.enrichment_runtime.?.config.neighbor_context_graph_source.?;
+        const lease = try source_cap.acquire_fn(source_cap.ptr, "g");
+        defer lease.release();
+        const observed = try db.core.index_manager.graphIndex("g").?.index.getEdges(alloc, "a", "R", .out);
+        defer graph_mod.GraphIndex.freeEdges(alloc, observed);
+        try std.testing.expectEqual(@as(usize, 1), observed.len);
+    }
     try std.testing.expectEqual(graph_checkpoint, try db.core.loadAppliedSequence(alloc, "g"));
-    try std.testing.expect(producer.successful_requests.load(.acquire) > previous);
     const RefreshAllocationFixture = struct {
         fn run(failing_alloc: Allocator, resident: *DB) !void {
             var ctx = resident.async_context.*;
@@ -203795,6 +203803,12 @@ test "db graph fact enrichment observes pending graph replay" {
         defer graph_mod.GraphIndex.freeEdges(alloc, restored);
         try std.testing.expectEqual(@as(usize, 1), restored.len);
     }
+    try std.testing.expectEqual(graph_checkpoint, try db.core.loadAppliedSequence(alloc, "g"));
+    // With no index workers, publishing the producer output synchronously
+    // replays the committed prefix, including the graph dependency.
+    try db.enrichment_runtime.?.catchUpUntilForDrain(pending);
+    try std.testing.expect(producer.successful_requests.load(.acquire) > previous);
+    try std.testing.expect(try db.core.loadAppliedSequence(alloc, "g") >= pending);
     try db.runDerivedUntil(db.core.nextDerivedSequence());
     try db.enrichment_runtime.?.catchUpUntilForDrain(db.core.nextDerivedSequence());
     const current = producer.successful_requests.load(.acquire);
