@@ -62,6 +62,7 @@ if [[ "$stage" == release ]]; then
         "-Dstorage-owner-test-filter=opaque protected"
         "-Dstorage-owner-source-test-filter=owner descriptor admission"
         "-Dstorage-owner-source-test-filter=compiled timeline owner"
+        "-Dstorage-owner-source-test-filter=source owner graph replay"
         "-Dstorage-owner-source-test-filter=committed owner apply")
     release_checks+=(
         "statement hybrid scale authenticates 4096 placements across a cold checkpoint"
@@ -126,6 +127,8 @@ if [[ "$stage" == release ]]; then
         "committed owner apply queues one catalog refresh for a blocked statement publication"
         "committed owner apply resumes the historical open after serving refresh"
         "committed owner apply restricts a retired graph replay to the covered receipt"
+        "source owner graph replay prepares its pinned index catalog"
+        "source owner graph replay lets a prepared decision drain before graph admission"
         "QuePaxa successor publishes a retained cross-shard commit after coordinator loss"
         "db ordered timeline merge verifies the complete frozen donor and publishes either retained slot atomically"
         "db ordered timeline merge charges both replay pages and recovers every donor row"
@@ -279,6 +282,10 @@ if [[ "$stage" == release ]]; then
         "storage.db snapshot admission orders document retirement and preserves the original source receipt after restart"
         "storage.db snapshot admission orders document truncate cancellation and durable handoff seals"
         "db ordered timeline DAG activation records stale plans and resumes without changing row visibility"
+        "db graph transaction effects atomically recover source rows edges and endpoint guards across cold commit abort and lost reply"
+        "db graph schema NONE protected prepare pins actual absence through cold atomic resolution"
+        "db DAG catalog activation admits a fresh graph while a read-only vote holds its schema"
+        "db DAG catalog activation on a fresh root enforces field edges after reopen"
         "db ordered timeline DAG catalog races persist only the source fence and withdrawal decisions"
         "statement repair reads uncheckpointed algebraic windows on the same primary and cell cut"
         "statement repair applies identity and authority checks to a filtered replayed temporal index"
@@ -962,6 +969,10 @@ run_case test_activation_requires_a_complete_statement activation-proof
 run_case test_split_faults_recognize_tagged_statement_install_actions install-gates test_hourly_split
 run_case test_owner_link_resolution_evidence_correlates_producer_prepare prepare-trace test_online_merge_recovery
 run_case test_owner_link_resolution_evidence_distinguishes_status_and_participant probe-trace test_online_merge_recovery
+run_case test_dag_activation_probe_does_not_probe_its_own_forwarded_requests activation-forward test_online_merge_recovery
+run_case test_dag_activation_probe_defers_only_the_first_armed_binding_read activation-busy test_online_merge_recovery
+run_case test_owner_link_fault_drops_only_one_sealed_vote_observation sealed-vote-probe test_online_merge_recovery
+run_case test_dag_assignment_rechecks_shards_displaced_by_a_later_handoff assignment-handoff test_graph
 for retry in False True; do
     run_case "test_split_ack_fault_tracks_the_observed_write[$retry]" "seal-retry-$retry" test_hourly_split
 done
@@ -1014,6 +1025,8 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
     ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_sorted_first_page_uses_typed_statement_window sorted-first-page test_distributed_query_finalization 2
     if [[ "$stage" == release ]]; then
         ANTFLY_E2E_STATEFUL_RAFT=1 run_case test_stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting graph-authority test_graph
+        ANTFLY_E2E_STATEFUL_RAFT=1 run_case test_stateful_dag_activation_reports_preexisting_cycle graph-cycle test_graph
+        ANTFLY_E2E_STATEFUL_RAFT=1 run_case test_dag_activation_drains_a_prepared_follower graph-follower test_graph 2
         run_case test_selected_artifact_field_logical_queries_find_published_pdf_pages projected-pages test_artifacts 3
         ANTFLY_E2E_QUEPAXA=1 run_case test_quepaxa_first_backup_requires_decoder_activation backup-decoder test_backup_restore 6
         ANTFLY_E2E_QUEPAXA=1 run_case test_three_by_three_automatically_admits_online_document_merge merge-admission test_backup_restore 2
@@ -1022,6 +1035,8 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
         ANTFLY_E2E_QUEPAXA=1 run_case test_distributed_sql_scope_retirement scope-retirement test_system_catalog 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_hosted_cross_shard_dag_survives_authority_loss graph-reparent test_graph 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_hosted_dag_transactions_across_replica_sets graph-delivery test_graph 4
+        ANTFLY_E2E_QUEPAXA=1 run_case test_hosted_dag_source_rejects_stale_activation_fences graph-fences test_graph 2
+        ANTFLY_ARTIFACT_UPLOAD_JOURNAL=1 ANTFLY_E2E_QUEPAXA=1 run_case test_hosted_generated_dag_publication graph-publish test_graph 4
         # One public contract. Do not allow backend selection or a skip to
         # turn a partial matrix into passing release evidence.
         unset ANTFLY_STATEFUL_URL
@@ -1043,6 +1058,8 @@ run_case 'test_grouped_hourly_statement[3]' grouped-hourly-3 test_aggregations
         ANTFLY_E2E_QUEPAXA=1 run_case test_identified_dag_reservation_rejects_after_index_removal graph-reservation-recovery test_graph 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_identified_batch_replays_across_dag_index_activation graph-idempotent test_graph 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_identified_dag_receipt_survives_source_shard_split graph-receipt-split test_graph 4
+        ANTFLY_E2E_QUEPAXA=1 run_case test_identified_dag_receipt_survives_online_merge graph-receipt-merge test_graph 2
+        ANTFLY_E2E_QUEPAXA=1 run_case test_document_mutations_survive_cold_catalog_and_data_quorums receipt-cold test_replication_recovery 2
         ANTFLY_E2E_QUEPAXA=1 run_case test_encrypted_five_voter_merge_recovers_full_text merge-five-voter test_backup_restore
         (
             export ANTFLY_E2E_QUEPAXA=1

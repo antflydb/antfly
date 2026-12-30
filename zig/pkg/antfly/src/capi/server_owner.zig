@@ -12946,6 +12946,7 @@ pub fn storageOwnerRuntimeStatusJson(
         // waiting for an apply writer: structural reconciliation may need its
         // exclusive lease to advance the exact work holding that writer.
         .stats = observation.stats,
+        .replication_outbox_pending = observation.replication_outbox_pending,
         .lsm_storage_stats = handle.db.trySnapshotLsmStatus(),
     };
     observation_owned = false;

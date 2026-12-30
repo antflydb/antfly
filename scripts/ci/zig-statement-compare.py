@@ -52,6 +52,12 @@ SIZES = {
 }
 
 
+def fixture_arm(arm):
+    # Artifact identity is independent of the database contract. Native main
+    # and the candidate must both prove activation, progress and admission.
+    return "fresh" if arm == "main" else arm
+
+
 def git(path, *args):
     return subprocess.check_output(["git", "-C", path, *args], text=True).strip()
 
@@ -601,8 +607,9 @@ def workload_mismatches(manifest, arm, metrics):
     """Bind a successful report to this invocation, even when binaries are reused."""
     rows, shards, rounds = SIZES[manifest["size"]]
     period = manifest["reader_period_ms"] * 1_000_000
+    profile = fixture_arm(arm)
     expected = dict(
-        arm=arm,
+        arm=profile,
         size=manifest["size"],
         layout=manifest["layout"],
         unique_documents=manifest["unique_documents"],
@@ -647,7 +654,7 @@ def workload_mismatches(manifest, arm, metrics):
         if not release_window_ok(metrics, period):
             mismatches.append("release_window")
     if (
-        arm == "fresh"
+        profile == "fresh"
         and manifest["size"] == "release"
         and not release_progress_ok(metrics, shards, rounds)
     ):
@@ -660,12 +667,13 @@ def covered_metrics(run):
     metrics = run.get("metrics", {})
     reads = metrics.get("completed")
     writes = metrics.get("requested")
+    native = fixture_arm(run.get("arm")) == "fresh"
     if (
         run.get("exit_code") != 0
         or run.get("workload_mismatches")
         or run.get("compiler_overlap") is not False
         or metrics.get("workload_verified") is not True
-        or (run.get("arm") == "fresh" and not internal_admission_ok(metrics))
+        or (native and not internal_admission_ok(metrics))
         or timing_exclusions(metrics)
         or not reads
         or metrics.get("outcomes") != {"ok": reads}
@@ -687,7 +695,7 @@ def covered_metrics(run):
     if metrics.get("workload") == "concurrent":
         # A materialization before the first confirmation does not prove
         # the route remained available during replacements.
-        proof = "advanced" if run.get("arm") == "fresh" else "delivered"
+        proof = "advanced" if native else "delivered"
         evidence = (metrics.get("replacement_overlap") or {}).get(proof) or {}
         count = evidence.get("normal/materialized_temporal")
         if not (metrics.get("writer_window") or {}).get("materialized") or (
@@ -695,7 +703,7 @@ def covered_metrics(run):
         ):
             del expected["materialized"]
     clocks = metrics.get("native_phases", {}).get("milliseconds", {})
-    if run.get("arm") != "fresh" or all(
+    if not native or all(
         clocks.get("admission_" + part, {}).get("samples") == reads
         for part in ("route", "route_lookup", "route_descriptors")
     ):
@@ -756,7 +764,7 @@ def missing_comparisons(coverage):
     missing = {}
     for arm, summary in coverage.items():
         required = {"normal", "materialized", "exact", "confirmed_commit"}
-        if arm == "fresh":
+        if fixture_arm(arm) == "fresh":
             required.add("acquisition")
         absent = required.difference(
             summary.get("comparable_to_fresh", summary["covered"])
@@ -772,10 +780,15 @@ def main():
     parser.add_argument(
         "output", type=Path, help="new directory for binaries and reports"
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument(
+        "--native-main",
+        action="store_true",
+        help="compare native origin/main and the candidate without a historical control",
+    )
+    mode.add_argument(
         "--disabled-root",
         type=Path,
-        required=True,
         help=f"clean checkout of {DISABLED_COMMIT} for the historical off control",
     )
     parser.add_argument(
@@ -842,12 +855,14 @@ def main():
         help="run the isolated reader streams sequentially to measure uncontended latency",
     )
     args = parser.parse_args()
+    if args.native_main and (args.base_ref != "origin/main" or args.release_line):
+        parser.error("--native-main requires origin/main and excludes --release-line")
     historic = args.base_ref not in BASE_ARMS
     if historic and (
         args.size == "release" or not re.fullmatch("[0-9a-f]{8,40}", args.base_ref)
     ):
         parser.error("Use origin/main or origin/v0.3.x for release controls")
-    base_arm = BASE_ARMS.get(args.base_ref, "upstream")
+    base_arm = "main" if args.native_main else BASE_ARMS.get(args.base_ref, "upstream")
     if args.release_line and base_arm == "v03":
         parser.error("--release-line duplicates the origin/v0.3.x baseline")
     if args.serial and not args.isolated:
@@ -876,12 +891,12 @@ def main():
     else:
         base = remote_commit(args.base_ref)
     candidate = git(ROOT, "rev-parse", "HEAD")
-    disabled = args.disabled_root.resolve()
     sources = {}
     if args.release_line:
         sources["v03"] = (args.release_line.resolve(), remote_commit("origin/v0.3.x"))
     sources[base_arm] = (baseline, base)
-    sources["off"] = (disabled, DISABLED_COMMIT)
+    if args.disabled_root:
+        sources["off"] = (args.disabled_root.resolve(), DISABLED_COMMIT)
     sources["fresh"] = (ROOT, candidate)
     arms = tuple(sources)
     roots, revisions = zip(*sources.values())
@@ -915,7 +930,14 @@ def main():
     except subprocess.CalledProcessError:
         parser.error("Cannot verify the comparison revisions' common history")
     output.mkdir(parents=True, exist_ok=False)
-    env = {k: v for k, v in os.environ.items() if not k.startswith("ANTFLY_")}
+    # Each arm runs the same single fixture in this checkout. Inherited
+    # pytest options can repeat it, start workers or load another checkout.
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("ANTFLY_")
+        and k not in {"PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONPATH"}
+    }
     optimized = args.optimized or args.size == "release"
     node = platform.node()
     manifest = dict(
@@ -923,9 +945,9 @@ def main():
         base_ref=args.base_ref,
         base_arm=base_arm,
         base_commit=base,
-        upstream=base if base_arm == "upstream" else None,
+        upstream=base if base_arm in ("main", "upstream") else None,
         release_line=sources["v03"][1] if "v03" in sources else None,
-        disabled_commit=DISABLED_COMMIT,
+        disabled_commit=DISABLED_COMMIT if "off" in sources else None,
         disabled_merge_base=disabled_merge_base,
         disabled_caveat=disabled_caveat,
         candidate=candidate,
@@ -988,9 +1010,11 @@ def main():
     prior = None
     if args.reuse:
         prior = json.loads((args.reuse / "manifest.json").read_text())
-        if check_targets and not exact_build(prior, manifest, sources):
+        if (args.native_main or check_targets) and not exact_build(
+            prior, manifest, sources
+        ):
             parser.error(
-                "Release reuse requires a verified build of these exact arms on this host"
+                "Reuse requires a verified build of these exact arms on this host"
             )
         if any(
             prior.get(key) != manifest[key]
@@ -1032,7 +1056,9 @@ def main():
                     "-Dstatement-ordered-apply=true",
                 ]
             )
-        elif arm == "fresh":
+        elif fixture_arm(arm) == "fresh":
+            if args.native_main:
+                cmd.append("-Dlocal-inference=false")
             cmd.append("-Dstatement-terminal-trace=false")
         binary = dest / "antfly"
         # A prior three-arm run can supply the identical candidate and
@@ -1065,7 +1091,7 @@ def main():
     # Never spend a release run on duplicate or missing executables.
     if len({item["sha256"] for item in manifest["binaries"].values()}) != len(arms):
         failed = True
-        if args.size == "release":
+        if args.native_main or args.size == "release":
             manifest["complete"] = False
             save()
             return 1
@@ -1108,8 +1134,10 @@ def main():
                     return 1
                 time.sleep(5)
                 sample = host_sample()
+        profile = fixture_arm(arm)
         run = dict(
             arm=arm,
+            fixture_arm=profile,
             commit=manifest["binaries"][arm]["commit"],
             index=index,
             pre_load=sample["load"],
@@ -1129,7 +1157,10 @@ def main():
             json.dumps(dict(phase="pytest_setup", sampled_ns=time.monotonic_ns()))
         )
         manifest["running"] = dict(
-            arm=arm, index=index, progress=str(progress.relative_to(output))
+            arm=arm,
+            fixture_arm=profile,
+            index=index,
+            progress=str(progress.relative_to(output)),
         )
         save()
         print("Measuring", arm, run["commit"], index, flush=True)
@@ -1157,7 +1188,7 @@ def main():
                     ANTFLY_E2E_DATA_CONTROL_TICK_MS=str(args.data_control_tick_ms),
                     ANTFLY_E2E_DISABLE_PROCESS_REUSE="1",
                     ANTFLY_HOURLY_TIMELINE_TABLE="hourly_activation",
-                    ANTFLY_COMPARISON_ARM=arm,
+                    ANTFLY_COMPARISON_ARM=profile,
                     ANTFLY_COMPARISON_WORKLOAD=manifest["workload"],
                     ANTFLY_READER_PERIOD_MS=str(args.reader_period_ms),
                     ANTFLY_COMPARISON_SIZE=args.size,
@@ -1223,16 +1254,25 @@ def main():
             if run["timing_exclusions"]:
                 print("Timing excluded", arm, run["timing_exclusions"], flush=True)
                 failed = True
+            if args.native_main:
+                # An overrun can suppress offers. Preserve verified service
+                # timings per trial, without qualifying the paced comparison.
+                run["issued_p99"] = {
+                    key: metrics["p99_observations"][key]
+                    for key in sorted(covered_metrics(run))
+                }
             run["offered_p99_observable"] = offered_p99_observable(metrics)
             if check_targets and run["offered_p99_observable"] is False:
                 print(
                     "Too many missed reader slots to compare paced p99", arm, flush=True
                 )
                 failed = True
-            if arm == "fresh":
+            if profile == "fresh":
                 run["unmet_targets"] = unmet_targets(metrics)
                 run["workload_checks"] = workload_checks(metrics)
-                if check_targets:
+                # Main supplies a measured baseline. Apply the performance
+                # budget to the candidate and require valid samples on both.
+                if check_targets and arm == "fresh":
                     if run["unmet_targets"]:
                         print(
                             "Missing or unmet fresh p99 targets",

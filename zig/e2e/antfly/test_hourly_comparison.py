@@ -17,14 +17,17 @@
 
 import json
 import os
+import platform
 import re
+import selectors
 import shutil
+import socket
 import subprocess
 import time
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from threading import Barrier, Event, Lock
 
@@ -2937,6 +2940,37 @@ class ReaderWindow:
         self.lock = Lock()
         self.end = None
         self.last_response_ns = 0
+        self.wakeup = None
+
+    @contextmanager
+    def timers(self, count):
+        # On Darwin, a timed Event.wait can wake more than one 100 ms
+        # slot late even with no requests. Give each paced reader its own
+        # kernel selector. Closing one peer broadcasts EOF to all waiters
+        # at the final receipt, without polling or spinning.
+        if not count:
+            yield ()
+            return
+        signal, wakeup = socket.socketpair()
+        with signal, wakeup, ExitStack() as stack:
+            timers = [
+                stack.enter_context(selectors.DefaultSelector()) for _ in range(count)
+            ]
+            for timer in timers:
+                timer.register(signal, selectors.EVENT_READ)
+            self.wakeup = wakeup
+            try:
+                yield timers
+            finally:
+                self.wakeup = None
+
+    def wait_for_slot(self, timer, deadline_ns):
+        # Always return to the original monotonic schedule after a short
+        # wake. start() assigns the actual dispatch slot after a late wake.
+        while (remaining := deadline_ns - time.monotonic_ns()) > 0:
+            if timer.select(remaining / 1e9):
+                return False
+        return not self.stop.is_set()
 
     def record_reader(self, completions):
         # Each reader issues sequentially. Publish just its last response,
@@ -2964,7 +2998,50 @@ class ReaderWindow:
             if self.end is None:
                 self.end = time.monotonic_ns()
                 self.stop.set()
+                if self.wakeup is not None:
+                    self.wakeup.close()
             return self.end
+
+
+def test_paced_readers_share_the_end_signal_and_release_all_timers():
+    window = ReaderWindow()
+    with window.timers(4) as timers:
+        assert all(not timer.select(0) for timer in timers)
+        end = window.close()
+        # EOF is level triggered. No receiver consumes another's signal.
+        assert all(timer.select(0.5) for timer in timers)
+        assert all(not window.wait_for_slot(timer, end + 1) for timer in timers)
+        assert window.start(end, 100) is None
+        assert window.close() == end
+    assert window.wakeup is None
+    assert all(timer.get_map() is None for timer in timers)
+
+
+def test_unpaced_reader_never_allocates_a_timer(monkeypatch):
+    def unexpected():
+        pytest.fail("unpaced readers must not allocate a timer")
+
+    monkeypatch.setattr(socket, "socketpair", unexpected)
+    window = ReaderWindow()
+    with window.timers(0) as timers:
+        assert not timers
+        window.close()
+
+
+def test_pacing_keeps_the_absolute_deadline_and_skips_elapsed_slots(monkeypatch):
+    window = ReaderWindow()
+    ticks = iter([50, 90, 345, 349])
+    monkeypatch.setattr(time, "monotonic_ns", lambda: next(ticks))
+    waits = []
+
+    class Timer:
+        def select(self, timeout):
+            waits.append(timeout)
+            return []
+
+    assert window.wait_for_slot(Timer(), 100)
+    assert waits == [50 / 1e9, 10 / 1e9]
+    assert window.start(0, 100) == (349, 4)
 
 
 def test_reader_window_uses_dispatch_slot_and_closes_at_final_confirmation(monkeypatch):
@@ -6365,10 +6442,10 @@ def test_hourly_comparison(stateful_api):
                 ready.wait()
             slot = 0
             while not stop.is_set() and (not isolated or outcomes.total() < rounds):
-                if period:
-                    delay = clock[0] + slot * period - time.monotonic_ns()
-                    if stop.wait(max(delay, 0) / 1e9):
-                        break
+                if period and not reader_window.wait_for_slot(
+                    timers[index], clock[0] + slot * period
+                ):
+                    break
                 route = Counter()
                 sample = []
                 offset = data_path.stat().st_size
@@ -6476,6 +6553,7 @@ def test_hourly_comparison(stateful_api):
     slots = workers if isolated else workers + 1 + int(check_drain)
 
     with (
+        reader_window.timers(reader_count if period else 0) as timers,
         host_activity.monitoring(
             lambda: sampled_progress(receipts, deliveries, draining=stop.is_set())
         ),
@@ -6707,6 +6785,8 @@ def test_hourly_comparison(stateful_api):
             cuts[0], revision_routes, rounds, active=active, isolated=isolated
         ),
         reader_period_ns=period,
+        reader_timer=type(timers[0]).__name__ if timers else None,
+        python_version=platform.python_version(),
         data_control_tick_ms=data_control_tick_ms(),
         reader_streams=streams,
         scheduled=sum(s["scheduled"] for s in streams) if period else None,

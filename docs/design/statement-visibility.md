@@ -109,12 +109,60 @@ the receipt cannot be established. Only a new removal decision or its
 zero-participant receipt proves that the index was removed.
 
 The prepared coordinator validates publication eligibility for every
-stateless plan before sealing the roster. It uses one ownership check for
-failed preparation and decision delivery. Recovery compares the complete
-sealed identity, including the plan and participant digests. Generated
-graph publication applies the same check before rejecting a preparation.
-Only the original undecided preparation at its observed revision can
-accept the conditional abort.
+stateless plan before sealing the roster. A reservation stays in the
+catalog incarnation in which the request was first observed. A competing
+admission there can win while PREPARE is in flight. Once a caller selects
+a pending job, only that admission's receipt can settle its delivery.
+
+An operation ID locates a row. The caller supplies the sealed decision
+owner, which binds the catalog incarnation, operation ID, admission digest
+and expiry. The digest covers the original plan and participant roster.
+Every recovery pass compares that owner before native retirement, vote
+collection, expiry, automatic commit or participant delivery. Reusing a
+key must leave the successor untouched. Generated uploads rebuild the
+cohort from the same observation that selected the owner. Resuming an
+existing upload can only read its admission. A missing job cannot be
+recreated by that worker. A conditional rejection requires the original
+undecided preparation at its observed revision.
+
+The foreground worker and the recovery driver may both advance a decided
+job. If a compare-and-set loses, the caller can resume at a strictly
+newer durable revision of the same admission. It keeps the winning commit
+version, verifies any decision it already saw and sends only the remaining
+participant work. A lost delivery reply can be ignored only when the
+same decision certifies every missing participant in the relevant phase.
+Retain any index repair outcome recorded by the winner. If no participant
+replied, one read can check for a competing acknowledgement. A missing
+job, an unchanged revision or a different owner cannot prove progress.
+The original deadline and the per-pass work limit still apply.
+
+A participant vote is an observation. If a connection closes before the
+vote arrives, the observer may ask another voter on the captured route
+under the original deadline. Validate the reply against the sealed
+request. Stop on cancellation, invalid replies and TLS errors. Exhausting
+the voters leaves the vote unknown. For a mutation, the same disconnect
+can follow a successful write. Only proof of non-delivery or a confirmed
+abort permits a new attempt.
+
+A busy graph binding read can reacquire its owner and issue another
+ReadIndex against the same catalog fence. Release the route and forwarding
+lane before waiting. All attempts share the original deadline, cancellation
+and evidence byte limit. Only transport failures count against an endpoint.
+An absent binding, stale fence or rejected constraint still stops admission.
+The read loop cannot repeat PREPARE, submit a mutation or deliver a decision.
+
+A lost handoff requires proof of retirement. For a SQL session, observe
+the receipt again under the original seal and deadline. Use the outcome
+and the acknowledgement from that same observation. A competing
+handoff must never authorize submitting the command again.
+
+For an anonymous stateless write, the caller may already hold proof of
+the committed rows and requested index coverage when another worker
+removes the operation. After all participant releases, use that exact
+resolved decision, including any repair requirement, for the write
+response. Only a successful handoff can return a retired record. An
+initially missing row proves neither outcome. Identified writes still
+require retirement or the original request receipt.
 
 The storage owner provides a receipt at the applied prefix. For an
 imported history the signed cut already covers the result. For a live
@@ -268,6 +316,23 @@ ordinal only after the exact participant roster has acknowledged the
 durable terminal decision. A historical reset must still reject state
 that would orphan a retained decision.
 
+### Index activation and owner handoff
+
+Validate the catalog incarnation, schema, index definition and the
+entire table topology before publishing a reconciliation result, including
+a terminal failure. A node working on its own replicas waits only for
+those replicas. A dispatcher waits for the groups it dispatched. A
+placement change on the same node still requires a new replica check.
+
+An acknowledgement establishes the target identity for its group. It
+can also carry evidence of a serving generation. A cached row with the
+same index name and generation cannot supply missing serving evidence
+from a replacement owner. An exact live observation from outside the
+local group set can update its own status, but cannot complete the local
+handoff. Reject old observations on either side of a placement change.
+A failed target stays visible across retries of that target. A change in
+desired identity, including a drop, starts with its own outcome.
+
 ## Replication conformance
 
 The [shared workload](../../zig/e2e/antfly/test_replication_conformance.py)
@@ -418,9 +483,18 @@ During DAG activation the index can first be opened only after the
 source fence and activation certificate are installed. Decode each
 ordered effect before requesting graph readers. The isolated control
 records that create the certificate can run without the new index.
-Votes, row postimages, decisions, graph release and merge pages still
-require the applicable catalog. A rejected mutation must leave an
-ordered rejection proof before apply advances past it.
+A native participant decision contains the outcome and votes. Materialize
+or discard its durable intents under the prepared graph definitions.
+Storage validates the required generations and definition digests. The
+decision still invalidates speculative row projections. Requiring a DAG
+declared after PREPARE would make the decision wait for certification
+while certification waits for that decision to remove its intents.
+
+New votes, row postimages, registry resolutions, receipt release and
+merge pages require the applicable catalog. The metadata registry
+holds the participant tables against definition changes until handoff.
+Its resolutions can also carry DAG effects. A rejected mutation must
+leave an ordered rejection proof before apply advances past it.
 
 ## Replicated storage owner boundary
 

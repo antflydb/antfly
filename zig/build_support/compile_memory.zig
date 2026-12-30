@@ -55,7 +55,7 @@ pub const StrippedRemote = enum {
     const GB = 1_000_000_000;
     const measurements = [_]Measurement{
         .{ .name = "antfly-runtime-api_kernel", .darwin_debug = 11_895_603_200, .linux_debug = 15 * GB, .darwin_fast = 20_360_331_264 },
-        .{ .name = "antfly-storage-kernel", .darwin_debug = 10_373_562_368, .linux_debug = 13 * GB, .darwin_fast = 18 * GB },
+        .{ .name = "antfly-storage-kernel", .darwin_debug = 10_373_562_368, .linux_debug = 13 * GB, .darwin_fast = 23_827_415_040 },
         .{ .name = "antfly-storage-engine", .darwin_debug = 11 * GB, .linux_debug = 13 * GB, .darwin_fast = 22_377_906_176, .linux_fast = 8 * GB },
         .{ .name = "antfly-runtime-distributed", .darwin_debug = 8_240_431_104, .linux_debug = 10 * GB, .darwin_fast = 16_098_738_176 },
         .{ .name = "antfly-runtime-serverless", .darwin_debug = 4_351_655_936, .linux_debug = 6 * GB, .darwin_fast = 7_719_124_992 },
@@ -68,7 +68,7 @@ pub const StrippedRemote = enum {
         .{ .name = "antfly-debug-entry", .darwin_debug = 442 * MB },
         .{ .name = "antfly-server-entry", .darwin_fast = 471 * MB },
         .{ .name = "antfly-native-executable-runtime", .darwin_debug = 169 * MB, .darwin_fast = 168 * MB },
-        .{ .name = "antfly", .linux_debug = 4 * GB, .darwin_fast = 1_778_221_056 },
+        .{ .name = "antfly", .linux_debug = 4 * GB, .darwin_fast = 1_871_790_080 },
     };
 
     pub fn reservation(self: StrippedRemote, name: []const u8, optimize: ?std.lang.Optimize) ?u64 {

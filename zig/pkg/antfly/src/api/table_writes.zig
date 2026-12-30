@@ -7069,6 +7069,8 @@ pub const ProvisionedTableWriteSource = struct {
     const StructuralReconcileGroup = struct {
         range: metadata_table_manager.RangeRecord,
         identity_namespace: doc_identity.Namespace,
+        // Local Raft placement can change without a range or node change.
+        replica_id: ?u64 = null,
 
         fn clone(alloc: std.mem.Allocator, table_id: u64, range: metadata_table_manager.RangeRecord) !@This() {
             var owned_range = try metadata_table_manager.cloneRange(alloc, range);
@@ -7099,10 +7101,10 @@ pub const ProvisionedTableWriteSource = struct {
         indexes_digest: [std.crypto.hash.sha2.Sha256.digest_length]u8,
         schema_json: []u8,
         topology: metadata_api.CatalogTableTopology,
-        // Every catalog group at capture time. The topology digest proves this
-        // set is still current; retaining the ids lets the worker separately
-        // prove that the live router-owned subset has not changed.
-        catalog_group_ids: []u64,
+        // Only these groups publish into this transition. The topology
+        // digest above still covers every range, including remote placements.
+        handoff_group_ids: []u64,
+        transition: ?runtime_status.TableRuntimeSnapshotCache.TargetedIndexTransitionToken = null,
         groups: []StructuralReconcileGroup,
         pending_group_indexes: std.ArrayListUnmanaged(usize),
         cursor: usize = 0,
@@ -7110,7 +7112,7 @@ pub const ProvisionedTableWriteSource = struct {
         pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
             for (self.groups) |*group| group.deinit(alloc);
             alloc.free(self.groups);
-            alloc.free(self.catalog_group_ids);
+            alloc.free(self.handoff_group_ids);
             alloc.free(self.indexes_json);
             alloc.free(self.schema_json);
             self.pending_group_indexes.deinit(alloc);
@@ -8611,15 +8613,15 @@ pub const ProvisionedTableWriteSource = struct {
         return self.local_write_source orelse self.localWriteOwnerSource();
     }
 
-    fn localStructuralGroups(self: *const ProvisionedTableWriteSource, alloc: std.mem.Allocator, snapshot: *const metadata_api.AdminSnapshot, table: *const metadata_table_manager.TableRecord) !?std.AutoHashMapUnmanaged(u64, void) {
+    fn localStructuralGroups(self: *const ProvisionedTableWriteSource, alloc: std.mem.Allocator, snapshot: *const metadata_api.AdminSnapshot, table: *const metadata_table_manager.TableRecord) !?std.AutoHashMapUnmanaged(u64, u64) {
         const node_id = self.structural_reconcile_node_id orelse return null;
         if (table.sql_persistence) |descriptor|
             return if (descriptor.owner_node_id == node_id) null else .empty;
-        var groups: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        var groups: std.AutoHashMapUnmanaged(u64, u64) = .empty;
         errdefer groups.deinit(alloc);
         for (snapshot.placement_intents) |intent| {
             if (intent.record.local_node_id == node_id and intent.serving_state != .retiring)
-                try groups.put(alloc, intent.record.group_id, {});
+                try groups.put(alloc, intent.record.group_id, intent.record.replica_id);
         }
         return groups;
     }
@@ -10440,6 +10442,12 @@ pub const ProvisionedTableWriteSource = struct {
         return null;
     }
 
+    const BoundIndexTarget = struct {
+        name: []const u8,
+        transition: runtime_status.TableRuntimeSnapshotCache.TargetedIndexTransitionToken,
+        expectation: runtime_status.TableRuntimeSnapshotCache.TargetedIndexExpectation,
+    };
+
     fn bindTargetedStructuralExpectation(
         self: *ProvisionedTableWriteSource,
         alloc: std.mem.Allocator,
@@ -10447,16 +10455,17 @@ pub const ProvisionedTableWriteSource = struct {
         index_name: []const u8,
         indexes_json: []const u8,
         expected_group_ids: ?[]const u64,
-    ) !void {
-        const snapshot_cache = self.runtime_status_cache orelse return;
+    ) !?BoundIndexTarget {
+        const snapshot_cache = self.runtime_status_cache orelse return null;
         const expectation = try targetedIndexExpectationFromCatalog(alloc, indexes_json, index_name);
-        try self.bindOrRenewTargetedStructuralExpectation(
+        const transition = try self.bindOrRenewTargetedStructuralExpectation(
             table_name,
             index_name,
             expectation,
             expected_group_ids,
             snapshot_cache,
         );
+        return .{ .name = index_name, .transition = transition, .expectation = expectation };
     }
 
     fn bindTargetedStructuralAbsence(
@@ -10465,13 +10474,14 @@ pub const ProvisionedTableWriteSource = struct {
         index_name: []const u8,
     ) !void {
         const snapshot_cache = self.runtime_status_cache orelse return;
-        try self.bindOrRenewTargetedStructuralExpectation(table_name, index_name, .absent, null, snapshot_cache);
+        _ = try self.bindOrRenewTargetedStructuralExpectation(table_name, index_name, .absent, null, snapshot_cache);
     }
 
     fn renewTargetedStructuralFence(
         self: *ProvisionedTableWriteSource,
         table_name: []const u8,
         index_name: []const u8,
+        previous: runtime_status.TableRuntimeSnapshotCache.TargetedIndexTransitionToken,
     ) !void {
         const snapshot_cache = self.runtime_status_cache orelse return;
         const io = self.tableActivityIo();
@@ -10482,6 +10492,8 @@ pub const ProvisionedTableWriteSource = struct {
         const entry = &self.active_table_activities.items[activity_index];
         for (entry.targeted_structural_reconcile_indexes.items) |*target| {
             if (!std.mem.eql(u8, target.index_name, index_name)) continue;
+            // A superseded plan must never invalidate its successor.
+            if (!std.meta.eql(target.authority_token orelse return, previous)) return;
             // A fresh token supersedes the old one atomically inside the
             // status cache and clears provisional group acknowledgements from
             // the catalog plan which just failed its post-RPC fence.
@@ -10501,7 +10513,7 @@ pub const ProvisionedTableWriteSource = struct {
         expectation: runtime_status.TableRuntimeSnapshotCache.TargetedIndexExpectation,
         expected_group_ids: ?[]const u64,
         snapshot_cache: *runtime_status.TableRuntimeSnapshotCache,
-    ) !void {
+    ) !runtime_status.TableRuntimeSnapshotCache.TargetedIndexTransitionToken {
         const io = self.tableActivityIo();
         self.table_activity_mutex.lockUncancelable(io);
         defer self.table_activity_mutex.unlock(io);
@@ -10525,7 +10537,7 @@ pub const ProvisionedTableWriteSource = struct {
                             group_ids,
                         )) return error.RuntimeStatusPublicationFenced;
                     }
-                    return;
+                    return token;
                 }
             }
 
@@ -10552,7 +10564,7 @@ pub const ProvisionedTableWriteSource = struct {
                     group_ids,
                 )) return error.RuntimeStatusPublicationFenced;
             }
-            return;
+            return renewed;
         }
         return error.RuntimeStatusPublicationFenced;
     }
@@ -19593,14 +19605,139 @@ pub const ProvisionedTableWriteSource = struct {
         request.prepared = false;
     }
 
+    fn structuralOwnershipCurrent(self: *ProvisionedTableWriteSource, request: StructuralReconcileRequest) bool {
+        return !self.restore_repair_shutdown.load(.acquire) and
+            self.exactActivationOwnershipCurrent(request) and self.committedActivationOwnershipCurrent(request);
+    }
+
+    fn invalidateStructuralPlan(
+        self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
+        request: *StructuralReconcileRequest,
+    ) !void {
+        const plan = request.plan orelse return;
+        defer self.resetStructuralReconcilePlan(request, alloc);
+        // A new placement can reuse a group ID. An ACK from a discarded
+        // plan must never count for a recaptured replica with that ID.
+        if (plan.transition) |transition| {
+            if (self.structuralOwnershipCurrent(request.*))
+                try self.renewTargetedStructuralFence(request.table_name, request.index_name.?, transition);
+        }
+    }
+
+    fn revalidateStructuralPlan(
+        self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
+        request: *StructuralReconcileRequest,
+    ) !?StructuralReconcileOutcome {
+        const current = try self.structuralReconcilePlanStillCurrent(alloc, request.table_name, &request.plan.?);
+        // The catalog read can itself overlap leadership or request replacement.
+        if (!self.structuralOwnershipCurrent(request.*)) return .discarded;
+        if (current) return null;
+        try self.invalidateStructuralPlan(alloc, request);
+        return .blocked;
+    }
+
+    // Dispatch exactly one group per quantum. An ACK and a terminal error
+    // both become public synchronously inside the cache, so neither may be
+    // recorded until the post-RPC catalog and ownership checks have succeeded.
+    fn reconcileRemoteStructuralGroup(
+        self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
+        request: *StructuralReconcileRequest,
+        bound: ?BoundIndexTarget,
+        dispatcher: metadata_mod.ShardDbAdapter,
+    ) !StructuralReconcileOutcome {
+        const index_name = request.index_name orelse return error.InvalidIndexActivationTarget;
+        const plan = &request.plan.?;
+        const group = plan.currentGroup() orelse return .complete;
+        const group_id = group.range.group_id;
+        const incarnation = plan.metadata_incarnation orelse return error.CatalogPublicationFenceUnavailable;
+        const progress = dispatch: {
+            if (!self.tryAcquireStructuralDispatchGroup(group_id)) {
+                plan.markCurrentBusy();
+                return .accepted_waiting;
+            }
+            defer self.releaseStructuralDispatchGroup(group_id);
+            break :dispatch dispatcher.activateIndex(alloc, .{
+                .metadata_group_id = plan.metadata_group_id,
+                .metadata_incarnation = incarnation,
+                .metadata_epoch = plan.metadata_epoch,
+                .table_id = plan.table_id,
+                .group_id = group_id,
+                .identity_namespace = group.identity_namespace,
+                .table_name = request.table_name,
+                .index_name = index_name,
+                .indexes_json = plan.indexes_json,
+                .indexes_digest = plan.indexes_digest,
+            }) catch |err| switch (err) {
+                error.GroupLeaderUnavailable,
+                error.GroupLeaderNotFound,
+                error.GroupRouteUnavailable,
+                error.ConnectionRefused,
+                error.ConnectionResetByPeer,
+                error.TimedOut,
+                error.TopologyChanged,
+                => {
+                    plan.markCurrentBusy();
+                    return .accepted_waiting;
+                },
+                else => return err,
+            };
+        };
+
+        if (try self.revalidateStructuralPlan(alloc, request)) |outcome| return outcome;
+        switch (progress.state) {
+            .observed => {
+                const cache = self.runtime_status_cache orelse return error.RuntimeStatusPublicationFenced;
+                const target = bound orelse return error.RuntimeStatusPublicationFenced;
+                if (!cache.acknowledgeTargetedIndexGroup(
+                    request.table_name,
+                    target.name,
+                    target.transition,
+                    target.expectation,
+                    group_id,
+                    progress.serviceable,
+                )) return error.RuntimeStatusPublicationFenced;
+                plan.markCurrentComplete();
+                return if (plan.pending_group_indexes.items.len == 0) .complete else .yielded;
+            },
+            .accepted => {
+                // Queue admission is not an ACK. Poll using the same
+                // idempotent operation, rotating to avoid blocking peers.
+                plan.markCurrentBusy();
+                return .accepted_waiting;
+            },
+            .stale => {
+                try self.invalidateStructuralPlan(alloc, request);
+                return error.IndexActivationTargetNotObserved;
+            },
+            .action_required => {
+                const cache = self.runtime_status_cache orelse return error.RuntimeStatusPublicationFenced;
+                const target = bound orelse return error.RuntimeStatusPublicationFenced;
+                return switch (cache.recordTargetedIndexTerminalFailure(
+                    request.table_name,
+                    target.name,
+                    target.transition,
+                    target.expectation,
+                    group_id,
+                    runtimeActivationFailureCode(progress.error_code),
+                )) {
+                    .recorded => structuralActivationProgressError(progress.error_code),
+                    .superseded => .discarded,
+                    // Keep the job until public status records this outcome.
+                    .storage_failure => error.OutOfMemory,
+                };
+            },
+        }
+    }
+
     fn reconcileTableStructureStep(
         self: *ProvisionedTableWriteSource,
         alloc: std.mem.Allocator,
         request: *StructuralReconcileRequest,
     ) !StructuralReconcileOutcome {
-        if (self.restore_repair_shutdown.load(.acquire)) return .discarded;
-        if (!self.exactActivationOwnershipCurrent(request.*)) return .discarded;
-        if (!self.committedActivationOwnershipCurrent(request.*)) return .discarded;
+        if (!self.structuralOwnershipCurrent(request.*)) return .discarded;
         if (request.plan == null) {
             request.plan = (try self.captureStructuralReconcilePlanForRequest(alloc, request)) orelse return .discarded;
             if (request.plan.?.groups.len == 0) {
@@ -19612,160 +19749,26 @@ pub const ProvisionedTableWriteSource = struct {
         // One whole-table ReadIndex fence admits each bounded quantum. Runtime
         // observations remain owned and invisible until a second whole-table
         // fence accepts every mutation completed by this quantum.
-        if (!try self.structuralReconcilePlanStillCurrent(alloc, request.table_name, &request.plan.?)) {
-            self.resetStructuralReconcilePlan(request, alloc);
-            return .blocked;
+        if (try self.revalidateStructuralPlan(alloc, request)) |outcome| return outcome;
+        const target = if (request.index_name) |index_name| try self.bindTargetedStructuralExpectation(
+            alloc,
+            request.table_name,
+            index_name,
+            request.plan.?.indexes_json,
+            request.plan.?.handoff_group_ids,
+        ) else null;
+        if (target) |bound| {
+            if (request.plan.?.transition) |previous| {
+                // The new token contains no evidence for completed groups.
+                if (!std.meta.eql(previous, bound.transition)) {
+                    self.resetStructuralReconcilePlan(request, alloc);
+                    return .blocked;
+                }
+            }
+            request.plan.?.transition = bound.transition;
         }
-        if (request.index_name) |index_name| {
-            var requested_group_ids: [1]u64 = undefined;
-            const expected_group_ids: []const u64 = if (request.plan.?.requested_group_id) |group_id| blk: {
-                requested_group_ids[0] = group_id;
-                break :blk requested_group_ids[0..];
-            } else request.plan.?.catalog_group_ids;
-            try self.bindTargetedStructuralExpectation(
-                alloc,
-                request.table_name,
-                index_name,
-                request.plan.?.indexes_json,
-                expected_group_ids,
-            );
-        }
-
         if (self.structural_reconcile_dispatcher) |dispatcher| {
-            const index_name = request.index_name orelse return error.InvalidIndexActivationTarget;
-            const expectation = try targetedIndexExpectationFromCatalog(
-                alloc,
-                request.plan.?.indexes_json,
-                index_name,
-            );
-            var attempted: usize = 0;
-            var made_progress = false;
-            var waiting_for_acknowledgement = false;
-            // One bounded routing RPC per control-plane quantum prevents a
-            // black-holed peer from convoying other tables. The outer queue's
-            // not-before ordering supplies round-robin fairness and backoff.
-            const dispatch_budget: usize = @min(1, request.plan.?.pending_group_indexes.items.len);
-            while (attempted < dispatch_budget) : (attempted += 1) {
-                const plan = &request.plan.?;
-                const group = plan.currentGroup() orelse break;
-                const incarnation = plan.metadata_incarnation orelse return error.CatalogPublicationFenceUnavailable;
-                if (!self.tryAcquireStructuralDispatchGroup(group.range.group_id)) {
-                    plan.markCurrentBusy();
-                    waiting_for_acknowledgement = true;
-                    continue;
-                }
-                const progress = dispatcher.activateIndex(alloc, .{
-                    .metadata_group_id = plan.metadata_group_id,
-                    .metadata_incarnation = incarnation,
-                    .metadata_epoch = plan.metadata_epoch,
-                    .table_id = plan.table_id,
-                    .group_id = group.range.group_id,
-                    .identity_namespace = group.identity_namespace,
-                    .table_name = request.table_name,
-                    .index_name = index_name,
-                    .indexes_json = plan.indexes_json,
-                    .indexes_digest = plan.indexes_digest,
-                }) catch |err| {
-                    self.releaseStructuralDispatchGroup(group.range.group_id);
-                    switch (err) {
-                        error.GroupLeaderUnavailable,
-                        error.GroupLeaderNotFound,
-                        error.GroupRouteUnavailable,
-                        error.ConnectionRefused,
-                        error.ConnectionResetByPeer,
-                        error.TimedOut,
-                        error.TopologyChanged,
-                        => {
-                            plan.markCurrentBusy();
-                            waiting_for_acknowledgement = true;
-                            continue;
-                        },
-                        else => return err,
-                    }
-                };
-                self.releaseStructuralDispatchGroup(group.range.group_id);
-                switch (progress.state) {
-                    .observed => {
-                        const snapshot_cache = self.runtime_status_cache orelse
-                            return error.RuntimeStatusPublicationFenced;
-                        const transition_token = self.targetedStructuralTransitionToken(
-                            request.table_name,
-                            index_name,
-                        ) orelse return error.RuntimeStatusPublicationFenced;
-                        if (!snapshot_cache.acknowledgeTargetedIndexGroup(
-                            request.table_name,
-                            index_name,
-                            transition_token,
-                            expectation,
-                            group.range.group_id,
-                            progress.serviceable,
-                        )) return error.RuntimeStatusPublicationFenced;
-                        plan.markCurrentComplete();
-                        made_progress = true;
-                    },
-                    .accepted => {
-                        // The same idempotent RPC is an ensure-and-observe
-                        // operation. Revisit it on the bounded poll schedule;
-                        // leadership changes naturally route the key to the
-                        // new owner without classifying healthy work as a
-                        // failure or exponentially backing off failures.
-                        plan.markCurrentBusy();
-                        waiting_for_acknowledgement = true;
-                    },
-                    .stale => {
-                        self.resetStructuralReconcilePlan(request, alloc);
-                        // A resident can reject a catalog identity while its
-                        // local visibility catches up. This is retryable, but
-                        // never a productive yield: use the ordinary bounded
-                        // failure backoff rather than a zero-delay recapture
-                        // and RPC loop.
-                        return error.IndexActivationTargetNotObserved;
-                    },
-                    .action_required => {
-                        const snapshot_cache = self.runtime_status_cache orelse
-                            return error.RuntimeStatusPublicationFenced;
-                        const transition_token = self.targetedStructuralTransitionToken(
-                            request.table_name,
-                            index_name,
-                        ) orelse return error.RuntimeStatusPublicationFenced;
-                        switch (snapshot_cache.recordTargetedIndexTerminalFailure(
-                            request.table_name,
-                            index_name,
-                            transition_token,
-                            expectation,
-                            group.range.group_id,
-                            runtimeActivationFailureCode(progress.error_code),
-                        )) {
-                            .recorded => {},
-                            // A newer exact target owns public authority. Drop
-                            // this obsolete coordinator job without projecting
-                            // its terminal result onto the successor.
-                            .superseded => return .discarded,
-                            // Allocation failure must retain scheduler
-                            // ownership and retry. Returning the resident's
-                            // terminal result here would lose its public
-                            // diagnostic while releasing the only exact job.
-                            .storage_failure => return error.OutOfMemory,
-                        }
-                        return structuralActivationProgressError(progress.error_code);
-                    },
-                }
-            }
-            // Routing and resident admission happen outside the catalog
-            // snapshot. Revalidate after the RPC quantum before any all-group
-            // completion can hand off authority. Superseding the status token
-            // retracts acknowledgements collected under the obsolete group
-            // set (including a replacement which reused the numeric group).
-            if (attempted != 0 and
-                !try self.structuralReconcilePlanStillCurrent(alloc, request.table_name, &request.plan.?))
-            {
-                try self.renewTargetedStructuralFence(request.table_name, index_name);
-                self.resetStructuralReconcilePlan(request, alloc);
-                return .blocked;
-            }
-            if (request.plan.?.pending_group_indexes.items.len == 0) return .complete;
-            if (!made_progress and waiting_for_acknowledgement) return .accepted_waiting;
-            return if (made_progress) .yielded else .blocked;
+            return self.reconcileRemoteStructuralGroup(alloc, request, target, dispatcher);
         }
 
         const publication_fence = if (self.runtime_status_cache) |status_cache|
@@ -19809,7 +19812,7 @@ pub const ProvisionedTableWriteSource = struct {
                 .identity_namespace = group.identity_namespace,
                 .target_index_name = request.index_name,
             }, &observations) catch |err| {
-                self.resetStructuralReconcilePlan(request, alloc);
+                try self.invalidateStructuralPlan(alloc, request);
                 return err;
             };
             switch (outcome) {
@@ -19848,32 +19851,22 @@ pub const ProvisionedTableWriteSource = struct {
             // DB admission and publication are separate boundaries. A Raft
             // transfer between them must not let the predecessor publish an
             // authoritative acknowledgement for the new serving owner.
-            if (!self.exactActivationOwnershipCurrent(request.*)) return .discarded;
-            const plan = &request.plan.?;
-            const plan_current = self.structuralReconcilePlanStillCurrent(alloc, request.table_name, plan) catch |err| {
-                self.resetStructuralReconcilePlan(request, alloc);
+            const invalid = self.revalidateStructuralPlan(alloc, request) catch |err| {
+                try self.invalidateStructuralPlan(alloc, request);
                 return err;
             };
-            if (!plan_current) {
-                self.resetStructuralReconcilePlan(request, alloc);
-                return .blocked;
-            }
+            if (invalid) |outcome| return outcome;
             publishStructuralRuntimeObservations(
                 self,
                 request.table_name,
-                request.index_name,
+                target,
                 publication_fence,
                 observations.items,
                 lifecycle_transition,
-            ) catch |err| switch (err) {
-                error.RuntimeStatusPublicationFenced => {
-                    self.resetStructuralReconcilePlan(request, alloc);
-                    return .blocked;
-                },
-                else => {
-                    self.resetStructuralReconcilePlan(request, alloc);
-                    return err;
-                },
+            ) catch |err| {
+                try self.invalidateStructuralPlan(alloc, request);
+                if (err == error.RuntimeStatusPublicationFenced) return .blocked;
+                return err;
             };
         }
         if (request.plan.?.pending_group_indexes.items.len == 0) return .complete;
@@ -19979,8 +19972,6 @@ pub const ProvisionedTableWriteSource = struct {
             for (owned_groups.items) |*group| group.deinit(alloc);
             owned_groups.deinit(alloc);
         }
-        var catalog_group_ids = std.ArrayListUnmanaged(u64).empty;
-        errdefer catalog_group_ids.deinit(alloc);
         var local_groups = if (requested_group_id == null and self.structural_reconcile_dispatcher == null)
             try self.localStructuralGroups(alloc, &snapshot, table)
         else
@@ -19988,18 +19979,19 @@ pub const ProvisionedTableWriteSource = struct {
         defer if (local_groups) |*groups| groups.deinit(alloc);
         for (snapshot.ranges) |range| {
             if (range.table_id != table.table_id) continue;
-            try catalog_group_ids.append(alloc, range.group_id);
             if (requested_group_id != null and requested_group_id.? != range.group_id) continue;
             if (activation_target) |target| {
                 if (range.group_id != target.group_id) continue;
                 if (!std.meta.eql(tableIdentityNamespaceForRangeId(table.table_id, range), target.identity_namespace))
                     return error.StaleIndexActivationTarget;
             }
-            if (local_groups) |groups| if (!groups.contains(range.group_id)) continue;
+            const replica_id = if (local_groups) |groups| groups.get(range.group_id) orelse continue else null;
             // Reserve before cloning so allocation failure cannot leak the
             // owned range record between the two operations.
             try owned_groups.ensureUnusedCapacity(alloc, 1);
-            owned_groups.appendAssumeCapacity(try StructuralReconcileGroup.clone(alloc, table.table_id, range));
+            var group = try StructuralReconcileGroup.clone(alloc, table.table_id, range);
+            group.replica_id = replica_id;
+            owned_groups.appendAssumeCapacity(group);
         }
         const groups = try owned_groups.toOwnedSlice(alloc);
         errdefer alloc.free(groups);
@@ -20009,9 +20001,9 @@ pub const ProvisionedTableWriteSource = struct {
                 return lhs.range.group_id < rhs.range.group_id;
             }
         }.lessThan);
-        const all_group_ids = try catalog_group_ids.toOwnedSlice(alloc);
-        errdefer alloc.free(all_group_ids);
-        std.mem.sort(u64, all_group_ids, {}, std.sort.asc(u64));
+        const handoff_group_ids = try alloc.alloc(u64, groups.len);
+        errdefer alloc.free(handoff_group_ids);
+        for (groups, handoff_group_ids) |group, *id| id.* = group.range.group_id;
 
         var pending_group_indexes = std.ArrayListUnmanaged(usize).empty;
         errdefer pending_group_indexes.deinit(alloc);
@@ -20028,7 +20020,7 @@ pub const ProvisionedTableWriteSource = struct {
             .indexes_digest = indexes_digest,
             .schema_json = schema_json,
             .topology = metadata_api.catalogTableTopology(table.table_id, snapshot.ranges),
-            .catalog_group_ids = all_group_ids,
+            .handoff_group_ids = handoff_group_ids,
             .groups = groups,
             .pending_group_indexes = pending_group_indexes,
         };
@@ -20111,7 +20103,9 @@ pub const ProvisionedTableWriteSource = struct {
             if (range.table_id != plan.table_id) continue;
             const selected = structuralReconcilePlanGroup(plan, range.group_id);
             if (local_groups) |groups| {
-                if (groups.contains(range.group_id) != (selected != null)) return false;
+                const replica = groups.get(range.group_id);
+                if ((replica != null) != (selected != null)) return false;
+                if (selected) |group| if (group.replica_id != replica) return false;
             }
             const group = selected orelse continue;
             matching_groups += 1;
@@ -22050,7 +22044,7 @@ pub const ProvisionedTableWriteSource = struct {
         const desired_indexes_json = (try loadTableIndexesJson(alloc, self.catalog, table_name)) orelse
             return error.TableNotFound;
         defer alloc.free(desired_indexes_json);
-        try self.bindTargetedStructuralExpectation(alloc, table_name, index_name, desired_indexes_json, null);
+        _ = try self.bindTargetedStructuralExpectation(alloc, table_name, index_name, desired_indexes_json, null);
         var repair_group_ids = std.ArrayListUnmanaged(u64).empty;
         defer repair_group_ids.deinit(alloc);
         if (self.local_index_repair_debt_hook != null) {
@@ -32197,7 +32191,7 @@ fn markLatestStructuralIndexPublicationPending(
 fn publishStructuralRuntimeObservations(
     source: *ProvisionedTableWriteSource,
     table_name: []const u8,
-    target_index_name: ?[]const u8,
+    target: ?ProvisionedTableWriteSource.BoundIndexTarget,
     publication_fence: ?runtime_status.TableRuntimeSnapshotCache.PublicationToken,
     observations: []const ProvisionedTableWriteSource.StructuralRuntimeObservation,
     lifecycle_transition: bool,
@@ -32231,11 +32225,11 @@ fn publishStructuralRuntimeObservations(
     // the target-aware merge so the exact target changes authority without
     // discarding sibling continuity fences. Whole-table transitions alone
     // replace every group and clear those fences.
-    const result = if (lifecycle_transition and target_index_name == null)
+    const result = if (lifecycle_transition and target == null)
         try snapshot_cache.publishLifecycleTransition(completed, table_name, statuses[0..observations.len])
-    else if (target_index_name) |index_name| blk: {
-        const transition = source.targetedStructuralTransitionToken(table_name, index_name) orelse
-            return error.RuntimeStatusPublicationFenced;
+    else if (target) |bound| blk: {
+        const index_name = bound.name;
+        const transition = bound.transition;
         const targeted_result = try snapshot_cache.publishTargetedGroupsForTransition(
             completed,
             transition,
@@ -32252,7 +32246,7 @@ fn publishStructuralRuntimeObservations(
         );
         break :blk targeted_result;
     } else try snapshot_cache.publishGroups(completed, table_name, statuses[0..observations.len]);
-    if (target_index_name == null) try acceptRuntimeStatusPublication(result);
+    if (target == null) try acceptRuntimeStatusPublication(result);
 }
 
 fn publishRuntimeStatusSnapshotConsistentIfAvailable(
@@ -35284,8 +35278,10 @@ const StructuralReconcileTestCatalog = struct {
     const Mode = enum { vanish, fail_once, transient_then_stable, stable, expand_after_capture, empty_ranges };
 
     mode: Mode,
+    placements: []raft_reconciler.PlacementIntent = &.{},
     calls: std.atomic.Value(u32) = .init(0),
     validation_calls: std.atomic.Value(u32) = .init(0),
+    fail_validation_at: ?u32 = null,
     expand_now: std.atomic.Value(bool) = .init(false),
     tables: [1]metadata_table_manager.TableRecord = .{.{
         .table_id = 7,
@@ -35322,7 +35318,8 @@ const StructuralReconcileTestCatalog = struct {
 
     fn validateTablePublication(ptr: *anyopaque, contract: metadata_api.CatalogTablePublicationContract) !bool {
         const self: *@This() = @ptrCast(@alignCast(ptr));
-        _ = self.validation_calls.fetchAdd(1, .monotonic);
+        const validation = self.validation_calls.fetchAdd(1, .monotonic);
+        if (self.fail_validation_at == validation) return error.TransientCatalogFailure;
         var snapshot = switch (self.mode) {
             .expand_after_capture => expandedSnapshot(),
             .empty_ranges => emptyRangesSnapshot(),
@@ -35347,6 +35344,7 @@ const StructuralReconcileTestCatalog = struct {
             .empty_ranges => emptyRangesSnapshot(),
         };
         if (snapshot.tables.len != 0) snapshot.tables = self.tables[0..];
+        snapshot.placement_intents = self.placements;
         return snapshot;
     }
 
@@ -35466,6 +35464,7 @@ const HostedStructuralReconcileTestExecutor = struct {
 const HostedStructuralActivationCapture = struct {
     calls: std.atomic.Value(u32) = .init(0),
     fail_first: bool = false,
+    terminal_first: bool = false,
     accept_before_observed: bool = false,
     stale_before_observed: u32 = 0,
     expand_catalog: ?*StructuralReconcileTestCatalog = null,
@@ -35496,6 +35495,7 @@ const HostedStructuralActivationCapture = struct {
         try std.testing.expectEqualStrings("semantic_idx", target.index_name);
         const call = self.calls.fetchAdd(1, .acq_rel);
         if (self.fail_first and call == 0) return error.GroupLeaderUnavailable;
+        if (self.terminal_first and call == 0) return .{ .state = .action_required, .error_code = .publication_failed };
         if (call < self.stale_before_observed) return .{ .state = .stale };
         if (self.expand_catalog) |catalog| catalog.expand_now.store(true, .release);
         if (self.accept_before_observed and call == @intFromBool(self.fail_first))
@@ -36095,6 +36095,40 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 0), cleared.len);
         }
 
+        test "compiled structural reconciliation publishes remote results only after the final fence" {
+            if (comptime !control_only_storage_sources) return error.SkipZigTest;
+            const alloc = std.testing.allocator;
+            for ([_]bool{ false, true }) |terminal| {
+                var cache = runtime_status.TableRuntimeSnapshotCache.init(alloc);
+                defer cache.deinit();
+                var catalog = StructuralReconcileTestCatalog{ .mode = .stable, .fail_validation_at = 1 };
+                catalog.tables[0].indexes_json = structural_reconcile_test_indexes_json;
+                var dispatcher = HostedStructuralActivationCapture{ .terminal_first = terminal };
+                var source = ProvisionedTableWriteSource.init("/tmp/unused-index-activation-fence", catalog.fencedIface());
+                defer source.deinit();
+                source.runtime_status_cache = &cache;
+                _ = source.withStructuralReconcileDispatcher(dispatcher.iface());
+                // This fixture invokes a worker quantum directly. Reserve the
+                // in-flight slot normally provisioned by queue admission.
+                try source.structural_reconcile_inflight_groups.ensureTotalCapacity(std.heap.page_allocator, 1);
+                source.reserveTargetedStructuralReconcileStatus("docs", "semantic_idx");
+                defer source.releaseTargetedStructuralReconcileStatus("docs", "semantic_idx");
+                var request = ProvisionedTableWriteSource.StructuralReconcileRequest{
+                    .table_name = try alloc.dupe(u8, "docs"),
+                    .index_name = try alloc.dupe(u8, "semantic_idx"),
+                };
+                defer request.deinit(alloc);
+
+                const expected = try targetedIndexExpectationFromCatalog(alloc, structural_reconcile_test_indexes_json, "semantic_idx");
+                try std.testing.expectError(error.TransientCatalogFailure, source.reconcileTableStructureStep(alloc, &request));
+                try std.testing.expectEqual(1, dispatcher.calls.load(.acquire));
+                try std.testing.expect(!cache.targetedIndexGroupAcknowledged("docs", "semantic_idx", expected, 7001));
+                try std.testing.expectEqual(.complete, try source.reconcileTableStructureStep(alloc, &request));
+                try std.testing.expectEqual(2, dispatcher.calls.load(.acquire));
+                try std.testing.expect(cache.targetedIndexGroupAcknowledged("docs", "semantic_idx", expected, 7001));
+            }
+        }
+
         test "compiled structural reconciliation publishes its owner observation and defers absent proof" {
             if (comptime !control_only_storage_sources) return error.SkipZigTest;
             const alloc = std.testing.allocator;
@@ -36149,11 +36183,17 @@ fn consumerTests() type {
             var fake = Fake{};
             var cache = runtime_status.TableRuntimeSnapshotCache.init(alloc);
             defer cache.deinit();
-            var catalog = StructuralReconcileTestCatalog{ .mode = .stable };
+            var placements = [_]raft_reconciler.PlacementIntent{
+                .{ .record = .{ .group_id = 7001, .replica_id = 1, .local_node_id = 4 } },
+                .{ .record = .{ .group_id = 7002, .replica_id = 2, .local_node_id = 8 } },
+            };
+            var catalog = StructuralReconcileTestCatalog{ .mode = .expand_after_capture, .placements = &placements };
+            catalog.expand_now.store(true, .release);
             catalog.tables[0].indexes_json = Fake.indexes_json;
             var source = ProvisionedTableWriteSource.init("/tmp/unused-owner-structural-observation", catalog.fencedIface());
             defer source.deinit();
             source.runtime_status_cache = &cache;
+            source.structural_reconcile_node_id = 4;
             source.local_write_source = .{ .ptr = &fake, .vtable = &.{
                 .batch = Fake.batch,
                 .reconcile_table_group_local = Fake.reconcile,
@@ -36172,13 +36212,13 @@ fn consumerTests() type {
             fake.busy = true;
             source.reserveTargetedStructuralReconcileStatus("docs", "vec");
             defer source.releaseTargetedStructuralReconcileStatus("docs", "vec");
-            try source.bindTargetedStructuralExpectation(alloc, "docs", "vec", Fake.indexes_json, &.{7001});
+            const target = (try source.bindTargetedStructuralExpectation(alloc, "docs", "vec", Fake.indexes_json, &.{7001})).?;
             const token = try cache.capturePublicationToken("docs");
-            try std.testing.expectError(error.EmptyTargetedIndexObservation, publishStructuralRuntimeObservations(&source, "docs", "vec", token, observations.items, false));
+            try std.testing.expectError(error.EmptyTargetedIndexObservation, publishStructuralRuntimeObservations(&source, "docs", target, token, observations.items, false));
             try std.testing.expectEqual(.busy, try source.reconcileTableGroupStructureWithRuntime(alloc, 7001, "docs", metadata, &observations));
             try std.testing.expectEqual(@as(usize, 1), observations.items.len);
             try std.testing.expectEqual(@as(u64, 123), observations.items[0].status.metadata.target_observation_revision);
-            try publishStructuralRuntimeObservations(&source, "docs", "vec", token, observations.items, false);
+            try publishStructuralRuntimeObservations(&source, "docs", target, token, observations.items, false);
             var published = (try cache.snapshot(alloc, "docs")).?;
             defer published.deinit(alloc);
             try std.testing.expectEqual(@as(usize, 1), published.items.len);
@@ -36193,17 +36233,61 @@ fn consumerTests() type {
                 .index_name = try alloc.dupe(u8, "vec"),
             };
             defer request.deinit(alloc);
+            // The first publication above bound just one group explicitly.
+            // The scheduler must derive that same local scope on its own.
+            try source.renewTargetedStructuralFence("docs", "vec", target.transition);
+            const transition = source.targetedStructuralTransitionToken("docs", "vec").?;
             const calls_before = fake.calls;
             try std.testing.expectEqual(.blocked, try source.reconcileTableStructureStep(alloc, &request));
             try std.testing.expectEqual(calls_before + 1, fake.calls);
             try std.testing.expectEqual(@as(usize, 1), request.plan.?.pending_group_indexes.items.len);
+            try std.testing.expectEqual(2, request.plan.?.topology.range_count);
+            try std.testing.expect(cache.targetedIndexAuthorityHandedOff("docs", "vec", transition));
             var pending = (try cache.snapshot(alloc, "docs")).?;
             defer pending.deinit(alloc);
             try std.testing.expectEqual(@as(usize, 1), pending.items[0].stats.indexes.len);
             try std.testing.expect(pending.items[0].stats.indexes[0].backfill_active);
             try std.testing.expect(pending.items[0].stats.indexes[0].replay_catch_up_required);
+            try std.testing.expect(!pending.items[0].stats.indexes[0].runtime_observation_stale);
+
+            // Ownership can move without changing the range digest. An ACK
+            // for the previous placement must not carry over into the new plan.
+            std.mem.swap(u64, &placements[0].record.local_node_id, &placements[1].record.local_node_id);
+            try std.testing.expectEqual(.blocked, try source.reconcileTableStructureStep(alloc, &request));
+            try std.testing.expect(request.plan == null);
+            try std.testing.expect(!cache.targetedIndexAuthorityHandedOff("docs", "vec", transition));
+            const replacement = source.targetedStructuralTransitionToken("docs", "vec").?;
+            try std.testing.expect(!cache.targetedIndexAuthorityHandedOff("docs", "vec", replacement));
+            try std.testing.expectEqual(.blocked, try source.reconcileTableStructureStep(alloc, &request));
+            try std.testing.expectEqual(7002, request.plan.?.groups[0].range.group_id);
+            try std.testing.expect(cache.targetedIndexAuthorityHandedOff("docs", "vec", replacement));
+            var moved = (try cache.snapshot(alloc, "docs")).?;
+            defer moved.deinit(alloc);
+            try std.testing.expectEqual(2, moved.items.len);
+            for (moved.items) |status| {
+                try std.testing.expectEqual(status.group_id == 7001, status.stats.indexes[0].runtime_observation_stale);
+            }
+
+            // A replica can also be replaced in situ, with the same group,
+            // range and node. The predecessor's ACK cannot survive that swap.
+            placements[1].record.replica_id += 1;
+            try std.testing.expectEqual(.blocked, try source.reconcileTableStructureStep(alloc, &request));
+            try std.testing.expect(request.plan == null);
+            try std.testing.expect(!cache.targetedIndexAuthorityHandedOff("docs", "vec", replacement));
             fake.busy = false;
-            try std.testing.expectEqual(.complete, try source.reconcileTableGroupStructureWithRuntime(alloc, 7001, "docs", metadata, &observations));
+            try std.testing.expectEqual(.complete, try source.reconcileTableGroupStructureWithRuntime(alloc, 7002, "docs", metadata, &observations));
+
+            // A dispatcher can contact every placement. An explicit resident
+            // command owns just its named group. Both retain the table fence.
+            var dispatcher: HostedStructuralActivationCapture = .{};
+            _ = source.withStructuralReconcileDispatcher(dispatcher.iface());
+            var full = (try source.captureStructuralReconcilePlan(alloc, "docs")).?;
+            defer full.deinit(alloc);
+            try std.testing.expectEqualSlices(u64, &.{ 7001, 7002 }, full.handoff_group_ids);
+            var one = (try source.captureStructuralReconcilePlanTarget(alloc, "docs", 7001, null)).?;
+            defer one.deinit(alloc);
+            try std.testing.expectEqualSlices(u64, &.{7001}, one.handoff_group_ids);
+            try std.testing.expectEqualDeep(full.topology, one.topology);
         }
 
         test "graph metric group action envelope is typed and versioned" {
@@ -40670,7 +40754,7 @@ fn consumerTests() type {
                 .indexes_digest = undefined,
                 .schema_json = undefined,
                 .topology = undefined,
-                .catalog_group_ids = &.{},
+                .handoff_group_ids = &.{},
                 .groups = &groups,
                 .pending_group_indexes = pending,
             };
@@ -41544,12 +41628,13 @@ fn consumerTests() type {
             defer source.releaseTargetedStructuralReconcileStatus("docs", "thumbnail");
             const transition = source.targetedStructuralTransitionToken("docs", "thumbnail").?;
             try std.testing.expect(cache.armTargetedIndexPublications("docs", "thumbnail", transition));
-            try std.testing.expect(cache.bindTargetedIndexExpectation("docs", "thumbnail", transition, .{ .exact = .{
+            const expectation: runtime_status.TableRuntimeSnapshotCache.TargetedIndexExpectation = .{ .exact = .{
                 .index_name = "thumbnail",
                 .kind = .dense_vector,
                 .incarnation = 43,
                 .config_hash = 77,
-            } }));
+            } };
+            try std.testing.expect(cache.bindTargetedIndexExpectation("docs", "thumbnail", transition, expectation));
 
             var repairing_indexes = [_]db_mod.types.DBIndexStats{
                 .{ .name = "title_body", .kind = .dense_vector },
@@ -41576,7 +41661,7 @@ fn consumerTests() type {
                 },
                 .opened_root_generation = table_reads.backend_current_root_generation,
             }};
-            try publishStructuralRuntimeObservations(&source, "docs", "thumbnail", structural_fence, &observations, true);
+            try publishStructuralRuntimeObservations(&source, "docs", .{ .name = "thumbnail", .transition = transition, .expectation = expectation }, structural_fence, &observations, true);
 
             var statuses = (try cache.snapshot(alloc, "docs")).?;
             defer statuses.deinit(alloc);

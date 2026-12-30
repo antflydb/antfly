@@ -6097,6 +6097,7 @@ def _exercise_online_document_merge(
     before_merge=None,
     expect_online=None,
     expect_statement=False,
+    statement_transition_id: int | None = None,
     expected_online_version=None,
     expect_quepaxa_ineligible=False,
     reverse_merge=False,
@@ -6111,6 +6112,8 @@ def _exercise_online_document_merge(
 ) -> str:
     # Select the contract in the test. A missing timeline or online scope
     # must fail its own case instead of silently selecting the other path.
+    if statement_transition_id is not None:
+        assert expect_statement and statement_transition_id > 0
     if expect_statement:
         assert expect_online is None and expected_online_version is None
         assert not expect_quepaxa_ineligible
@@ -6266,7 +6269,7 @@ def _exercise_online_document_merge(
     }
     if expect_statement:
         assert topology == (table_id, {int(item["group_id"]) for item in ranges})
-        nomination["transition_id"] = time.time_ns()
+        nomination["transition_id"] = statement_transition_id or time.time_ns()
         statement_phase = _statement_merge_observer(
             snapshot,
             table_id,
