@@ -9355,6 +9355,19 @@ def test_clustered_managed_relational_range_reads(
                 prepare=True,
             ).fetchall()
 
+        def native_slice(prefix="0-", component="0"):
+            # Only the hidden ON predicate reads notes. An inferred scan
+            # bound cannot replace the delimiter check or discard a native row.
+            return reads.execute(
+                "SELECT n.score, l.visits FROM range_native n "
+                "LEFT JOIN range_labels l ON n.id = l._id "
+                "AND split_part(l._id, '-', 1) = %s AND l.notes IS NOT NULL "
+                "WHERE left(n.id, 2) = %s ORDER BY n.score",
+                (component, prefix),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
         def joined_private(both=False):
             fields = "r._id, r.notes" + (", l.notes" if both else "")
             return sorted(
@@ -10983,6 +10996,7 @@ def test_clustered_managed_relational_range_reads(
             label_interval,
             native_interval,
             native_prefix,
+            native_slice,
             native_guarded,
             *digest_reads,
         )
@@ -11007,6 +11021,11 @@ def test_clustered_managed_relational_range_reads(
         assert native_prefix("", "z-!%") == [(9, None), (11, None)]
         assert native_prefix("", "0%") == [(9, label_marker), (11, None)]
         assert native_prefix("missing", "%") == []
+        assert native_slice() == [(9, 13)]
+        assert native_slice("z-", "z") == [(11, 15)]
+        assert native_slice("0-", "0-") == [(9, None)]
+        assert native_slice("0", "0") == []
+        assert native_slice(None, "0") == []
         assert native_guarded(rows[-1][0], rows[0][0]) == [(9,), (11,)]
         # Reversing the keys leaves the span unchanged but rejects both rows.
         assert native_guarded(rows[0][0], rows[-1][0]) == []
@@ -12000,6 +12019,7 @@ def test_clustered_managed_relational_range_reads(
         check_private_keys()
         change_grant(4, grant=True)
         check_links(read_after_election)
+        assert read_after_election(native_slice) == [(9, 13)]
         assert matched_ids() == expected_matches
         check_computed_keys(read_mixed=read_after_election)
         assert label_pairs() == expected_pairs

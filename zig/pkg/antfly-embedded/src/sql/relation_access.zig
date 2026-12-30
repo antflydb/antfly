@@ -1109,6 +1109,7 @@ test "SQL relation access filters managed joins before decryption and preserves 
         .{ .sql = "SELECT r.notes FROM records l JOIN records r ON l._id=r._id WHERE l._id='a' AND r._id='b'", .expected = .{ "a", "b" } },
         .{ .sql = "SELECT l.notes FROM records l JOIN records r ON lower(l._id)=r._id WHERE l._id='A'", .expected = .{ "A", null } },
         .{ .sql = "SELECT l.notes FROM records l JOIN records r ON l.private_tag=r._id WHERE l.private_tag='a'", .expected = .{ null, null } },
+        .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE split_part(s.item,'',1)='abc'", .expected = .{ null, "abc" } },
         .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item=lower('A')", .expected = .{ null, null } },
         .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item=lower('A')::text", .expected = .{ null, null } },
         .{ .sql = "SELECT m.notes FROM scores s JOIN records m ON s.item=m._id WHERE s.item=7::text", .expected = .{ null, null } },
@@ -1124,6 +1125,117 @@ test "SQL relation access filters managed joins before decryption and preserves 
                 try std.testing.expectEqualStrings(value, scan.request.primary_key orelse return error.MissingManagedPrimaryKey);
             } else try std.testing.expect(scan.request.primary_key == null);
         }
+    }
+}
+
+test "SQL relation access narrows managed joins from explicit public prefix functions" {
+    var fixture: u8 = 0;
+    const backend = managedJoinBackend(&fixture);
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const owned = arena.allocator();
+
+    // The bound text and width belong to this invocation. The native
+    // predicate remains local, while both managed aliases can use it.
+    const chain = "SELECT l.notes, r.notes FROM scores s JOIN records l ON s.item=l._id " ++
+        "LEFT JOIN records r ON l._id=r._id AND r.notes IS NOT NULL WHERE ";
+    const Slice = struct {
+        width: ?i64,
+        text: ?[]const u8,
+        point: ?[]const u8 = null,
+        span: ?[2][]const u8 = null,
+    };
+    const long_key: [1025]u8 = @splat('x');
+    for ([_][]const u8{ chain ++ "left(s.item, $1)=$2", chain ++ "$2=substr(s.item, 1, $1)" }) |sql| {
+        var query = try @import("compiler.zig").compile(a, sql, .{});
+        defer query.deinit();
+        for ([_]Slice{
+            .{ .width = 2, .text = "ab", .span = .{ "ab", "ac" } },
+            .{ .width = 3, .text = "ab", .point = "ab" },
+            .{ .width = 2, .text = "雪%", .span = .{ "雪%", "雪&" } },
+            .{ .width = 1, .text = "ÿ", .span = .{ "ÿ", "\xc3\xc0" } },
+            .{ .width = 1, .text = "ab" },
+            .{ .width = 0, .text = "" },
+            .{ .width = -1, .text = "ab" },
+            .{ .width = null, .text = "ab" },
+            .{ .width = 2, .text = null },
+            .{ .width = 1025, .text = &long_key },
+        }) |case| {
+            const bound = try @import("describe.zig").bind(owned, backend, &query, &.{ .integer, .string });
+            const invocation = bound.parameter_invocation.?;
+            const scans = blk: {
+                try invocation.prepareJson(a, &.{
+                    if (case.width) |width| .{ .integer = width } else .null,
+                    if (case.text) |text| .{ .string = text } else .null,
+                }, .{});
+                defer invocation.deinitFrame();
+                break :blk try prepareScans(owned, a, backend, &bound, try invocation.compatibilityValues(owned));
+            };
+            try std.testing.expectEqual(3, scans.len);
+            try std.testing.expect(scans[0].request.conditions.len == 0 and scans[0].request.primary_key == null);
+            for (scans[1..], bound.relation.?.scans[1..]) |scan, original| {
+                try std.testing.expect(original.request.primary_key == null and original.request.managed_primary_bounds.lower == null);
+                try std.testing.expectEqualStrings("notes", scan.table.managed_private_projections[0]);
+                try std.testing.expectEqual(0, scan.request.conditions.len);
+                if (case.point) |point| {
+                    try std.testing.expectEqualStrings(point, scan.request.primary_key orelse return error.MissingManagedPrimaryKey);
+                } else try std.testing.expect(scan.request.primary_key == null);
+                const bounds = scan.request.managed_primary_bounds;
+                if (case.span) |span| {
+                    const low = bounds.lower orelse return error.MissingManagedLowerBound;
+                    const high = bounds.upper orelse return error.MissingManagedUpperBound;
+                    try std.testing.expect(low.inclusive and !high.inclusive);
+                    try std.testing.expectEqualStrings(span[0], low.key);
+                    try std.testing.expectEqualStrings(span[1], high.key);
+                } else try std.testing.expect(bounds.lower == null and bounds.upper == null);
+            }
+        }
+    }
+
+    const mixed = "SELECT s.item, m.notes FROM scores s LEFT JOIN records m ON s.item=m._id ";
+    const Case = struct {
+        sql: []const u8,
+        low: ?[]const u8 = null,
+        high: ?[]const u8 = null,
+        low_inclusive: bool = true,
+        high_inclusive: bool = false,
+    };
+    for ([_]Case{
+        .{ .sql = mixed ++ "WHERE 'ab'<left(s.item,2) AND substring(s.item,1,2)<='xy'", .low = "ac", .high = "xz" },
+        .{ .sql = mixed ++ "WHERE left(s.item,2)>'a' AND 'x'>=substr(s.item,1,2)", .low = "a", .high = "x", .low_inclusive = false, .high_inclusive = true },
+        .{ .sql = mixed ++ "WHERE left(s.item,2)>='ab' AND left(s.item,2)<'xy'", .low = "ab", .high = "xy" },
+        .{ .sql = mixed ++ "WHERE 1=strpos(s.item,'a%')", .low = "a%", .high = "a&" },
+        .{ .sql = mixed ++ "WHERE split_part(s.item,'-',1)='ab'", .low = "ab", .high = "ac" },
+        .{ .sql = mixed ++ "AND left(m._id,2)='ab' AND m.notes IS NOT NULL", .low = "ab", .high = "ac" },
+        .{ .sql = mixed ++ "AND left(s.item,2)='ab'" },
+        .{ .sql = mixed ++ "WHERE split_part(s.item,'-',2)='ab'" },
+        .{ .sql = mixed ++ "WHERE strpos(s.item,'ab')=2" },
+        .{ .sql = mixed ++ "WHERE substring(s.item,2,2)='ab'" },
+        .{ .sql = mixed ++ "WHERE left(s.item,2)<> 'ab'" },
+        .{ .sql = mixed ++ "WHERE left(s.item,m.balance)='ab'" },
+        .{ .sql = mixed ++ "WHERE left(m.private_tag,2)='ab'" },
+        .{ .sql = mixed ++ "WHERE left(s.item,2)=lower('AB')" },
+        .{ .sql = mixed ++ "WHERE strpos(s.item,m.private_tag)=1" },
+        .{ .sql = mixed ++ "WHERE split_part(s.item,m.private_tag,1)='ab'" },
+    }) |case| {
+        errdefer std.debug.print("failed joined prefix case {s}\n", .{case.sql});
+        var query = try @import("compiler.zig").compile(a, case.sql, .{});
+        defer query.deinit();
+        const bound = try @import("describe.zig").bind(owned, backend, &query, &.{});
+        const scans = try prepareScans(owned, a, backend, &bound, &.{});
+        try std.testing.expect(scans[1].request.primary_key == null);
+        const bounds = scans[1].request.managed_primary_bounds;
+        if (case.low) |key| {
+            const low = bounds.lower orelse return error.MissingManagedLowerBound;
+            try std.testing.expectEqualStrings(key, low.key);
+            try std.testing.expectEqual(case.low_inclusive, low.inclusive);
+        } else try std.testing.expect(bounds.lower == null);
+        if (case.high) |key| {
+            const high = bounds.upper orelse return error.MissingManagedUpperBound;
+            try std.testing.expectEqualStrings(key, high.key);
+            try std.testing.expectEqual(case.high_inclusive, high.inclusive);
+        } else try std.testing.expect(bounds.upper == null);
     }
 }
 
