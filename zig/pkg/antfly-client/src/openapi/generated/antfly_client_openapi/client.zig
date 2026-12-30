@@ -77,12 +77,12 @@ pub fn ApiResponse(comptime T: type) type {
         }
 
         pub fn fromResponse(allocator: std.mem.Allocator, resp: *httpx.Response) !@This() {
-            if (resp.status.code == 204 or resp.status.code == 205) {
-                const code = resp.status.code;
-                resp.deinit();
-                return .{ .status_code = code, .allocator = allocator };
-            }
             if (comptime @hasDecl(response_json, "recordLayout") and response_json.supportsRecord(T)) {
+                if (resp.status.code == 204 or resp.status.code == 205) {
+                    const code = resp.status.code;
+                    resp.deinit();
+                    return .{ .status_code = code, .allocator = allocator };
+                }
                 const code = resp.status.code;
                 var parsed: std.json.Parsed(T) = undefined;
                 const result = try openApiRecordResponse(response_json, allocator, resp, response_json.recordLayout(T), @ptrCast(&parsed.value));
@@ -91,6 +91,7 @@ pub fn ApiResponse(comptime T: type) type {
             }
             defer resp.deinit();
             const body = if (resp.status.code == 200) resp.body orelse return error.InvalidApiResponse else blk: {
+                if (resp.status.code == 204 or resp.status.code == 205) return .{ .status_code = resp.status.code, .allocator = allocator };
                 const other = try openApiBody(allocator, resp);
                 break :blk other.json orelse return .{ .status_code = resp.status.code, .err_body = other.failure, .allocator = allocator };
             };

@@ -153,6 +153,8 @@ pub const ClientGenerator = struct {
         try self.w.line("pub fn fromResponse(allocator: std.mem.Allocator, resp: *httpx.Response) !@This() {{", .{});
         self.w.indent();
         if (!std.mem.eql(u8, self.response_json, "std.json")) {
+            try self.w.line("if (comptime @hasDecl(response_json, \"recordLayout\") and response_json.supportsRecord(T)) {{", .{});
+            self.w.indent();
             try self.w.line("if (resp.status.code == 204 or resp.status.code == 205) {{", .{});
             self.w.indent();
             try self.w.line("const code = resp.status.code;", .{});
@@ -160,8 +162,6 @@ pub const ClientGenerator = struct {
             try self.w.line("return .{{ .status_code = code, .allocator = allocator }};", .{});
             self.w.dedent();
             try self.w.line("}}", .{});
-            try self.w.line("if (comptime @hasDecl(response_json, \"recordLayout\") and response_json.supportsRecord(T)) {{", .{});
-            self.w.indent();
             try self.w.line("const code = resp.status.code;", .{});
             try self.w.line("var parsed: std.json.Parsed(T) = undefined;", .{});
             try self.w.line("const result = try openApiRecordResponse(response_json, allocator, resp, response_json.recordLayout(T), @ptrCast(&parsed.value));", .{});
@@ -173,6 +173,9 @@ pub const ClientGenerator = struct {
         try self.w.line("defer resp.deinit();", .{});
         try self.w.line("const body = if (resp.status.code == 200) resp.body orelse return error.InvalidApiResponse else blk: {{", .{});
         self.w.indent();
+        if (!std.mem.eql(u8, self.response_json, "std.json")) {
+            try self.w.line("if (resp.status.code == 204 or resp.status.code == 205) return .{{ .status_code = resp.status.code, .allocator = allocator }};", .{});
+        }
         try self.w.line("const other = try openApiBody(allocator, resp);", .{});
         try self.w.line("break :blk other.json orelse return .{{ .status_code = resp.status.code, .err_body = other.failure, .allocator = allocator }};", .{});
         self.w.dedent();

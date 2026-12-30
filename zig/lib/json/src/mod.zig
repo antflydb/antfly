@@ -1276,5 +1276,6 @@ test "dynamic numbers preserve integer, decimal and negative zero semantics" {
         }
         if (numbers) try std.testing.expect(std.math.signbit(got.value.data.array.items[1].float));
     }
+    try std.testing.expectError(error.InvalidNumber, openApi.parseFromSlice(T, a, "{\"data\":1.}", .{}));
     try std.testing.expectError(error.ValueTooLong, openApi.parseFromSlice(T, a, "{\"data\":1234567}", .{ .max_value_len = 6 }));
 }
