@@ -15652,6 +15652,7 @@ test "distributed txn external coordinator freezes authority and resumes every l
             error.RaftBatchWriteTransportOutcomeUnknown,
             error.ConnectionResetByPeer,
             error.Timeout,
+            error.GroupLeaderUnavailable,
         };
 
         fn wrongReader(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: [16]u8, _: StatementFence, _: u64) anyerror!StatementResult {
@@ -16126,6 +16127,15 @@ test "distributed txn external coordinator freezes authority and resumes every l
                 var authority = delivered.authority();
                 authority.advance = Harness.loseHandoff;
                 delivered.resolved = 3;
+                if (lost == error.Timeout) {
+                    // The original barrier is complete before the foreground
+                    // deadline. A later owner can finish releasing the roster.
+                    const expired = try recoverExternalTransaction(a, delivered.worker(), authority, graph_owner, 1000, .{ .external_deadline_ns = 0 });
+                    try std.testing.expectEqual(0, delivered.acknowledgements);
+                    try std.testing.expectEqual(.resolved, delivered.record.phase);
+                    try std.testing.expectEqualDeep(delivered.record, expired);
+                    try std.testing.expectEqual(repair != 0, statelessCommitOutcome(expired).?.committed.visibility_repair_required);
+                }
                 const confirmed = try recoverExternalTransaction(a, delivered.worker(), authority, graph_owner, 1000, .{});
                 try std.testing.expectEqual(1, delivered.acknowledgements);
                 try std.testing.expectEqual(.resolved, confirmed.phase);
