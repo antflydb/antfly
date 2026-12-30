@@ -687,8 +687,7 @@ fn generatedGqaDecodeShapeEligible(batch: usize, q_seq_len: usize, head_dim: usi
 
 const GqaPrefillProfile = enum {
     off,
-    /// Production default when ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE is
-    /// unset. The promoted flash-f16-sm89 route is attempted whenever every
+    /// Production default. The promoted flash-f16-sm89 route is attempted whenever every
     /// eligibility condition passes (SM89, page-16 paged F16 storage,
     /// sliding-window/global match, query-length policy, symbols loaded) and
     /// otherwise the launch silently falls back to the historical unset (`off`)
@@ -769,73 +768,8 @@ const GqaPrefillProfileConfig = struct {
     source: GqaPrefillProfileSource,
 };
 
-fn parseGqaPrefillProfile(value: []const u8) ?GqaPrefillProfile {
-    if (std.mem.eql(u8, value, "off")) return .off;
-    if (std.mem.eql(u8, value, "fast")) return .fast;
-    if (std.mem.eql(u8, value, "required-fast")) return .required_fast;
-    if (std.mem.eql(u8, value, "tiled")) return .tiled;
-    if (std.mem.eql(u8, value, "mma")) return .mma;
-    if (std.mem.eql(u8, value, "tiled-f16-exact")) return .tiled_f16_exact;
-    if (std.mem.eql(u8, value, "required-tiled-f16-exact")) return .required_tiled_f16_exact;
-    if (std.mem.eql(u8, value, "tiled-f16-warp")) return .tiled_f16_warp;
-    if (std.mem.eql(u8, value, "required-tiled-f16-warp")) return .required_tiled_f16_warp;
-    if (std.mem.eql(u8, value, "flash-f16-sm89")) return .flash_f16_sm89;
-    if (std.mem.eql(u8, value, "required-flash-f16-sm89")) return .required_flash_f16_sm89;
-    return null;
-}
-
-/// Resolve the canonical typed profile once at module load. The independent
-/// booleans remain a compatibility bridge, but ambiguous legacy combinations
-/// are rejected instead of relying on route-order precedence.
-fn resolveGqaPrefillProfile(
-    canonical: ?[]const u8,
-    legacy_fast: bool,
-    legacy_tiled: bool,
-    legacy_mma: bool,
-) error{InvalidCudaState}!GqaPrefillProfileConfig {
-    if (canonical) |value| {
-        return .{
-            .profile = parseGqaPrefillProfile(value) orelse return error.InvalidCudaState,
-            .source = .canonical,
-        };
-    }
-    const enabled_count = @as(u2, @intFromBool(legacy_fast)) +
-        @as(u2, @intFromBool(legacy_tiled)) +
-        @as(u2, @intFromBool(legacy_mma));
-    if (enabled_count > 1) return error.InvalidCudaState;
-    if (legacy_fast) return .{ .profile = .fast, .source = .legacy };
-    if (legacy_tiled) return .{ .profile = .tiled, .source = .legacy };
-    if (legacy_mma) return .{ .profile = .mma, .source = .legacy };
-    // Unset resolves to the promoted automatic selector: flash-f16-sm89 when
-    // the full eligibility contract holds, the historical unset behavior
-    // otherwise. `off` remains the explicit rollback value.
-    return .{ .profile = .automatic, .source = .default };
-}
-
 fn configuredGqaPrefillProfile() driver_mod.Error!GqaPrefillProfileConfig {
-    const canonical = platform.env.getenv("ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE");
-    const legacy_fast = false;
-    const legacy_tiled = false;
-    const legacy_mma = false;
-    const config = resolveGqaPrefillProfile(canonical, legacy_fast, legacy_tiled, legacy_mma) catch {
-        if (canonical) |value| {
-            std.log.err(
-                "cuda_gqa_prefill_profile: status=invalid source=canonical value={s}",
-                .{value},
-            );
-        } else {
-            std.log.err(
-                "cuda_gqa_prefill_profile: status=invalid source=legacy reason=ambiguous-booleans fast={d} tiled={d} mma={d}",
-                .{ @intFromBool(legacy_fast), @intFromBool(legacy_tiled), @intFromBool(legacy_mma) },
-            );
-        }
-        return error.InvalidCudaState;
-    };
-    std.log.info(
-        "cuda_gqa_prefill_profile: status=configured profile={s} source={s}",
-        .{ config.profile.name(), config.source.name() },
-    );
-    return config;
+    return .{ .profile = .automatic, .source = .default };
 }
 
 /// Default of `KernelModule.routed_tile_min_rows` for a resident-expert
@@ -20266,46 +20200,8 @@ test "CUDA fallback GQA decode shape excludes batches and prefill" {
     try std.testing.expect(!fastGqaDecodeEligible(1, 1, 8, 1, 256, 0, 1));
 }
 
-test "CUDA GQA prefill profile is canonical and legacy resolution is unambiguous" {
-    inline for (.{
-        .{ "off", GqaPrefillProfile.off },
-        .{ "fast", GqaPrefillProfile.fast },
-        .{ "required-fast", GqaPrefillProfile.required_fast },
-        .{ "tiled", GqaPrefillProfile.tiled },
-        .{ "mma", GqaPrefillProfile.mma },
-        .{ "tiled-f16-exact", GqaPrefillProfile.tiled_f16_exact },
-        .{ "required-tiled-f16-exact", GqaPrefillProfile.required_tiled_f16_exact },
-        .{ "tiled-f16-warp", GqaPrefillProfile.tiled_f16_warp },
-        .{ "required-tiled-f16-warp", GqaPrefillProfile.required_tiled_f16_warp },
-        .{ "flash-f16-sm89", GqaPrefillProfile.flash_f16_sm89 },
-        .{ "required-flash-f16-sm89", GqaPrefillProfile.required_flash_f16_sm89 },
-    }) |entry| {
-        try std.testing.expectEqual(entry[1], parseGqaPrefillProfile(entry[0]).?);
-    }
-    try std.testing.expect(parseGqaPrefillProfile("required_fast") == null);
-    try std.testing.expect(parseGqaPrefillProfile("FAST") == null);
-    // Automatic is the unset default only; like the score-prework tri-state it
-    // is deliberately not an accepted explicit value.
-    try std.testing.expect(parseGqaPrefillProfile("automatic") == null);
-
-    const canonical = try resolveGqaPrefillProfile("required-fast", true, true, true);
-    try std.testing.expectEqual(GqaPrefillProfile.required_fast, canonical.profile);
-    try std.testing.expectEqual(GqaPrefillProfileSource.canonical, canonical.source);
-    try std.testing.expect(canonical.profile.selectsFast());
-    try std.testing.expect(canonical.profile.failClosed());
-    try std.testing.expect(GqaPrefillProfile.required_tiled_f16_exact.failClosed());
-    try std.testing.expect(GqaPrefillProfile.required_tiled_f16_warp.failClosed());
-    try std.testing.expect(GqaPrefillProfile.required_flash_f16_sm89.failClosed());
-    try std.testing.expect(GqaPrefillProfile.flash_f16_sm89.selectsFlashF16Sm89());
-    try std.testing.expect(!GqaPrefillProfile.tiled_f16_exact.failClosed());
-    try std.testing.expect(!GqaPrefillProfile.tiled_f16_warp.failClosed());
-
-    const legacy = try resolveGqaPrefillProfile(null, true, false, false);
-    try std.testing.expectEqual(GqaPrefillProfile.fast, legacy.profile);
-    try std.testing.expectEqual(GqaPrefillProfileSource.legacy, legacy.source);
-    const defaults = try resolveGqaPrefillProfile(null, false, false, false);
-    try std.testing.expectEqual(GqaPrefillProfile.automatic, defaults.profile);
-    try std.testing.expectEqual(GqaPrefillProfileSource.default, defaults.source);
+test "CUDA GQA prefill automatic profile selections" {
+    const defaults: GqaPrefillProfileConfig = .{ .profile = .automatic, .source = .default };
     // The promoted automatic default attempts paged-F16 Flash first, uses
     // cooperative dense prefill for F32 attention, and selects the supported
     // SM80+ Qwen3-VL-2B M32 tensor-core route. It never fails closed; explicit
@@ -20338,9 +20234,6 @@ test "CUDA GQA prefill profile is canonical and legacy resolution is unambiguous
     );
     try std.testing.expect(optionalGqaFlashPrefillFallbackLaunch(.automatic, .page_size_ineligible, true) == null);
     try std.testing.expect(optionalGqaFlashPrefillFallbackLaunch(.automatic, .eligible, false) == null);
-
-    try std.testing.expectError(error.InvalidCudaState, resolveGqaPrefillProfile("auto", false, false, false));
-    try std.testing.expectError(error.InvalidCudaState, resolveGqaPrefillProfile(null, true, true, false));
 }
 
 test "CUDA GQA prefill telemetry distinguishes mixed Gemma head geometries" {

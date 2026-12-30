@@ -528,7 +528,7 @@ fn embeddingGemma2TextCudnn(
 
     if (self.capability_profile != .embedding_gemma2 or self.ctx.info.compute_major < 8 or
         self.embedding_gemma2.cudnn_unavailable or
-        !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_CUDNN", true)) return false;
+        false) return false;
     if (self.embedding_gemma2.cudnn == null) {
         self.embedding_gemma2.cudnn = cudnn_sdpa_mod.Module.init(self.ctx.stream) catch {
             self.embedding_gemma2.cudnn_unavailable = true;

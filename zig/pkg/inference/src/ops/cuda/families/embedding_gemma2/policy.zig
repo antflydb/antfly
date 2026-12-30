@@ -94,8 +94,8 @@ pub const Policy = struct {
     /// where the native BF16 code exists (`configured`); elsewhere the tiled
     /// BF16 schedule serves unless `prefix_rf_required`.
     prefix_rf_q64_k64: bool = false,
-    /// `ANTFLY_INFERENCE_CUDA_BF16_PREFIX_ATTENTION=1` was explicit: a device
-    /// without the native code refuses instead of taking the tiled schedule.
+    /// A device without the native code refuses instead of taking the tiled
+    /// schedule (tests only).
     /// Admission only, not arithmetic: not in `arithmeticBits`.
     prefix_rf_required: bool = false,
     media_batch: bool = false,
@@ -173,7 +173,7 @@ pub fn configured() Policy {
     });
     const experimental = Policy{
         .source_convolution = .legacy,
-        .source_bias_workspace = if (env.getenvBool("ANTFLY_INFERENCE_CUDA_SOURCE_BIAS_WORKSPACE_1MIB")) .source_1mib else .funded_capacity,
+        .source_bias_workspace = .funded_capacity,
         .audio_arithmetic = if (@import("../../libraries.zig").Policy.current() == .off) .full_f32 else .source_bf16,
         .matmul_arithmetic = if (@import("../../libraries.zig").Policy.current() == .off) .full_f32 else .bf16_reduced,
         .audio_conv_gemm = env.getenvBool("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_AUDIO_CONV_GEMM"),
@@ -187,9 +187,8 @@ pub fn configured() Policy {
         // GB10, images of 896 and 5,600 pixels: 124 -> 72 ms and 324 -> 272 ms,
         // 145 MiB less device memory, and cosine to PyTorch F32 0.99980 and
         // 0.99953 (PyTorch BF16's own: 0.99978 and 0.99949).
-        // `ANTFLY_INFERENCE_CUDA_BF16_PREFIX_ATTENTION=0` keeps the tiled BF16 schedule.
-        .prefix_rf_q64_k64 = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_BF16_PREFIX_ATTENTION", true),
-        .prefix_rf_required = env.getenvBool("ANTFLY_INFERENCE_CUDA_BF16_PREFIX_ATTENTION"),
+        .prefix_rf_q64_k64 = true,
+        .prefix_rf_required = false,
         .native_vision = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_NATIVE_VISION", false),
         .media_batch = false,
         .fused_vision = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_FUSED_VISION", false),

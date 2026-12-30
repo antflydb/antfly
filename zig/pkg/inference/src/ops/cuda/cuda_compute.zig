@@ -6353,7 +6353,7 @@ pub const CudaCompute = struct {
     }
 
     pub fn encoderGraphRouteState(self: *const CudaCompute) @import("../../backends/embedding_gemma2_cuda.zig").EncoderRouteState {
-        return .{ .cudnn_enabled = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_CUDNN", true), .cudnn_unavailable = self.embedding_gemma2.cudnn_unavailable, .cudnn_initialized = self.embedding_gemma2.cudnn != null, .scratch_bytes = self.embedding_gemma2.cudnn_attention_scratch.buffer.len, .scratch_limit = if (self.run_budget) |budget| budget.limits.scratch_limit_bytes else 0, .matmul_arithmetic = self.embedding_gemma2.policy.matmul_arithmetic, .matmul_workspace_bytes = self.embedding_gemma2.policy.matmul_arithmetic.workspaceBytes(self.ctx.info.compute_major) catch 0 };
+        return .{ .cudnn_enabled = true, .cudnn_unavailable = self.embedding_gemma2.cudnn_unavailable, .cudnn_initialized = self.embedding_gemma2.cudnn != null, .scratch_bytes = self.embedding_gemma2.cudnn_attention_scratch.buffer.len, .scratch_limit = if (self.run_budget) |budget| budget.limits.scratch_limit_bytes else 0, .matmul_arithmetic = self.embedding_gemma2.policy.matmul_arithmetic, .matmul_workspace_bytes = self.embedding_gemma2.policy.matmul_arithmetic.workspaceBytes(self.ctx.info.compute_major) catch 0 };
     }
     pub fn encoderArenaRequest(self: *const CudaCompute, config: embedding_gemma2_model.Config, batch: usize, encoder_sequence: usize, source_sequence: usize, source_mask_kind: u8, reserve_prefix: bool) !CacheFunding.Request {
         const policy = self.embeddingGemma2Policy(.encoder, batch, source_sequence);
@@ -31767,7 +31767,7 @@ pub const EmbeddingGemma2VisionPlan = struct { key: cudnn_sdpa_mod.Key, workspac
 
 pub fn embeddingGemma2VisionPlan(self: *CudaCompute, batch: usize, sequence: usize) !?EmbeddingGemma2VisionPlan {
     if (self.embedding_gemma2.cudnn_unavailable or
-        !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_CUDNN", true)) return null;
+        false) return null;
     if (self.embedding_gemma2.cudnn == null) {
         self.embedding_gemma2.cudnn = cudnn_sdpa_mod.Module.init(self.ctx.stream) catch {
             self.embedding_gemma2.cudnn_unavailable = true;
@@ -31810,7 +31810,7 @@ const LightOnVisionRotaryInput = struct {
 pub fn tryReducedVisionCudnnInput(self: *CudaCompute, q_tensor: *const CudaTensor, k_tensor: *const CudaTensor, v_tensor: *const CudaTensor, packed_qkv: ?*const CudaTensor, rotary_qkv: ?LightOnVisionRotaryInput, batch: usize, seq_len: usize, num_heads: usize, head_dim: usize, single_image_hd72: bool) !?CT {
     const reduced_seq2seq = self.capability_profile == .transformer_seq2seq and self.runtime_policy.seq2seq.encoder_attention == .f16;
     if (self.embedding_gemma2.cudnn_unavailable or
-        (!single_image_hd72 and !reduced_seq2seq and !platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_CUDNN", true))) return null;
+        (!single_image_hd72 and !reduced_seq2seq and false)) return null;
     if (self.embedding_gemma2.cudnn == null) {
         self.embedding_gemma2.cudnn = cudnn_sdpa_mod.Module.init(self.ctx.stream) catch |err| {
             if (self.capability_profile == .transformer_seq2seq) switch (err) {

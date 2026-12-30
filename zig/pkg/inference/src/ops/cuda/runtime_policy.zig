@@ -143,11 +143,8 @@ pub const Policy = struct {
             .trace_limit = env.getenvUsize("ANTFLY_INFERENCE_CUDA_TEMP_TRACE_LIMIT") orelse 4096,
             .workspace_bytes = std.math.mul(usize, workspace_mb, 1024 * 1024) catch 0,
             .prefill_profile = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_PROFILE_PREFILL_OPS", false),
-            .split_attention = if (env.getenv("ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION") != null)
-                env.getenvBool("ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION")
-            else
-                null,
-            .split_attention_chunk = env.getenvUsize("ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION_CHUNK"),
+            .split_attention = null,
+            .split_attention_chunk = null,
         };
     }
 

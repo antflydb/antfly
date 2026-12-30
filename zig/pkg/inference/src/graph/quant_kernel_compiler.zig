@@ -2281,8 +2281,7 @@ pub const first_decode_attention_1x_cuda_score_prework_hd512_schedule = cudaAtte
 // Promoted SM89 Flash-prefill composites. The paged F16 prefill differential
 // passed all guard/page-table/adversarial/determinism cases bitwise-identical,
 // so the runtime automatic selector engages the flash route by default for the
-// qualified SM89 Gemma 4 F16 geometry, with
-// ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE=off as the rollback.
+// qualified SM89 Gemma 4 F16 geometry.
 pub const first_prefill_flash_cuda_runtime_evidence_command = "zig build quant-kernel-cuda-paged-prefill-diff -Dcuda=true -Dmetal=false -Dcuda-artifacts=sm89 -Doptimize=fast -- --json";
 pub const first_prefill_flash_cuda_promotion_evidence_command = "python3 scripts/gemma4/validate_gemma4_cuda_candidate.py --kernel-id cuda.attention.gqa.prefill.flash_f16_sm89 --qualification-profile screening --prompt-fixture scripts/gemma4/fixtures/gemma4_long_context_v1.json --lengths 300 --prefill-chunk-size 512 --cache-dtype f16 --capture-kv-capacity 2432 --output-dir /tmp/antfly-flash-prefill-screening";
 pub const first_prefill_flash_cuda_hd256_kernel_id = cuda_renderer.generated_flash_prefill_hd256_kernel_id;

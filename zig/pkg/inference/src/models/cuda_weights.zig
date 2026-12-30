@@ -973,9 +973,7 @@ pub fn prepareWithOptions(
             const mqa = host_weights_owner.architecture.gpt.num_key_value_heads == 1;
             const automatic_mqa = mqa and plan.automatic and qualified_warp;
             if (automatic_mqa) {
-                if (cuda_compute.kernels.gqa_prefill_profile == .automatic and
-                    platform.env.getenv("ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE") == null)
-                {
+                if (cuda_compute.kernels.gqa_prefill_profile == .automatic) {
                     cuda_compute.kernels.gqa_prefill_profile = .mma;
                     cuda_compute.kernels.single_kv_flash_prefill = plan.flash_prefill;
                     cuda_compute.kernels.single_kv_flash_min_keys = @import("../ops/cuda/kernels.zig").singleKvFlashMinKeys();
