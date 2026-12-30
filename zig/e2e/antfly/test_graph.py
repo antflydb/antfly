@@ -59,10 +59,15 @@ from test_backup_restore import (
 )
 from test_managed_raft_upgrade import record_traffic
 
-from test_online_merge_recovery import owner_link_fault as replica_link_fault
+from test_online_merge_recovery import (
+    DagWorkProbe,
+    dag_work_links as work_links_fixture,
+    owner_link_fault as replica_link_fault,
+)
 
 three_by_three_backup_cluster = replicated_cluster_fixture
 owner_link_fault = replica_link_fault
+dag_work_links = work_links_fixture
 
 pytestmark = pytest.mark.reuse_antfly_process
 
@@ -797,7 +802,9 @@ def _race_generated_and_explicit_opponents(generated_dag, generated="f4-mixed-fa
 
 @pytest.mark.slow
 @both_replication_backends
-def test_hosted_cross_shard_dag_survives_authority_loss(three_by_three_backup_cluster):
+def test_hosted_cross_shard_dag_survives_authority_loss(
+    dag_work_links, three_by_three_backup_cluster
+):
     from test_hourly_statement import statement_read_time
 
     cluster = three_by_three_backup_cluster
@@ -827,7 +834,9 @@ def test_hosted_cross_shard_dag_survives_authority_loss(three_by_three_backup_cl
                 ),
                 key=lambda shard: shard["start_key"],
             )
-            _assign_dag_work_owners(cluster, session, table, placed, shards)
+            _assign_dag_work_owners(
+                cluster, session, table, placed, shards, dag_work_links
+            )
             added = session.post(
                 f"{cluster.data_api_urls[0]}{path}/indexes/taxonomy",
                 json=index,
@@ -2152,7 +2161,7 @@ def test_identified_dag_reservation_rejects_after_index_removal(
         assert response.json() == {"counter": 0}, response.text
 
 
-def _assign_dag_work_owners(cluster, session, table, snapshot, shards):
+def _assign_dag_work_owners(cluster, session, table, snapshot, shards, links):
     groups = [int(shard["group_id"]) for shard in shards]
     assert len(set(groups)) == len(groups) <= len(cluster.data_procs)
 
@@ -2170,56 +2179,78 @@ def _assign_dag_work_owners(cluster, session, table, snapshot, shards):
                     session, table, group, snapshot=snapshot, timeout_s=20
                 )
                 if owner != voter:
-                    cluster.return_group_work_to(
-                        session, table, group, snapshot, voter, owner
-                    )
-                token = probe(voter)
+                    # A whole-process pause also displaces work on shards
+                    # already in place. Only this claimant should observe
+                    # its incumbent as unavailable for this one group.
+                    nodes = cluster.data_node_ids
+                    with links.handoff(group, nodes[voter], nodes[owner]):
+                        token = wait_until(
+                            lambda: probe(voter), timeout_s=5, interval_s=0.25
+                        )
+                else:
+                    token = probe(voter)
                 if token is None:
                     return False
             tokens.append(token)
 
-        # Pausing one process to transfer a shard can also move an earlier
-        # shard off that process. Require overlapping, unchanged assignments
-        # for the entire roster, including the original authority on voter 0.
+        # Background workers still race assignment. Require overlapping,
+        # unchanged tokens including the original authority on voter 0.
         return all(probe(voter) == token for voter, token in enumerate(tokens))
 
     assert wait_until(aligned, timeout_s=20 * len(groups)), cluster.debug_logs()
 
 
 def test_dag_assignment_rechecks_shards_displaced_by_a_later_handoff():
+    links = DagWorkProbe()
+
+    def blocked(group, claimant, owner, kind=11):
+        body = (
+            b"QPN1"
+            + bytes([kind])
+            + b"".join(i.to_bytes(8, "little") for i in (claimant, owner, group))
+        )
+        return links.block_peer("/quepaxa/v1/peer", body)
+
     class Cluster:
         data_procs = (0, 1, 2)
+        data_node_ids = (4, 5, 6)
 
         def __init__(self):
             self.owners = {10: 0, 20: 0}
             self.moves = []
 
         def quepaxa_work_token(self, session, table, snapshot, group, voter):
+            target = self.data_node_ids[voter]
+            current = self.data_node_ids[self.owners[group]]
+            if blocked(group, target, current):
+                assert not blocked(30 - group, target, current)
+                assert not blocked(group, current, target)
+                assert not blocked(group, target, current, kind=1)
+                self.moves.append((group, voter))
+                self.owners[group] = voter
+                if group == 20:
+                    self.owners[10] = 2
             return (group, voter) if self.owners[group] == voter else None
 
         def wait_for_group_work_owner(self, session, table, group, **kwargs):
             return self.owners[group]
 
-        def return_group_work_to(self, session, table, group, snapshot, voter, owner):
-            assert self.owners[group] == owner
-            self.moves.append((group, voter))
-            self.owners[group] = voter
-            if group == 20:
-                self.owners[10] = 2
-
     cluster = Cluster()
     _assign_dag_work_owners(
-        cluster, None, "dag", {}, [{"group_id": 10}, {"group_id": 20}]
+        cluster, None, "dag", {}, [{"group_id": 10}, {"group_id": 20}], links
     )
+    assert not blocked(10, 4, 6)
     assert cluster.moves == [(20, 1), (10, 0)]
     assert cluster.owners == {10: 0, 20: 1}
 
 
 @both_replication_backends
 @pytest.mark.parametrize("shard_count", [1, 2])
-def test_hosted_generated_dag_publication(three_by_three_backup_cluster, shard_count):
+def test_hosted_generated_dag_publication(
+    dag_work_links, three_by_three_backup_cluster, shard_count
+):
     _exercise_hosted_generated_dag_publication(
-        three_by_three_backup_cluster, shard_count
+        three_by_three_backup_cluster, shard_count, links=dag_work_links
     )
 
 
@@ -2241,7 +2272,7 @@ def test_hosted_generated_dag_publication_disjoint(
 
 
 def _exercise_hosted_generated_dag_publication(
-    cluster, shard_count, *, disjoint=False, create_with_index=False
+    cluster, shard_count, *, disjoint=False, create_with_index=False, links=None
 ):
     table = "generated_dag_publication"
     root, leaf, fact, other = "0:root", "z:leaf", "z:fact", "z:other"
@@ -2289,7 +2320,7 @@ def _exercise_hosted_generated_dag_publication(
                 )
             elif cluster.backend == "quepaxa":
                 _assign_dag_work_owners(
-                    cluster, session, table, snapshot, (authority, source)
+                    cluster, session, table, snapshot, (authority, source), links
                 )
         index = f"/tables/{table}/indexes/taxonomy"
         base = cluster.data_api_urls[0]

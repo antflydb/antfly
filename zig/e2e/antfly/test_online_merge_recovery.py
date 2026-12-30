@@ -27,7 +27,7 @@ import subprocess
 import threading
 import time
 from collections import deque
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote
@@ -2282,6 +2282,48 @@ def test_guarded_adoption_fault_is_scoped_to_certified_finish():
     assert not fault.block(1, certified)
 
 
+class DagWorkProbe(OwnerLinkFault):
+    """Isolate a single QuePaxa work probe without suspending any voter."""
+
+    def __init__(self):
+        super().__init__("dag_work_probe")
+        self.blocked = None
+
+    @contextmanager
+    def handoff(self, group, claimant, incumbent):
+        assert claimant != incumbent
+        with self.lock:
+            assert self.blocked is None
+            self.blocked = (claimant, incumbent, group)
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.blocked = None
+
+    def block_peer(self, path, body):
+        # probeVoter uses QPN1 read_probe (kind 11). The claimant still
+        # needs the third voter to read a quorum and win the conditional
+        # assignment. Leave every other group and all proposals alone.
+        if path != "/quepaxa/v1/peer" or len(body) < 29 or body[:5] != b"QPN1\x0b":
+            return False
+        route = tuple(int.from_bytes(body[i : i + 8], "little") for i in (5, 13, 21))
+        with self.lock:
+            return self.blocked == route
+
+
+@pytest.fixture
+def dag_work_links(request, monkeypatch):
+    params = request.node.callspec.params
+    if (
+        params["three_by_three_backup_cluster"]["backend"] != "quepaxa"
+        or params.get("shard_count") == 1
+    ):
+        yield None
+        return
+    yield from _proxy_links(request, monkeypatch, DagWorkProbe(), peers_only=True)
+
+
 @pytest.fixture
 def owner_link_fault(request, monkeypatch):
     if request.param in (
@@ -2305,14 +2347,22 @@ def owner_link_fault(request, monkeypatch):
         fault_type = DagActivationFenceProbe
     else:
         fault_type = OwnerLinkFault
-    fault = fault_type(request.param)
+    yield from _proxy_links(request, monkeypatch, fault_type(request.param))
+
+
+def _proxy_links(request, monkeypatch, fault, *, peers_only=False):
     params = request.node.callspec.params
-    proxy_raft = params.get("crash") == "raft_quorum" or request.param in (
-        "initial_fk_child_provision",
-        "ocr_decoder",
-        "ocr_stage",
+    proxy_raft = (
+        peers_only
+        or params.get("crash") == "raft_quorum"
+        or fault.window
+        in (
+            "initial_fk_child_provision",
+            "ocr_decoder",
+            "ocr_stage",
+        )
     )
-    proxy_catalog = request.param in (
+    proxy_catalog = fault.window in (
         "identified_graph_admission",
         "partition_child_receipt",
         "initial_fk_parent_receipt",
@@ -2321,10 +2371,10 @@ def owner_link_fault(request, monkeypatch):
     )
     options = params.get("three_by_three_backup_cluster")
     data_voters = options.get("data_voters", 3) if isinstance(options, dict) else 3
-    control_endpoints = 3 if proxy_catalog else data_voters
+    control_endpoints = 0 if peers_only else 3 if proxy_catalog else data_voters
     upstreams = [None] * (control_endpoints + (data_voters if proxy_raft else 0))
     previous = None
-    if request.param == "rolling-release":
+    if fault.window == "rolling-release":
         previous = os.environ.get("ANTFLY_E2E_PREVIOUS_MERGE_DATA_BIN")
         if previous is None:
             pytest.skip(
@@ -2553,16 +2603,14 @@ def owner_link_fault(request, monkeypatch):
                     )
                     original_command.extend(["--raft-advertise-url", urls[peer]])
                 return original_command
-            upstreams[index] = cluster.data_urls[index]
-            result = [
-                *original(cluster, index),
-                "--api-advertise-url",
-                urls[index],
-            ]
+            result = original(cluster, index)
+            if not peers_only:
+                upstreams[index] = cluster.data_urls[index]
+                result.extend(["--api-advertise-url", urls[index]])
             if index in fault.previous_data_nodes:
                 result[0] = str(previous)
             if proxy_raft:
-                raft_index = index + data_voters
+                raft_index = index + control_endpoints
                 upstreams[raft_index] = (
                     f"http://{cluster.host}:{cluster.data_raft_ports[index]}"
                 )
