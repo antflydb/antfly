@@ -16,7 +16,8 @@
 //! `gpt generate --model <dir> <prompt>`: decoder generation through
 //! `antfly inference generate` in this process (its model manager, scheduler
 //! lease and load options), with the model's chat template unless `--raw`.
-//! `--repeat N` runs the command N times.
+//! `--repeat N` runs the command N times. `--image`, `--audio` and `--video`
+//! PATH attach media to the prompt.
 //! Speculative decoding takes `--draft-model <dir>` (`--speculative-k N`,
 //! `--speculation-policy auto|force|off`, and the measurement flags
 //! `--speculation-plain-first` and `--speculation-unpipelined`).
@@ -37,6 +38,9 @@ const Options = struct {
     speculation_unpipelined: bool = false,
     ignore_eos: bool = false,
     print_token_ids: bool = false,
+    /// `--image`, `--audio` and `--video` flags with their paths, in order.
+    media: [16][]const u8 = undefined,
+    media_count: usize = 0,
     /// The arguments left for `direct.Common`.
     rest: [64][]const u8 = undefined,
     rest_count: usize = 0,
@@ -54,6 +58,13 @@ const Options = struct {
                 result.ignore_eos = true;
             } else if (std.mem.eql(u8, arg, "--print-token-ids")) {
                 result.print_token_ids = true;
+            } else if (std.mem.eql(u8, arg, "--image") or std.mem.eql(u8, arg, "--audio") or std.mem.eql(u8, arg, "--video")) {
+                i += 1;
+                if (i >= args.len) return error.MissingArgument;
+                if (result.media_count + 2 > result.media.len) return error.TooManyArguments;
+                result.media[result.media_count] = arg;
+                result.media[result.media_count + 1] = args[i];
+                result.media_count += 2;
             } else if (std.mem.eql(u8, arg, "--prompt-file") or std.mem.eql(u8, arg, "--draft-model") or
                 std.mem.eql(u8, arg, "--speculative-k") or std.mem.eql(u8, arg, "--speculation-policy"))
             {
@@ -118,6 +129,7 @@ fn servedArguments(
     if (prompt) |text| try argv.append(allocator, text) else try argv.appendSlice(allocator, &.{ "--prompt-file", opts.prompt_file.? });
     try argv.appendSlice(allocator, &.{ "--backend", if (common.backend == .wasm) "webgpu" else @tagName(common.backend) });
     try argv.appendSlice(allocator, &.{ "--max-tokens", try std.fmt.bufPrint(&number_buffers[0], "{d}", .{common.max_tokens}) });
+    try argv.appendSlice(allocator, opts.media[0..opts.media_count]);
     try argv.appendSlice(allocator, &.{ "--print-timing", "--print-finish-reason", "--print-token-count" });
     if (common.raw) try argv.append(allocator, "--no-chat-template");
     if (opts.ignore_eos) try argv.append(allocator, "--ignore-eos");
