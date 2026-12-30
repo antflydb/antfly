@@ -99,6 +99,14 @@ fi
 # bench is bounded (BENCH_TIMEOUT seconds), and the server is killed below
 # whatever the bench's exit.
 timeout "${BENCH_TIMEOUT:-3000}" python3 "$here/image_bench.py" "$cases" "$WORK/img-$cmd-$tag.json" "$reps" "$cmd=$cmd=$url=$model=$pid"
+# A timing arm only counts on the backend it names: a server that fell
+# back (CUDA context creation failing on another tenant's memory) fails it
+# and its results are discarded.
+if [ "$cmd" = ours ] && [ -n "${REQUIRE_BACKEND:-}" ] && ! grep -q "selected backend $REQUIRE_BACKEND" "$WORK/ours-$tag.log"; then
+  echo "SERVER_NOT_ON_$REQUIRE_BACKEND"
+  mv "$WORK/img-$cmd-$tag.json" "$WORK/img-$cmd-$tag.invalid.json" 2>/dev/null
+  exit 4
+fi
 # The server is stopped by the EXIT trap set where it started.
 stop_server
 trap - EXIT INT TERM
