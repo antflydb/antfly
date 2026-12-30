@@ -39950,7 +39950,8 @@ fn implementationTests() type {
                 .query = .{ .match = .{ .field = "body", .text = "hello" } },
                 .limit = 5,
             };
-            try std.testing.expectError(error.NotLeader, source.source().query(alloc, "docs", query, .read_index));
+            // The query boundary maps leader loss to user-visible unavailability.
+            try std.testing.expectError(error.DistributedQueryUnavailable, source.source().query(alloc, "docs", query, .read_index));
             try std.testing.expectEqual(@as(usize, 1), reads.begins);
             var response = (try source.source().query(alloc, "docs", query, .stale)).?;
             defer response.deinit(alloc);
