@@ -331,7 +331,8 @@ fn denseRowElements(format: ops.DenseWeightFormat, in_width: usize) usize {
     };
 }
 
-/// Row-major BF16 `[rows, cols]` as a device tensor in `format`.
+/// Row-major BF16 `[rows, cols]` as a device tensor in `format`: Q8_0
+/// quantizes it to GGUF blocks (`weights.quantizeQ8Blocks`) first.
 fn uploadDense(cb: *const ComputeBackend, allocator: std.mem.Allocator, bytes: []const u8, rows: usize, cols: usize, format: ops.DenseWeightFormat) !CT {
     switch (format) {
         .bf16 => return uploadBf16(cb, bytes, rows, cols),
@@ -340,28 +341,14 @@ fn uploadDense(cb: *const ComputeBackend, allocator: std.mem.Allocator, bytes: [
             const blocks = try allocator.alloc(u8, rows * cols / weights.q8_block_values * weights.q8_block_bytes);
             defer allocator.free(blocks);
             try weights.quantizeQ8Blocks(bytes, blocks);
-            const packed_rows = try allocator.alloc(u8, rows * denseRowElements(.q8_0, cols));
-            defer allocator.free(packed_rows);
-            try q8RowsFromBlocks(blocks, packed_rows, rows, cols);
-            return uploadBytes(cb, packed_rows);
+            return uploadQ8Blocks(cb, blocks, rows, cols);
         },
     }
 }
 
-/// GGUF Q8_0 blocks of `rows` rows of `cols` values as Q8_0 rows
-/// (`ops.DenseWeightFormat.q8_0`): each row's codes, then its scales.
-pub fn q8RowsFromBlocks(blocks: []const u8, out: []u8, rows: usize, cols: usize) !void {
-    const block_bytes = weights.q8_block_bytes;
-    const per_row = cols / weights.q8_block_values;
-    if (cols % 128 != 0 or blocks.len != rows * per_row * block_bytes or out.len != rows * denseRowElements(.q8_0, cols)) return error.InvalidShape;
-    for (0..rows) |r| {
-        const dst = out[r * denseRowElements(.q8_0, cols) ..][0..denseRowElements(.q8_0, cols)];
-        for (0..per_row) |b| {
-            const src = blocks[(r * per_row + b) * block_bytes ..][0..block_bytes];
-            @memcpy(dst[cols + 2 * b ..][0..2], src[0..2]);
-            @memcpy(dst[b * 32 ..][0..32], src[2..]);
-        }
-    }
+/// GGUF Q8_0 blocks of `[rows, cols]` as the backend's Q8_0 weight.
+fn uploadQ8Blocks(cb: *const ComputeBackend, blocks: []const u8, rows: usize, cols: usize) !CT {
+    return (try cb.denseQ8FromBlocks(&.{ .blocks = blocks, .rows = @intCast(rows), .cols = @intCast(cols) })) orelse error.UnsupportedOperation;
 }
 
 fn loadLayer(cb: *const ComputeBackend, allocator: std.mem.Allocator, source: *const checkpoint.Checkpoint, index: usize, merged: *adapter_merge, format: ops.DenseWeightFormat) !Layer {

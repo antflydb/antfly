@@ -31587,6 +31587,30 @@ fn greedyHeadOp(ctx: *anyopaque, request: *const ops.GreedyHeadRequest, allocato
     return ids;
 }
 
+/// GGUF Q8_0 blocks as Q8_0 rows weights: each row's codes, then its F16
+/// scales, the layout the rows projection's Q8 entries read.
+fn denseQ8FromBlocksOp(ctx: *anyopaque, request: *const ops.DenseQ8FromBlocksRequest) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const description = @import("antfly_tile").bf16_rows_projection;
+    const rows: usize = request.rows;
+    const cols: usize = request.cols;
+    if (cols == 0 or cols % description.q8_width_multiple != 0) return null;
+    const per_row = cols / 32;
+    const row_bytes = description.q8RowBytes(cols);
+    if (request.blocks.len != rows * per_row * 34) return error.InvalidShape;
+    const packed_rows = try self.allocator.alloc(u8, rows * row_bytes);
+    defer self.allocator.free(packed_rows);
+    for (0..rows) |r| {
+        const dst = packed_rows[r * row_bytes ..][0..row_bytes];
+        for (0..per_row) |b| {
+            const src = request.blocks[(r * per_row + b) * 34 ..][0..34];
+            @memcpy(dst[cols + 2 * b ..][0..2], src[0..2]);
+            @memcpy(dst[b * 32 ..][0..32], src[2..]);
+        }
+    }
+    return try fromConstantBytesOp(self, packed_rows, .u8, &.{@intCast(packed_rows.len)});
+}
+
 fn prepareBlockScaledExpertsOp(ctx: *anyopaque, request: *const ops.PrepareBlockScaledExpertsRequest) anyerror!bool {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const block = @import("routed_block_scaled_projection.zig");
@@ -38505,6 +38529,7 @@ pub const vtable: ops.ComputeBackend.VTable = .{
     .patchTransformerStage = &patchTransformerStageOp,
     .visionAttention = &visionAttentionOp,
     .prepareBlockScaledExperts = &prepareBlockScaledExpertsOp,
+    .denseQ8FromBlocks = &denseQ8FromBlocksOp,
     .prepareGreedyHead = &prepareGreedyHeadOp,
     .greedyHead = &greedyHeadOp,
     .elementView = &elementViewOp,

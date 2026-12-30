@@ -9372,11 +9372,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     fn bf16LinearOp(ctx: *anyopaque, request: *const ops.Bf16LinearRequest) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
-        if (request.weight_format != .bf16) return null;
         if (request.softcap > 0 and !request.f32_output) return null;
         if (request.f32_output and request.activation != .none) return null;
         const input = metalTensorOf(request.input) orelse return null;
         const weight = metalTensorOf(request.weight) orelse return null;
+        // Q8_0 weights are GGUF blocks (`denseQ8FromBlocksOp`), which the
+        // dense projection reads as byte weights.
+        if ((request.weight_format == .q8_0) != (weight.dtype == .u8)) return null;
+        if (request.weight_format == .q8_0 and request.bias != null) return null;
         var output = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), if (request.f32_output) .f32 else .i16, .private, &.{ @intCast(request.rows), @intCast(request.out_width) });
         var live = true;
         defer if (live) self.retireTemporaryWorkspaceValue(&output);
@@ -10830,6 +10833,13 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     fn fromInt32ShapeOp(ctx: *anyopaque, data: []const i32, shape: []const i32) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         return self.residentTrainingUpload(i32, data, shape, .{}, true);
+    }
+
+    /// GGUF Q8_0 blocks unchanged: the dense projection's byte weights.
+    fn denseQ8FromBlocksOp(ctx: *anyopaque, request: *const ops.DenseQ8FromBlocksRequest) anyerror!?CT {
+        if (request.cols == 0 or request.cols % 128 != 0) return null;
+        if (request.blocks.len != @as(usize, request.rows) * (request.cols / 32) * 34) return error.InvalidShape;
+        return fromConstantBytesOp(ctx, request.blocks, .u8, &.{@intCast(request.blocks.len)});
     }
 
     fn fromConstantBytesOp(ctx: *anyopaque, data: []const u8, dtype: ops.GraphDType, shape: []const i64) anyerror!?CT {
@@ -43941,6 +43951,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.logScaledHeadNorm = logScaledHeadNormOp;
         vt.pagedRelativeAttention = pagedRelativeAttentionOp;
         vt.bf16Linear = bf16LinearOp;
+        vt.denseQ8FromBlocks = denseQ8FromBlocksOp;
         vt.patchTransformerStage = patchTransformerStageOp;
         vt.visionAttention = visionAttentionOp;
         vt.elementView = elementViewOp;

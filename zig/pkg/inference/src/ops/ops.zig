@@ -1647,11 +1647,11 @@ pub const TransducerJointHeadRequest = struct { joint: CT, weight: CT, bias: CT,
 pub const DenseWeightFormat = enum {
     /// BF16 `[out_width, in_width]`.
     bf16,
-    /// Q8_0 rows: each of the `out_width` rows is its `in_width` INT8
-    /// codes, then its `in_width / 32` F16 block scales
-    /// (`antfly_tile.bf16_rows_projection.q8RowBytes`; `in_width` a
-    /// multiple of 128), as GGUF Q8_0 blocks with the scales moved behind
-    /// the codes. Outputs sum each block's products, then scale it.
+    /// GGUF Q8_0 arithmetic (32 INT8 codes per F16 scale) from
+    /// `denseQ8FromBlocks`: `out_width` rows of
+    /// `antfly_tile.bf16_rows_projection.q8RowBytes(in_width)` bytes each
+    /// (`in_width` a multiple of 128), so a byte range of whole rows views
+    /// a slice of the weight; the order inside a row is the backend's.
     q8_0,
 };
 
@@ -1676,6 +1676,16 @@ pub const Bf16LinearRequest = struct {
     /// for several rows). Empty: one `[rows, out_width]` output. A backend
     /// without planes declines.
     plane_ends: []const u32 = &.{},
+};
+
+/// Row-major GGUF Q8_0 blocks (`rows` rows of `cols` values, an F16 scale
+/// then 32 INT8 codes a block) as the backend's `DenseWeightFormat.q8_0`
+/// weight, uploaded once at load. Null where the backend has no Q8_0
+/// projection.
+pub const DenseQ8FromBlocksRequest = struct {
+    blocks: []const u8,
+    rows: u32,
+    cols: u32,
 };
 
 // BF16 block decoder ops: a small dense decoder over a block of rows (a
@@ -4648,6 +4658,8 @@ pub const ComputeBackend = struct {
         /// A vision encoder's bidirectional attention (`VisionAttentionRequest`).
         visionAttention: ?*const fn (ctx: *anyopaque, request: *const VisionAttentionRequest) anyerror!?CT = null,
         prepareBlockScaledExperts: ?*const fn (ctx: *anyopaque, request: *const PrepareBlockScaledExpertsRequest) anyerror!bool = null,
+        /// A Q8_0 projection weight from GGUF blocks (`DenseQ8FromBlocksRequest`).
+        denseQ8FromBlocks: ?*const fn (ctx: *anyopaque, request: *const DenseQ8FromBlocksRequest) anyerror!?CT = null,
         /// Head preparation and greedy choice (`GreedyHeadRequest`).
         prepareGreedyHead: ?*const fn (ctx: *anyopaque, request: *const PrepareGreedyHeadRequest) anyerror!bool = null,
         greedyHead: ?*const fn (ctx: *anyopaque, request: *const GreedyHeadRequest, allocator: std.mem.Allocator) anyerror!?[]u32 = null,
@@ -9267,6 +9279,11 @@ pub const ComputeBackend = struct {
     pub fn greedyHead(self: *const ComputeBackend, request: *const GreedyHeadRequest, allocator: std.mem.Allocator) !?[]u32 {
         const op = self.vtable.greedyHead orelse return null;
         return op(self.ptr, request, allocator);
+    }
+
+    pub fn denseQ8FromBlocks(self: *const ComputeBackend, request: *const DenseQ8FromBlocksRequest) !?CT {
+        const op = self.vtable.denseQ8FromBlocks orelse return null;
+        return op(self.ptr, request);
     }
 
     pub fn prepareBlockScaledExperts(self: *const ComputeBackend, request: *const PrepareBlockScaledExpertsRequest) !bool {
