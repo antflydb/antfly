@@ -307,6 +307,11 @@ pub const MetalKvStorage = struct {
         return self.slot_map.getPtr(key).?;
     }
 
+    /// The split SWA ring is always available; kept for callers that ask.
+    pub fn splitSwaKvRingEnabled() bool {
+        return true;
+    }
+
     fn requestedRingPageCount(
         page_size_tokens: u16,
         sliding_window: usize,

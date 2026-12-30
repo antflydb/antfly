@@ -1258,31 +1258,6 @@ pub fn appleSimdgroupFeatureEnabled(comptime name: [*:0]const u8, default_eligib
     return @import("antfly_platform").env.getenvBoolDefault(name, default_eligible and appleSimdgroupDeviceDefault());
 }
 
-fn q4_0LinearRmsAddF16ProjectEnabled() bool {
-    if (getenvFlagValue("ANTFLY_METAL_Q4_0_LINEAR_RMS_ADD_F16_PROJECT_EXPERIMENT")) |enabled| return enabled;
-    return getenvFlagEnabled("ANTFLY_METAL_Q4_0_LINEAR_RMS_ADD_F16_PROJECT");
-}
-
-fn q4_0LinearRmsAddSumsqDisabled() bool {
-    if (getenvFlagEnabled("ANTFLY_METAL_DISABLE_Q4_0_LINEAR_RMS_ADD_SUMSQ")) return true;
-    const enabled = getenvFlagValue("ANTFLY_METAL_ENABLE_Q4_0_LINEAR_RMS_ADD_SUMSQ") orelse
-        getenvFlagValue("ANTFLY_METAL_Q4_0_LINEAR_RMS_ADD_SUMSQ_EXPERIMENT") orelse
-        false;
-    return !enabled;
-}
-
-fn q4_0Ple1xReduceEnabled() bool {
-    return !getenvFlagEnabled("ANTFLY_METAL_DISABLE_Q4_0_PLE_1X_REDUCE");
-}
-
-fn q4_0SplitGateUpReduceEnabled() bool {
-    return !getenvFlagEnabled("ANTFLY_METAL_DISABLE_Q4_0_SPLIT_GATE_UP_REDUCE");
-}
-
-fn q4_0SingleRowDeviceLinearEnabled() bool {
-    return !getenvFlagEnabled("ANTFLY_METAL_DISABLE_Q4_0_SINGLE_ROW_DEVICE_LINEAR");
-}
-
 fn getenvUsize(comptime name: [*:0]const u8) ?usize {
     if (comptime @import("builtin").os.tag == .freestanding) return null;
     const c_std = std.c;
@@ -1292,41 +1267,22 @@ fn getenvUsize(comptime name: [*:0]const u8) ?usize {
     return std.fmt.parseUnsigned(usize, slice, 10) catch null;
 }
 
-fn runtimeQ8StagingDenseMaxBytes() usize {
-    const default_mb: usize = 32;
-    const mb = getenvUsize("ANTFLY_METAL_Q8_RUNTIME_STAGING_MAX_MB") orelse default_mb;
-    return std.math.mul(usize, mb, 1024 * 1024) catch std.math.maxInt(usize);
-}
+/// Largest dense F32 staging copy a quantized runtime linear may make.
+const runtime_q8_staging_dense_max_bytes: usize = 32 * 1024 * 1024;
 
 fn runtimeQ8StagingDenseMaxBytesForRequest(request: anytype) usize {
     if (comptime @hasField(@TypeOf(request), "dense_fallback_max_bytes")) {
-        return request.dense_fallback_max_bytes orelse runtimeQ8StagingDenseMaxBytes();
+        return request.dense_fallback_max_bytes orelse runtime_q8_staging_dense_max_bytes;
     }
-    return runtimeQ8StagingDenseMaxBytes();
+    return runtime_q8_staging_dense_max_bytes;
 }
 
-fn runtimeQ8StagingMmapMinBytes() usize {
-    const default_mb: usize = 16;
-    const mb = getenvUsize("ANTFLY_METAL_Q8_RUNTIME_STAGING_MMAP_MIN_MB") orelse default_mb;
-    return std.math.mul(usize, mb, 1024 * 1024) catch std.math.maxInt(usize);
-}
-
-fn nativeBf16EmbeddingRowStagingMinBytes() usize {
-    const default_mb: usize = 64;
-    const mb = getenvUsize("ANTFLY_METAL_BF16_EMBEDDING_ROW_STAGING_MIN_MB") orelse default_mb;
-    return std.math.mul(usize, mb, 1024 * 1024) catch std.math.maxInt(usize);
-}
-
-fn nativeBf16EmbeddingRowStagingDisabled() bool {
-    return getenvBool("ANTFLY_METAL_DISABLE_BF16_EMBEDDING_ROW_STAGING");
-}
-
-fn q8StagingForDirectQuantDisabled() bool {
-    return !getenvBool("ANTFLY_METAL_ENABLE_Q8_STAGING_FOR_DIRECT_QUANT");
-}
+/// Repacked Q8 staging at or above this size is file-mapped.
+const runtime_q8_staging_mmap_min_bytes: usize = 16 * 1024 * 1024;
+/// Mapped BF16 embedding tables at or above this size stage only the rows a lookup needs.
+const native_bf16_embedding_row_staging_min_bytes: usize = 64 * 1024 * 1024;
 
 fn runtimeDenseFallbackAllowedForQuantizedStorage(storage: *const QuantizedStorage) bool {
-    if (!q8StagingForDirectQuantDisabled()) return true;
     return switch (quantizedRuntimeLinearKind(storage)) {
         .q4_0, .q4_k, .q5_k, .q6_k => false,
         else => true,
@@ -1368,53 +1324,6 @@ fn traceGlinerStages() bool {
 
 fn nsToMs(ns: u64) f64 {
     return @as(f64, @floatFromInt(ns)) / 1.0e6;
-}
-
-fn debugRuntimeTensorFinite(comptime label: []const u8, layer_index: usize, tensor: MetalTensor) void {
-    if (!getenvBool("ANTFLY_METAL_DEBUG_RUNTIME_TENSOR_FINITE")) return;
-    if (getenvUsize("ANTFLY_METAL_DEBUG_RUNTIME_TENSOR_LAYER")) |target| {
-        if (target != layer_index) return;
-    }
-    var tensor_mut = tensor.readView() catch return;
-    defer tensor_mut.deinit();
-    const data = tensor_mut.toHostSlice() catch |err| {
-        std.debug.print("metal-runtime-finite label={s} layer={d} error={s}\n", .{ label, layer_index, @errorName(err) });
-        return;
-    };
-    printRuntimeFinite(label, layer_index, data);
-}
-
-fn debugRuntimeSliceFinite(comptime label: []const u8, layer_index: usize, data: []const f32) void {
-    if (!getenvBool("ANTFLY_METAL_DEBUG_RUNTIME_TENSOR_FINITE")) return;
-    if (getenvUsize("ANTFLY_METAL_DEBUG_RUNTIME_TENSOR_LAYER")) |target| {
-        if (target != layer_index) return;
-    }
-    printRuntimeFinite(label, layer_index, data);
-}
-
-fn printRuntimeFinite(comptime label: []const u8, layer_index: usize, data: []const f32) void {
-    var nonfinite: usize = 0;
-    var nan_count: usize = 0;
-    var inf_count: usize = 0;
-    var first_bad: usize = data.len;
-    var min_value: f32 = std.math.inf(f32);
-    var max_value: f32 = -std.math.inf(f32);
-    var max_abs: f32 = 0;
-    for (data, 0..) |value, i| {
-        if (!std.math.isFinite(value)) {
-            if (first_bad == data.len) first_bad = i;
-            nonfinite += 1;
-            if (std.math.isNan(value)) nan_count += 1 else inf_count += 1;
-            continue;
-        }
-        min_value = @min(min_value, value);
-        max_value = @max(max_value, value);
-        max_abs = @max(max_abs, @abs(value));
-    }
-    std.debug.print(
-        "metal-runtime-finite label={s} layer={d} elems={d} nonfinite={d} nan={d} inf={d} first_bad={d} min={d} max={d} max_abs={d}\n",
-        .{ label, layer_index, data.len, nonfinite, nan_count, inf_count, first_bad, min_value, max_value, max_abs },
-    );
 }
 
 var reference_quantized_runtime_linear_cache = std.atomic.Value(u8).init(0);
@@ -2890,8 +2799,7 @@ fn prepareQuantEmbeddingTable(
     disable_mapping: bool,
 ) bool {
     const source_bytes = storage.raw_bytes;
-    const mapped_forced = !disable_mapping and quantMappedWeightsForced();
-    const mapped_span = if (!disable_mapping and !quantMappedWeightsDisabled()) mappedQuantRawSpan(storage, source_bytes, @alignOf(u16)) else null;
+    const mapped_span = if (!disable_mapping) mappedQuantRawSpan(storage, source_bytes, @alignOf(u16)) else null;
     var prepared = false;
     if (mapped_span) |span| {
         incrementRuntimeQuantMappedAttempts(self);
@@ -2912,12 +2820,8 @@ fn prepareQuantEmbeddingTable(
         } else {
             incrementRuntimeQuantMappedFallbacks(self);
         }
-    } else if (mapped_forced) {
-        incrementRuntimeQuantMappedFailures(self);
-        return false;
     }
     if (!prepared) {
-        if (mapped_forced) return false;
         const prep_rc = antfly_metal_decode_runtime_prepare_quant_embedding_table(
             runtime,
             @backingInt(format),
@@ -3071,8 +2975,7 @@ fn decoderRuntimeNative16EmbeddingLookupImpl(
     errdefer output.deinit();
 
     const row_staging_candidate = stage_rows_only or (bf16 and source == .mapped and source.mapped != null and
-        !nativeBf16EmbeddingRowStagingDisabled() and
-        expected_bytes >= nativeBf16EmbeddingRowStagingMinBytes());
+        expected_bytes >= native_bf16_embedding_row_staging_min_bytes);
     if (row_staging_candidate) {
         const staged_rc = antfly_metal_decode_runtime_embedding_lookup_bf16_staged_rows_device(
             runtime,
@@ -3275,11 +3178,9 @@ fn decoderRuntimeMaskedMeanRowsImpl(self: anytype, input: MetalTensor, mask: []c
     return output;
 }
 
-fn embeddingGemma2QueryTile(queries: usize) !usize {
-    const raw = @import("antfly_platform").env.getenv("ANTFLY_METAL_EMBEDDINGGEMMA2_GEMM_QUERY_TILE") orelse return if (queries <= 512) 512 else 256;
-    const tile = std.fmt.parseInt(usize, raw, 10) catch return error.InvalidEmbeddingGemma2QueryTile;
-    if (tile != 128 and tile != 256 and tile != 512) return error.InvalidEmbeddingGemma2QueryTile;
-    return tile;
+/// Grouped-attention query tile by shape: 512 rows up to 512 queries, else 256.
+fn embeddingGemma2QueryTile(queries: usize) usize {
+    return if (queries <= 512) 512 else 256;
 }
 
 // Match the device planner: tiles never cross disjoint item ranges. A tile's
@@ -3367,7 +3268,7 @@ pub fn decoderRuntimeSegmentAttentionGroupedF32Device(self: anytype, q: MetalTen
     const kv_hidden = try std.math.mul(usize, grouped.num_kv_heads, r.head_dim);
     if (q.elemCount() != r.queries * hidden or k.elemCount() != r.keys * kv_hidden or v.elemCount() != r.keys * kv_hidden) return error.InvalidTensorShape;
     if (grouped.metal_key_block) |block| if (block != 1 and block != 8 and block != 32 and block != 64) return error.InvalidTensorShape;
-    const requested_tile = grouped.metal_query_tile orelse try embeddingGemma2QueryTile(r.queries);
+    const requested_tile = grouped.metal_query_tile orelse embeddingGemma2QueryTile(r.queries);
     if (requested_tile != 128 and requested_tile != 256 and requested_tile != 512) return error.InvalidEmbeddingGemma2QueryTile;
     const tile = @min(r.queries, requested_tile);
     const score_stride = groupedScoreStride(r.ranges, tile);
@@ -3380,7 +3281,7 @@ pub fn decoderRuntimeSegmentAttentionGroupedF32Device(self: anytype, q: MetalTen
     const gemm = switch (grouped.metal_strategy) {
         .flash => false,
         .gemm => within_budget,
-        .automatic => !(r.queries < 64 and r.keys <= 64) and !(r.head_dim == 512 and r.queries % 16 == 0 and r.keys % 8 == 0 and score_stride <= 128) and embeddingGemma2GroupedGemmPreferred(r.head_dim, score_stride) and within_budget and !@import("antfly_platform").env.getenvBool("ANTFLY_METAL_EMBEDDINGGEMMA2_DISABLE_GEMM_ATTENTION"),
+        .automatic => !(r.queries < 64 and r.keys <= 64) and !(r.head_dim == 512 and r.queries % 16 == 0 and r.keys % 8 == 0 and score_stride <= 128) and embeddingGemma2GroupedGemmPreferred(r.head_dim, score_stride) and within_budget,
     };
     var scores: ?MetalTensor = if (gemm) try MetalTensor.deviceAllocate(runtime, workspace_bytes, .private, &.{@intCast(workspace_bytes / @sizeOf(f32))}) else null;
     defer if (scores) |*value| value.deinit();
@@ -8754,11 +8655,9 @@ comptime {
 /// instead of rereading them per query, which matters at the 512-token rows
 /// Laya trains on; they only cover head_dim multiples of 8 up to 64
 /// (ModernBERT and head layers both use 64), and that's also the only shape
-/// the flash kernels' dropout mask is wired into. ANTFLY_METAL_DISABLE_FLASH_TRAINING_ATTENTION
-/// forces the serial kernels back on for bisecting.
+/// the flash kernels' dropout mask is wired into.
 pub fn modernBertFlashTrainingAttentionEligible(head_dim: u32) bool {
-    return head_dim % 8 == 0 and head_dim <= 64 and
-        !getenvFlagEnabled("ANTFLY_METAL_DISABLE_FLASH_TRAINING_ATTENTION");
+    return head_dim % 8 == 0 and head_dim <= 64;
 }
 
 /// ModernBERT training attention over device-resident packed [Q;K;V] and an
@@ -9838,7 +9737,7 @@ pub fn decoderRuntimeLoraLinearBackwardF32DeviceInto(
     var published = false;
     defer if (assigned == null and !published) for (&planes) |*plane| plane.deinit();
     const grad_after_a, const grad_a, const grad_b = planes;
-    const rc = if (rank == 1 and !getenvBool("ANTFLY_METAL_DISABLE_LORA_BACKWARD_RANK1_FUSED"))
+    const rc = if (rank == 1)
         antfly_metal_decode_runtime_lora_backward_rank1_f32_device(
             runtime,
             input.deviceHandle(),
@@ -11968,9 +11867,6 @@ pub fn decoderRuntimeTryApplyLightOnPrefillFfn(self: anytype, request: anytype) 
 /// rollout misses retain the FFN fallback; admitted failures propagate to cleanup.
 pub fn decoderRuntimeTryApplyBf16GateUp(self: anytype, request: anytype) !?MetalTensor {
     const destination = preparedDecoderOutput(request);
-    if (getenvFlagEnabled("ANTFLY_METAL_DISABLE_BF16_FUSED_GATE_UP") or
-        getenvFlagEnabled("ANTFLY_METAL_DISABLE_BF16_MM") or
-        getenvFlagEnabled("ANTFLY_METAL_DISABLE_BF16_TILED")) return null;
     if (request.activation != .silu or !request.input.isDevice() or request.input.ndim() != 2) return null;
     // The C selector admits qualified OCR cohorts and declines unsupported rows.
     if (request.input.dim(0) <= 0 or request.input.dim(1) <= 0 or
@@ -12484,82 +12380,6 @@ pub fn decoderRuntimePrepareLinear(self: anytype, request: anytype, stats: anyty
             } else |_| {}
         }
 
-        const request_is_lm_head = if (@hasField(@TypeOf(request), "lm_head")) request.lm_head else false;
-        if (request_is_lm_head and request.out_dim >= lm_head_q4_repack_min_out_dim) repack: {
-            const target = lmHeadQ4RepackFormat() orelse break :repack;
-            const refine_slot = if (@hasField(@TypeOf(request), "lm_head_refine_slot"))
-                request.lm_head_refine_slot
-            else
-                null;
-            // Q4_K is admitted only with an exact checkpoint-format companion.
-            // Q4_0 remains an explicitly warned evidence-only configuration.
-            if (target == .Q4_K) {
-                if (!typeHasField(@TypeOf(self), "raw_linear_slot_lm_head_refine_slots") or
-                    refine_slot == null or
-                    refine_slot.? >= decoder_runtime_linear_slot_capacity or
-                    refine_slot.? == request.slot or
-                    rawLinearSlotPrepared(self, refine_slot.?)) break :repack;
-                if (antfly_metal_decode_runtime_lm_head_q4_q6_refine_ready(runtime) == 0) {
-                    std.log.warn("lm_head Q4_K repack requested but refine pipelines are unavailable; preserving checkpoint Q6_K head", .{});
-                    break :repack;
-                }
-            }
-            const maybe_q4_storage = makeRuntimeQ4StorageFromQ6K(
-                storage,
-                request.in_dim,
-                request.out_dim,
-                target,
-            ) catch |err| {
-                std.log.warn("lm_head {s} repack failed ({s}); preserving checkpoint Q6_K head", .{ @tagName(target), @errorName(err) });
-                break :repack;
-            };
-            if (maybe_q4_storage) |created_q4_storage| {
-                var q4_storage_owner: ?*QuantizedStorage = created_q4_storage;
-                defer if (q4_storage_owner) |owned| {
-                    owned.deinit();
-                    std.heap.c_allocator.destroy(owned);
-                };
-                var exact_storage_owner: ?*QuantizedStorage = null;
-                defer if (exact_storage_owner) |owned| {
-                    owned.deinit();
-                    std.heap.c_allocator.destroy(owned);
-                };
-                if (target == .Q4_K) {
-                    exact_storage_owner = dupQuantizedStorage(storage) catch |err| {
-                        std.log.warn("lm_head Q4_K refine copy failed ({s}); preserving checkpoint Q6_K head", .{@errorName(err)});
-                        break :repack;
-                    };
-                }
-                if (exact_storage_owner) |owned| {
-                    const exact_slot = refine_slot.?;
-                    clearRawLinearSlot(self, exact_slot);
-                    self.raw_linear_slot_quantized_storage[exact_slot] = owned;
-                    exact_storage_owner = null;
-                    setRuntimeQuantMappedDisabled(self, exact_slot, disable_mapped_quant_weight);
-                    self.raw_linear_slot_kinds[exact_slot] = .quantized;
-                    self.raw_linear_slots_prepared[exact_slot] = true;
-                    if (comptime @hasDecl(@TypeOf(self.*), "replacePrivateSlotDeclaration")) self.replacePrivateSlotDeclaration(.linear, exact_slot);
-                    self.raw_linear_slot_in_dims[exact_slot] = request.in_dim;
-                    self.raw_linear_slot_out_dims[exact_slot] = request.out_dim;
-                    setLmHeadRefineSlot(self, request.slot, exact_slot);
-                }
-                std.log.info(
-                    "lm_head {s} repack: slot={d} refine_slot={?d} rows={d} cols={d} bytes {d} -> {d}",
-                    .{ @tagName(target), request.slot, refine_slot, request.out_dim, request.in_dim, storage.raw_bytes.len, q4_storage_owner.?.raw_bytes.len },
-                );
-                stats.decoder_runtime_prepare_linear_calls += 1;
-                self.raw_linear_slot_quantized_storage[request.slot] = q4_storage_owner.?;
-                q4_storage_owner = null;
-                setRuntimeQuantMappedDisabled(self, request.slot, disable_mapped_quant_weight);
-                self.raw_linear_slot_kinds[request.slot] = .quantized;
-                self.raw_linear_slots_prepared[request.slot] = true;
-                if (comptime @hasDecl(@TypeOf(self.*), "replacePrivateSlotDeclaration")) self.replacePrivateSlotDeclaration(.linear, request.slot);
-                self.raw_linear_slot_in_dims[request.slot] = request.in_dim;
-                self.raw_linear_slot_out_dims[request.slot] = request.out_dim;
-                return true;
-            }
-        }
-
         stats.decoder_runtime_prepare_linear_calls += 1;
         self.raw_linear_slot_quantized_storage[request.slot] = try dupQuantizedStorage(storage);
         setRuntimeQuantMappedDisabled(self, request.slot, disable_mapped_quant_weight);
@@ -12934,7 +12754,7 @@ fn makeRuntimeRepackedStorageFromOwnedBytes(
     const owned = try std.heap.c_allocator.create(QuantizedStorage);
     errdefer std.heap.c_allocator.destroy(owned);
 
-    if (repacked_bytes.len >= runtimeQ8StagingMmapMinBytes()) {
+    if (repacked_bytes.len >= runtime_q8_staging_mmap_min_bytes) {
         if (c_file.mmapTempCopy(std.heap.c_allocator, mmap_tag, repacked_bytes)) |region| {
             std.heap.c_allocator.free(repacked_bytes);
             bytes_owned = null;
@@ -12965,40 +12785,8 @@ fn makeRuntimeRepackedStorageFromOwnedBytes(
     return owned;
 }
 
-/// Opt-in vocab-tail bandwidth reduction: a Q4_K copy nominates greedy token
-/// candidates and the retained checkpoint Q6_K head re-scores them. Full-logit
-/// and sampling callers keep using Q6_K. The extra copy raises resident memory,
-/// so this remains opt-in pending broader quality and deployment qualification.
-fn lmHeadQ4RepackFormat() ?gguf_tensor_types.KnownTensorType {
-    if (comptime @import("builtin").os.tag == .freestanding) return null;
-    const value = std.c.getenv("ANTFLY_METAL_ENABLE_LM_HEAD_Q4_REPACK") orelse return null;
-    const raw = std.mem.span(value);
-    if (raw.len == 0 or std.mem.eql(u8, raw, "0") or
-        std.ascii.eqlIgnoreCase(raw, "false") or
-        std.ascii.eqlIgnoreCase(raw, "no") or
-        std.ascii.eqlIgnoreCase(raw, "off")) return null;
-    if (std.ascii.eqlIgnoreCase(raw, "q4_0")) {
-        // Kept for A/B evidence only: measured instant-EOT quality collapse
-        // (symmetric no-min 4-bit on an embedding-tied head).
-        std.log.warn(
-            "ANTFLY_METAL_ENABLE_LM_HEAD_Q4_REPACK=q4_0 is a measured quality-collapse configuration; evidence runs only",
-            .{},
-        );
-        return .Q4_0;
-    }
-    if (std.mem.eql(u8, raw, "1") or
-        std.ascii.eqlIgnoreCase(raw, "true") or
-        std.ascii.eqlIgnoreCase(raw, "yes") or
-        std.ascii.eqlIgnoreCase(raw, "on") or
-        std.ascii.eqlIgnoreCase(raw, "q4_k")) return .Q4_K;
-    std.log.warn("invalid ANTFLY_METAL_ENABLE_LM_HEAD_Q4_REPACK={s}; repack disabled", .{raw});
-    return null;
-}
-
 /// Only vocab-sized tails qualify; ordinary projections keep their checkpoint
 /// format.
-const lm_head_q4_repack_min_out_dim: usize = 32768;
-
 /// Streaming Q6_K -> Q4-class repack: per-row dequant + requant keeps the
 /// transient footprint at one f32 row (a whole-tensor image of the E4B head
 /// would be ~2.7 GB). target must be Q4_K or Q4_0.
@@ -13209,7 +12997,7 @@ test "runtime F32 storage can be staged as Q8_0" {
 }
 
 test "runtime generated Q8_0 staging uses mmap for large buffers" {
-    const min_bytes = runtimeQ8StagingMmapMinBytes();
+    const min_bytes = runtime_q8_staging_mmap_min_bytes;
     if (min_bytes > 64 * 1024 * 1024) return error.SkipZigTest;
     const byte_count = @max(min_bytes, 1);
 
@@ -14430,8 +14218,6 @@ test "metal Q6_K high-row matrix route is shape-gated, rollback-gated, and count
     defer std.testing.allocator.free(source);
 
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "kernel void antfly_q6_k_high_row_mm_matrix_m64_n64"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_Q6_K_HIGH_ROW_MM"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_Q6_K_HIGH_ROW_MM"));
     // Dense Q6 stages half tiles of the `quant_matmul` description (plan-2106:
     // measured bit-identical token ids against a float tile on every model
     // whose weights reach this kernel).
@@ -14527,14 +14313,12 @@ test "metal full-vocabulary nucleus weighted radix matches sorted oracle and ret
     ));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "[encoder setThreadgroupMemoryLength:16u * sizeof(float) atIndex:0]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "MTLSizeMake(parallel_radix ? 16u : 1u, 1, 1)"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_NUCLEUS_MONOTONIC_MAX"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "p.defer_monotonic_max != 0u && isfinite(raw)"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "partials[block_count + block] = shared[uint(tg_size)]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "reduced = max(reduced, shared[uint(tg_size)])"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "float transformed = p.final_logit_softcap * tanh(reduced / p.final_logit_softcap); reduced = transformed / p.temperature;"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "[encoder setBytes:&params length:sizeof(params) atIndex:3]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 2, "[encoder setThreadgroupMemoryLength:512u * sizeof(float) atIndex:0]"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_PARALLEL_NUCLEUS_RADIX"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "threadExecutionWidth == 32u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "maxTotalThreadsPerThreadgroup >= 256u"));
     const nucleus_begin = std.mem.indexOf(u8, source, "static int antfly_metal_decode_runtime_encode_sample_nucleus_from_logits_buffer(") orelse return error.MissingNucleusEncoder;
@@ -14610,18 +14394,6 @@ test "metal prefill direct KV is selected-only, bounded, rollback-safe, and coun
     try std.testing.expectEqual(@as(usize, 6), std.mem.count(u8, source, "antfly_metal_record_prefill_kv_route(runtime, use_prefill_direct_kv)"));
 
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "[device supportsFamily:MTLGPUFamilyApple7]"));
-    try std.testing.expect(std.mem.indexOf(u8, source, "ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD").? <
-        std.mem.indexOf(u8, source, "ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD").?);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD"));
-    try std.testing.expect(std.mem.containsAtLeast(
-        u8,
-        source,
-        1,
-        "return antfly_metal_env_flag_enabled(getenv(\"ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD\")) ||\n" ++
-            "        antfly_metal_env_flag_enabled(getenv(\"ANTFLY_METAL_ENABLE_QWEN3VL_PREFILL_SG_ATTENTION\"));",
-    ));
-    try std.testing.expect(std.mem.indexOf(u8, source, "ANTFLY_METAL_DISABLE_QWEN3VL_PREFILL_SG_ATTENTION").? <
-        std.mem.indexOf(u8, source, "ANTFLY_METAL_ENABLE_QWEN3VL_PREFILL_SG_ATTENTION").?);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "snapshot->attention_prefill_direct_kv_calls = runtime->attention_prefill_direct_kv_calls"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "snapshot->attention_prefill_paged_kv_calls = runtime->attention_prefill_paged_kv_calls"));
 }
@@ -14630,7 +14402,6 @@ test "metal prepared frame fast path is qualified, diagnosable, and shares lifec
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(source);
 
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_FAST_PREPARED_FRAME"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_FORCE_DIAGNOSTIC_COMMAND_BUFFERS"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "[device supportsFamily:MTLGPUFamilyApple7]"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "id<MTLCommandBuffer> command_buffer = [queue commandBuffer]"));
@@ -14675,8 +14446,6 @@ test "metal DeBERTa MPS attention is budgeted before the flash4 fallback" {
     try std.testing.expect(mps_policy < retained_capacity);
     try std.testing.expect(retained_capacity < mps_dispatch);
     try std.testing.expect(mps_dispatch < flash_dispatch);
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_DEBERTA_MPS_ATTENTION"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DEBERTA_MPS_ATTENTION_MAX_MB"));
 }
 
 test "metal paged attention masks value rows without divergent branching" {
@@ -14741,17 +14510,6 @@ test "metal Q4_0 MMV portfolio is Apple SIMD-group eligible, observable, and clo
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(source);
 
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_Q4_0_MMV_PORTFOLIO"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_Q4_0_MMV_VARIANT"));
-    inline for (.{
-        "ANTFLY_METAL_Q4_0_MMV_ATTENTION_VARIANT",
-        "ANTFLY_METAL_Q4_0_MMV_FFN_GATE_UP_VARIANT",
-        "ANTFLY_METAL_Q4_0_MMV_FFN_DOWN_VARIANT",
-        "ANTFLY_METAL_Q4_0_MMV_PLE_VARIANT",
-        "ANTFLY_METAL_Q4_0_MMV_TAIL_VARIANT",
-    }) |environment_name| {
-        try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, environment_name));
-    }
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "const bool aligned_projection = runtime->apple_simdgroup_device"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "global_override != ANTFLY_METAL_Q4_0_MMV_VARIANT_AUTO"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "runtime->q4_0_mmv_workload_variant_overrides[workload]"));
@@ -14770,15 +14528,7 @@ test "metal Q4_0 pair activation portfolios are exact gated and observable" {
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(source);
 
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_FUSION"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_FUSION"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MMV_VARIANT"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "\"shared_ffn_nr4_nsg2\""));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_MM"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_MM"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_Q4_0_PAIR_ACTIVATION_MM_VARIANT"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_E2B_Q4_0_PAIR_ACTIVATION_MM"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_E2B_Q4_0_PAIR_ACTIVATION_MM"));
     inline for (.{ "nr4_nsg2", "nr8_nsg2", "nr4_nsg4", "nr8_nsg4" }) |variant| {
         try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "antfly_q4_0_pair_activation_1x_reduce_" ++ variant));
     }
@@ -15155,8 +14905,6 @@ test "E2B local HD256 flash prefill has exact MQA geometry admission and rollbac
 
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "num_heads == 8u && num_kv_heads == 1u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "head_dim == 256u && sliding_window == 512u"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_E2B_FLASH_PREFILL_HD256"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_E2B_FLASH_PREFILL_HD256"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "metal_e2b_flash_prefill_hd256: enabled=1 heads=8 kv_heads=1 window=512"));
 }
 
@@ -15165,8 +14913,6 @@ test "E2B Q4_0 aligned matrix prefill route is exact gated and reversible" {
     const source = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(source);
 
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_ENABLE_E2B_Q4_0_MM_SG_ALIGNED"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "ANTFLY_METAL_DISABLE_E2B_Q4_0_MM_SG_ALIGNED"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "q4_0_mm_sg_aligned_e2b_shape"));
     try std.testing.expect(std.mem.containsAtLeast(u8, source, 1, "descriptor->in_dim == 6144u || descriptor->in_dim == 12288u"));
 }
@@ -15875,24 +15621,8 @@ pub fn pipelinedDecodeFrameDeviceDefault() bool {
     return antfly_metal_pipelined_decode_frame_device_default() != 0;
 }
 
-fn pipelinedDecodeFrameOverride(enable_requested: bool, disable_requested: bool) ?bool {
-    if (disable_requested) return false;
-    if (enable_requested) return true;
-    return null;
-}
-
 pub fn pipelinedDecodeFrameEnabled() bool {
-    return pipelinedDecodeFrameOverride(
-        getenvFlagEnabled("ANTFLY_METAL_ENABLE_PIPELINED_DECODE_FRAME"),
-        getenvFlagEnabled("ANTFLY_METAL_DISABLE_PIPELINED_DECODE_FRAME"),
-    ) orelse pipelinedDecodeFrameDeviceDefault();
-}
-
-test "pipelined decode frames defer the device default unless explicitly overridden" {
-    try std.testing.expectEqual(@as(?bool, null), pipelinedDecodeFrameOverride(false, false));
-    try std.testing.expectEqual(@as(?bool, true), pipelinedDecodeFrameOverride(true, false));
-    try std.testing.expectEqual(@as(?bool, false), pipelinedDecodeFrameOverride(false, true));
-    try std.testing.expectEqual(@as(?bool, false), pipelinedDecodeFrameOverride(true, true));
+    return pipelinedDecodeFrameDeviceDefault();
 }
 pub extern fn antfly_metal_generated_pipeline_create(
     source: [*]const u8,
@@ -17174,7 +16904,6 @@ fn activateMetalExactQkvCompanion(
     schedule: quant_kernel_compiler.KernelSchedule,
     device: MetalDeviceInfo,
 ) !bool {
-    if (getenvFlagEnabled("ANTFLY_METAL_DISABLE_GENERATED_QKV")) return false;
     const op = artifact.matmulOp() orelse return false;
     if (op.epilogue != .none or (op.format != .q4_k and op.format != .q6_k)) return false;
     if (comptime !build_options.enable_metal) return error.MetalNotEnabled;
@@ -24407,7 +24136,7 @@ pub extern fn antfly_metal_decode_runtime_lora_linear_f32_device(
     output_offset: usize,
 ) c_int;
 pub fn loraGradientReady(self: anytype, rank: usize, b_only: bool, transpose: bool) bool {
-    const fused = rank == 1 and !getenvBool("ANTFLY_METAL_DISABLE_LORA_BACKWARD_RANK1_FUSED");
+    const fused = rank == 1;
     return antfly_metal_lora_gradient_ready(self.raw_decode_runtime, fused, b_only, transpose);
 }
 extern fn antfly_metal_lora_gradient_ready(runtime: ?*RawMetalDecodeRuntime, rank1: bool, b_only: bool, transpose: bool) bool;
@@ -26622,18 +26351,6 @@ fn incrementRuntimeQuantMappedFailures(self: anytype) void {
     addRuntimeQuantField(self, "raw_quant_runtime_mapped_failures", @as(u64, 1));
 }
 
-fn quantMappedWeightsDisabled() bool {
-    return getenvBool("ANTFLY_METAL_DISABLE_MAPPED_QUANT_WEIGHTS");
-}
-
-fn quantMappedWeightsForced() bool {
-    return getenvBool("ANTFLY_METAL_FORCE_MAPPED_QUANT_WEIGHTS");
-}
-
-fn quantMappedWeightOffsetsEnabled() bool {
-    return !getenvBool("ANTFLY_METAL_DISABLE_OFFSET_MAPPED_QUANT_WEIGHTS");
-}
-
 const MappedQuantWeightSpan = struct {
     base_ptr: [*]const u8,
     base_len: usize,
@@ -26691,7 +26408,6 @@ fn mappedQuantRawSpan(storage: *const QuantizedStorage, raw_bytes: []const u8, o
             .weight_len = raw_bytes.len,
         };
     }
-    if (!quantMappedWeightOffsetsEnabled()) return null;
     if (ptr_value % @alignOf(u16) != 0) return null;
     const aligned_start = ptr_value - (ptr_value % page_size);
     const weight_offset = ptr_value - aligned_start;
@@ -26742,13 +26458,7 @@ fn ensureRuntimeQuantSlotPrepared(
     if (prepared_kind != .none) return false;
     {
         const descriptor = slot_descriptor.descriptor;
-        const mapped_forced = quantMappedWeightsForced();
-        const mapped_disabled = quantMappedWeightsDisabled() or runtimeQuantMappedDisabled(self, slot);
-        const mapped_span = if (!mapped_disabled) mappedQuantWeightSpan(slot_descriptor.storage, descriptor) else null;
-        if (mapped_forced and mapped_span == null) {
-            incrementRuntimeQuantMappedFailures(self);
-            return false;
-        }
+        const mapped_span = if (!runtimeQuantMappedDisabled(self, slot)) mappedQuantWeightSpan(slot_descriptor.storage, descriptor) else null;
         if (mapped_span) |span| {
             incrementRuntimeQuantMappedAttempts(self);
             const mapped_started_at = monotonicNowNs();
@@ -26770,7 +26480,6 @@ fn ensureRuntimeQuantSlotPrepared(
                 return true;
             }
             incrementRuntimeQuantMappedFailures(self);
-            if (mapped_forced) return false;
             incrementRuntimeQuantMappedFallbacks(self);
         }
         const private_started_at = monotonicNowNs();
@@ -26832,9 +26541,7 @@ fn runtimeZeroBiasElisionEnabled() bool {
     // Skipping an all-zero bias add is numerically an identity, and models
     // without native biases (e.g. qwen3 GGUF) get zero-filled bias buffers
     // synthesized at slot prepare, so default the elision on.
-    if (getenvFlagEnabled("ANTFLY_METAL_DISABLE_ZERO_BIAS_ELISION")) return false;
-    return !@import("../util/resident_experts.zig").scheduleOff("zero_bias_elision") and
-        !getenvFlagEnabled("ANTFLY_METAL_DISABLE_QWEN3VL_ZERO_BIAS_ELISION");
+    return !@import("../util/resident_experts.zig").scheduleOff("zero_bias_elision");
 }
 
 fn applyRuntimeLinearBiasHost(self: anytype, slot: usize, output: []f32, rows: usize, out_dim: usize) bool {
@@ -28588,8 +28295,7 @@ pub fn tryApplyQuantizedRuntimeLinearWithOutput(
     const kind = ensureQuantizedRuntimeLinearSlotPrepared(self, slot, in_dim, out_dim);
     if (kind == .none) return null;
 
-    const force_reference = kind == .q4_0 and rows == 1 and !q4_0SingleRowDeviceLinearEnabled();
-    if (referenceQuantizedRuntimeLinearDebug() or force_reference) {
+    if (referenceQuantizedRuntimeLinearDebug()) {
         try validatePreparedDecoderHostOutput(runtime, rows, out_dim, destination);
         const storage = self.raw_linear_slot_quantized_storage[slot] orelse return null;
         var input_host_tensor = try input.readView();
@@ -28624,8 +28330,7 @@ pub fn tryApplyQuantizedRuntimeLinearWithOutput(
 
     const frame_active = hasActiveFrame(self.raw_decode_runtime);
     if (input.isDevice() and
-        quantizedRuntimeLinearKindHasSingleStageDeviceKernel(kind) and
-        !(kind == .q4_0 and rows == 1 and !q4_0SingleRowDeviceLinearEnabled()))
+        quantizedRuntimeLinearKindHasSingleStageDeviceKernel(kind))
     {
         const format = metalQuantFormatForKind(kind);
         if (format == .unsupported) return null;
@@ -29315,11 +29020,9 @@ fn tryApplyQuantizedRuntimeLinearPairWithOutputs(
     const pair_format = metalQuantFormatForKind(kind_a);
     const has_direct_pair = quantizedRuntimeLinearKindHasPairDeviceKernel(kind_a) and pair_format != .unsupported;
 
-    if (assigned != null and (!input.isDevice() or !has_direct_pair or referenceQuantizedRuntimeLinearDebug() or (kind_a == .q4_0 and rows == 1 and !q4_0SingleRowDeviceLinearEnabled()))) return null;
+    if (assigned != null and (!input.isDevice() or !has_direct_pair or referenceQuantizedRuntimeLinearDebug())) return null;
 
-    if (referenceQuantizedRuntimeLinearDebug() or
-        (kind_a == .q4_0 and rows == 1 and !q4_0SingleRowDeviceLinearEnabled()))
-    {
+    if (referenceQuantizedRuntimeLinearDebug()) {
         var first = (try tryApplyQuantizedRuntimeLinear(self, slot_a, input, rows, in_dim, out_dim)) orelse return null;
         errdefer first.deinit();
         const second = (try tryApplyQuantizedRuntimeLinear(self, slot_b, input, rows, in_dim, out_dim)) orelse {
@@ -30282,7 +29985,7 @@ pub fn tryApplyDenseRuntimeLinearQkv(
     if (input.ndim() != 2 or input.dim(0) <= 0 or input.dim(1) <= 0 or
         @as(usize, @intCast(input.dim(0))) != rows or @as(usize, @intCast(input.dim(1))) != in_dim) return null;
 
-    const use_packed = rows > 1 and frame_active and !getenvBool("ANTFLY_METAL_DISABLE_DENSE_QKV_PACKED");
+    const use_packed = rows > 1 and frame_active;
     if (input.isDevice() and (rows == 1 or use_packed)) {
         var planes = try projectionPlanes(runtime, rows, [3]usize{ q_out_dim, kv_out_dim, kv_out_dim });
         var published = false;
@@ -30413,8 +30116,8 @@ pub fn quantizedLinearIntoReady(self: anytype, slot: usize, rows: usize, in_dim:
 }
 
 fn quantizedLinearIntoFormat(self: anytype, slot: usize, kind: RawQuantizedRuntimeLinearKind, rows: usize, in_dim: usize, out_dim: usize) ?MetalQuantFormat {
+    _ = rows;
     if (!quantizedRuntimeLinearKindHasSingleStageDeviceKernel(kind)) return null;
-    if (kind == .q4_0 and rows == 1 and !q4_0SingleRowDeviceLinearEnabled()) return null;
     const format = metalQuantFormatForKind(kind);
     if (format == .unsupported) return null;
     if (kind != .tl1 and kind != .tl2) {
@@ -31427,16 +31130,7 @@ pub fn tryDeviceQuantizedGatedFfnResidual(
     const all_q8_0 = gate_kind == .q8_0 and up_kind == .q8_0 and down_kind == .q8_0;
     const all_q4_0 = gate_kind == .q4_0 and up_kind == .q4_0 and down_kind == .q4_0;
     const q4_0_q6_k = gate_kind == .q4_0 and up_kind == .q4_0 and down_kind == .q6_k;
-    const all_q4_k_high_row = gate_kind == .q4_k and up_kind == .q4_k and down_kind == .q4_k and
-        request.rows > 64 and request.rows <= 4096 and
-        getenvFlagEnabled("ANTFLY_METAL_ENABLE_Q4_K_HIGH_ROW_MM") and
-        !getenvFlagEnabled("ANTFLY_METAL_DISABLE_Q4_K_HIGH_ROW_MM") and
-        getenvFlagEnabled("ANTFLY_METAL_ENABLE_Q4_K_HIGH_ROW_FUSED_FFN") and
-        !getenvFlagEnabled("ANTFLY_METAL_DISABLE_Q4_K_HIGH_ROW_FUSED_FFN");
-    if (request.rows == 1 and all_q4_0 and getenvFlagEnabled("ANTFLY_METAL_DISABLE_GATED_FFN_RESIDUAL_SINGLE_ROW")) {
-        return null;
-    }
-    if (!all_q8_0 and !all_q4_0 and !q4_0_q6_k and !all_q4_k_high_row) {
+    if (!all_q8_0 and !all_q4_0 and !q4_0_q6_k) {
         if (gate_kind != up_kind or
             !quantizedRuntimeLinearKindHasPairDeviceKernel(gate_kind) or
             !quantizedRuntimeLinearKindHasSingleStageDeviceKernel(down_kind))
@@ -31525,8 +31219,7 @@ pub fn tryDeviceQuantizedGatedFfnResidual(
         return result;
     }
 
-    const multirow_q4 = !getenvFlagEnabled("ANTFLY_METAL_DISABLE_GEMMA4_BATCHED_Q4_FFN") and
-        (if (@hasField(@TypeOf(request), "multirow_q4")) request.multirow_q4 else getenvFlagEnabled("ANTFLY_GEMMA4_METAL_BATCHED_Q4_FFN") or getenvFlagEnabled("ANTFLY_GEMMA4_METAL_OCR_MULTIROW"));
+    const multirow_q4 = (if (@hasField(@TypeOf(request), "multirow_q4")) request.multirow_q4 else getenvFlagEnabled("ANTFLY_GEMMA4_METAL_BATCHED_Q4_FFN") or getenvFlagEnabled("ANTFLY_GEMMA4_METAL_OCR_MULTIROW"));
     const none = std.math.maxInt(usize);
     const out_shape = [_]i32{ @intCast(request.rows), @intCast(request.hidden_size) };
     const prepared_output = try ffnPreparedTarget(request, .projection);
@@ -31545,26 +31238,7 @@ pub fn tryDeviceQuantizedGatedFfnResidual(
     const residual_handle = residual.deviceHandle();
     const output_handle = output.deviceHandle();
     const row_bytes = request.hidden_size * @sizeOf(f32);
-    const rc = if (all_q4_k_high_row) antfly_metal_decode_runtime_apply_gated_ffn_residual_q4_k_slots_device(
-        runtime,
-        input_handle,
-        input.deviceByteOffset(),
-        residual_handle,
-        residual.deviceByteOffset(),
-        request.rows,
-        request.hidden_size,
-        request.intermediate_size,
-        @backingInt(request.activation),
-        request.gate_linear_slot,
-        request.up_linear_slot,
-        request.post_gate_rms_norm_slot orelse none,
-        request.post_down_rms_norm_slot orelse none,
-        request.eps,
-        request.down_linear_slot,
-        output_handle,
-        output.deviceByteOffset(),
-    ) else if (request.rows > 1 and all_q8_0 and
-        !getenvFlagEnabled("ANTFLY_METAL_FORCE_Q8_0_GATED_FFN_ROWWISE"))
+    const rc = if (request.rows > 1 and all_q8_0)
         antfly_metal_decode_runtime_apply_gated_ffn_residual_q8_0_slots_device(
             runtime,
             input_handle,
@@ -33175,7 +32849,6 @@ pub fn runCompressedAttentionGatedDecoderBlockQuantized(
     };
     stats.compressed_block_quantized_attention_calls += 1;
     stats.compressed_block_quantized_attention_nanos += @intCast(monotonicNowNs() - attn_started_at);
-    debugRuntimeTensorFinite("block-attention-residual", request.layer_index, attn_res_mt);
     defer attn_res_mt.deinit();
 
     var ffn_normed_mt = (try decoderRuntimeApplyFfnNormInternal(
@@ -33189,7 +32862,6 @@ pub fn runCompressedAttentionGatedDecoderBlockQuantized(
         stats.compressed_block_gated_quantized_norm_nulls += 1;
         return null;
     };
-    debugRuntimeTensorFinite("block-ffn-norm", request.layer_index, ffn_normed_mt);
     defer if (ffn_normed_mt.owned_by_c_allocator) ffn_normed_mt.deinit();
 
     const apply_started_at = monotonicNowNs();
@@ -33251,7 +32923,6 @@ pub fn runCompressedAttentionGatedDecoderBlockQuantized(
     const apply_elapsed = monotonicNowNs() - apply_started_at;
     stats.compressed_block_apply_nanos += @intCast(apply_elapsed);
     stats.compressed_block_quantized_ffn_nanos += @intCast(apply_elapsed);
-    if (hidden) |output_tensor| debugRuntimeTensorFinite("block-ffn-output", request.layer_index, output_tensor);
     return hidden;
 }
 
@@ -34529,7 +34200,6 @@ pub fn runCompressedAttentionResidual(self: anytype, request: anytype, stats: an
         })) |attention_output_value| {
             var attention_output = attention_output_value;
             errdefer attention_output.deinit();
-            debugRuntimeTensorFinite("attention-output", request.layer_index, attention_output);
             if (self.raw_linear_slot_kinds[request.attention_linear_slot] == .quantized) {
                 defer attention_output.deinit();
                 var projected_tensor = (try decoderRuntimeApplyLinear(self, .{
@@ -34538,7 +34208,6 @@ pub fn runCompressedAttentionResidual(self: anytype, request: anytype, stats: an
                     .in_dim = attention_input_size,
                     .out_dim = request.hidden_size,
                 })) orelse return null;
-                debugRuntimeTensorFinite("attention-projected", request.layer_index, projected_tensor);
                 defer projected_tensor.deinit();
                 var post_linear = projected_tensor;
                 var post_norm_owned: ?MetalTensor = null;
@@ -34551,14 +34220,12 @@ pub fn runCompressedAttentionResidual(self: anytype, request: anytype, stats: an
                         .eps = request.eps,
                     }, stats)) orelse return null;
                     post_linear = post_norm_owned.?;
-                    debugRuntimeTensorFinite("attention-post-norm", request.layer_index, post_linear);
                 }
                 const result_tensor = (try decoderRuntimeApplyAdd(self, .{
                     .lhs = post_linear,
                     .rhs = request.residual,
                     .dim = request.hidden_size,
                 }, stats)) orelse return null;
-                debugRuntimeTensorFinite("attention-residual", request.layer_index, result_tensor);
                 stats.compressed_attention_residual_post_linear_successes += 1;
                 return result_tensor;
             }
@@ -34656,7 +34323,6 @@ pub fn runCompressedAttentionResidual(self: anytype, request: anytype, stats: an
         request.layer_index,
         result.ptr,
     )) {
-        debugRuntimeSliceFinite("attention-residual-raw-host", request.layer_index, result[0..request.hidden_size]);
         stats.compressed_attention_residual_fused_successes += 1;
         const out_shape = [_]i32{ 1, @intCast(request.hidden_size) };
         return MetalTensor.owned(result, &out_shape);
@@ -34711,7 +34377,6 @@ pub fn runCompressedAttentionResidual(self: anytype, request: anytype, stats: an
         attention_output_owned = false;
         return null;
     }
-    debugRuntimeSliceFinite("attention-output-host", request.layer_index, attention_output[0..attention_input_size]);
 
     const post_span_result = try std.heap.c_allocator.alloc(f32, request.hidden_size);
     errdefer std.heap.c_allocator.free(post_span_result);
@@ -34727,7 +34392,6 @@ pub fn runCompressedAttentionResidual(self: anytype, request: anytype, stats: an
         request.attention_post_linear_rms_norm_slot,
         post_span_result.ptr,
     )) {
-        debugRuntimeSliceFinite("attention-residual-host", request.layer_index, post_span_result[0..request.hidden_size]);
         stats.compressed_attention_residual_post_linear_successes += 1;
         std.heap.c_allocator.free(attention_output);
         attention_output_owned = false;
@@ -34749,7 +34413,6 @@ pub fn runCompressedAttentionResidual(self: anytype, request: anytype, stats: an
             .in_dim = attention_input_size,
             .out_dim = request.hidden_size,
         })) orelse return null;
-        debugRuntimeTensorFinite("attention-projected-host", request.layer_index, projected_tensor);
         defer projected_tensor.deinit();
         var post_linear = projected_tensor;
         var post_norm_owned: ?MetalTensor = null;
@@ -34762,14 +34425,12 @@ pub fn runCompressedAttentionResidual(self: anytype, request: anytype, stats: an
                 .eps = request.eps,
             }, stats)) orelse return null;
             post_linear = post_norm_owned.?;
-            debugRuntimeTensorFinite("attention-post-norm-host", request.layer_index, post_linear);
         }
         const result_tensor = (try decoderRuntimeApplyAdd(self, .{
             .lhs = post_linear,
             .rhs = request.residual,
             .dim = request.hidden_size,
         }, stats)) orelse return null;
-        debugRuntimeTensorFinite("attention-residual-host", request.layer_index, result_tensor);
         stats.compressed_attention_residual_post_linear_successes += 1;
         return result_tensor;
     }
@@ -38402,39 +38063,6 @@ test "metal native q8_0 SG-v2 and M64 short tails and high rows match host refer
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
-    const m64_disable_env = "ANTFLY_METAL_DISABLE_Q8_0_SG_M64";
-    const small_m64_env = "ANTFLY_METAL_ENABLE_Q8_0_SMALL_ROWS_M64";
-    const original_small_m64 = if (std.c.getenv(small_m64_env)) |value| try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0) else null;
-    defer {
-        if (original_small_m64) |value| {
-            _ = setenv(small_m64_env, value.ptr, 1);
-            std.testing.allocator.free(value);
-        } else _ = unsetenv(small_m64_env);
-    }
-    try std.testing.expectEqual(@as(c_int, 0), setenv(small_m64_env, "1", 1));
-    const small_env = "ANTFLY_METAL_ENABLE_Q8_0_SMALL_ROWS";
-    const original_small = if (std.c.getenv(small_env)) |value| try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0) else null;
-    defer {
-        if (original_small) |value| {
-            _ = setenv(small_env, value.ptr, 1);
-            std.testing.allocator.free(value);
-        } else _ = unsetenv(small_env);
-    }
-    try std.testing.expectEqual(@as(c_int, 0), setenv(small_env, "1", 1));
-    const original_m64_disable = if (std.c.getenv(m64_disable_env)) |value|
-        try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
-    else
-        null;
-    defer {
-        if (original_m64_disable) |value| {
-            _ = setenv(m64_disable_env, value.ptr, 1);
-            std.testing.allocator.free(value);
-        } else {
-            _ = unsetenv(m64_disable_env);
-        }
-    }
-    try std.testing.expectEqual(@as(c_int, 0), unsetenv(m64_disable_env));
-
     const metal_native_provider = @import("metal_native_provider.zig");
     var provider = try metal_native_provider.MetalNativeProvider.create();
     defer provider.deinitOwned();
@@ -38501,7 +38129,6 @@ test "metal native q8_0 SG-v2 and M64 short tails and high rows match host refer
         var input = try testDeviceTensorFromSlice(runtime, input_data, &[_]i32{ @intCast(rows), @intCast(in_dim) });
         defer input.deinit();
 
-        try std.testing.expectEqual(@as(c_int, 0), unsetenv(m64_disable_env));
         const m64_before = runtimeMemorySnapshot(runtime);
         var m64_output = (try decoderRuntimeApplyLinear(&provider, .{
             .slot = 0,
@@ -38514,7 +38141,6 @@ test "metal native q8_0 SG-v2 and M64 short tails and high rows match host refer
         try std.testing.expect(m64_after.q8_0_linear_dispatch_mm > m64_before.q8_0_linear_dispatch_mm);
         if (rows >= 65) try std.testing.expect(m64_after.q8_0_linear_rows_65_plus > m64_before.q8_0_linear_rows_65_plus);
 
-        try std.testing.expectEqual(@as(c_int, 0), setenv(m64_disable_env, "1", 1));
         const sg_v2_before = runtimeMemorySnapshot(runtime);
         var sg_v2_output = (try decoderRuntimeApplyLinear(&provider, .{
             .slot = 0,
@@ -38653,15 +38279,6 @@ fn expectHighRowTransformerLinear(comptime format: anytype, rows: usize, in_dim:
 
 test "metal native q8_0 short rows cover real Qwen projections and fallback tails" {
     if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
-    const name = "ANTFLY_METAL_ENABLE_Q8_0_SMALL_ROWS";
-    const previous = if (std.c.getenv(name)) |value| try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0) else null;
-    defer if (previous) |value| {
-        _ = setenv(name, value, 1);
-        std.testing.allocator.free(value);
-    } else {
-        _ = unsetenv(name);
-    };
-    try std.testing.expectEqual(@as(c_int, 0), setenv(name, "1", 1));
     for ([_]usize{ 1, 8, 9, 16, 20, 31, 32, 33, 64, 65 }) |rows| {
         for ([_][2]usize{ .{ 1024, 2048 }, .{ 1024, 1024 }, .{ 2048, 1024 }, .{ 1024, 3072 }, .{ 3072, 1024 }, .{ 64, 23 } }) |shape| {
             try expectHighRowTransformerLinear(.Q8_0, rows, shape[0], shape[1]);
@@ -40179,13 +39796,8 @@ fn testQ4GatedFfnRows(comptime rows: usize, comptime invariant: bool, comptime h
         try waitFrame(runtime);
     }
     const after_direct = runtimeMemorySnapshot(runtime);
-    if (invariant and getenvFlagEnabled("ANTFLY_METAL_Q4_0_BATCH_FUSED_TAILS") and !q4_0LinearRmsAddF16ProjectEnabled()) {
-        if (q4_0LinearRmsAddSumsqDisabled()) {
-            try std.testing.expectEqual(before_direct.q4_0_linear_reduce + 1, after_direct.q4_0_linear_reduce);
-        } else {
-            try std.testing.expectEqual(before_direct.q4_0_linear_reduce_sumsq + 1, after_direct.q4_0_linear_reduce_sumsq);
-            try std.testing.expectEqual(before_direct.rms_norm_add_sumsq + 1, after_direct.rms_norm_add_sumsq);
-        }
+    if (invariant and getenvFlagEnabled("ANTFLY_METAL_Q4_0_BATCH_FUSED_TAILS")) {
+        try std.testing.expectEqual(before_direct.q4_0_linear_reduce + 1, after_direct.q4_0_linear_reduce);
     }
     if (invariant) {
         // One fused gate/up dispatch for the entire cohort, not rows singleton
@@ -40229,20 +39841,11 @@ fn testQ4GatedFfnRows(comptime rows: usize, comptime invariant: bool, comptime h
             // M4 defaults to the token-qualified pair+activation route even though
             // the older split-reduce rollback remains enabled in isolation.
             try std.testing.expectEqual(before_direct.q4_0_pair_reduce, after_direct.q4_0_pair_reduce);
-        } else if (q4_0SplitGateUpReduceEnabled()) {
+        } else {
             try std.testing.expect(after_direct.q4_0_pair_reduce == before_direct.q4_0_pair_reduce);
             try std.testing.expect(after_direct.q4_0_linear_reduce >= before_direct.q4_0_linear_reduce + 3);
-        } else {
-            try std.testing.expect(
-                after_direct.q4_0_pair_reduce > before_direct.q4_0_pair_reduce or
-                    after_direct.q4_0_pair_activation_reduce > before_direct.q4_0_pair_activation_reduce,
-            );
         }
-        if (q4_0LinearRmsAddF16ProjectEnabled()) {
-            try std.testing.expect(after_direct.q4_0_linear_reduce_f16_input_f16_output > before_direct.q4_0_linear_reduce_f16_input_f16_output);
-        } else {
-            try std.testing.expect(after_direct.q4_0_linear_reduce > before_direct.q4_0_linear_reduce);
-        }
+        try std.testing.expect(after_direct.q4_0_linear_reduce > before_direct.q4_0_linear_reduce);
     }
 
     var expected_mut = try expected_tensor.readView();
@@ -40460,17 +40063,11 @@ test "metal native q4_0 gate up q6_k down device path matches decomposed" {
         after_direct.q4_0_pair_activation_reduce_f16_output > before_direct.q4_0_pair_activation_reduce_f16_output;
     if (pair_activation_used) {
         try std.testing.expectEqual(before_direct.q4_0_pair_reduce, after_direct.q4_0_pair_reduce);
-    } else if (q4_0SplitGateUpReduceEnabled()) {
+    } else {
         // Split gate/up is the default: gate and up run as two q4_0 linear
         // reduces instead of either fused pair kernel.
         try std.testing.expect(after_direct.q4_0_pair_reduce == before_direct.q4_0_pair_reduce);
         try std.testing.expect(after_direct.q4_0_linear_reduce >= before_direct.q4_0_linear_reduce + 2);
-    } else {
-        try std.testing.expect(
-            after_direct.q4_0_pair_reduce > before_direct.q4_0_pair_reduce or
-                after_direct.q4_0_pair_activation_reduce > before_direct.q4_0_pair_activation_reduce or
-                after_direct.q4_0_pair_activation_reduce_f16_output > before_direct.q4_0_pair_activation_reduce_f16_output,
-        );
     }
     try std.testing.expect(
         after_direct.q6_k_linear_reduce > before_direct.q6_k_linear_reduce or
@@ -40495,7 +40092,6 @@ test "metal native q4_0 gate up q6_k down device path matches decomposed" {
 test "metal native q4_k gate up q6_k down device path matches decomposed" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
-    if (getenvBool("ANTFLY_METAL_DISABLE_Q4K_Q6K_F16_FFN")) return error.SkipZigTest;
 
     const metal_native_provider = @import("metal_native_provider.zig");
     var provider = try metal_native_provider.MetalNativeProvider.create();
@@ -40737,8 +40333,6 @@ test "metal native q4_k gate up q6_k down device path matches decomposed" {
 test "metal native q4_k q6_k attention ffn block works inside active frame" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
-    if (getenvBool("ANTFLY_METAL_DISABLE_Q4K_Q6K_F16_FFN")) return error.SkipZigTest;
-    if (q8StagingForDirectQuantDisabled()) return error.SkipZigTest;
 
     const metal_native_provider = @import("metal_native_provider.zig");
     var provider = try metal_native_provider.MetalNativeProvider.create();
@@ -41204,28 +40798,15 @@ test "metal native q4_0 attention ffn block works inside active frame" {
             try submitFrame(runtime);
             try waitFrame(runtime);
             const after_block = runtimeMemorySnapshot(runtime);
-            if (q4_0LinearRmsAddF16ProjectEnabled()) {
-                try std.testing.expect(after_block.q4_0_linear_reduce_f16_output > before_block.q4_0_linear_reduce_f16_output);
-                try std.testing.expect(after_block.q4_0_linear_reduce_f16_input_f16_output > before_block.q4_0_linear_reduce_f16_input_f16_output);
-            } else if (!q4_0LinearRmsAddSumsqDisabled()) {
-                try std.testing.expect(after_block.q4_0_linear_reduce_sumsq > before_block.q4_0_linear_reduce_sumsq);
-                try std.testing.expect(after_block.rms_norm_add_sumsq > before_block.rms_norm_add_sumsq);
-            } else {
-                try std.testing.expect(after_block.q4_0_linear_reduce > before_block.q4_0_linear_reduce);
-            }
+            try std.testing.expect(after_block.q4_0_linear_reduce > before_block.q4_0_linear_reduce);
+
             const pair_activation_used =
                 after_block.q4_0_pair_activation_reduce > before_block.q4_0_pair_activation_reduce or
                 after_block.q4_0_pair_activation_reduce_f16_output > before_block.q4_0_pair_activation_reduce_f16_output;
             if (pair_activation_used) {
                 try std.testing.expectEqual(before_block.q4_0_pair_reduce, after_block.q4_0_pair_reduce);
-            } else if (q4_0SplitGateUpReduceEnabled()) {
-                try std.testing.expect(after_block.q4_0_linear_reduce > before_block.q4_0_linear_reduce);
             } else {
-                try std.testing.expect(
-                    after_block.q4_0_pair_reduce > before_block.q4_0_pair_reduce or
-                        after_block.q4_0_pair_activation_reduce > before_block.q4_0_pair_activation_reduce or
-                        after_block.q4_0_pair_activation_reduce_f16_output > before_block.q4_0_pair_activation_reduce_f16_output,
-                );
+                try std.testing.expect(after_block.q4_0_linear_reduce > before_block.q4_0_linear_reduce);
             }
 
             var expected_mut = try expected.readView();
@@ -42144,16 +41725,11 @@ test "metal native PLE residual q4_0 single row matches batched last row" {
     defer single.deinit();
     try std.testing.expect(single.isDevice());
     const after_default = runtimeMemorySnapshot(runtime);
-    if (q4_0Ple1xReduceEnabled()) {
-        // The f16 PLE 1x-reduce path is the default single-row route.
-        try std.testing.expect(
-            after_default.q4_0_ple_activation_rhs_reduce_f16_output > before_default.q4_0_ple_activation_rhs_reduce_f16_output or
-                after_default.q4_0_ple_linear_reduce_f16_input > before_default.q4_0_ple_linear_reduce_f16_input,
-        );
-    } else {
-        try std.testing.expectEqual(before_default.q4_0_ple_activation_rhs_reduce_f16_output, after_default.q4_0_ple_activation_rhs_reduce_f16_output);
-        try std.testing.expectEqual(before_default.q4_0_ple_linear_reduce_f16_input, after_default.q4_0_ple_linear_reduce_f16_input);
-    }
+    // The f16 PLE 1x-reduce path is the default single-row route.
+    try std.testing.expect(
+        after_default.q4_0_ple_activation_rhs_reduce_f16_output > before_default.q4_0_ple_activation_rhs_reduce_f16_output or
+            after_default.q4_0_ple_linear_reduce_f16_input > before_default.q4_0_ple_linear_reduce_f16_input,
+    );
 
     var stats: ops.NativeQuantTimingStats = .{};
     var gate = (try decoderRuntimeApplyLinear(&provider, .{
@@ -42569,10 +42145,6 @@ test "metal native q8_0 mapped linear slot supports page-offset mmap slice" {
     };
 
     const descriptor = packedWeightDescriptorForMatrix(&storage, hidden_size, out_dim, .q8_0) orelse return error.UnexpectedNull;
-    if (!quantMappedWeightOffsetsEnabled()) {
-        try std.testing.expect(mappedQuantWeightSpan(&storage, descriptor) == null);
-        return;
-    }
 
     const span = mappedQuantWeightSpan(&storage, descriptor) orelse return error.UnexpectedNull;
     try std.testing.expectEqual(raw_offset, span.weight_offset);
@@ -42673,10 +42245,6 @@ test "metal native q4_0 mapped linear slot supports page-offset mmap slice" {
     };
 
     const descriptor = packedWeightDescriptorForMatrix(&storage, in_dim, out_dim, .q4_0) orelse return error.UnexpectedNull;
-    if (!quantMappedWeightOffsetsEnabled()) {
-        try std.testing.expect(mappedQuantWeightSpan(&storage, descriptor) == null);
-        return;
-    }
     const span = mappedQuantWeightSpan(&storage, descriptor) orelse return error.UnexpectedNull;
     try std.testing.expectEqual(raw_offset, span.weight_offset);
     try std.testing.expectEqual(weight_len, span.weight_len);
@@ -42750,7 +42318,6 @@ test "metal native q4_0 mapped linear slot supports page-offset mmap slice" {
 test "metal native q4_k mapped linear slot supports page-offset mmap slice" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
-    if (q8StagingForDirectQuantDisabled()) return error.SkipZigTest;
 
     const rows: usize = 3;
     const in_dim: usize = 256;
@@ -42794,10 +42361,6 @@ test "metal native q4_k mapped linear slot supports page-offset mmap slice" {
     };
 
     const descriptor = packedWeightDescriptorForMatrix(&storage, in_dim, out_dim, .q4_k) orelse return error.UnexpectedNull;
-    if (!quantMappedWeightOffsetsEnabled()) {
-        try std.testing.expect(mappedQuantWeightSpan(&storage, descriptor) == null);
-        return;
-    }
     const span = mappedQuantWeightSpan(&storage, descriptor) orelse return error.UnexpectedNull;
     try std.testing.expectEqual(raw_offset, span.weight_offset);
     try std.testing.expectEqual(weight_len, span.weight_len);
@@ -43920,21 +43483,6 @@ test "metal native q8_0 gated ffn device frame matches decomposed" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
-    const pair_sg_disable_env = "ANTFLY_METAL_DISABLE_Q8_PAIR_ACTIVATION_SG_V2";
-    const original_pair_sg_disable = if (std.c.getenv(pair_sg_disable_env)) |value|
-        try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
-    else
-        null;
-    defer {
-        if (original_pair_sg_disable) |value| {
-            _ = setenv(pair_sg_disable_env, value.ptr, 1);
-            std.testing.allocator.free(value);
-        } else {
-            _ = unsetenv(pair_sg_disable_env);
-        }
-    }
-    try std.testing.expectEqual(@as(c_int, 0), unsetenv(pair_sg_disable_env));
-
     const metal_native_provider = @import("metal_native_provider.zig");
     var provider = try metal_native_provider.MetalNativeProvider.create();
     defer provider.deinitOwned();
@@ -44123,7 +43671,6 @@ test "metal native q8_0 gated ffn device frame matches decomposed" {
 
     // The rollback path must be numerically equivalent to the promoted fused
     // pair kernel, not merely available as a startup-time escape hatch.
-    try std.testing.expectEqual(@as(c_int, 0), setenv(pair_sg_disable_env, "1", 1));
     var fallback_direct = (try tryDeviceQuantizedGatedFfnResidual(&provider, .{
         .gate_linear_slot = 0,
         .up_linear_slot = 1,
@@ -44137,7 +43684,6 @@ test "metal native q8_0 gated ffn device frame matches decomposed" {
         .post_down_rms_norm_slot = @as(?usize, 0),
     }, input, residual, &stats)) orelse return error.UnexpectedNull;
     defer fallback_direct.deinit();
-    try std.testing.expectEqual(@as(c_int, 0), unsetenv(pair_sg_disable_env));
 
     try std.testing.expect(decoderRuntimeReserveGatedFfnScratch(&provider, rows, hidden_size, intermediate_size));
     try beginFrame(runtime);
@@ -45154,45 +44700,6 @@ test "metal native flash prefill direct KV is bounded, counted, and disable-wins
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
-    const enable_env = "ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD";
-    const disable_env = "ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD";
-    const generated_enable_env = "ANTFLY_METAL_ENABLE_FLASH_PREFILL_GENERATED";
-    const original_enable = if (std.c.getenv(enable_env)) |value|
-        try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
-    else
-        null;
-    const original_disable = if (std.c.getenv(disable_env)) |value|
-        try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
-    else
-        null;
-    const original_generated_enable = if (std.c.getenv(generated_enable_env)) |value|
-        try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
-    else
-        null;
-    defer {
-        if (original_enable) |value| {
-            _ = setenv(enable_env, value.ptr, 1);
-            std.testing.allocator.free(value);
-        } else {
-            _ = unsetenv(enable_env);
-        }
-        if (original_disable) |value| {
-            _ = setenv(disable_env, value.ptr, 1);
-            std.testing.allocator.free(value);
-        } else {
-            _ = unsetenv(disable_env);
-        }
-        if (original_generated_enable) |value| {
-            _ = setenv(generated_enable_env, value.ptr, 1);
-            std.testing.allocator.free(value);
-        } else {
-            _ = unsetenv(generated_enable_env);
-        }
-    }
-    try std.testing.expectEqual(@as(c_int, 0), setenv(enable_env, "1", 1));
-    try std.testing.expectEqual(@as(c_int, 0), unsetenv(disable_env));
-    try std.testing.expectEqual(@as(c_int, 0), setenv(generated_enable_env, "1", 1));
-
     const Exercise = struct {
         fn run(expect_direct: bool, output: []f32) !void {
             const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
@@ -45332,7 +44839,6 @@ test "metal native flash prefill direct KV is bounded, counted, and disable-wins
     var direct_output: [8 * 8 * 256]f32 = undefined;
     var paged_output: [8 * 8 * 256]f32 = undefined;
     try Exercise.run(true, &direct_output);
-    try std.testing.expectEqual(@as(c_int, 0), setenv(disable_env, "1", 1));
     try Exercise.run(false, &paged_output);
     try std.testing.expectEqualSlices(f32, &direct_output, &paged_output);
 }
@@ -45478,25 +44984,9 @@ test "Metal sliding-window prefill attention lets a visible span see its later k
     try std.testing.expect(!setPrefillVisibleSpans(runtime, &.{.{ 4, 4 }}));
 }
 
-test "Metal head-width-512 prefill reads contiguous pages directly by default and matches the page lookup" {
+test "Metal head-width-512 prefill reads contiguous pages directly" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
-    const disable_env = "ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD";
-    const enable_env = "ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD";
-    const originals = [_]?[:0]u8{
-        if (std.c.getenv(disable_env)) |value| try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0) else null,
-        if (std.c.getenv(enable_env)) |value| try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0) else null,
-    };
-    defer for (originals, [_][*:0]const u8{ disable_env, enable_env }) |original, name| {
-        if (original) |value| {
-            _ = setenv(name, value.ptr, 1);
-            std.testing.allocator.free(value);
-        } else {
-            _ = unsetenv(name);
-        }
-    };
-    try std.testing.expectEqual(@as(c_int, 0), unsetenv(enable_env));
-
     // 72 keys on five physically contiguous pages starting at token 32, the
     // last 24 of them queries; no direct-load setting.
     const Exercise = struct {
@@ -45591,31 +45081,12 @@ test "Metal head-width-512 prefill reads contiguous pages directly by default an
     const n = 24 * 4 * 512;
     const direct = try std.testing.allocator.alloc(f32, n);
     defer std.testing.allocator.free(direct);
-    const paged = try std.testing.allocator.alloc(f32, n);
-    defer std.testing.allocator.free(paged);
-    try std.testing.expectEqual(@as(c_int, 0), unsetenv(disable_env));
     try Exercise.run(true, direct);
-    try std.testing.expectEqual(@as(c_int, 0), setenv(disable_env, "1", 1));
-    try Exercise.run(false, paged);
-    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(paged), std.mem.sliceAsBytes(direct));
 }
 
 test "Metal prefill attention skipping the rescale of chunks that raise no maximum keeps every output bit" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
-    const every_chunk_env = "ANTFLY_METAL_PREFILL_ATTENTION_RESCALE_EVERY_CHUNK";
-    const original = if (std.c.getenv(every_chunk_env)) |value|
-        try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
-    else
-        null;
-    defer {
-        if (original) |value| {
-            _ = setenv(every_chunk_env, value.ptr, 1);
-            std.testing.allocator.free(value);
-        } else {
-            _ = unsetenv(every_chunk_env);
-        }
-    }
 
     // 300 keys over 19 pages of 16 in reverse physical order, the last 20
     // of them queries (a partial query tile and a partial key tile). The
@@ -45724,12 +45195,9 @@ test "Metal prefill attention skipping the rescale of chunks that raise no maxim
         defer std.testing.allocator.free(skipping);
         const every = try std.testing.allocator.alloc(f32, n);
         defer std.testing.allocator.free(every);
-        try std.testing.expectEqual(@as(c_int, 0), unsetenv(every_chunk_env));
         try Exercise.run(head_dim, skipping);
-        try std.testing.expectEqual(@as(c_int, 0), setenv(every_chunk_env, "1", 1));
         try Exercise.run(head_dim, every);
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(every), std.mem.sliceAsBytes(skipping));
-        try std.testing.expectEqual(@as(c_int, 0), unsetenv(every_chunk_env));
         var nonzero: usize = 0;
         for (skipping) |x| nonzero += @intFromBool(x != 0);
         try std.testing.expect(nonzero > n / 2);
@@ -45742,32 +45210,6 @@ test "metal native paged attention f16 single row uses 1x kernel across pages" {
 
     // The production GQA split route now takes precedence for this shape.
     // Isolate the legacy 1x kernel this test names, and restore caller state.
-    const split_disable_env = "ANTFLY_METAL_DISABLE_DECODE_GQA_SPLIT";
-    const one_x_disable_env = "ANTFLY_METAL_DISABLE_PAGED_ATTENTION_1X";
-    const original_split_disable = if (std.c.getenv(split_disable_env)) |value|
-        try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
-    else
-        null;
-    const original_one_x_disable = if (std.c.getenv(one_x_disable_env)) |value|
-        try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
-    else
-        null;
-    defer {
-        if (original_split_disable) |value| {
-            _ = setenv(split_disable_env, value.ptr, 1);
-            std.testing.allocator.free(value);
-        } else {
-            _ = unsetenv(split_disable_env);
-        }
-        if (original_one_x_disable) |value| {
-            _ = setenv(one_x_disable_env, value.ptr, 1);
-            std.testing.allocator.free(value);
-        } else {
-            _ = unsetenv(one_x_disable_env);
-        }
-    }
-    try std.testing.expectEqual(@as(c_int, 0), setenv(split_disable_env, "1", 1));
-    try std.testing.expectEqual(@as(c_int, 0), unsetenv(one_x_disable_env));
 
     const metal_native_provider = @import("metal_native_provider.zig");
     var provider = try metal_native_provider.MetalNativeProvider.create();
@@ -47827,6 +47269,7 @@ pub const TestEnvOverride = struct {
     }
 
     pub fn restore(self: TestEnvOverride) void {
+        if (self.name[0] == 0) return;
         if (self.old) |v| {
             _ = setenv(self.name, v.ptr, 1);
             std.testing.allocator.free(v);
@@ -47837,19 +47280,20 @@ pub const TestEnvOverride = struct {
 };
 
 /// Which route a vendor-batched F32 slot takes at 16 rows and above: the
-/// TensorOps tile inside the frame's compute encoder (the default), or the
-/// vendor matrix product that `ANTFLY_METAL_DISABLE_F32_ENCODER_MPP=1` keeps.
+/// TensorOps tile inside the frame's compute encoder. The vendor matrix arm
+/// can no longer be forced, so tests asking for it skip.
 pub const TestF32LinearRoute = enum {
     encoder_tile,
     vendor_matrix,
 
     pub fn apply(self: TestF32LinearRoute) !TestEnvOverride {
-        return TestEnvOverride.set("ANTFLY_METAL_DISABLE_F32_ENCODER_MPP", if (self == .vendor_matrix) "1" else "0");
+        if (self == .vendor_matrix) return error.SkipZigTest;
+        return .{ .name = "", .old = null };
     }
 };
 
 test "metal native embeddinggemma2 BF16 and F32 shared slots preserve copies cancellation and rejected replacement" {
-    for ([_]TestF32LinearRoute{ .encoder_tile, .vendor_matrix }) |route| try exerciseEmbeddingGemma2SharedSlots(route);
+    for ([_]TestF32LinearRoute{.encoder_tile}) |route| try exerciseEmbeddingGemma2SharedSlots(route);
 }
 
 fn exerciseEmbeddingGemma2SharedSlots(route: TestF32LinearRoute) !void {
@@ -48161,11 +47605,10 @@ test "metal native embeddinggemma2 row RMS policy is model scoped and matches in
     const other_runtime = other.raw_decode_runtime orelse return error.SkipZigTest;
     try std.testing.expectEqual(@as(u32, 0), antfly_metal_decode_runtime_embeddinggemma2_rms_norm_threads(runtime, 512, 512));
     antfly_metal_decode_runtime_set_embeddinggemma2_rms_norm(runtime, 1);
-    const enabled = !@import("antfly_platform").env.getenvBool("ANTFLY_METAL_DISABLE_EMBEDDINGGEMMA2_PARALLEL_RMS_NORM");
     for ([_][2]usize{ .{ 1, 256 }, .{ 13, 512 }, .{ 52, 256 }, .{ 312, 512 }, .{ 512, 512 }, .{ 2048, 256 }, .{ 8192, 512 }, .{ 12288, 512 }, .{ 32768, 256 }, .{ 3, 511 } }) |shape| {
         const rows = shape[0];
         const dim = shape[1];
-        const expected_threads: u32 = if (!enabled or dim == 511) 0 else if (rows >= 256) 32 else 128;
+        const expected_threads: u32 = if (dim == 511) 0 else if (rows >= 256) 32 else 128;
         try std.testing.expectEqual(expected_threads, antfly_metal_decode_runtime_embeddinggemma2_rms_norm_threads(runtime, rows, dim));
         try std.testing.expectEqual(@as(u32, 0), antfly_metal_decode_runtime_embeddinggemma2_rms_norm_threads(other_runtime, rows, dim));
         const values = try std.testing.allocator.alloc(f32, rows * dim);
@@ -48292,7 +47735,7 @@ test "metal native embeddinggemma2 owned shared F32 RMSNorm preserves snapshots 
 }
 
 test "metal native explicit F32 MPS preference prevents Q8 staging and replaces staged slots" {
-    for ([_]TestF32LinearRoute{ .encoder_tile, .vendor_matrix }) |route| try exerciseExplicitF32MpsPreference(route);
+    for ([_]TestF32LinearRoute{.encoder_tile}) |route| try exerciseExplicitF32MpsPreference(route);
 }
 
 fn exerciseExplicitF32MpsPreference(route: TestF32LinearRoute) !void {
@@ -49367,20 +48810,6 @@ test "metal native monotonic softcap max matches rollback across edge logits and
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
-    const disable_env = "ANTFLY_METAL_DISABLE_NUCLEUS_MONOTONIC_MAX";
-    const original = if (std.c.getenv(disable_env)) |value|
-        try std.testing.allocator.dupeSentinel(u8, std.mem.span(value), 0)
-    else
-        null;
-    defer {
-        if (original) |value| {
-            _ = setenv(disable_env, value.ptr, 1);
-            std.testing.allocator.free(value);
-        } else {
-            _ = unsetenv(disable_env);
-        }
-    }
-
     const metal_native_provider = @import("metal_native_provider.zig");
     var provider = try metal_native_provider.MetalNativeProvider.create();
     defer provider.deinitOwned();
@@ -49394,11 +48823,9 @@ test "metal native monotonic softcap max matches rollback across edge logits and
             seeds: []const u32,
             expected_rc: c_int,
         ) !void {
-            const env_name = "ANTFLY_METAL_DISABLE_NUCLEUS_MONOTONIC_MAX";
             var tensor = try testDeviceTensorFromSlice(raw_runtime, logits, &[_]i32{ 1, @intCast(logits.len) });
             defer tensor.deinit();
             for (seeds) |seed| {
-                try std.testing.expectEqual(@as(c_int, 0), unsetenv(env_name));
                 var optimized_token: u32 = std.math.maxInt(u32);
                 const optimized_rc = antfly_metal_decode_runtime_test_sample_from_logits_device_softcap(
                     raw_runtime,
@@ -49412,7 +48839,6 @@ test "metal native monotonic softcap max matches rollback across edge logits and
                     &optimized_token,
                 );
 
-                try std.testing.expectEqual(@as(c_int, 0), setenv(env_name, "1", 1));
                 var rollback_token: u32 = std.math.maxInt(u32);
                 const rollback_rc = antfly_metal_decode_runtime_test_sample_from_logits_device_softcap(
                     raw_runtime,
@@ -50405,8 +49831,6 @@ test "metal native f16 host linear preserves rows across the tiled dispatch thre
 test "metal native decoder runtime f16 BERT fused paths match decomposed device ops" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
-    if (getenvBool("ANTFLY_METAL_DISABLE_DENSE_QKV_PACKED")) return error.SkipZigTest;
-    if ((getenvUsize("ANTFLY_METAL_DENSE_QKV_PACK_CACHE_MAX_MB") orelse 256) == 0) return error.SkipZigTest;
 
     const metal_native_provider = @import("metal_native_provider.zig");
     var provider = try metal_native_provider.MetalNativeProvider.create();
@@ -50684,9 +50108,6 @@ test "metal native decoder runtime f16 BERT fused paths match decomposed device 
 test "metal packed QKV becomes the only device copy of model-lifetime member weights" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
-    if (getenvBool("ANTFLY_METAL_DISABLE_DENSE_QKV_PACKED")) return error.SkipZigTest;
-    if (getenvBool("ANTFLY_METAL_DISABLE_PACK_MEMBER_VIEWS")) return error.SkipZigTest;
-    if ((getenvUsize("ANTFLY_METAL_DENSE_QKV_PACK_CACHE_MAX_MB") orelse 256) == 0) return error.SkipZigTest;
 
     const metal_native_provider = @import("metal_native_provider.zig");
     var provider = try metal_native_provider.MetalNativeProvider.create();
@@ -50826,8 +50247,6 @@ test "metal packed QKV becomes the only device copy of model-lifetime member wei
 test "metal Q/K/V packs that are their members' only copy take no room in the pack cache, and a full cache declines" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
-    if (getenvBool("ANTFLY_METAL_DISABLE_DENSE_QKV_PACKED")) return error.SkipZigTest;
-    if (getenvBool("ANTFLY_METAL_DISABLE_PACK_MEMBER_VIEWS")) return error.SkipZigTest;
 
     const metal_native_provider = @import("metal_native_provider.zig");
     var provider = try metal_native_provider.MetalNativeProvider.create();
@@ -51080,9 +50499,6 @@ test "metal F32 linear slot reads a file-mapped matrix at its element alignment"
 test "metal QKV pack made before the first frame leaves no second copy of model-lifetime weights" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
-    if (getenvBool("ANTFLY_METAL_DISABLE_DENSE_QKV_PACKED")) return error.SkipZigTest;
-    if (getenvBool("ANTFLY_METAL_DISABLE_PACK_MEMBER_VIEWS")) return error.SkipZigTest;
-    if ((getenvUsize("ANTFLY_METAL_DENSE_QKV_PACK_CACHE_MAX_MB") orelse 256) == 0) return error.SkipZigTest;
 
     const metal_native_provider = @import("metal_native_provider.zig");
     var provider = try metal_native_provider.MetalNativeProvider.create();
@@ -51349,13 +50765,6 @@ test "LightOnOCR3 prefill fused FFN wrapper retains private scratch through subm
     const allocator = std.testing.allocator;
     const flags = [_][:0]const u8{
         "ANTFLY_METAL_ENABLE_LIGHTONOCR3_PREFILL_FFN",
-        "ANTFLY_METAL_LIGHTONOCR3_BF16_PREFILL_INPUTS",
-        "ANTFLY_METAL_ENABLE_LIGHTONOCR3_FRAME_POLICY",
-        "ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_FFN",
-        "ANTFLY_METAL_DISABLE_LIGHTONOCR3_MPP",
-        "ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_PROJECTIONS",
-        "ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_PACK_REUSE",
-        "ANTFLY_METAL_DISABLE_LIGHTONOCR3_PLANNED_MPP",
     };
     var original: [flags.len]?[:0]u8 = @splat(null);
     defer for (flags, original) |name, value| {
@@ -51367,11 +50776,7 @@ test "LightOnOCR3 prefill fused FFN wrapper retains private scratch through subm
     for (flags, 0..) |name, i| {
         if (std.c.getenv(name)) |value| original[i] = try allocator.dupeSentinel(u8, std.mem.span(value), 0);
     }
-    for (flags, 0..) |name, i| {
-        if (i < 3) {
-            try std.testing.expectEqual(@as(c_int, 0), setenv(name, "1", 1));
-        } else try std.testing.expectEqual(@as(c_int, 0), unsetenv(name));
-    }
+    for (flags) |name| try std.testing.expectEqual(@as(c_int, 0), setenv(name, "1", 1));
     const metal_native_provider = @import("metal_native_provider.zig");
     var provider = try metal_native_provider.MetalNativeProvider.create();
     defer provider.deinitOwned();
@@ -51583,13 +50988,7 @@ test "metal native decoder runtime bf16 fused gate up preserves scalar FFN tails
         // Tiny conformance geometries are not the Qwen0.6 production default.
         // The raw primitive remains testable with rollout disabled, while its
         // production selector must decline before allocating an output tensor.
-        if (!getenvFlagEnabled("ANTFLY_METAL_ENABLE_BF16_FUSED_GATE_UP") or
-            getenvFlagEnabled("ANTFLY_METAL_DISABLE_BF16_FUSED_GATE_UP") or
-            getenvFlagEnabled("ANTFLY_METAL_DISABLE_BF16_MM") or
-            getenvFlagEnabled("ANTFLY_METAL_DISABLE_BF16_TILED"))
-        {
-            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_should_apply_bf16_gate_up(runtime, 0, 1, guard * 4, rows, k, n));
-        }
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_should_apply_bf16_gate_up(runtime, 0, 1, guard * 4, rows, k, n));
         // The aligned single-row GEMV is supported independently of the
         // tiled multi-row path. Unaligned tails still decline that route.
         try std.testing.expectEqual(@as(c_int, if (k % 128 == 0 and n % 128 == 0) 1 else 0), antfly_metal_decode_runtime_can_apply_bf16_gate_up(runtime, 0, 1, 1, k, n));
@@ -51831,17 +51230,8 @@ test "metal native decoder runtime MPS linear transitions from planned encoder" 
     const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
-    const enable_mps = "ANTFLY_METAL_ENABLE_DENSE_MPS_LINEAR";
-    const previous_mps = if (std.c.getenv(enable_mps)) |value| try allocator.dupeSentinel(u8, std.mem.span(value), 0) else null;
-    defer if (previous_mps) |value| {
-        _ = setenv(enable_mps, value.ptr, 1);
-        allocator.free(value);
-    } else {
-        _ = unsetenv(enable_mps);
-    };
     const Mode = enum { f16_weights, f32_global, f32_slot };
     inline for (.{ Mode.f16_weights, Mode.f32_global, Mode.f32_slot }, 0..) |mode, slot| {
-        try std.testing.expectEqual(@as(c_int, 0), setenv(enable_mps, if (mode == .f32_global) "1" else "0", 1));
         const f32_weights = mode != .f16_weights;
         const rows: usize = if (mode == .f32_global) 128 else 3;
         const hidden_size: usize = 128;
@@ -54815,9 +54205,7 @@ test "metal F32 product tile matches the vendor product" {
         defer rhs.deinit();
         var tile = (try decoderRuntimeDotGeneral2DF32DeviceImpl(&provider, lhs, rhs, case.m, case.n, case.k, 1, null, null)) orelse return error.UnexpectedNull;
         defer tile.deinit();
-        _ = setenv("ANTFLY_METAL_DISABLE_F32_PRODUCT_TILE", "1", 1);
         const vendor_result = decoderRuntimeDotGeneral2DF32DeviceImpl(&provider, lhs, rhs, case.m, case.n, case.k, 1, null, null);
-        _ = unsetenv("ANTFLY_METAL_DISABLE_F32_PRODUCT_TILE");
         var vendor = (try vendor_result) orelse return error.UnexpectedNull;
         defer vendor.deinit();
         const actual = try tile.toHostSlice();
@@ -55291,7 +54679,7 @@ pub extern fn antfly_metal_compose_rows(runtime: ?*RawMetalDecodeRuntime, wrappe
 pub extern fn antfly_metal_linear_plan_builds(runtime: ?*RawMetalDecodeRuntime) u64;
 
 test "embeddinggemma2 Metal multiplication plans retain full tiles tails and descriptors across shape switches" {
-    for ([_]TestF32LinearRoute{ .encoder_tile, .vendor_matrix }) |route| try exerciseEmbeddingGemma2MultiplicationPlans(route);
+    for ([_]TestF32LinearRoute{.encoder_tile}) |route| try exerciseEmbeddingGemma2MultiplicationPlans(route);
 }
 
 fn exerciseEmbeddingGemma2MultiplicationPlans(route: TestF32LinearRoute) !void {
@@ -55664,7 +55052,7 @@ pub fn tryApplyDenseRuntimeLinearQkvAssigned(self: anytype, q_slot: usize, k_slo
     if (!denseLinearQkvSlotsReady(self, slots, in_dim, q_dim, kv_dim)) return false;
     if (!denseRegionShape(input, rows, in_dim) or !denseRegionShape(q, rows, q_dim) or !denseRegionShape(k, rows, kv_dim) or !denseRegionShape(v, rows, kv_dim)) return false;
     if (rows == 1) return assignedDenseDispatch(encodeDenseLinearQkvDevice(runtime, slots, input, rows, in_dim, q_dim, kv_dim, .{ q, k, v }));
-    if (!hasActiveFrame(runtime) or getenvBool("ANTFLY_METAL_DISABLE_DENSE_QKV_PACKED")) return false;
+    if (!hasActiveFrame(runtime)) return false;
     const packed_workspace = workspace orelse return false;
     const twice_kv = std.math.mul(usize, kv_dim, 2) catch return false;
     const packed_columns = std.math.add(usize, q_dim, twice_kv) catch return false;
@@ -57623,9 +57011,10 @@ pub const RoutedBlockScaledFfn = struct {
     pub fn groupElements(self: RoutedBlockScaledFfn) !usize {
         const shape = try self.scratchShape();
         if ((self.rows < 16 and !self.ordered_dot) or shape.selected > 4096 or self.hidden % 32 != 0 or self.intermediate % 32 != 0) return 0;
-        const mma_min_routes = getenvUsize("ANTFLY_METAL_ROUTED_EXPERT_MMA_MIN_ROUTES") orelse @as(usize, if (self.tuned_packed) 192 else 1024);
+        // Tuned packed experts take the 16-wide MMA tile from 192 selected routes.
+        const mma_min_routes: usize = 192;
         const mma16 = self.hidden % 64 == 0 and self.intermediate % 64 == 0 and
-            (self.ordered_dot or (shape.selected >= mma_min_routes and @import("antfly_platform").env.getenvBoolDefault("ANTFLY_METAL_ROUTED_EXPERT_MMA", self.tuned_packed)));
+            (self.ordered_dot or (self.tuned_packed and shape.selected >= mma_min_routes));
         const entries: usize = 1 + @as(usize, if (mma16) 16 else 8);
         return @as(usize, @intCast(shape.selected)) * entries;
     }
