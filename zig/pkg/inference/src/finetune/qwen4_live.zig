@@ -254,7 +254,7 @@ const Block = struct {
     fn expertBank(m: Block) !native.ExpertBank {
         if (m.bank.banks.get(m.base)) |bank| return bank;
         const t = m.t;
-        const descriptor_arena = if (native.ExpertBank.deviceSupported(t.e.ctx)) t.a else m.bank.a;
+        const descriptor_arena = if (t.e.expert_schedule == .packed_tiles) t.a else m.bank.a;
         const experts = try descriptor_arena.alloc(native.Expert, 256);
         const pieces = try t.a.alloc(Bank.Upload, experts.len * 9);
         for (experts, 0..) |*weights, id| {
@@ -440,6 +440,7 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     const io = init.io;
     var rank: u32 = 4;
     var steps: usize = 1;
+    var expert_schedule: Graph.RoutedFeedForward.Schedule = .auto;
     var activations: Graph.ActivationPolicy = .retained;
     const generating = std.mem.eql(u8, args[1], "generate-live");
     var limit: usize = 8;
@@ -454,6 +455,8 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         const option = args[i];
         if (std.mem.eql(u8, option, "--rank")) {
             rank = try std.fmt.parseInt(u32, val, 10);
+        } else if (std.mem.eql(u8, option, "--expert-schedule")) {
+            expert_schedule = std.meta.stringToEnum(Graph.RoutedFeedForward.Schedule, val) orelse return error.InvalidArguments;
         } else if (generating and std.mem.eql(u8, option, "--max-tokens")) {
             limit = try std.fmt.parseInt(usize, val, 10);
         } else if (scoring or generating) {
@@ -488,7 +491,16 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     defer ctx.deinit();
     var blas = try @import("../ops/cuda/cublaslt.zig").CublasLt.open(&ctx);
     defer blas.deinit();
-    var e = native.Engine{ .activations = activations, .a = init.gpa, .ctx = &ctx, .blas = &blas };
+    // loadIdentity preloads every expert bank. Select the arithmetic and
+    // descriptor lifetime before initializing the engine or binding weights.
+    const adapter = if (scoring or (generating and !std.mem.eql(u8, output, "-")))
+        try readAdapterMetadata(a, io, output, bound)
+    else
+        null;
+    if (adapter) |meta| {
+        if (expert_schedule == .auto and meta.expert_schedule == .grouped) expert_schedule = .grouped;
+    }
+    var e = native.Engine{ .expert_schedule = expert_schedule, .activations = activations, .a = init.gpa, .ctx = &ctx, .blas = &blas };
     defer e.deinit();
     try e.init();
     var bank = try Bank.init(a, base.shards, &e, bound.projections, rank, 7);
@@ -500,8 +512,9 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     // Materialize the identity before running a forward or mutating any optimizer state.
     const digest, const projections = try loadIdentity(io, init.gpa, &bank, base, bound);
     const tok = hf.tokenizer();
-    if (scoring or generating) {
-        try validateAdapter(a, io, output, bound, &digest, &projections);
+    if (adapter) |meta| {
+        if (!std.mem.eql(u8, meta.base_head_sha256, &digest)) return error.BaseHeadMismatch;
+        if (!std.mem.eql(u8, meta.base_projection_sha256, &projections)) return error.BaseProjectionMismatch;
         try bank.read(io, output, false);
         if (generating) return generate(init, &bank, bound, examples.items, tok, limit);
         const report = try evaluate(init.gpa, &bank, bound, examples.items, tok);
@@ -518,7 +531,7 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         if (validation.items.len == 0) return error.EmptyEvaluationBatch;
     }
     var hash = state.Hasher.init(.{});
-    hash.update(if (native.ExpertBank.deviceSupported(&ctx)) "adapter-adamw-clip-1-resident-v5" else "adapter-adamw-clip-1-cublas-v5");
+    hash.update(if (e.expert_schedule == .packed_tiles) "adapter-adamw-clip-1-resident-v6" else "adapter-adamw-clip-1-cublas-v6");
     hash.update(&digest);
     hash.update(&projections);
     hash.update(bound.json);
@@ -558,7 +571,7 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     for (modules, bound.projections) |*dest, p| dest.* = p.module;
     const config = try std.json.Stringify.valueAlloc(a, .{ .base_model_name_or_path = path, .peft_type = "LORA", .task_type = "CAUSAL_LM", .r = rank, .lora_alpha = rank, .bias = "none", .lora_dropout = 0, .inference_mode = true, .target_modules = modules }, .{});
     inline for (.{ "adapter_config.json", "plan.json" }, .{ config, bound.json }) |file, bytes| try Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ out, file }), .data = bytes });
-    try @import("cuda_lora_checkpoint.zig").writeResult(a, io, out, .{ .scope = scope, .rank = rank, .base_head_sha256 = &digest, .base_projection_sha256 = &projections, .steps = steps, .resumed_from = completed, .activations = activations, .learning_rate = rate, .parameters = bank.values.len, .active = bank.active_b, .active_a = bank.active_a, .cuda = e.metrics, .device_peak_bytes = ctx.device_allocations.snapshot().physical_peak, .before = before, .after = after, .reload_exact = true });
+    try @import("cuda_lora_checkpoint.zig").writeResult(a, io, out, .{ .scope = scope, .rank = rank, .base_head_sha256 = &digest, .base_projection_sha256 = &projections, .steps = steps, .resumed_from = completed, .activations = activations, .expert_schedule = e.expert_schedule, .learning_rate = rate, .parameters = bank.values.len, .active = bank.active_b, .active_a = bank.active_a, .cuda = e.metrics, .device_peak_bytes = ctx.device_allocations.snapshot().physical_peak, .before = before, .after = after, .reload_exact = true });
     try stage.publish(output);
 }
 const state = @import("cuda_lora_state.zig");
@@ -575,16 +588,20 @@ fn evaluate(a: A, bank: *Bank, bound: plans.Bound, examples: []const Example, to
     std.debug.print("evaluation nll={d} exact={d}/{d} trimmed first label={d}/{d}\n", .{ total.nll, total.exact, total.records, total.trimmed_first, total.single_token });
     return total;
 }
-fn validateAdapter(a: A, io: std.Io, dir: []const u8, bound: plans.Bound, digest: []const u8, projections: []const u8) !void {
+const AdapterMetadata = struct {
+    base_head_sha256: []const u8,
+    base_projection_sha256: []const u8,
+    expert_schedule: Graph.RoutedFeedForward.Schedule = .auto,
+};
+
+fn readAdapterMetadata(a: A, io: std.Io, dir: []const u8, bound: plans.Bound) !AdapterMetadata {
     var folder = try Dir.cwd().openDir(io, dir, .{});
     defer folder.close(io);
     const plan = try folder.readFileAlloc(io, "plan.json", a, .limited(1 << 20));
     const config = try folder.readFileAlloc(io, "adapter_config.json", a, .limited(1 << 20));
     try bound.validate(try std.json.parseFromSliceLeaky(plans.Config, a, config, .{}), plan);
     const report = try folder.readFileAlloc(io, "result.json", a, .limited(1 << 20));
-    const meta = try std.json.parseFromSliceLeaky(struct { base_head_sha256: []const u8, base_projection_sha256: []const u8 }, a, report, .{ .ignore_unknown_fields = true });
-    if (!std.mem.eql(u8, meta.base_head_sha256, digest)) return error.BaseHeadMismatch;
-    if (!std.mem.eql(u8, meta.base_projection_sha256, projections)) return error.BaseProjectionMismatch;
+    return std.json.parseFromSliceLeaky(AdapterMetadata, a, report, .{ .ignore_unknown_fields = true });
 }
 
 // Greedy qualification path. Re-prefill each step so generation exercises

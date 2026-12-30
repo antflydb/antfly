@@ -1613,21 +1613,75 @@ extern "C" __global__ __launch_bounds__(256) void antfly_thd_grouped_adjoint_f32
 // tile-codegen:end training.token_rows_f32.2 family
 
 // tile-codegen:begin training.token_rows_f32.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// Match Zig's f32 tanh and expm1 (musl, MIT license reproduced with
+// ordered_exp_f32). Only tanh calls this helper, with -0.511 <= x <= 20.
+// Keeping the low correction avoids rounding GELU across BF16 midpoints.
+static __device__ float tanh_expm1_f32(float x) {
+    const unsigned mag=__float_as_uint(fabsf(x));
+    if(mag<0x33000000U) return x;
+    int k=0;
+    float c=0;
+    if(mag>0x3eb17218U) {
+        k=mag<0x3f851592U ? (x<0 ? -1 : 1) : __float2int_rz(x*1.4426950216f+0.5f);
+        const float hi=x-k*6.9313812256e-1f, lo=k*9.0580006145e-6f;
+        x=hi-lo;
+        c=(hi-x)-lo;
+    }
+    const float half_x=0.5f*x, square=x*half_x;
+    const float r=1+square*(-3.3333212137e-2f+square*1.5807170421e-3f);
+    const float t=3-r*half_x;
+    float e=square*((r-t)/(6-x*t));
+    if(!k) return x-(x*e-square);
+    e=(x*(e-c)-c)-square;
+    if(k==-1) return 0.5f*(x-e)-0.5f;
+    if(k==1) return x<-0.25f ? -2*(e-(x+0.5f)) : 1+2*(x-e);
+    const float inv=__uint_as_float((127-k)<<23);
+    return (k<23 ? x-e+(1-inv) : x-(e+inv)+1)*__uint_as_float((127+k)<<23);
+}
+
+static __device__ float ordered_tanh_f32(float x) {
+    const unsigned mag=__float_as_uint(fabsf(x));
+    if(mag<0x00800000U || isnan(x)) return x;
+    if(mag>0x41200000U) return copysignf(1.f,x);
+    const bool small=mag<=0x3e82c578U;
+    const float t=tanh_expm1_f32((small ? -2 : 2)*fabsf(x));
+    return copysignf(mag>0x3f0c9f54U ? 1-2/(t+2) : t/(t+2),x);
+}
+
+// Same series and termination as tile.vmath.erfF64, rounded once to FP32.
+static __device__ float ordered_erf_f32(double x) {
+    if(fabs(x)>5) return copysignf(1.f,float(x));
+    double term=x, sum=x;
+    for(int n=1;n<=401 && (n<=4 || fabs(term)>1e-17*fabs(sum));++n) {
+        term*=-x*x/n;
+        sum+=term/(2*n+1);
+    }
+    return float(sum*2/1.7724538509055159);
+}
+
 extern "C" __global__ void antfly_scaled_gate_f32_vjp(
     float *dst,const float *x,const float *dy,unsigned n,float scale,unsigned op) {
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=n) return;
-    float z=x[i]*scale, y=z, d=1;
+    float z=x[i]*scale, y=z, d=scale;
     if(op==0 || op==1) {
-        float s=sigmoid(z);
+        float s=1/(1+ordered_exp_f32(-z));
         y=op ? z*s : s;
-        d=op ? s*(1+z*(1-s)) : s*(1-s);
+        d=scale*s*(op ? 1+z*(1-s) : 1-s);
     } else if(op==3) {
         float a=sqrtf(fmaxf(fabsf(z),1e-6f));
         y=copysignf(a,z);
-        d=fabsf(z)<1e-6f ? 0.f : .5f/a;
+        d=fabsf(z)<1e-6f ? 0.f : scale*0.5f/a;
+    } else if(op==4) {
+        const float h=ordered_tanh_f32(0.79788456f*z*(1+0.044715f*z*z));
+        y=0.5f*z*(1+h);
+        d=0.5f*scale*(1+h+z*(1-h*h)*0.79788456f*(1+0.134145f*z*z));
+    } else if(op==5) {
+        const float h=0.5f*(1+ordered_erf_f32(z*0.70710678f));
+        y=z*h;
+        if(dy) d=scale*(h+z*0.39894228f*ordered_exp_f32(-0.5f*z*z));
     }
-    if(dy) dst[i]+=dy[i]*(scale*d);
+    if(dy) dst[i]+=dy[i]*d;
     else dst[i]=y;
 }
 // tile-codegen:end training.token_rows_f32.3 family
@@ -1770,7 +1824,7 @@ extern "C" __global__ void antfly_row_norm_ordered_f32_vjp(
     unsigned width,float epsilon,float offset) {
     const unsigned row=(blockIdx.x*gridDim.y+blockIdx.y)*width;
     w+=blockIdx.y*width;
-    __shared__ float mean, inv;
+    __shared__ float mean, inv, center, corr;
     const float scale=__fdiv_rn(1.f,float(width));
     if(threadIdx.x==0) {
         float m=0.f, sq=0.f;
@@ -1784,22 +1838,24 @@ extern "C" __global__ void antfly_row_norm_ordered_f32_vjp(
         }
         mean=m;
         inv=__fdiv_rn(1.f,__fsqrt_rn(sq*scale+epsilon));
+        // Match the forward reduction order in the adjoint too. Scale
+        // the combined correction once, after summing the full row.
+        if(dy) {
+            float sum=0.f,dot=0.f;
+            for(unsigned i=0;i<width;++i) {
+                const float d=dy[row+i]*(w[i]+offset);
+                if(b) sum+=d;
+                dot+=d*((x[row+i]-m)*inv);
+            }
+            center=sum;
+            corr=dot;
+        }
     }
     __syncthreads();
-    float sum=0.f,dot=0.f;
-    if(dy) {
-        for(unsigned i=threadIdx.x;i<width;i+=blockDim.x) {
-            const float d=dy[row+i]*(w[i]+offset);
-            sum+=d;
-            dot+=d*((x[row+i]-mean)*inv);
-        }
-        sum=b ? total(sum)*scale : 0.f;
-        dot=total(dot)*scale;
-    }
     for(unsigned i=threadIdx.x;i<width;i+=blockDim.x) {
         const float z=(x[row+i]-mean)*inv;
-        out[row+i]=dy ? inv*(dy[row+i]*(w[i]+offset)-sum-z*dot) :
-            z*(w[i]+offset)+(b ? b[i] : 0.f);
+        if(dy) out[row+i]+=inv*(dy[row+i]*(w[i]+offset)-(corr*z+center)*scale);
+        else out[row+i]=z*(w[i]+offset)+(b ? b[i] : 0.f);
     }
 }
 // tile-codegen:end training.token_rows_f32.11 family

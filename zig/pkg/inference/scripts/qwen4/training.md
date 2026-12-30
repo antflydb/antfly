@@ -252,6 +252,17 @@ optimizer finishes. The report contains the mean loss, gradient norm,
 scale and active A/B counts. No projection output crosses the host
 during training.
 
+The shared routed feed-forward plan accepts `--expert-schedule` on
+`live`, `score-live` and `generate-live`. With `auto`, SM120/121 use
+`packed_tiles` for new training. Other devices use `grouped`.
+An explicit request for packed tiles fails on unsupported devices.
+Use `grouped` to reproduce the earlier cuBLAS arithmetic on the same
+hardware and toolchain. This reads the selected IDs once per decoder
+block to form groups. All contractions still run on CUDA. New training
+reports record the resolved schedule. Automatic scoring and generation
+honor a recorded grouped schedule. For a resume, specify the same
+schedule that produced the checkpoint.
+
 The segmented reduction batches the two norm launches per factor into
 two grids across all 1,408 factors in a joint update. A third kernel
 sums squared norms in order using FP64, counts active factors and
@@ -278,7 +289,38 @@ entries retained their register, stack and spill counts. None of the
 
 #### Joint LoRA on document scans
 
-##### Extended joint LoRA comparison on one GB10
+##### Separate RVL-CDIP test split on one GB10
+
+The long fixture now accepts `--test-per-class 16`. It keeps the
+128 training and 64 validation records byte-identical and adds
+256 test scans, 16 per class, from the separate test manifest.
+All 448 image hashes were distinct. Both joint rank-four adapters
+trained for 128 updates on the same ordered training records.
+The test records supplied no gradients or checkpoint selection.
+Exact match requires every teacher-forced answer token, including
+turn end. Each adapter used its own version of the packed schedule.
+
+| Model | Exact pages | Correct tokens | Mean token NLL |
+| --- | ---: | ---: | ---: |
+| v6 before training | 136/256 (53.1%) | 503/624 | 1.0994 |
+| v5 adapter | 173/256 (67.6%) | 541/624 | 0.6292 |
+| v6 adapter | 173/256 (67.6%) | 540/624 | 0.6714 |
+
+Training improved v6 by 37 exact pages. It tied v5 on exact pages
+and had higher loss. This run provides no evidence of a quality gain
+over v5. Neither grouped cuBLAS nor PyTorch was scored on this split.
+
+The packed v6 training window took 200.20 seconds (mean 1.564 s per
+update, median 1.456 s after the first update). Peak native device
+allocation was 31.38 GiB. The GPU was shared, so the elapsed time
+cannot isolate the cost of the arithmetic changes. All 704 A and B
+factors were active on the last step. The tape issued 128 update
+reports and no route-ID reads. A fresh process using the final CLI
+reproduced the complete packed test report, including NLL, after
+loading the saved adapter. To repeat the before/after measurement,
+use `--eval-dataset long/test.jsonl` with the fixed 128-step run.
+
+##### Earlier v5 extended joint LoRA comparison on one GB10
 
 | Engine | 128 updates, s | Mean s/update | Peak GiB | Held-out NLL | Correct tokens | Exact pages |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -320,6 +362,51 @@ PyTorch run. No other context appeared in the native samples.
 Exact match covers all teacher-forced label tokens including turn end.
 The starting predictions differ between engines. A single run with
 64 held-out pages cannot establish a quality ranking.
+
+##### Ordered gates and normalization adjoints on SM121
+
+The shared training tape uses the same ordered FP32 exponential for
+SiLU, sigmoid, top-k softmax and attention. The scaled gate also computes
+both GELU variants and adds the seeded derivative directly to the input
+gradient. LayerNorm and RMSNorm now accumulate the backward correction
+in feature order and apply the scale once. The input gradient receives
+that correction directly, eliminating a temporary and an accumulation
+launch per normalization.
+
+For the 320-patch invoice, v6 matched the Zig tanh GELU at all
+37,186,560 positions across the 27 vision blocks. The v5 comparison
+had 429 BF16 differences. A diagnostic build hashed the FP32 values
+and their BF16 conversions at every projection input and output against
+the earlier Zig host tape (`e47d05d38b`). All 222 vision fingerprints
+matched at each precision, covering 156,129,280 values. These diagnostic
+readbacks are absent from the production trainer.
+
+On the same invoice, grouped cuBLAS matched all 1,268 decoder
+fingerprints at both precisions (408,202,528 values). One joint step
+reproduced the entire adapter file and both Adam moment tensors byte
+for byte. The trainer metadata changed with the optimizer identity.
+In the first reload trial the expert banks were bound before reading
+the saved schedule, changing invoice evaluation NLL from 1.997734
+to 2.301809. Reading the schedule first restored the original score
+exactly in a fresh process without a CLI override.
+Resuming a grouped checkpoint with packed tiles was rejected before
+publication. Three production CLI updates reproduced the historical losses
+(2.802056, 1.997733, 1.806477) and gradient norms
+(12.738075, 8.236658, 7.145099) at full reported precision.
+
+Packed tiles matched the first 36 decoder checks. The next projection
+input, at the start of layer 1, differed. In layer 0 the 928 expert
+routes had identical grouping and reduction slots. The gate and up
+projections differed after BF16 rounding at 413 and 524 of 475,136
+values respectively. The maximum absolute FP32 errors were 1.20e-5
+and 1.15e-5. After SiLU and down projection, 27,363 of 1,900,544
+values differed at BF16 precision. The packed first loss was 2.017385.
+The full-model parity result applies to the grouped schedule only.
+
+CUDA 13.0 on SM121 used 34 registers for the scaled gate (previously
+15) and 40 for normalization (previously 30). Neither kernel spilled.
+The other 85 entries across the three compared PTX images retained
+their register, stack and spill counts.
 
 ##### Ordered attention and device clipping on SM121
 
@@ -541,9 +628,11 @@ ANTFLY_TRAIN_WINDOW=1 "$trainer" live "$MODEL_DIR" joint scans/train.jsonl joint
 python3 scripts/qwen4/training_fixture.py full --documents field-docs --full-documents
 ANTFLY_TRAIN_WINDOW=1 "$trainer" live "$MODEL_DIR" joint full/train.jsonl joint64 \
   --steps 64 --eval-dataset full/eval.jsonl
-python3 scripts/qwen4/training_fixture.py long --documents field-docs --long-documents
+python3 scripts/qwen4/training_fixture.py long --documents field-docs --long-documents --test-per-class 16
 ANTFLY_TRAIN_WINDOW=1 "$trainer" live "$MODEL_DIR" joint long/train.jsonl joint128 \
   --steps 128 --eval-dataset long/eval.jsonl
+# Score a fixed adapter on a separate, balanced 256-page test split.
+"$trainer" score-live "$MODEL_DIR" joint long/test.jsonl joint128
 ANTFLY_TRAIN_WINDOW=1 "$trainer" live "$MODEL_DIR" joint scans/train.jsonl checkpointed \
   --steps 16 --eval-dataset scans/eval.jsonl --activations checkpointed
 
@@ -668,9 +757,9 @@ optimizer checkpoint. Resume uses a total step count. Keep the same
 training records, rank, scope, learning rate and base. The identity
 covers the plan, head and target projection bytes, tokenized training
 inputs, images and optimizer settings. It does not hash every frozen
-expert. Ordered rotary and attention arithmetic changes the optimizer
-trajectory. The trainer uses optimizer identity v5, with separate
-identities for grouped CUDA and cuBLAS arithmetic. Start a fresh run
+expert. Ordered gates, routing probabilities and normalization adjoints change
+the optimizer trajectory. The trainer uses optimizer identity v6, with separate
+identities for packed tiles and grouped cuBLAS. Start a fresh run
 when upgrading from earlier optimizer states. Adapter weights keep
 the same PEFT layout. In the earlier decoder test, resuming
 after one step reproduced the uninterrupted two-step adapter byte for

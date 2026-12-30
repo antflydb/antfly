@@ -842,6 +842,52 @@ test "CUDA frozen vocabulary LoRA grouped gates reduce repeated rows and accumul
     try std.testing.expectEqualSlices(f32, &.{ 2, 2, 0.5, 0.5 }, try t.read(try gate.grad()));
 }
 
+test "CUDA frozen vocabulary LoRA scaled gates preserve ordered values and seeded adjoints" {
+    var ctx = try Context.initDefault();
+    defer ctx.deinit();
+    var blas = try Blas.open(&ctx);
+    defer blas.deinit();
+    var e = native.Engine{ .a = std.testing.allocator, .ctx = &ctx, .blas = &blas };
+    defer e.deinit();
+    try e.init();
+    var random = std.Random.DefaultPrng.init(913);
+    var values: [16387]f32 = undefined;
+    for (&values) |*v| v.* = 16 * random.random().float(f32) - 8;
+    @memcpy(values[0..5], &[_]f32{ 0, 1e-10, -1e-10, 20, -20 });
+    for ([_]native.Tape.Act{ .gelu_tanh, .gelu, .silu, .sigmoid }, [_]f32{ 1, 1, 0.25, 0.7 }) |kind, scale| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        defer e.finishInvocation();
+        var t = native.Tape{ .a = arena.allocator(), .e = &e };
+        const x = try t.input(&values);
+        const y = try t.act(x, kind, scale);
+        try fill(&t, try y.grad(), -0.75);
+        try t.backward();
+        const outputs = try t.read(y.v);
+        const grads = try t.read(try x.grad());
+        for (values, outputs, grads) |u, actual, grad| {
+            const z = u * scale;
+            const expected: f32, const derivative: f32 = switch (kind) {
+                .gelu_tanh => blk: {
+                    const h = std.math.tanh(0.79788456 * z * (1 + 0.044715 * z * z));
+                    break :blk .{ 0.5 * z * (1 + h), 0.5 * scale * (1 + h + z * (1 - h * h) * 0.79788456 * (1 + 3 * 0.044715 * z * z)) };
+                },
+                .gelu => blk: {
+                    const h = 0.5 * (1 + @as(f32, @floatCast(@import("antfly_tile").vmath.erfF64(z * 0.70710678))));
+                    break :blk .{ z * h, scale * (h + z * 0.39894228 * @exp(-0.5 * z * z)) };
+                },
+                .sigmoid, .silu => blk: {
+                    const h = 1 / (1 + @exp(-z));
+                    break :blk .{ if (kind == .silu) z * h else h, scale * h * (if (kind == .silu) 1 + z * (1 - h) else 1 - h) };
+                },
+                else => unreachable,
+            };
+            try std.testing.expectEqual(expected, actual);
+            try std.testing.expectEqual(-0.75 * derivative, grad);
+        }
+    }
+}
+
 test "CUDA frozen vocabulary LoRA selected gates keep stable ties and scatter softmax gradients" {
     var ctx = try Context.initDefault();
     defer ctx.deinit();
@@ -865,6 +911,41 @@ test "CUDA frozen vocabulary LoRA selected gates keep stable ties and scatter so
     try (try out.grad()).copyFromHost(&ctx, std.mem.sliceAsBytes(&[_]f32{ 1, 3, -1, 3 }));
     try t.backward();
     try std.testing.expectEqualSlices(f32, &.{ 0, -0.5, 0.5, 0, 0, -1, 0, 1 }, try t.read(try x.grad()));
+}
+
+test "CUDA frozen vocabulary LoRA top-k uses ordered softmax and seed contraction" {
+    var ctx = try Context.initDefault();
+    defer ctx.deinit();
+    var blas = try Blas.open(&ctx);
+    defer blas.deinit();
+    var e = native.Engine{ .a = std.testing.allocator, .ctx = &ctx, .blas = &blas };
+    defer e.deinit();
+    try e.init();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    defer e.finishInvocation();
+    var t = native.Tape{ .a = arena.allocator(), .e = &e };
+    const logits = [_]f32{ 2.7, 2.5, 1.22, 1, 0.91, 0.35, -0.17, -4.1, -5 };
+    const seed = [_]f32{ 0.7, 2.1, -0.5, 3.02, -2.1, 0.9, -0.13, 4.6 };
+    const x = try t.input(&logits);
+    const y = (try t.select(x, logits.len, seed.len)).weights;
+    try (try y.grad()).copyFromHost(&ctx, std.mem.sliceAsBytes(&seed));
+    try t.backward();
+    var p: [seed.len]f32 = undefined;
+    var sum: f32 = 0;
+    for (&p, logits[0..seed.len]) |*v, z| {
+        v.* = @exp(z - logits[0]);
+        sum += v.*;
+    }
+    var center: f32 = 0;
+    for (&p, seed) |*v, g| {
+        v.* /= sum;
+        center = @mulAdd(f32, v.*, g, center);
+    }
+    try std.testing.expectEqualSlices(f32, &p, try t.read(y.v));
+    const dx = try t.read(try x.grad());
+    for (p, seed, dx[0..seed.len]) |v, g, actual| try std.testing.expectEqual(v * (g - center), actual);
+    try std.testing.expectEqual(0, dx[seed.len]);
 }
 
 test "CUDA frozen vocabulary LoRA THD tails and grouped adjoints match dense float64 attention" {
@@ -971,6 +1052,14 @@ test "CUDA frozen vocabulary LoRA view gradients share backing and recycled stor
     try std.testing.expectEqual(1, e.metrics.gradient_reuses);
 }
 
+test "CUDA frozen vocabulary LoRA expert schedule resolves before binding" {
+    const Schedule = @import("ml").graph.training.RoutedFeedForward.Schedule;
+    try std.testing.expectEqual(.grouped, try Schedule.auto.resolve(false));
+    try std.testing.expectEqual(.packed_tiles, try Schedule.auto.resolve(true));
+    try std.testing.expectEqual(.grouped, try Schedule.grouped.resolve(true));
+    try std.testing.expectError(error.UnsupportedExpertSchedule, Schedule.packed_tiles.resolve(false));
+}
+
 test "CUDA frozen vocabulary LoRA device routes match grouped cuBLAS with tails and transposed packed weights" {
     var ctx = try Context.initDefault();
     defer ctx.deinit();
@@ -1009,9 +1098,12 @@ test "CUDA frozen vocabulary LoRA device routes match grouped cuBLAS with tails 
         logits[i * 4 + 3] = 1;
         logits[i * 4 + second] = 0.5;
     }
-    var reference = bank;
-    reference.host = &experts;
-    reference.table = .{};
+    try std.testing.expectEqual(.packed_tiles, e.expert_schedule);
+    e.expert_schedule = .grouped;
+    const reference = try native.ExpertBank.init(a, &e, &experts);
+    e.expert_schedule = .packed_tiles;
+    try std.testing.expect(reference.host != null);
+    try std.testing.expectEqual(0, reference.table.len);
     var input: [n * k]f32 = undefined;
     var seed: [n * k]f32 = undefined;
     for (&input, &seed, 0..) |*v, *s, i| {
@@ -1076,6 +1168,8 @@ test "CUDA frozen vocabulary LoRA ordered vision normalization preserves BF16 mi
     var seed: [width * 7]f32 = undefined;
     for (&seed, 0..) |*v, i| v.* = direction(i, 9);
     try (try y.grad()).copyFromHost(&ctx, std.mem.sliceAsBytes(&seed));
+    // A sibling may have already seeded the input adjoint.
+    try fill(&t, try source.grad(), 0.125);
     try t.backward();
     try std.testing.expectEqual(0, e.metrics.readbacks);
     const values = try t.read(y.v);
@@ -1091,16 +1185,24 @@ test "CUDA frozen vocabulary LoRA ordered vision normalization preserves BF16 mi
         const inv = 1 / @sqrt(ss * scale + 1e-6);
         var avg: f64 = 0;
         var dot: f64 = 0;
+        var ordered_sum: f32 = 0;
+        var ordered_dot: f32 = 0;
         for (x, 0..) |v, i| {
             const z = (v - mean) * inv;
             try std.testing.expectEqual(z * weight[i] + bias[i], values[row * width + i]);
             const d = @as(f64, seed[row * width + i]) * weight[i];
+            const g = seed[row * width + i] * weight[i];
+            ordered_sum += g;
+            ordered_dot += g * z;
             avg += d;
             dot += d * z;
         }
         for (x, 0..) |v, i| {
             const d = @as(f64, seed[row * width + i]) * weight[i];
-            const expected = inv * (d - (avg + dot * ((v - mean) * inv)) / width);
+            const expected = 0.125 + inv * (d - (avg + dot * ((v - mean) * inv)) / width);
+            const g = seed[row * width + i] * weight[i];
+            const correction = (ordered_dot * ((v - mean) * inv) + ordered_sum) * scale;
+            try std.testing.expectEqual(0.125 + inv * (g - correction), dx[row * width + i]);
             try std.testing.expectApproxEqAbs(expected, @as(f64, dx[row * width + i]), 1e-5);
         }
     }

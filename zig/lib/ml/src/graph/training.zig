@@ -979,6 +979,22 @@ test "supervised suffix propagates through frozen decoder into vision" {
 /// groups. Save the preactivation pair and projected routes for the VJP.
 /// The program and its compact permutation tables borrow the invocation arena.
 pub const RoutedFeedForward = struct {
+    /// Packed and grouped contractions can round differently. Resolve the
+    /// schedule before binding weights or deriving an optimizer identity.
+    pub const Schedule = enum {
+        auto,
+        grouped,
+        packed_tiles,
+
+        pub fn resolve(requested: Schedule, supports_packed: bool) !Schedule {
+            return switch (requested) {
+                .auto => if (supports_packed) .packed_tiles else .grouped,
+                .grouped => .grouped,
+                .packed_tiles => if (supports_packed) .packed_tiles else error.UnsupportedExpertSchedule,
+            };
+        }
+    };
+
     pub const Group = struct { expert: u32, start: u32, count: u32 };
     rows: u32,
     top_k: u32,

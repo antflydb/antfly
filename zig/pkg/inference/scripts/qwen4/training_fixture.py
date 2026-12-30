@@ -157,7 +157,7 @@ def prepare(destination, structured=False):
                         print(json.dumps({"messages": messages}), file=out)
 
 
-def documents(directory, source, full=False, extended=False):
+def documents(directory, source, full=False, extended=False, test_per_class=None):
     """Select balanced, disjoint examples from the Decider field manifests."""
     labels = ("invoice", "form", "letter", "memo")
     prompt = (
@@ -186,10 +186,14 @@ def documents(directory, source, full=False, extended=False):
         )
     directory.mkdir(parents=True)
     seen = set()
-    for split in ("train", "eval"):
-        count = 4 if (full or extended) and split == "train" else 2
-        if extended:
-            count *= 2
+    counts = {"train": 4 if full or extended else 2, "eval": 2}
+    if extended:
+        counts = {split: count * 2 for split, count in counts.items()}
+    if test_per_class is not None:
+        if test_per_class <= 0:
+            raise ValueError("Expected a positive test count per class")
+        counts["test"] = test_per_class
+    for split, count in counts.items():
         groups = {label: [] for label in labels}
         for line in (source / f"{split}.jsonl").read_text().splitlines():
             item = json.loads(line)
@@ -272,13 +276,19 @@ if __name__ == "__main__":
                        help="Use a longer prompt with 128 training and 64 held-out scans")
     sizes.add_argument("--full-documents", action="store_true",
                         help="Use 16 classes with 64 training and 32 held-out scans")
+    parser.add_argument(
+        "--test-per-class", type=int,
+        help="Also write test.jsonl with this many scans per class from the separate test split",
+    )
     args = parser.parse_args()
+    if args.test_per_class is not None and (not args.documents or args.test_per_class <= 0):
+        parser.error("--test-per-class requires --documents and a positive count")
     if (args.full_documents or args.long_documents) and not args.documents:
         parser.error("Document size options require --documents")
     if args.documents:
         if args.structured or args.score_model:
             parser.error("--documents prepares a separate single-image chat fixture")
-        documents(args.directory, args.documents, args.full_documents, args.long_documents)
+        documents(args.directory, args.documents, args.full_documents, args.long_documents, args.test_per_class)
     elif args.score_model:
         evaluate(args.directory, args.score_model, args.url)
     else:

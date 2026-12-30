@@ -83,6 +83,7 @@ pub const Engine = struct {
     readout: graph.regions.Program(graph.regions.Readout) = .{},
 
     activations: graph.ActivationPolicy = .retained,
+    expert_schedule: graph.RoutedFeedForward.Schedule = .auto,
     slab: Buffer = .{},
     next: usize = 0,
     cursor: usize = 0,
@@ -106,6 +107,7 @@ pub const Engine = struct {
         scratch_bytes: usize = 0,
     };
     pub fn init(e: *Engine) !void {
+        e.expert_schedule = try e.expert_schedule.resolve(ExpertBank.deviceSupported(e.ctx));
         e.scan = try graph.regions.deltaCore(e.a);
         e.readout = try graph.regions.frozenReadout(e.a);
         e.workspace = try Buffer.alloc(e.ctx, 8 << 20);
@@ -472,10 +474,6 @@ pub const Tape = struct {
     }
     pub const Act = enum(u32) { sigmoid, silu, identity, root, gelu_tanh, gelu };
     pub fn act(t: *Tape, x: Row, kind: Act, scale: f32) !Row {
-        if ((kind == .gelu or kind == .gelu_tanh) and scale != 1) return t.activation(try t.activation(x, .identity, scale), kind, 1);
-        return t.activation(x, kind, scale);
-    }
-    fn activation(t: *Tape, x: Row, kind: Act, scale: f32) !Row {
         const Op = struct {
             e: *Engine,
             x: Row,
@@ -484,11 +482,7 @@ pub const Tape = struct {
             scale: f32,
             fn run(d: @This(), comptime rev: bool) !void {
                 const seed = if (rev) (try d.y.grad()).ptr else @as(u64, 0);
-                if (d.kind == .gelu or d.kind == .gelu_tanh) {
-                    const dst = if (rev) try d.e.reserve(d.x.v.len, false) else d.y.v;
-                    try d.e.point(.activation_product_f32_vjp, d.x.n, .{ d.x.v.ptr, 0, seed, dst.ptr, 0, d.x.n, @backingInt(d.kind) - 2, 0, 0 });
-                    if (rev) try d.e.accumulate(try d.x.grad(), dst);
-                } else try d.e.point(.scaled_gate_f32_vjp, d.x.n, .{ if (rev) (try d.x.grad()).ptr else d.y.v.ptr, d.x.v.ptr, seed, d.x.n, bits(d.scale), @backingInt(d.kind) });
+                try d.e.point(.scaled_gate_f32_vjp, d.x.n, .{ if (rev) (try d.x.grad()).ptr else d.y.v.ptr, d.x.v.ptr, seed, d.x.n, bits(d.scale), @backingInt(d.kind) });
             }
             pub fn reverse(d: @This()) !void {
                 try d.run(true);
@@ -510,9 +504,8 @@ pub const Tape = struct {
             k: usize,
             offset: f32,
             fn run(d: @This(), comptime rev: bool) !void {
-                const dst = if (rev) try d.e.reserve(d.x.v.len, false) else d.y.v;
+                const dst = if (rev) try d.x.grad() else d.y.v;
                 try d.e.gridLaunch(.norm_ordered_f32, d.x.v.len / d.w.len, d.w.len / 4 / d.k, 256, .{ d.x.v.ptr, d.w.ptr, d.b.ptr, if (rev) (try d.y.grad()).ptr else @as(u64, 0), dst.ptr, d.k, bits(1e-6), bits(d.offset) });
-                if (rev) try d.e.accumulate(try d.x.grad(), dst);
             }
             pub fn reverse(d: @This()) !void {
                 try d.run(true);
@@ -646,7 +639,9 @@ pub const Tape = struct {
             width: usize,
             k: usize,
             pub fn reverse(d: @This()) !void {
-                try d.e.launch(.softmax_rows_scaled_f32_vjp, d.x.n / d.width, 256, .{ (try d.y.grad()).ptr, d.y.v.ptr, d.k, bits(1) });
+                // The softmax center is dot(weights, seed) for each top-k row.
+                const seed = (try d.y.grad()).ptr;
+                try d.e.launch(.thd_softmax_f32_ordered_vjp, d.x.n / d.width, 256, .{ seed, d.y.v.ptr, d.y.v.ptr, seed, d.k, d.k, bits(1) });
                 try d.e.launch(.route_topk_rows_f32_vjp, d.x.n / d.width, 256, .{ d.ids.ptr, (try d.x.grad()).ptr, (try d.y.grad()).ptr, d.width, d.k, 1 });
             }
         };
@@ -655,7 +650,7 @@ pub const Tape = struct {
         const y = try t.row(plan.routes());
         const indices = try t.e.reserve(plan.routes() * 4, true);
         try t.e.launch(.route_topk_rows_f32_vjp, rows, 256, .{ indices.ptr, y.v.ptr, x.v.ptr, width, k, 0 });
-        try t.e.launch(.softmax_rows_scaled_f32_vjp, rows, 256, .{ y.v.ptr, 0, k, bits(1) });
+        try t.e.launch(.thd_softmax_f32_ordered_vjp, rows, 256, .{ y.v.ptr, 0, 0, 0, k, k, bits(1) });
         try t.save(y, Op{ .e = t.e, .x = x, .y = y, .ids = indices, .width = width, .k = k });
         return .{ .weights = y, .indices = indices, .plan = plan };
     }
@@ -664,8 +659,8 @@ pub const Tape = struct {
         const checked = try graph.RoutedFeedForward.Device.init(plan.rows, plan.top_k, bank.experts);
         if (plan.experts != bank.experts or x.n != plan.rows * bank.k or selected.weights.n != checked.routes() or selected.indices.len != checked.routes() * 4) return error.InvalidShape;
         if (bank.host) |weights| {
-            // Older devices cannot load the SM120-family PTX image. The
-            // existing grouped cuBLAS lowering needs only the selected IDs.
+            // The grouped schedule reads only IDs for the cuBLAS plan.
+            // It also serves devices without the packed PTX image.
             if (weights.len != plan.experts) return error.InvalidShape;
             const ids = try t.a.alloc(u32, plan.routes());
             try t.e.download(selected.indices, std.mem.sliceAsBytes(ids));
@@ -917,7 +912,7 @@ pub const ExpertBank = struct {
                 addresses[j * experts.len + i] = .{ m.w.ptr, m.scales.ptr, m.factor.ptr };
             }
         }
-        if (!deviceSupported(engine.ctx)) return .{ .host = experts, .table = .{}, .experts = experts.len, .k = k, .h = h };
+        if (engine.expert_schedule == .grouped) return .{ .host = experts, .table = .{}, .experts = experts.len, .k = k, .h = h };
         return .{ .table = try engine.store(std.mem.sliceAsBytes(addresses)), .experts = experts.len, .k = k, .h = h };
     }
 };
