@@ -20,7 +20,8 @@
 //! (generate, check-rows, extract, transcribe, ...). Every subcommand opens the
 //! architecture's session directly, never through the server's model manager
 //! or loaded runtime, so `-Ddev-architectures=<families>` builds only those
-//! families. None of this is reachable from the `antfly` CLI or the serving
+//! families; `gpt generate` is the exception and runs `antfly inference
+//! generate` in-process. None of this is reachable from the `antfly` CLI or the serving
 //! library: only antfly-inference-dev's main dispatches here.
 
 const std = @import("std");
@@ -191,4 +192,8 @@ pub fn printUsage(usage_name: []const u8) void {
         }
     }
     if (!built.all) std.debug.print("This build includes only the architectures above (-Ddev-architectures).\n", .{});
+}
+
+test {
+    _ = @import("gpt.zig");
 }
