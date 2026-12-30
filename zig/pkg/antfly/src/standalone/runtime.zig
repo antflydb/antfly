@@ -2522,6 +2522,20 @@ const LocalStandaloneMetadata = struct {
         return catalogTableRoutingWithBudget(ptr, table_name, .{ .deadline_ns = deadline_ns }, true);
     }
 
+    /// The provider calls back synchronously on the acquiring thread after
+    /// taking the native reader and before expanding any descriptor pages.
+    const CatalogGuard = struct {
+        mutex: *std.atomic.Mutex,
+        locked: *bool,
+
+        fn release(ctx: ?*anyopaque) callconv(.c) void {
+            const guard: *const @This() = @ptrCast(@alignCast(ctx.?));
+            std.debug.assert(guard.locked.*);
+            guard.locked.* = false;
+            guard.mutex.unlock();
+        }
+    };
+
     fn catalogTableRoutingWithBudget(ptr: *anyopaque, table_name: []const u8, budget: antfly.public_api.table_catalog.RoutingBudget, _: bool) !antfly.metadata_api.CatalogRoutingSnapshot {
         const self: *LocalStandaloneMetadata = @ptrCast(@alignCast(ptr));
         var locked_budget = budget;
@@ -2531,7 +2545,8 @@ const LocalStandaloneMetadata = struct {
             const generation = try acquireRoutingGeneration(ptr, budget, true);
             defer generation.release();
             try lockRoutingBudget(&self.mutex, budget);
-            defer self.mutex.unlock();
+            var locked = true;
+            defer if (locked) self.mutex.unlock();
             if (self.catalog_durability_failed) return error.MetadataMutationOutcomeUnknown;
             if (generation.indexed.snapshot.value.catalog_revision != self.epoch or self.routing_generation != generation) continue;
             const table = self.manager.findTableByName(table_name);
@@ -2544,12 +2559,6 @@ const LocalStandaloneMetadata = struct {
             if (table) |value| {
                 tables[0] = try antfly.metadata.table_manager.cloneTable(self.alloc, value.*);
                 copied_table = true;
-                if (std.mem.indexOf(u8, value.indexes_json, "\"projection_only\"") != null) {
-                    const store = self.lifecycle_store orelse return error.MissingMetadataStore;
-                    const indexes = try @import("../metadata/resolver_catalog_read.zig").executionIndexesAlloc(store, self.alloc, group_ids.main_metadata_group_id, value.name, self.epoch, true);
-                    self.alloc.free(tables[0].indexes_json);
-                    tables[0].indexes_json = indexes;
-                }
             }
             const refs = if (table) |value| if (generation.indexed.table_range_refs.get(value.table_id)) |entry| entry.ranges else &.{} else &.{};
             const ranges = try self.alloc.alloc(antfly.metadata.RangeRecord, refs.len);
@@ -2565,7 +2574,7 @@ const LocalStandaloneMetadata = struct {
                 copied_ranges += 1;
             }
             try locked_budget.checkpoint();
-            return .{
+            const snapshot: antfly.metadata_api.CatalogRoutingSnapshot = .{
                 .metadata_group_id = group_ids.main_metadata_group_id,
                 .catalog_revision = self.epoch,
                 .change_token = .{ .metadata_group_id = group_ids.main_metadata_group_id, .revision = self.epoch, .metadata_incarnation = self.metadata_incarnation },
@@ -2573,6 +2582,23 @@ const LocalStandaloneMetadata = struct {
                 .tables = tables,
                 .ranges = ranges,
             };
+            if (tables.len != 0 and std.mem.indexOf(u8, tables[0].indexes_json, "\"projection_only\"") != null) {
+                const store = self.lifecycle_store orelse return error.MissingMetadataStore;
+                // Pin the definition under the same barrier as the copied
+                // ranges. Expanding the resolver manifest needs only that cut.
+                var guard: CatalogGuard = .{ .mutex = &self.mutex, .locked = &locked };
+                const bytes = try store.resolverCatalogReadWithBudget(self.alloc, group_ids.main_metadata_group_id, .{
+                    .table_name = tables[0].name,
+                    .expected_revision = snapshot.catalog_revision,
+                    .standalone = true,
+                }, budget, .{ .ctx = &guard, .notify = CatalogGuard.release });
+                defer self.alloc.free(bytes);
+                const indexes = try @import("../metadata/resolver_catalog_read.zig").executionIndexesFromPageAlloc(self.alloc, bytes);
+                self.alloc.free(tables[0].indexes_json);
+                tables[0].indexes_json = indexes;
+                try budget.checkpoint();
+            }
+            return snapshot;
         }
     }
 
@@ -3602,7 +3628,12 @@ const LocalStandaloneMetadata = struct {
         if (shared_catalog_mutation) if (self.hot_standby_catalog_server) |server| {
             try server.hot_standby_public_gate_state.checkWrite(server.hot_standby_public_gate_state.currentGeneration());
         };
-        try lockAtomicForRequest(&self.mutex, receiving_context);
+        const CatalogTiming = antfly.public_api.operation.CatalogTiming;
+        {
+            const barrier = CatalogTiming.begin(context.catalog_timing, "barrier_ns");
+            defer barrier.stop();
+            try lockAtomicForRequest(&self.mutex, receiving_context);
+        }
         var locked = true;
         defer if (locked) self.mutex.unlock();
         if (self.catalog_durability_failed) return error.MetadataMutationOutcomeUnknown;
@@ -4194,7 +4225,12 @@ const LocalStandaloneMetadata = struct {
                 _ = try self.ensureNativeOwnerBindingLocked();
                 var read = input;
                 read.standalone = true;
-                return self.lifecycle_store.?.resolverCatalogRead(alloc, group_ids.main_metadata_group_id, read);
+                var guard: CatalogGuard = .{ .mutex = &self.mutex, .locked = &locked };
+                return self.lifecycle_store.?.resolverCatalogReadWithBudget(alloc, group_ids.main_metadata_group_id, read, .{
+                    .cancellation = receiving_context.cancellation,
+                    .deadline_ns = receiving_context.deadline_ns,
+                    .io = receiving_context.deadline_io,
+                }, .{ .ctx = &guard, .notify = CatalogGuard.release });
             },
             .fk_initial_retirement_page,
             .fk_initial_retirement_signed_page,
@@ -4676,24 +4712,34 @@ const LocalStandaloneMetadata = struct {
             .resolve_many => |request| {
                 if (request.sql_principal != null) {
                     if (!context.setting_admin) return error.Forbidden;
-                    const store = self.lifecycle_store orelse return error.UnsupportedSqlExecution;
-                    const resolved = try store.resolveSystemCatalogIdentitiesWithContext(alloc, group_ids.main_metadata_group_id, request, context);
-                    defer resolved.deinit(alloc);
-                    return std.json.Stringify.valueAlloc(alloc, resolved, .{});
-                }
-                if (request.name_allocation and !self.standaloneRelationPublicationSupported())
+                    if (self.lifecycle_store == null) return error.UnsupportedSqlExecution;
+                } else if (request.name_allocation and !self.standaloneRelationPublicationSupported()) {
                     return self.resolveAllocationNamesLocked(alloc, context, request);
-                if (request.include_storage_policy_status or request.sql_sources.len != 0 or request.relations.len != 0 or request.expected_relation_epoch != null or request.include_source_epoch or request.cursor_bindings.len != 0) {
+                }
+                const requires_catalog = request.sql_principal != null or request.include_storage_policy_status or request.sql_sources.len != 0 or
+                    request.relations.len != 0 or request.expected_relation_epoch != null or request.include_source_epoch or request.cursor_bindings.len != 0;
+                if (requires_catalog or ((request.include_query_definitions or request.include_storage_bindings) and self.lifecycle_store != null)) {
                     const store = self.lifecycle_store orelse return error.CatalogPublicationProofPending;
-                    const resolved = try store.resolveSystemCatalogIdentitiesWithContext(alloc, group_ids.main_metadata_group_id, request, context);
+                    const resolved = blk: {
+                        const projection = CatalogTiming.begin(context.catalog_timing, "projection_ns");
+                        defer projection.stop();
+                        // The durability fence and native read must overlap.
+                        // The captured transaction owns all later lookups.
+                        var guard: CatalogGuard = .{ .mutex = &self.mutex, .locked = &locked };
+                        var admitted = context;
+                        admitted.cancellation = receiving_context.cancellation;
+                        admitted.cancellation.check_fn = null;
+                        break :blk try store.resolveSystemCatalogIdentitiesWithCapture(alloc, group_ids.main_metadata_group_id, request, admitted, .{
+                            .ctx = &guard,
+                            .notify = CatalogGuard.release,
+                        });
+                    };
                     defer resolved.deinit(alloc);
+                    try receiving_context.ensureActive();
+                    const encoding = CatalogTiming.begin(context.catalog_timing, "encode_ns");
+                    defer encoding.stop();
                     return std.json.Stringify.valueAlloc(alloc, resolved, .{});
                 }
-                if (request.include_query_definitions or request.include_storage_bindings) if (self.lifecycle_store) |store| {
-                    var resolved = try store.resolveSystemCatalogIdentities(alloc, group_ids.main_metadata_group_id, request);
-                    defer resolved.deinit(alloc);
-                    return std.json.Stringify.valueAlloc(alloc, resolved, .{});
-                };
                 if (request.include_storage_bindings) return error.UnsupportedSqlExecution;
                 if (request.targets.len > 256 or request.storage_names.len > 256 - request.targets.len) return error.CatalogCommandTooLarge;
                 const revision = self.systemCatalogState().revision;
@@ -20422,6 +20468,74 @@ test "system catalog standalone imports main checkpoints and current logical see
             }
         }
     }
+}
+
+test "system catalog standalone pinned query identity survives rename before expansion" {
+    const t = std.testing;
+    const a = t.allocator;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/query-cut.json", .{tmp.sub_path});
+    defer a.free(path);
+    var backend = try antfly.db.background_runtime.BackendRuntimeHandle.init(a, .{});
+    defer backend.deinit();
+    var metadata = try LocalStandaloneMetadata.init(a, 1, 1, "http://localhost", ".", path, backend.ptr(), null, .local);
+    defer metadata.deinit();
+    const source = metadata.statusSource();
+    a.free(try source.systemCatalog(a, .{}, .{ .mutate = .{
+        .mutation = .{ .action = .create, .kind = .table, .name = "original" },
+        .physical_name = "table:original",
+        .create_table_json = "{}",
+    } }));
+    const request = system_catalog.ResolveMany{ .targets = &.{.{ .table = "original" }}, .include_query_definitions = true };
+    // Interrupt the second target. A partially expanded first identity and
+    // the native transaction must both be released before the next request.
+    const Probe = struct {
+        metadata: *LocalStandaloneMetadata,
+        clock: antfly.public_api.operation.CatalogTiming = .{},
+        polls: u32 = 0,
+        contended: bool = false,
+        fn cancel(ptr: *const anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(ptr)));
+            if (self.clock.wait_samples == 0) return false;
+            if (!self.metadata.mutex.tryLock()) {
+                self.contended = true;
+                return true;
+            }
+            self.metadata.mutex.unlock();
+            self.polls += 1;
+            return self.polls >= 3;
+        }
+    };
+    var probe: Probe = .{ .metadata = &metadata };
+    var multi = request;
+    multi.targets = &.{ .{ .table = "original" }, .{ .table = "missing" } };
+    try t.expectError(error.Canceled, source.systemCatalog(a, .{
+        .catalog_timing = &probe.clock,
+        .cancellation = .{ .ptr = &probe, .is_cancelled_fn = Probe.cancel },
+    }, .{ .resolve_many = multi }));
+    try t.expect(!probe.contended);
+    try t.expectEqual(@as(u32, 3), probe.polls);
+    try t.expectEqual(@as(u64, 0), probe.clock.encode_ns);
+    var read = blk: {
+        try lockAtomicForRequest(&metadata.mutex, antfly.public_api.operation.RequestContext{});
+        defer metadata.mutex.unlock();
+        break :blk try metadata.lifecycle_store.?.captureCatalogIdentities(group_ids.main_metadata_group_id, request, .{});
+    };
+    defer read.deinit();
+    a.free(try source.systemCatalog(a, .{}, .{ .mutate = .{ .mutation = .{ .action = .rename, .kind = .table, .name = "original", .new_name = "current" } } }));
+    var timing: antfly.public_api.operation.CatalogTiming = .{};
+    const bytes = try source.systemCatalog(a, .{ .catalog_timing = &timing }, .{ .resolve_many = request });
+    defer a.free(bytes);
+    var fresh = try std.json.parseFromSlice(system_catalog.ResolvedMany, a, bytes, .{});
+    defer fresh.deinit();
+    try t.expect(fresh.value.tables[0] == null);
+    try t.expectEqual(@as(u32, 1), timing.wait_samples);
+    const original = try read.resolve(a);
+    defer original.deinit(a);
+    try t.expect(original.revision < fresh.value.revision);
+    try t.expectEqualStrings("table:original", original.tables[0].?.name);
+    try t.expect(original.tables[0].?.query_definition != null);
 }
 
 test "system catalog standalone ordered pages own captured data across rename drop and restart" {

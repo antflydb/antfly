@@ -71,3 +71,4 @@ pub const required_sql_indexes = @import("db/required_sql_indexes.zig");
 pub const text_rows = @import("db/text_rows.zig");
 
 pub const graph_types = @import("../graph/graph.zig");
+pub const GraphReadOwner = @import("db/catalog/index_manager.zig").IndexManager.GraphReadOwner;

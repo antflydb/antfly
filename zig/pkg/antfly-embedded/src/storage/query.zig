@@ -78,8 +78,7 @@ const tensorFragmentSlicesEqual = contract.tensorFragmentSlicesEqual;
 const validateAlgebraicPartialsAccessPaths = contract.validateAlgebraicPartialsAccessPaths;
 const validateAlgebraicProgramPartialsProof = contract.validateAlgebraicProgramPartialsProof;
 
-pub fn validateGraphHydrateResolvedDocFilterForDb(req: local_graph.GraphHydrateRequest, db: *db_mod.DB) !void {
-    if (comptime storage_engine.enabled) return storage_engine.call("queryValidateGraphHydrateResolvedDocFilterForDb", .{ req, db });
+fn validateGraphHydrateResolvedDocFilterForDb(req: local_graph.GraphHydrateRequest, db: *db_mod.DB) !void {
     if (!graphHydrateRequestHasResolvedDocFilter(req)) return;
     const ctx = req.resolved_doc_filter_wire_context orelse return error.UnsupportedQueryRequest;
     if (!ctx.namespace.eql(db.core.identity_namespace)) return error.DocIdentityNamespaceMismatch;
@@ -97,6 +96,14 @@ pub fn executeStorageKernelGraphExpand(
     if (req.topology_epoch != 0) return error.InvalidArgument;
     var raw_graph = try db.beginRawGraphReadLease();
     defer raw_graph.release();
+    const control = db_mod.types.SearchRequest{
+        .execution_deadline_ns = req.execution_deadline_ns orelse local_graph.executionDeadlineFromTimeoutMs(req.timeout_ms),
+        .cancellation = req.cancellation,
+    };
+    try checkQueryDeadline(control);
+    // All frontier items share one physical scan budget and one deadline.
+    // The coordinator consumes this group's actual cost before the next group.
+    var remaining_scans: usize = req.max_scanned_rows;
     const expansions = try alloc.alloc(local_graph.GraphExpansion, req.frontier.len);
     var initialized: usize = 0;
     errdefer {
@@ -104,12 +111,20 @@ pub fn executeStorageKernelGraphExpand(
         alloc.free(expansions);
     }
     for (req.frontier, 0..) |item, i| {
+        if (remaining_scans == 0) return error.GraphExploredEdgesBudgetExceeded;
+        var item_scanned: usize = 0;
+        var scoped = req;
+        scoped.execution_deadline_ns = control.execution_deadline_ns;
+        scoped.max_scanned_rows = @intCast(remaining_scans);
+        scoped.physical_scan_observation = &item_scanned;
         const frontier_key = try alloc.dupe(u8, item.key);
         errdefer alloc.free(frontier_key);
-        const search_req = try local_graph.frontierItemToSearchRequest(alloc, req, item);
+        const search_req = try local_graph.frontierItemToSearchRequest(alloc, scoped, item);
         defer local_graph.freeExpandSearchRequest(alloc, search_req);
         var result = try db.search(alloc, search_req);
         defer result.deinit();
+        if (item_scanned > remaining_scans) return error.InvalidGraphExpandResponse;
+        remaining_scans -= item_scanned;
         var graph_result = if (result.graph_results.len > 0) take: {
             if (req.exclude_nodes.len == 0 and req.exclude_edges.len == 0) {
                 // Search and expansion share the allocator, and this result is
@@ -133,8 +148,9 @@ pub fn executeStorageKernelGraphExpand(
         };
         initialized += 1;
     }
+    try checkQueryDeadline(control);
     try raw_graph.check();
-    return .{ .expansions = expansions };
+    return .{ .expansions = expansions, .scanned_rows = @intCast(req.max_scanned_rows - remaining_scans) };
 }
 
 pub fn executeStorageKernelGraphHydrate(
@@ -147,7 +163,10 @@ pub fn executeStorageKernelGraphHydrate(
     var raw_graph = try db.beginRawGraphReadLease();
     defer raw_graph.release();
     try validateGraphHydrateResolvedDocFilterForDb(req, db);
-    try validateGraphHydrateIncomingIndexIdentity(req, db);
+    try req.validateRecordedAudience();
+    // The reverse probe verifies the producer under the same acquisition
+    // lease as its reader. Never look up the mutable catalog before that.
+    if (req.incoming_index_name.len > 0 and !req.incoming_index_identity.valid()) return error.IndexGenerationMismatch;
     const search_req = graphHydrateSearchRequest(req);
     try checkQueryDeadline(search_req);
     const hits = if (req.include_hits)
@@ -173,13 +192,6 @@ pub fn executeStorageKernelGraphHydrate(
     if (req.metric_reads.len > 0) {
         try local_graph.validateGraphMetricReadsForDistributedTransport(req.metric_reads);
         if (!req.metric_index_identity.valid()) return error.IndexGenerationMismatch;
-        const identity = db.core.index_manager.coverageIdentityForIndex(req.metric_index_name) orelse
-            return error.IndexGenerationMismatch;
-        if (identity.generation != req.metric_index_identity.incarnation or
-            identity.config_fingerprint == null or
-            identity.config_fingerprint.? != req.metric_index_identity.config_hash)
-            return error.IndexGenerationMismatch;
-        const entry = db.core.graphIndex(req.metric_index_name) orelse return error.IndexNotFound;
         const names = try alloc.alloc([]const u8, req.metric_reads.len);
         defer alloc.free(names);
         const policies = try alloc.alloc(graph_mod.GraphIndex.GraphMetricColumnReadPolicy, req.metric_reads.len);
@@ -188,8 +200,9 @@ pub fn executeStorageKernelGraphHydrate(
             name.* = read.name;
             policy.* = .{ .require_fresh = read.freshness == .fresh };
         }
-        var session = try entry.index.openGraphMetricReadSessionAlloc(alloc, names, policies);
-        defer session.deinit();
+        var columns_read = try db.retainGraphMetricColumnsForInternalRead(alloc, req, names, policies);
+        defer columns_read.deinit();
+        const session = &columns_read.session;
         const score_count = std.math.mul(usize, req.keys.len, req.metric_reads.len) catch return error.GraphWorkBudgetExceeded;
         metric_scores = if (score_count > 0)
             try alloc.alloc(?f64, score_count)
@@ -232,49 +245,12 @@ pub fn executeStorageKernelGraphEdges(
 ) !local_graph.GraphEdgesResponse {
     if (comptime storage_engine.enabled) return storage_engine.call("queryExecuteStorageKernelGraphEdges", .{ alloc, db, req });
     if (req.topology_epoch != 0) return error.InvalidArgument;
-    var raw_graph = try db.beginRawGraphReadLease();
-    defer raw_graph.release();
-    const control_req = db_mod.types.SearchRequest{
-        .identity_read_generation = req.identity_read_generation,
-        .execution_deadline_ns = req.execution_deadline_ns orelse local_graph.executionDeadlineFromTimeoutMs(req.timeout_ms),
-        .cancellation = req.cancellation,
-    };
-    try checkQueryDeadline(control_req);
-    try local_graph.validateGraphEdgesTensorAccessPath(alloc, req);
-    var result = try db.graphEdgesForInternalRead(alloc, req);
-    errdefer result.deinit(alloc);
-    try checkQueryDeadline(control_req);
-    try raw_graph.check();
-    return result;
-}
-
-pub fn validateGraphHydrateIncomingIndexIdentity(
-    req: local_graph.GraphHydrateRequest,
-    db: *db_mod.DB,
-) !void {
-    if (comptime storage_engine.enabled) return storage_engine.call("queryValidateGraphHydrateIncomingIndexIdentity", .{ req, db });
-    try req.validateRecordedAudience();
-    if (req.incoming_index_name.len > 0) {
-        if (!req.incoming_index_identity.valid()) return error.IndexGenerationMismatch;
-        const actual = db.core.index_manager.coverageIdentityForIndex(req.incoming_index_name) orelse
-            return error.IndexGenerationMismatch;
-        if (actual.generation != req.incoming_index_identity.incarnation or
-            actual.config_fingerprint == null or
-            actual.config_fingerprint.? != req.incoming_index_identity.config_hash)
-        {
-            std.log.warn(
-                "graph incoming index identity mismatch index={s} expected_incarnation={d} actual_generation={d} expected_config_hash={d} actual_config_hash={?d}",
-                .{
-                    req.incoming_index_name,
-                    req.incoming_index_identity.incarnation,
-                    actual.generation,
-                    req.incoming_index_identity.config_hash,
-                    actual.config_fingerprint,
-                },
-            );
-            return error.IndexGenerationMismatch;
-        }
-    }
+    // The physical edge read owns the policy lease through final delivery.
+    var controlled = req;
+    controlled.execution_deadline_ns = req.execution_deadline_ns orelse local_graph.executionDeadlineFromTimeoutMs(req.timeout_ms);
+    try checkQueryDeadline(.{ .execution_deadline_ns = controlled.execution_deadline_ns, .cancellation = req.cancellation });
+    try local_graph.validateGraphEdgesTensorAccessPath(alloc, controlled);
+    return db.graphEdgesForInternalRead(alloc, controlled);
 }
 
 pub fn currentIdentityReadGenerationForDb(requested: ?u64, db: *db_mod.DB) !u64 {

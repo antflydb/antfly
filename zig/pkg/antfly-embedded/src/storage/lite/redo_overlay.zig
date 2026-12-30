@@ -338,6 +338,9 @@ pub const SharedRedoOverlay = struct {
     /// (they were dropped or folded into a checkpoint it cannot see), so
     /// `pinUnlessReclaimed` refuses it rather than let it read a gap.
     reclaimed_through: u64 = 0,
+    /// A checkpoint left fully folded heads in the maps for a live
+    /// reader. The last unpin can now drop them even at the same floor.
+    retained_folded_heads: bool = false,
     // Keys borrow the maps. Reclaim and rollback remove records before
     // freeing a key. Old prefixes are compacted in batches.
     // Local appends can be ahead of incoming replay. Keep independent
@@ -965,10 +968,46 @@ pub const SharedRedoOverlay = struct {
         _ = self.replay_epoch.fetchAdd(1, .acq_rel);
     }
 
-    /// The number of superseded-but-not-yet-reclaimed versions across
-    /// every key and root -- see this struct's own field doc comment.
-    /// Nonzero means a fold (`checkpointRedoLog`) would find at least one
-    /// chain to retire that the allocator ledger does not know about yet.
+    pub const FoldWork = struct {
+        /// Upper bound on distinct keys still to fold, excluding versions
+        /// kept solely to serve an earlier statement.
+        pending_keys: usize,
+        staged_pages: bool,
+        retirement: bool,
+
+        pub fn pending(self: FoldWork) bool {
+            return self.pending_keys != 0 or self.staged_pages;
+        }
+    };
+
+    /// Use the requesting writer's physical fold boundary. A shared inode
+    /// may serve readers with older checkpoints and a newly elected writer
+    /// must still account for every peer append. A rollback can leave the
+    /// high water mark ahead, so it can only force extra work.
+    pub fn foldWork(self: *SharedRedoOverlay, io: std.Io, folded_through: u64) FoldWork {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var keys: usize = 0;
+        if (self.newest_version > folded_through) {
+            for (&self.maps) |*map| keys += map.count();
+            // The two sorted change streams cover local writes and replay
+            // above the reclaim floor. An older writer must use the full
+            // count until it refreshes. Never infer durability from a hint.
+            if (folded_through >= self.reclaimed_through) {
+                var changes: usize = 0;
+                for (&self.changes) |*history| changes += history.after(folded_through).len;
+                if (changes != 0) keys = @min(keys, changes);
+            }
+        }
+        return .{
+            .pending_keys = keys,
+            .staged_pages = self.pages.count() != 0,
+            .retirement = keys != 0 and self.pending_retirement_versions != 0,
+        };
+    }
+
+    /// Includes superseded history held only by pins. Scheduling uses
+    /// foldWork instead, because another checkpoint cannot retire it.
     pub fn pendingRetirementVersions(self: *SharedRedoOverlay, io: std.Io) u64 {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -1406,54 +1445,22 @@ pub const SharedRedoOverlay = struct {
 
     /// Removes exactly one live pin at `sequence` (the one `pin` added),
     /// not every pin that happens to share that value.
+    /// Every owner (native view, file or document transaction) releases
+    /// through this path. Reclaim only when the oldest reader moves past
+    /// folded history or the last pin protecting a folded head disappears.
     pub fn unpin(self: *SharedRedoOverlay, io: std.Io, sequence: u64) void {
         self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
         for (self.pins.items, 0..) |value, i| {
-            if (value == sequence) {
-                _ = self.pins.swapRemove(i);
-                return;
-            }
+            if (value != sequence) continue;
+            _ = self.pins.swapRemove(i);
+            const advanced = sequence < self.durable_checkpoint_sequence and
+                (self.minPinLocked() orelse std.math.maxInt(u64)) > sequence;
+            const last = self.pins.items.len == 0 and self.retained_folded_heads;
+            self.mutex.unlock(io);
+            if (advanced or last) self.reclaim(owned_allocator, io, 0);
+            return;
         }
-    }
-
-    /// `unpin`, but only runs `reclaim`'s full per-root, per-key walk when
-    /// releasing this exact pin can actually raise `reclaim`'s floor
-    /// (`@min(durable_checkpoint_sequence, minPinLocked() orelse
-    /// durable_checkpoint_sequence)`). perf/lwa-write-overhead: a mutation's
-    /// own prep phase opens and aborts several short-lived probe/read `Txn`s
-    /// (one per helper) before it ever commits, each pinning and unpinning
-    /// the *current*, just-committed sequence -- which, by construction, is
-    /// always >= `durable_checkpoint_sequence` (a checkpoint can only cover
-    /// already-durable history). Releasing a pin at or above the floor
-    /// never frees anything `reclaim` could find, so unconditionally
-    /// re-walking every key in every root on every one of those aborts (the
-    /// prior behavior) was pure overhead on the single-writer hot path --
-    /// confirmed in profiles as `Txn.releaseGenerationReadLock ->
-    /// SharedRedoOverlay.reclaim`. The one case that still needs the walk is
-    /// a genuinely *stale* pin: one whose sequence predates a checkpoint
-    /// that landed while it was still held, and which was the sole pin
-    /// holding the floor below that checkpoint. Both reads of the pin set
-    /// (before removing this entry, and after) happen under one lock
-    /// acquisition here, so nothing else can slip a pin or a checkpoint
-    /// publish in between and invalidate the decision.
-    pub fn unpinAndReclaimIfNeeded(self: *SharedRedoOverlay, allocator: Allocator, io: std.Io, sequence: u64) void {
-        self.mutex.lockUncancelable(io);
-        const min_before = self.minPinLocked();
-        var removed = false;
-        for (self.pins.items, 0..) |value, i| {
-            if (value == sequence) {
-                _ = self.pins.swapRemove(i);
-                removed = true;
-                break;
-            }
-        }
-        const needs_reclaim = removed and if (min_before) |before|
-            before < self.durable_checkpoint_sequence and (self.minPinLocked() orelse std.math.maxInt(u64)) > before
-        else
-            false;
         self.mutex.unlock(io);
-        if (needs_reclaim) self.reclaim(allocator, io, 0);
     }
 
     /// `minPinLocked`, taking the mutex: the oldest mark any in-process
@@ -1496,6 +1503,7 @@ pub const SharedRedoOverlay = struct {
         const min_pin = self.minPinLocked();
         const floor = @min(self.durable_checkpoint_sequence, min_pin orelse self.durable_checkpoint_sequence);
         self.reclaimed_through = @max(self.reclaimed_through, floor);
+        self.retained_folded_heads = false;
         for (&self.changes) |*history| history.reclaim(self.reclaimed_through);
         for (&self.maps, 0..) |*map, root_index| {
             const root: u8 = @intCast(root_index);
@@ -1560,7 +1568,14 @@ pub const SharedRedoOverlay = struct {
                     // through the full redo retirement signal starting
                     // the background maintenance loop while a sibling
                     // write was still in flight).
-                    if (min_pin == null and keep_node == original_head) drop_keys.append(allocator, kv.key_ptr.*) catch continue;
+                    if (keep_node == original_head) {
+                        if (min_pin == null) {
+                            drop_keys.append(allocator, kv.key_ptr.*) catch {
+                                self.retained_folded_heads = true;
+                                continue;
+                            };
+                        } else self.retained_folded_heads = true;
+                    }
                 } else {
                     // Every version in this chain postdates the floor --
                     // nothing to drop (every version is still potentially
@@ -1842,6 +1857,24 @@ test "redo overlay reclaim keeps versions a live pin still needs and drops the r
     overlay.reclaim(a, std.testing.io, 3);
     try std.testing.expectEqual(@as(?VersionedOverlayEntry, null), try overlay.resolveAlloc(a, std.testing.io, 2, "k", 3));
     try std.testing.expectEqual(@as(usize, 0), overlay.count(std.testing.io, 2));
+}
+
+test "redo overlay releases folded heads at the final equal mark and keeps later writes" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var overlay: SharedRedoOverlay = .{};
+    defer overlay.deinit(a);
+    try overlay.appendVersion(a, io, 2, "old", 1, try owned_allocator.dupe(u8, "pinned"), false, 0, 0);
+    try overlay.pin(a, io, 1);
+    try overlay.pin(a, io, 1);
+    overlay.reclaim(a, io, 1);
+    try overlay.appendVersion(a, io, 2, "new", 2, try owned_allocator.dupe(u8, "pending"), false, 0, 0);
+    overlay.unpin(io, 1);
+    try std.testing.expectEqual(@as(usize, 2), overlay.count(io, 2));
+    overlay.unpin(io, 1);
+    try std.testing.expectEqual(@as(usize, 1), overlay.count(io, 2));
+    try std.testing.expect((try overlay.resolveAlloc(a, io, 2, "old", 1)) == null);
+    try std.testing.expect(overlay.foldWork(io, 1).pending());
 }
 
 test "redo overlay reclaim leaves no tombstones behind in its key maps" {

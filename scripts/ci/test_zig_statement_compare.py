@@ -33,9 +33,19 @@ compare = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(compare)
 
 
-def release_report(arm, rounds=100, *, paced=False):
-    def samples(n):
-        return dict(client=[20] * n, admission=[10] * n)
+def release_report(arm, rounds=100, *, paced=False, read_clocks=False):
+    def samples(route, n):
+        clocks = dict(client=[20] * n, admission=[10] * n)
+        if paced:
+            clocks["dispatch_delay"] = [0] * n
+        if read_clocks:
+            clocks["start"] = [i % 100 * 100_000_000 for i in range(n)]
+            clocks["delivery"] = list(clocks["client"])
+            clocks["reader"] = [
+                3 if route == "forced/scan" else i // 100 for i in range(n)
+            ]
+            clocks["advanced"] = [i % 100 != 0 for i in range(n)]
+        return clocks
 
     counts = {"normal/materialized_temporal": 300, "forced/scan": 100}
     clocks = {
@@ -86,7 +96,7 @@ def release_report(arm, rounds=100, *, paced=False):
         },
         writer_window=dict(materialized=300),
         replacement_overlap=dict(advanced=counts, delivered=counts),
-        read_samples_ns={key: samples(n) for key, n in counts.items()},
+        read_samples_ns={key: samples(key, n) for key, n in counts.items()},
         latency_by_route={key: dict(count=n) for key, n in counts.items()},
         native_phases=dict(complete=400, samples=400, milliseconds=clocks),
         admission=dict(counts={}),
@@ -94,10 +104,33 @@ def release_report(arm, rounds=100, *, paced=False):
         outcomes={"ok": 400},
         convergence_only=False,
         host_samples=11,
+        host_probe_failures={},
         host_longest_gap_seconds=1,
         competing_zig_by_batch={},
         competing_antfly_by_batch={},
     )
+    if read_clocks:
+        # All clients finish inside the writer window. Each reader's first
+        # reply arrives before the first confirmation, even at 1,200 rounds.
+        overlap = {"normal/materialized_temporal": 297, "forced/scan": 99}
+        metrics.update(
+            writer_start_ns=0,
+            writer_seconds=10.0,
+            confirmed_batches_s=rounds / 10,
+            replacement_overlap=dict(delivered=overlap, advanced=overlap.copy()),
+        )
+        metrics["writer_window"].update(
+            before=0, completed=400, correct=400, drained=0, correct_reads_s=40.0
+        )
+        for stream in metrics["reader_streams"]:
+            stream.update(
+                completed=100,
+                correct=100,
+                drained=0,
+                started_after_window=0,
+                overruns=0,
+                slot_overruns=0,
+            )
     if paced:
         metrics["pacing_by_intent"] = {
             kind: dict(
@@ -122,6 +155,14 @@ def release_report(arm, rounds=100, *, paced=False):
                 )
 
             share, extra = divmod(count, len(starts))
+            window_counts = [share + int(i < extra) for i in range(len(starts))]
+            if read_clocks:
+                # This writer confirms evenly over ten seconds. Count each
+                # reader's dispatches independently of the replay algorithm.
+                window_counts = [0] * len(starts)
+                for ns in metrics["read_samples_ns"][route]["start"]:
+                    completed = ns * rounds // 10_000_000_000
+                    window_counts[completed // 200] += 1
             parts[route] = dict(
                 **progress_samples(count),
                 windows=[
@@ -130,7 +171,7 @@ def release_report(arm, rounds=100, *, paced=False):
                         through_batch=min(start + 200, rounds),
                         reads_advanced=4,
                         stalled_with_new_target=0,
-                        **progress_samples(share + int(i < extra)),
+                        **progress_samples(window_counts[i]),
                     )
                     for i, start in enumerate(starts)
                 ],
@@ -342,6 +383,462 @@ class ComparisonTests(unittest.TestCase):
             ):
                 self.assertIn(flag, command)
 
+    def test_engineering_misses_are_visible_below_strict_release_limits(self):
+        metrics = release_report("fresh", paced=True)
+        normal = metrics["read_samples_ns"]["normal/materialized_temporal"]
+        exact = metrics["read_samples_ns"]["forced/scan"]
+        for clocks, wall in ((normal, 100_000_000), (exact, 200_000_000)):
+            n = len(clocks["client"])
+            clocks.update(client=[wall - 1] * n, admission=[74_999_999] * n)
+        for receipt in metrics["receipts"]:
+            receipt["confirmed_ns"] = 349_999_999
+        metrics["p99_observations"] = compare.p99_observations(metrics)
+        self.assertEqual(
+            compare.unmet_targets(metrics),
+            ["acquisition", "materialized", "confirmed_commit"],
+        )
+        before = json.dumps(metrics)
+        result = compare.release_assessment(metrics)
+        self.assertEqual(result["unmet_targets"], [])
+        self.assertTrue(all(result["workload_checks"].values()))
+        self.assertEqual(before, json.dumps(metrics))
+
+        normal.update(client=[100_000_000] * 300, admission=[75_000_000] * 300)
+        exact.update(client=[200_000_000] * 100)
+        for receipt in metrics["receipts"]:
+            receipt["confirmed_ns"] += 1
+        result = compare.release_assessment(metrics)
+        self.assertEqual(result["unmet_targets"], list(compare.RELEASE_MS))
+        self.assertFalse(result["workload_checks"]["offered_deadlines"])
+        self.assertFalse(result["workload_checks"]["paced_mix_acquisition"])
+        self.assertFalse(result["workload_checks"]["normal_including_fallbacks"])
+
+    def test_release_deadlines_replay_original_start_and_completion_pairs(self):
+        metrics = release_report("fresh", paced=True)
+        normal = metrics["read_samples_ns"]["normal/materialized_temporal"]
+        normal["client"][:4] = [61_000_000] * 4
+        normal["dispatch_delay"][4:8] = [39_000_000] * 4
+        # Each request meets 100 ms, although four miss the 50 ms objective.
+        metrics["pacing_by_intent"]["normal"].update(
+            on_time=296, offered_target_met=False
+        )
+        self.assertTrue(compare.release_window_ok(metrics, 100_000_000))
+        self.assertTrue(
+            compare.release_assessment(metrics)["workload_checks"]["offered_deadlines"]
+        )
+        normal["dispatch_delay"][:4] = [39_000_000] * 4
+        result = compare.release_assessment(metrics)
+        self.assertFalse(result["workload_checks"]["offered_deadlines"])
+        self.assertEqual(result["pacing_by_intent"]["normal"]["on_time"], 296)
+        self.assertEqual(result["unmet_targets"], [])
+        normal["dispatch_delay"].pop()
+        self.assertFalse(
+            compare.release_assessment(metrics)["workload_checks"]["offered_deadlines"]
+        )
+
+    def test_release_series_never_pools_repeats_or_skips_a_contaminated_candidate(self):
+        missing = dict(
+            client="release_window",
+            admission="release_window",
+            reader="release_window",
+            advanced="replacement_overlap",
+        )
+
+        def report(profile):
+            result = release_report(profile, paced=True, read_clocks=True)
+            normal = result["read_samples_ns"]["normal/materialized_temporal"]
+            normal.update(
+                client=[80_000_000] * 300,
+                delivery=[70_000_000] * 300,
+                admission=[60_000_000] * 300,
+            )
+            result["admission_by_intent"]["fixed_3_to_1_p99_ms"] = 60
+            result["pacing_by_intent"]["normal"].update(
+                on_time=0, offered_target_met=False
+            )
+            if len(self.launches) == 3:
+                if failure == "overlap":
+                    result["competing_zig_by_batch"] = {"522": 1}
+                if failure == "tail":
+                    # Miss the strict limit without overlapping the next slot.
+                    normal["client"][:4] = [100_000_000] * 4
+                if failure == "timeout":
+                    result["admission"]["counts"]["read_index_timeout"] = 1
+                if failure == "start":
+                    for route in result["read_samples_ns"].values():
+                        del route["start"]
+            if len(self.launches) == 4 and failure == "delivery":
+                for route in result["read_samples_ns"].values():
+                    del route["delivery"]
+            result["p99_observations"] = compare.p99_observations(result)
+            if len(self.launches) == 3 and failure in missing:
+                del normal[failure]
+            return result
+
+        self.report = report
+        with patch.dict(compare.SIZES, release=(120000, 16, 100)):
+            for failure in (
+                "clean",
+                "overlap",
+                "tail",
+                "timeout",
+                "start",
+                "delivery",
+                *missing,
+            ):
+                self.launches.clear()
+                result = self.invoke(
+                    failure,
+                    "--native-main",
+                    "--size",
+                    "release",
+                    "--release-series",
+                    "--reader-period-ms",
+                    "100",
+                    disabled=None,
+                    expected=int(failure != "clean"),
+                )
+                self.assertEqual(
+                    result["order"], ["main", "fresh", "fresh", "main", "fresh", "main"]
+                )
+                self.assertEqual(result["three_clean_candidates"], failure == "clean")
+                self.assertEqual(len(result["runs"]), 6)
+                rejected = result["runs"][2]
+                if failure in missing:
+                    self.assertEqual(
+                        rejected["workload_mismatches"],
+                        [missing[failure]],
+                    )
+                    self.assertFalse(rejected["issued_p99"])
+                    self.assertNotIn("release", rejected)
+                if failure == "tail":
+                    self.assertEqual(
+                        rejected["release"]["unmet_targets"], ["materialized"]
+                    )
+                self.assertEqual(result["performance_review"], "pending")
+                self.assertEqual(
+                    result["runs"][1]["unmet_targets"], ["acquisition", "materialized"]
+                )
+                self.assertFalse(result["runs"][1]["release"]["unmet_targets"])
+                self.assertEqual(
+                    result["runs"][1]["release"]["pacing_by_intent"]["normal"][
+                        "on_time"
+                    ],
+                    300,
+                )
+
+    def test_release_series_reuses_main_and_replays_all_six_dispatch_windows(self):
+        args = ("--native-main", "--size", "release")
+        self.invoke("stage", *args, "--build-main-only", disabled=None, expected=0)
+        self.report = lambda arm: release_report(
+            arm, rounds=1200, paced=True, read_clocks=True
+        )
+        series = self.invoke(
+            "series",
+            *args,
+            "--reuse-main",
+            str(self.root / "stage"),
+            "--release-series",
+            "--reader-period-ms",
+            "100",
+            disabled=None,
+            expected=0,
+        )
+        self.assertEqual(self.builds, ["main", "fresh"])
+        self.assertEqual(series["optimize"], "fast")
+        self.assertTrue(series["complete"])
+        self.assertTrue(series["three_clean_candidates"])
+        self.assertEqual(len(series["runs"]), 6)
+        for run in series["runs"]:
+            self.assertEqual(len(run["metrics"]["receipts"]), 1200)
+            self.assertEqual(run["issued_p99"], run["metrics"]["p99_observations"])
+
+        report = series["runs"][1]["metrics"]
+        windows = report["revision_progress"]["by_route"]["forced/scan"]["windows"]
+        # The dispatch exactly at confirmation 600 belongs to window four.
+        # Moving one sample back preserves every route and shard total.
+        for i, delta in ((2, 1), (3, -1)):
+            windows[i]["worst_gap_revisions_per_reply"]["samples"] += delta
+            windows[i]["shard_gap_revisions"]["samples"] += 16 * delta
+        self.assertEqual(
+            compare.workload_mismatches(series, "fresh", report), ["revision_progress"]
+        )
+
+    def test_release_reader_concurrency_includes_validation_and_all_normal_routes(self):
+        report = release_report("fresh", paced=True, read_clocks=True)
+        period = report["reader_period_ns"]
+        raw = report["read_samples_ns"]
+
+        def valid():
+            return compare.release_window_ok(report, period, require_read_clocks=True)
+
+        # HTTP delivery is immediate, but the only forced reader is still
+        # validating when the next slot starts. The 200 ms target still holds.
+        forced = raw["forced/scan"]
+        forced["client"][0] = 150_000_000
+        report["reader_streams"][3].update(overruns=1, slot_overruns=1)
+        self.assertFalse(valid())
+        forced["start"][1] += 50_000_000
+        forced["dispatch_delay"][1] = 50_000_000
+        self.assertTrue(valid())
+
+        # Move one normal read to a fallback route. The other two readers
+        # can use the next slot immediately, but neither can use it twice.
+        normal = raw["normal/materialized_temporal"]
+        fallback = raw["normal/scan_stale_temporal_index"] = {
+            key: [values.pop(0)] for key, values in normal.items()
+        }
+        fallback["client"][0] = period + 100
+        report["reader_streams"][0].update(overruns=1, slot_overruns=1)
+        report["pacing_by_intent"]["normal"]["on_time"] -= 1
+        for delay, expected in ((0, False), (99, False), (100, True)):
+            normal["start"][0] = period + delay
+            normal["dispatch_delay"][0] = delay
+            self.assertEqual(valid(), expected)
+
+    def test_release_cannot_redistribute_missed_slots_between_normal_readers(self):
+        report = release_report("fresh", paced=True, read_clocks=True)
+        normal = report["read_samples_ns"]["normal/materialized_temporal"]
+        streams = report["reader_streams"]
+
+        def valid():
+            return compare.release_window_ok(
+                report, report["reader_period_ns"], require_read_clocks=True
+            )
+
+        # Swapping two dispatches keeps every reader's total but assigns
+        # duplicate slots to two readers. Aggregate concurrency is unchanged.
+        normal["reader"][0], normal["reader"][101] = 1, 0
+        self.assertFalse(valid())
+        normal["reader"][0], normal["reader"][101] = 0, 1
+        self.assertTrue(valid())
+
+        # Only reader zero was validating at both the 100 and 200 ms ticks.
+        # It cannot furnish rank 99, even though the normal population can.
+        normal["client"][0] = 250_000_000
+        for values in normal.values():
+            del values[1:3]
+        report["pacing_by_intent"]["normal"].update(issued=298, on_time=297)
+        streams[0].update(
+            issued=98, missed=2, completed=98, correct=98, overruns=1, slot_overruns=1
+        )
+        self.assertTrue(valid())
+        self.assertFalse(compare.offered_p99_observable(report))
+        for stream in streams[:2]:
+            stream.update(issued=99, missed=1, completed=99, correct=99)
+        self.assertTrue(compare.offered_p99_observable(report))
+        self.assertFalse(valid())
+
+    def test_release_series_replays_writer_counts_and_each_route_overlap(self):
+        report = release_report("fresh", rounds=1200, paced=True, read_clocks=True)
+        manifest = dict(report, reader_period_ms=100, release_series=True)
+
+        def issues():
+            return compare.workload_mismatches(manifest, "main", report)
+
+        self.assertEqual(issues(), [])
+        window = report["writer_window"]
+        for field in window:
+            with (
+                self.subTest(field=field),
+                patch.dict(window, {field: window[field] + 1}),
+            ):
+                self.assertEqual(issues(), ["writer_window"])
+        for field in ("writer_start_ns", "writer_seconds", "confirmed_batches_s"):
+            with (
+                self.subTest(field=field),
+                patch.dict(report, {field: report[field] + 1}),
+            ):
+                self.assertEqual(issues(), ["writer_window"])
+        for route, samples in report["read_samples_ns"].items():
+            for counts in report["replacement_overlap"].values():
+                with self.subTest(route=route), patch.dict(counts):
+                    del counts[route]
+                    self.assertEqual(issues(), ["replacement_overlap"])
+            # Valid clock pairs alone do not prove advancement on either
+            # required route. Even a matching zero count cannot qualify it.
+            advanced = report["replacement_overlap"]["advanced"]
+            with (
+                patch.dict(advanced),
+                patch.dict(samples, advanced=[False] * len(samples["start"])),
+            ):
+                del advanced[route]
+                self.assertEqual(issues(), ["replacement_overlap"])
+            for bad in (
+                [],
+                None,
+                [1] * len(samples["start"]),
+                [True] + samples["advanced"][:-1],
+            ):
+                with patch.dict(samples, advanced=bad):
+                    self.assertEqual(issues(), ["replacement_overlap"])
+
+    def test_release_writer_and_delivery_use_their_own_boundaries(self):
+        report = release_report("fresh", rounds=1200, paced=True, read_clocks=True)
+        manifest = dict(report, reader_period_ms=100, release_series=True)
+        raw = report["read_samples_ns"]
+        normal = raw["normal/materialized_temporal"]
+        forced = raw["forced/scan"]
+        # Validation exactly at writer start counts. Delivery exactly at
+        # the first confirmation does not prove concurrent replacements.
+        report["receipts"][0]["start_ns"] = 20
+        forced["delivery"][0] = forced["client"][0] = 22
+        normal["delivery"][0] = normal["client"][0] = 19
+        # The last normal response and validation touch the final receipt.
+        # It drains without extending the clock or contributing overlap.
+        normal["delivery"][-1] = normal["client"][-1] = 100_000_000
+        report["reader_streams"][2].update(completed=99, correct=99, drained=1)
+        report["pacing_by_intent"]["normal"]["on_time"] -= 1
+        elapsed = 10_000_000_000 - 20
+        report.update(
+            writer_start_ns=20,
+            writer_seconds=elapsed / 1e9,
+            confirmed_batches_s=1200 * 1e9 / elapsed,
+        )
+        report["writer_window"].update(
+            before=1,
+            completed=398,
+            correct=398,
+            materialized=298,
+            drained=1,
+            correct_reads_s=398 * 1e9 / elapsed,
+        )
+        for counts in report["replacement_overlap"].values():
+            counts["normal/materialized_temporal"] -= 1
+        self.assertEqual(compare.workload_mismatches(manifest, "fresh", report), [])
+        normal["delivery"][-1] -= 1
+        self.assertEqual(
+            compare.workload_mismatches(manifest, "fresh", report),
+            ["replacement_overlap"],
+        )
+
+    def test_release_read_clocks_preserve_dispatch_and_drain_boundaries(self):
+        report = release_report("fresh", paced=True, read_clocks=True)
+        period = report["reader_period_ns"]
+        forced = report["read_samples_ns"]["forced/scan"]
+
+        def valid():
+            return compare.release_window_ok(report, period, require_read_clocks=True)
+
+        self.assertTrue(valid())
+        for field, bad in (
+            ("reader", (-1, True, 0, 2, 4, 3.0)),
+            ("start", (-1, True, 0, 99 * period + 1)),
+            ("admission", (True, 0, 21)),
+            ("delivery", (None, 9, 21)),
+            ("client", (None, True, 0, 19)),
+            ("dispatch_delay", (None, False, 1, period)),
+        ):
+            original = forced[field].pop()
+            self.assertFalse(valid())
+            for value in bad:
+                with self.subTest(field=field, value=value):
+                    forced[field].append(value)
+                    self.assertFalse(valid())
+                    forced[field].pop()
+            forced[field].append(original)
+
+        # Finishing exactly on the boundary needs no extra drain time.
+        forced["client"][-1] = period
+        stream = report["reader_streams"][3]
+        stream.update(completed=99, correct=99, drained=1)
+        self.assertTrue(valid())
+        forced["client"][-1] += 1
+        stream.update(overruns=1, slot_overruns=1)
+        self.assertFalse(valid())
+        report.update(host_samples=12, seconds=10.000000001, reader_drain_seconds=1e-9)
+        self.assertTrue(valid())
+        report.update(seconds=10.000000002, reader_drain_seconds=2e-9)
+        self.assertFalse(valid())
+
+        # A request can start one nanosecond before the receipt, but not
+        # exactly at the receipt, even when both finishes fit the drain.
+        report.update(seconds=10.000000020, reader_drain_seconds=20e-9)
+        forced["start"][-1] = 100 * period - 1
+        forced["dispatch_delay"][-1] = period - 1
+        forced["client"][-1] = 21
+        stream.update(overruns=0)
+        self.assertTrue(valid())
+        forced["start"][-1] = 100 * period
+        forced["dispatch_delay"][-1] = 0
+        forced["client"][-1] = 20
+        self.assertFalse(valid())
+
+    def test_release_series_rejects_an_incompatible_control(self):
+        args = ("--release-series", "--size", "release", "--reader-period-ms", "100")
+        for options in (
+            (),
+            ("--layout", "balanced"),
+            ("--data-control-tick-ms", "100"),
+            ("--unique-documents",),
+            ("--reader-period-ms", "0"),
+        ):
+            with self.subTest(options=options), self.assertRaises(SystemExit):
+                self.invoke(
+                    "invalid",
+                    *args,
+                    *options,
+                    *(["--native-main"] if options else []),
+                    disabled=None if options else "disabled",
+                )
+        self.assertEqual(self.launches, [])
+
+    def test_main_can_build_in_its_own_slot_before_the_candidate_is_ready(self):
+        args = ("--native-main", "--size", "release")
+        out = str(self.root / "stage")
+        staged = self.invoke(
+            "stage", *args, "--build-main-only", disabled=None, expected=0
+        )
+        self.assertEqual(self.builds, ["main"])
+        self.assertTrue(staged["main_staged"])
+        for field in ("complete", "build_verified", "qualification", "runs"):
+            self.assertFalse(staged[field])
+        self.assertFalse(self.launches)
+        self.heads[compare.ROOT] = "qualified_candidate"
+        with self.assertRaises(SystemExit):
+            self.invoke("incomplete", *args, "--reuse", out, disabled=None)
+        self.report = release_report
+        with patch.dict(compare.SIZES, release=(120000, 16, 100)):
+            pair = self.invoke(
+                "paired", *args, "--reuse-main", out, disabled=None, expected=0
+            )
+        self.assertEqual(self.builds, ["main", "fresh"])
+        self.assertEqual(pair["binaries"]["main"], staged["binaries"]["main"])
+        self.assertEqual(pair["binaries"]["fresh"]["commit"], "qualified_candidate")
+        self.assertEqual(
+            [run["arm"] for run in pair["runs"]], ["main", "fresh", "fresh", "main"]
+        )
+        self.assertTrue(pair["build_verified"])
+        self.assertTrue(pair["complete"])
+
+    def test_main_staging_checks_source_host_flags_and_binary_before_candidate(self):
+        args = ("--native-main", "--optimized")
+        out = self.root / "stage"
+        stage = self.invoke(
+            "stage", *args, "--build-main-only", disabled=None, expected=0
+        )
+        artifact = stage["binaries"]["main"]
+        for obj, key, replacement in (
+            (stage, "host_id", "another"),
+            (stage, "main_staged", False),
+            (stage, "base_commit", "another"),
+            (artifact, "commit", "another"),
+            (artifact, "build", ["zig", "build"]),
+            (artifact, "sha256", "different"),
+        ):
+            with self.subTest(key=key), patch.dict(obj, {key: replacement}):
+                (out / "manifest.json").write_text(json.dumps(stage))
+                with self.assertRaises(SystemExit):
+                    self.invoke(key, *args, "--reuse-main", str(out), disabled=None)
+        (out / "manifest.json").write_text(json.dumps(stage))
+        (out / "main" / "antfly").write_bytes(b"changed")
+        with self.assertRaises(SystemExit):
+            self.invoke("tampered", *args, "--reuse-main", str(out), disabled=None)
+        with self.assertRaises(SystemExit):
+            self.invoke("historic", "--build-main-only")
+        self.assertEqual(self.builds, ["main"])
+        self.assertFalse(self.launches)
+
     def test_native_reuse_rejects_a_server_built_with_local_inference(self):
         self.report = release_report
         args = ("--native-main", "--size", "release")
@@ -410,7 +907,7 @@ class ComparisonTests(unittest.TestCase):
         self.assertFalse(self.launches)
 
     def test_native_main_requires_native_proof_on_every_control_repeat(self):
-        for issue in ("legacy", "progress", "clock", "timeout", "overlap"):
+        for issue in ("legacy", "progress", "clock", "timeout", "overlap", "probe"):
             self.launches.clear()
 
             def report(profile):
@@ -426,6 +923,8 @@ class ComparisonTests(unittest.TestCase):
                         ]
                     elif issue == "timeout":
                         result["admission"]["counts"]["apply_timeout"] = 1
+                    elif issue == "probe":
+                        result["host_probe_failures"] = {"missing_fixture": 1}
                     else:
                         result["competing_zig_by_batch"] = {"42": 1}
                 return result
@@ -873,9 +1372,61 @@ class ComparisonTests(unittest.TestCase):
         metrics["pacing_by_intent"]["forced"]["on_time"] = 98
         self.assertFalse(compare.release_window_ok(metrics, 100_000_000))
         metrics["pacing_by_intent"]["forced"]["on_time"] = 99
+        self.assertFalse(compare.release_window_ok(metrics, 100_000_000))
+        metrics["read_samples_ns"]["forced/scan"]["client"][0] = 200_000_000
         self.assertTrue(compare.release_window_ok(metrics, 100_000_000))
         metrics["read_samples_ns"]["forced/scan"]["client"][:2] = [200_000_000] * 2
         self.assertFalse(compare.release_window_ok(metrics, 100_000_000))
+
+    def test_paced_evidence_pairs_each_request_with_its_dispatch_delay(self):
+        report = release_report("fresh", paced=True)
+        normal = report["read_samples_ns"]["normal/materialized_temporal"]
+        # All 300 requests meet their service target but four miss the slot.
+        normal["client"] = [10_000_000] * 300
+        normal["dispatch_delay"][:4] = [45_000_000] * 4
+        period = report["reader_period_ns"]
+        self.assertFalse(compare.release_window_ok(report, period))
+        report["pacing_by_intent"]["normal"].update(
+            on_time=296, offered_target_met=False
+        )
+        self.assertTrue(compare.release_window_ok(report, period))
+        for bad in (-1, None, True, period):
+            normal["dispatch_delay"][0] = bad
+            self.assertFalse(compare.release_window_ok(report, period))
+        normal["dispatch_delay"].pop(0)
+        self.assertFalse(compare.release_window_ok(report, period))
+        del normal["dispatch_delay"]
+        self.assertFalse(compare.release_window_ok(report, period))
+
+    def test_paced_evidence_replays_the_fixed_mix_from_nanoseconds(self):
+        report = release_report("fresh", paced=True)
+        period = report["reader_period_ns"]
+        report["read_samples_ns"]["forced/scan"]["admission"][-5:] = [17] * 5
+        self.assertFalse(compare.release_window_ok(report, period))
+        report["admission_by_intent"]["fixed_3_to_1_p99_ms"] = 17 / 1e6
+        self.assertTrue(compare.release_window_ok(report, period))
+
+    def test_admission_must_fit_its_own_buffered_http_time(self):
+        report = release_report("fresh")
+
+        def qualified():
+            return compare.p99_observations(report)["acquisition"]["below_target"]
+
+        self.assertTrue(qualified())  # Legacy reports have no delivery clocks.
+        raw = report["read_samples_ns"]
+        for samples in raw.values():
+            samples["delivery"] = list(samples["client"])
+        self.assertTrue(qualified())
+        forced = raw["forced/scan"]
+        for invalid in (9, None, 21, True):
+            forced["delivery"][0] = invalid
+            self.assertIsNone(qualified())
+        forced["delivery"][0] = 10
+        self.assertTrue(qualified())
+        forced["delivery"].pop()
+        self.assertIsNone(qualified())
+        del forced["delivery"]
+        self.assertIsNone(qualified())
 
     def test_release_requires_matching_seed_layout_on_all_arms(self):
         for arm in compare.ARMS:

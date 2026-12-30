@@ -14,7 +14,6 @@
 // limitations under the License.
 
 pub const std = @import("std");
-pub const platform_clock = @import("antfly_platform").clock;
 pub const platform_time = @import("antfly_platform").time;
 pub const runtime_io_abi = @import("antfly_runtime_abi").io_abi;
 
@@ -72,7 +71,9 @@ pub const RoutingBudget = struct {
             var receiver = try borrow.receive();
             try receiver.io().sleep(.fromNanoseconds(duration_ns), .awake);
         } else {
-            platform_clock.Clock.real().sleepMs(@max(@as(u64, 1), duration_ns / std.time.ns_per_ms));
+            // A progress notification can leave a fraction of a retry
+            // interval. Preserve that remainder on the native clock too.
+            platform_time.sleepNs(duration_ns);
         }
     }
 
@@ -153,6 +154,16 @@ pub const RouteBudget = struct {
         const remaining = deadline -| self.clock.nowNs();
         if (remaining == 0) return error.Timeout;
         return @intCast(@min(std.math.maxInt(u32), (remaining +| (std.time.ns_per_ms - 1)) / std.time.ns_per_ms));
+    }
+
+    /// A synchronous ownership boundary may renew or reject a lease. Keep
+    /// its failure reason, unlike the cheap probe used by transport threads.
+    pub fn checkpoint(self: RouteBudget) !void {
+        const token = self.routing().cancellation;
+        if (token.check_fn != null) {
+            try token.check();
+        } else if (token.isCancelled()) return error.Cancelled;
+        if (self.clock.deadline_ns) |deadline| if (self.clock.nowNs() >= deadline) return error.Timeout;
     }
 
     pub fn check(self: RouteBudget) !void {

@@ -3944,7 +3944,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("antfly-api-native-query-repository-test", "Run native query checkpoint reuse, retention and executor ownership contracts").dependOn(&addFilteredTestRunArtifactWithRuntimeFilters(b, native_query_repository_tests, native_query_repository_filters).step);
-    const execution_budget_filters = &.{ "mutation constraint plan", "distributed txn fresh graph admission", "distributed txn activation pins", "distributed txn physical table discovery", "SQL native graph fanout keeps the witness", "api http server coordinated batch outcomes retain prepared names", "ordinary batch keys", "internal transaction ingress establishes", "api http server routes table batches through the batch commit hook", "httpx multi batch route uses the batch commit hook and public response contract", "retained read ingress translates transport deadlines", "online merge ingress bounds", "public execution", "remote shard query phases propagate deadline and request cancellation", "remote scan fails closed without streaming and honors cancellation before transport", "table reads translate request deadlines into the routing clock", "scoped expiry at a read barrier preserves the deadline error" };
+    const execution_budget_filters = &.{ "system catalog NDJSON reuses one query definition", "mutation constraint plan", "distributed txn fresh graph admission", "distributed txn activation pins", "distributed txn physical table discovery", "SQL native graph fanout keeps the witness", "api http server coordinated batch outcomes retain prepared names", "ordinary batch keys", "internal transaction ingress establishes", "api http server routes table batches through the batch commit hook", "httpx multi batch route uses the batch commit hook and public response contract", "retained read ingress translates transport deadlines", "online merge ingress bounds", "public execution", "remote shard query phases propagate deadline and request cancellation", "remote scan fails closed without streaming and honors cancellation before transport", "table reads translate request deadlines into the routing clock", "scoped expiry at a read barrier preserves the deadline error" };
     const execution_budget_tests = b.addTest(.{
         .root_module = api_http_runtime_test_mod,
         .filters = execution_budget_filters,
@@ -3968,7 +3968,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     b.step("antfly-pooled-read-test", "Verify pgwire and distributed join publication after waits")
         .dependOn(&addFilteredTestRunArtifact(b, pooled_read_tests).step);
-    const routing_deadline_filters = &.{ "public execution routing budgets", "metadata routing server converts relative budget to local deadline", "system catalog forwarding retains its executor clock" };
+    const routing_deadline_filters = &.{ "system catalog direct read carries identity and deadline", "public execution routing budgets", "metadata routing server converts relative budget to local deadline", "system catalog forwarding retains its executor clock" };
     const routing_deadline_tests = b.addTest(.{
         .root_module = metadata_unit_baseline_mods[1],
         .filters = routing_deadline_filters,
@@ -9184,6 +9184,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "published text query pins standalone multiple vector lists",
             "docstore read and statement forks each retain one private session with the pinned payload policy",
             "statement repair ",
+            "db portable restore cancellation ",
+            "db restore dense rebuild publishes mixed progress ",
+            "db restore owner converges rediscovered dense projection intent",
             "catchUpIndex rechecks cancellation ",
             "catchUpIndex refuses to open an apply window after its deadline",
             "algebraic storage accounting reuses transaction reads for updates",
@@ -9193,6 +9196,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db explicit doc-id filter resolution honors identity generation",
             "db resolved doc filter normalizes doc keys before composing native ids",
             "algebraic diagnostics skip contended apply and own mutable strings",
+            "catalog timings admit only complete nested durations",
             "execution separates queue and disjoint page costs across repair yields",
             "execution separates queue and coordinator policy from worker and fold time",
             "execution separates queue and retains correlatable slow events on profile overflow",
@@ -9228,6 +9232,11 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "db graph transaction effects atomically recover",
             "db graph schema NONE protected prepare",
             "db DAG catalog activation ",
+            "repair shadow cleanup ",
+            "db replay truncation waits for repair pins",
+            "db repair replay pin ",
+            "WS5 DocStore serviceRetirement",
+            "WS5 serviceRetirement",
             "directory LEANN statement pin ",
             "db dense and sparse vector searches apply stored symbolic filters before final paging",
             "db dense stored symbolic filter candidate window covers offset pagination",
@@ -10251,6 +10260,12 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "db rewriteEntityEdges",
 
         "db storage kernel graph edges retain typed filters and physical scan budgets",
+        "graph rerank read pins apply across retirement seal admission",
+        "db graph indexed admission reuses compressed membership",
+        "db graph analyzed admission intersects resolved row permissions",
+        "retained graph adjacency owns immutable stores",
+        "retained graph metric columns survive publication",
+        "retained graph policy producers use actual paired member rows",
         "graph artifact rebuild lease drains scheduler pins",
         "db direct merge import",
         "db paged merge",

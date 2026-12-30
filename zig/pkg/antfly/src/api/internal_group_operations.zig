@@ -447,7 +447,8 @@ pub const Operations = struct {
             else => return error.InvalidArgument,
         };
         if (reads.route_fence) |*fence| {
-            fence.admission_deadline_io = request.deadline_io;
+            // An empty wire binding preserves the caller's captured clock.
+            if (request.catalog_route_fence_json.len != 0) fence.admission_deadline_io = request.deadline_io;
             // Only trusted ingress can set this field after verifying the
             // body-bound native read grant; route JSON always omits it.
             if (fence.route.execution == .native_local) if (request.sql_relation_owner) |owner| {
@@ -1206,8 +1207,7 @@ pub const Operations = struct {
 
     // The receiver owns the clock. Convert the executor budget once and
     // clamp it to any earlier in-process limit before entering the catalog.
-    // Neither an opaque vote nor its acknowledgement rebases the budget.
-    fn terminalContext(request: operation.RequestContext, local_limit: ?u64) Error!operation.RequestContext {
+    fn boundedContext(request: operation.RequestContext, local_limit: ?u64) Error!operation.RequestContext {
         var ctx = try request.platformDeadline();
         if (local_limit) |limit| {
             ctx.deadline_ns = @min(ctx.deadline_ns orelse limit, limit);
@@ -1217,7 +1217,7 @@ pub const Operations = struct {
     }
 
     pub fn txnResolve(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_txn.TxnResolveRequest) Error!void {
-        const ctx = try terminalContext(request, input.admission_deadline_ns);
+        const ctx = try boundedContext(request, input.admission_deadline_ns);
         const writes = self.writes orelse return error.NotFound;
         var bounded = input;
         bounded.admission_deadline_ns = ctx.deadline_ns;
@@ -1268,7 +1268,7 @@ pub const Operations = struct {
     }
 
     pub fn txnAcknowledge(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_txn.TxnAcknowledgeRequest) Error!void {
-        const ctx = try terminalContext(request, input.admission_deadline_ns);
+        const ctx = try boundedContext(request, input.admission_deadline_ns);
         var bounded = input;
         bounded.admission_deadline_ns = ctx.deadline_ns;
         const writes = self.writes orelse return error.NotFound;
@@ -1277,7 +1277,7 @@ pub const Operations = struct {
     }
 
     pub fn txnAcknowledgeMany(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_txn.TxnAcknowledgeManyRequest) Error!void {
-        const ctx = try terminalContext(request, input.admission_deadline_ns);
+        const ctx = try boundedContext(request, input.admission_deadline_ns);
         var bounded = input;
         bounded.admission_deadline_ns = ctx.deadline_ns;
         const writes = self.writes orelse return error.NotFound;
@@ -1728,52 +1728,57 @@ pub const Operations = struct {
         }) orelse error.NotFound;
     }
 
-    pub fn graphExpand(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_graph.GraphExpandRequest) Error!distributed_graph.GraphExpandResponse {
-        try request.ensureActive();
-        const reads = try self.routedReads(alloc, request, group_id);
-        return (reads.graphExpandGroupLocal(alloc, group_id, table_name, input, .read_index) catch |err| {
+    fn graphRead(
+        self: Operations,
+        alloc: std.mem.Allocator,
+        request: operation.RequestContext,
+        group_id: u64,
+        table_name: []const u8,
+        input: anytype,
+        comptime Response: type,
+        comptime dispatch: anytype,
+    ) Error!Response {
+        // Wire requests carry a transport timeout. In-process calls may
+        // also supply an earlier execution deadline or a separate lease.
+        const pair = @import("antfly_local_sources").api_routing_budget.AdmissionCancellation{
+            .request = request.cancellation,
+            .admission = input.cancellation orelse .none,
+        };
+        var combined = request;
+        combined.cancellation = pair.token();
+        var limit = input.execution_deadline_ns;
+        if (distributed_graph.executionDeadlineFromTimeoutMs(input.timeout_ms)) |deadline|
+            limit = @min(limit orelse deadline, deadline);
+        const ctx = try boundedContext(combined, limit);
+        const reads = try self.routedReads(alloc, ctx, group_id);
+        var controlled = input;
+        controlled.execution_deadline_ns = ctx.deadline_ns;
+        controlled.cancellation = if (ctx.cancellation.ptr != null) ctx.cancellation else null;
+        var response = (dispatch(reads, alloc, group_id, table_name, controlled, .read_index) catch |err| {
             if (mapCommonReadError(err)) |mapped| return mapped;
             return switch (err) {
                 error.InvalidQueryRequest, error.UnsupportedQueryRequest, error.InvalidArgument, error.IndexNotFound => error.InvalidArgument,
-                error.UnknownGroup, error.TableNotFound => error.NotFound,
-                else => error.Internal,
-            };
-        }) orelse error.NotFound;
-    }
-
-    pub fn graphHydrate(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_graph.GraphHydrateRequest) Error!distributed_graph.GraphHydrateResponse {
-        try request.ensureActive();
-        const reads = try self.routedReads(alloc, request, group_id);
-        return (reads.graphHydrateGroupLocal(alloc, group_id, table_name, input, .read_index) catch |err| {
-            if (mapCommonReadError(err)) |mapped| return mapped;
-            return switch (err) {
-                error.InvalidArgument => error.InvalidArgument,
-                error.UnknownGroup, error.TableNotFound => error.NotFound,
-                else => error.Internal,
-            };
-        }) orelse error.NotFound;
-    }
-
-    pub fn graphEdges(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_graph.GraphEdgesRequest) Error!distributed_graph.GraphEdgesResponse {
-        try request.ensureActive();
-        const reads = try self.routedReads(alloc, request, group_id);
-        const control = request.platformDeadline() catch |err| {
-            if (mapCommonReadError(err)) |mapped| return mapped;
-            return error.Internal;
-        };
-        var controlled = input;
-        controlled.cancellation = request.cancellation;
-        controlled.execution_deadline_ns = control.deadline_ns;
-        return (reads.graphEdgesGroupLocal(alloc, group_id, table_name, controlled, .read_index) catch |err| {
-            if (mapCommonReadError(err)) |mapped| return mapped;
-            return switch (err) {
-                error.InvalidQueryRequest, error.IndexNotFound => error.InvalidArgument,
                 error.GraphExploredEdgesBudgetExceeded => error.GraphExploredEdgesBudgetExceeded,
                 error.GraphExploredEdgeBytesBudgetExceeded => error.GraphExploredEdgeBytesBudgetExceeded,
                 error.UnknownGroup, error.TableNotFound => error.NotFound,
                 else => error.Internal,
             };
-        }) orelse error.NotFound;
+        }) orelse return error.NotFound;
+        errdefer response.deinit(alloc);
+        try ctx.ensureActive();
+        return response;
+    }
+
+    pub fn graphExpand(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_graph.GraphExpandRequest) Error!distributed_graph.GraphExpandResponse {
+        return self.graphRead(alloc, request, group_id, table_name, input, distributed_graph.GraphExpandResponse, table_reads.TableReadSource.graphExpandGroupLocal);
+    }
+
+    pub fn graphHydrate(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_graph.GraphHydrateRequest) Error!distributed_graph.GraphHydrateResponse {
+        return self.graphRead(alloc, request, group_id, table_name, input, distributed_graph.GraphHydrateResponse, table_reads.TableReadSource.graphHydrateGroupLocal);
+    }
+
+    pub fn graphEdges(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_graph.GraphEdgesRequest) Error!distributed_graph.GraphEdgesResponse {
+        return self.graphRead(alloc, request, group_id, table_name, input, distributed_graph.GraphEdgesResponse, table_reads.TableReadSource.graphEdgesGroupLocal);
     }
 
     pub fn textStats(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, body: []const u8) Error!query_api.QueryResponse {
@@ -2677,13 +2682,17 @@ fn consumerTests() type {
 
         test "typed internal query workers preserve identity generation validation" {
             const FakeReads = struct {
-                fn source() table_reads.TableReadSource {
-                    return .{ .ptr = undefined, .vtable = &.{
+                stop: std.atomic.Value(bool) = .init(false),
+                cutoff: u64,
+
+                fn source(self: *@This()) table_reads.TableReadSource {
+                    return .{ .ptr = self, .vtable = &.{
                         .lookup = lookup,
                         .scan = scan,
                         .query = publicQuery,
                         .query_group_local = groupQuery,
                         .graph_expand_group_local = graphExpand,
+                        .graph_hydrate_group_local = hydrate,
                     } };
                 }
 
@@ -2712,17 +2721,30 @@ fn consumerTests() type {
                     return error.UnsupportedQueryRequest;
                 }
 
-                fn graphExpand(_: *anyopaque, _: std.mem.Allocator, group_id: u64, table_name: []const u8, req: distributed_graph.GraphExpandRequest, consistency: raft_mod.ReadConsistency) !?distributed_graph.GraphExpandResponse {
+                fn graphExpand(ptr: *anyopaque, _: std.mem.Allocator, group_id: u64, table_name: []const u8, req: distributed_graph.GraphExpandRequest, consistency: raft_mod.ReadConsistency) !?distributed_graph.GraphExpandResponse {
                     try std.testing.expectEqual(@as(u64, 17), group_id);
                     try std.testing.expectEqualStrings("documents", table_name);
                     try std.testing.expectEqual(raft_mod.ReadConsistency.read_index, consistency);
                     try std.testing.expectEqual(@as(?u64, 12345), req.identity_read_generation);
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expectEqual(self.cutoff, req.execution_deadline_ns.?);
+                    try std.testing.expect(!req.cancellation.?.isCancelled());
                     return error.UnsupportedQueryRequest;
+                }
+
+                fn hydrate(ptr: *anyopaque, a: std.mem.Allocator, _: u64, _: []const u8, req: distributed_graph.GraphHydrateRequest, _: raft_mod.ReadConsistency) !?distributed_graph.GraphHydrateResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expectEqual(self.cutoff, req.execution_deadline_ns.?);
+                    self.stop.store(true, .release);
+                    try std.testing.expect(req.cancellation.?.isCancelled());
+                    return .{ .has_incoming = try a.alloc(bool, 1) };
                 }
             };
 
+            const now = platform_time.monotonicNs();
+            var fake = FakeReads{ .cutoff = now + 5 * std.time.ns_per_s };
             const operations = Operations{
-                .reads = FakeReads.source(),
+                .reads = fake.source(),
                 .shard_db_adapter = null,
             };
 
@@ -2764,9 +2786,13 @@ fn consumerTests() type {
             var frontier: [0]distributed_graph.GraphFrontierItem = .{};
             var exclude_nodes: [0]distributed_graph.GraphNodeIdentity = .{};
             var exclude_edges: [0][]u8 = .{};
+            const context: operation.RequestContext = .{
+                .deadline_ns = fake.cutoff,
+                .cancellation = CancellationToken.fromAtomic(&fake.stop),
+            };
             try std.testing.expectError(error.InvalidArgument, operations.graphExpand(
                 std.testing.allocator,
-                .{},
+                context,
                 17,
                 "documents",
                 .{
@@ -2776,9 +2802,27 @@ fn consumerTests() type {
                     .exclude_nodes = exclude_nodes[0..],
                     .exclude_edges = exclude_edges[0..],
                     .params = .{},
+                    .execution_deadline_ns = fake.cutoff + std.time.ns_per_s,
                     .identity_read_generation = 12345,
                 },
             ));
+
+            // A narrower local limit wins. Cancellation while dispatch owns
+            // the response must release it, even with a live input token.
+            fake.cutoff -= std.time.ns_per_s;
+            var live = std.atomic.Value(bool).init(false);
+            try std.testing.expectError(error.Canceled, operations.graphHydrate(std.testing.allocator, context, 17, "documents", .{
+                .keys = &.{},
+                .execution_deadline_ns = fake.cutoff,
+                .cancellation = CancellationToken.fromAtomic(&live),
+            }));
+            try std.testing.expect(fake.stop.load(.acquire));
+            try std.testing.expectError(error.DeadlineExceeded, operations.graphEdges(std.testing.allocator, .{}, 17, "documents", .{
+                .index_name = @constCast("links"),
+                .key = @constCast("doc:a"),
+                .direction = .out,
+                .timeout_ms = 0,
+            }));
         }
 
         test "typed internal group reads preserve retryable resident storage failures during index activation" {

@@ -80,9 +80,8 @@ pub const HealthServer = struct {
     metrics_cache_body: ?[]u8 = null,
     metrics_cache_built_at_ms: u64 = 0,
     metrics_generation: u64 = 0,
-    metrics_cache_refreshing: bool = false,
     metrics_refresh_future: ?Io.Future(void) = null,
-    metrics_refresh_stop: std.atomic.Value(bool) = .init(false),
+    metrics_refresh_stop: Io.Event = .unset,
 
     pub fn init(
         alloc: std.mem.Allocator,
@@ -130,7 +129,6 @@ pub const HealthServer = struct {
         lockAtomic(&self.metrics_cache_mutex);
         const cached_body = self.metrics_cache_body;
         self.metrics_cache_body = null;
-        self.metrics_cache_refreshing = false;
         self.metrics_cache_mutex.unlock();
         if (cached_body) |body| std.heap.page_allocator.free(body);
         self.server.deinit();
@@ -271,31 +269,23 @@ pub const HealthServer = struct {
 
     fn startMetricsRefreshThread(self: *HealthServer) !void {
         if (self.metrics == null or self.metrics_refresh_future != null) return;
-        self.metrics_refresh_stop.store(false, .release);
+        self.metrics_refresh_stop.reset();
         self.metrics_refresh_future = try self.io.concurrent(metricsRefreshTask, .{self});
     }
 
     fn stopMetricsRefreshThread(self: *HealthServer) void {
-        self.metrics_refresh_stop.store(true, .release);
+        self.metrics_refresh_stop.set(self.io);
         if (self.metrics_refresh_future) |*future| {
             _ = future.await(self.io);
             self.metrics_refresh_future = null;
         }
     }
 
-    fn refreshMetricsCacheThread(self: *HealthServer) void {
-        self.refreshMetricsCacheSync() catch {
-            lockAtomic(&self.metrics_cache_mutex);
-            self.metrics_cache_refreshing = false;
-            self.metrics_cache_mutex.unlock();
-        };
-    }
-
     fn metricsRefreshTask(self: *HealthServer) void {
-        while (!self.metrics_refresh_stop.load(.acquire)) {
-            sleepRefreshInterval(self.io, &self.metrics_refresh_stop);
-            if (self.metrics_refresh_stop.load(.acquire)) return;
-            self.refreshMetricsCacheThread();
+        while (waitForRefresh(self.io, &self.metrics_refresh_stop, metrics_cache_ttl_ms)) {
+            // Keep the previous generation, including its original age, if
+            // the provider cannot render a replacement this interval.
+            self.refreshMetricsCacheSync() catch continue;
         }
     }
 
@@ -311,7 +301,6 @@ pub const HealthServer = struct {
         self.metrics_cache_body = body;
         self.metrics_cache_built_at_ms = now_ms;
         self.metrics_generation +%= 1;
-        self.metrics_cache_refreshing = false;
         self.metrics_cache_mutex.unlock();
         if (old) |prev| std.heap.page_allocator.free(prev);
     }
@@ -329,12 +318,19 @@ pub const HealthServer = struct {
     }
 };
 
-fn sleepRefreshInterval(io: Io, stop: *std.atomic.Value(bool)) void {
-    const slice_ms: u64 = 100;
-    var slept_ms: u64 = 0;
-    while (slept_ms < metrics_cache_ttl_ms and !stop.load(.acquire)) : (slept_ms += slice_ms) {
-        io.sleep(Io.Duration.fromMilliseconds(@intCast(slice_ms)), .awake) catch return;
+/// Wait for a single monotonic deadline. Repeated relative sleeps accumulate
+/// scheduler delay and can nearly double the advertised sampling interval.
+fn waitForRefresh(io: Io, stop: *Io.Event, interval_ms: u64) bool {
+    const deadline = Io.Clock.Timestamp.fromNow(io, .{ .clock = .awake, .raw = .fromMilliseconds(@intCast(interval_ms)) });
+    while (!stop.isSet()) {
+        if (deadline.durationFromNow(io).raw.nanoseconds <= 0) return true;
+        stop.waitTimeout(io, .{ .deadline = deadline }) catch |err| switch (err) {
+            error.Timeout => continue, // Also covers a spurious wakeup.
+            error.Canceled => return false,
+        };
+        return false;
     }
+    return false;
 }
 
 pub const PromLabel = prometheus.PromLabel;
@@ -452,6 +448,17 @@ test "health server metrics returns prometheus text" {
     try testing.expect(std.mem.indexOf(u8, resp.body.?, "# HELP antfly_test_metric_total") != null);
     try testing.expect(std.mem.indexOf(u8, resp.body.?, "antfly_test_metric_total 42") != null);
     try testing.expectEqual(@as(usize, 1), fake.call_count);
+}
+
+test "health server metrics waits are interruptible and restart with a fresh deadline" {
+    const io = std.testing.io;
+    var stop: Io.Event = .unset;
+    try testing.expect(waitForRefresh(io, &stop, 1));
+    stop.set(io);
+    try testing.expect(!waitForRefresh(io, &stop, metrics_cache_ttl_ms));
+    try testing.expect(!waitForRefresh(io, &stop, 0));
+    stop.reset();
+    try testing.expect(waitForRefresh(io, &stop, 0));
 }
 
 test "health server metrics serves cached payload within ttl" {
