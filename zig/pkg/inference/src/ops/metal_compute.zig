@@ -29974,6 +29974,35 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return view;
     }
 
+    /// Key and value rows `[row, row + rows)` into a pair of paged views,
+    /// the write the paged attention path makes before it attends; other
+    /// caches take their rows through `cacheWrite`.
+    fn kvCacheWriteOp(ctx: *anyopaque, k_cache: CT, v_cache: CT, k: CT, v: CT, row: usize, rows: usize, cols: usize) anyerror!void {
+        const keys = toBuf(k_cache).paged_kv orelse {
+            if (toBuf(v_cache).paged_kv != null) return error.InvalidTensorShape;
+            try cacheWriteOp(ctx, k_cache, k, row, rows, cols);
+            return cacheWriteOp(ctx, v_cache, v, row, rows, cols);
+        };
+        const values = toBuf(v_cache).paged_kv orelse return error.InvalidTensorShape;
+        if (keys.manager != values.manager or keys.sequence_id != values.sequence_id or keys.layer_index != values.layer_index or
+            keys.plane != .keys or values.plane != .values or rows == 0 or keys.kv_heads == 0 or keys.kv_heads * keys.head_dim != cols) return error.InvalidTensorShape;
+        const self: *MetalCompute = @ptrCast(@alignCast(ctx));
+        if (!metal_runtime.hasActiveFrame(self.provider_impl.raw_decode_runtime)) return error.UnsupportedOperation;
+        const attention: ops.AttentionContext = .{
+            .mode = if (rows == 1 and row > 0) .paged_decode else .paged_prefill,
+            .total_sequence_len = row + rows,
+            .query_sequence_len = rows,
+            .kv_sequence_len = row + rows,
+            .layer_index = keys.layer_index,
+            .kv_cache = .{ .sequence_id = keys.sequence_id, .pool_id = keys.pool_id, .logical_block_count = 0, .tail_tokens = 0, .kv_storage = keys.kv_storage, .max_inflight_tokens = keys.max_inflight_tokens, .allow_swa_ring = keys.allow_swa_ring },
+            .kv_manager = keys.manager,
+            .kv_storage = keys.kv_storage,
+            .sliding_window = keys.sliding_window,
+        };
+        if (bufElemCount(toBuf(k)) != rows * cols or bufElemCount(toBuf(v)) != rows * cols) return error.InvalidTensorShape;
+        if (!try tryEnsurePagedKvSuffixDevice(attention, toBuf(k), toBuf(v), @intCast(keys.kv_heads), @intCast(keys.head_dim))) return error.UnsupportedOperation;
+    }
+
     /// Paged views: the step's write and the attention are the paged
     /// attention path itself, from a decode context the view describes.
     /// Other caches decline, for the write-then-attend fallback.
@@ -43841,6 +43870,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.pagedKvView = pagedKvViewOp;
         vt.cacheAttention = cacheAttentionOp;
         vt.cacheAppendAttention = cacheAppendAttentionOp;
+        vt.kvCacheWrite = kvCacheWriteOp;
         vt.cacheAppendAttentionRows = cacheAppendAttentionRowsOp;
         vt.cacheAttentionRows = cacheAttentionRowsOp;
         vt.concatRows2D = concatRows2DOp;
