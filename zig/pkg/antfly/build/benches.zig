@@ -1222,7 +1222,7 @@ fn makeStorageBenchModule(
     const module = makeStorageModule(b, root, imports.platform_target, optimize, options, imports.platform, imports.hash);
     imports.configureRuntimeContracts(module);
     module.addImport("antfly_credentials", imports.credentials);
-    module.addImport("storage_engine_errors", imports.storage_boundary.engine_errors);
+    imports.storage_boundary.configureSources(module, false, false);
     module.addImport("bloom", imports.bloom);
     return module;
 }
