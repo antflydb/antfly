@@ -1813,14 +1813,7 @@ pub const Reconciler = struct {
         // Convergence is an observed ConfState property and does not require
         // local leadership. Leadership is required only when an action remains.
         if (status.conf_state.voters_outgoing.len == 0 and
-            !membershipChangesRequiredWithLocalPolicy(
-                status.conf_state.voters,
-                status.conf_state.learners,
-                intent.record.local_node_id,
-                intent.peer_node_ids,
-                intent.learner_node_ids,
-                intent.serving_state != .retiring,
-            )) return .converged;
+            !intentNeedsMembershipChange(status.conf_state, intent)) return .converged;
         if (status.soft.role != .leader or status.soft.leader_id != status.id)
             return .waiting_for_leader;
         if (!localNodeCanProposeMembership(status)) return .waiting_for_local_voter;
@@ -1854,15 +1847,7 @@ pub const Reconciler = struct {
             return .leader_transfer_started;
         }
 
-        const changes = try allocMembershipChangesWithLocalPolicy(
-            self.alloc,
-            status.conf_state.voters,
-            status.conf_state.learners,
-            intent.record.local_node_id,
-            intent.peer_node_ids,
-            intent.learner_node_ids,
-            intent.serving_state != .retiring,
-        );
+        const changes = try allocIntentMembershipChanges(self.alloc, status.conf_state, intent);
         defer self.alloc.free(changes);
         if (changes.len == 0) return .converged;
         if (self.membership_change_permit) |permit| {
@@ -2158,6 +2143,20 @@ fn allocMembershipChanges(
     );
 }
 
+/// Materialize the same ordered change list for protocol admission and
+/// proposal. In particular, promoting a learner is a voter addition.
+pub fn allocIntentMembershipChanges(alloc: std.mem.Allocator, conf: raft_engine.core.ConfState, intent: PlacementIntent) ![]raft_engine.core.ConfChangeSingle {
+    return allocMembershipChangesWithLocalPolicy(
+        alloc,
+        conf.voters,
+        conf.learners,
+        intent.record.local_node_id,
+        intent.peer_node_ids,
+        intent.learner_node_ids,
+        intent.serving_state != .retiring,
+    );
+}
+
 fn allocMembershipChangesWithLocalPolicy(
     alloc: std.mem.Allocator,
     current_voters: []const u64,
@@ -2225,6 +2224,17 @@ fn allocMembershipChangesWithLocalPolicy(
 /// classification mirrors `allocMembershipChangesWithLocalPolicy`: a stale
 /// learner intent never demotes an existing voter, while an existing learner
 /// named as a voter still requires promotion.
+pub fn intentNeedsMembershipChange(conf: raft_engine.core.ConfState, intent: PlacementIntent) bool {
+    return membershipChangesRequiredWithLocalPolicy(
+        conf.voters,
+        conf.learners,
+        intent.record.local_node_id,
+        intent.peer_node_ids,
+        intent.learner_node_ids,
+        intent.serving_state != .retiring,
+    );
+}
+
 fn membershipChangesRequiredWithLocalPolicy(
     current_voters: []const u64,
     current_learners: []const u64,

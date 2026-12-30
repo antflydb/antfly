@@ -371,7 +371,7 @@ pub const Installation = struct {
             member.node == 0 or member.store == 0 or member.replica == 0 or member.version == 0 or member.root == 0)
             return error.InvalidTimelineOwner;
         var historical = member;
-        if (member.replica == selected.placement.replica) {
+        if (selected.bindsPlacement(member)) {
             if (member.version < selected.placement.version) return error.InvalidTimelineOwner;
             historical.version = selected.placement.version;
         }

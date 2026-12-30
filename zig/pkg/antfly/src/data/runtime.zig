@@ -2093,6 +2093,7 @@ pub const RaftTableApplyStateMachine = struct {
     retiring_storage: []const u64 = &.{},
     storage_closing: bool = false,
     statement_server: ?*DataServer = null,
+    incoming_members: []const @import("merge_membership_admission.zig").IncomingMembers = &.{},
     // Borrowed only for one synchronous leader append under data_raft_mutex.
     statement_permit: ?struct { group: u64, completed: u64, bytes: []const u8, target: ?[32]u8 = null, successor: ?@import("merge_membership_admission.zig").Successor = null, history: ?@import("merge_membership_admission.zig").StatementHead = null } = null,
 
@@ -2158,7 +2159,7 @@ pub const RaftTableApplyStateMachine = struct {
             break :blk p.bytes;
         } else null;
         phase = .authorize;
-        try admission.checkStatementPermit(self.alloc, observation, context, permit, if (self.statement_permit) |p| p.successor else null, if (self.statement_permit) |p| p.history else null);
+        try admission.checkStatementPermit(self.alloc, observation, context, permit, if (self.statement_permit) |p| p.successor else null, if (self.statement_permit) |p| p.history else null, self.incoming_members);
     }
 
     pub fn init(
@@ -11984,6 +11985,9 @@ pub const DataServer = struct {
     /// every voter/learner set. Guarded by data_raft_reconcile_mutex.
     last_data_raft_local_intents: []antfly.raft.PlacementIntent = &.{},
     last_data_raft_placement_inputs: ?DataRaftPlacementInputs = null,
+    // Protected by data_raft_reconcile_mutex. One unavailable incoming
+    // store must not consume every probe round ahead of healthy groups.
+    incoming_probe_start: usize = 0,
     last_data_raft_storage_ownership_fingerprint: ?u64 = null,
     last_data_raft_status_fingerprint: ?u64 = null,
     /// Last successfully reconciled local ownership scope. The post-drop
@@ -50469,6 +50473,79 @@ pub const DataServer = struct {
         }
     }
 
+    const IncomingMembers = @import("merge_membership_admission.zig").IncomingMembers;
+
+    /// Build a one-round permit from the same intent used by membership
+    /// reconciliation. Existing voters keep their durable decoder floor.
+    /// Probe only additions, outside the Raft mutex, on stable placements.
+    fn probeIncomingMembers(
+        self: *DataServer,
+        scratch: std.mem.Allocator,
+        raft: *antfly.raft.ManagedHttpHostService,
+        intents: []const antfly.raft.PlacementIntent,
+        deadline: u64,
+    ) ![]IncomingMembers {
+        const sm = self.data_raft_apply orelse return &.{};
+        const store = sm.topology_apply_store orelse return &.{};
+        const host = raft.host.http_host.host;
+        const floor = @import("../common/data_raft_protocol.zig").statement_version;
+        var results: std.ArrayListUnmanaged(IncomingMembers) = .empty;
+        const cancellation: antfly.raft.transport.http_common.RequestCancellation = .{ .borrowed = &self.background_jobs_shutdown };
+        if (intents.len == 0) return &.{};
+        const start_slot = self.incoming_probe_start % intents.len;
+        for (0..intents.len) |offset| {
+            const slot = (start_slot + offset) % intents.len;
+            const intent = intents[slot];
+            const group = intent.record.group_id;
+            var proof: IncomingMembers = undefined;
+            const plan = capture: {
+                lockAtomic(&self.data_raft_mutex);
+                defer self.data_raft_mutex.unlock();
+                const status = host.raftStatus(group) orelse continue;
+                if (!host.isLocalLeader(group)) continue;
+                const conf = status.conf_state;
+                if (conf.voters_outgoing.len != 0 or conf.learners_next.len != 0 or conf.auto_leave) continue;
+                if (!antfly.raft.reconciler.intentNeedsMembershipChange(conf, intent)) continue;
+                if (!self.dataRaftProtocolProbeActive(deadline, &cancellation)) break;
+                const changes = try antfly.raft.reconciler.allocIntentMembershipChanges(scratch, conf, intent);
+                var additions: std.ArrayListUnmanaged(u64) = .empty;
+                for (changes) |change| {
+                    if (change.change_type != .remove_node) try additions.append(scratch, change.node_id);
+                }
+                if (additions.items.len == 0) continue;
+                const observation = store.observeMergeMembership(scratch, group) catch continue;
+                if (!observation.installed() or observation.isSealed()) continue;
+                proof = .{
+                    .group = group,
+                    .term = status.hard.current_term,
+                    .incarnation = host.runtime_host.group_incarnations.get(group) orelse continue,
+                    .previous = try conf.clone(scratch),
+                    .target = observation.statement_target orelse continue,
+                    .change = try (raft_engine.core.ConfChangeV2{ .changes = changes }).encode(scratch),
+                };
+                break :capture try self.dataRaftProtocolProbePlanLocked(scratch, raft, group, .{ .voters = additions.items }, host.cfg.local_node_id);
+            };
+            self.incoming_probe_start = slot + 1;
+            const verified = self.dataRaftBatchProtocolPreflight(scratch, plan, floor, deadline, &cancellation);
+            if (verified.activatable_version == floor) try results.append(scratch, proof);
+        }
+        return results.items;
+    }
+
+    fn currentIncomingMembersLocked(self: *DataServer, raft: *antfly.raft.ManagedHttpHostService, proofs: []IncomingMembers, deadline: u64) []const IncomingMembers {
+        if (proofs.len == 0 or self.dataRaftMonotonicNs() >= deadline) return &.{};
+        const host = raft.host.http_host.host;
+        var count: usize = 0;
+        for (proofs) |proof| {
+            if (host.runtime_host.group_incarnations.get(proof.group) != proof.incarnation) continue;
+            const status = host.raftStatus(proof.group) orelse continue;
+            if (status.hard.current_term != proof.term or !host.isLocalLeader(proof.group)) continue;
+            proofs[count] = proof;
+            count += 1;
+        }
+        return proofs[0..count];
+    }
+
     fn syncDataRaftFromSnapshotLocked(self: *DataServer, snapshot: *const antfly.metadata_api.AdminSnapshot, authority: PlacementAuthority) !void {
         self.observeReallocationRequest(snapshot.reallocation_request);
         const raft = self.data_raft orelse return;
@@ -50544,6 +50621,12 @@ pub const DataServer = struct {
             // directly, avoiding topology-index construction and per-group
             // voter/learner duplication while still advancing Raft state.
             const local_intents = self.last_data_raft_local_intents;
+            var scratch = std.heap.ArenaAllocator.init(self.alloc);
+            defer scratch.deinit();
+            // Reserve the second half of the validity window for rechecking
+            // the mount and appending even if the last probe timed out.
+            const probe_deadline = self.dataRaftMonotonicNs() +| std.time.ns_per_s;
+            const proofs = try self.probeIncomingMembers(scratch.allocator(), raft, local_intents, probe_deadline);
             var live = live: {
                 lockAtomic(&self.data_raft_mutex);
                 defer self.data_raft_mutex.unlock();
@@ -50559,6 +50642,10 @@ pub const DataServer = struct {
                 lockAtomic(&self.data_raft_mutex);
                 defer self.data_raft_mutex.unlock();
                 try live.commit(&result);
+                if (self.data_raft_apply) |sm| sm.incoming_members = self.currentIncomingMembersLocked(raft, proofs, probe_deadline +| std.time.ns_per_s);
+                defer if (self.data_raft_apply) |sm| {
+                    sm.incoming_members = &.{};
+                };
                 try raft.host.reconcileMembershipInto(local_intents, &result);
                 if (result.membership_waiting_for_replica == 0)
                     raft.host.finishLiveConvergence(result);
