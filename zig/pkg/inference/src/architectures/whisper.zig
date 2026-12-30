@@ -803,11 +803,8 @@ fn whisperMetalFramesEnabled() bool {
 /// its Q/K/V triples at load. What decides each slot is the provider: a
 /// weight it cannot alias from the checkpoint, a pack its cache has no room
 /// for, or a slot table that is full leaves that projection on the request.
-/// `ANTFLY_METAL_WHISPER_PREPARE_PACKED_QKV=0` leaves all of them there.
 pub fn metalPackedPrefillEnabled() bool {
-    return whisperMetalFramesEnabled() and
-        !platform.env.getenvBool("ANTFLY_METAL_DISABLE_DENSE_QKV_PACKED") and
-        platform.env.getenvBoolDefault("ANTFLY_METAL_WHISPER_PREPARE_PACKED_QKV", true);
+    return whisperMetalFramesEnabled();
 }
 
 /// Layers a decoder frame encodes between hand-offs to the device.

@@ -9837,140 +9837,11 @@ pub const Node = struct {
                 std.debug.print("OCR_REFERENCE {s}\n", .{encoded});
             }
         }
-        // Toggle only after all workers from the previous round have joined.
         // One resident checkpoint and one serial reference remove model-load
-        // and reference-generation drift from old/new throughput comparisons.
-        const policy_flags = [_][:0]const u8{
-            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_RECURRENT_PARALLEL",
-            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_PREFILL_ATTENTION_MPP",
-            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_PREFILL_CORE_NORM",
-            "ANTFLY_METAL_DISABLE_LIGHTONOCR3_RECURRENT_PARALLEL",
-            "ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_ATTENTION_MPP",
-            "ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_CORE_NORM",
-            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_RECURRENT_COALESCING",
-            "ANTFLY_TEST_OCR_STATIC_WORK_ASSIGNMENT",
-            "ANTFLY_LIGHTONOCR3_STATIC_PAGE_ASSIGNMENT",
-            "ANTFLY_LIGHTONOCR3_VISION_BATCH",
-            "ANTFLY_LIGHTONOCR3_PREFILL_BATCH",
-            "ANTFLY_LIGHTONOCR3_VISION_WAIT_US",
-            "ANTFLY_LIGHTONOCR3_PREFILL_WAIT_US",
-            "ANTFLY_LIGHTONOCR3_BATCH_WINDOW",
-            "ANTFLY_LIGHTONOCR3_CONTENTION_WAIT_US",
-            "ANTFLY_METAL_DISABLE_LIGHTONOCR3_DIRECT_CORE_OUTPUT",
-            "ANTFLY_METAL_DISABLE_FRAME_BUFFER_COMPUTE_COPY",
-            "ANTFLY_METAL_DISABLE_LIGHTONOCR3_PACKED_CORE",
-            "ANTFLY_LIGHTONOCR3_WAIT_FOR_PREFILL_PEERS",
-            "ANTFLY_METAL_DISABLE_LIGHTONOCR3_VISION_SLOT_REUSE",
-            "ANTFLY_LIGHTONOCR3_READY_COHORTS",
-            "ANTFLY_METAL_DISABLE_LIGHTONOCR3_WEIGHT_HANDLES",
-            "ANTFLY_LIGHTONOCR3_DISABLE_GATE_PARK",
-            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_FRAME_POLICY",
-            "ANTFLY_LIGHTONOCR3_PREPARED_DECODE",
-            "ANTFLY_LIGHTONOCR3_EXECUTOR",
-            "ANTFLY_LIGHTONOCR3_STEP_EVENTS",
-            "ANTFLY_LIGHTONOCR3_DECODE_WORKSPACE",
-            "ANTFLY_LIGHTONOCR3_ACTIVATION_POOL",
-            "ANTFLY_LIGHTONOCR3_PHASE_PARK",
-            "ANTFLY_LIGHTONOCR3_EXECUTOR_TAIL",
-            "ANTFLY_LIGHTONOCR3_PHASE_FAIR",
-            "ANTFLY_LIGHTONOCR3_EPOCH_AUX",
-            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_PREFILL_FFN",
-            "ANTFLY_METAL_LIGHTONOCR3_BF16_ACTIVATIONS",
-        };
-        var old_flags: [policy_flags.len]?[:0]u8 = @splat(null);
-        var saved_flags: usize = 0;
-        defer for (policy_flags[0..saved_flags], old_flags[0..saved_flags]) |flag, old| {
-            if (old) |value| {
-                _ = Env.setenv(flag, value, 1);
-                allocator.free(value);
-            } else _ = Env.unsetenv(flag);
-        };
-        for (policy_flags, 0..) |flag, i| {
-            if (platform.env.getenv(flag)) |value| old_flags[i] = try allocator.dupeSentinel(u8, value, 0);
-            saved_flags += 1;
-        }
-        var parsed_rounds: ?std.json.Parsed([]const []const u8) = null;
-        defer if (parsed_rounds) |*value| value.deinit();
-        if (platform.env.getenv("ANTFLY_TEST_OCR_POLICY_ROUNDS")) |raw| {
-            parsed_rounds = try std.json.parseFromSlice([]const []const u8, allocator, raw, .{});
-        }
-        const policy_names: []const []const u8 = if (parsed_rounds) |value| value.value else &.{"current"};
-        if (policy_names.len == 0 or policy_names.len > 16) return error.InvalidBenchmarkPolicy;
-        var parsed_prefill_ffn_rounds: ?std.json.Parsed([]const bool) = null;
-        defer if (parsed_prefill_ffn_rounds) |*value| value.deinit();
-        if (platform.env.getenv("ANTFLY_TEST_OCR_PREFILL_FFN_ROUNDS")) |raw| {
-            parsed_prefill_ffn_rounds = try std.json.parseFromSlice([]const bool, allocator, raw, .{});
-            if (parsed_prefill_ffn_rounds.?.value.len != policy_names.len) return error.InvalidBenchmarkPolicy;
-        }
-        var parsed_bf16_rounds: ?std.json.Parsed([]const bool) = null;
-        defer if (parsed_bf16_rounds) |*value| value.deinit();
-        if (platform.env.getenv("ANTFLY_TEST_OCR_BF16_PROJECTION_ROUNDS")) |raw| {
-            parsed_bf16_rounds = try std.json.parseFromSlice([]const bool, allocator, raw, .{});
-            if (parsed_bf16_rounds.?.value.len != policy_names.len) return error.InvalidBenchmarkPolicy;
-        }
+        // and reference-generation drift from throughput comparisons.
+        const policy_names = [_][]const u8{"current"};
         for (policy_names, 0..) |policy, round| {
-            for (policy_flags, old_flags) |flag, old| {
-                const rc = if (old) |value| Env.setenv(flag, value, 1) else Env.unsetenv(flag);
-                if (rc != 0) return error.EnvironmentMutationFailed;
-            }
-            if (!std.mem.eql(u8, policy, "current")) {
-                const engine = std.mem.eql(u8, policy, "engineepoch") or std.mem.eql(u8, policy, "enginetailepoch") or std.mem.eql(u8, policy, "enginetailfair") or std.mem.eql(u8, policy, "enginefullfair") or std.mem.eql(u8, policy, "enginetail") or std.mem.eql(u8, policy, "enginephase") or std.mem.eql(u8, policy, "enginepoolphase") or std.mem.eql(u8, policy, "enginefull") or std.mem.eql(u8, policy, "enginepool") or std.mem.eql(u8, policy, "enginecached") or std.mem.eql(u8, policy, "enginebase") or std.mem.eql(u8, policy, "engineplan") or std.mem.eql(u8, policy, "engineworker") or std.mem.eql(u8, policy, "engineall");
-                const all = engine or std.mem.eql(u8, policy, "on") or std.mem.eql(u8, policy, "coalesced") or std.mem.eql(u8, policy, "static") or std.mem.eql(u8, policy, "batched") or std.mem.eql(u8, policy, "window8") or std.mem.eql(u8, policy, "spin") or std.mem.eql(u8, policy, "copyoff") or std.mem.eql(u8, policy, "direct") or std.mem.eql(u8, policy, "copykernel") or std.mem.eql(u8, policy, "pipelineoff") or std.mem.eql(u8, policy, "packedoff") or std.mem.eql(u8, policy, "readyoff") or std.mem.eql(u8, policy, "visionoff") or std.mem.eql(u8, policy, "ready") or std.mem.eql(u8, policy, "handlesoff") or std.mem.eql(u8, policy, "default") or std.mem.eql(u8, policy, "gateoff") or std.mem.eql(u8, policy, "flags");
-                const recurrent = all or std.mem.eql(u8, policy, "recurrent");
-                const attention = all or std.mem.eql(u8, policy, "attention");
-                const norm = all or std.mem.eql(u8, policy, "norm");
-                if (!all and !recurrent and !attention and !norm and !std.mem.eql(u8, policy, "off")) return error.InvalidBenchmarkPolicy;
-                const enabled = [_]bool{ recurrent, attention, norm, !recurrent, !attention, !norm, std.mem.eql(u8, policy, "coalesced"), std.mem.eql(u8, policy, "static"), std.mem.eql(u8, policy, "static") };
-                for (policy_flags[0..9], enabled) |flag, value| {
-                    if (Env.setenv(flag, if (value) "1" else "0", 1) != 0) return error.EnvironmentMutationFailed;
-                }
-                if (std.mem.eql(u8, policy, "batched")) {
-                    if (Env.setenv(policy_flags[9], "1", 1) != 0 or Env.setenv(policy_flags[10], "1", 1) != 0 or
-                        Env.setenv(policy_flags[11], "20000", 1) != 0 or Env.setenv(policy_flags[12], "20000", 1) != 0) return error.EnvironmentMutationFailed;
-                }
-                if (std.mem.eql(u8, policy, "window8") and Env.setenv(policy_flags[13], "8", 1) != 0) return error.EnvironmentMutationFailed;
-                if (std.mem.eql(u8, policy, "spin") and Env.setenv(policy_flags[14], "0", 1) != 0) return error.EnvironmentMutationFailed;
-                if (Env.setenv(policy_flags[15], if (std.mem.eql(u8, policy, "copyoff") or std.mem.eql(u8, policy, "pipelineoff") or std.mem.eql(u8, policy, "copykernel")) "1" else "0", 1) != 0 or
-                    Env.setenv(policy_flags[16], if (std.mem.eql(u8, policy, "copyoff") or std.mem.eql(u8, policy, "pipelineoff") or std.mem.eql(u8, policy, "direct")) "1" else "0", 1) != 0) return error.EnvironmentMutationFailed;
-                const packed_off = std.mem.eql(u8, policy, "copyoff") or std.mem.eql(u8, policy, "direct") or std.mem.eql(u8, policy, "copykernel") or std.mem.eql(u8, policy, "pipelineoff") or std.mem.eql(u8, policy, "packedoff");
-                if (Env.setenv(policy_flags[17], if (packed_off) "1" else "0", 1) != 0 or
-                    Env.setenv(policy_flags[18], if (std.mem.eql(u8, policy, "pipelineoff") or std.mem.eql(u8, policy, "readyoff")) "1" else "0", 1) != 0) return error.EnvironmentMutationFailed;
-                if (Env.setenv(policy_flags[19], if (std.mem.eql(u8, policy, "pipelineoff") or std.mem.eql(u8, policy, "visionoff")) "1" else "0", 1) != 0) return error.EnvironmentMutationFailed;
-                if (Env.setenv(policy_flags[20], if (std.mem.eql(u8, policy, "ready")) "1" else "0", 1) != 0) return error.EnvironmentMutationFailed;
-                if (Env.setenv(policy_flags[21], if (std.mem.eql(u8, policy, "pipelineoff") or std.mem.eql(u8, policy, "handlesoff") or std.mem.eql(u8, policy, "default") or std.mem.eql(u8, policy, "gateoff") or std.mem.eql(u8, policy, "flags")) "1" else "0", 1) != 0) return error.EnvironmentMutationFailed;
-                if (Env.setenv(policy_flags[22], if (std.mem.eql(u8, policy, "gateoff") or std.mem.eql(u8, policy, "pipelineoff")) "1" else "0", 1) != 0) return error.EnvironmentMutationFailed;
-                if (Env.setenv(policy_flags[23], if (std.mem.eql(u8, policy, "flags")) "1" else "0", 1) != 0) return error.EnvironmentMutationFailed;
-            }
-            if (std.mem.startsWith(u8, policy, "engine")) {
-                const flags = [_][:0]const u8{ "ANTFLY_METAL_ENABLE_LIGHTONOCR3_RECURRENT_COALESCING", "ANTFLY_METAL_ENABLE_LIGHTONOCR3_FRAME_POLICY", "ANTFLY_LIGHTONOCR3_READY_COHORTS", "ANTFLY_LIGHTONOCR3_STEP_EVENTS", "ANTFLY_LIGHTONOCR3_DECODE_WORKSPACE" };
-                for (flags) |flag| if (Env.setenv(flag, "1", 1) != 0) return error.EnvironmentMutationFailed;
-                if (Env.setenv("ANTFLY_LIGHTONOCR3_PREPARED_DECODE", if (std.mem.eql(u8, policy, "engineplan") or std.mem.eql(u8, policy, "engineall") or std.mem.eql(u8, policy, "enginecached") or std.mem.eql(u8, policy, "enginefull") or std.mem.eql(u8, policy, "enginetail") or std.mem.eql(u8, policy, "enginetailfair") or std.mem.eql(u8, policy, "enginefullfair") or std.mem.eql(u8, policy, "engineepoch") or std.mem.eql(u8, policy, "enginetailepoch")) "1" else "0", 1) != 0 or
-                    Env.setenv("ANTFLY_LIGHTONOCR3_EXECUTOR", if (std.mem.eql(u8, policy, "engineworker") or std.mem.eql(u8, policy, "engineall") or std.mem.eql(u8, policy, "enginecached") or std.mem.eql(u8, policy, "enginefull") or std.mem.eql(u8, policy, "enginetail") or std.mem.eql(u8, policy, "enginetailfair") or std.mem.eql(u8, policy, "enginefullfair") or std.mem.eql(u8, policy, "engineepoch") or std.mem.eql(u8, policy, "enginetailepoch")) "1" else "0", 1) != 0) return error.EnvironmentMutationFailed;
-                if (Env.setenv("ANTFLY_LIGHTONOCR3_ACTIVATION_POOL", if (std.mem.eql(u8, policy, "enginepool") or std.mem.eql(u8, policy, "enginecached") or std.mem.eql(u8, policy, "enginepoolphase") or std.mem.eql(u8, policy, "enginefull") or std.mem.eql(u8, policy, "enginetail") or std.mem.eql(u8, policy, "enginetailfair") or std.mem.eql(u8, policy, "enginefullfair") or std.mem.eql(u8, policy, "engineepoch") or std.mem.eql(u8, policy, "enginetailepoch")) "1" else "0", 1) != 0) return error.EnvironmentMutationFailed;
-            }
-            if (std.mem.startsWith(u8, policy, "engine")) {
-                if (Env.setenv("ANTFLY_LIGHTONOCR3_PHASE_PARK", if (std.mem.eql(u8, policy, "enginephase") or std.mem.eql(u8, policy, "enginepoolphase") or std.mem.eql(u8, policy, "enginefull") or std.mem.eql(u8, policy, "enginetail") or std.mem.eql(u8, policy, "enginetailfair") or std.mem.eql(u8, policy, "enginefullfair") or std.mem.eql(u8, policy, "engineepoch") or std.mem.eql(u8, policy, "enginetailepoch")) "1" else "0", 1) != 0) return error.EnvironmentMutationFailed;
-            }
-            if (std.mem.startsWith(u8, policy, "engine")) {
-                if (Env.setenv("ANTFLY_LIGHTONOCR3_EXECUTOR_TAIL", if (std.mem.eql(u8, policy, "enginetail") or std.mem.eql(u8, policy, "enginetailfair") or std.mem.eql(u8, policy, "enginetailepoch")) "1" else "0", 1) != 0) return error.EnvironmentMutationFailed;
-            }
-            if (std.mem.startsWith(u8, policy, "engine")) {
-                if (Env.setenv("ANTFLY_LIGHTONOCR3_PHASE_FAIR", if (std.mem.eql(u8, policy, "enginetailfair") or std.mem.eql(u8, policy, "enginefullfair") or std.mem.eql(u8, policy, "engineepoch") or std.mem.eql(u8, policy, "enginetailepoch")) "1" else "0", 1) != 0) return error.EnvironmentMutationFailed;
-            }
-            if (std.mem.startsWith(u8, policy, "engine")) {
-                if (Env.setenv("ANTFLY_LIGHTONOCR3_EPOCH_AUX", if (std.mem.eql(u8, policy, "engineepoch") or std.mem.eql(u8, policy, "enginetailepoch")) "1" else "0", 1) != 0) return error.EnvironmentMutationFailed;
-            }
             std.debug.print("OCR_POLICY round={d} name={s}\n", .{ round, policy });
-            if (parsed_prefill_ffn_rounds) |rounds| {
-                const enabled = rounds.value[round];
-                if (Env.setenv("ANTFLY_METAL_ENABLE_LIGHTONOCR3_PREFILL_FFN", if (enabled) "1" else "0", 1) != 0) return error.EnvironmentMutationFailed;
-                std.debug.print("OCR_PREFILL_FFN_POLICY round={d} enabled={d}\n", .{ round, @intFromBool(enabled) });
-            }
-            if (parsed_bf16_rounds) |rounds| {
-                const enabled = rounds.value[round];
-                if (Env.setenv("ANTFLY_METAL_LIGHTONOCR3_BF16_ACTIVATIONS", if (enabled) "1" else "0", 1) != 0) return error.EnvironmentMutationFailed;
-                std.debug.print("OCR_BF16_POLICY round={d} enabled={d}\n", .{ round, @intFromBool(enabled) });
-            }
             const latencies = try allocator.alloc(u64, requests);
             defer allocator.free(latencies);
             @memset(latencies, 0);
@@ -10896,7 +10767,6 @@ pub const Node = struct {
         // ordinary Metal page need not enable batched decoder or frame tuning.
         cfg.qwen35_metal_resident_vision = backend == .metal and metal_runtime.appleSimdgroupDeviceDefault() and
             qwen3vl_projector.defaultResidentVisionBudget(cfg) and
-            !platform.env.getenvBool("ANTFLY_METAL_DISABLE_VISION_SDPA_HD64_FLASH_Q32") and
             !platform.env.getenvBool("ANTFLY_QWEN3VL_PROFILE") and
             platform.env.getenv("ANTFLY_QWEN3VL_QUALIFICATION_TRACE_LAYER") == null and
             platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_RESIDENT_VISION_BUDGET", true);

@@ -322,12 +322,8 @@ fn tempDtype(kind: Temp) tensors.DType {
 pub const prefill_chunk_rows = 16;
 const grouped_prefill_chunk_rows = 256;
 
-fn groupedPrefillEnabled() bool {
-    return @import("antfly_platform").env.getenvBoolDefault("ANTFLY_METAL_GROUPED_ROUTED_PREFILL", true);
-}
-
 pub fn preferredPrefillRows() u32 {
-    return if (groupedPrefillEnabled()) grouped_prefill_chunk_rows else prefill_chunk_rows;
+    return grouped_prefill_chunk_rows;
 }
 
 pub fn preferredPromptBatchRows(prompt_tokens: usize) u32 {
@@ -417,7 +413,7 @@ const WorkPlan = struct {
             .projected = @intCast(shape.projected),
             .logits = if (rows == 1) text.unpadded_vocab_size else 0,
         });
-        const groups = if (experts.ordered_dot or (rows > 1 and groupedPrefillEnabled())) try experts.groupElements() else 0;
+        const groups = if (experts.ordered_dot or rows > 1) try experts.groupElements() else 0;
         const attention_plan = try attention.RequestWorkspace.Plan.init(text, rows, max_tokens, reduction_rows);
         return .{
             .rows = rows,
@@ -1137,7 +1133,7 @@ test "Inkling Metal resident decoder runs the released text checkpoint" {
         prefix.len, @as(f64, @floatFromInt(serial_ns)) / 1e6, @as(f64, @floatFromInt(batch_ns)) / 1e6, argmax(candidate), max_delta,
     });
 
-    if (groupedPrefillEnabled()) {
+    {
         const reference_rows = 64;
         const tail_rows = 17;
         var tokens: [grouped_prefill_chunk_rows + tail_rows]i32 = undefined;
@@ -1619,7 +1615,7 @@ test "Inkling Metal resident decoder executes the full visit schedule on a synth
     try std.testing.expectEqual(try tail_plan.prefillWorkspaceBytes(), tail_request.prefillWorkspaceBytes());
     try std.testing.expectEqual(buffers_before_tail, @import("../backends/metal_tensor.zig").memoryStatsSnapshot().device_owned_buffers_created);
     try std.testing.expectEqual(@as(usize, 5), tail_request.state.sequence.committed_tokens);
-    if (groupedPrefillEnabled()) {
+    {
         var group_request: Request = undefined;
         const grouped_plan = (try RequestPlan.initPrefill(&model, 129, 16)).withDeviceSelection();
         try group_request.initWithPlan(a, &model, grouped_plan);
