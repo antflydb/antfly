@@ -378,7 +378,7 @@ pub const Model = struct {
         errdefer model.session.deinit();
         if (config.head == .tdt) {
             const decoder_cb = if (model.decoder_lane) |*opened_lane| &opened_lane.compute else &model.compute;
-            if (parakeet_arch.DeviceDecoder.supported(decoder_cb)) model.device_decoder = try parakeet_arch.DeviceDecoder.init(decoder_cb, allocator, config);
+            if (parakeet_arch.DeviceDecoder.supported(decoder_cb)) model.device_decoder = try parakeet_arch.DeviceDecoder.init(decoder_cb, allocator, config, .{});
         }
         stages[3] = platform.time.monotonicNs();
         errdefer if (model.device_decoder) |*device| device.deinit();
@@ -1282,7 +1282,7 @@ pub const Model = struct {
         const cb = &self.compute;
         var transcript: Assembled = .{ .model = self, .allocator = allocator };
         errdefer transcript.deinit();
-        if (self.session.active() != null and self.device_decoder != null and options.dictionary_sequences.len == 0) {
+        if (self.session.active() != null and self.device_decoder != null) {
             try self.transcribeBatched(allocator, samples, chunk_len, min_piece, max_piece, options, &transcript);
         } else {
             var start: usize = 0;
@@ -1313,7 +1313,7 @@ pub const Model = struct {
                     try lockGate(gate, options.control);
                     defer gate.unlock();
                     var timing = parakeet_arch.Timing{ .encoder_ns = encoded.encoder_ns, .encoder_frames = encoded.frames };
-                    const tokens = try parakeet_arch.decodeHidden(lane_cb orelse cb, allocator, self.config, encoded.hidden, encoded.frames, &timing, piece_options);
+                    const tokens = try parakeet_arch.decodeHidden(lane_cb orelse cb, allocator, self.config, encoded.hidden, encoded.frames, &timing, piece_options, if (self.device_decoder) |*device| device else null);
                     break :planned .{ .tokens = tokens, .timing = timing };
                 } else eager: {
                     const feature_start = platform.time.monotonicNs();
@@ -1322,7 +1322,11 @@ pub const Model = struct {
                     transcript.timing.features_ns += platform.time.monotonicNs() -| feature_start;
                     try lockGate(&self.device_gate, options.control);
                     defer self.device_gate.unlock();
-                    break :eager try parakeet_arch.transcribeFeaturesWithOptions(cb, allocator, self.config, features.data, features.frames, &self.positions, &self.convolutions, self.profile_sections, lane_cb, piece_options);
+                    // The device decoder on its own lane decodes under that
+                    // lane's gate.
+                    if (lane_cb != null) try lockGate(&self.decoder_gate, options.control);
+                    defer if (lane_cb != null) self.decoder_gate.unlock();
+                    break :eager try parakeet_arch.transcribeFeaturesWithOptions(cb, allocator, self.config, features.data, features.frames, &self.positions, &self.convolutions, self.profile_sections, if (self.device_decoder) |*device| device else null, piece_options);
                 };
                 defer piece_transcript.deinit(allocator);
                 try transcript.add(piece_transcript.tokens, start, piece_transcript.timing);
@@ -1349,7 +1353,7 @@ pub const Model = struct {
         transcript.timing.encoder_ns += encoded.encoder_ns;
         transcript.timing.encoder_frames += encoded.frames;
         const job = try self.allocator.create(DecodeJob);
-        job.* = .{ .window = .{ .hidden = encoded.hidden, .frames = encoded.frames, .max_tokens = options.max_tokens } };
+        job.* = .{ .window = .{ .hidden = encoded.hidden, .frames = encoded.frames, .max_tokens = options.max_tokens, .dictionary = options.dictionary_sequences } };
         errdefer self.allocator.destroy(job);
         try jobs.append(allocator, job);
         return job;
@@ -1393,8 +1397,11 @@ pub const Model = struct {
         // weights once for all of them; the calls that carry them find
         // their tokens waiting. With a decoder lane the batch decodes on the
         // lane, beside other callers' encoder forwards.
-        const next_windows: []const []const f32 = options.next_windows;
-        const next_one: ?[]const f32 = options.next;
+        // A dictionary is this call's alone: no window is prepared for, or
+        // taken from, another call.
+        const biased = options.dictionary_sequences.len != 0;
+        const next_windows: []const []const f32 = if (biased) &.{} else options.next_windows;
+        const next_one: ?[]const f32 = if (biased) null else options.next;
         const batch_ahead = self.session.active() != null and (options.encode_ahead orelse platform.env.getenvBoolDefault("ANTFLY_PARAKEET_ENCODE_AHEAD", true));
         // While an earlier call's prepared run lasts, nothing is prepared:
         // the next batch starts when this caller holds none of its windows.
@@ -1415,7 +1422,13 @@ pub const Model = struct {
             if (options.control) |active| try active.check();
             const piece = samples[start..@min(samples.len, start + chunk_len)];
             if (piece.len < min_piece) continue;
-            const taken = if (start == 0) self.takeAhead(options.ahead_owner, piece) else null;
+            var taken = if (start == 0) self.takeAhead(options.ahead_owner, piece) else null;
+            // Tokens decoded with another call's (empty) dictionary do not
+            // serve a biased call.
+            if (biased) if (taken) |ahead| if (ahead.tokens != null) {
+                ahead.deinit(self.allocator);
+                taken = null;
+            };
             if (taken) |ahead| if (ahead.tokens) |tokens| {
                 // An earlier call decoded this window with its own.
                 const job = self.allocator.create(DecodeJob) catch |err| {
@@ -1708,6 +1721,12 @@ pub const CliOptions = struct {
     /// Longer audio is split into equal chunks no longer than this. The
     /// native subsampling convolution caps a chunk near 80 seconds.
     max_chunk_seconds: u32 = 60,
+    /// Comma-separated dictionary entries to bias the TDT decode towards.
+    dictionary: ?[]const u8 = null,
+    /// Run the TDT decoder's forwards without a plan.
+    decoder_eager: bool = false,
+    /// Transcriptions of each file; the first prints its text.
+    repeat: usize = 1,
 };
 
 /// `transcribe <parakeet-dir> <audio>... [--precision f32|f16|q8_0|q4_0|q4_k] [--weights <file>]`.
@@ -1734,6 +1753,16 @@ pub fn transcribeMain(allocator: std.mem.Allocator, io: std.Io, args: []const []
             opts.backend = std.meta.stringToEnum(Backend, args[i]) orelse return error.InvalidBackend;
         } else if (std.mem.eql(u8, arg, "--profile-sections")) {
             opts.profile_sections = true;
+        } else if (std.mem.eql(u8, arg, "--dictionary")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.dictionary = args[i];
+        } else if (std.mem.eql(u8, arg, "--decoder-eager")) {
+            opts.decoder_eager = true;
+        } else if (std.mem.eql(u8, arg, "--repeat")) {
+            i += 1;
+            if (i >= args.len) return error.MissingArgument;
+            opts.repeat = @max(try std.fmt.parseInt(usize, args[i], 10), 1);
         } else if (std.mem.eql(u8, arg, "--max-chunk-seconds")) {
             i += 1;
             if (i >= args.len) return error.MissingArgument;
@@ -1751,16 +1780,43 @@ pub fn transcribeMain(allocator: std.mem.Allocator, io: std.Io, args: []const []
     var model = try Model.load(allocator, io, opts.model_dir, weights, opts.backend, profile_sections);
     defer model.deinit();
     const load_ms = @as(f64, @floatFromInt(platform.time.monotonicNs() -| load_start)) / 1e6;
+    if (opts.decoder_eager) if (model.device_decoder) |*decoder| try decoder.setPlanned(false);
+    const sequences: []const i32 = if (opts.dictionary) |list| try compileCliDictionary(allocator, opts.model_dir, model.config, list) else &.{};
+    defer allocator.free(sequences);
 
     for (paths.items) |path| {
         const bytes = try c_file.readFile(allocator, path);
         defer allocator.free(bytes);
-        const start = platform.time.monotonicNs();
-        var result = try model.transcribeEncoded(bytes, opts.max_chunk_seconds);
-        const elapsed_ns = platform.time.monotonicNs() -| start;
-        defer result.deinit(allocator);
-        try writeJson(allocator, path, weights, opts.backend, &result, elapsed_ns, load_ms, model.weight_bytes, profile_sections);
+        var decoded = try audio.decode(allocator, bytes, .{});
+        defer decoded.deinit();
+        const pcm = try audio.copyOrResample(allocator, decoded.samples, decoded.sample_rate, model.config.sampling_rate);
+        defer allocator.free(pcm);
+        for (0..opts.repeat) |_| {
+            const start = platform.time.monotonicNs();
+            var result = try model.transcribePcmWithOptions(allocator, pcm, opts.max_chunk_seconds, .{ .dictionary_sequences = sequences });
+            const elapsed_ns = platform.time.monotonicNs() -| start;
+            defer result.deinit(allocator);
+            try writeJson(allocator, path, weights, opts.backend, &result, elapsed_ns, load_ms, model.weight_bytes, profile_sections);
+        }
     }
+}
+
+/// `list`'s comma-separated entries as dictionary sequences
+/// (`parakeet_dictionary.compile`), with the model's tokenizer.
+fn compileCliDictionary(allocator: std.mem.Allocator, model_dir: []const u8, config: parakeet.Config, list: []const u8) ![]const i32 {
+    const path = try std.fs.path.join(allocator, &.{ model_dir, "tokenizer.json" });
+    defer allocator.free(path);
+    const bytes = try c_file.readFile(allocator, path);
+    defer allocator.free(bytes);
+    const tokenizer = try @import("inference_hf_tokenizer").HfTokenizer.loadFromBytes(allocator, bytes);
+    defer tokenizer.deinitSelf();
+    var entries: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer entries.deinit(allocator);
+    var it = std.mem.splitScalar(u8, list, ',');
+    while (it.next()) |entry| try entries.append(allocator, entry);
+    const compiled = try @import("architectures/parakeet_dictionary.zig").compile(allocator, tokenizer.tokenizer(), @intCast(config.blank_token_id), entries.items);
+    print("dictionary: {d} of {d} entries used\n", .{ compiled.entries_used, entries.items.len });
+    return compiled.sequences;
 }
 
 fn writeJson(allocator: std.mem.Allocator, path: []const u8, weights: []const u8, backend: Backend, result: *const Model.Result, elapsed_ns: u64, load_ms: f64, weight_bytes: usize, profile_sections: bool) !void {
@@ -2216,6 +2272,187 @@ fn checkConcurrentCallers(a: std.mem.Allocator, model: *Model) !void {
     }
 }
 
+/// The host step loop's tokens (`parakeet_arch.tdtGreedy`) on `reference`.
+fn hostStepLoop(reference: *Model, a: std.mem.Allocator, encoded: Model.Encoded, timing: *parakeet_arch.Timing, options: parakeet_arch.TranscribeOptions) ![]parakeet_arch.Token {
+    const cb = &reference.compute;
+    const hidden = try cb.fromFloat32Shape(encoded.hidden, &.{ @intCast(encoded.frames), @intCast(reference.config.hidden_size) });
+    defer cb.free(hidden);
+    return parakeet_arch.tdtGreedy(cb, a, reference.config, hidden, encoded.frames, timing, options);
+}
+
+/// A dictionary as a user would write one for a recording: the words (and
+/// word pairs) `words` spells, from another hearing of the same speech, and
+/// near spellings of the words `near` spells (a vowel changed, a letter
+/// doubled or added). Their pieces sound like the transcript's, so the
+/// decoder takes some (and completes the phrase) and starts others that
+/// cannot complete (and rewinds).
+fn editingDictionary(a: std.mem.Allocator, model: *Model, model_dir: []const u8, words: []const parakeet_arch.Token, near: []const parakeet_arch.Token) ![]i32 {
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var entries: std.ArrayListUnmanaged([]const u8) = .empty;
+    for ([_][]const parakeet_arch.Token{ words, near }, 0..) |tokens, source| {
+        const ids = try arena.alloc(u32, tokens.len);
+        for (ids, tokens) |*id, token| id.* = token.id;
+        const text = try model.vocab.decode(arena, ids);
+        var it = std.mem.tokenizeAny(u8, text, " ,.!?;:\"");
+        var previous: ?[]const u8 = null;
+        while (it.next()) |word| {
+            defer previous = word;
+            if (source == 0) {
+                try entries.append(arena, word);
+                if (previous) |before| try entries.append(arena, try std.mem.concat(arena, u8, &.{ before, " ", word }));
+                continue;
+            }
+            if (word.len < 4) continue;
+            for (0..word.len) |at| {
+                const c = std.ascii.toLower(word[at]);
+                if (std.mem.indexOfScalar(u8, "aeiou", c) != null) {
+                    const other = try arena.dupe(u8, word);
+                    other[at] = if (c == 'e') 'a' else 'e';
+                    try entries.append(arena, other);
+                } else if (std.ascii.isAlphabetic(c) and at > 0) {
+                    try entries.append(arena, try std.mem.concat(arena, u8, &.{ word[0 .. at + 1], word[at..] }));
+                }
+            }
+            try entries.append(arena, try std.mem.concat(arena, u8, &.{ word, "h" }));
+        }
+    }
+    const path = try std.fs.path.join(a, &.{ model_dir, "tokenizer.json" });
+    defer a.free(path);
+    const bytes = try c_file.readFile(a, path);
+    defer a.free(bytes);
+    const tokenizer = try @import("inference_hf_tokenizer").HfTokenizer.loadFromBytes(a, bytes);
+    defer tokenizer.deinitSelf();
+    const compiled = try @import("architectures/parakeet_dictionary.zig").compile(a, tokenizer.tokenizer(), @intCast(model.config.blank_token_id), entries.items);
+    return @constCast(compiled.sequences);
+}
+
+test "parakeet biased device TDT decoder gives the host step loop's tokens, rewinds and rejected-step limit" {
+    try built_architectures.skipUnless(.parakeet);
+    const model_dir = platform.env.getenv("ANTFLY_PARAKEET_MODEL_DIR") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const weights = try std.fs.path.join(a, &.{ model_dir, "model.safetensors" });
+    defer a.free(weights);
+    var reference = try Model.load(a, null, model_dir, weights, .native, false);
+    defer reference.deinit();
+    var pcm_list: std.ArrayListUnmanaged(f32) = .empty;
+    defer pcm_list.deinit(a);
+    for (0..3) |_| {
+        inline for (.{ "aac-lc-speech-en.m4a.reference.wav", "aac-lc-music.m4a.reference.wav" }) |name| {
+            const bytes = try c_file.readFile(a, "src/testdata/video/codecs/" ++ name);
+            defer a.free(bytes);
+            var decoded = try audio.decode(a, bytes, .{});
+            defer decoded.deinit();
+            const samples = try audio.copyOrResample(a, decoded.samples, decoded.sample_rate, reference.config.sampling_rate);
+            defer a.free(samples);
+            try pcm_list.appendSlice(a, samples);
+        }
+    }
+    var checked: usize = 0;
+    inline for (.{ Backend.native, Backend.metal, Backend.cuda }) |backend| {
+        if (Model.load(a, null, model_dir, weights, backend, false)) |loaded| {
+            var model = loaded;
+            defer model.deinit();
+            if (model.device_decoder) |*device| {
+                // The recording and noisy hearings of it (white noise from
+                // below to above the speech's level). A noisy hearing decodes
+                // with a dictionary of the recording's words, the recording
+                // with the noisiest hearing's; each also has near spellings
+                // of its own words.
+                const clean = pcm_list.items;
+                var power: f64 = 0;
+                for (clean) |x| power += x * x;
+                const rms: f32 = @floatCast(@sqrt(power / @as(f64, @floatFromInt(clean.len))));
+                var noisy: [3][]f32 = undefined;
+                var noisy_made: usize = 0;
+                defer for (noisy[0..noisy_made]) |values| a.free(values);
+                for (&noisy, [_]f32{ 2, 4, 8 }) |*values, level| {
+                    values.* = try a.alloc(f32, clean.len);
+                    noisy_made += 1;
+                    var seed: u32 = 12345;
+                    for (values.*, clean) |*y, x| {
+                        seed = seed *% 1664525 +% 1013904223;
+                        y.* = x + level * rms * (@as(f32, @floatFromInt(seed >> 8)) / 16777216.0 - 0.5);
+                    }
+                }
+                const pieces = [_][]const f32{ clean, noisy[0], noisy[1], noisy[2] };
+                var encodings: [pieces.len]Model.Encoded = undefined;
+                var dictionaries: [pieces.len][]i32 = undefined;
+                var expectations: [pieces.len][]parakeet_arch.Token = undefined;
+                var plains: [pieces.len][]parakeet_arch.Token = undefined;
+                var expected_rejected: [pieces.len]usize = undefined;
+                var made: usize = 0;
+                defer for (encodings[0..made], plains[0..made]) |encoded, plain| {
+                    a.free(encoded.hidden);
+                    a.free(plain);
+                };
+                for (pieces, 0..) |piece, i| {
+                    encodings[i] = try model.encodePcm(a, piece, null);
+                    var plain_timing: parakeet_arch.Timing = .{};
+                    plains[i] = hostStepLoop(&reference, a, encodings[i], &plain_timing, .{}) catch |err| {
+                        a.free(encodings[i].hidden);
+                        return err;
+                    };
+                    made += 1;
+                }
+                var biased_made: usize = 0;
+                defer for (dictionaries[0..biased_made], expectations[0..biased_made]) |dictionary, expected| {
+                    a.free(dictionary);
+                    a.free(expected);
+                };
+                var rejected_max: usize = 0;
+                var edited: usize = 0;
+                for (pieces, 0..) |_, i| {
+                    const plain = plains[i];
+                    dictionaries[i] = try editingDictionary(a, &reference, model_dir, plains[if (i == 0) pieces.len - 1 else 0], plain);
+                    var host_timing: parakeet_arch.Timing = .{};
+                    expectations[i] = hostStepLoop(&reference, a, encodings[i], &host_timing, .{ .dictionary_sequences = dictionaries[i] }) catch |err| {
+                        a.free(dictionaries[i]);
+                        return err;
+                    };
+                    biased_made += 1;
+                    if (!std.mem.eql(u8, std.mem.sliceAsBytes(plain), std.mem.sliceAsBytes(expectations[i]))) edited += 1;
+                    var single: [1]parakeet_arch.DeviceDecoder.Result = .{.{}};
+                    for (0..2) |_| {
+                        try device.decodeBatch(a, &.{.{ .hidden = encodings[i].hidden, .frames = encodings[i].frames, .dictionary = dictionaries[i] }}, &single, null);
+                        const tokens = try single[0].tokens;
+                        defer a.free(tokens);
+                        try std.testing.expectEqualSlices(parakeet_arch.Token, expectations[i], tokens);
+                        try std.testing.expectEqual(host_timing.decode_steps, single[0].steps);
+                    }
+                    expected_rejected[i] = single[0].rejected_steps;
+                    rejected_max = @max(rejected_max, single[0].rejected_steps);
+                    std.debug.print("parakeet {s} biased device TDT: {d} frames, {d} phrases' tokens, {d} tokens ({d} plain), {d} rejected steps\n", .{ @tagName(backend), encodings[i].frames, dictionaries[i].len, expectations[i].len, plain.len, single[0].rejected_steps });
+                }
+                // The dictionary changed a transcript and rewound an edit.
+                try std.testing.expect(edited > 0);
+                try std.testing.expect(rejected_max > 0);
+                // The backend's programs over random dictionaries, which hit
+                // the rejected-step limit, against the step loop's rules.
+                const seen = try parakeet_arch.checkBiasedWalk(&device.cb, a, 200);
+                try std.testing.expect(seen.rewinds > 0 and seen.limits > 0);
+                std.debug.print("parakeet {s} biased walk programs: {d} rewinds, {d} windows at the rejected-step limit\n", .{ @tagName(backend), seen.rewinds, seen.limits });
+                // A biased window among unbiased ones decodes as it does alone.
+                var windows: [3]parakeet_arch.DeviceDecoder.Window = undefined;
+                var results: [3]parakeet_arch.DeviceDecoder.Result = undefined;
+                windows[0] = .{ .hidden = encodings[1].hidden, .frames = encodings[1].frames };
+                windows[1] = .{ .hidden = encodings[0].hidden, .frames = encodings[0].frames, .dictionary = dictionaries[0] };
+                windows[2] = .{ .hidden = encodings[1].hidden, .frames = encodings[1].frames, .dictionary = dictionaries[1] };
+                try device.decodeBatch(a, &windows, &results, null);
+                for (results, [_][]const parakeet_arch.Token{ plains[1], expectations[0], expectations[1] }) |result, expected| {
+                    const tokens = try result.tokens;
+                    defer a.free(tokens);
+                    try std.testing.expectEqualSlices(parakeet_arch.Token, expected, tokens);
+                }
+                try std.testing.expectEqual(expected_rejected[0], results[1].rejected_steps);
+                checked += 1;
+            }
+        } else |err| if (!std.mem.endsWith(u8, @errorName(err), "NotEnabled")) return err;
+    }
+    if (checked == 0) return error.SkipZigTest;
+}
+
 test "parakeet device TDT decoder gives the host step loop's tokens" {
     try built_architectures.skipUnless(.parakeet);
     const model_dir = platform.env.getenv("ANTFLY_PARAKEET_MODEL_DIR") orelse return error.SkipZigTest;
@@ -2258,7 +2495,7 @@ test "parakeet device TDT decoder gives the host step loop's tokens" {
                     const piece = pcm_list.items[range[0]..@min(pcm_list.items.len, range[1])];
                     encodings[i] = try model.encodePcm(a, piece, null);
                     var host_timing: parakeet_arch.Timing = .{};
-                    expectations[i] = parakeet_arch.decodeHidden(&reference.compute, a, model.config, encodings[i].hidden, encodings[i].frames, &host_timing, .{}) catch |err| {
+                    expectations[i] = hostStepLoop(&reference, a, encodings[i], &host_timing, .{}) catch |err| {
                         a.free(encodings[i].hidden);
                         return err;
                     };
@@ -2281,7 +2518,7 @@ test "parakeet device TDT decoder gives the host step loop's tokens" {
                     const encoded = try model.encodePcm(a, piece, null);
                     defer a.free(encoded.hidden);
                     var host_timing: parakeet_arch.Timing = .{};
-                    const expected = try parakeet_arch.decodeHidden(&reference.compute, a, model.config, encoded.hidden, encoded.frames, &host_timing, .{});
+                    const expected = try hostStepLoop(&reference, a, encoded, &host_timing, .{});
                     defer a.free(expected);
                     if (range[0] == 0) try std.testing.expect(expected.len > 0);
                     // Twice: the second relaunches the recorded forwards.

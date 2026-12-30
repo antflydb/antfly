@@ -1769,6 +1769,10 @@ fn tdtWindow() usize {
 
 const transducer_step = @import("antfly_tile").transducer_step;
 
+/// Decoder steps a window's dictionary edits may discard before its
+/// biasing stops.
+pub const max_rejected_dictionary_steps = transducer_step.Dictionary.max_rejected_steps;
+
 /// Windows one `DeviceDecoder` batch holds at most.
 pub const max_tdt_batch = transducer_step.max_batch;
 
@@ -1808,25 +1812,40 @@ fn deviceValues(cb: *const ComputeBackend, allocator: std.mem.Allocator, values:
 /// and the host reads the decode state once per forward. The weights are
 /// read once per iteration for the whole batch, so windows decoded together
 /// cost little more than one. Iterations past a window's end change nothing,
-/// so a forward may run more than a window needs. The walk follows the step
-/// loop (`tdtGreedy`) rule for rule; its tokens and step counts equal the
-/// step loop's.
+/// so a forward may run more than a window needs. A window with a
+/// dictionary (`Window.dictionary`) walks with the dictionary rules
+/// (`transducer_step.biasedAdvance`): its edits and rewinds happen on the
+/// device too, and biased and unbiased windows share a batch.
 ///
 /// A decoder serves one caller at a time. Its tensors belong to `cb`; the
 /// forwards run through `plan` (one recording per iteration count and batch
-/// width, relaunched where the backend can) unless
-/// `ANTFLY_PARAKEET_TDT_PLAN=0`.
+/// width, relaunched where the backend can), or eagerly with
+/// `ANTFLY_INFERENCE_PLAN=0` or `Options.planned = false`.
 pub const DeviceDecoder = struct {
     pub const Window = struct {
         /// Encoder hidden states `[frames, hidden]`.
         hidden: []const f32,
         frames: usize,
         max_tokens: ?usize = null,
+        /// Dictionary phrases (`parakeet_dictionary.compile`), `[length,
+        /// token ids...]` each; empty for none.
+        dictionary: []const i32 = &.{},
     };
 
     pub const Result = struct {
         tokens: anyerror![]Token = error.Unexpected,
         steps: usize = 0,
+        /// Decoder steps dictionary edits discarded.
+        rejected_steps: usize = 0,
+    };
+
+    pub const Options = struct {
+        /// Forwards run through a plan; default `plan.requested()`. Off runs
+        /// the same programs eagerly (the dev CLI's `--decoder-eager`).
+        planned: ?bool = null,
+        /// Keep each label's first-layer input products (`input_table`);
+        /// default on unless `ANTFLY_PARAKEET_TDT_INPUT_TABLE=0`.
+        input_table: ?bool = null,
     };
 
     cb: ComputeBackend,
@@ -1879,6 +1898,15 @@ pub const DeviceDecoder = struct {
     max_frames: usize = 0,
     log_capacity: usize = 0,
     plan: ?*@import("../plan/root.zig").PlanCompute = null,
+    planned: bool = true,
+    /// Dictionary biasing (`transducer_step.Dictionary`), made for the first
+    /// biased batch: each window's phrase table `[capacity, phrase_capacity
+    /// * stride]` and block `[capacity, blockLen(phrase_capacity)]`, and each
+    /// layer's checkpoint rows `[capacity, 2h]`.
+    phrases: ?CT = null,
+    blocks: ?CT = null,
+    checkpoints: []CT = &.{},
+    phrase_capacity: usize = 0,
     /// Iterations per encoder frame the windows decoded so far took (their
     /// steps over their frames, an exponential average): how many
     /// iterations a batch is issued before its state is first read.
@@ -1886,13 +1914,15 @@ pub const DeviceDecoder = struct {
 
     /// Whether `cb` runs the decode programs.
     pub fn supported(cb: *const ComputeBackend) bool {
-        return cb.vtable.transducerJointInput != null and cb.vtable.transducerGreedyAdvance != null and cb.vtable.lstmStepMasked != null;
+        const vt = cb.vtable;
+        return vt.transducerJointInput != null and vt.transducerGreedyAdvance != null and vt.lstmStepMasked != null and
+            vt.transducerBiasedAdvance != null and vt.transducerCheckpointRows != null;
     }
 
     /// Labels whose first-layer input products one load-time product makes.
     const table_block = 1024;
 
-    pub fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config) !DeviceDecoder {
+    pub fn init(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, options: Options) !DeviceDecoder {
         if (!supported(cb)) return error.UnsupportedOperation;
         if (config.duration_count > transducer_step.max_durations) return error.InvalidWeightShape;
         const env = @import("antfly_platform").env;
@@ -1909,7 +1939,7 @@ pub const DeviceDecoder = struct {
         defer scratch.free(table_host);
         if (table_host.len < (@as(usize, config.blank_token_id) + 1) * h) return error.InvalidWeightShape;
         const labels = table_host.len / h;
-        const input_table = layers != 0 and env.getenvBoolDefault("ANTFLY_PARAKEET_TDT_INPUT_TABLE", true);
+        const input_table = layers != 0 and (options.input_table orelse env.getenvBoolDefault("ANTFLY_PARAKEET_TDT_INPUT_TABLE", true));
         const window = @max(tdtWindow(), 1);
         const half = env.getenvBoolDefault("ANTFLY_PARAKEET_TDT_F16", false) and cb.vtable.transducerJointHead != null and
             transducer_step.halfShapes(h, h, capacity * window);
@@ -1966,6 +1996,7 @@ pub const DeviceDecoder = struct {
             .input = try cb.fromFloat32Shape(zeros[0 .. capacity * width], &shapeI32(.{ capacity, width })),
             .hidden = try allocator.alloc(CT, 2 * layers),
             .cell = try allocator.alloc(CT, layers),
+            .planned = options.planned orelse @import("../plan/root.zig").requested(),
         };
         for (0..layers) |layer| {
             self.input_weights[layer] = if (layer == 0 and input_table)
@@ -2005,6 +2036,10 @@ pub const DeviceDecoder = struct {
         inline for (.{ "table", "projector_w", "projector_b", "head_w", "head_b", "encoder_w", "encoder_b", "state", "input" }) |field| cb.free(@field(self, field));
         if (self.projected) |tensor| cb.free(tensor);
         if (self.max_frames != 0) cb.free(self.log);
+        if (self.phrases) |tensor| cb.free(tensor);
+        if (self.blocks) |tensor| cb.free(tensor);
+        for (self.checkpoints) |x| cb.free(x);
+        if (self.checkpoints.len != 0) self.allocator.free(self.checkpoints);
         self.allocator.free(self.blank_row);
         self.allocator.free(self.zeros);
     }
@@ -2039,8 +2074,56 @@ pub const DeviceDecoder = struct {
         self.plan = null;
     }
 
+    /// Run the forwards through a plan, or eagerly (the dev CLI's eager arm).
+    pub fn setPlanned(self: *DeviceDecoder, planned: bool) !void {
+        self.planned = planned;
+        if (!planned) {
+            if (self.plan) |plan| plan.destroy();
+            self.plan = null;
+        }
+        try self.ensurePlan();
+    }
+
+    /// Room for windows of `phrases` dictionary phrases each.
+    fn reserveDictionary(self: *DeviceDecoder, phrases: usize) !void {
+        const D = transducer_step.Dictionary;
+        if (phrases <= self.phrase_capacity) return;
+        if (phrases > D.max_phrases) return error.InvalidInputShape;
+        const capacity: usize = @min(std.mem.alignForward(usize, phrases, 16), D.max_phrases);
+        const h: usize = self.config.decoder_hidden_size;
+        const block = D.blockLen(capacity);
+        const values = try std.heap.page_allocator.alloc(f32, self.capacity * @max(block, 2 * h));
+        defer std.heap.page_allocator.free(values);
+        @memset(values, 0);
+        const table = try self.cb.fromFloat32Shape(values[0 .. self.capacity * capacity * D.stride], &shapeI32(.{ self.capacity, capacity * D.stride }));
+        errdefer self.cb.free(table);
+        const blocks = try self.cb.fromFloat32Shape(values[0 .. self.capacity * block], &shapeI32(.{ self.capacity, block }));
+        errdefer self.cb.free(blocks);
+        if (self.checkpoints.len == 0) {
+            const checkpoints = try self.allocator.alloc(CT, self.cell.len);
+            var made: usize = 0;
+            errdefer {
+                for (checkpoints[0..made]) |x| self.cb.free(x);
+                self.allocator.free(checkpoints);
+            }
+            for (checkpoints) |*x| {
+                x.* = try self.cb.fromFloat32Shape(values[0 .. self.capacity * 2 * h], &shapeI32(.{ self.capacity, 2 * h }));
+                made += 1;
+            }
+            self.checkpoints = checkpoints;
+        }
+        if (self.phrases) |old| self.cb.free(old);
+        if (self.blocks) |old| self.cb.free(old);
+        self.phrases = table;
+        self.blocks = blocks;
+        self.phrase_capacity = capacity;
+        // Recorded forwards name the old tensors.
+        if (self.plan) |plan| plan.destroy();
+        self.plan = null;
+    }
+
     fn ensurePlan(self: *DeviceDecoder) !void {
-        if (self.plan != null or !@import("antfly_platform").env.getenvBoolDefault("ANTFLY_PARAKEET_TDT_PLAN", true)) return;
+        if (self.plan != null or !self.planned) return;
         const plan_mod = @import("../plan/root.zig");
         var options = plan_mod.optionsFor(&self.cb);
         options.adopt_foreign = true;
@@ -2049,8 +2132,9 @@ pub const DeviceDecoder = struct {
 
     /// Reset the state of `batch` windows' rows from host hidden states;
     /// rows past `windows` decode nothing.
-    fn prepare(self: *DeviceDecoder, cb: *const ComputeBackend, windows: []const Window, batch: usize) !void {
+    fn prepare(self: *DeviceDecoder, cb: *const ComputeBackend, windows: []const Window, batch: usize, biased: bool) !void {
         const h: usize = self.config.decoder_hidden_size;
+        if (biased) try self.prepareDictionary(cb, windows, batch);
         for (windows, 0..) |window, b| {
             if (window.frames == 0) continue;
             const encoded = try cb.fromFloat32Shape(window.hidden, &shapeI32(.{ window.frames, self.config.hidden_size }));
@@ -2081,9 +2165,33 @@ pub const DeviceDecoder = struct {
         try cb.cacheWrite(self.state, state, 0, batch, transducer_step.State.len);
     }
 
+    /// Each window's phrase table and an empty block with its phrase count.
+    fn prepareDictionary(self: *DeviceDecoder, cb: *const ComputeBackend, windows: []const Window, batch: usize) !void {
+        const D = transducer_step.Dictionary;
+        const stride = self.phrase_capacity * D.stride;
+        const block = D.blockLen(self.phrase_capacity);
+        const tables = try self.allocator.alloc(f32, batch * stride);
+        defer self.allocator.free(tables);
+        @memset(tables, 0);
+        const blocks = try self.allocator.alloc(f32, batch * block);
+        defer self.allocator.free(blocks);
+        @memset(blocks, 0);
+        for (windows, 0..) |window, b| {
+            const count = try dictionaryPhrases(window.dictionary, tables[b * stride ..][0..stride], self.config.blank_token_id);
+            blocks[b * block + D.phrases] = @floatFromInt(count);
+        }
+        const table_ct = try cb.fromFloat32Shape(tables, &shapeI32(.{ batch, stride }));
+        defer cb.free(table_ct);
+        try cb.cacheWrite(self.phrases.?, table_ct, 0, batch, stride);
+        const block_ct = try cb.fromFloat32Shape(blocks, &shapeI32(.{ batch, block }));
+        defer cb.free(block_ct);
+        try cb.cacheWrite(self.blocks.?, block_ct, 0, batch, block);
+    }
+
     /// `k` loop iterations of `batch` windows; `k` is even, so the hidden
-    /// states end in the buffers they started in.
-    fn iterate(self: *DeviceDecoder, cb: *const ComputeBackend, k: usize, batch: usize) !void {
+    /// states end in the buffers they started in. A biased batch walks with
+    /// the dictionary rules and copies the LSTM rows around its edits.
+    fn iterate(self: *DeviceDecoder, cb: *const ComputeBackend, k: usize, batch: usize, biased: bool) !void {
         const h: usize = self.config.decoder_hidden_size;
         const outputs: usize = self.config.jointOutputs();
         const layers = self.cell.len;
@@ -2126,6 +2234,41 @@ pub const DeviceDecoder = struct {
             else
                 try cb.linear(joint, self.head_w, self.head_b, batch * self.window, h, outputs);
             defer cb.free(logits);
+            if (biased) {
+                if (!try cb.transducerBiasedAdvance(&.{
+                    .logits = logits,
+                    .table = self.table,
+                    .state = self.state,
+                    .log = self.log,
+                    .input = self.input,
+                    .phrases = self.phrases.?,
+                    .block = self.blocks.?,
+                    .window = self.window,
+                    .vocab = self.config.vocab_size,
+                    .outputs = outputs,
+                    .blank = self.config.blank_token_id,
+                    .max_symbols = self.config.max_symbols_per_step,
+                    .width = self.blank_row.len,
+                    .log_capacity = self.log_capacity,
+                    .duration_count = self.config.duration_count,
+                    .durations = self.config.durations,
+                    .phrase_capacity = self.phrase_capacity,
+                    .batch = batch,
+                })) return error.UnsupportedOperation;
+                // The rows this iteration's LSTM steps wrote are the current
+                // ones; the next iteration reads them.
+                for (self.cell, self.checkpoints, 0..) |cell_state, saved, layer| {
+                    if (!try cb.transducerCheckpointRows(&.{
+                        .hidden = self.hidden[2 * layer + 1 - parity],
+                        .cell = cell_state,
+                        .saved = saved,
+                        .state = self.state,
+                        .width = h,
+                        .batch = batch,
+                    })) return error.UnsupportedOperation;
+                }
+                continue;
+            }
             if (!try cb.transducerGreedyAdvance(&.{
                 .logits = logits,
                 .table = self.table,
@@ -2171,7 +2314,7 @@ pub const DeviceDecoder = struct {
     /// Greedy TDT over one window of host hidden states `[t, hidden]`.
     pub fn decode(self: *DeviceDecoder, allocator: std.mem.Allocator, hidden: []const f32, t: usize, timing: ?*Timing, options: TranscribeOptions) ![]Token {
         var result: [1]Result = .{.{}};
-        try self.decodeBatch(allocator, &.{.{ .hidden = hidden, .frames = t, .max_tokens = options.max_tokens }}, &result, options.control);
+        try self.decodeBatch(allocator, &.{.{ .hidden = hidden, .frames = t, .max_tokens = options.max_tokens, .dictionary = options.dictionary_sequences }}, &result, options.control);
         const tokens = try result[0].tokens;
         if (timing) |out| out.decode_steps = result[0].steps;
         return tokens;
@@ -2184,11 +2327,15 @@ pub const DeviceDecoder = struct {
         if (windows.len == 0) return;
         if (windows.len > self.capacity or results.len != windows.len) return error.InvalidInputShape;
         var frames_max: usize = 0;
+        var phrases_max: usize = 0;
         for (windows) |window| {
             if (window.hidden.len != window.frames * self.config.hidden_size) return error.InvalidInputShape;
             frames_max = @max(frames_max, window.frames);
+            phrases_max = @max(phrases_max, try dictionaryPhrases(window.dictionary, null, self.config.blank_token_id));
         }
+        const biased = phrases_max != 0;
         try self.reserve(frames_max);
+        if (biased) try self.reserveDictionary(phrases_max);
         try self.ensurePlan();
         // Batch widths are powers of two, so few forwards are recorded.
         const batch = @min(std.math.ceilPowerOfTwo(usize, windows.len) catch self.capacity, self.capacity);
@@ -2196,22 +2343,26 @@ pub const DeviceDecoder = struct {
             decoder: *DeviceDecoder,
             windows: []const Window,
             batch: usize,
+            biased: bool,
             fn body(c: @This(), cb: *const ComputeBackend) anyerror!void {
-                return c.decoder.prepare(cb, c.windows, c.batch);
+                return c.decoder.prepare(cb, c.windows, c.batch, c.biased);
             }
         };
         const Iterate = struct {
             decoder: *DeviceDecoder,
             k: usize,
             batch: usize,
+            biased: bool,
             fn body(c: @This(), cb: *const ComputeBackend) anyerror!void {
-                return c.decoder.iterate(cb, c.k, c.batch);
+                return c.decoder.iterate(cb, c.k, c.batch, c.biased);
             }
         };
-        var dims: [transducer_step.max_batch + 1]usize = undefined;
+        var dims: [transducer_step.max_batch + 2]usize = undefined;
         dims[0] = batch;
-        for (windows, 1..) |window, i| dims[i] = window.frames;
-        try self.run("parakeet-tdt-prepare", dims[0 .. windows.len + 1], Prepare{ .decoder = self, .windows = windows, .batch = batch }, Prepare.body);
+        // The phrase capacity a biased batch's tables have, else 0.
+        dims[1] = if (biased) self.phrase_capacity else 0;
+        for (windows, 2..) |window, i| dims[i] = window.frames;
+        try self.run("parakeet-tdt-prepare", dims[0 .. windows.len + 2], Prepare{ .decoder = self, .windows = windows, .batch = batch, .biased = biased }, Prepare.body);
         var state: [transducer_step.max_batch * S.len]f32 = @splat(0);
         var iterations: usize = 0;
         var forwards: usize = 0;
@@ -2229,7 +2380,9 @@ pub const DeviceDecoder = struct {
             var left = std.mem.alignForward(usize, @max(target -| iterations, 4), 4);
             while (left != 0) {
                 const k: usize = if (left >= 128) 128 else std.math.floorPowerOfTwo(usize, left);
-                try self.run("parakeet-tdt-iterations", &.{ k, self.window, batch }, Iterate{ .decoder = self, .k = k, .batch = batch }, Iterate.body);
+                if (biased) {
+                    try self.run("parakeet-tdt-biased-iterations", &.{ k, self.window, batch, self.phrase_capacity }, Iterate{ .decoder = self, .k = k, .batch = batch, .biased = true }, Iterate.body);
+                } else try self.run("parakeet-tdt-iterations", &.{ k, self.window, batch }, Iterate{ .decoder = self, .k = k, .batch = batch, .biased = false }, Iterate.body);
                 iterations += k;
                 forwards += 1;
                 left -= k;
@@ -2239,9 +2392,11 @@ pub const DeviceDecoder = struct {
             if (values.len < batch * S.len) return error.InvalidOutputShape;
             @memcpy(state[0 .. batch * S.len], values[0 .. batch * S.len]);
             // Unfinished windows: their frames left at their own rate so far.
+            // A window past its end with an edit pending rewinds next.
             var more: usize = 0;
             for (windows, 0..) |window, b| {
                 const frame: usize = @intFromFloat(state[b * S.len + S.frame]);
+                if (state[b * S.len + S.pending] != 0) more = @max(more, 1);
                 if (frame >= window.frames) continue;
                 const rate = @max(self.iterations_per_frame, @as(f64, @floatFromInt(iterations)) / @as(f64, @floatFromInt(@max(frame, 1))));
                 more = @max(more, @as(usize, @intFromFloat(@ceil(@as(f64, @floatFromInt(window.frames - frame)) * rate))));
@@ -2270,9 +2425,17 @@ pub const DeviceDecoder = struct {
         }
         const log = try self.cb.toFloat32(self.log, self.allocator);
         defer self.allocator.free(log);
+        var rejected: [transducer_step.max_batch]usize = @splat(0);
+        if (biased) {
+            const D = transducer_step.Dictionary;
+            const blocks = try self.cb.toFloat32(self.blocks.?, self.allocator);
+            defer self.allocator.free(blocks);
+            for (rejected[0..windows.len], 0..) |*value, b| value.* = @intFromFloat(blocks[b * D.blockLen(self.phrase_capacity) + D.rejected]);
+        }
         for (windows, results, 0..) |window, *result, b| {
             const count: usize = @intFromFloat(state[b * S.len + S.count]);
             result.steps = @intFromFloat(state[b * S.len + S.steps]);
+            result.rejected_steps = rejected[b];
             if (window.max_tokens) |limit| if (count > limit) {
                 result.tokens = error.InferenceOutputTokensExceeded;
                 continue;
@@ -2289,6 +2452,29 @@ pub const DeviceDecoder = struct {
         }
     }
 };
+
+/// The phrases of `sequences` (`[length, token ids...]` each, as
+/// `parakeet_dictionary.compile` makes them), written to `table` as rows of
+/// `transducer_step.Dictionary.stride` floats when given.
+/// Token ids are below `blank`.
+fn dictionaryPhrases(sequences: []const i32, table: ?[]f32, blank: u32) !usize {
+    const D = transducer_step.Dictionary;
+    var count: usize = 0;
+    var at: usize = 0;
+    while (at < sequences.len) : (count += 1) {
+        const len = sequences[at];
+        if (len < 2 or len > D.max_tokens or at + 1 + @as(usize, @intCast(len)) > sequences.len or count >= D.max_phrases) return error.InvalidDictionaryEntry;
+        const tokens = sequences[at + 1 ..][0..@intCast(len)];
+        for (tokens) |id| if (id < 0 or id >= blank) return error.InvalidDictionaryEntry;
+        if (table) |out| {
+            const row = out[count * D.stride ..][0..D.stride];
+            row[0] = @floatFromInt(len);
+            for (tokens, row[1..][0..tokens.len]) |id, *x| x.* = @floatFromInt(id);
+        }
+        at += 1 + tokens.len;
+    }
+    return count;
+}
 
 pub const Transcript = struct {
     tokens: []Token,
@@ -2378,28 +2564,28 @@ pub fn warmCaches(cb: *const ComputeBackend, allocator: std.mem.Allocator, confi
     }
 }
 
-/// Greedy decoding of host hidden states `[t, hidden]` from `encodeHidden`
-/// on `cb`, which may be a different backend than the encoder's.
-pub fn decodeHidden(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, hidden: []const f32, t: usize, timing: *Timing, options: TranscribeOptions) ![]Token {
+/// Greedy decoding of host hidden states `[t, hidden]` from `encodeHidden`:
+/// CTC on `cb`, TDT on `decoder` (which may run on another backend).
+pub fn decodeHidden(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, hidden: []const f32, t: usize, timing: *Timing, options: TranscribeOptions, decoder: ?*DeviceDecoder) ![]Token {
     const platform = @import("antfly_platform");
     if (hidden.len != t * config.hidden_size) return error.InvalidInputShape;
     const start = platform.time.monotonicNs();
-    const encoded = try cb.fromFloat32Shape(hidden, &shapeI32(.{ t, config.hidden_size }));
-    defer cb.free(encoded);
     const tokens = switch (config.head) {
-        .ctc => try ctcGreedy(cb, allocator, config, encoded, t, options),
-        .tdt => try tdtGreedy(cb, allocator, config, encoded, t, timing, options),
+        .ctc => blk: {
+            const encoded = try cb.fromFloat32Shape(hidden, &shapeI32(.{ t, config.hidden_size }));
+            defer cb.free(encoded);
+            break :blk try ctcGreedy(cb, allocator, config, encoded, t, options);
+        },
+        .tdt => try (decoder orelse return error.UnsupportedOperation).decode(allocator, hidden, t, timing, options),
     };
     timing.decode_ns += platform.time.monotonicNs() -| start;
     if (config.head == .ctc) timing.decode_steps += t;
     return tokens;
 }
 
-pub fn transcribeFeatures(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: []const f32, frames: usize, position_cache: ?*PositionCache, convolution_cache: ?*ConvolutionCache, profile_sections: bool, decoder: ?*const ComputeBackend) !Transcript {
-    return transcribeFeaturesWithOptions(cb, allocator, config, features, frames, position_cache, convolution_cache, profile_sections, decoder, .{});
-}
-
-pub fn transcribeFeaturesWithOptions(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: []const f32, frames: usize, position_cache: ?*PositionCache, convolution_cache: ?*ConvolutionCache, profile_sections: bool, decoder_backend: ?*const ComputeBackend, options: TranscribeOptions) !Transcript {
+/// The encoder over host features on `cb`, then the head: CTC on `cb`, TDT
+/// on `decoder` (the encoder result moves to the host once).
+pub fn transcribeFeaturesWithOptions(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, features: []const f32, frames: usize, position_cache: ?*PositionCache, convolution_cache: ?*ConvolutionCache, profile_sections: bool, decoder: ?*DeviceDecoder, options: TranscribeOptions) !Transcript {
     const platform = @import("antfly_platform");
     var timing = Timing{};
     const start = platform.time.monotonicNs();
@@ -2414,14 +2600,10 @@ pub fn transcribeFeaturesWithOptions(cb: *const ComputeBackend, allocator: std.m
     const tokens = switch (config.head) {
         .ctc => try ctcGreedy(cb, allocator, config, encoded, t, options),
         .tdt => blk: {
-            // The backend that holds the decoder weights, when the encoder's
-            // does not (a Metal decoder lane): the encoder result moves once.
-            const decoder = decoder_backend orelse break :blk try tdtGreedy(cb, allocator, config, encoded, t, &timing, options);
+            const device = decoder orelse return error.UnsupportedOperation;
             const host = try cb.toFloat32(encoded, allocator);
             defer allocator.free(host);
-            const copied = try decoder.fromFloat32Shape(host, &shapeI32(.{ t, config.hidden_size }));
-            defer decoder.free(copied);
-            break :blk try tdtGreedy(decoder, allocator, config, copied, t, &timing, options);
+            break :blk try device.decode(allocator, host, t, &timing, options);
         },
     };
     timing.decode_ns = platform.time.monotonicNs() -| encoded_ns;
@@ -2639,3 +2821,267 @@ test "position cache preserves resident shorter views and its byte budget" {
 }
 
 const built_architectures = @import("built.zig");
+
+/// A stand-in prediction network for the dictionary walk tests: its state is
+/// a 20-bit hash of the labels it consumed, and a joint row is a function of
+/// the state and the frame.
+const FakeDecoder = struct {
+    const vocab = 12;
+    const blank = vocab - 1;
+    const durations = [_]u32{ 0, 1, 2, 3, 4 };
+    const outputs = vocab + durations.len;
+
+    fn mix(state: u32, token: u32) u32 {
+        var x = state *% 0x9e3779b1 +% token *% 0x85ebca6b +% 0x632be5ab;
+        x ^= x >> 15;
+        x *%= 0x2c1b3c6d;
+        x ^= x >> 12;
+        return x & 0xfffff;
+    }
+
+    /// Labels near each other in score, so dictionary edits come often.
+    fn row(seed: u32, state: u32, frame: u32, out: *[outputs]f32) void {
+        var x = mix(mix(seed, state), frame);
+        for (out, 0..) |*value, i| {
+            x = mix(x, @intCast(i));
+            value.* = @as(f32, @floatFromInt(x % 1000)) / 100.0;
+        }
+        // Blank wins about a third of the time.
+        if (x % 3 == 0) out[blank] += 6;
+    }
+};
+
+const StepLoopToken = struct { id: u32, frame: u32, duration: u32 };
+
+/// The step loop's dictionary rules over `FakeDecoder` (the host loop the
+/// device walk replaced, kept as the walk's oracle): tokens, steps and
+/// rejected steps.
+fn fakeStepLoop(a: std.mem.Allocator, seed: u32, frames: u32, sequences: []const i32, out: *std.ArrayListUnmanaged(StepLoopToken)) !struct { steps: usize, rejected: usize } {
+    const F = FakeDecoder;
+    const D = transducer_step.Dictionary;
+    const Checkpoint = struct { frame: u32, symbols: u32, count: usize, plain: u32, duration: u32, step: usize, predictor: u32 };
+    var state: parakeet_dictionary.State = .{};
+    defer state.deinit(a);
+    var saved_state: parakeet_dictionary.State = .{};
+    defer saved_state.deinit(a);
+    var pending: ?Checkpoint = null;
+    var rewind = false;
+    var rejected: usize = 0;
+    var predictor = F.mix(0, F.blank);
+    var frame: u32 = 0;
+    var symbols: u32 = 0;
+    var steps: usize = 0;
+    var logits: [F.outputs]f32 = undefined;
+    while (frame < frames or pending != null) {
+        var id: u32 = undefined;
+        var duration: u32 = undefined;
+        if (rewind or frame >= frames) {
+            const saved = pending.?;
+            predictor = saved.predictor;
+            std.mem.swap(parakeet_dictionary.State, &state, &saved_state);
+            rejected += steps - saved.step;
+            pending = null;
+            rewind = false;
+            out.shrinkRetainingCapacity(saved.count);
+            frame = saved.frame;
+            symbols = saved.symbols;
+            id = saved.plain;
+            duration = saved.duration;
+            if (id != F.blank and rejected < D.max_rejected_steps) _ = try state.advance(a, sequences, id, 0, true);
+        } else {
+            steps += 1;
+            F.row(seed, predictor, frame, &logits);
+            const plain: u32 = @intCast(argmax(logits[0..F.vocab]));
+            id = plain;
+            duration = F.durations[argmax(logits[F.vocab..])];
+            if (sequences.len != 0 and rejected < D.max_rejected_steps) {
+                var complete = false;
+                id = state.choose(sequences, logits[0..F.vocab], plain, F.blank);
+                if (id != F.blank) {
+                    if (plain != id and pending == null) {
+                        try saved_state.matches.resize(a, state.matches.items.len);
+                        @memcpy(saved_state.matches.items, state.matches.items);
+                        pending = .{ .frame = frame, .symbols = symbols, .count = out.items.len, .plain = plain, .duration = duration, .step = steps, .predictor = predictor };
+                    }
+                    complete = try state.advance(a, sequences, id, logits[plain] - logits[id], pending == null);
+                }
+                if (pending) |saved| {
+                    if (complete) {
+                        pending = null;
+                        state.matches.clearRetainingCapacity();
+                    } else if (state.matches.items.len == 0 or frame - saved.frame >= D.max_span_frames or out.items.len - saved.count >= D.max_speculative_tokens) {
+                        rewind = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        if (id != F.blank) {
+            try out.append(a, .{ .id = id, .frame = frame, .duration = duration });
+            predictor = F.mix(predictor, id);
+            symbols += 1;
+        } else if (duration == 0) duration = 1;
+        if (duration == 0 and symbols >= 3) duration = 1;
+        if (duration > 0) symbols = 0;
+        frame += duration;
+    }
+    return .{ .steps = steps, .rejected = rejected };
+}
+
+/// What `checkBiasedWalk` saw over its rounds.
+pub const BiasedWalkSeen = struct { rewinds: usize = 0, limits: usize = 0, unedited: usize = 0 };
+
+/// Random dictionaries over `FakeDecoder` windows, each walked as
+/// `DeviceDecoder` iterates (the biased advance, then the checkpoint copy of
+/// a one-wide LSTM row holding the stand-in state), against the step loop's
+/// rules (`fakeStepLoop`): the same tokens, steps and rejected steps. With
+/// `cb` the walk runs its `transducerBiasedAdvance` and
+/// `transducerCheckpointRows`, else the `lib/tile` reference.
+pub fn checkBiasedWalk(cb: ?*const ComputeBackend, a: std.mem.Allocator, rounds: usize) !BiasedWalkSeen {
+    const F = FakeDecoder;
+    const D = transducer_step.Dictionary;
+    const S = transducer_step.State;
+    var expected: std.ArrayListUnmanaged(StepLoopToken) = .empty;
+    defer expected.deinit(a);
+    var seen: BiasedWalkSeen = .{};
+    for (0..rounds) |round| {
+        const seed: u32 = @intCast(round);
+        // Up to six phrases of two to five labels, from a few labels so they
+        // overlap and share prefixes.
+        var sequences: std.ArrayListUnmanaged(i32) = .empty;
+        defer sequences.deinit(a);
+        var x = F.mix(seed, 77);
+        const phrase_count = 1 + x % 6;
+        for (0..phrase_count) |_| {
+            x = F.mix(x, 1);
+            const len = 2 + x % 4;
+            try sequences.append(a, @intCast(len));
+            for (0..len) |_| {
+                x = F.mix(x, 2);
+                try sequences.append(a, @intCast(x % 5));
+            }
+        }
+        const frames: u32 = 40 + seed % 60;
+        expected.clearRetainingCapacity();
+        const reference = try fakeStepLoop(a, seed, frames, sequences.items, &expected);
+
+        var phrases: [8 * D.stride]f32 = @splat(0);
+        const count = try dictionaryPhrases(sequences.items, &phrases, F.blank);
+        var block: [D.blockLen(8)]f32 = @splat(0);
+        block[D.phrases] = @floatFromInt(count);
+        var state: [S.len]f32 = @splat(0);
+        state[S.frames] = @floatFromInt(frames);
+        state[S.emitted] = 1;
+        const log_capacity = 1024;
+        var log: [log_capacity * transducer_step.log_stride]f32 = @splat(0);
+        var table: [F.vocab]f32 = undefined;
+        for (&table, 0..) |*value, i| value.* = @floatFromInt(i);
+        var input = [_]f32{F.blank};
+        var hidden = [_]f32{0};
+        var cell = [_]f32{0};
+        var saved: [2]f32 = @splat(0);
+        var p = transducer_step.AdvanceParams{ .window = 1, .vocab = F.vocab, .outputs = F.outputs, .blank = F.blank, .max_symbols = 3, .duration_count = F.durations.len, .width = 1, .log_capacity = log_capacity, .batch = 1, .durations = @splat(0) };
+        for (F.durations, 0..) |d, i| p.durations[i] = d;
+        // The backend's copies of the walk's tensors.
+        const Device = struct { state: CT, log: CT, input: CT, table: CT, phrases: CT, block: CT, hidden: CT, cell: CT, saved: CT };
+        var device: ?Device = null;
+        if (cb) |backend| device = .{
+            .state = try backend.fromFloat32Shape(&state, &shapeI32(.{ 1, S.len })),
+            .log = try backend.fromFloat32Shape(&log, &shapeI32(.{ log_capacity, transducer_step.log_stride })),
+            .input = try backend.fromFloat32Shape(&input, &shapeI32(.{ 1, 1 })),
+            .table = try backend.fromFloat32Shape(&table, &shapeI32(.{ F.vocab, 1 })),
+            .phrases = try backend.fromFloat32Shape(&phrases, &shapeI32(.{ 1, phrases.len })),
+            .block = try backend.fromFloat32Shape(&block, &shapeI32(.{ 1, block.len })),
+            .hidden = try backend.fromFloat32Shape(&hidden, &shapeI32(.{ 1, 1 })),
+            .cell = try backend.fromFloat32Shape(&cell, &shapeI32(.{ 1, 1 })),
+            .saved = try backend.fromFloat32Shape(&saved, &shapeI32(.{ 1, 2 })),
+        };
+        defer if (device) |d| inline for (@typeInfo(Device).@"struct".field_names) |name| cb.?.free(@field(d, name));
+        var logits: [F.outputs]f32 = undefined;
+        var iterations: usize = 0;
+        var rewinds: usize = 0;
+        while (state[S.frame] < state[S.frames] or state[S.pending] != 0) : (iterations += 1) {
+            if (iterations >= 100_000) return error.TestUnexpectedResult;
+            if (state[S.emitted] != 0) hidden[0] = @floatFromInt(F.mix(@intFromFloat(hidden[0]), @intFromFloat(input[0])));
+            F.row(seed, @intFromFloat(hidden[0]), @intFromFloat(@min(state[S.frame], state[S.frames] - 1)), &logits);
+            if (device) |d| {
+                const backend = cb.?;
+                const row = try backend.fromFloat32Shape(&hidden, &shapeI32(.{ 1, 1 }));
+                defer backend.free(row);
+                try backend.cacheWrite(d.hidden, row, 0, 1, 1);
+                const logits_ct = try backend.fromFloat32Shape(&logits, &shapeI32(.{ 1, F.outputs }));
+                defer backend.free(logits_ct);
+                if (!try backend.transducerBiasedAdvance(&.{
+                    .logits = logits_ct,
+                    .table = d.table,
+                    .state = d.state,
+                    .log = d.log,
+                    .input = d.input,
+                    .phrases = d.phrases,
+                    .block = d.block,
+                    .window = 1,
+                    .vocab = F.vocab,
+                    .outputs = F.outputs,
+                    .blank = F.blank,
+                    .max_symbols = 3,
+                    .width = 1,
+                    .log_capacity = log_capacity,
+                    .duration_count = F.durations.len,
+                    .durations = p.durations,
+                    .phrase_capacity = 8,
+                })) return error.UnsupportedOperation;
+                if (!try backend.transducerCheckpointRows(&.{ .hidden = d.hidden, .cell = d.cell, .saved = d.saved, .state = d.state, .width = 1 })) return error.UnsupportedOperation;
+                inline for (.{ .{ "state", &state }, .{ "input", &input }, .{ "hidden", &hidden } }) |pair| {
+                    const values = try backend.toFloat32(@field(d, pair[0]), a);
+                    defer a.free(values);
+                    @memcpy(pair[1], values[0..pair[1].len]);
+                }
+            } else {
+                transducer_step.biasedAdvance(f32, &logits, &table, &state, &log, &input, &phrases, &block, .{ .advance = p, .phrase_capacity = 8 });
+                transducer_step.checkpointRows(&hidden, &cell, &saved, &state, .{ .width = 1, .batch = 1 });
+            }
+            if (state[S.checkpoint] == transducer_step.Checkpoint.restore) rewinds += 1;
+        }
+        if (device) |d| {
+            inline for (.{ .{ "log", &log }, .{ "block", &block } }) |pair| {
+                const values = try cb.?.toFloat32(@field(d, pair[0]), a);
+                defer a.free(values);
+                @memcpy(pair[1], values[0..pair[1].len]);
+            }
+        }
+        const tokens: usize = @intFromFloat(state[S.count]);
+        try std.testing.expectEqual(expected.items.len, tokens);
+        for (expected.items, 0..) |token, i| {
+            const entry = log[i * transducer_step.log_stride ..][0..3];
+            try std.testing.expectEqual(token.id, @as(u32, @intFromFloat(entry[0])));
+            try std.testing.expectEqual(token.frame, @as(u32, @intFromFloat(entry[1])));
+            try std.testing.expectEqual(token.duration, @as(u32, @intFromFloat(entry[2])));
+        }
+        try std.testing.expectEqual(reference.steps, @as(usize, @intFromFloat(state[S.steps])));
+        try std.testing.expectEqual(reference.rejected, @as(usize, @intFromFloat(block[D.rejected])));
+        seen.rewinds += rewinds;
+        if (reference.rejected >= D.max_rejected_steps) seen.limits += 1;
+        if (rewinds == 0 and reference.rejected == 0) seen.unedited += 1;
+    }
+    return seen;
+}
+
+test "biased TDT walk and checkpoint rows give the step loop's tokens, rewinds and rejected-step limit" {
+    try built_architectures.skipUnless(.parakeet);
+    const seen = try checkBiasedWalk(null, std.testing.allocator, 200);
+    // The rounds exercised rewinds, the rejected-step limit and edit-free
+    // windows.
+    try std.testing.expect(seen.rewinds > 0);
+    try std.testing.expect(seen.limits > 0);
+    try std.testing.expect(seen.unedited > 0);
+}
+
+test "biased TDT walk on the native backend's ops gives the step loop's tokens" {
+    try built_architectures.skipUnless(.parakeet);
+    const plan_mod = @import("../plan/root.zig");
+    const a = std.testing.allocator;
+    var native = try plan_mod.TestBackend.init(a);
+    defer native.deinit(a);
+    const seen = try checkBiasedWalk(&native.cb, a, 200);
+    try std.testing.expect(seen.rewinds > 0 and seen.limits > 0);
+}
