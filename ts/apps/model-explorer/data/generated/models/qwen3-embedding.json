@@ -404,10 +404,7 @@
      "kernels": [
       "antfly_attention_f32_dense_causal_sg_q16_f16kv_gqa2"
      ],
-     "envFlagNames": [
-      "ANTFLY_METAL_DISABLE_DENSE_CAUSAL_SG_ATTENTION_Q16",
-      "ANTFLY_METAL_DISABLE_DENSE_CAUSAL_SG_ATTENTION_F16KV"
-     ],
+     "envFlagNames": [],
      "backend": "metal",
      "fusedOps": []
     },

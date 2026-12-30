@@ -639,9 +639,7 @@ retrying current work; future pressure retries once after the current wave.
 Codec/control/runtime failures do not retry. CPU/single-threaded execution stays
 sequential. Profiling adds synchronization and is separate from throughput.
 
-Controls: `ANTFLY_METAL_DISABLE_GEMMA4_VISION_FLASH=1`,
-`ANTFLY_METAL_DISABLE_GEMMA4_VISION_FRAMES=1`,
-`ANTFLY_GEMMA4_DISABLE_IMAGE_BROKER=1`, `prepare_ahead=false` (or benchmark
+Controls: `ANTFLY_GEMMA4_DISABLE_IMAGE_BROKER=1`, `prepare_ahead=false` (or benchmark
 `--prepare-ahead off`). `ANTFLY_GEMMA4_IMAGE_BROKER_TRACE=1` reports cohort grids;
 `ANTFLY_GEMMA4_VISION_PROFILE=1` and `ANTFLY_METAL_TRACE_DISPATCH_PROFILE=1`
 are diagnostic. [Measurements](../../../docs/design/inference/media-throughput-results.json)
