@@ -1196,6 +1196,7 @@ pub const Status = enum(u32) {
     identified_receipt_absent = 1241,
     sync_policy_unsatisfied = 1242,
     identified_batch_unsupported = 1243,
+    timeline_topology_busy = 1244,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.

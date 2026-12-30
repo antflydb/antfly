@@ -1881,7 +1881,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 effective_req.graph_writes.len != 0 or effective_req.graph_deletes.len != 0))
             {
                 const topology_read = try batchProbe(&batch_probe, self);
-                try @import("relational/integrity/topology.zig").requireWriteUnfenced(topology_read);
+                const topology = @import("relational/integrity/topology.zig");
+                topology.requireWriteUnfenced(topology_read) catch |err| {
+                    // A replicated topology fence is part of the ordered prefix.
+                    // Its refusal must advance the same receipt on every voter.
+                    // Local writer contention cannot establish that outcome.
+                    if (err == error.IntegrityTopologyBusy and opts.timeline_clock != null and
+                        opts.ordered_apply_receipt != null and !timeline_merge and
+                        try topology.current(topology_read) != null) return error.TimelineTopologyBusy;
+                    return err;
+                };
             }
 
             // A pending coalescer flush may itself run a complete nested batch and

@@ -5333,6 +5333,11 @@ pub const ProvisionedKernelOwnerSource = struct {
         var lease = try self.acquireOrderedApplyLease(alloc, group_id, target.table, descriptor, decoded.needsGraphReplayIndexes(), position);
         defer lease.deinit();
         decoded.applied_row_commit = lease.owner().statementAtRaftEntryWithAdmission(target.table, fence, decoded.stamp, decoded.seal_body orelse decoded.topology_body orelse decoded.owner_control_body orelse decoded.participant_body orelse decoded.merge_copy_body orelse rows orelse "", position.term, position.index, .{ .worker = worker, .client = decoded.client_receipt }) catch |err| {
+            if (err == error.TimelineTopologyBusy and decoded.rows != null) {
+                decoded.control_rejection = error.IntegrityTopologyBusy;
+                lease.entry.apply_handoff_until_ns.store(0, .release);
+                return;
+            }
             if (decoded.topology_body != null) switch (err) {
                 error.IntegrityTopologyBusy, error.IntegrityTopologyChanged, error.IntegrityTopologyFenceMissing, error.IntegrityTopologyCompleted, error.IntegrityCatalogChanged => |rejection| {
                     decoded.control_rejection = rejection;

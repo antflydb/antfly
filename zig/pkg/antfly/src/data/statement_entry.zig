@@ -898,6 +898,7 @@ pub fn applyMutationWithAdmission(db: anytype, fence: *const Fence, receipt: loc
     if (try db.timelineRejection(receipt, lineage)) |reason| switch (reason) {
         .intent_conflict => return error.IntentConflict,
         .version_conflict => return if (frozen) error.TimelineVersionConflict else error.InvalidTimelineRecord,
+        .topology_busy => return error.TimelineTopologyBusy,
         else => return error.InvalidTimelineRecord,
     };
     return Stamp.applyWithAdmission(db, fence, receipt, stamp, rows, bypass, order) catch |err| {
@@ -907,10 +908,16 @@ pub fn applyMutationWithAdmission(db: anytype, fence: *const Fence, receipt: loc
         const rejected: visibility.Rejection = switch (err) {
             error.IntentConflict => .intent_conflict,
             error.StalePreparedTimelineVote => if (frozen) .version_conflict else return err,
+            error.TimelineTopologyBusy => .topology_busy,
             else => return err,
         };
         try db.recordTimelineRejectionWithAdmission(receipt, lineage, rejected, order);
-        return if (rejected == .version_conflict) error.TimelineVersionConflict else error.IntentConflict;
+        return switch (rejected) {
+            .version_conflict => error.TimelineVersionConflict,
+            .intent_conflict => error.IntentConflict,
+            .topology_busy => error.TimelineTopologyBusy,
+            else => unreachable,
+        };
     };
 }
 

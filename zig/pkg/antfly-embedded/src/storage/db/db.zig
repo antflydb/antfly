@@ -11183,6 +11183,7 @@ pub const DB = struct {
             writes[n] = marker.bind(identity, if (rejected) |r| switch (r.reason) {
                 .intent_conflict => .intent_conflict,
                 .version_conflict => .version_conflict,
+                .topology_busy => .topology_busy,
                 else => return error.InvalidTimelineRecord,
             } else null);
             n += 1;
@@ -212987,6 +212988,47 @@ test "storage.db snapshot admission recovers ordered history controls without as
     try std.testing.expectEqualDeep(recovered.progress, (try db.probeMountedTimeline(lineage, recovered.bounds)).?.progress);
     try db.applyOrderedTimelineMutation(.{ .timestamp_ns = 8, .writes = &.{.{ .key = "after", .value = "{}" }} }, .{ .term = 2, .index = 4 }, .{ .lineage = lineage, .physical = 8 }, true);
     try std.testing.expectEqual(@as(u64, 4), (try db.probeMountedTimeline(lineage, recovered.bounds)).?.progress.position.index);
+}
+
+test "storage.db snapshot admission records the refusal of an identified row during a backup fence" {
+    const F = TimelineMergeTest;
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("timeline-backup-refusal");
+    defer dir.cleanup();
+    const client = try types.ClientReceipt.init("docs", 11, 42, @splat(3));
+    const refused: OrderedApplyReceipt = .{ .term = 1, .index = 3 };
+    const frozen = blk: {
+        var db = try DB.open(a, dir.path(), F.options);
+        defer db.close();
+        const baseline = try F.init(true).start(&db);
+        const identity = try db.relationalTopologyIdentity();
+        const fence: @import("relational/integrity/topology_contract.zig").Fence = .{
+            .transition_id = 1,
+            .attempt = 1,
+            .admission_epoch = identity.next_epoch,
+            .owner_group_id = 11,
+            .peer_group_id = 11,
+            .role = .backup_snapshot,
+            .namespace = identity.namespace,
+            .catalog_digest = identity.catalog_digest,
+        };
+        try db.applyOrderedTimelineTopology(.{ .relational_topology = .{ .fence = fence, .action = .begin } }, .{ .term = 1, .index = 2 }, baseline.owner.lineage, true);
+        try std.testing.expectError(error.TimelineTopologyBusy, db.applyOrderedTimelineMutationWithAdmission(.{
+            .source_producer = .ordinary,
+            .writes = &.{.{ .key = "doc", .value = F.payload }},
+            .timestamp_ns = 70,
+            .document_version_scheme = .revision_v1,
+            .sync_level = .write,
+        }, refused, F.clock, true, .{ .client = client }));
+        try db.recordTimelineRejectionWithAdmission(refused, baseline.owner.lineage, .topology_busy, .{ .client = client });
+        break :blk fence;
+    };
+    var db = try DB.open(a, dir.path(), F.options);
+    defer db.close();
+    try std.testing.expectEqual(F.visibility.Rejection.topology_busy, (try db.timelineRejection(refused, F.clock.lineage)).?);
+    try db.applyOrderedTimelineTopology(.{ .relational_topology = .{ .fence = frozen, .action = .cancel } }, .{ .term = 2, .index = 4 }, F.clock.lineage, true);
+    const history = try apply_receipts.clientHistory(a, db.core.store, client);
+    try std.testing.expectError(error.IntegrityTopologyBusy, types.mutation_admission.recorded(types.mutation_admission.decide(client.digest, history, .{})));
 }
 
 test "storage.db snapshot admission commits backup fences with timeline progress and preserves the visibility clock" {

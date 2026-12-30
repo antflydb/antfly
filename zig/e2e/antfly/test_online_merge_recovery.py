@@ -3032,7 +3032,12 @@ def _exercise_backup_owner_reply(
                         ):
                             continue
                         assert blocked.status_code == 409, responses
-                        assert blocked.json()["code"] == "integrity_topology_busy"
+                        assert blocked.headers.get("content-type", "").startswith(
+                            "application/json"
+                        ), responses
+                        assert blocked.json()["code"] == "integrity_topology_busy", (
+                            responses
+                        )
                         return api
                     return None
 

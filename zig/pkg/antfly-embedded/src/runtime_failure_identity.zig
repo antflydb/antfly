@@ -437,6 +437,7 @@ const mappings = [_]Mapping{
     .{ .status = .invalid_timeline_baseline, .err = error.InvalidTimelineBaseline },
     .{ .status = .capacity_unavailable, .err = error.CapacityUnavailable },
     .{ .status = .timeline_version_conflict, .err = error.TimelineVersionConflict },
+    .{ .status = .timeline_topology_busy, .err = error.TimelineTopologyBusy },
     .{ .status = .timeline_artifact_epoch_changed, .err = error.TimelineArtifactEpochChanged },
     .{ .status = .timeline_artifact_scope_changed, .err = error.TimelineArtifactScopeChanged },
     .{ .status = .timeline_artifact_invalid_command, .err = error.TimelineArtifactInvalidCommand },
