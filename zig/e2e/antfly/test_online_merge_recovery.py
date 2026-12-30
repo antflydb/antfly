@@ -2433,6 +2433,17 @@ def _proxy_links(request, monkeypatch, fault, *, peers_only=False):
                 self.upstream_session.close()
                 super().finish()
 
+            def handle_one_request(self):
+                # Quorum probes can disconnect unused or idle sockets before
+                # sending a request. Keep failures during a request visible.
+                self.raw_requestline = None
+                try:
+                    super().handle_one_request()
+                except ConnectionResetError:
+                    if self.raw_requestline is not None:
+                        raise
+                    self.close_connection = True
+
             def forward(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
                 # Only inspect owner control traffic; Raft payloads pass

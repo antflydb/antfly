@@ -1757,6 +1757,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "distributed query reacquires authoritative routing",
         "distributed query rejects a stale physical range",
         "distributed query transport failures become one retryable availability condition",
+        "truncated upstream reads are unavailable",
+        "peer routing only penalizes endpoint transport failures",
         "remote lookup transport failures preserve read availability without retrying",
         "remote group query",
         "public graph metric borrowed wire document authority rejects missing capability",
