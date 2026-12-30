@@ -4635,7 +4635,7 @@ pub const PreparedSingleToken = struct {
         pub fn header(self: @This()) Dense.ProgramSpec {
             const p = self.program;
             const c = p.config;
-            return .{ .family = .florence, .phase = .decode, .geometry = .{ .layers = c.decoder_layers, .width = c.d_model, .heads = c.decoder_attention_heads, .ffn_dim = c.decoder_ffn_dim, .vocab_size = c.vocab_size, .encoder_rows = p.encoder_rows, .capacity = p.capacity, .query_rows = 1 }, .semantics = .{ .epsilon = 1e-5, .activation = .gelu_exact, .norm_order = .post, .position_offset = @intCast(bart_position_offset), .global_final_norm = p.weights.final_norm != null }, .parameters = &.{} };
+            return .{ .phase = .decode, .geometry = .{ .layers = c.decoder_layers, .width = c.d_model, .heads = c.decoder_attention_heads, .ffn_dim = c.decoder_ffn_dim, .vocab_size = c.vocab_size, .encoder_rows = p.encoder_rows, .capacity = p.capacity, .query_rows = 1 }, .semantics = .{ .epsilon = 1e-5, .position_offset = @intCast(bart_position_offset), .global_final_norm = p.weights.final_norm != null }, .parameters = &.{} };
         }
         pub fn len(self: @This()) usize {
             return 6 + self.program.weights.layers.len * 26 + (if (self.program.weights.final_norm != null) @as(usize, 2) else 0);
@@ -4776,7 +4776,7 @@ pub const PreparedSingleToken = struct {
         }
         fn bind(self: @This(), a: std.mem.Allocator, spec: *const Dense.ProgramSpec) ![]Dense.BoundParameter {
             const expected_header = self.header();
-            if (spec.family != expected_header.family or spec.phase != expected_header.phase or !std.meta.eql(spec.geometry, expected_header.geometry) or !std.meta.eql(spec.semantics, expected_header.semantics) or spec.parameters.len != self.len()) return error.DenseDefinitionChanged;
+            if (spec.phase != expected_header.phase or !std.meta.eql(spec.geometry, expected_header.geometry) or !std.meta.eql(spec.semantics, expected_header.semantics) or spec.parameters.len != self.len()) return error.DenseDefinitionChanged;
             const result = try a.alloc(Dense.BoundParameter, spec.parameters.len);
             errdefer a.free(result);
             for (spec.parameters, result, 0..) |declared, *bound, index| {
@@ -4913,7 +4913,7 @@ pub const PreparedSingleToken = struct {
             self.cache.?.assigned = schedule;
             return;
         };
-        if (spec.family != .florence or spec.phase != .decode or spec.geometry.query_rows != 1 or spec.semantics.activation != .gelu_exact or spec.semantics.norm_order != .post or spec.semantics.epsilon != 1e-5 or spec.semantics.position_offset != bart_position_offset) return error.DenseDefinitionChanged;
+        if (spec.phase != .decode or spec.geometry.query_rows != 1 or spec.semantics.epsilon != 1e-5 or spec.semantics.position_offset != bart_position_offset) return error.DenseDefinitionChanged;
         var builder = if (storage) |owned| Dense.Builder.initSpecStorage(self.allocator, &self.backend, preparation, owned, bound) else Dense.Builder.initSpec(self.allocator, &self.backend, preparation, spec, bound);
         defer builder.deinit();
         const nodes = try Dense.authorSemanticGraph(&builder);
