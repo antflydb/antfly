@@ -147,7 +147,6 @@ __device__ __forceinline__ void antfly_bf16_rows_projection(
         else reinterpret_cast<__nv_bfloat16*>(out)[index] = __float2bfloat16_rn(value);
     }
 }
-
 // Q8_0 weights: each weight row is `k` INT8 codes followed by its
 // `k / 32` F16 block scales (`q8_row_bytes`). A 32-wide chunk is one
 // block: lane (g, t) loads eight codes of weight rows g and g + 8 of each
@@ -270,21 +269,9 @@ extern "C" __global__ void __launch_bounds__(split * 32) name( \
     out_type* out, const __nv_bfloat16* x, const uint8_t* w, unsigned rows, unsigned k, unsigned n \
 ) { antfly_bf16_rows::antfly_q8_rows_projection<f32, split, tiles, groups>(out, x, w, rows, k, n); }
 
-ANTFLY_Q8_ROWS_ENTRY(antfly_q8_rows_projection_f32_split8, true, 8, 1, 1, float)
-ANTFLY_Q8_ROWS_ENTRY(antfly_q8_rows_projection_f32_split8_rows16, true, 8, 1, 2, float)
-ANTFLY_Q8_ROWS_ENTRY(antfly_q8_rows_projection_f32_split8_rows24, true, 8, 1, 3, float)
-ANTFLY_Q8_ROWS_ENTRY(antfly_q8_rows_projection_f32_split8_tiles4, true, 8, 4, 1, float)
-ANTFLY_Q8_ROWS_ENTRY(antfly_q8_rows_projection_f32_split8_tiles4_rows16, true, 8, 4, 2, float)
-ANTFLY_Q8_ROWS_ENTRY(antfly_q8_rows_projection_f32_split8_tiles4_rows24, true, 8, 4, 3, float)
 ANTFLY_Q8_ROWS_ENTRY(antfly_q8_rows_projection_f32_split32, true, 32, 1, 1, float)
 ANTFLY_Q8_ROWS_ENTRY(antfly_q8_rows_projection_f32_split32_rows16, true, 32, 1, 2, float)
 ANTFLY_Q8_ROWS_ENTRY(antfly_q8_rows_projection_f32_split32_rows24, true, 32, 1, 3, float)
-ANTFLY_Q8_ROWS_ENTRY(antfly_q8_rows_projection_bf16_split8, false, 8, 1, 1, __nv_bfloat16)
-ANTFLY_Q8_ROWS_ENTRY(antfly_q8_rows_projection_bf16_split8_rows16, false, 8, 1, 2, __nv_bfloat16)
-ANTFLY_Q8_ROWS_ENTRY(antfly_q8_rows_projection_bf16_split8_rows24, false, 8, 1, 3, __nv_bfloat16)
-ANTFLY_Q8_ROWS_ENTRY(antfly_q8_rows_projection_bf16_split8_tiles4, false, 8, 4, 1, __nv_bfloat16)
-ANTFLY_Q8_ROWS_ENTRY(antfly_q8_rows_projection_bf16_split8_tiles4_rows16, false, 8, 4, 2, __nv_bfloat16)
-ANTFLY_Q8_ROWS_ENTRY(antfly_q8_rows_projection_bf16_split8_tiles4_rows24, false, 8, 4, 3, __nv_bfloat16)
 ANTFLY_Q8_ROWS_ENTRY(antfly_q8_rows_projection_bf16_split32, false, 32, 1, 1, __nv_bfloat16)
 ANTFLY_Q8_ROWS_ENTRY(antfly_q8_rows_projection_bf16_split32_rows16, false, 32, 1, 2, __nv_bfloat16)
 ANTFLY_Q8_ROWS_ENTRY(antfly_q8_rows_projection_bf16_split32_rows24, false, 32, 1, 3, __nv_bfloat16)
