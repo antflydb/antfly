@@ -199,6 +199,7 @@ type comparisonSet struct {
 	// Available coverage against v1 still binds both frozen references for
 	// review. Only v1 is the serving baseline in this comparison.
 	availableV1        bool
+	checkDecisions     bool
 	report             *failureReport
 	primary, secondary *literalBaseline
 	previewPage        int

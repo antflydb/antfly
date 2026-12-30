@@ -354,10 +354,10 @@ func inspectTranscript(ctx context.Context, client *http.Client, tableURL, id, a
 	return binding, literal, nil
 }
 
-// Available coverage also checks for decisions on now-unflagged pages. Hold versions for
+// Both coverage policies check decisions on now-unflagged pages. Hold versions for
 // one window, never transcripts or the corpus-wide decision history.
 type verificationChecks struct {
-	availableV1                              bool
+	checkDecisions                           bool
 	fragments                                map[string]any
 	heads                                    *reviewHeads
 	readError                                error
