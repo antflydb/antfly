@@ -86,8 +86,8 @@ pub const Runtime = struct {
     /// Loaded by the first request with an image and kept until close.
     tower: ?vision_ops.Vision = null,
     plan: ?*plan_mod.PlanCompute = null,
-    config_path: []u8,
-    shard_path: []u8,
+    /// Where the tower's weights are read on first use.
+    tower_source: TowerSource,
     eos: u32,
     /// The checkpoint's DSpark drafter (`mtp.safetensors`), when the
     /// manifest has one. It holds one request's context at a time
@@ -108,7 +108,24 @@ pub const Runtime = struct {
     /// for those not yet waiting, so their steps share one batched step.
     active_greedy: std.atomic.Value(u32) = .init(0),
 
+    const TowerSource = union(enum) {
+        checkpoint: struct { config: []u8, shard: []u8 },
+        /// The projector GGUF, null when the manifest has none.
+        gguf: ?[]u8,
+
+        fn deinit(self: TowerSource, allocator: std.mem.Allocator) void {
+            switch (self) {
+                .checkpoint => |paths| {
+                    allocator.free(paths.config);
+                    allocator.free(paths.shard);
+                },
+                .gguf => |path| if (path) |p| allocator.free(p),
+            }
+        }
+    };
+
     pub fn load(allocator: std.mem.Allocator, manifest: *const Manifest, kind: opener.Backend) !backends.Session {
+        if (manifest.usesGgufWeights()) return loadGguf(allocator, manifest, kind);
         const config_path = manifest.config_path orelse return error.NoModelFileFound;
         const shard_path = manifest.inkling2_shard_path orelse return error.NoModelFileFound;
         var source = try checkpoint.Checkpoint.openFiles(allocator, config_path, shard_path);
@@ -120,13 +137,15 @@ pub const Runtime = struct {
             .kind = kind,
             .opened = undefined,
             .model = undefined,
-            .config_path = try allocator.dupe(u8, config_path),
-            .shard_path = undefined,
+            .tower_source = undefined,
             .eos = source.config.value.eos_token_id,
         };
-        errdefer allocator.free(self.config_path);
-        self.shard_path = try allocator.dupe(u8, shard_path);
-        errdefer allocator.free(self.shard_path);
+        {
+            const config = try allocator.dupe(u8, config_path);
+            errdefer allocator.free(config);
+            self.tower_source = .{ .checkpoint = .{ .config = config, .shard = try allocator.dupe(u8, shard_path) } };
+        }
+        errdefer self.tower_source.deinit(allocator);
         self.opened = try opener.open(allocator, std.Io.Threaded.global_single_threaded.io(), kind);
         errdefer self.opened.close(allocator);
         var adapter: ?@import("inkling2_lora_merge.zig").Adapter = if (manifest.inkling2_adapter_config_path) |config|
@@ -143,15 +162,45 @@ pub const Runtime = struct {
             self.resident_bytes +|= dspark.weightBytes(self.model.text.vocab_size);
         };
         errdefer if (self.draft) |*draft| draft.deinit(&self.opened.cb);
-        if (platform.env.getenvBoolDefault("ANTFLY_INKLING2_OPS_PLAN", true)) {
-            var options = plan_mod.optionsFor(&self.opened.cb);
-            options.adopt_foreign = true;
-            self.plan = plan_mod.PlanCompute.create(allocator, self.opened.cb, options) catch |err| blk: {
-                std.log.warn("Inkling ops plan unavailable: {s}", .{@errorName(err)});
-                break :blk null;
-            };
-        }
+        self.plan = createPlan(allocator, &self.opened.cb);
         return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    /// The released GGUF (`inkling2_ops.Model.loadGguf`) and its projector:
+    /// no adapters and no DSpark drafter.
+    fn loadGguf(allocator: std.mem.Allocator, manifest: *const Manifest, kind: opener.Backend) !backends.Session {
+        if (manifest.inkling2_adapter_config_path != null) return error.UnsupportedInkling2Checkpoint;
+        const path = manifest.gguf_path orelse return error.NoModelFileFound;
+        var source = try @import("inkling2_gguf.zig").Model.open(allocator, path);
+        defer source.deinit();
+        const self = try allocator.create(Runtime);
+        errdefer allocator.destroy(self);
+        self.* = .{
+            .allocator = allocator,
+            .kind = kind,
+            .opened = undefined,
+            .model = undefined,
+            .tower_source = .{ .gguf = if (manifest.gguf_projector_path) |p| try allocator.dupe(u8, p) else null },
+            .eos = source.eos,
+        };
+        errdefer self.tower_source.deinit(allocator);
+        self.opened = try opener.open(allocator, std.Io.Threaded.global_single_threaded.io(), kind);
+        errdefer self.opened.close(allocator);
+        self.model = try inkling2.Model.loadGguf(&self.opened.cb, allocator, &source);
+        errdefer self.model.deinit(&self.opened.cb);
+        self.resident_bytes = source.reader.mapped.data.len;
+        self.plan = createPlan(allocator, &self.opened.cb);
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    fn createPlan(allocator: std.mem.Allocator, backend_cb: *const ops.ComputeBackend) ?*plan_mod.PlanCompute {
+        if (!platform.env.getenvBoolDefault("ANTFLY_INKLING2_OPS_PLAN", true)) return null;
+        var options = plan_mod.optionsFor(backend_cb);
+        options.adopt_foreign = true;
+        return plan_mod.PlanCompute.create(allocator, backend_cb.*, options) catch |err| {
+            std.log.warn("Inkling ops plan unavailable: {s}", .{@errorName(err)});
+            return null;
+        };
     }
 
     pub fn fromSession(session: backends.Session) ?*Runtime {
@@ -166,9 +215,14 @@ pub const Runtime = struct {
     /// the gate.
     fn loadTower(self: *Runtime) !*const vision_ops.Vision {
         if (self.tower) |*tower| return tower;
-        var source = try checkpoint.Checkpoint.openFiles(self.allocator, self.config_path, self.shard_path);
-        defer source.deinit();
-        self.tower = try vision_ops.Vision.load(self.cb(), &source);
+        switch (self.tower_source) {
+            .checkpoint => |paths| {
+                var source = try checkpoint.Checkpoint.openFiles(self.allocator, paths.config, paths.shard);
+                defer source.deinit();
+                self.tower = try vision_ops.Vision.load(self.cb(), &source);
+            },
+            .gguf => |path| self.tower = try vision_ops.Vision.loadGguf(self.cb(), self.allocator, path orelse return error.NoModelFileFound),
+        }
         return &self.tower.?;
     }
 
@@ -293,8 +347,7 @@ pub const Runtime = struct {
         if (self.tower) |*tower| tower.deinit(self.cb());
         self.model.deinit(self.cb());
         self.opened.close(self.allocator);
-        self.allocator.free(self.config_path);
-        self.allocator.free(self.shard_path);
+        self.tower_source.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 };
