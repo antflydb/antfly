@@ -65,7 +65,7 @@ pub const Reader = enum {
     }
 
     /// Single unpadded query. Inputs and result are row-major F32.
-    pub fn read(self: Reader, cb: *const ops.ComputeBackend, a: A, docs: []const f32, question: []const f32) ![]f32 {
+    pub fn readTensor(self: Reader, cb: *const ops.ComputeBackend, a: A, docs: []const f32, question: []const f32) !ops.CT {
         const cfg = self.config();
         const d = cfg.embedding_dim;
         const n = docs.len / d;
@@ -80,13 +80,18 @@ pub const Reader = enum {
         const mask = try a.alloc(bool, n);
         defer a.free(mask);
         @memset(mask, false);
-        const y = try pipeline.forward(cb, a, cfg, .{
+        return pipeline.forward(cb, a, cfg, .{
             .documents = x,
             .question = q,
             .padding_mask = mask,
             .batch = 1,
             .num_documents = n,
         }, null);
+    }
+
+    pub fn read(self: Reader, cb: *const ops.ComputeBackend, a: A, docs: []const f32, question: []const f32) ![]f32 {
+        const cfg = self.config();
+        const y = try self.readTensor(cb, a, docs, question);
         defer cb.free(y);
         const result = try cb.toFloat32(y, a);
         errdefer a.free(result);
@@ -100,11 +105,17 @@ pub const Reader = enum {
 /// PyTorch stores Q, K, V consecutively along the output axis, biases included.
 /// A sink takes ownership of the expanded F32 allocation on success.
 pub fn load(a: A, bytes: []const u8, sink: anytype) !Reader {
+    return loadWithCheckpoint(a, bytes, null, sink);
+}
+
+pub fn loadWithCheckpoint(a: A, bytes: []const u8, checkpoint: ?[]const u8, sink: anytype) !Reader {
     const reader = try Reader.identify(bytes);
+    if (checkpoint != null and reader == .qwen) return error.ExpectedGemmarilla;
     const parsed = try safe.parseHeader(a, bytes);
     var header = parsed.header;
     defer header.deinit();
-    const payload = bytes[@intCast(parsed.data_offset)..];
+    const offset: usize = @intCast(parsed.data_offset);
+    const payload = if (checkpoint) |data| try @import("../models/gemmarilla_checkpoint.zig").verify(data, reader.checkpointDigest(), bytes[0..offset], bytes.len - offset) else bytes[offset..];
     var it = header.tensors.iterator();
     while (it.next()) |entry| {
         const name = entry.key_ptr.*;
@@ -123,6 +134,11 @@ pub fn load(a: A, bytes: []const u8, sink: anytype) !Reader {
                 try std.fmt.bufPrint(&buf, "{s}.{c}_proj.{s}", .{ name[0..pos], "qkv"[i], name[pos + ".in_proj_".len ..] })
             else
                 name;
+            // Saving uses the same Q/K/V boundaries in reverse.
+            if (comptime @hasDecl(@TypeOf(sink), "writeRange")) {
+                try sink.writeRange(key, offset + @as(usize, @intCast(t.data_start)) + i * stride, stride);
+                continue;
+            }
             const chunk = raw[i * stride ..][0..stride];
             const values = try a.alloc(f32, stride / @as(usize, if (t.dtype == .bf16) 2 else 4));
             errdefer a.free(values);
@@ -131,6 +147,9 @@ pub fn load(a: A, bytes: []const u8, sink: anytype) !Reader {
             } else {
                 @memcpy(std.mem.sliceAsBytes(values), chunk);
             }
+            if (checkpoint != null) for (values) |v| {
+                if (!std.math.isFinite(v)) return error.NonfiniteReaderWeight;
+            };
             try sink.put(key, dims, values);
         }
     }

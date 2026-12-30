@@ -63,9 +63,9 @@ encoder and normalization as the text path. The runner writes 16 rows of
 "$RUN" --cuda "$GEMMARILLA/model.safetensors" input.f32 > memory.f32
 ```
 
-## Fine-tune the projection on CUDA
+## Fine-tune the reader on CUDA
 
-The development command trains the final 768-to-2,560 projection and bias
+By default the development command trains the final 768-to-2,560 projection and bias
 (1,968,640 F32 parameters). The query slots, attention blocks, encoder and
 decoder stay frozen. Start with a released Gemmarilla SafeTensors file.
 The original reader remains unchanged.
@@ -138,6 +138,41 @@ path rebuilds the graph per example and transfers embeddings and input
 gradients through host memory. Budget for the decoder and its activation
 gradients. Check held-out answers before using an adapter in production.
 
+### Train the whole reader
+
+Add `--full-reader` to either objective. This trains all 18,523,648 F32
+parameters, including the learned slots, question conditioning, document
+normalization, both attention and feed-forward blocks, final normalization
+and memory projection. The encoder, decoder and evidence teacher remain
+frozen. Training uses the deterministic serving forward pass with dropout
+disabled. The trainer differentiates it once per document count and reuses
+the most recent graph while that count stays the same.
+
+```sh
+"$DEV" gpt train-gemmarilla --model "$GEMMARILLA/model.safetensors" \
+  evidence.jsonl support.safetensors --full-reader --epochs 3
+
+"$DEV" gpt train-gemmarilla --model "$GEMMARILLA/model.safetensors" \
+  answers.jsonl support-qa.safetensors --full-reader --decoder "$DECODER" \
+  --resume support.safetensors
+```
+
+Full-reader output is a SafeTensors file with the 37 original tensor names
+and shapes. The trainer rejoins the three attention projections and their
+biases when saving. Use `--resume` with the same training mode and released
+base. This restores weights and starts Adam with fresh moments.
+
+To serve a full checkpoint, set `reader_checkpoint` to its absolute path on
+the Gemmarilla worker and keep `reader` set to the original release. Omit
+`projection_adapter`. Restart the worker. The loader checks the original
+header and verifies the SHA-256 hashes of the base and the trained payload
+in the metadata. Rewriting the file with a different serializer can change
+its header and invalidate it. Only use trusted checkpoints.
+
+To include the CUDA training and serving round trip in the focused tests,
+set `ANTFLY_TEST_GEMMARILLA_READER` to the released file before running
+`test-inference` with `-Dtest-architectures=gpt -Dcuda=true -Dtest-filter=Gemmarilla`.
+
 ### Initial GB10 checks
 
 A Debug CUDA smoke run used the general reader, one fixed example per
@@ -152,3 +187,20 @@ were 3.36 and 3.32 respectively. The native loss after two updates and
 reload was 0.1681. Changing only the first target token raised the starting
 loss to 6.8742. These are single-example checks of the training path.
 They do not measure retrieval quality or generalization.
+
+### Full-reader GB10 checks
+
+On the same two-document evidence fixture, full-reader MSE fell from
+0.647401 to 0.382933 after five updates and reload. The PyTorch reference
+used the released reader in evaluation mode, the same frozen target, Adam
+at 1e-5 and global norm clipping at 1. Across all 18,523,648 parameters the
+maximum absolute difference was 1.69e-6 or less. The CUDA trainer also
+completed a step with 4,096 documents using repeated passages.
+
+On the one-document answer fixture, the native full-reader run started at
+0.2229 cross-entropy with gradient norm 5.80. The BF16 PyTorch decoder gave
+0.2173 and 6.06. After two native updates the reloaded checkpoint scored
+0.0936. The projection and full-reader paths use different CUDA operations
+for the reader forward pass, so their initial answer losses can differ.
+These figures describe individual training examples. Use a separate test
+set for model selection.

@@ -13,8 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Projection-only tuning. Gradients arrive at the 16 memory rows. The reader
-//! stays immutable so it can also act as the teacher on gold-only evidence.
+//! Both tuning modes own copies of the trainable parameters. The released
+//! reader remains immutable for evidence distillation.
 const std = @import("std");
 const p = @import("../models/gemmarilla_projection.zig");
 const ops = @import("../ops/ops.zig");
@@ -24,9 +24,13 @@ const A = std.mem.Allocator;
 const reader = @import("../pipelines/memorilla.zig");
 const Reader = @import("../pipelines/gemmarilla.zig").Reader;
 
-pub fn features(a: A, cb: *const CB, variant: Reader, rows: []const f32) !CT {
+pub fn validateRows(variant: Reader, rows: []const f32) !void {
     if (variant == .qwen or rows.len % p.input != 0 or rows.len < 2 * p.input or rows.len > 4097 * p.input) return error.InvalidTrainingVectors;
     for (rows) |x| if (!std.math.isFinite(x)) return error.InvalidTrainingVectors;
+}
+
+pub fn features(a: A, cb: *const CB, variant: Reader, rows: []const f32) !CT {
+    try validateRows(variant, rows);
     const n = rows.len / p.input - 1;
     const q = try cb.fromFloat32Shape(rows[0..p.input], &.{ 1, p.input });
     defer cb.free(q);
@@ -38,13 +42,13 @@ pub fn features(a: A, cb: *const CB, variant: Reader, rows: []const f32) !CT {
     return reader.forwardSlots(cb, a, variant.config(), .{ .question = q, .documents = docs, .padding_mask = mask, .batch = 1, .num_documents = n }, null);
 }
 
-const Param = struct {
+pub const Param = struct {
     value: CT,
     m: CT,
     v: CT,
     count: usize,
 
-    fn init(cb: *const CB, name: []const u8, count: usize, shape: []const i32) !Param {
+    pub fn init(cb: *const CB, name: []const u8, count: usize, shape: []const i32) !Param {
         const frozen = try cb.getWeight(name);
         defer cb.free(frozen);
         const param = try zeroParam(cb, count, shape);
@@ -53,7 +57,7 @@ const Param = struct {
         return param;
     }
 
-    fn deinit(self: Param, cb: *const CB) void {
+    pub fn deinit(self: Param, cb: *const CB) void {
         cb.free(self.value);
         cb.free(self.m);
         cb.free(self.v);
@@ -105,13 +109,7 @@ pub const Projection = struct {
         defer cb.free(dw);
         const db = try cb.primReduceSum(dy, &.{0}, &.{ p.slots, p.output });
         defer cb.free(db);
-        const norm = scale * @sqrt(try cb.trainingSumSquaresManyF32(&.{ .{ .tensor = dw, .elem_count = p.weights }, .{ .tensor = db, .elem_count = p.output } }));
-        if (!std.math.isFinite(norm)) return error.NonfiniteGradient;
-        const opts = ops.TrainingAdamWBatchOptions{ .lr = lr, .beta1 = 0.9, .beta2 = 0.999, .eps = 1e-8, .weight_decay = 0, .grad_scale = scale / @max(1, norm) };
-        const next = try std.math.add(u32, self.step, 1);
-        try cb.trainingAdamWManyF32(&.{ self.weight.adam(dw, next, opts), self.bias.adam(db, next, opts) }, opts);
-        self.step = next;
-        return norm;
+        return updateParams(cb, &.{ self.weight, self.bias }, &.{ dw, db }, &self.step, scale, lr);
     }
 
     pub fn encode(self: Projection, a: A, base: [64]u8) ![]u8 {
@@ -122,6 +120,24 @@ pub const Projection = struct {
         return p.encode(a, base, w, b);
     }
 };
+
+// Split Q/K/V weights and biases turn 37 released tensors into 49.
+pub const tensor_count = 49;
+
+pub fn updateParams(cb: *const CB, params: []const Param, gradients: []const CT, step: *u32, scale: f32, lr: f32) !f32 {
+    if (params.len != gradients.len or params.len > tensor_count) return error.InvalidGradientCount;
+    var squares: [tensor_count]ops.TrainingSumSquaresInput = undefined;
+    var updates: [tensor_count]ops.TrainingAdamWBatchInput = undefined;
+    for (params, gradients, 0..) |param, grad, i| squares[i] = .{ .tensor = grad, .elem_count = param.count };
+    const norm = scale * @sqrt(try cb.trainingSumSquaresManyF32(squares[0..params.len]));
+    if (!std.math.isFinite(norm)) return error.NonfiniteGradient;
+    const opts = ops.TrainingAdamWBatchOptions{ .lr = lr, .beta1 = 0.9, .beta2 = 0.999, .eps = 1e-8, .weight_decay = 0, .grad_scale = scale / @max(1, norm) };
+    const next = try std.math.add(u32, step.*, 1);
+    for (params, gradients, 0..) |param, grad, i| updates[i] = param.adam(grad, next, opts);
+    try cb.trainingAdamWManyF32(updates[0..params.len], opts);
+    step.* = next;
+    return norm;
+}
 
 pub const Gradient = struct { loss: f32, dy: CT, scale: f32 };
 
@@ -137,9 +153,7 @@ pub fn distill(a: A, cb: *const CB, variant: Reader, rows: []const f32, gold: []
         seen.set(index);
         @memcpy(docs[i * p.input ..][0..p.input], rows[(index + 1) * p.input ..][0..p.input]);
     }
-    const target = try variant.read(cb, a, docs, rows[0..p.input]);
-    defer a.free(target);
-    const tensor = try cb.fromFloat32Shape(target, &.{ p.slots, p.output });
+    const tensor = try variant.readTensor(cb, a, docs, rows[0..p.input]);
     defer cb.free(tensor);
     const dy = try cb.primSubtract(prediction, tensor);
     errdefer cb.free(dy);

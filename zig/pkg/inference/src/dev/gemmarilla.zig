@@ -19,6 +19,7 @@ const trainer = @import("../finetune/gemmarilla.zig");
 const service = @import("../server/gemmarilla_service.zig");
 const file = @import("../util/c_file.zig");
 const A = std.mem.Allocator;
+const checkpoint = @import("../models/gemmarilla_checkpoint.zig");
 const projection = @import("../models/gemmarilla_projection.zig");
 
 const Example = struct {
@@ -29,16 +30,23 @@ const Example = struct {
 };
 
 pub fn train(a: A, io: std.Io, args: direct.Args) !void {
+    if (comptime !@import("build_options").enable_cuda) return error.CudaNotEnabled;
+    var full_reader = false;
     if (args.rest.len < 2) return error.MissingDatasetOrOutput;
     var lr: f32 = 1e-5;
     var epochs: usize = 1;
     var decoder: ?[]const u8 = null;
     var resume_path: ?[]const u8 = null;
     var i: usize = 2;
-    while (i < args.rest.len) : (i += 2) {
+    while (i < args.rest.len) : (i += 1) {
+        if (std.mem.eql(u8, args.rest[i], "--full-reader")) {
+            full_reader = true;
+            continue;
+        }
         if (i + 1 == args.rest.len) return error.MissingArgument;
         const key = args.rest[i];
         const val = args.rest[i + 1];
+        i += 1;
         if (std.mem.eql(u8, key, "--epochs")) {
             epochs = try std.fmt.parseInt(usize, val, 10);
         } else if (std.mem.eql(u8, key, "--lr")) {
@@ -56,12 +64,16 @@ pub fn train(a: A, io: std.Io, args: direct.Args) !void {
     defer base.destroy();
     if (base.reader == .qwen) return error.ExpectedGemmarilla;
     const cb = &base.cb;
-    var model = try trainer.Projection.init(cb);
-    defer model.deinit();
+    var full = if (full_reader) try @import("../finetune/gemmarilla_full.zig").Full.init(a, base) else null;
+    defer if (full) |*m| m.deinit();
+    var head = if (full_reader) null else try trainer.Projection.init(cb);
+    defer if (head) |m| m.deinit();
+    const template = if (full_reader) try file.readFileMax(a, args.model, checkpoint.max_size) else null;
+    defer if (template) |data_| a.free(data_);
     if (resume_path) |path| {
-        const bytes = try file.readFileMax(a, path, projection.size);
+        const bytes = try file.readFileMax(a, path, if (full_reader) checkpoint.max_size else projection.size);
         defer a.free(bytes);
-        try model.warmStart(a, try projection.Adapter.parse(bytes, base.reader.checkpointDigest()));
+        if (full) |*m| try m.warmStart(template.?, bytes) else try head.?.warmStart(a, try projection.Adapter.parse(bytes, base.reader.checkpointDigest()));
     }
     const factory = @import("../architectures/session_factory.zig");
     const dec = if (decoder) |dir| try factory.createCudaSession(a, dir) else null;
@@ -81,10 +93,12 @@ pub fn train(a: A, io: std.Io, args: direct.Args) !void {
             const bytes = try file.readFileMax(temp, item.vectors, 4097 * projection.input * 4);
             if (bytes.len % (projection.input * 4) != 0) return error.InvalidTrainingVectors;
             const rows = std.mem.bytesAsSlice(f32, @as([]align(4) const u8, @alignCast(bytes)));
-            const x = try trainer.features(temp, cb, base.reader, rows);
-            defer cb.free(x);
-            const y = try model.project(x);
-            defer cb.free(y);
+            var tape = if (full) |*m| try m.forward(rows) else null;
+            defer if (tape) |*t| t.deinit();
+            const x = if (head != null) try trainer.features(temp, cb, base.reader, rows) else null;
+            defer if (x) |v| cb.free(v);
+            const y = if (tape) |*t| try t.logits(0) else try head.?.project(x.?);
+            defer if (tape == null) cb.free(y);
             const g = if (backend) |*d| blk: {
                 if (item.evidence.len != 0 or d.kind() != .cuda) return error.InvalidTrainingExample;
                 break :blk try @import("../finetune/gemmarilla_answer.zig").gradient(a, d, factory.getGptConfig(dec.?) orelse return error.ExpectedGemma, cb, y, item.prompt_ids, item.answer_ids);
@@ -94,15 +108,15 @@ pub fn train(a: A, io: std.Io, args: direct.Args) !void {
             };
             defer cb.free(g.dy);
             if (!std.math.isFinite(g.loss)) return error.NonfiniteLoss;
-            const norm = try model.update(x, g.dy, g.scale, lr);
+            const norm = if (full) |*m| try m.update(&tape.?, line, g, lr) else try head.?.update(x.?, g.dy, g.scale, lr);
             loss += g.loss;
             examples += 1;
-            std.debug.print("step={d} loss={d:.8} grad_norm={d:.8}\n", .{ model.step, g.loss, norm });
+            std.debug.print("step={d} loss={d:.8} grad_norm={d:.8}\n", .{ if (full) |*m| m.step else head.?.step, g.loss, norm });
         }
         if (examples == 0) return error.EmptyTrainingSet;
         std.debug.print("epoch={d} examples={d} mean_loss={d:.8}\n", .{ epoch + 1, examples, loss / @as(f64, @floatFromInt(examples)) });
     }
-    const bytes = try model.encode(a, base.reader.checkpointDigest());
+    const bytes = if (full) |*m| try m.encode(template.?) else try head.?.encode(a, base.reader.checkpointDigest());
     defer a.free(bytes);
     const out = try std.Io.Dir.cwd().createFile(io, args.rest[1], .{ .exclusive = true });
     errdefer std.Io.Dir.cwd().deleteFile(io, args.rest[1]) catch {};

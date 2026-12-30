@@ -31,6 +31,7 @@ const common = @import("memorilla_service.zig");
 const Cuda = if (@import("build_options").enable_cuda) @import("../ops/cuda/cuda_compute.zig").CudaCompute else void;
 pub const Policy = copy.Policy;
 
+const checkpoint = @import("../models/gemmarilla_checkpoint.zig");
 const projection = @import("../models/gemmarilla_projection.zig");
 pub const Weights = struct {
     store: native.WeightStore,
@@ -41,10 +42,11 @@ pub const Weights = struct {
     cb: ops.ComputeBackend,
 
     pub fn create(io: std.Io, path: []const u8, cuda: bool) !*Weights {
-        return createWithProjection(io, path, cuda, null);
+        return createWithAdapter(io, path, cuda, null, null);
     }
 
-    pub fn createWithProjection(io: std.Io, path: []const u8, cuda: bool, adapter_path: ?[]const u8) !*Weights {
+    pub fn createWithAdapter(io: std.Io, path: []const u8, cuda: bool, adapter_path: ?[]const u8, reader_path: ?[]const u8) !*Weights {
+        if (adapter_path != null and reader_path != null) return error.InvalidMemorillaConfig;
         const self = try a.create(Weights);
         errdefer a.destroy(self);
         self.cuda = cuda;
@@ -53,6 +55,11 @@ pub const Weights = struct {
         self.reader = blk: {
             const bytes = try file.readFileMax(a, path, 400 * 1024 * 1024);
             defer a.free(bytes);
+            if (reader_path) |p| {
+                const data = try file.readFileMax(a, p, checkpoint.max_size);
+                defer a.free(data);
+                break :blk try module.loadWithCheckpoint(a, bytes, data, module.NativeSink{ .store = &self.store });
+            }
             const adapter = if (adapter_path) |p| try file.readFileMax(a, p, projection.size) else null;
             defer if (adapter) |data| a.free(data);
             break :blk try module.load(a, bytes, module.NativeSink{ .store = &self.store, .projection = if (adapter) |data| try projection.Adapter.parse(data, @import("../models/memorilla.zig").digest(bytes)) else null });
@@ -203,6 +210,7 @@ pub const Config = struct {
     generation: ?struct {
         weights: []const u8,
         adapter: ?[]const u8 = null,
+        reader_checkpoint: ?[]const u8 = null,
         decoder: []const u8,
         prompts: []const u8,
         task: []const u8,
@@ -235,7 +243,7 @@ pub fn loadPlan(config: Config) !plan.ModelLoadAdmissionPlan {
     const expanded: usize = @intCast(2 * (bytes + head_bytes));
     const retained = run_memory.AdmissionAmounts{ .host_weight_bytes = expanded, .backend_weight_bytes = if (config.cuda) expanded else 0 };
     total.resident = try total.resident.merge(retained);
-    total.peak = try (try total.peak.merge(retained)).merge(.{ .host_scratch_bytes = @intCast(bytes + head_bytes + @as(usize, if (generation.adapter != null) projection.size else 0)) });
+    total.peak = try (try total.peak.merge(retained)).merge(.{ .host_scratch_bytes = @intCast(bytes + head_bytes + @as(usize, if (generation.reader_checkpoint != null) checkpoint.max_size else if (generation.adapter != null) projection.size else 0)) });
     return total;
 }
 
@@ -285,10 +293,10 @@ pub const Service = struct {
             if (tasks != .object) return error.InvalidPrompts;
             const prompt = try std.json.parseFromValueLeaky(Prompt, alloc, tasks.object.get(opts.task) orelse return error.UnknownTask, .{});
             if (prompt.max_new_tokens == 0 or prompt.max_new_tokens > 512 or prompt.max_length > 8192) return error.InvalidPrompts;
-            const weights = try Weights.createWithProjection(io, opts.weights, config.cuda, opts.adapter);
+            const weights = try Weights.createWithAdapter(io, opts.weights, config.cuda, opts.adapter, opts.reader_checkpoint);
             errdefer weights.destroy();
             if (weights.reader == .qwen) return error.ExpectedGemmarilla;
-            if (config.policy == .gain and (weights.reader != .general or opts.adapter != null)) return error.GainRequiresGeneralReader;
+            if (config.policy == .gain and (weights.reader != .general or opts.adapter != null or opts.reader_checkpoint != null)) return error.GainRequiresGeneralReader;
             const hf = try @import("model_manager.zig").loadHuggingFaceTokenizerFromDir(a, opts.decoder);
             const tok = hf.tokenizer();
             errdefer tok.deinitTokenizer();

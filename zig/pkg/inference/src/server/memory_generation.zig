@@ -40,6 +40,7 @@ pub const Profile = struct {
     task: ?[]const u8 = null,
     head: ?[]const u8 = null,
     projection_adapter: ?[]const u8 = null,
+    reader_checkpoint: ?[]const u8 = null,
 
     pub fn placement(self: Profile) backends.BackendType {
         return switch (self.backend) {
@@ -61,16 +62,16 @@ pub const Profile = struct {
     fn validate(self: Profile) !void {
         if (self.name.len == 0 or self.name.len > 120) return error.InvalidMemorillaConfig;
         for (self.name) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '_') return error.InvalidMemorillaConfig;
-        for ([_]?[]const u8{ self.encoder, self.decoder, self.reader, self.released_reader, self.prompts, self.task, self.head, self.projection_adapter }) |item| {
+        for ([_]?[]const u8{ self.encoder, self.decoder, self.reader, self.released_reader, self.prompts, self.task, self.head, self.projection_adapter, self.reader_checkpoint }) |item| {
             const value = item orelse continue;
             if (value.len == 0 or value.len > 4096 or std.mem.indexOfScalar(u8, value, 0) != null) return error.InvalidMemorillaConfig;
         }
         if (self.kind == .gemmarilla) {
-            if (self.backend == .metal or self.released_reader != null or self.prompts == null or self.task == null)
+            if ((self.reader_checkpoint != null and self.projection_adapter != null) or self.backend == .metal or self.released_reader != null or self.prompts == null or self.task == null)
                 return error.InvalidMemorillaConfig;
         } else {
             if (self.backend == .native or (self.backend == .metal and self.kind != .memorilla_hybrid) or
-                self.prompts != null or self.task != null or self.head != null or self.projection_adapter != null) return error.InvalidMemorillaConfig;
+                self.prompts != null or self.task != null or self.head != null or self.projection_adapter != null or self.reader_checkpoint != null) return error.InvalidMemorillaConfig;
             try self.qwen().validate();
         }
     }
@@ -184,7 +185,7 @@ pub const Entry = struct {
                     .encoder = profile.encoder,
                     .cuda = cuda,
                     .head = profile.head,
-                    .generation = .{ .weights = profile.reader, .adapter = profile.projection_adapter, .decoder = profile.decoder, .prompts = profile.prompts.?, .task = profile.task.? },
+                    .generation = .{ .weights = profile.reader, .adapter = profile.projection_adapter, .reader_checkpoint = profile.reader_checkpoint, .decoder = profile.decoder, .prompts = profile.prompts.?, .task = profile.task.? },
                 };
                 const plan = try gemma.loadPlan(config);
                 try control.check();

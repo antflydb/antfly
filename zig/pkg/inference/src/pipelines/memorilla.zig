@@ -68,7 +68,9 @@ fn attention(cb: *const CB, cfg: model.Config, prefix: []const u8, queries: CT, 
     defer cb.free(k);
     const v = try linear(cb, try std.fmt.bufPrint(&buf, "{s}.v_proj", .{prefix}), keys, batch * key_count, d, d);
     defer cb.free(v);
-    const weighted = try cb.crossAttention(q, k, v, mask, batch, query_count, key_count, cfg.num_heads, d / cfg.num_heads);
+    // An unpadded collection needs no mask nodes on the training tape.
+    const visible = if (cb.kind() == .graph and std.mem.allEqual(i64, mask, 1)) null else mask;
+    const weighted = try cb.crossAttention(q, k, v, visible, batch, query_count, key_count, cfg.num_heads, d / cfg.num_heads);
     defer cb.free(weighted);
     return linear(cb, try std.fmt.bufPrint(&buf, "{s}.out_proj", .{prefix}), weighted, batch * query_count, d, d);
 }
@@ -125,7 +127,7 @@ pub fn forwardSlots(cb: *const CB, a: A, cfg: model.Config, input: Input, trace:
     }
     // These convenience operations otherwise have a host fallback. Requiring
     // their implementations keeps an explicitly selected GPU readout on device.
-    if (cb.vtable.sliceRows2D == null or cb.vtable.concatRows2D == null or cb.vtable.geluExact == null)
+    if (cb.vtable.sliceRows2D == null or (input.batch > 1 and cb.vtable.concatRows2D == null) or cb.vtable.geluExact == null)
         return error.UnsupportedMemorillaBackend;
     const learned = try cb.getWeight("memory_queries");
     defer cb.free(learned);
