@@ -16,10 +16,10 @@
 """Rotate QuePaxa data WAL and apply-store envelopes on one stopped voter."""
 
 import os
-import time
 from pathlib import Path
 from dataclasses import asdict
 from recovery.native import native_report
+from recovery.operation_control import MAX_BYTES
 from recovery.replica_directories import DATA_JOBS
 from recovery.quepaxa_compaction import verify_compaction
 from recovery.quepaxa_inventory import select_data_wals, generation_fields
@@ -36,6 +36,7 @@ from recovery.envelope_rotation import (
 from recovery.stopped_rotation import (
     main,
     reconcile_logged,
+    rotation_budget,
     rotation_parser,
     run_locked,
     runtime_locks,
@@ -122,8 +123,12 @@ def rotate_locked(args, root, fd, shards, directories, check_locks):
             not keyring.resolve(strict=True).is_relative_to(root),
             "keep transfer keyring outside voter root",
         )
+        budget = rotation_budget()
+        remaining = budget.max_bytes
+        charged = set()
         receipts = {}
         for name, generation in selected.items():
+            budget.check()
             target = targets[name]
             envelope = root / name / "directory.key"
             copy = dict(
@@ -133,16 +138,28 @@ def rotate_locked(args, root, fd, shards, directories, check_locks):
             )
             observed = []
             receipts[name] = verify_compaction(
-                copy, binary, envelope, observed, time.monotonic() + 300, native_report
+                copy,
+                binary,
+                envelope,
+                observed,
+                budget.deadline,
+                native_report,
+                # Leave the native input cap in force when the operator
+                # has not specified a tighter lifecycle budget.
+                max_input_bytes=remaining if budget.max_bytes < MAX_BYTES else None,
             )
             for path, pin in observed:
                 if path.is_relative_to(root):
                     require(generations.get(path) == pin, "changed voter file")
+                    if path not in charged:
+                        charged.add(path)
+                        remaining -= pin[2]
                 else:
                     require(
                         pins.setdefault(path, pin) == pin, "changed transfer keyring"
                     )
         spec["compactions"] = receipts
+        return charged
 
     def inspect_mount(root, generations, envelopes):
         validate_data_root(root, generations, {}, args.root_id)

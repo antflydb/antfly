@@ -27,6 +27,7 @@ from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
 
+from . import operation_control
 from .authority import pin_file, read_verified_document
 from .evidence import canonical_json_sha256 as document_digest
 from .evidence import (
@@ -43,7 +44,10 @@ from .manifest_trust import match_trust, policy_binding, trust_pin
 
 def verification_deadline(args, now):
     """Share a retained copy's cutoff or start a standalone verification."""
-    return getattr(args, "copy_deadline", now + args.timeout)
+    deadline = getattr(args, "copy_deadline", now + args.timeout)
+    if budget := operation_control.current():
+        deadline = budget.limit("deadline", deadline)
+    return deadline
 
 
 def verification_timeout(args):
@@ -56,6 +60,7 @@ def _bounded_report(
     command,
     *,
     timeout,
+    deadline=None,
     memory_bytes,
     input=None,
     check=False,
@@ -87,6 +92,10 @@ def _bounded_report(
     diagnostic = bytearray() if options["stderr"] == subprocess.PIPE else None
     available = limit
     cutoff = time.monotonic() + timeout
+    if deadline is not None:
+        # The command may have waited for the interpreter or a disk probe
+        # after computing its relative timeout. Never restart the turn here.
+        cutoff = min(cutoff, deadline)
 
     def remaining():
         left = cutoff - time.monotonic()
@@ -112,11 +121,14 @@ def _bounded_report(
             next_check = now + 0.25
         return min(remaining(), next_check - now)
 
-    poll_timeout()  # A revoked or expired request cannot dispatch.
+    def dispatch():
+        operation_control.check_interrupted()
+        poll_timeout()  # A revoked or expired request cannot dispatch.
+        return subprocess.Popen(command, bufsize=0, **options)
 
     with (
         selectors.DefaultSelector() as pipes,
-        subprocess.Popen(command, bufsize=0, **options) as worker,
+        dispatch() as worker,
     ):
         try:
             pipes.register(worker.stdout, selectors.EVENT_READ, output)
@@ -178,6 +190,16 @@ def run_command(
     **options,
 ):
     """Keep the per-command cap and charge every process to the same turn."""
+    explicit_deadline = deadline is not None
+    budget = operation_control.current()
+    if budget is not None:
+        budget.check()
+        deadline = budget.limit("deadline", deadline)
+        # Nested inventory probes do not always receive a budget argument.
+        # A report must still fit. Mutations with discarded output keep
+        # their lease and hard deadline without a report pipe.
+        if options.get("stdout") == subprocess.PIPE:
+            memory_bytes = budget.limit("memory_bytes", memory_bytes)
     if deadline is None:
         if timeout is None:
             raise ValueError("native command requires a time limit")
@@ -195,10 +217,14 @@ def run_command(
             if report_limit is not None:
                 options["report_limit"] = report_limit
             result = _bounded_report(
-                command, timeout=timeout, memory_bytes=memory_bytes, **options
+                command,
+                timeout=timeout,
+                deadline=deadline,
+                memory_bytes=memory_bytes,
+                **options,
             )
     except subprocess.TimeoutExpired:
-        if deadline is None:
+        if not explicit_deadline:
             raise
         # The lifecycle journal only exposes the classified error to operators.
         raise TimeoutError("native command expired") from None
@@ -206,6 +232,8 @@ def run_command(
     # timeout. A late mutation is reconciled from disk by the next turn.
     if read_check is not None:
         read_check()
+    if budget is not None:
+        budget.check()
     if deadline is not None:
         remaining_seconds(deadline)
     return result
@@ -247,7 +275,11 @@ def native_report(
         timeout=timeout,
         check=True,
     )
-    return json.loads(run.stdout, object_pairs_hook=unique_fields)
+    report = json.loads(run.stdout, object_pairs_hook=unique_fields)
+    operation_control.check()
+    if deadline is not None:
+        remaining_seconds(deadline)
+    return report
 
 
 def verify_directory_control(

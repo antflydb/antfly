@@ -22,7 +22,7 @@ from pathlib import Path
 import stat
 
 from recovery.authority import managed_inputs, pin_file, read_document
-from recovery import lifecycle, managed
+from recovery import lifecycle, managed, operation_control
 from recovery.generations import current_generations
 
 
@@ -113,8 +113,16 @@ def run(argv=None):
     )
     for command in (parser, pending, inspect, step, verify):
         lifecycle.add_timeout_argument(command)
+        operation_control.add_limits(command)
     args = parser.parse_args(argv)
-    deadline = lifecycle.operation_deadline(args)
+    with operation_control.offline(
+        args, deadline=lifecycle.operation_deadline(args)
+    ) as budget:
+        return _run(args, budget)
+
+
+def _run(args, budget):
+    deadline = budget.deadline
     mount = {}
     if args.directory_owner is not None or args.directory_keyring is not None:
         if (
@@ -132,6 +140,7 @@ def run(argv=None):
         plan_sources = pin_file(args.plan)
         plan = read_document(plan_sources)
         migration = lifecycle._validate(plan) == "migrate"
+        lifecycle.check_plan_limits(plan, budget)
     store_pin = managed.StorePin(
         args.directory,
         args.directory_owner,

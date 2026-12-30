@@ -23,6 +23,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from . import operation_control
 from .archives import PLAIN_AFE_PAYLOADS
 from .authority import open_pinned, pin_file
 from .evidence import file_generation, unique_fields
@@ -150,7 +151,7 @@ def verify_native_repository(copy, args, root, verified_sources, blob_reports):
             reader,
             size,
         ):
-            if size > MAX_REPOSITORY_MANIFEST_BYTES:
+            if size > operation_control.metadata_limit(MAX_REPOSITORY_MANIFEST_BYTES):
                 return {"status": "unverified", "reason": "input_limit_exceeded"}
             encoded = reader.read(size)
             if len(encoded) != size:

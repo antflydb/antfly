@@ -304,6 +304,9 @@ def _advance_leaders(old, new, *, allow_change):
         )
 
 
+_BATCH_SAMPLES = 6
+
+
 @dataclass(frozen=True)
 class _RecoveryBudget:
     cut: int
@@ -315,10 +318,10 @@ class _RecoveryBudget:
         if not requested or not self.per_sample:
             return requested
         free = self.pending - len(operations._json(cut["pending"]))
-        # From admit_batch the stopped helper samples before each write
-        # and once at exit. The operation runner samples once more before
-        # checkpointing. Preserve room even if every sample advances.
-        writes = free // self.per_sample - 2
+        # Sample on both sides of dispatch and before its journal rename,
+        # before every write, at helper exit and through receipt publication.
+        # Reserve room even if each observation advances the survivor cut.
+        writes = free // self.per_sample - _BATCH_SAMPLES
         require(writes > 0, "await QuePaxa survivor catch-up before rewrap")
         return min(requested, writes)
 
@@ -367,7 +370,7 @@ def _recovery_budget(spec, description):
             max(0, len(rows) - 2) * width for rows in before["reports"].values()
         )
     require(
-        pending >= 3 * per_sample + (2 if per_sample else 0),
+        pending >= (_BATCH_SAMPLES + 1) * per_sample + (2 if per_sample else 0),
         "voter recovery exceeds checkpoint budget",
     )
 
@@ -827,6 +830,8 @@ class StoppedPlan:
         data.setdefault("prefix", digest([]))
         data.setdefault("batches", 0)
         batch = min(ctx.max_rows, 128)
+        if ctx.dispatched():
+            batch = min(batch, ctx.dispatch_rows)
         writing = ctx.phase == "execute"
         limit = batch if writing else 0
 
@@ -839,14 +844,18 @@ class StoppedPlan:
                     delta == 0
                     or (
                         delta <= batch
-                        and ((ctx.retry and writing) or ctx.phase == "cancel")
+                        and ctx.dispatched()
+                        and (writing or ctx.phase == "cancel")
                     )
                 ),
                 "unacknowledged voter progress outside claimed batch",
             )
             # A crash may have committed part or all of this batch. Return
             # that progress before authorizing another envelope.
-            return permit(0 if delta or not pending else limit, pending)
+            allowed = permit(0 if delta else min(len(pending), limit), pending)
+            if allowed:
+                ctx.before_dispatch(rows=allowed)
+            return allowed
 
         result = rewrap_stopped_voter.run(
             [

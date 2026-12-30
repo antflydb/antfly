@@ -909,3 +909,234 @@ def test_expired_completed_evidence_is_never_reissued(case, action):
         turn(action=action)
     assert len(verified) == 2
     assert path.read_bytes() == receipt
+
+
+def test_nested_reports_inherit_budget_and_cannot_extend_deadline(case, monkeypatch):
+    import subprocess
+    from recovery import native, operation_control
+
+    owner, plan, _, turn = case
+    budget = plan["limits"]
+    deadline = time.monotonic() + 5
+    calls = []
+
+    def bounded(command, *, timeout, memory_bytes, **kwargs):
+        assert 0 < timeout <= 5
+        calls.append(memory_bytes)
+        return subprocess.CompletedProcess(command, 0, b'{"proof":true}')
+
+    monkeypatch.setattr(native, "_bounded_report", bounded)
+    monkeypatch.setattr(
+        native.subprocess,
+        "run",
+        lambda *args, **kwargs: pytest.fail("unbounded maintenance report"),
+    )
+
+    def validate(ctx, data):
+        assert operation_control.current().deadline == deadline
+        assert native.native_report(["read"], 300) == {"proof": True}
+        assert native.native_report(
+            ["read"], deadline=deadline + 3600, memory_bytes=budget["memory_bytes"] * 2
+        ) == {"proof": True}
+        with operation_control.admitted(
+            deadline, dict(budget, memory_bytes=budget["memory_bytes"] // 2)
+        ):
+            assert native.native_report(["read"], 300) == {"proof": True}
+        return ops.Step(data)
+
+    owner.validate = validate
+    assert turn(deadline=deadline)["phase"] == "prepare"
+    assert calls == [budget["memory_bytes"]] * 2 + [budget["memory_bytes"] // 2]
+    assert operation_control.current() is None
+
+
+@pytest.mark.parametrize("field", ["max_rows", "memory_bytes", "max_bytes", "deadline"])
+def test_child_operation_may_only_narrow_invocation_limits(case, field):
+    from recovery import operation_control
+
+    owner, plan, _, turn = case
+
+    def validate(ctx, data):
+        limits = dict(plan["limits"], deadline=ctx.deadline)
+        limits[field] += 1
+        with operation_control.admitted(limits.pop("deadline"), limits):
+            pytest.fail("admitted a child beyond its parent")
+        return ops.Step(data)
+
+    owner.validate = validate
+    with pytest.raises(ops.OperationFailed, match="rejected") as stopped:
+        turn()
+    assert stopped.value.report["phase"] == "validate"
+    assert operation_control.current() is None
+
+
+@pytest.mark.parametrize("method", ["hash", "stream"])
+@pytest.mark.parametrize("stop", ["signal", "deadline"])
+def test_inventory_reads_stop_within_the_admitted_turn(monkeypatch, method, stop):
+    from recovery import evidence, operation_control
+
+    now = 100.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+
+    class Reader:
+        reads = 0
+
+        def read1(self, size):
+            nonlocal now
+            self.reads += 1
+            if stop == "signal":
+                signal.raise_signal(signal.SIGTERM)
+            else:
+                now += 2
+            return b"x" * min(1, size)
+
+        def readinto1(self, buffer):
+            buffer[:1] = self.read1(1)
+            return 1
+
+        def read(self, size):
+            raise AssertionError("unexpected read beyond cutoff")
+
+    reader = Reader()
+    limits = dict(max_rows=1, max_bytes=100, memory_bytes=4 << 20, concurrency=1)
+    expected = (
+        InterruptedError if stop == "signal" else evidence.RecoveryDeadlineExceeded
+    )
+    with operation_control.interrupt_checks():
+        with pytest.raises(expected):
+            with operation_control.admitted(101.0, limits):
+                if method == "hash":
+                    # Nested snapshot scans did not receive a deadline argument.
+                    evidence.hash_generation(reader, 16)
+                else:
+                    # A leaf must not extend its parent deadline.
+                    list(evidence.bounded_recovery_chunks(reader, 16, 200.0))
+    assert reader.reads == 1
+
+
+def test_inherited_native_timeout_records_a_retryable_deadline(case, monkeypatch):
+    import subprocess
+    from recovery import native
+
+    owner, _, _, turn = case
+
+    def expired(command, **opts):
+        raise subprocess.TimeoutExpired(command, opts["timeout"])
+
+    def validate(ctx, progress):
+        return native.native_report(["private"], timeout=1)
+
+    monkeypatch.setattr(native, "_bounded_report", expired)
+    owner.validate = validate
+    with pytest.raises(ops.OperationFailed) as failure:
+        turn()
+    assert failure.value.report["error"] == "deadline"
+    assert "private" not in json.dumps(failure.value.report)
+    assert turn(action="status")["phase"] == "validate"
+
+
+def test_sdk_dispatch_cannot_extend_parent_budget(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from recovery import lifecycle, operation_control
+
+    now = 50.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    limits = dict(max_rows=1, max_bytes=1024, memory_bytes=4 << 20, concurrency=1)
+    plan = dict(
+        operation="rotate",
+        operation_id="1" * 32,
+        expected_file_id="2" * 32,
+        file_key_id="next",
+        field_key_id="field",
+        max_rows=1,
+    )
+    table = Mock()
+    table.rekey_field.return_value = dict(
+        cancelled=False, complete=False, rows_copied=1
+    )
+    with operation_control.admitted(now + 2, limits):
+        now += 1.5
+        lifecycle.rotation_window(
+            table, plan, {}, b"", lambda: None, deadline=500, memory_bytes=64 << 20
+        )
+        call = table.rekey_field.call_args.kwargs
+        assert (call["timeout_ms"], call["max_batch_bytes"]) == (500, 1 << 20)
+        assert lifecycle._native_timeout(None) == {"timeout_ms": 500}
+        with pytest.raises(ValueError, match="rotation exceeds row limit"):
+            lifecycle.rotation_window(
+                table, dict(plan, max_rows=2), {}, b"", lambda: None, deadline=500
+            )
+        table.rekey_field.assert_called_once()
+        with pytest.raises(ValueError, match="migration exceeds row limit"):
+            lifecycle.migration_window(
+                table,
+                {},
+                b"",
+                lambda: None,
+                SimpleNamespace(max_rows=2),
+                (),
+                operation_id=plan["operation_id"],
+                after=0,
+            )
+        table.migrate_plaintext_table.assert_not_called()
+        with pytest.raises(ValueError, match="file rewrap exceeds byte limit"):
+            lifecycle.dispatch_file_rewrap(
+                table,
+                {},
+                b"",
+                plan["operation_id"],
+                None,
+                publishing=False,
+                allowance=1025,
+                deadline=500,
+            )
+        table.rewrap_key.assert_not_called()
+
+
+def test_managed_mutations_share_the_lifecycle_dispatchers():
+    """Public commands and fleet adapters cannot add an independent SDK writer."""
+    import ast
+    from pathlib import Path
+
+    scripts = Path(__file__).parent
+    owner = scripts / "recovery/lifecycle.py"
+    methods = {
+        "migrate_plaintext_table": 1,
+        "finish_plaintext_migration": 1,
+        "cancel_plaintext_copy": 1,
+        "rekey_field": 2,  # one window or exact cancellation
+        "rewrap_key": 3,  # file window, file cancellation, field envelope
+        "verify_retired_file": 1,
+        "reclaim_retired_file": 1,
+    }
+    found = {name: 0 for name in methods}
+    for path in [*scripts.glob("*.py"), *(scripts / "recovery").rglob("*.py")]:
+        if path.name.startswith("test_"):
+            continue
+        source = path.read_text()
+        if not any(method in source for method in methods):
+            continue
+        for node in ast.walk(ast.parse(source)):
+            if not isinstance(node, ast.Call) or not isinstance(
+                node.func, ast.Attribute
+            ):
+                continue
+            method = node.func.attr
+            if method not in methods:
+                continue
+            assert path == owner, f"uncontrolled {method} at {path.name}:{node.lineno}"
+            found[method] += 1
+            args = {kw.arg: kw.value for kw in node.keywords}
+            if method == "migrate_plaintext_table":
+                assert {"after_rows", "max_rows", "operation_id"} <= args.keys()
+                assert ast.literal_eval(args["stage_only"]) is True
+            if method == "finish_plaintext_migration":
+                assert {"reservation", "publish", "timeout_ms"} <= args.keys()
+            if method == "rekey_field" and "cancel" not in args:
+                assert {"after_rows", "stage_only", "verified_successor"} <= args.keys()
+            if method == "rewrap_key" and ast.literal_eval(node.args[0]) == "file":
+                assert "operation_id" in args
+                if "cancel" not in args:
+                    assert {"stage_only", "max_file_bytes"} <= args.keys()
+    assert found == methods

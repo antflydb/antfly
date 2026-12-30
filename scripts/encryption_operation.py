@@ -26,12 +26,9 @@ import json
 import math
 import os
 import select
-import signal
 import sys
-import threading
 import time
 from collections.abc import Callable
-from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -40,6 +37,7 @@ from recovery import operations
 from recovery.authority import pin_file, read_bytes
 from recovery.evidence import remaining_seconds, unique_fields
 from recovery.generations import current_generations
+from recovery.operation_control import interrupt_checks as _interrupt_checks
 from recovery.operations import require
 
 
@@ -235,35 +233,6 @@ class _Parser(argparse.ArgumentParser):
     def error(self, message):
         # argparse's default diagnostics may echo paths and raw option values.
         raise ValueError("invalid operation arguments")
-
-
-@contextmanager
-def _interrupt_checks():
-    """Let an in-flight publication finish before observing a stop request."""
-    interrupted = False
-
-    def stop(_signal, _frame):
-        nonlocal interrupted
-        interrupted = True
-
-    def check():
-        if interrupted:
-            raise InterruptedError("operation interrupted")
-
-    previous = {}
-    try:
-        # Embedded callers may invoke main from a worker thread. Only the
-        # main thread can temporarily replace process signal handlers.
-        if threading.current_thread() is threading.main_thread():
-            for signum in (signal.SIGINT, signal.SIGTERM):
-                handler = signal.getsignal(signum)
-                if handler is not None:
-                    signal.signal(signum, stop)
-                    previous[signum] = handler
-        yield check
-    finally:
-        for signum, handler in previous.items():
-            signal.signal(signum, handler)
 
 
 def _streamed_plan(descriptor, deadline, check_interrupted=lambda: None):

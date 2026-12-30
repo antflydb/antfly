@@ -38,10 +38,12 @@ class Context:
     controller_sha256 = None
     retry = False
     dispatch_member = None
+    dispatch_rows = None
     dispatched = operations.Context.dispatched
     before_dispatch = operations.Context.before_dispatch
 
-    def save_dispatch(self, member):
+    def save_dispatch(self, member, rows):
+        assert rows is None
         self.dispatch_member = member
 
     max_rows = 16

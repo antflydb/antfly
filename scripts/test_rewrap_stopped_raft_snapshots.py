@@ -764,3 +764,35 @@ def test_snapshot_approval_withdrawn_during_scan(
     assert len(rotation.run(args)["pending"]) == 2 - committed
     assert rotation.run(advance)["pending"] == []
     assert sorted(writes) == sorted((root / "snapshots").rglob("*.snap"))
+
+
+@pytest.mark.parametrize(
+    "flags,reason",
+    [
+        (["--batch-size", "2", "--max-rows", "1"], "row limit"),
+        (["--max-bytes", "1"], "byte limit"),
+        (["--memory-bytes", "1048576"], "maintenance limits"),
+        (["--timeout-seconds", "-1"], "lifecycle timeout"),
+    ],
+)
+def test_stopped_snapshot_admits_limits_before_replacement(stopped, flags, reason):
+    _, args, writes = stopped
+    with pytest.raises(ValueError, match=reason):
+        rotation.run([*args, "--advance", *flags])
+    assert not writes
+
+
+def test_snapshot_commands_spend_the_remaining_turn(stopped, monkeypatch):
+    _, args, writes = stopped
+    native = rotation.native_report
+    timeouts = []
+
+    def report(command, timeout):
+        timeouts.append(timeout)
+        return native(command, timeout)
+
+    monkeypatch.setattr(rotation, "native_report", report)
+    rotation.run([*args, "--advance", "--timeout-seconds", "10"])
+    assert len(writes) == 1 and len(timeouts) > 1
+    assert all(0 < value <= 10 for value in timeouts)
+    assert sorted(timeouts, reverse=True) == timeouts

@@ -438,7 +438,10 @@ def _native_action(ctx, guard, command, *, deny=False):
     ):
         # A blocked scratch mount can outlive the observer's admission.
         # Sample the serving peer after setup, just before replacing a key.
-        ctx.check()
+        if deny:
+            ctx.check()
+        else:
+            ctx.before_dispatch(rows=1)
         process = run_command(
             command,
             stdin=subprocess.DEVNULL,
@@ -820,10 +823,8 @@ class StandbyRewrapAdapter:
                     expected == g.envelope
                     or (
                         expected is None
-                        and (
-                            (ctx.phase == "execute" and ctx.retry)
-                            or ctx.phase == "cancel"
-                        )
+                        and ctx.phase in ("execute", "cancel")
+                        and ctx.dispatched()
                     )
                 )
             ),

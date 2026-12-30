@@ -26,6 +26,7 @@ import stat
 from pathlib import Path
 import subprocess
 
+from . import lifecycle, operation_control
 from .authority import pin_executable, pin_file, read_bytes
 from .envelope_rotation import (
     InvalidRotation,
@@ -40,13 +41,36 @@ from .retained_inventory import directory_envelope_members
 from .quepaxa_journals import check_result_journals, require_transfer_coverage
 
 
+def rotation_budget():
+    budget = operation_control.current()
+    require(budget is not None, "stopped rotation requires an admitted turn")
+    budget.check()
+    return budget
+
+
 def check_rotation_inputs(root, fd, pins):
     """An inventory walk can outlast the mounted approval or keyrings."""
+    budget = rotation_budget()
     require(
         os.path.samestat(os.fstat(fd), root.lstat())
         and current_generations(pins.items()),
         "rotation inputs changed",
     )
+    budget.check()
+
+
+def check_rotation_size(generations, *, growth=0):
+    """Account once for each independently opened envelope or snapshot name."""
+    budget = rotation_budget()
+    left = budget.max_bytes - growth
+    for count, pin in enumerate(generations, 1):
+        left -= pin[2]
+        require(left >= 0, "rotation exceeds byte limit")
+        require(
+            count <= budget.memory_bytes // 2048,
+            "rotation inventory exceeds memory limit",
+        )
+    budget.check()
 
 
 def approved_plan(args, pins, family, *, limit=16 * 1024 * 1024):
@@ -155,8 +179,13 @@ def reconcile_logged(
         return generations
 
     generations = snapshot()
+    # A selected QuePaxa generation includes its envelope. Charge the union
+    # once, including any journal or selector opened by the cold verifier.
+    charged = set(paths.values()).union(packages)
+    check_rotation_size(generations[path] for path in charged)
     if audit_transfers:
-        audit_transfers(binary, generations, pins, spec)
+        charged.update(audit_transfers(binary, generations, pins, spec))
+        check_rotation_size(generations[path] for path in charged)
         require(
             all(not p.resolve(strict=True).is_relative_to(root) for p in pins),
             "keep recovery inputs outside voter root",
@@ -220,6 +249,17 @@ def reconcile_logged(
 
     for name in targets:
         inspect(name, False)
+    check_rotation_size(
+        (generations[path] for path in charged),
+        growth=sum(
+            max(
+                0,
+                len(rings[targets[name].role][1]["id"].encode())
+                - len(rings[targets[name].role][0]["id"].encode()),
+            )
+            for name in pending
+        ),
+    )
     require(
         len({row["store_id"] for row in entries.values()}) == len(targets),
         f"duplicate {family} identity",
@@ -227,7 +267,10 @@ def reconcile_logged(
     require(snapshot() == generations, f"{family} changed during verification")
     if not args.plan:
         document = dict(spec, stores=entries)
-        require(len(json.dumps(document)) < 16 * 1024 * 1024, "rotation plan too large")
+        require(
+            len(json.dumps(document)) < operation_control.metadata_limit(16 << 20),
+            "rotation plan too large",
+        )
         return document
     if args.advance and pending:
         name = pending.pop(0)
@@ -249,6 +292,7 @@ def reconcile_logged(
             f"{family} changed during rewrap",
         )
         generations = fresh
+        check_rotation_size(generations[p] for p in charged)
         inspect(name, True)
         require(snapshot() == generations, f"{family} changed after rewrap")
     return dict(
@@ -303,7 +347,14 @@ def run_locked(args, reconcile):
         and (args.plan or not args.advance),
         "advance requires a pinned plan",
     )
-    return with_voter_root(args, reconcile)
+    with operation_control.offline(
+        args, deadline=lifecycle.operation_deadline(args)
+    ) as budget:
+        require(
+            getattr(args, "batch_size", 1) <= budget.max_rows,
+            "rotation exceeds row limit",
+        )
+        return with_voter_root(args, reconcile)
 
 
 @contextmanager
@@ -347,7 +398,13 @@ def rotation_parser(description, projection, *, optional_wal=False):
     parser.add_argument(
         "--advance", action="store_true", help="rewrap at most one pending envelope"
     )
+    add_execution_limits(parser)
     return parser
+
+
+def add_execution_limits(parser):
+    lifecycle.add_timeout_argument(parser)
+    operation_control.add_limits(parser)
 
 
 def main(run, family):

@@ -623,6 +623,32 @@ def test_cancel_reconciles_only_the_already_written_envelope(operation, turns):
     assert all(path.exists() for path in op.rings.values())
 
 
+@pytest.mark.parametrize("action", ["advance", "cancel"])
+def test_lost_admission_cannot_adopt_another_standby_writer(
+    operation, monkeypatch, action
+):
+    op = operation
+    execute(op)
+    save = operations.Cursor.save
+
+    def interrupted(cursor, **fields):
+        if operations._DISPATCH in fields.get("data", {}):
+            raise SystemExit
+        return save(cursor, **fields)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(operations.Cursor, "save", interrupted)
+        with pytest.raises(SystemExit):
+            op.run()
+    assert op.run("status")["claimed"] and not op.written
+    key = op.node.key
+    key.write_text(key.read_text().replace("/old", "/" + op.node.node_id))
+    with pytest.raises(operations.OperationFailed) as failed:
+        op.run(action)
+    assert "unexpected standby rewrap progress" in str(failed.value.__cause__)
+    assert not op.written and not failed.value.report["evidence"]
+
+
 @pytest.mark.parametrize("cancel", [False, True])
 def test_lost_rename_reply_is_recovered_under_a_new_observation(
     operation, monkeypatch, cancel
@@ -647,7 +673,22 @@ def test_lost_rename_reply_is_recovered_under_a_new_observation(
         op.run()
     op.peer.fence["held"] = False
     if cancel:
-        result = op.run("cancel")
+        save = operations.Cursor.save
+
+        def lose_cancel(cursor, **fields):
+            result = save(cursor, **fields)
+            if fields.get("phase") == "cancel":
+                raise SystemExit
+            return result
+
+        with monkeypatch.context() as changed:
+            changed.setattr(operations.Cursor, "save", lose_cancel)
+            with pytest.raises(SystemExit):
+                op.run("cancel")
+        cancelling = op.run("status")
+        assert cancelling["phase"] == "cancel" and cancelling["claimed"]
+        assert not cancelling["evidence"]
+        result = op.run("cancel", expected=cancelling["checkpoint_sha256"])
         assert (
             result["phase"] == "cancelled"
             and result["evidence"]["cancel"]["files"] == 1

@@ -54,7 +54,9 @@ def _recovery(case, *, successor=False):
     completion = None
     if successor:
         case.advance_to("complete")
-        final = rewrap_stopped_voter.run(v.command)
+        final = rewrap_stopped_voter.run(
+            [*v.command, "--memory-bytes", str(case.plan["limits"]["memory_bytes"])]
+        )
         completion = v.plan.with_name("rewrapped.json")
         completion.write_text(json.dumps(final))
         inventory = v.plan.with_name("rotated.json")
