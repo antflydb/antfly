@@ -299,6 +299,52 @@ pub const Module = struct {
         try self.program.launch(ctx, .mix, rows, 1, block_dim, &args);
     }
 
+    /// Rows the staged depth mix (`mixStaged`) serves: a decode step's or
+    /// a verifier's, too few for a block per row to fill the device.
+    pub const staged_rows = 8;
+
+    /// Scratch bytes `mixStaged` takes: the per-source statistics, then
+    /// (with a norm) the F32 mix.
+    pub fn stagedScratchBytes(shape: Shape, with_norm: bool) !usize {
+        const stats = std.mem.alignForward(usize, @as(usize, shape.rows) * 8 * 2 * 4, 256);
+        return stats + if (with_norm) try shape.values() * 4 else 0;
+    }
+
+    /// `mix` (no `gamma`: F32 rows into `output`) or `mixAndNorm` (BF16)
+    /// in three stages with the fused kernels' bits: each source's
+    /// statistics in a block of their own, the softmax and weighted columns
+    /// over many blocks, then the norm.
+    pub fn mixStaged(self: *Module, ctx: *Context, shape: Shape, blocks: DeviceBuffer, last: DeviceBuffer, addend: DeviceBuffer, sources: u32, query: DeviceBuffer, gamma: ?DeviceBuffer, epsilon: f32, scratch: DeviceBuffer, output: DeviceBuffer) !void {
+        const count: usize = try shape.values();
+        if (sources == 0 or sources > 8 or shape.rows == 0 or shape.rows > staged_rows) return error.InvalidShape;
+        if (self.training_schedule != null) return error.InvalidShape;
+        if (scratch.len < try stagedScratchBytes(shape, gamma != null)) return error.InvalidShape;
+        try buffer.validateRegions(5, .{ blocks, last, addend, query, output }, .{
+            (sources - 1) * count * 2, count * 2, if (addend.ptr == 0) 0 else count * 2, @as(usize, shape.width) * 4, count * @as(usize, if (gamma != null) 2 else 4),
+        }, .{ 2, 2, 2, 4, 2 }, 4);
+        try self.program.init(ctx);
+        const stats_bytes = std.mem.alignForward(usize, @as(usize, shape.rows) * 8 * 2 * 4, 256);
+        const stats = try scratch.borrowRange(0, stats_bytes);
+        const mixed = if (gamma != null) try scratch.borrowRange(stats_bytes, count * 4) else output;
+        var rows = shape.rows;
+        var width = shape.width;
+        var source_count = sources;
+        var eps: f32 = 1e-6;
+        var stat_ptrs = [5]u64{ stats.ptr, blocks.ptr, last.ptr, addend.ptr, query.ptr };
+        var stat_args = [_]?*anyopaque{ &stat_ptrs[0], &stat_ptrs[1], &stat_ptrs[2], &stat_ptrs[3], &stat_ptrs[4], &rows, &width, &source_count, &eps };
+        try self.program.launch(ctx, .mix_stats, sources, rows, block_dim, &stat_args);
+        var mix_ptrs = [5]u64{ mixed.ptr, blocks.ptr, last.ptr, addend.ptr, stats.ptr };
+        var mix_args = [_]?*anyopaque{ &mix_ptrs[0], &mix_ptrs[1], &mix_ptrs[2], &mix_ptrs[3], &mix_ptrs[4], &rows, &width, &source_count };
+        try self.program.launch(ctx, .mix_weighted, (width + 127) / 128, rows, block_dim, &mix_args);
+        if (gamma) |g| {
+            if (g.len < @as(usize, shape.width) * 2 or !std.math.isFinite(epsilon) or epsilon <= 0) return error.InvalidShape;
+            var norm_ptrs = [3]u64{ output.ptr, mixed.ptr, g.ptr };
+            var norm_epsilon = epsilon;
+            var norm_args = [_]?*anyopaque{ &norm_ptrs[0], &norm_ptrs[1], &norm_ptrs[2], &width, &norm_epsilon };
+            try self.program.launch(ctx, .mixed_rms, rows, 1, block_dim, &norm_args);
+        }
+    }
+
     pub fn mixAndNorm(self: *Module, ctx: *Context, shape: Shape, blocks: DeviceBuffer, last: DeviceBuffer, addend: DeviceBuffer, sources: u32, query: DeviceBuffer, gamma: DeviceBuffer, epsilon: f32, output: DeviceBuffer) !void {
         const count: usize = try shape.values();
         if (sources == 0 or sources > 8 or shape.width > 4096 or !std.math.isFinite(epsilon) or epsilon <= 0) return error.InvalidShape;
@@ -569,3 +615,61 @@ pub const Module = struct {
         try self.program.launch(ctx, .softcap, std.math.divCeil(u32, count, block_dim) catch unreachable, 1, block_dim, &args);
     }
 };
+
+test "CUDA staged depth mix gives the fused mix's bits" {
+    const build_options = @import("build_options");
+    if (comptime !build_options.enable_cuda) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var ctx = Context.initDefault() catch return error.SkipZigTest;
+    defer ctx.deinit();
+    var module: Module = .{};
+    defer module.deinit(&ctx);
+    const width = 2304;
+    const max_rows = Module.staged_rows;
+    var prng = std.Random.DefaultPrng.init(17);
+    const stack = try allocator.alloc(u16, 8 * max_rows * width);
+    defer allocator.free(stack);
+    for (stack) |*v| v.* = @truncate(@as(u32, @bitCast((prng.random().float(f32) - 0.5) * 6)) >> 16);
+    const query = try allocator.alloc(f32, width);
+    defer allocator.free(query);
+    for (query) |*v| v.* = (prng.random().float(f32) - 0.5) * 3;
+    const gamma = try allocator.alloc(u16, width);
+    defer allocator.free(gamma);
+    for (gamma) |*v| v.* = @truncate(@as(u32, @bitCast(prng.random().float(f32) + 0.5)) >> 16);
+    const D = DeviceBuffer;
+    var d_stack = try D.allocWithPurpose(&ctx, stack.len * 2, .command_workspace);
+    defer d_stack.free(&ctx);
+    var d_query = try D.allocWithPurpose(&ctx, width * 4, .command_workspace);
+    defer d_query.free(&ctx);
+    var d_gamma = try D.allocWithPurpose(&ctx, width * 2, .command_workspace);
+    defer d_gamma.free(&ctx);
+    try d_stack.copyFromHost(&ctx, std.mem.sliceAsBytes(stack));
+    try d_query.copyFromHost(&ctx, std.mem.sliceAsBytes(query));
+    try d_gamma.copyFromHost(&ctx, std.mem.sliceAsBytes(gamma));
+    var fused = try D.allocWithPurpose(&ctx, max_rows * width * 4, .command_workspace);
+    defer fused.free(&ctx);
+    var staged = try D.allocWithPurpose(&ctx, max_rows * width * 4, .command_workspace);
+    defer staged.free(&ctx);
+    var scratch = try D.allocWithPurpose(&ctx, try Module.stagedScratchBytes(.{ .rows = max_rows, .width = width }, true), .command_workspace);
+    defer scratch.free(&ctx);
+    const got_fused = try allocator.alloc(u32, max_rows * width);
+    defer allocator.free(got_fused);
+    const got_staged = try allocator.alloc(u32, max_rows * width);
+    defer allocator.free(got_staged);
+    for (1..max_rows + 1) |rows| for ([_]u32{ 1, 2, 5, 8 }) |sources| for ([_]bool{ false, true }) |norm| for ([_]bool{ false, true }) |add| {
+        const shape: Shape = .{ .rows = @intCast(rows), .width = width };
+        const plane = rows * width * 2;
+        // Earlier blocks `[sources - 1, rows, width]`, then `last` and an addend.
+        const blocks = try d_stack.borrowRange(0, @max(1, sources - 1) * plane);
+        const last = try d_stack.borrowRange(7 * max_rows * width * 2, plane);
+        const addend: D = if (add) try d_stack.borrowRange(6 * max_rows * width * 2, plane) else .{};
+        const bytes = rows * width * @as(usize, if (norm) 2 else 4);
+        if (norm) {
+            try module.mixAndNorm(&ctx, shape, blocks, last, addend, sources, d_query, d_gamma, 1e-5, fused);
+        } else try module.mix(&ctx, shape, blocks, last, addend, sources, d_query, fused);
+        try module.mixStaged(&ctx, shape, blocks, last, addend, sources, d_query, if (norm) d_gamma else null, 1e-5, scratch, staged);
+        try fused.copyToHost(&ctx, std.mem.sliceAsBytes(got_fused)[0..bytes]);
+        try staged.copyToHost(&ctx, std.mem.sliceAsBytes(got_staged)[0..bytes]);
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(got_fused)[0..bytes], std.mem.sliceAsBytes(got_staged)[0..bytes]);
+    };
+}
