@@ -423,7 +423,7 @@ test "mutation constraint plan honors a receipt published while removing a reser
         const request: registry.GraphRequest = .{ .shard_group = 7, .request_id = 42, .fingerprint = @splat(3) };
         const realm: [16]u8 = @splat(4);
         const absent: registry.Snapshot = .{ .incarnation = realm, .head = 5, .active = 0, .records = &.{} };
-        result: enum { removed, committed, cycle, unknown },
+        result: enum { removed, committed, cycle, lost_reply, competing, empty, unknown },
         submissions: usize = 0,
         reads: usize = 0,
 
@@ -439,6 +439,8 @@ test "mutation constraint plan honors a receipt published while removing a reser
                     try std.testing.expectEqualDeep(request, op.operation.reject_unadmitted_graph.graph_request);
                     try std.testing.expectEqual(5, op.admission.head);
                     try std.testing.expectEqual(3, op.operation.reject_unadmitted_graph.table_id);
+                    if (self.result == .lost_reply) return error.MetadataMutationOutcomeUnknown;
+                    if (self.result == .competing) return error.ExternalTransactionDecisionChanged;
                     const reply: registry.outcomes.Outcome = .{ .success = .{
                         .revision = 7,
                         .identity = null,
@@ -447,10 +449,12 @@ test "mutation constraint plan honors a receipt published while removing a reser
                     } };
                     return std.json.Stringify.valueAlloc(alloc, reply, .{});
                 },
+                .sql_prepared_outcome => return alloc.dupe(u8, "null"),
                 .sql_prepared_read => |lookup| {
                     self.reads += 1;
                     try std.testing.expectEqualDeep(request.operationId(), lookup.graph_request);
                     if (self.result == .unknown) return error.ReadUnavailable;
+                    if (self.result == .empty) return std.json.Stringify.valueAlloc(alloc, absent, .{});
                     var winner = absent;
                     winner.graph_receipt = .{
                         .owner = .{
@@ -487,9 +491,9 @@ test "mutation constraint plan honors a receipt published while removing a reser
         const outcome = closeReservation(&source, a, Probe.request, 3, Probe.absent, @splat(2));
         switch (result) {
             .removed => try std.testing.expectError(error.IdentifiedGraphIndexRemoved, outcome),
-            .committed => try std.testing.expectEqual(2, (try outcome).?.committed.participant_count),
+            .committed, .lost_reply, .competing => try std.testing.expectEqual(2, (try outcome).?.committed.participant_count),
             .cycle => try std.testing.expectError(error.GraphCycle, outcome),
-            .unknown => try std.testing.expectError(error.CommitDecisionUnknown, outcome),
+            .empty, .unknown => try std.testing.expectError(error.CommitDecisionUnknown, outcome),
         }
         try std.testing.expectEqual(1, probe.submissions);
         try std.testing.expectEqual(@as(usize, @intFromBool(result != .removed)), probe.reads);
