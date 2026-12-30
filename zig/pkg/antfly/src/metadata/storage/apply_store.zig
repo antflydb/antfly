@@ -120471,6 +120471,7 @@ fn runManagedHiddenTableRecovery() !void {
     expected_enrollment.state = .sealed;
     expected_enrollment.installation = ready.installation;
     try std.testing.expectEqualDeep(expected_enrollment, (try store.managedTableEnrollmentStatus(group, enrollment_request)).?);
+    recovery_step = "sealed point routing";
     const point_json = (try store.managedTablePointRouteJson(scratch, group, point)).?;
     const point_route = try std.json.parseFromSliceLeaky(managed_birth.PointRoute, scratch, point_json, .{});
     try std.testing.expectEqualDeep(ready.publication(), point_route.publication);
@@ -120522,6 +120523,7 @@ fn runManagedHiddenTableRecovery() !void {
 
     // A route from a different cohort or scope cannot authorize work on
     // this mount, even when the request presents a valid table grant.
+    recovery_step = "sealed point write and ReadIndex";
     var wrong_point = point_route;
     wrong_point.cohort_digest[0] ^= 1;
     try std.testing.expectError(error.InvalidManagedApplyIdentity, mounted_ranges[0].beginPointRead(wrong_point, native_index.?, "replicated-row"));
@@ -120530,6 +120532,34 @@ fn runManagedHiddenTableRecovery() !void {
     try std.testing.expectError(error.InvalidManagedApplyIdentity, mounted_ranges[0].proposePointRows(wrong_point, author, routed_mutations, &routed_index));
     try std.testing.expectError(error.Forbidden, mounted_ranges[0].proposePointRows(point_route, grant, routed_mutations, &routed_index));
     try mounted_ranges[0].proposePointRows(point_route, author, routed_mutations, &routed_index);
+    {
+        // A proposal receipt precedes quorum commit. This ReadIndex captures
+        // the previous prefix because the driver has not advanced the voters.
+        // Completing the write cannot retroactively qualify that proof.
+        recovery_step = "rejecting a pre-commit ReadIndex after apply";
+        try std.testing.expect(first_host.raft.host.raftStatus(second_group).?.hard.commit_index < routed_index.?);
+        var early = try mounted_ranges[0].beginPointRead(point_route, routed_index.?, "routed-row");
+        defer mounted_ranges[0].cancelRead(early);
+        for (0..2400) |_| {
+            try tap.tick(&mounted_ranges);
+            if (first_host.replica.wal.completedAppliedIndex() < routed_index.?) continue;
+            const result = mounted_ranges[0].pollRead(a, &early, grant, "routed-row", true) catch |err| {
+                try std.testing.expectEqual(@as(anyerror, error.ReadUnavailable), err);
+                try std.testing.expect(early.quorum != null and early.quorum.? < routed_index.?);
+                try std.testing.expect(!early.completed);
+                break;
+            };
+            if (result == .complete) {
+                if (result.complete) |value| {
+                    var unexpected = value;
+                    unexpected.deinit(a);
+                }
+                return error.TestUnexpectedResult;
+            }
+        } else return error.TestUnexpectedResult;
+    }
+    recovery_step = "post-commit routed ReadIndex";
+    try std.testing.expectEqual(routed_index.?, (try file.appliedReceipt()).?.index);
     var routed_read = try mounted_ranges[0].beginPointRead(point_route, routed_index.?, "routed-row");
     defer mounted_ranges[0].cancelRead(routed_read);
     for (0..2400) |_| {
@@ -120566,11 +120596,15 @@ fn runManagedHiddenTableRecovery() !void {
     };
     const RaftProgress = struct {
         fn run(state: *Tap, ranges: *[3]DataRuntime.ManagedRaftRanges) void {
-            while (true) state.tick(ranges) catch return;
+            while (true) state.tick(ranges) catch |err| {
+                if (err != error.Canceled) std.log.warn("managed recovery Raft progress stopped: {s}", .{@errorName(err)});
+                return;
+            };
         }
     };
     var point_catalog: PointCatalog = .{ .store = &store, .group_id = group };
     const source: @import("../../api/http_server.zig").StatusSource = .{ .ptr = &point_catalog, .vtable = &.{ .status = undefined, .system_catalog = PointCatalog.resolve } };
+    recovery_step = "routed point admission";
     var read_request: point_ops.Request = .{ .lookup = point, .expected = point_route.range, .grant = grant, .minimum_index = routed_index.? };
     read_request.expected = left.range;
     try std.testing.expectError(error.CatalogGenerationChanged, DataRuntime.DataServer.readManagedPoint(&mounted_ranges[0], source, a, read_request, .{}));
@@ -120584,6 +120618,7 @@ fn runManagedHiddenTableRecovery() !void {
     {
         var progress = try io.concurrent(RaftProgress.run, .{ &tap, &mounted_ranges });
         defer progress.cancel(io);
+        recovery_step = "routed public ReadIndex";
         const projection = (try DataRuntime.DataServer.readManagedPoint(&mounted_ranges[0], source, a, read_request, .{})).?;
         defer a.free(projection);
         try std.testing.expect((try point_ops.Row.decode(projection)).private_value == null);
@@ -120591,6 +120626,7 @@ fn runManagedHiddenTableRecovery() !void {
         point_catalog.fence_after = 1;
         try std.testing.expectError(error.ReadUnavailable, DataRuntime.DataServer.readManagedPoint(&mounted_ranges[0], source, a, read_request, .{}));
         try std.testing.expect(point_catalog.fence_after == null);
+        recovery_step = "routed private ReadIndex";
         const decrypted = (try DataRuntime.DataServer.readManagedPoint(&mounted_ranges[0], source, a, read_request, .{})).?;
         defer {
             std.crypto.secureZero(u8, decrypted);
@@ -120599,6 +120635,7 @@ fn runManagedHiddenTableRecovery() !void {
         try std.testing.expectEqualStrings(private_value, (try point_ops.Row.decode(decrypted)).private_value.?);
     }
 
+    recovery_step = "write deadline and route fence";
     const write_key = std.fmt.bytesToHex("transport-row", .lower);
     var write_input: point_ops.WriteRequest = .{ .lookup = .{ .target = point.target, .key_hex = &write_key }, .expected = point_route.range, .grant = author, .row = null };
     const write_row: row_log.Row = .{ .key = "transport-row", .json = "{\"visits\":9}", .private = private_value };
@@ -120628,9 +120665,11 @@ fn runManagedHiddenTableRecovery() !void {
         point_catalog.fence_after = 1;
         try std.testing.expectError(error.ReadUnavailable, DataRuntime.DataServer.writeManagedPoint(&mounted_ranges[0], source, a, write_input, write_row, .{}));
         try std.testing.expect(point_catalog.fence_after == null);
+        recovery_step = "acknowledged point write";
         const written = try DataRuntime.DataServer.writeManagedPoint(&mounted_ranges[0], source, a, write_input, write_row, .{});
         try std.testing.expect(written.term != 0 and written.index > routed_index.?);
         var verify_request: point_ops.Request = .{ .lookup = write_input.lookup, .expected = point_route.range, .grant = grant, .minimum_index = written.index, .decrypt = true };
+        recovery_step = "post-write ReadIndex";
         const verified_row = (try DataRuntime.DataServer.readManagedPoint(&mounted_ranges[0], source, a, verify_request, .{})).?;
         defer {
             std.crypto.secureZero(u8, verified_row);
@@ -120639,10 +120678,12 @@ fn runManagedHiddenTableRecovery() !void {
         try std.testing.expectEqualStrings(private_value, (try point_ops.Row.decode(verified_row)).private_value.?);
         const removed = try DataRuntime.DataServer.writeManagedPoint(&mounted_ranges[0], source, a, write_input, .{ .key = write_row.key, .json = null }, .{});
         try std.testing.expect(removed.index > written.index);
+        recovery_step = "post-delete ReadIndex";
         verify_request.minimum_index = removed.index;
         try std.testing.expect((try DataRuntime.DataServer.readManagedPoint(&mounted_ranges[0], source, a, verify_request, .{})) == null);
     }
 
+    recovery_step = "sealed catalog restart";
     // The committed installation survives reporter loss and can be verified
     // from the durable signed file receipts during cold metadata recovery.
     last_registration.runtime_statuses = last_reports[0..1];
@@ -120703,6 +120744,7 @@ fn runManagedHiddenTableRecovery() !void {
     const encoded_advance = try encodeTransitionCommand(scratch, .{ .advance_managed_table_grants = revision_update });
     const decoded_advance = (try decodeTransitionCommand(scratch, encoded_advance)).?;
     try std.testing.expectEqualDeep(revision_update, decoded_advance.advance_managed_table_grants);
+    recovery_step = "standby grant replay";
     const grant_standby_root = try std.fmt.allocPrint(scratch, "{s}-grant-standby", .{root});
     {
         // Replay the actual grant mutation into the revision-one catalog.
@@ -120740,6 +120782,7 @@ fn runManagedHiddenTableRecovery() !void {
     try std.testing.expect(point_route.publication.sameInstallation(fresh_route.publication));
 
     {
+        recovery_step = "standby grant admission";
         // Use the reopened receiver for both routing and the post-read fence.
         // The mounted range has not seen the new grant revision yet.
         var receiver = try ApplyStore.init(a, .{ .root_dir = grant_standby_root });
@@ -120778,6 +120821,7 @@ fn runManagedHiddenTableRecovery() !void {
         try std.testing.expectError(error.RowPolicyCatalogChanged, mounted_ranges[0].beginPointRead(point_route, native_index.?, "replicated-row"));
         try std.testing.expectError(error.Forbidden, DataRuntime.DataServer.writeManagedPoint(&mounted_ranges[0], source, a, write_input, write_row, .{}));
         read_request.grant = fresh_reader;
+        recovery_step = "fresh grant ReadIndex";
         const refreshed = (try DataRuntime.DataServer.readManagedPoint(&mounted_ranges[0], source, a, read_request, .{})).?;
         defer {
             std.crypto.secureZero(u8, refreshed);
@@ -120808,6 +120852,7 @@ fn runManagedHiddenTableRecovery() !void {
     }
     try std.testing.expect((try store.getTable(a, group, second_table.table_id)) == null);
 
+    recovery_step = "serving publication";
     var serving_point = point;
     serving_point.require_serving = true;
     const publish: managed_birth.Publish = .{ .table_id = ready.table_id, .policy_id = ready.policy_id, .installation = ready.installation };
@@ -120920,6 +120965,7 @@ fn runManagedHiddenTableRecovery() !void {
         try system_catalog_storage.applyDelta(scratch, &txn, group, .{ .upserts = &roles, .removes = &.{}, .next_id = meta.next_id }, meta, @splat(1));
         var record: sql.Record = .{ .scope = .{ .role = reader.id }, .generation = 1, .owner = .bootstrap, .grants = &.{.{ .grantor = .bootstrap, .grantee = user, .privilege = .membership, .inherit = true }} };
         try sql_rows.write(scratch, &txn, group, record);
+        recovery_step = "serving role and range resolution";
         const resolved_sql = (try ApplyStore.resolveManagedSqlTableTxn(scratch, &txn, group, query.target)).?;
         try std.testing.expectEqual(second_table.table_id, resolved_sql.table_id);
         try std.testing.expectEqual(reader.instance, resolved_sql.managed_relational.?.reader);
@@ -120943,6 +120989,7 @@ fn runManagedHiddenTableRecovery() !void {
         defer progress.cancel(io);
         var serving_read = read_request;
         serving_read.lookup = serving_point;
+        recovery_step = "serving point ReadIndex";
         const live_read = (try DataRuntime.DataServer.readManagedPoint(&mounted_ranges[0], source, a, serving_read, .{})).?;
         defer {
             std.crypto.secureZero(u8, live_read);
@@ -120950,6 +120997,7 @@ fn runManagedHiddenTableRecovery() !void {
         }
         const point_row = try point_ops.Row.decode(live_read);
         try std.testing.expectEqualStrings(private_value, point_row.private_value.?);
+        recovery_step = "serving range read and confirmation";
         try verifyManagedRangeStreamForTest(&mounted_ranges[0], source, a, .{
             .lookup = serving_point,
             .expected = fresh_route.range,
@@ -120964,6 +121012,7 @@ fn runManagedHiddenTableRecovery() !void {
         }, private_value, point_row.version.?);
     }
     try std.testing.expect((try store.getTable(a, group, second_table.table_id)) == null);
+    recovery_step = "rotation authorization";
     const rotation_ticket_bytes = try store.managedRaftBootstrapTicketJson(scratch, group, requests[0]);
     const rotation_ticket = try std.json.parseFromSliceLeaky(managed_file.BootstrapTicket, scratch, rotation_ticket_bytes, .{});
     const rotation: managed_file.RotationCommand = .{ .plan = rotation_ticket.file.entry.plan, .rotation = .{
@@ -121053,6 +121102,7 @@ fn runManagedHiddenTableRecovery() !void {
     wrong_stage.sealed_manifest = stage_input.sealed_manifest[1..];
     try std.testing.expectError(error.InvalidManagedApplyIdentity, rotation_reader.stageManagedFileRotation(a, io, rotation_owner, rotation_ticket.file, secret, rotation_catalog, .{}, wrong_stage));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, candidate_path, .{}));
+    recovery_step = "staging the authorized rotation";
     try rotation_reader.stageManagedFileRotation(a, io, rotation_owner, rotation_ticket.file, secret, rotation_catalog, .{}, stage_input);
 
     const kernel_source = try std.fs.path.join(scratch, &.{ root_parent, "rotation-kernel-source.aflite" });
