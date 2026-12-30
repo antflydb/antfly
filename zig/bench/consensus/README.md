@@ -2665,6 +2665,18 @@ Raft and 29.0 to 51.6 ms for QuePaxa.
 
 #### A full disk on a data voter
 
+At `9976d5058a`, stripped Debug servers with local inference disabled passed
+[13 checks on macOS arm64 with APFS](results/hosted-disk-full-2026-12-30-debug-macos-arm64.jsonl)
+and [12 on Linux arm64 with tmpfs](results/hosted-disk-full-2026-12-30-debug-linux-arm64.jsonl).
+Each platform ran the QuePaxa data WAL and full-voter cases three times
+each. Both engines served a committed read through a healthy replica while
+the table store was full. Each data majority recovered a count of three,
+replayed the identified increments without changing the count, then advanced
+it to four. All four QuePaxa catalog layouts on each platform recovered
+three acknowledged receipts and accepted a new mutation. These runs
+exercise filesystem exhaustion and restart. A physical power cut remains
+a separate test.
+
 The [December 28 stripped Debug runs](results/hosted-disk-full-2026-12-28-debug-macos-arm64.jsonl)
 filled the table store twice per engine on macOS arm64. Each voter served
 a direct strong read before the fault. Under pressure, the local read

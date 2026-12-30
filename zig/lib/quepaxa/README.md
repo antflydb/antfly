@@ -3090,6 +3090,10 @@ publication. The [HTTP regression](../../bench/consensus/http_replication_test.z
 alternates the errors across a partial receipt and directory sync, then
 checks the original result before and after restart. Quota faults are
 injected in tests. The filesystem exhaustion tests exercise actual ENOSPC.
+The [December 30 results](../../bench/consensus/README.md#a-full-disk-on-a-data-voter)
+cover 25 live recovery and cold restart checks at `9976d5058a` on APFS
+and Linux tmpfs. Each platform repeated both the dedicated WAL and the
+full voter case three times.
 
 When a split rolls back, the catalog revokes the hidden destination and
 keeps its genesis as a permanent reservation. The source can clear its
