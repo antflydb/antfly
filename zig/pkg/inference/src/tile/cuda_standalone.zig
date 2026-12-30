@@ -170,6 +170,9 @@ pub const transducer_step_entries = .{
     .joint_f16 = "antfly_transducer_joint_input_f16w",
     .advance_f16 = "antfly_transducer_greedy_advance_f16t",
     .head_f16 = "antfly_transducer_joint_head_f16w",
+    .biased = "antfly_transducer_biased_advance_f32",
+    .biased_f16 = "antfly_transducer_biased_advance_f16t",
+    .checkpoint = "antfly_transducer_checkpoint_rows_f32",
 };
 pub const transducer_step = nativeProfile("transducer_step", "transducer_step.ptx", "transducer_step.cu", 75, transducer_step_entries, &.{ "--fmad=false", "-std=c++17" }).withThreads(256);
 pub const pooled_selection_entries = .{

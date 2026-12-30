@@ -1133,7 +1133,10 @@
       "antfly_lstm_step_masked_f16w",
       "antfly_transducer_joint_input_f16w",
       "antfly_transducer_greedy_advance_f16t",
-      "antfly_transducer_joint_head_f16w"
+      "antfly_transducer_joint_head_f16w",
+      "antfly_transducer_biased_advance_f32",
+      "antfly_transducer_biased_advance_f16t",
+      "antfly_transducer_checkpoint_rows_f32"
     ],
     "nvcc_flags": [
       "--fmad=false",
