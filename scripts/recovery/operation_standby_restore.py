@@ -51,7 +51,11 @@ from .replica_directories import (
 )
 from .standby_inventory import _identifier
 
-_OBSERVER = Observer(b"antfly/maintenance/standby-preseed-restore/v1/")
+_OBSERVER = Observer(
+    b"antfly/maintenance/standby-preseed-restore/v1/",
+    max_response_bytes=256 << 10,
+    memory_divisor=16,
+)
 _DB = "/db/v1"
 _IDENTITY = ("cluster_id", "timeline_id", "epoch")
 

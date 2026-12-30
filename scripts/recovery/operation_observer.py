@@ -87,9 +87,53 @@ def mailbox(spec):
         os.close(fd)
 
 
+def _check_response(body, limit):
+    """Charge the exact JSON envelope, including the fixed-width MAC."""
+
+    # iterencode can produce a whole string as one token. Bound input
+    # scalars first so a single value cannot allocate an oversized copy
+    # before the exact escaped byte count is checked. Count keys, too.
+    def preflight(item, remaining):
+        if isinstance(item, str):
+            remaining -= len(item) + 2
+        elif isinstance(item, (list, tuple, dict)):
+            # Even an empty container takes two bytes. Reserve separators
+            # before walking its children, without copying the container.
+            remaining -= 2 + max(0, len(item) - 1)
+            if isinstance(item, dict):
+                remaining -= len(item)
+                for key, value in item.items():
+                    remaining = preflight(key, remaining)
+                    remaining = preflight(value, remaining)
+            else:
+                for child in item:
+                    remaining = preflight(child, remaining)
+        else:
+            remaining -= 1
+        if remaining < 0:
+            raise ObservationUnavailable("observation exceeds response budget")
+        return remaining
+
+    envelope = [body, "0" * 64]
+    try:
+        preflight(envelope, limit)
+    except RecursionError as exc:
+        raise ObservationUnavailable("invalid observation nesting") from exc
+    encoder = json.JSONEncoder(separators=(",", ":"), allow_nan=False)
+    for token in encoder.iterencode(envelope):
+        limit -= len(token)
+        if limit < 0:
+            raise ObservationUnavailable("observation exceeds response budget")
+
+
 @dataclass(frozen=True)
 class Observer:
     domain: bytes
+    max_response_bytes: int = 16 << 20
+    memory_divisor: int = 32
+
+    def response_limit(self, memory_bytes):
+        return min(self.max_response_bytes, memory_bytes // self.memory_divisor)
 
     def mac(self, key, purpose, body):
         return hmac.digest(
@@ -147,7 +191,7 @@ class Observer:
         self,
         adapter,
         ctx,
-        limit,
+        limit=None,
         *,
         observe=None,
         approved=None,
@@ -155,19 +199,31 @@ class Observer:
         restore_position=None,
     ):
         ctx.check()
+        budget = self.response_limit(ctx.memory_bytes)
+        if limit is not None:
+            require(type(limit) is int and limit > 0, "invalid observation limit")
+            budget = min(budget, limit)
+        now = time.monotonic_ns()
+        cutoff = min(int(ctx.deadline * 1e9), now + SAMPLE_NS)
+        if deadline is not None:
+            require(type(deadline) is int, "invalid observation deadline")
+            cutoff = min(cutoff, deadline)
+        if cutoff <= now:
+            raise TimeoutError("operation observation expired")
         challenge = dict(
             nonce=secrets.token_hex(32),
             plan=approved or plan_digest(adapter, ctx),
             phase=ctx.phase,
-            deadline=deadline
-            or min(int(ctx.deadline * 1e9), time.monotonic_ns() + SAMPLE_NS),
+            deadline=cutoff,
         )
         if restore_position is not None:
             challenge["job_id"], challenge["cursor"] = restore_position
         if observe is None:
-            response = self.receive(adapter.spec, challenge, limit, ctx.check)
+            response = self.receive(adapter.spec, challenge, budget, ctx.check)
         else:
-            response = deepcopy(observe(deepcopy(challenge)))
+            response = observe(deepcopy(challenge))
+            _check_response(response, budget)
+            response = deepcopy(response)
         require(
             type(response) is list
             and len(response) == 2
@@ -186,6 +242,7 @@ class Observer:
         seal = seal or self.seal
         spec = deepcopy(plan["spec"])
         approved = digest(plan)
+        budget = self.response_limit(plan["limits"]["memory_bytes"])
         stop = threading.Event()
 
         def serve(path, fd, key):
@@ -205,8 +262,10 @@ class Observer:
                             or not 0 < remaining <= SAMPLE_NS
                         ):
                             continue
+                        binding = digest(challenge)
                         try:
                             sample = capture(deepcopy(challenge))
+                            _check_response([binding, sample], budget)
                         except Exception as exc:
                             # Diagnostics stay inside the operator process. No
                             # service response, credentials or raw errors reach disk.
@@ -219,8 +278,12 @@ class Observer:
                             or time.monotonic_ns() >= challenge["deadline"]
                         ):
                             continue
-                        data = seal(key, b"response", [digest(challenge), sample])
-                        publish_checkpoint_bytes(fd, response, data)
+                        data = seal(key, b"response", [binding, sample])
+                        if (
+                            len(data) <= budget
+                            and time.monotonic_ns() < challenge["deadline"]
+                        ):
+                            publish_checkpoint_bytes(fd, response, data)
                     except (
                         FileNotFoundError,
                         FileExistsError,

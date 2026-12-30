@@ -61,11 +61,13 @@ from .replica_roster import voter_set_fingerprint
 from .retained_bindings import RAFT_DIRECTORY_SCANS
 from .retained_dependencies import retained_dependencies
 
-_OBSERVER = Observer(b"antfly/maintenance/managed-rotation/v1/")
 _ORDER = ("installed", "rotation_authorized", "rotation_committed", "rotation_selected")
 _REQUEST = ("store_id", "sequence", "file_key_id", "field_key_id")
 _CUT = ("cut_term", "cut_index", "manifest_sha256")
 _LIMIT = 16 * 1024
+_OBSERVER = Observer(
+    b"antfly/maintenance/managed-rotation/v1/", max_response_bytes=_LIMIT
+)
 
 
 def _hex(value, length, *, empty=False):
@@ -644,7 +646,6 @@ class ManagedReplicaRotationAdapter:
         self.sample = _OBSERVER.sample(
             self,
             ctx,
-            _LIMIT,
             observe=self.observe,
             approved=self.approved,
         )

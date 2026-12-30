@@ -274,6 +274,13 @@ def _intent(state, member):
 
 def _writer_phase(state):
     plan = state["plan"]
+    if plan["backend"] in ("raft", "quepaxa", "hot_standby") and plan["operation"] in (
+        "migrate",
+        "restore",
+    ):
+        # Replicated table jobs can be submitted only until a matching
+        # native job has been durably identified.
+        return state["phase"] == "publish" and "job_id" not in state["data"]
     if plan["backend"] in ("raft", "quepaxa"):
         # Arming the native rotation slot is a read-only observation.
         # Only the following submission may leave a pending writer.

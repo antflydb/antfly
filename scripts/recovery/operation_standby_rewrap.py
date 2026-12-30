@@ -59,7 +59,9 @@ from .operations import Step, require
 from .replica_directories import STANDALONE_METADATA_OWNER as OWNER
 from .standby_inventory import _identifier, standalone_directory
 
-_OBSERVER = Observer(b"antfly/maintenance/standby-rewrap-observation/v1/")
+_OBSERVER = Observer(
+    b"antfly/maintenance/standby-rewrap-observation/v1/", max_response_bytes=64 << 10
+)
 _STORE = Path("metadata/local-state/metadata-apply-store")
 _ROLES = {"primary": "standby", "standby": "primary"}
 _LOGS = {"primary": ("primary.wal", "slots"), "standby": ("log.wal", "progress.wal")}
@@ -638,7 +640,6 @@ class _Admission:
         sample = _OBSERVER.sample(
             adapter,
             self.ctx,
-            min(65536, self.ctx.memory_bytes // 32),
             observe=adapter.observe,
             approved=self.plan,
         )

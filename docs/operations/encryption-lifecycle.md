@@ -239,10 +239,10 @@ still require their applicable evidence checks.
 The 256 KiB checkpoint budget reserves space for retry, pause and dispatch
 metadata so these controls remain available as evidence accumulates.
 
-A claim records the start of an attempt. For a local publication,
-predecessor removal or replicated rotation, the controller saves the intended write **after**
-checking the live inputs and **before** invoking the writer. It binds this
-intent to the plan, phase, evidence and member. An admission failure can
+A claim records the start of an attempt. For local publication, predecessor
+removal, replicated rotation and native restore job submission, the controller
+saves the intended write after checking the live inputs and before invoking
+the writer. It binds this intent to the plan, phase, evidence and member. An admission failure can
 therefore leave a claim without authorizing the controller to accept an
 existing destination or a missing predecessor. A lost reply after dispatch
 requires the same verified inputs and reconciliation of the recorded write.
@@ -288,10 +288,16 @@ new migration plan. Keep the original receipt and source digest.
 
 Run the matching Python observer during live turns. In `spec`, set
 `observer_dir` to a separate private directory, `observer_secret` to a private
-32-byte file and `observer_sha256` to its SHA-256 digest. Challenges expire
-within ten seconds. If a fresh authenticated
-sample is unavailable, check the observer, challenge age, quorum and the
-selected member before retrying. An observation failure leaves publication
+32-byte file and `observer_sha256` to its SHA-256 digest. A challenge expires
+at the earlier of the turn deadline and ten seconds from issue. A shorter
+caller deadline still applies. The mailbox and in-process observers use the
+same byte budget for the complete encoded reply, including the authentication
+tag. The cap is 16 KiB for managed rotation, 64 KiB for standby rewrap,
+256 KiB for portable restore or migration and the smaller of 16 MiB or
+one thirty-second of `memory_bytes` for stopped-voter rewrap.
+
+If a fresh authenticated sample is unavailable, check the observer, response
+size, challenge age, quorum and the selected member before retrying. An observation failure leaves publication
 blocked. A conflicting identity requires reconciliation before proceeding. For
 restore and rotation keep the same submitter, using `ANTFLY_TOKEN` or
 `ANTFLY_USERNAME` and `ANTFLY_PASSWORD`.
@@ -299,6 +305,12 @@ restore and rotation keep the same submitter, using `ANTFLY_TOKEN` or
 Both portable adapters also require `archive`, `archive_size`, `archive_sha256`,
 `archive_keyring`, `antfly`, `repository`, `table`, `backup_id`, `connection`,
 `shards` and the enrolled `destination`. Hot standby requires one shard.
+
+After a lost submission reply, resume the same operation. The controller
+looks for the original idempotency key starting at the newest job page,
+including after a change of catalog owner. A failed page read retries the
+same page. Each turn reads at most one page. Once the controller identifies
+the job, it fetches that exact job and verifies recovery before publication.
 
 - **Portable migration or restore.** Follow the [shared example](../../zig/e2e/antfly/replica_operation.py).
   Use `replica_destination` and `serve_replica_observer` for Raft or QuePaxa.

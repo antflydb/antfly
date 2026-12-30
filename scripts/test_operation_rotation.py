@@ -21,6 +21,7 @@ import secrets
 import zlib
 import time
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -430,6 +431,102 @@ def test_failed_admission_of_armed_slot_cannot_adopt_an_unrelated_cut(case):
         assert "rotation predates publication" in str(retry.value.__cause__)
         state = json.loads(case.checkpoint.read_bytes())["state"]
         assert operations._DISPATCH not in state["data"] and not case.mutate
+
+
+@pytest.mark.parametrize("key", (False, True))
+def test_observer_rejects_single_oversize_strings_before_encoding(monkeypatch, key):
+    from recovery.operation_observer import _check_response
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("attempted to encode an oversized response")
+
+    body = {"k" * 4096: 1} if key else {"key": ["v" * 4096]}
+    monkeypatch.setattr(json.JSONEncoder, "iterencode", unexpected)
+    with pytest.raises(operations.ObservationUnavailable):
+        _check_response(body, 2048)
+
+
+def test_observer_admits_exact_escaped_response_size():
+    from recovery.operation_observer import _check_response
+
+    sample = ["0" * 64, {"name": ["雪", "\n", True, 5, None, {}, []]}]
+    limit = len(rotation._OBSERVER.seal(b"a" * 32, b"response", sample))
+    _check_response(sample, limit)
+    with pytest.raises(operations.ObservationUnavailable):
+        _check_response(sample, limit - 1)
+
+
+def test_observer_override_is_bounded_by_turn_and_wire_size(case):
+    adapter = rotation.ManagedReplicaRotationAdapter(case.plan)
+    ctx = SimpleNamespace(
+        phase="validate",
+        deadline=time.monotonic() + 3,
+        memory_bytes=case.plan["limits"]["memory_bytes"],
+        check=lambda: None,
+    )
+    observer = rotation._OBSERVER
+    approved = digest(case.plan)
+    size = rotation._LIMIT - len(
+        observer.seal(case.secret, b"response", ["0" * 64, ""])
+    )
+    cutoffs = []
+
+    def sample(length, deadline):
+        def reply(challenge):
+            cutoffs.append(challenge["deadline"])
+            return [digest(challenge), "v" * length]
+
+        return observer.sample(
+            adapter,
+            ctx,
+            rotation._LIMIT,
+            approved=approved,
+            observe=reply,
+            deadline=deadline,
+        )
+
+    later = time.monotonic_ns() + 60 * 10**9
+    assert sample(size, later) == "v" * size
+    assert cutoffs == [int(ctx.deadline * 10**9)]
+    with pytest.raises(operations.ObservationUnavailable):
+        sample(size + 1, later)
+    with pytest.raises(TimeoutError):
+        sample(size, time.monotonic_ns() - 1)
+    assert len(cutoffs) == 2
+
+
+def test_oversized_served_observation_cannot_reach_the_mailbox(case):
+    observer = rotation._OBSERVER
+    output = []
+    failures = []
+
+    def record(secret, purpose, body):
+        output.append(body[1])
+        return observer.seal(secret, purpose, body)
+
+    adapter = rotation.ManagedReplicaRotationAdapter(case.plan)
+    with observer.serve(
+        case.plan,
+        lambda _: "x" * rotation._LIMIT,
+        seal=record,
+        observation_error=failures.append,
+    ):
+        with pytest.raises(operations.OperationFailed) as failed:
+            operations.run(
+                case.plan,
+                case.checkpoint,
+                operator_secret=case.secret,
+                adapter=adapter,
+                deadline=time.monotonic() + 4,
+            )
+    assert output == [None]
+    assert len(failures) == 1 and isinstance(
+        failures[0], operations.ObservationUnavailable
+    )
+    assert failed.value.report["error"] == "observation_unavailable"
+    assert not case.calls and not list(
+        Path(case.plan["spec"]["observer_dir"]).iterdir()
+    )
 
 
 def test_rotation_admission_cannot_expire_while_syncing_dispatch(case, monkeypatch):

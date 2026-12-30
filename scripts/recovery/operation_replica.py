@@ -60,7 +60,11 @@ from .operation_observer import Observer, plan_digest
 from .operations import Step, require
 from .replica_directories import table_directories
 
-_OBSERVER = Observer(b"antfly/maintenance/replica-restore/v1/")
+_OBSERVER = Observer(
+    b"antfly/maintenance/replica-restore/v1/",
+    max_response_bytes=256 << 10,
+    memory_divisor=16,
+)
 _PATHS = {
     "archive",
     "archive_keyring",
@@ -493,9 +497,17 @@ def serve_replica_observer(
 class _Fence:
     def __init__(self, pins):
         self.pins = pins
+        self.submission_verified_ms = None
 
     def check(self):
         require(current_generations(self.pins), "replica inputs changed")
+        if self.submission_verified_ms is not None:
+            require(
+                0
+                <= time.time_ns() // 1_000_000 - self.submission_verified_ms
+                < _RETRY_WINDOW_MS,
+                "unsafe native admission retry",
+            )
 
 
 class StagedTableRestoreAdapter(ABC):
@@ -592,7 +604,6 @@ class StagedTableRestoreAdapter(ABC):
         row = self.observer.sample(
             self,
             ctx,
-            min(262144, ctx.memory_bytes // 16),
             observe=self.observe,
             approved=self.approved,
             restore_position=(data.get("job_id"), data.get("cursor")),
@@ -984,6 +995,11 @@ class StagedTableRestoreAdapter(ABC):
         require(tree.digest.hex() == data["tree"], "staging changed before publication")
         self.guard.pins.append((self.repository, tree))
         identified = "job_id" in data
+        if ctx.dispatched():
+            # A job created after a paginated scan is newer than its last
+            # cursor. Restart at the head after a possible lost submission.
+            # A failed read alone still retries its exact bounded page.
+            data.pop("cursor", None)
         row = self._sample(ctx, data)
         job = row["job"]
         data.update(catalog=row["catalog"], polls=data.get("polls", 0) + 1)
@@ -999,13 +1015,16 @@ class StagedTableRestoreAdapter(ABC):
                 return Step(dict(data, cursor=cursor), done=False)
             owner = row["owner"]
             require(
-                voter._id(owner)
-                and self._can_submit(row)
-                and 0
-                <= time.time_ns() // 1000000 - data["verified_ms"]
-                < _RETRY_WINDOW_MS,
+                voter._id(owner) and self._can_submit(row),
                 "unsafe native admission retry",
             )
+            # Charge the dispatch sync to the native idempotency window.
+            # Once a job is found, read-only reconciliation needs no POST.
+            self.guard.submission_verified_ms = data["verified_ms"]
+            try:
+                ctx.before_dispatch()
+            finally:
+                self.guard.submission_verified_ms = None
             # The server compares the explicit digest at admission and during
             # recovery. Replaying this exact key can only resume that request.
             reply = self._cli(

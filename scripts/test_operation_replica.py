@@ -29,6 +29,7 @@ import test_operation_restore as restored
 from recovery import operation_replica as replica, operations
 from recovery.evidence import canonical_json_sha256 as digest
 from test_operation_managed import LostReply, advance_to
+from test_operations import after_receipt_sync
 
 harness = restored.harness
 
@@ -209,7 +210,14 @@ def staged_case(tmp_path, monkeypatch, harness, backend, destination=None):
     def observe(challenge):
         h.requests.append(challenge)
         ready = None
-        if h.job and h.job["phase"] == "succeeded":
+        job = h.job
+        if (
+            job
+            and challenge["cursor"]
+            and int(job["job_id"]) >= int(challenge["cursor"])
+        ):
+            job = None
+        if job and job["phase"] == "succeeded":
             ready = dict(
                 processes=deepcopy(h.processes),
                 table_id=33,
@@ -220,10 +228,10 @@ def staged_case(tmp_path, monkeypatch, harness, backend, destination=None):
             )
         sample = dict(
             destination_sha256=digest(dest),
-            owner=1,
+            owner=h.catalog.get("leader", 1),
             catalog=deepcopy(h.catalog),
             cursor=h.cursor,
-            job=replica._public_job(h.job) if h.job else None,
+            job=replica._public_job(job) if job else None,
             ready=ready,
         )
         if h.emitted:
@@ -522,6 +530,79 @@ def test_never_credit_wrong_or_ambiguous_job(case, fault):
     with pytest.raises(operations.OperationFailed):
         case.turn()
     assert len(case.jobs) == 1 and case.turn("status")["phase"] == "publish"
+
+
+def check_lost_reply_after_pagination(case):
+    advance_to(case.turn, "publish")
+    case.cursor = "9"
+    assert case.turn()["phase"] == "publish"
+    assert not case.jobs and case.requests[-1]["cursor"] is None
+    case.cursor = None
+    case.lose = True
+    with pytest.raises(operations.OperationFailed) as lost:
+        case.turn()
+    assert lost.value.report["error"] == "interrupted"
+    assert case.requests[-1]["cursor"] == "9" and len(case.jobs) == 1
+    # The committed job is newer than the final page. Reopen with new
+    # authority, as can happen while the reply is unavailable.
+    assert case.turn("pause")["paused"] and not case.turn("resume")["paused"]
+    backend = case.plan["backend"]
+    if backend == "hot_standby":
+        case.succeed()
+    else:
+        if backend == "raft":
+            case.catalog.update(term=4, leader=2, index=7)
+        else:
+            case.catalog.update(index=7, prefix="19" * 32)
+        _success(case)
+    listing = case.turn()
+    assert case.requests[-1]["cursor"] is None
+    assert case.requests[-1]["job_id"] is None
+    assert listing["phase"] == "publish" and listing["progress"]["job_id"] == "38"
+    assert case.turn()["phase"] == "retire"
+    assert case.requests[-1]["job_id"] == "38" and len(case.jobs) == 1
+
+
+@pytest.mark.parametrize("operation", ["migrate", "restore"])
+def test_paginated_restore_reconciles_after_catalog_change(case, operation):
+    case.plan["operation"] = operation
+    check_lost_reply_after_pagination(case)
+
+
+def test_callback_cannot_submit_with_an_oversized_observation(case):
+    advance_to(case.turn, "publish")
+    observe = case.observe
+
+    def oversized(challenge):
+        response = observe(challenge)
+        response[1]["padding"] = "x" * (256 << 10)
+        return response
+
+    case.observe = oversized
+    with pytest.raises(operations.OperationFailed) as failure:
+        case.turn()
+    assert failure.value.report["error"] == "observation_unavailable"
+    assert not case.jobs
+    case.observe = observe
+    assert case.turn()["progress"]["job_id"] == "38"
+
+
+def test_restore_rechecks_job_retention_after_dispatch_sync(case, monkeypatch):
+    advance_to(case.turn, "publish")
+    now = replica.time.time_ns()
+
+    def expire():
+        monkeypatch.setattr(replica.time, "time_ns", lambda: now + 7 * 86400 * 10**9)
+
+    after_receipt_sync(monkeypatch, "publish", expire, dispatch=True)
+    with pytest.raises(operations.OperationFailed) as failure:
+        case.turn()
+    assert "unsafe native admission retry" in str(failure.value.__cause__)
+    assert (
+        operations._DISPATCH
+        not in json.loads(case.checkpoint.read_bytes())["state"]["data"]
+    )
+    assert not case.jobs
 
 
 def test_lost_reply_needs_exact_get_after_terminal_list_match(case):
