@@ -1498,7 +1498,8 @@ pub const DocumentArtifactReprocessStatus = struct {
 
     requested_generation: u64,
     accepted_sequence: ?u64 = null,
-    status: enum { pending, published, superseded, unverified },
+    status: enum { pending, published, superseded, unverified, failed },
+    error_code: ?@import("artifact_reprocess_intent.zig").RetryErrorCode = null,
     worker: ?Worker = null,
     last_retry: ?@import("artifact_reprocess_intent.zig").RetryObservation = null,
 };

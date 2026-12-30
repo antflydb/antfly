@@ -182,14 +182,20 @@ test "data runtime commit requirements keep predicate-only statement votes at th
     const a = std.testing.allocator;
     const guard: Request = .{
         .timestamp_ns = 17,
-        .source_producer = .ordinary,
         .transaction = .{ .prepare = .{ .txn_id = @splat(1), .topology_epoch = 1, .ordinary_producer = true } },
         .predicates = &.{.{ .key = "guard", .expected_version = 9007199254740993 }},
     };
+    // PREPARE carries its producer inside the transaction. A second
+    // producer on the outer batch is malformed even when both agree.
+    var duplicate = guard;
+    duplicate.source_producer = .ordinary;
+    try std.testing.expectError(error.InvalidBatchRequest, sources.api_internal_batch.encodeRoutedBatchRequest(a, duplicate));
     const wire = try sources.api_internal_batch.encodeRoutedBatchRequest(a, guard);
     defer a.free(wire);
     var relayed = try sources.api_internal_batch.parseInternalBatchRequest(a, wire);
     defer relayed.deinit(a);
+    try std.testing.expect(relayed.req.transaction.?.prepare.ordinary_producer);
+    try std.testing.expectEqual(.unlabelled, relayed.req.source_producer);
     for ([_]Request{ guard, relayed.req }) |request| {
         const admitted = try runtime.DataServer.raftBatchRequestForActiveProtocol(request, protocol.statement_version, 20);
         try std.testing.expectEqual(.revision_v1, admitted.document_version_scheme);

@@ -27,7 +27,7 @@ import subprocess
 import threading
 import time
 from collections import deque
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote
@@ -500,6 +500,8 @@ class OwnerLinkFault:
         self.held_dag_group = None
         self.dag_resolution_blocked = threading.Event()
         self.dag_evidence_group = None
+        self.dag_vote_group = None
+        self.dag_vote_replies = []
         self.dag_evidence_attempts = deque(maxlen=2)
         self.dag_evidence_replies = deque(maxlen=8)
         self.accepted_request = None
@@ -562,6 +564,23 @@ class OwnerLinkFault:
             self.initial_fk_peer_blocked.set()
         return blocked
 
+    def drop_first_vote_reply(self, index, control, receipt):
+        # The status response binds the participant, route and sealed owner.
+        # Drop only the first successful observation, never the PREPARE.
+        path = control.get("_fault_path", "")
+        if not path.endswith("/txn-status") or not control.get("external_owner"):
+            return False
+        with self.lock:
+            if (
+                self.dag_vote_group is None
+                or f"/groups/{self.dag_vote_group}/" not in path
+            ):
+                return False
+            if len(self.dag_vote_replies) == 2:
+                return False
+            self.dag_vote_replies.append((index, receipt))
+            return len(self.dag_vote_replies) == 1
+
     def matches_dag_evidence_read(self, control):
         path = control.get("_fault_path", "")
         return (
@@ -571,16 +590,16 @@ class OwnerLinkFault:
             and "dag_bound_domains" in control.get("query", "")
         )
 
-    def drop_dag_evidence_reply(self, index, control):
+    def intercept_dag_evidence(self, index, control, headers):
         with self.lock:
             if not self.matches_dag_evidence_read(control):
-                return False
+                return None
             if not self.dag_evidence_attempts:
                 self.dag_evidence_attempts.append(index)
             failed = self.dag_evidence_attempts[0]
             if index != failed and len(self.dag_evidence_attempts) == 1:
                 self.dag_evidence_attempts.append(index)
-            return index == failed
+            return "disconnect" if index == failed else None
 
     @staticmethod
     def transaction_identity(body):
@@ -1122,6 +1141,22 @@ def test_owner_link_fault_interrupts_only_a_committed_restore_follower():
     assert not fault.redelivered_follower.is_set()
     fault.observe_response(0, resolve(2), accepted)
     assert fault.redelivered_follower.is_set()
+
+
+def test_owner_link_fault_drops_only_one_sealed_vote_observation():
+    fault = OwnerLinkFault("dag_source_commit_reply")
+    read = {"_fault_path": "/internal/v1/groups/71/tables/t/txn-status"}
+    sealed = {**read, "external_owner": {"operation": 2}}
+    assert not fault.drop_first_vote_reply(1, sealed, b"vote")
+    fault.dag_vote_group = 71
+    assert not fault.drop_first_vote_reply(1, read, b"other")
+    for alt in ("70/tables/t/txn-status", "71/tables/t/txn-prepare"):
+        other = {**sealed, "_fault_path": "/internal/v1/groups/" + alt}
+        assert not fault.drop_first_vote_reply(1, other, b"other")
+    assert fault.drop_first_vote_reply(1, sealed, b"vote")
+    assert not fault.drop_first_vote_reply(2, sealed, b"vote")
+    assert not fault.drop_first_vote_reply(0, sealed, b"again")
+    assert fault.dag_vote_replies == [(1, b"vote"), (2, b"vote")]
 
 
 def test_owner_link_fault_targets_committed_dag_source_resolution():
@@ -2060,8 +2095,18 @@ class DagActivationFenceProbe(OwnerLinkFault):
     def __init__(self, window):
         super().__init__(window)
         self.acquires = {}
+        self.probed = set()
         self.unknown_attempt = None
         self.stale_acquire = None
+        self.binding_reads = []
+
+    def intercept_dag_evidence(self, index, control, headers):
+        with self.lock:
+            if not self.matches_dag_evidence_read(control):
+                return None
+            fence = headers.get("X-Antfly-Catalog-Route-Fence")
+            self.binding_reads.append((control["query"], fence))
+            return "busy" if len(self.binding_reads) == 1 else None
 
     def probe(self, control, body, send, *, before):
         command = control.get("_dag_source_fence")
@@ -2074,15 +2119,20 @@ class DagActivationFenceProbe(OwnerLinkFault):
         attempt = tuple(command["fence"]["activation"])
         key = (path, attempt)
         if before and action == "acquire":
-            with self.lock:
-                if key in self.acquires:
-                    return
-                self.acquires[key] = body
             # The real request supplies the receiver, route and source cut.
             # Only the attempt identity changes, so admission can distinguish
             # an absent authority record from an invalid route.
             other = list(attempt)
             other[0] ^= 1
+            with self.lock:
+                if key in self.probed:
+                    return
+                # A placement follower may relay either request through a
+                # second proxy. Flipping the synthetic attempt again would
+                # submit a valid acquire before the real one. Keep both keys
+                # marked even after release consumes the saved body.
+                self.probed.update((key, (path, tuple(other))))
+                self.acquires[key] = body
             probe = {
                 "sync_level": "write",
                 "_merge_checkpoint": {"kind": "dag_source_fence_v1"},
@@ -2103,6 +2153,61 @@ class DagActivationFenceProbe(OwnerLinkFault):
                 with send(acquire) as response:
                     with self.lock:
                         self.stale_acquire = (response.status_code, response.text)
+
+
+def test_dag_activation_probe_defers_only_the_first_armed_binding_read():
+    fault = DagActivationFenceProbe("dag_activation_source_fences")
+    path = "/internal/groups/7/document-read"
+    read = {"_fault_path": path, "query": "dag_bound_domains"}
+    fence = {"X-Antfly-Catalog-Route-Fence": "route"}
+    assert fault.intercept_dag_evidence(0, read, fence) is None
+    fault.dag_evidence_group = 7
+    for other in (
+        dict(read, _fault_path=path.replace("7", "8")),
+        dict(read, _fault_path=path.replace("document-read", "batch-routed-v1")),
+        dict(read, query="dag_authority_revision"),
+    ):
+        assert fault.intercept_dag_evidence(0, other, fence) is None
+    assert fault.intercept_dag_evidence(0, read, fence) == "busy"
+    assert fault.intercept_dag_evidence(0, read, fence) is None
+    assert fault.binding_reads == [("dag_bound_domains", "route")] * 2
+
+
+def test_dag_activation_probe_does_not_probe_its_own_forwarded_requests():
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    fault = DagActivationFenceProbe("dag_activation_source_fences")
+    path = "/internal/groups/7/batch-routed-v1"
+    original = [1] * 32
+    seen = []
+
+    def payload(action):
+        return json.dumps(
+            {"_dag_source_fence": {"action": action, "fence": {"activation": original}}}
+        ).encode()
+
+    def relay(body):
+        routed = parse_owner_control(body, path)
+        attempt = routed["_dag_source_fence"]["fence"]["activation"]
+        seen.append(attempt)
+        # A follower sends the same request through another voter proxy.
+        fault.probe(routed, body, relay, before=True)
+        code = (
+            "GraphConstraintRevisionChanged"
+            if attempt == original
+            else "GraphConstraintNotReady"
+        )
+        return nullcontext(SimpleNamespace(status_code=409, text=code))
+
+    acquire, release = payload("acquire"), payload("release")
+    fault.probe(parse_owner_control(acquire, path), acquire, relay, before=True)
+    assert seen == [[0, *original[1:]]]
+    fault.probe(parse_owner_control(release, path), release, relay, before=False)
+    assert seen == [[0, *original[1:]], original]
+    assert not fault.acquires
+    assert fault.unknown_attempt == (409, "GraphConstraintNotReady")
+    assert fault.stale_acquire == (409, "GraphConstraintRevisionChanged")
 
 
 class BackupReplyFault(OwnerLinkFault):
@@ -2271,6 +2376,48 @@ def test_guarded_adoption_fault_is_scoped_to_certified_finish():
     assert not fault.block(1, certified)
 
 
+class DagWorkProbe(OwnerLinkFault):
+    """Isolate a single QuePaxa work probe without suspending any voter."""
+
+    def __init__(self):
+        super().__init__("dag_work_probe")
+        self.blocked = None
+
+    @contextmanager
+    def handoff(self, group, claimant, incumbent):
+        assert claimant != incumbent
+        with self.lock:
+            assert self.blocked is None
+            self.blocked = (claimant, incumbent, group)
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.blocked = None
+
+    def block_peer(self, path, body):
+        # probeVoter uses QPN1 read_probe (kind 11). The claimant still
+        # needs the third voter to read a quorum and win the conditional
+        # assignment. Leave every other group and all proposals alone.
+        if path != "/quepaxa/v1/peer" or len(body) < 29 or body[:5] != b"QPN1\x0b":
+            return False
+        route = tuple(int.from_bytes(body[i : i + 8], "little") for i in (5, 13, 21))
+        with self.lock:
+            return self.blocked == route
+
+
+@pytest.fixture
+def dag_work_links(request, monkeypatch):
+    params = request.node.callspec.params
+    if (
+        params["three_by_three_backup_cluster"]["backend"] != "quepaxa"
+        or params.get("shard_count") == 1
+    ):
+        yield None
+        return
+    yield from _proxy_links(request, monkeypatch, DagWorkProbe(), peers_only=True)
+
+
 @pytest.fixture
 def owner_link_fault(request, monkeypatch):
     if request.param in (
@@ -2294,14 +2441,22 @@ def owner_link_fault(request, monkeypatch):
         fault_type = DagActivationFenceProbe
     else:
         fault_type = OwnerLinkFault
-    fault = fault_type(request.param)
+    yield from _proxy_links(request, monkeypatch, fault_type(request.param))
+
+
+def _proxy_links(request, monkeypatch, fault, *, peers_only=False):
     params = request.node.callspec.params
-    proxy_raft = params.get("crash") == "raft_quorum" or request.param in (
-        "initial_fk_child_provision",
-        "ocr_decoder",
-        "ocr_stage",
+    proxy_raft = (
+        peers_only
+        or params.get("crash") == "raft_quorum"
+        or fault.window
+        in (
+            "initial_fk_child_provision",
+            "ocr_decoder",
+            "ocr_stage",
+        )
     )
-    proxy_catalog = request.param in (
+    proxy_catalog = fault.window in (
         "identified_graph_admission",
         "partition_child_receipt",
         "initial_fk_parent_receipt",
@@ -2310,10 +2465,10 @@ def owner_link_fault(request, monkeypatch):
     )
     options = params.get("three_by_three_backup_cluster")
     data_voters = options.get("data_voters", 3) if isinstance(options, dict) else 3
-    control_endpoints = 3 if proxy_catalog else data_voters
+    control_endpoints = 0 if peers_only else 3 if proxy_catalog else data_voters
     upstreams = [None] * (control_endpoints + (data_voters if proxy_raft else 0))
     previous = None
-    if request.param == "rolling-release":
+    if fault.window == "rolling-release":
         previous = os.environ.get("ANTFLY_E2E_PREVIOUS_MERGE_DATA_BIN")
         if previous is None:
             pytest.skip(
@@ -2336,6 +2491,17 @@ def owner_link_fault(request, monkeypatch):
             def finish(self):
                 self.upstream_session.close()
                 super().finish()
+
+            def handle_one_request(self):
+                # Quorum probes can disconnect unused or idle sockets before
+                # sending a request. Keep failures during a request visible.
+                self.raw_requestline = None
+                try:
+                    super().handle_one_request()
+                except ConnectionResetError:
+                    if self.raw_requestline is not None:
+                        raise
+                    self.close_connection = True
 
             def forward(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
@@ -2368,7 +2534,19 @@ def owner_link_fault(request, monkeypatch):
                         self.send_header("Content-Length", "0")
                         self.end_headers()
                         return
-                if is_owner and fault.drop_dag_evidence_reply(index, control):
+                evidence = (
+                    fault.intercept_dag_evidence(index, control, self.headers)
+                    if is_owner
+                    else None
+                )
+                if evidence == "busy":
+                    payload = b"storage read temporarily unavailable"
+                    self.send_response(503)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                if evidence == "disconnect":
                     # Keep the selected endpoint failing while other replicas
                     # can answer the same catalog-fenced evidence lookup.
                     self.close_connection = True
@@ -2430,6 +2608,16 @@ def owner_link_fault(request, monkeypatch):
                             fault.probe(control, body, send, before=False)
                         if is_owner:
                             fault.observe_response(index, control, response)
+                            if (
+                                response.status_code == 200
+                                and self.headers.get("X-Antfly-Statement-Participant")
+                                == "1"
+                                and fault.drop_first_vote_reply(
+                                    index, control, response.content
+                                )
+                            ):
+                                self.close_connection = True
+                                return
                         if trace:
                             trace.mark(event, "owner_response", response)
                         if (
@@ -2542,16 +2730,14 @@ def owner_link_fault(request, monkeypatch):
                     )
                     original_command.extend(["--raft-advertise-url", urls[peer]])
                 return original_command
-            upstreams[index] = cluster.data_urls[index]
-            result = [
-                *original(cluster, index),
-                "--api-advertise-url",
-                urls[index],
-            ]
+            result = original(cluster, index)
+            if not peers_only:
+                upstreams[index] = cluster.data_urls[index]
+                result.extend(["--api-advertise-url", urls[index]])
             if index in fault.previous_data_nodes:
                 result[0] = str(previous)
             if proxy_raft:
-                raft_index = index + data_voters
+                raft_index = index + control_endpoints
                 upstreams[raft_index] = (
                     f"http://{cluster.host}:{cluster.data_raft_ports[index]}"
                 )

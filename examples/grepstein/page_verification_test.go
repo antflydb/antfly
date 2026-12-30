@@ -173,6 +173,10 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 					t.Fatal("missing alternate receipt projection")
 				}
 				out = json.RawMessage(fmt.Sprintf(`{"responses":[{"status":200,"live_read":%t,"remote_snapshot":%q,"hits":{"hits":[{"_id":"one","hierarchy":{"artifact":{"name":%q}},"_source":{"text":%q,"provenance":{"source_url":%q,"source_sha256":%q,"method":"ocr_retained","page_number":1,"ocr_attempted":true,"ocr_used":true,"extraction_status":"completed","tasks":{"ocr":"completed"},"quality":{"status":"accepted","reasons":[]},"ocr_rendered_width":500,"ocr_rendered_height":900,"grounded_page_json":%q,"ocr_recovery":{"route":"quality_retry","outcome":"review","calls":2,"configured_model_sha256":%q}}}}]}}]}`, liveAlternate && q.Snapshot != "", snapshot, producer, literal, source, hash, frame, reviewHash([]byte("alternate"))))
+				if slices.Contains(q.Fields, "provenance.reader_model") && slices.Contains(q.Fields, "provenance.reader_revision") {
+					const reader = `"provenance":{"reader_model":"reader","reader_revision":"revision",`
+					out = json.RawMessage(bytes.Replace(out.(json.RawMessage), []byte(`"provenance":{`), []byte(reader), 1))
+				}
 				if orphanAlternate {
 					out = json.RawMessage(bytes.Replace(out.(json.RawMessage), []byte(`"ocr_recovery":`), []byte(`"unused":`), 1))
 				}
@@ -344,6 +348,22 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 			if err != nil || q.AdvisoryPages != 1 || q.VerifiedPages != 0 || q.Records != 1 || q.Compared != 1 || q.SecondaryCompared != 1 || journalReads != 4 || decisionReads != 0 {
 				t.Fatalf("unexpected available result %+v reads %d/%d err %v", q, journalReads, decisionReads, err)
 			}
+			var queue bytes.Buffer
+			result, err := scanPublication(t.Context(), client, table, state, 2, candidate, false, false, true, corpusUnits, json.NewEncoder(&queue))
+			if err != nil || result.Complete || result.AdvisoryPages != 1 || result.ReviewIssues != 0 || queue.Len() != 0 {
+				t.Fatalf("available diagnostics changed policy: %+v %s %v", result, queue.String(), err)
+			}
+			// The availability gate cannot return after the first bad record.
+			// A diagnostic scan and the actual promotion gate must agree.
+			blocked := t.TempDir()
+			writeAppendState(t, blocked, []corpusRecord{
+				{ID: "left", Document: map[string]any{"url": "private"}},
+				{ID: "right", Document: map[string]any{"url": "private"}},
+			}, corpusConfig{Profile: "pdf"})
+			all, err := inspectPublication(t.Context(), client, table, blocked, 2, candidate, false, false, true, corpusUnits)
+			if err == nil || all.Complete || all.ReviewIssues != 2 || all.Unverified != 2 || !strings.Contains(err.Error(), "2 unresolved issues") {
+				t.Fatalf("stopped before the last record %+v %v", all, err)
+			}
 			metadata := doc["metadata"].(map[string]any)
 			metadata["original_pages"] = 2.0
 			_, sourceErr := inspect(corpusUnits)
@@ -420,6 +440,57 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 		cmd.Action, cmd.Previous = "revoke", ledger[headKey].Event
 		request(route, &cmd, 200)
 		available("revoked", 0, 0)
+
+		// The next generation is identical and has no machine warning.
+		// Require a fresh binding without making unrelated clean pages editable.
+		current++
+		legacy, allowPreview = text, true
+		defer func() { legacy, allowPreview = "", false }()
+		available("stale", 0, 0)
+		check("stale")
+		revoked := ledger[headKey]
+		delete(ledger, headKey)
+		request(route, nil, 409)
+		exportPath := filepath.Join(t.TempDir(), "clean")
+		checkExport := func(verified bool) {
+			t.Helper()
+			candidate, _ := selectPipeline("v3_preserved")
+			if err := exportRecord(t.Context(), client, table, profile, candidate, row, exportPath, nil); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(exportPath + ".jsonl")
+			var unit datasetUnit
+			if err != nil || json.Unmarshal(raw, &unit) != nil || unit.Verified != verified ||
+				unit.Quality != "accepted" || unit.Text != text || unit.Model != "reader" || unit.Revision != "revision" || bytes.Contains(raw, []byte("alice")) {
+				t.Fatalf("wrong verification on a clean page %s %v", raw, err)
+			}
+		}
+		checkExport(false)
+		t.Run("strict checks clean pages without per-page journal reads", func(t *testing.T) {
+			state := t.TempDir()
+			writeAppendState(t, state, []corpusRecord{row}, corpusConfig{Profile: "pdf"})
+			candidate, _ := selectPipeline("v3_preserved")
+			journalReads, decisionReads = 0, 0
+			q, err := inspectPublication(t.Context(), client, table, state, 1, candidate, false, false, false, corpusUnits)
+			if err != nil || !q.Complete || q.VerifiedPages != 0 || journalReads != 4 || decisionReads != 0 {
+				t.Fatalf("unexpected strict result %+v reads %d/%d err %v", q, journalReads, decisionReads, err)
+			}
+			journalReads, insertDuringScan = 0, true
+			defer func() { insertDuringScan = false }()
+			if _, err := inspectPublication(t.Context(), client, table, state, 1, candidate, false, false, false, corpusUnits); err == nil || !strings.Contains(err.Error(), "changed during qualification") {
+				t.Fatalf("strict scan missed concurrent review %v", err)
+			}
+		})
+		ledger[headKey] = revoked
+		p = request(route, nil, 200)
+		if p.Binding == nil || p.Verified || p.Binding.Reason != "review_state" {
+			t.Fatal("missing generation-bound review of an earlier decision")
+		}
+		cmd = reviewCommand{Action: "verify", Version: version, Row: "42", Previous: revoked.Event, Verification: p.Binding}
+		request(route, &cmd, 200)
+		available("", 0, 1)
+		check("")
+		checkExport(true)
 	})
 	t.Run("inspect a failed window without issuing a verification receipt", func(t *testing.T) {
 		failed = true
@@ -663,7 +734,7 @@ func TestVerifyPublishedTranscript(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			export := func() error { return exportRecord(t.Context(), client, table, profile, pipeline, row, path) }
+			export := func() error { return exportRecord(t.Context(), client, table, profile, pipeline, row, path, nil) }
 			if err := export(); err != nil {
 				t.Fatal(err)
 			}

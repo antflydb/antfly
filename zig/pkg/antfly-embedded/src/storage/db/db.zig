@@ -17619,7 +17619,7 @@ pub const DB = struct {
                 // Keep the accepted sequence inspectable without masking
                 // a different owner after the producer itself is removed.
                 if (reprocess.status == .pending or
-                    (configured_asset and reprocess.status == .superseded and reprocess.accepted_sequence != null))
+                    (configured_asset and (reprocess.status == .failed or reprocess.status == .superseded) and reprocess.accepted_sequence != null))
                 {
                     self.core.unlockApplyShared();
                     apply_locked = false;
@@ -17706,6 +17706,7 @@ pub const DB = struct {
         var result: types.DocumentArtifactReprocessStatus = undefined;
         var requested: [intent.encoded_len]u8 = undefined;
         var selection: ?intent.ModelSelection = null;
+        var check_legacy = false;
         {
             var read = try self.core.store.beginAtomicBatchRead();
             defer read.abort();
@@ -17723,6 +17724,12 @@ pub const DB = struct {
                     result.status = if (published_receipt.superseded) .superseded else .published;
                     return result;
                 }
+                if (intent.terminalError(receipt)) |code| {
+                    result.status = .failed;
+                    result.error_code = code;
+                    return result;
+                }
+                check_legacy = intent.mayHaveLegacyRejection(receipt);
                 selection = intent.modelSelection(receipt);
                 if (selection != null and try intent.sourceSuperseded(alloc, &read, doc_key, receipt, sequence)) {
                     result.status = .superseded;
@@ -17730,6 +17737,22 @@ pub const DB = struct {
                 }
                 result.status = .pending;
             };
+        }
+        if (check_legacy and result.requested_generation -| published_generation == 1) {
+            var failure_read = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
+            defer failure_read.abort();
+            if (try intent.readPair(alloc, &failure_read, key, doc_key, artifact_name)) |pair| {
+                if (pair.receipt) |receipt| {
+                    const sequence = result.accepted_sequence.?;
+                    if (std.mem.eql(u8, pair.target, &requested) and intent.receiptSequence(receipt, pair.target) == sequence and
+                        try intent.legacyRejection(alloc, &failure_read, doc_key, artifact_name, receipt, sequence))
+                    {
+                        result.status = .failed;
+                        result.error_code = intent.RetryErrorCode.init("OcrEvidenceRegression");
+                        return result;
+                    }
+                }
+            }
         }
         // Do not hold a storage lease while waiting on the catalog.
         self.core.index_manager.catalog_mutex.lockShared();
@@ -57546,6 +57569,7 @@ pub const DB = struct {
 
     pub const RuntimeStatusObservation = struct {
         stats: types.DBStats,
+        replication_outbox_pending: bool = false,
         source_authority: ?@import("../source_authority.zig").State = null,
     };
 
@@ -57582,7 +57606,16 @@ pub const DB = struct {
             const authority = @import("../source_authority.zig");
             const state = try authority.load(&txn);
             if (state) |value| _ = try authority.require(&txn, value.kind, @import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace));
-            break :blk .{ .stats = stats_value, .source_authority = state };
+            // An unopened outbox starts with a conservative positive hint.
+            // Confirm actual debt in this same snapshot before retaining a cold
+            // owner. Never join the drain or wait on a remote durability gate.
+            const check_outbox = self.local_execution.durable_replication_outbox_maybe.load(.acquire) or
+                self.async_context.primary_replication_outbox_pending.load(.acquire);
+            break :blk .{
+                .stats = stats_value,
+                .source_authority = state,
+                .replication_outbox_pending = check_outbox and try durable_outbox_store.hasPendingTxn(&txn),
+            };
         };
         self.overlayRuntimeStatusRuntimeBestEffort(&result.stats);
         return result;
@@ -85774,11 +85807,15 @@ fn recordEnrichmentRequestFailure(ctx_ptr: *anyopaque, failure: enrichment_runti
 
     const Guard = struct {
         fn validate(ptr: *anyopaque, alloc: Allocator, txn: *docstore_mod.DocStore.Batch.BatchTxn) !void {
-            const proof: *const enrichment_runtime_mod.MediaFailureProof = @ptrCast(@alignCast(ptr));
-            try proof.validate(alloc, txn);
+            const proof: *const enrichment_runtime_mod.RequestFailure = @ptrCast(@alignCast(ptr));
+            try proof.stageFailure(alloc, txn);
+        }
+        fn atCommit(ptr: *anyopaque, alloc: Allocator, txn: *docstore_mod.DocStore.Batch.BatchTxn) !void {
+            const proof: *const enrichment_runtime_mod.RequestFailure = @ptrCast(@alignCast(ptr));
+            try proof.validateOwner(alloc, txn);
         }
     };
-    var proof = failure.media_proof;
+    var proof = failure;
     try local_mutation.recordArtifactRepairIssueContextDetailedGuarded(
         async_ctx,
         artifact_kind,
@@ -85795,7 +85832,7 @@ fn recordEnrichmentRequestFailure(ctx_ptr: *anyopaque, failure: enrichment_runti
         .enrichment_failed,
         failure.attempts,
         failure.error_name,
-        if (proof) |*value| .{ .ptr = value, .validate = Guard.validate } else null,
+        if (proof.media_proof != null or proof.extraction_proof != null) .{ .ptr = &proof, .validate = Guard.validate, .validate_at_commit = Guard.atCommit } else null,
     );
 }
 
@@ -138626,6 +138663,64 @@ test "db foreign inference provider failure releases enrichment waiter as termin
     try std.testing.expectEqual(sequence, reopened.enrichment_runtime.?.stats().applied_sequence);
 }
 
+test "content aware OCR rejection is atomic, fenced and readable across a legacy upgrade" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+
+    var deterministic = embedder_mod.DeterministicDenseEmbedder{};
+    var db = try DB.open(alloc, std.mem.span(path), .{
+        .start_optional_runtime_workers = false,
+        .enrichment = .{
+            .owner_id = "worker-a",
+            .dense_embedder = deterministic.interface(),
+        },
+    });
+    defer db.close();
+    const intent = @import("artifact_reprocess_intent.zig");
+    const key = try intent.keyAlloc(alloc, "doc:a", "pages");
+    defer alloc.free(key);
+    const companion = try intent.receiptKeyAlloc(alloc, "doc:a", "pages");
+    defer alloc.free(companion);
+    const target = intent.encodeExtraction("recipe", 2, false);
+    var receipt = intent.incompleteReceipt(&target);
+    try intent.stampReceipt(&receipt, 10);
+    try db.core.store.put(key, &target);
+    try db.core.store.put(companion, &receipt);
+    const ctx = db.enrichment_append_context.?;
+    var failure: enrichment_runtime_mod.RequestFailure = .{
+        .kind = .asset,
+        .index_name = "text",
+        .artifact_name = "pages",
+        .doc_key = "doc:a",
+        .sequence = 10,
+        .attempts = 1,
+        .error_name = "OcrEvidenceRegression",
+        .extraction_proof = .{ .accepted = 9, .producer = "recipe", .fence = null, .clock = platform_clock.Clock.real() },
+    };
+    try std.testing.expectError(error.EnrichmentSourceChanged, recordEnrichmentRequestFailure(ctx, failure));
+    failure.extraction_proof.?.accepted = 10;
+    try recordEnrichmentRequestFailure(ctx, failure);
+    const raw = try db.core.store.get(alloc, companion);
+    defer alloc.free(raw);
+    try std.testing.expectEqualStrings("OcrEvidenceRegression", (intent.terminalError(raw) orelse return error.ExpectedFailure).slice());
+    // The ticket stays inspectable by sequence but cannot claim a
+    // manifest after its producer has been removed from the catalog.
+    const status = (try db.documentArtifactReprocessStatus(alloc, "doc:a", "pages", 1, .{})).?;
+    try std.testing.expect(status.status == .failed and status.accepted_sequence == 10);
+    try std.testing.expect((try db.getDocumentArtifactManifest(alloc, "doc:a", "pages")) == null);
+    // Simulate an older writer which committed only the ledger.
+    try db.core.store.put(companion, &receipt);
+    var read = try db.core.store.beginReadTxn();
+    defer read.abort();
+    try std.testing.expect(try intent.legacyRejection(alloc, &read, "doc:a", "pages", &receipt, 10));
+    try std.testing.expect(!try intent.legacyRejection(alloc, &read, "doc:a", "other", &receipt, 10));
+    try std.testing.expect(!try intent.legacyRejection(alloc, &read, "doc:b", "pages", &receipt, 10));
+    try std.testing.expect(!try intent.legacyRejection(alloc, &read, "doc:a", "pages", &receipt, 11));
+}
+
 test "db terminal enrichment sequence index survives coalescing and retires with repair debt" {
     const alloc = std.testing.allocator;
     var path_tmp = try TestDirectory.init("db");
@@ -187328,7 +187423,7 @@ const TimelineMergeTest = struct {
 };
 
 test "db ordered timeline merge blocks direct ingress until the generated catalog has ordered authority" {
-    try exerciseVectorIngressAuthority(.live);
+    try exerciseVectorIngressAuthority(@import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter, .live);
 }
 
 test "db ordered timeline merge seed replay waits for a voter plan behind ordered authority" {
@@ -187441,14 +187536,14 @@ test "db ordered timeline merge seed replay waits for a voter plan behind ordere
 }
 
 test "db ordered timeline merge keeps a quarantined producer in vector ingress admission across cold recovery" {
-    try exerciseVectorIngressAuthority(.cold_direct);
-    try exerciseVectorIngressAuthority(.cold_dense);
-    try exerciseVectorIngressAuthority(.cold_sparse);
+    const adapter = @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter;
+    try exerciseVectorIngressAuthority(adapter, .cold_direct);
+    try exerciseVectorIngressAuthority(adapter, .cold_dense);
+    try exerciseVectorIngressAuthority(adapter, .cold_sparse);
 }
 
-fn exerciseVectorIngressAuthority(mode: enum { live, cold_direct, cold_dense, cold_sparse }) !void {
+fn exerciseVectorIngressAuthority(comptime adapter: type, mode: enum { live, cold_direct, cold_dense, cold_sparse }) !void {
     const alloc = std.testing.allocator;
-    const adapter = @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter;
     const Capture = struct {
         bytes: ?[]u8 = null,
         calls: usize = 0,
@@ -220776,6 +220871,13 @@ test "storage.hot_standby client receipt blocks overtaking a missing append unti
 test "storage.hot_standby a later pending apply cannot revoke an acknowledged client receipt on reopen" {
     const t = std.testing;
     const C = ClientReceiptCounter;
+    const Check = struct {
+        fn pending(db: *DB, expected: bool) !void {
+            const observed = (try db.runtimeStatusObservationConsistentIfAvailable(std.testing.allocator)) orelse return error.MissingStatus;
+            defer types.freeDBStats(std.testing.allocator, observed.stats);
+            try std.testing.expectEqual(expected, observed.replication_outbox_pending);
+        }
+    };
     var dir = try TestDirectory.init("receipt-independent-ack");
     defer dir.cleanup();
     const old = try C.receipt(61, C.increment);
@@ -220786,6 +220888,8 @@ test "storage.hot_standby a later pending apply cannot revoke an acknowledged cl
     {
         var db = try DB.open(t.allocator, dir.path(), C.options);
         defer db.close();
+        // The startup scan hint alone must not retain an idle owner.
+        try Check.pending(&db, false);
         try db.batch(C.seed);
         // Existing markers lack an outbox link and still need the full drain.
         try db.batchIdentified(C.increment, old, .none);
@@ -220793,6 +220897,7 @@ test "storage.hot_standby a later pending apply cannot revoke an acknowledged cl
         defer db.local_execution.replication_async_batch_mirror = null;
         try db.batchIdentified(C.increment, first, .none);
         try t.expectError(error.CommitDecisionUnknown, db.batchIdentified(C.increment, second, .none));
+        try Check.pending(&db, true);
         try C.expectCounter(&db, 4, false);
         version = try documentVersionForTest(t.allocator, &db, "counter");
         const attempts = mirror.recovered;
@@ -220803,6 +220908,7 @@ test "storage.hot_standby a later pending apply cannot revoke an acknowledged cl
     }
     var db = try DB.open(t.allocator, dir.path(), C.options);
     defer db.close();
+    try Check.pending(&db, true);
     try db.batchIdentified(C.increment, first, .none);
     try t.expectError(error.RequestConflict, db.batchIdentified(C.changed, try C.receipt(62, C.changed), .none));
     try t.expectError(error.HASyncCommitWouldBlock, db.batchIdentified(C.increment, old, .none));
@@ -220813,9 +220919,11 @@ test "storage.hot_standby a later pending apply cannot revoke an acknowledged cl
     const attempts = mirror.recovered;
     try db.batchIdentified(C.increment, first, .none);
     try t.expectEqual(attempts, mirror.recovered);
+    try Check.pending(&db, true);
     mirror.applied = 2;
     try db.batchIdentified(C.increment, second, .none);
     try db.batchIdentified(C.increment, old, .none);
+    try Check.pending(&db, false);
     try t.expect((try apply_receipts.observeClient(db.core.store, second)).durability == .confirmed);
     try t.expectEqual(@as(u64, 2), mirror.received);
     try C.expectCounter(&db, 4, false);

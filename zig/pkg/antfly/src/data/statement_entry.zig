@@ -13,8 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Apply-only envelope for activated roots on main and v0.3.x.
-//! A distinct all-member capability must be active before append or apply.
+//! Ordered statement envelope for a distributed timeline.
 //! The caller supplies the descriptor and fence at this log position.
 //! No new external BatchRequest fields or fallback to an unstamped batch.
 
@@ -1389,7 +1388,7 @@ pub const Owned = struct {
     merge_copy: ?MergeCopy.Prefix = null,
     merge_copy_body: ?[]u8 = null,
     participant_body: ?[]u8 = null,
-    // Only explicitly classified metadata may skip graph admission.
+    // Keep decisions distinct from metadata for projection invalidation.
     participant_effect: enum { none, metadata_only, frozen_prepare, decision } = .none,
     registry: bool = false,
     operation_tag: []const u8 = "statement",
@@ -1412,13 +1411,19 @@ pub const Owned = struct {
         return self.catalog.project(route);
     }
 
-    /// The isolated fence and catalog commands install the certificate
-    /// needed to open a newly declared DAG. Waiting for that index would
-    /// also park earlier metadata in front of the activation. Keep graph
-    /// admission for votes, decisions, merge copies and all postimages.
+    /// Require the entry catalog for new effects. A participant decision
+    /// only materializes or discards its durable vote. Storage checks the
+    /// prepared graph generations and definitions when resolving it. A
+    /// later DAG cannot be certified until those same intents drain.
     pub fn needsGraphReplayIndexes(self: *const Owned) bool {
         if (self.merge_copy_body != null) return true;
-        if (self.participant_body != null and self.participant_effect != .metadata_only) return true;
+        if (self.participant_body != null) return switch (self.participant_effect) {
+            .metadata_only => false,
+            // Registry resolutions can carry additional DAG effects. The
+            // native Participant.decision wire only carries time and votes.
+            .decision => self.registry,
+            .none, .frozen_prepare => true,
+        };
         const rows = self.rows orelse return false;
         // decodeRows required an isolated envelope for each of these.
         const req = &rows.req;
@@ -2735,13 +2740,15 @@ fn checkGraphReplayAdmission(a: std.mem.Allocator, target: Target, probe: visibi
             .writes = &.{.{ .key = "doc", .value = "{}" }},
             .deletes = &.{},
         } }, .needs_indexes = true },
-        .{ .op = .{ .decision = .{ .timestamp = 1, .commit = commit, .votes = &.{commit} } }, .needs_indexes = true },
+        .{ .op = .{ .decision = .{ .timestamp = 1, .commit = commit, .votes = &.{commit} } }, .needs_indexes = false },
+        .{ .op = .{ .decision = .{ .timestamp = 1, .commit = null, .votes = &.{} } }, .needs_indexes = false },
     }) |case| {
         const bytes = try encodeCommand(a, target, .{ .id = id, .groups = &.{target.fence.route.group_id}, .operation = case.op });
         defer a.free(bytes);
         var entry = try decode(a, target, bytes);
         defer entry.deinit(a);
         try std.testing.expect(!entry.registry and entry.participant_body != null);
+        try std.testing.expectEqual(case.op == .decision, entry.participant_effect == .decision);
         try std.testing.expectEqual(case.needs_indexes, entry.needsGraphReplayIndexes());
     }
 
