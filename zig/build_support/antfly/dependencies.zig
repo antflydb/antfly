@@ -807,6 +807,24 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .target = target,
         .optimize = optimize,
     });
+    // Each native server archive compiles the resolver independently.
+    // Link the generated Unicode tables once, as with the PDF font data.
+    if (target.result.os.tag == .macos or target.result.os.tag == .linux) {
+        const tables = b.addLibrary(.{
+            .name = "antfly-unicode-slug-tables",
+            .linkage = .static,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("pkg/antfly-embedded/resolver/src/unicode_slug_owner.zig"),
+                .target = target,
+                .optimize = optimize,
+                .strip = strip,
+                .pic = true,
+            }),
+            .use_llvm = @import("../embedded/shared_library.zig").llvmBackend(target.result),
+            .max_rss = 256 * 1024 * 1024,
+        });
+        resolver_mod.linkLibrary(tables);
+    }
     resolver_mod.addImport("antfly_matcher", matcher_mod);
     resolver_mod.addImport("antfly_hash", hash_mod);
     resolver_mod.addImport("antfly_platform", platform_mod);
