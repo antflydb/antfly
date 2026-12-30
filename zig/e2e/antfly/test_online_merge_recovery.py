@@ -590,16 +590,16 @@ class OwnerLinkFault:
             and "dag_bound_domains" in control.get("query", "")
         )
 
-    def drop_dag_evidence_reply(self, index, control):
+    def intercept_dag_evidence(self, index, control, headers):
         with self.lock:
             if not self.matches_dag_evidence_read(control):
-                return False
+                return None
             if not self.dag_evidence_attempts:
                 self.dag_evidence_attempts.append(index)
             failed = self.dag_evidence_attempts[0]
             if index != failed and len(self.dag_evidence_attempts) == 1:
                 self.dag_evidence_attempts.append(index)
-            return index == failed
+            return "disconnect" if index == failed else None
 
     @staticmethod
     def transaction_identity(body):
@@ -2066,6 +2066,15 @@ class DagActivationFenceProbe(OwnerLinkFault):
         self.probed = set()
         self.unknown_attempt = None
         self.stale_acquire = None
+        self.binding_reads = []
+
+    def intercept_dag_evidence(self, index, control, headers):
+        with self.lock:
+            if not self.matches_dag_evidence_read(control):
+                return None
+            fence = headers.get("X-Antfly-Catalog-Route-Fence")
+            self.binding_reads.append((control["query"], fence))
+            return "busy" if len(self.binding_reads) == 1 else None
 
     def probe(self, control, body, send, *, before):
         command = control.get("_dag_source_fence")
@@ -2112,6 +2121,24 @@ class DagActivationFenceProbe(OwnerLinkFault):
                 with send(acquire) as response:
                     with self.lock:
                         self.stale_acquire = (response.status_code, response.text)
+
+
+def test_dag_activation_probe_defers_only_the_first_armed_binding_read():
+    fault = DagActivationFenceProbe("dag_activation_source_fences")
+    path = "/internal/groups/7/document-read"
+    read = {"_fault_path": path, "query": "dag_bound_domains"}
+    fence = {"X-Antfly-Catalog-Route-Fence": "route"}
+    assert fault.intercept_dag_evidence(0, read, fence) is None
+    fault.dag_evidence_group = 7
+    for other in (
+        dict(read, _fault_path=path.replace("7", "8")),
+        dict(read, _fault_path=path.replace("document-read", "batch-routed-v1")),
+        dict(read, query="dag_authority_revision"),
+    ):
+        assert fault.intercept_dag_evidence(0, other, fence) is None
+    assert fault.intercept_dag_evidence(0, read, fence) == "busy"
+    assert fault.intercept_dag_evidence(0, read, fence) is None
+    assert fault.binding_reads == [("dag_bound_domains", "route")] * 2
 
 
 def test_dag_activation_probe_does_not_probe_its_own_forwarded_requests():
@@ -2475,7 +2502,19 @@ def _proxy_links(request, monkeypatch, fault, *, peers_only=False):
                         self.send_header("Content-Length", "0")
                         self.end_headers()
                         return
-                if is_owner and fault.drop_dag_evidence_reply(index, control):
+                evidence = (
+                    fault.intercept_dag_evidence(index, control, self.headers)
+                    if is_owner
+                    else None
+                )
+                if evidence == "busy":
+                    payload = b"storage read temporarily unavailable"
+                    self.send_response(503)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                if evidence == "disconnect":
                     # Keep the selected endpoint failing while other replicas
                     # can answer the same catalog-fenced evidence lookup.
                     self.close_connection = True

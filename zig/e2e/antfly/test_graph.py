@@ -1407,11 +1407,16 @@ def test_hosted_dag_source_rejects_stale_activation_fences(
             timeout_s=90,
         ), cluster.debug_logs()
         snapshot = cluster.metadata_snapshot(0)
-        groups = {
-            int(shard["group_id"])
-            for shard in snapshot["ranges"]
-            if int(shard["table_id"]) == cluster.table_ids[table]
-        }
+        authority, source = sorted(
+            (
+                shard
+                for shard in snapshot["ranges"]
+                if int(shard["table_id"]) == cluster.table_ids[table]
+            ),
+            key=lambda shard: shard["start_key"],
+        )
+        assert "0:root" < authority["end_key"] <= "z:child"
+        groups = [int(shard["group_id"]) for shard in (authority, source)]
         rosters = [
             {
                 int(intent["record"]["local_node_id"])
@@ -1467,10 +1472,27 @@ def test_hosted_dag_source_rejects_stale_activation_fences(
         )
         assert response.status_code == 409, (response.text, cluster.debug_logs())
         assert response.json()["code"] == "graph_cycle", response.text
-        committed = _batch_cluster_docs_when_writable(
-            cluster, session, table, inserts={"z:child": {"parents": []}}
-        )
-        assert committed is not None and committed["status"] == "committed", committed
+        # Enter through a voter outside the child's roster. A busy read of
+        # its binding after a rejected cycle must not require a repeat POST.
+        endpoint = cluster.data_api_urls[min(rosters[0]) - cluster.data_node_ids.start]
+        with owner_link_fault.lock:
+            owner_link_fault.dag_evidence_group = groups[1]
+        try:
+            committed = session.post(
+                f"{endpoint}/tables/{table}/batch",
+                json={"inserts": {"z:child": {"parents": []}}, "sync_level": "write"},
+                timeout=30,
+            )
+        finally:
+            with owner_link_fault.lock:
+                owner_link_fault.dag_evidence_group = None
+                reads = tuple(owner_link_fault.binding_reads)
+                replies = tuple(owner_link_fault.dag_evidence_replies)
+        assert reads, cluster.debug_logs()
+        assert committed.status_code == 201, (committed.text, cluster.debug_logs())
+        assert committed.json()["status"] == "committed", committed.text
+        assert len(reads) >= 2 and reads[0][1] and reads[0] == reads[1]
+        assert any(status == 200 for _, status in replies), replies
 
 
 @both_replication_backends
