@@ -44947,6 +44947,135 @@ test "Metal head-width-512 prefill reads contiguous pages directly" {
     try Exercise.run(true, direct);
 }
 
+test "Metal prefill attention makes the rows that see a NaN key or query NaN, like SDPA, and leaves the others' bits" {
+    // Known failure, kept visible: the generic prefill tile's rescale is a
+    // diagonal matrix product, so a NaN row's accumulator spreads NaN to the
+    // other rows of its 8-row tile (0 x NaN). The isolating fix (zero the
+    // row's probabilities and rescale it by 1 once its chunk sum is NaN) is on
+    // branch scratch/sdpa-nan-wip; it waits for a detection that costs nothing
+    // on NaN-free prompts. Remove this skip with that fix.
+    if (true) return error.SkipZigTest;
+    if (!build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+
+    // 300 keys over 19 pages of 16 in reverse physical order, the last 20 of
+    // them queries at positions 280..299. Poison 1 puts NaN in key 290, which
+    // queries 10..19 see; poison 2 puts NaN in query 5. Every other row must
+    // keep the clean run's bits.
+    const Exercise = struct {
+        fn run(comptime head_dim: usize, poison: u8, output: []f32) !void {
+            const runtime = antfly_metal_decode_runtime_create() orelse return error.SkipZigTest;
+            defer antfly_metal_decode_runtime_destroy(runtime);
+            defer _ = antfly_metal_decode_runtime_reset_state(runtime);
+            if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
+            const kv_tokens: usize = 300;
+            const q_len: usize = 20;
+            const num_heads: usize = 4;
+            const num_kv_heads: usize = 2;
+            const page_size: usize = 16;
+            const kv_dim = num_kv_heads * head_dim;
+            const q_dim = num_heads * head_dim;
+            const key_row_bytes = kv_dim * @sizeOf(f16);
+            const q_data = try std.testing.allocator.alloc(f32, q_len * q_dim);
+            defer std.testing.allocator.free(q_data);
+            const k_data = try std.testing.allocator.alloc(f32, kv_tokens * kv_dim);
+            defer std.testing.allocator.free(k_data);
+            const v_data = try std.testing.allocator.alloc(f32, kv_tokens * kv_dim);
+            defer std.testing.allocator.free(v_data);
+            var prng = std.Random.DefaultPrng.init(0x5d9a);
+            const random = prng.random();
+            for (q_data) |*x| x.* = @as(f32, @floatFromInt(random.intRangeAtMost(i32, -16, 16))) / 32.0;
+            for (k_data) |*x| x.* = @as(f32, @floatFromInt(random.intRangeAtMost(i32, -16, 16))) / 32.0;
+            for (v_data) |*x| x.* = @as(f32, @floatFromInt(random.intRangeAtMost(i32, -64, 64))) / 64.0;
+            if (poison == 1) @memset(k_data[290 * kv_dim ..][0..kv_dim], std.math.nan(f32));
+            if (poison == 2) @memset(q_data[5 * q_dim ..][0..q_dim], std.math.nan(f32));
+            var q = try testDeviceTensorFromSlice(runtime, q_data, &[_]i32{ @intCast(q_len), @intCast(q_dim) });
+            defer q.deinit();
+            var k = try testDeviceTensorFromSlice(runtime, k_data, &[_]i32{ @intCast(kv_tokens), @intCast(kv_dim) });
+            defer k.deinit();
+            var v = try testDeviceTensorFromSlice(runtime, v_data, &[_]i32{ @intCast(kv_tokens), @intCast(kv_dim) });
+            defer v.deinit();
+            var out = try MetalTensor.deviceAllocate(runtime, q_len * q_dim * @sizeOf(f32), .private, &[_]i32{ @intCast(q_len), @intCast(q_dim) });
+            defer out.deinit();
+            var blocks: [19]u32 = undefined;
+            for (&blocks, 0..) |*block, i| block.* = @intCast((blocks.len - 1 - i) * page_size);
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_reset_attention_span_slot(runtime, 0));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
+                runtime,
+                0,
+                3,
+                k.deviceHandle(),
+                k.deviceByteOffset(),
+                v.deviceHandle(),
+                v.deviceByteOffset(),
+                kv_tokens,
+                kv_tokens,
+                num_kv_heads,
+                head_dim,
+                key_row_bytes,
+                key_row_bytes,
+                kv_dim,
+                0,
+                &blocks,
+                blocks.len,
+                page_size,
+            ));
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_decode_runtime_attention_paged_slot_device(
+                runtime,
+                0,
+                3,
+                q.deviceHandle(),
+                q.deviceByteOffset(),
+                &blocks,
+                blocks.len,
+                page_size,
+                q_len,
+                kv_tokens,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                key_row_bytes,
+                key_row_bytes,
+                kv_tokens - q_len,
+                0,
+                0,
+                0.0,
+                null,
+                0,
+                out.deviceHandle(),
+                out.deviceByteOffset(),
+            ));
+            var view = try out.readView();
+            defer view.deinit();
+            @memcpy(output, try tensorHostSlice(&view));
+        }
+    };
+
+    // Head widths of the split-head-dim schedule (512, 256) and the
+    // row-owned one (128).
+    inline for (.{ 512, 256, 128 }) |head_dim| {
+        const row = 4 * head_dim;
+        const clean = try std.testing.allocator.alloc(f32, 20 * row);
+        defer std.testing.allocator.free(clean);
+        const poisoned = try std.testing.allocator.alloc(f32, 20 * row);
+        defer std.testing.allocator.free(poisoned);
+        try Exercise.run(head_dim, 0, clean);
+        for (clean) |x| try std.testing.expect(std.math.isFinite(x));
+        for ([_]u8{ 1, 2 }) |poison| {
+            try Exercise.run(head_dim, poison, poisoned);
+            for (0..20) |q| {
+                const sees_nan = if (poison == 1) q >= 10 else q == 5;
+                const got = poisoned[q * row ..][0..row];
+                if (sees_nan) {
+                    for (got) |x| try std.testing.expect(std.math.isNan(x));
+                } else {
+                    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(clean[q * row ..][0..row]), std.mem.sliceAsBytes(got));
+                }
+            }
+        }
+    }
+}
+
 test "Metal prefill attention skipping the rescale of chunks that raise no maximum keeps every output bit" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;

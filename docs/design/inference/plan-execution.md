@@ -2030,6 +2030,19 @@ the pipeline lane uses) and debug timing remain.
 
 ### Metal
 
+A NaN score among a row's visible keys, from a NaN query or key row, makes
+that row's outputs NaN in the generic prefill attention and in the
+LightOnOCR-3 prefill kernels, as in PyTorch SDPA. Masked keys contribute 0,
+and NaN-free outputs are unchanged. The two paths can differ only when V is
+non-finite. The generic kernel's matrix product multiplies a masked key's
+zero probability by its V row, so an INF or NaN there makes the masking row
+non-finite, as PyTorch's math path does. The LightOnOCR-3 kernels skip zero
+weights and keep that row finite. `check_metal_prefill_attention.m` allows
+exactly this difference. One known gap remains: the generic kernel's
+rescale is a matrix product over its eight-row tile, so a NaN row can turn
+the other rows of that tile NaN too. The fix waits for a detection that
+costs nothing on NaN-free prompts.
+
 - A scheduled step whose items are all prefill runs as one command frame
   (`decoder_step_executor.Executor.forward`), on backends whose traits
   report command frames; scopes opened inside it join the frame instead of
