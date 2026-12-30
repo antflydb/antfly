@@ -208,6 +208,24 @@ after a lost receipt.
 A detached copy remains offline after verification. This receipt provides
 no evidence of live quorum, voter rejoin or permission to retire the donor.
 
+### Verify a cold copy independently
+
+Use a fresh ID with the same backend, operation `recover` and
+`spec.scope=detached_voter`. Generate and review the spec with
+[recovery_spec](../../scripts/recovery/operation_voter_recovery.py).
+Pass `root`, `donor`, `antfly`, the single active `keyring`, `stopped_plan`,
+the retained `inventory` and `limits`. For a rewrapped copy, also pass the
+path to its final stopped-rotation receipt as `completion`. Use the
+successor keyring alone in that case. Keep the stopped plan and its
+enrolled inventory available in both cases.
+
+The controller checks the primary stores in bounded batches and reruns
+the native inventory check before publishing the receipt. Compare
+`evidence.verify.stores_sha256`, `key_reference`, `verified_copies` and
+`verified_inventory_sha256` with the audited cohort. The scope is
+`authenticated_primary_inventory`. A cold consensus replay, a serving read
+and fleet retirement each require separate evidence.
+
 ## Reconcile retained resources
 
 Use `backend=local` and `operation=reconcile` to check a pinned version 3

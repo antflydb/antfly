@@ -74,6 +74,12 @@ def _detached(plan, checkpoint):
     return DetachedAdapter(plan, checkpoint)
 
 
+def _detached_recovery(plan, checkpoint):
+    from recovery.operation_voter_recovery import VoterRecoveryAdapter
+
+    return VoterRecoveryAdapter(plan, checkpoint)
+
+
 def _replica(plan, _checkpoint):
     from recovery.operation_replica import ReplicaRestoreAdapter
 
@@ -146,6 +152,11 @@ def _capabilities():
         )
     for backend in ("raft", "quepaxa"):
         yield backend, "rewrap", Capability("detached_voter", _detached, explicit=True)
+        yield (
+            backend,
+            "recover",
+            Capability("detached_voter", _detached_recovery, explicit=True),
+        )
         for operation in ("migrate", "restore"):
             yield backend, operation, Capability("portable_table", _replica, True)
         yield backend, "rewrap", Capability("stopped_voter", _voter, True)

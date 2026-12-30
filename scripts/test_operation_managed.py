@@ -18,12 +18,15 @@
 import json
 import os
 import secrets
+from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 import encryption_operation as cli
 from recovery import lifecycle, managed, operations
+from recovery.operation_managed import Migration
 from test_managed_lifecycle import managed_operation_fixture, rewrap_plan, rotation
 
 
@@ -108,6 +111,175 @@ def advance_to(turn, target):
         if state["phase"] == target:
             return state
     pytest.fail("operation made no progress")
+
+
+@pytest.fixture
+def staged_copy(tmp_path, monkeypatch):
+    tmp_path.chmod(0o700)
+    root = tmp_path / "store"
+    tables = root / "embedded/tables"
+    tables.mkdir(parents=True)
+    key = tmp_path / "operator"
+    key.touch(mode=0o600)
+    key.write_bytes(os.urandom(32))
+    source = tmp_path / "source"
+    source.write_bytes(b"row")
+    (tmp_path / "keys").write_text("{}")
+    config = tmp_path / "options"
+    config.write_text(json.dumps(dict(file_keyring="keys", field_keyring="keys")))
+    operation_id = secrets.token_hex(16)
+    spec = dict(
+        directory=str(root),
+        directory_owner="test",
+        directory_keyring=str(tmp_path / "keys"),
+        operator_secret=str(key),
+        options=str(config),
+        plan=dict(
+            operation="migrate",
+            table="orders",
+            schema=dict(mode="protected_document"),
+            source=str(source),
+            source_sha256=secrets.token_hex(32),
+        ),
+    )
+    plan = dict(
+        operation_id=operation_id,
+        spec=spec,
+        operation="migrate",
+        backend="local",
+        version=1,
+        limits=dict(max_rows=1, max_bytes=8, memory_bytes=4 << 20, concurrency=1),
+    )
+    controller = os.urandom(32)
+    jobs, calls = [], []
+    h = SimpleNamespace(
+        source=source, jobs=jobs, calls=calls, payload=b"sealed", plan=plan
+    )
+
+    def copy(name, schema, **request):
+        calls.append(request.get("max_rows"))
+        if not jobs:
+            assert request["max_rows"] == 1 and request["after_rows"] == 0
+            stage_id = secrets.token_hex(16)
+            stage = tables / (".antfly-protected-" + stage_id)
+            stage.mkdir()
+            (stage / "table.aflite").write_bytes(h.payload)
+            jobs.append(
+                dict(
+                    table=name,
+                    operation_id=request["operation_id"],
+                    file_id=secrets.token_hex(16),
+                    stage_id=stage_id,
+                    table_id=2,
+                    source_sha256=request["source_sha256"],
+                    rows=1,
+                    state="verified",
+                    file_sha256=secrets.token_hex(32),
+                )
+            )
+        return dict(jobs[0], verified=True)
+
+    @contextmanager
+    def opened(*args, **kwargs):
+        yield SimpleNamespace(
+            pending_plaintext_migrations=lambda **kw: jobs,
+            migrate_plaintext_table=copy,
+            protected_table=lambda name: None,
+            list_tables=lambda: [],
+        )
+
+    monkeypatch.setattr(lifecycle, "open_offline", opened)
+
+    def turn(action="advance"):
+        checkpoint = tmp_path / (plan["operation_id"] + ".json")
+        return operations.run(
+            plan,
+            checkpoint,
+            operator_secret=controller,
+            action=action,
+            adapter=Migration(spec, checkpoint),
+        )
+
+    h.turn = turn
+    return h
+
+
+def test_migration_rejects_large_source_at_validation(staged_copy):
+    h = staged_copy
+    h.source.write_bytes(b"oversized")
+    with pytest.raises(operations.OperationFailed):
+        h.turn()
+    assert h.turn("status")["phase"] == "validate" and not h.calls
+
+
+def test_migration_pins_source_before_the_first_page(staged_copy):
+    h = staged_copy
+    advance_to(h.turn, "execute")
+    other = h.source.with_suffix(".duplicate")
+    other.write_bytes(h.source.read_bytes())
+    other.replace(h.source)
+    with pytest.raises(operations.OperationFailed):
+        h.turn()
+    assert not h.calls
+
+
+def test_migration_can_retain_an_oversized_stage_without_replaying(staged_copy):
+    h = staged_copy
+    advance_to(h.turn, "execute")
+    h.payload = b"oversized"
+    for _ in range(2):
+        with pytest.raises(operations.OperationFailed):
+            h.turn()
+    assert h.calls == [1]
+    receipt = h.turn("cancel")["evidence"]["cancel"]["retained_stage"]
+    assert receipt["file_id"] == h.jobs[0]["file_id"]
+
+
+def test_migration_reconciles_a_lost_final_window_once(staged_copy, monkeypatch):
+    h = staged_copy
+    advance_to(h.turn, "execute")
+    save = operations.Cursor.save
+
+    def lose(cursor, **fields):
+        if fields.get("phase") == "verify":
+            raise LostReply()
+        return save(cursor, **fields)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(operations.Cursor, "save", lose)
+        with pytest.raises(LostReply):
+            h.turn()
+    h.source.unlink()
+    assert h.turn()["progress"] == {"rows": 1, "batches": 1}
+    assert h.turn()["phase"] == "publish"
+    assert h.calls == [1, None, None]
+
+
+@pytest.mark.parametrize("adopt", [False, True])
+@pytest.mark.parametrize("action", ["advance", "cancel"])
+@pytest.mark.parametrize("change", ["lost", "digest", "unsealed"])
+def test_migration_rechecks_sealed_reservation(staged_copy, adopt, action, change):
+    h = staged_copy
+    advance_to(h.turn, "verify")
+    expected = "verify"
+    if adopt:
+        receipt = h.turn("cancel")["evidence"]["cancel"]["retained_stage"]
+        h.source.unlink()
+        h.plan["spec"]["retained_stage"] = receipt
+        h.plan["operation_id"] = secrets.token_hex(16)
+        advance_to(h.turn, "execute")
+        expected = "execute"
+    if change == "lost":
+        h.jobs.clear()
+    elif change == "digest":
+        h.jobs[0]["file_sha256"] = secrets.token_hex(32)
+    else:
+        h.jobs[0].update(state="copying", file_sha256=None)
+    with pytest.raises(operations.OperationFailed):
+        h.turn(action)
+    if action == "cancel":
+        expected = "cancel"
+    assert h.calls == [1] and h.turn("status")["phase"] == expected
 
 
 def migrated(case):

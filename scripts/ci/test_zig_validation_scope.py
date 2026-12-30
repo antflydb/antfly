@@ -1106,6 +1106,7 @@ class ZigValidationScopeTests(unittest.TestCase):
                     "scripts/test_operation_voter.py",
                     "scripts/test_operation_archive.py",
                     "scripts/test_operation_detached.py",
+                    "scripts/test_operation_voter_recovery.py",
                     "scripts/test_operation_rotation.py",
                     "scripts/test_operation_replica.py",
                     "scripts/test_operation_retirement.py",

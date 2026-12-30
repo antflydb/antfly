@@ -28,7 +28,6 @@ cleanup only releases empty private staging, preserving source archives.
 
 import hashlib
 import json
-import os
 from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import replace
@@ -38,7 +37,7 @@ from unicodedata import normalize
 from managed_lifecycle import read_secret
 
 from . import lifecycle, managed, operation_restore as restore, operations
-from .authority import digest_pinned, managed_inputs, pin_file
+from .authority import managed_inputs, pin_file
 from .evidence import canonical_json_sha256 as digest
 from .generations import current_generations
 from .operation_managed import ADAPTERS
@@ -51,6 +50,9 @@ MAX_MEMBERS = operations.MAX_CHECKPOINT // 8192
 class _RestoreMember(restore.RestoreAdapter):
     """Retain the exact authority used by sibling cold readers for one turn."""
 
+    # Sample all members together in _Turn.finish, after the last cleanup.
+    defer_stage_inventory = True
+
     def _check(self, ctx, data, inputs=None):
         super()._check(ctx, data, inputs)
         # Recheck siblings at the native adapter's pre-rename and cleanup
@@ -61,11 +63,6 @@ class _RestoreMember(restore.RestoreAdapter):
 
     def _authority(self, ctx):
         inputs = super()._authority(ctx)
-        require(
-            digest_pinned(pin_file(inputs.operator), deadline=ctx.deadline)
-            != ctx.controller_sha256,
-            "controller and restore authorities must use independent secrets",
-        )
         archive = (
             pin_file(self.spec["archive"])
             if ctx.phase in ("validate", "execute")
@@ -73,18 +70,6 @@ class _RestoreMember(restore.RestoreAdapter):
         )
         self.retain_pins(None, (*inputs.observed, *archive))
         return inputs
-
-    def has_unclaimed_stage(self, ctx, state, identity):
-        # A crash between mkdtemp and the prepare receipt leaves no authority
-        # to adopt or remove that name. Flag it for a separate inventory.
-        prefix = f".antfly-restore-{ctx.operation_id}-"
-        with restore._directory(self.parent, identity) as fd, os.scandir(fd) as entries:
-            for index, entry in enumerate(entries):
-                if index % 64 == 0:
-                    ctx.check()
-                if entry.name.startswith(prefix) and entry.name != state.get("stage"):
-                    return True
-        return False
 
 
 class _Destination:

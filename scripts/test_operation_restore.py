@@ -35,6 +35,7 @@ from recovery.key_dependency import MANAGED_CIPHERS, primary_identity
 
 class Context:
     operation_id = "91" * 16
+    controller_sha256 = None
     retry = False
     max_rows = 16
     max_bytes = 64 * 1024 * 1024
@@ -82,7 +83,7 @@ def _run(adapter, ctx, phases, data=None):
     return step
 
 
-def _runner(root, spec):
+def _runner(root, spec, *, secret=None):
     state = root / "state"
     state.mkdir(mode=0o700)
     plan = dict(
@@ -99,7 +100,8 @@ def _runner(root, spec):
         ),
     )
     checkpoint = state / (plan["operation_id"] + ".json")
-    secret = os.urandom(32)
+    if secret is None:
+        secret = os.urandom(32)
 
     def advance(action="advance"):
         # Each call starts from the signed on-disk intent, with no in-memory
@@ -369,6 +371,53 @@ def harness(tmp_path, monkeypatch):
     monkeypatch.setattr(restore, "native_report", worker)
     h.run = lambda phases, data=None: _run(adapter, ctx, phases, data)
     return h
+
+
+def test_restore_requires_distinct_controller_even_when_secret_copied(harness):
+    h = harness
+    secret = os.urandom(32)
+    Path(h.spec["operator_secret"]).write_bytes(secret)
+    advance = _runner(h.adapter.parent, h.spec, secret=secret)
+    with pytest.raises(operations.OperationFailed) as caught:
+        advance()
+    assert "independent" in str(caught.value.__cause__)
+    assert advance("status")["phase"] == "validate"
+    assert not h.attempts and not h.adapter.target.exists()
+
+
+@pytest.mark.parametrize("finish", ["cancel", "retry"])
+def test_lost_prepare_reply_flags_unclaimed_stage_for_inventory(
+    harness, monkeypatch, finish
+):
+    h = harness
+    advance = _runner(h.adapter.parent, h.spec)
+    assert advance()["phase"] == "prepare"
+    save = operations.Cursor.save
+
+    def lost(cursor, **fields):
+        if fields.get("phase") == "execute":
+            raise TimeoutError()
+        return save(cursor, **fields)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(operations.Cursor, "save", lost)
+        with pytest.raises(operations.OperationFailed):
+            advance()
+    (unknown,) = h.adapter.parent.glob(".antfly-restore-*")
+    foreign = unknown / "unowned"
+    foreign.write_bytes(b"preserve")
+    if finish == "cancel":
+        Path(h.spec["operator_secret"]).unlink()
+        receipt = advance("cancel")["evidence"]["cancel"]
+    else:
+        for phase in ("execute", "verify", "publish", "retire", "complete"):
+            report = advance()
+            assert report["phase"] == phase
+        receipt = report["evidence"]["retire"]
+    assert receipt["unclaimed_staging_present"]
+    assert not receipt["private_staging_retained"]
+    assert list(h.adapter.parent.glob(".antfly-restore-*")) == [unknown]
+    assert foreign.read_bytes() == b"preserve"
 
 
 def test_dry_description_and_spec_are_stable(harness):

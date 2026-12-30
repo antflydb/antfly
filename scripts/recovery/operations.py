@@ -269,15 +269,19 @@ def _validate(state, initial):
     require(not state["error"] or state["claimed"], "invalid operation error")
 
 
+def _private_directory(directory):
+    info = os.fstat(directory)
+    require(
+        info.st_uid == os.geteuid() and info.st_mode & 0o077 == 0,
+        "expected a private operation directory",
+    )
+
+
 @contextmanager
 def _locked(path, writable):
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        info = os.fstat(directory)
-        require(
-            info.st_uid == os.geteuid() and info.st_mode & 0o077 == 0,
-            "expected a private operation directory",
-        )
+        _private_directory(directory)
         fcntl.flock(
             directory, (fcntl.LOCK_EX if writable else fcntl.LOCK_SH) | fcntl.LOCK_NB
         )
@@ -290,7 +294,8 @@ def _locked(path, writable):
 class Cursor:
     """Atomic intent and receipt in a single authenticated slot."""
 
-    def __init__(self, directory, path, plan, secret):
+    def __init__(self, directory, path, plan, secret, check_invocation):
+        self.check_invocation = check_invocation
         self.directory = directory
         self.path = path
         self.secret = secret
@@ -321,6 +326,7 @@ class Cursor:
         self.check()
 
     def check(self):
+        _private_directory(self.directory)
         require(
             self.generation == lifecycle._generation(self.path, self.directory),
             "operation checkpoint changed",
@@ -342,12 +348,27 @@ class Cursor:
             "operation progress exceeds checkpoint budget",
         )
         require(json.loads(encoded) == state, "operation progress is not JSON")
+
+        # File sync may outlast the deadline or a mounted control generation.
+        # Only an error annotation may outlive the turn. It cannot advance
+        # progress or authorize another action.
+        def admitted():
+            if not fields.get("error"):
+                self.check_invocation()
+            _private_directory(self.directory)
+
+        def replace_current():
+            admitted()
+            self.check()
+
         self.check()
+        initial = self.generation is None
         self.generation = publish_checkpoint_bytes(
             self.directory,
             self.path,
             envelope,
-            replace_if=self.check if self.generation is not None else None,
+            replace_if=None if initial else replace_current,
+            check_current=admitted if initial else None,
         )
         self.check()
         require(
@@ -355,6 +376,11 @@ class Cursor:
             "operation progress not durable",
         )
         self.state = state
+        # A timeout in the directory sync is a lost reply. The new cursor
+        # is authoritative and must not be overwritten with the prior input.
+        if not initial:
+            admitted()
+            self.check()
 
     def report(self):
         state = self.state
@@ -564,13 +590,18 @@ def run(
         path.name == plan["operation_id"] + ".json",
         "checkpoint must use the operation ID",
     )
+
+    def check_invocation():
+        lifecycle.check_deadline(deadline)
+        check_current()
+        lifecycle.check_deadline(deadline)
+
     with _locked(path, action not in ("plan", "status")) as directory:
-        cursor = Cursor(directory, path, plan, operator_secret)
+        cursor = Cursor(directory, path, plan, operator_secret, check_invocation)
         state = cursor.state
         phase = state["phase"]
-        check_current()
+        check_invocation()
         cursor.check()
-        lifecycle.check_deadline(deadline)
         require(
             expected is None or expected == digest(state),
             "operation changed since preview",
@@ -582,11 +613,9 @@ def run(
             if revalidate is not None:
 
                 def current():
-                    lifecycle.check_deadline(deadline)
                     cursor.check()
-                    check_current()
+                    check_invocation()
                     cursor.check()
-                    lifecycle.check_deadline(deadline)
 
                 current()
                 revalidate(cursor.report(), deadline, current)

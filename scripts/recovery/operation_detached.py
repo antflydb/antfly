@@ -266,26 +266,15 @@ def _audit(ctx, directory, binary, raw, roots, profile, keyring, old, expected_c
             )
 
 
-class DetachedAdapter:
-    operation = "rewrap"
+class RetainedCohort:
+    """Lease and recovery checks shared by detached writes and read-only audits.
 
-    def __init__(self, plan, checkpoint):
-        self.backend = plan["backend"]
-        self.spec = spec = deepcopy(plan["spec"])
-        self.limits = deepcopy(plan["limits"])
-        paths = {"antfly", "root", "donor", "current", "successor", "plan", "inventory"}
-        require(
-            self.backend in ("raft", "quepaxa")
-            and plan["operation"] == self.operation
-            and spec.keys()
-            == paths | {"scope", "plan_sha256", "inventory_sha256", "frozen"}
-            and spec["scope"] == "detached_voter"
-            and all(
-                type(spec[name]) is str and Path(spec[name]).is_absolute()
-                for name in paths
-            ),
-            "invalid detached rewrap plan",
-        )
+    Each adapter supplies its own authority files and operation phases. A
+    recovery check has no need to mount an inactive wrapping key.
+    """
+
+    def bind_copy(self, checkpoint, paths):
+        spec = self.spec
         self.root = Path(spec["root"])
         self.donor = Path(spec["donor"])
         self.state = Path(checkpoint).absolute().parent
@@ -309,6 +298,122 @@ class DetachedAdapter:
             ),
             "invalid detached authority or controller location",
         )
+        return budget
+
+    @contextmanager
+    def admit(self, ctx, data):
+        s = self.spec
+        require(
+            self.limits
+            == dict(
+                max_rows=ctx.max_rows,
+                max_bytes=ctx.max_bytes,
+                memory_bytes=ctx.memory_bytes,
+                concurrency=1,
+            ),
+            "changed detached operation budget",
+        )
+        executable = pin_executable(s["antfly"])
+        identity = digest([[str(path), pin] for path, pin in executable])
+        require(
+            data.setdefault("binary", identity) == identity, "changed recovery binary"
+        )
+        pins = executable
+        for key, expected, limit in self.authorities():
+            control = pin_file(s[key])
+            require(
+                control[-1][1][2] <= limit
+                and digest_pinned(control, deadline=ctx.deadline) == expected,
+                "changed detached authority",
+            )
+            pins += control
+        with locked_voter_root(self.root) as lease:
+            self.guard = _Guard(self, ctx, pins, lease)
+            try:
+                yield self.guard
+            finally:
+                self.guard = None
+
+    def verify_inventory(self, ctx, entries, *, successor, keyring):
+        plan = self.stopped.approved
+        old = plan["current"]["id"]
+        role = "successor" if successor else "current"
+        expected = plan[role]["id"]
+        document = _bind(self.inventory, self.root, entries)
+        members = {Path(row["path"]): row for row in document["copies"]}
+        roots = [
+            self.root / name
+            for name in self.owners
+            if Path(name).name != "change_journal"
+        ]
+        raw = _encode(document)
+        report = _audit(
+            ctx,
+            self.state,
+            self.spec["antfly"],
+            raw,
+            roots,
+            document["copies"][0]["recovery_profile"],
+            keyring,
+            old,
+            0 if successor else 1,
+        )
+        inventory_digest = hashlib.sha256(raw).hexdigest()
+        rows = {row["ref"]: row for row in report["copies"]}
+        require(
+            report["audit"] == "retained-backup-keys"
+            and report["inventory_sha256"] == inventory_digest
+            and report["retiring_key"] == old
+            and report["status"]
+            == ("verified_clear" if successor else "retirement_dependency")
+            and len(rows) == len(report["copies"]) == len(members),
+            "incomplete detached verification",
+        )
+        for item in members.values():
+            row = rows[item["ref"]]
+            require(
+                row["format"] == item["format"]
+                and row["expected_sha256"] == item["sha256"]
+                and row["status"]
+                == ("verified_other_key" if successor else "requires_key"),
+                "unverified detached artifact",
+            )
+        for name, owner in self.owners.items():
+            store = self.root / name
+            key = members[store / "directory.key"]
+            audit_envelope(key, rows[key["ref"]], owner, entries[name], expected)
+            mode = plan["storage_modes"][name]
+            require(
+                check_store_controls(store, mode["kind"], key, members, rows)
+                == mode["sha256"],
+                "unapproved detached WAL control",
+            )
+        ctx.check()
+        return inventory_digest
+
+
+class DetachedAdapter(RetainedCohort):
+    operation = "rewrap"
+
+    def __init__(self, plan, checkpoint):
+        self.backend = plan["backend"]
+        self.spec = spec = deepcopy(plan["spec"])
+        self.limits = deepcopy(plan["limits"])
+        paths = {"antfly", "root", "donor", "current", "successor", "plan", "inventory"}
+        require(
+            self.backend in ("raft", "quepaxa")
+            and plan["operation"] == self.operation
+            and spec.keys()
+            == paths | {"scope", "plan_sha256", "inventory_sha256", "frozen"}
+            and spec["scope"] == "detached_voter"
+            and all(
+                type(spec[name]) is str and Path(spec[name]).is_absolute()
+                for name in paths
+            ),
+            "invalid detached rewrap plan",
+        )
+        budget = self.bind_copy(checkpoint, paths)
+        approved = self.stopped.approved
         raw = read_bytes(pin_file(spec["inventory"]), limit=budget - self.stopped.size)
         require(
             hashlib.sha256(raw).hexdigest() == spec["inventory_sha256"],
@@ -335,26 +440,9 @@ class DetachedAdapter:
             ],
         )
 
-    @contextmanager
-    def admit(self, ctx, data):
+    def authorities(self):
         s = self.spec
-        require(
-            self.limits
-            == dict(
-                max_rows=ctx.max_rows,
-                max_bytes=ctx.max_bytes,
-                memory_bytes=ctx.memory_bytes,
-                concurrency=1,
-            ),
-            "changed detached operation budget",
-        )
-        executable = pin_executable(s["antfly"])
-        identity = digest([[str(path), pin] for path, pin in executable])
-        require(
-            data.setdefault("binary", identity) == identity, "changed recovery binary"
-        )
-        pins = executable
-        for key, expected, limit in (
+        return (
             ("plan", s["plan_sha256"], self.stopped.size),
             (
                 "inventory",
@@ -363,20 +451,7 @@ class DetachedAdapter:
             ),
             ("current", self.stopped.approved["current"]["sha256"], 65536),
             ("successor", self.stopped.approved["successor"]["sha256"], 65536),
-        ):
-            control = pin_file(s[key])
-            require(
-                control[-1][1][2] <= limit
-                and digest_pinned(control, deadline=ctx.deadline) == expected,
-                "changed detached authority",
-            )
-            pins += control
-        with locked_voter_root(self.root) as lease:
-            self.guard = _Guard(self, ctx, pins, lease)
-            try:
-                yield self.guard
-            finally:
-                self.guard = None
+        )
 
     def _inspect(self, ctx, data):
         # The prefix reconciler computes this limit after authenticating
@@ -415,61 +490,12 @@ class DetachedAdapter:
         ), entries
 
     def _recover(self, ctx, entries, *, successor):
-        plan = self.stopped.approved
-        old = plan["current"]["id"]
-        role = "successor" if successor else "current"
-        expected = plan[role]["id"]
-        document = _bind(self.inventory, self.root, entries)
-        members = {Path(row["path"]): row for row in document["copies"]}
-        roots = [
-            self.root / name
-            for name in self.owners
-            if Path(name).name != "change_journal"
-        ]
-        raw = _encode(document)
-        report = _audit(
+        return self.verify_inventory(
             ctx,
-            self.state,
-            self.spec["antfly"],
-            raw,
-            roots,
-            document["copies"][0]["recovery_profile"],
-            self.spec[role],
-            old,
-            0 if successor else 1,
+            entries,
+            successor=successor,
+            keyring=self.spec["successor" if successor else "current"],
         )
-        inventory_digest = hashlib.sha256(raw).hexdigest()
-        rows = {row["ref"]: row for row in report["copies"]}
-        require(
-            report["audit"] == "retained-backup-keys"
-            and report["inventory_sha256"] == inventory_digest
-            and report["retiring_key"] == old
-            and report["status"]
-            == ("verified_clear" if successor else "retirement_dependency")
-            and len(rows) == len(report["copies"]) == len(members),
-            "incomplete detached verification",
-        )
-        for item in members.values():
-            row = rows[item["ref"]]
-            require(
-                row["format"] == item["format"]
-                and row["expected_sha256"] == item["sha256"]
-                and row["status"]
-                == ("verified_other_key" if successor else "requires_key"),
-                "unverified detached artifact",
-            )
-        for name, owner in self.owners.items():
-            store = self.root / name
-            key = members[store / "directory.key"]
-            audit_envelope(key, rows[key["ref"]], owner, entries[name], expected)
-            mode = plan["storage_modes"][name]
-            require(
-                check_store_controls(store, mode["kind"], key, members, rows)
-                == mode["sha256"],
-                "unapproved detached WAL control",
-            )
-        ctx.check()
-        return inventory_digest
 
     def validate(self, ctx, data):
         self._inspect(ctx, data)

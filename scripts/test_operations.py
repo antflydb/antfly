@@ -17,6 +17,7 @@
 
 import json
 import os
+import stat
 import time
 from contextlib import contextmanager
 from copy import deepcopy
@@ -242,6 +243,93 @@ def test_concurrent_advance_cannot_enter_owner(case):
     assert turn()["phase"] == "execute"
 
 
+@pytest.mark.parametrize("fault", ["deadline", "authority", "lost_reply"])
+def test_receipt_rechecks_invocation_across_both_syncs(case, monkeypatch, fault):
+    owner, _, _, turn = case
+    now = time.monotonic()
+    expired = False
+    sync = os.fsync
+
+    def delay(fd):
+        nonlocal expired
+        sync(fd)
+        # Trigger after the adapter has returned, either before replacing
+        # the claim or while flushing the newly published directory entry.
+        directory = stat.S_ISDIR(os.fstat(fd).st_mode)
+        if owner.started and directory == (fault == "lost_reply"):
+            expired = True
+
+    def current():
+        if expired and fault == "authority":
+            raise ValueError("control input changed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", delay)
+        patch.setattr(
+            time,
+            "monotonic",
+            lambda: now + 10 if expired and fault != "authority" else now,
+        )
+        if fault == "lost_reply":
+            with pytest.raises(ops.RecoveryDeadlineExceeded):
+                turn(deadline=now + 5)
+        else:
+            with pytest.raises(ops.OperationFailed) as caught:
+                turn(deadline=now + 5, check_current=current)
+            reason = "deadline" if fault == "deadline" else "rejected"
+            assert caught.value.report["error"] == reason
+    assert expired
+    observed = turn(action="status")
+    if fault == "lost_reply":
+        assert observed["phase"] == "prepare" and not observed["claimed"]
+        assert turn()["phase"] == "execute"
+        assert owner.started[-1] == ("prepare", False)
+    else:
+        assert observed["phase"] == "validate" and observed["claimed"]
+        assert turn()["phase"] == "prepare"
+        assert owner.started[-1] == ("validate", True)
+
+
+def test_expired_publish_intent_does_not_close_cancellation(case, monkeypatch):
+    owner, _, _, turn = case
+    for _ in range(5):
+        ready = turn()
+    assert ready["phase"] == "publish" and not ready["publication_started"]
+    now = time.monotonic()
+    sync = os.fsync
+
+    def delay(fd):
+        sync(fd)
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            monkeypatch.setattr(time, "monotonic", lambda: now + 10)
+
+    monkeypatch.setattr(os, "fsync", delay)
+    with pytest.raises(ops.RecoveryDeadlineExceeded):
+        turn(deadline=now + 5)
+    assert turn(action="status") == ready
+    assert turn(action="cancel")["phase"] == "cancelled"
+    assert not any(phase == "publish" for phase, _ in owner.started)
+
+
+def test_directory_privacy_is_rechecked_after_adapter_work(case):
+    owner, _, pin, turn = case
+
+    def changed(ctx, data):
+        pin.parent.chmod(0o750)
+        return ops.Step(data)
+
+    owner.validate = changed
+    try:
+        with pytest.raises(ValueError, match="private operation directory"):
+            turn()
+    finally:
+        pin.parent.chmod(0o700)
+    assert turn(action="status")["phase"] == "validate"
+    owner.validate = owner._step
+    assert turn()["phase"] == "prepare"
+    assert owner.started[-1] == ("validate", True)
+
+
 def test_timeout_before_or_during_execution_keeps_prior_checkpoint(case):
     owner, plan, pin, turn = case
     with pytest.raises(Exception, match="deadline"):
@@ -352,6 +440,8 @@ def test_operation_discovery_and_dispatch_are_one_contract(capsys):
     assert explicit == {
         ("raft", "rewrap", "detached_voter"),
         ("quepaxa", "rewrap", "detached_voter"),
+        ("raft", "recover", "detached_voter"),
+        ("quepaxa", "recover", "detached_voter"),
         ("local", "rotate", "portable_archive"),
         ("local", "rewrap", "portable_archive"),
     }

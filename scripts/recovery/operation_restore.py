@@ -56,7 +56,14 @@ from .archives import (
     valid_archive_size,
     validate_managed_restore,
 )
-from .authority import managed_inputs, open_pinned, pin_executable, pin_file, read_bytes
+from .authority import (
+    digest_pinned,
+    managed_inputs,
+    open_pinned,
+    pin_executable,
+    pin_file,
+    read_bytes,
+)
 from .evidence import (
     _publish_new_checkpoint,
     canonical_json_sha256 as digest,
@@ -384,6 +391,7 @@ def _snapshot(ctx, database):
 class RestoreAdapter:
     backend = "local"
     operation = "restore"
+    defer_stage_inventory = False
 
     def __init__(self, spec: dict):
         _require(
@@ -458,7 +466,13 @@ class RestoreAdapter:
                 pin_file(path)[0][1][2] <= ctx.memory_bytes // 16,
                 "restore keyring exceeds memory budget",
             )
-        _require(32 <= pin_file(operator)[0][1][2] <= 4096, "invalid restore authority")
+        operator_pins = pin_file(operator)
+        _require(32 <= operator_pins[-1][1][2] <= 4096, "invalid restore authority")
+        _require(
+            digest_pinned(operator_pins, deadline=ctx.deadline)
+            != ctx.controller_sha256,
+            "controller and restore authorities must use independent secrets",
+        )
         # Grant expiry must not strand a published-but-unacknowledged
         # directory. The pinned checks document fixes the required paths,
         # grant roles, probes and expected results. Validate fresh grants
@@ -806,6 +820,18 @@ class RestoreAdapter:
             evidence=dict(evidence, published=True),
         )
 
+    def has_unclaimed_stage(self, ctx, state, identity):
+        # A crash between mkdtemp and the prepare receipt leaves no authority
+        # to adopt or remove that name. Flag it for a separate inventory.
+        prefix = f".antfly-restore-{ctx.operation_id}-"
+        with _directory(self.parent, identity) as fd, os.scandir(fd) as entries:
+            for index, entry in enumerate(entries):
+                if index % 64 == 0:
+                    ctx.check()
+                if entry.name.startswith(prefix) and entry.name != state.get("stage"):
+                    return True
+        return False
+
     def _release(self, ctx, data):
         """Never unlink an unknown file, partial generation or canceled copy."""
         self._check(ctx, data)
@@ -847,16 +873,7 @@ class RestoreAdapter:
             )
             self._unused_ownership()
             retained = self._release(ctx, progress)
-        ctx.check()
-        return Step(
-            progress,
-            evidence={
-                "published": True,
-                "tree_sha256": progress["tree"]["tree_sha256"],
-                "private_staging_retained": retained,
-                "source_retired": False,
-            },
-        )
+        return self._cleanup_receipt(ctx, progress, retained, published=True)
 
     def cancel(self, ctx, progress):
         ctx.check()
@@ -866,15 +883,20 @@ class RestoreAdapter:
             # Another operation may now own the target name. Cancellation
             # never opens it or removes anything below it.
             retained = self._release(ctx, progress)
-        ctx.check()
-        return Step(
-            progress,
-            evidence={
-                "published": False,
-                "private_staging_retained": retained,
-                "source_retired": False,
-            },
+        return self._cleanup_receipt(ctx, progress, retained, published=False)
+
+    def _cleanup_receipt(self, ctx, progress, retained, *, published):
+        evidence = dict(
+            published=published, private_staging_retained=retained, source_retired=False
         )
+        if published:
+            evidence["tree_sha256"] = progress["tree"]["tree_sha256"]
+        if progress and not self.defer_stage_inventory:
+            evidence["unclaimed_staging_present"] = self.has_unclaimed_stage(
+                ctx, progress, progress["parent"]
+            )
+        ctx.check()
+        return Step(progress, evidence=evidence)
 
 
 if __name__ == "__main__":

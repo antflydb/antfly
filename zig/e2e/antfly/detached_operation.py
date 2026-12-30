@@ -31,6 +31,7 @@ from replica_operation import SCRIPTS, _WORKER
 with pytest.MonkeyPatch.context() as patch:
     patch.syspath_prepend(str(SCRIPTS))
     from recovery.operation_detached import capture_copy
+    from recovery.operation_voter_recovery import recovery_spec
 
 
 def operate_detached(
@@ -142,4 +143,63 @@ def operate_detached(
         json.loads(inventory.read_bytes())["copies"]
     )
     assert receipt["files"] == count and not receipt["pending"]
+
+    # Export the final cohort from the native stopped-store inspector.
+    # Give a fresh recovery operation only its active key and frozen inputs.
+    completion = home / "rewrapped.json"
+    completion.write_bytes(inspect())
+    rotated = home / "rotated.json"
+    rotated.write_bytes(inspect("--inventory-profile", "rotated"))
+    operation = dict(
+        version=1,
+        backend=target.backend,
+        operation="recover",
+        operation_id=secrets.token_hex(16),
+        limits=limits,
+        spec=recovery_spec(
+            root=root,
+            donor=donor,
+            antfly=target.cli_binary,
+            keyring=successor,
+            stopped_plan=stopped,
+            completion=completion,
+            inventory=rotated,
+            limits=limits,
+        ),
+    )
+    path = home / "recovery.json"
+    path.write_text(json.dumps(operation))
+    prior = None
+    active = json.loads(successor.read_bytes())["active"]
+    assert turn("plan")["plan"]["dependencies"] == [active]
+    assert turn()["phase"] == "prepare"
+    assert turn()["phase"] == "execute"
+    assert turn()["progress"]["files"] == batch
+    interrupted = turn(lost=True)
+    assert interrupted["phase"] == "execute" and interrupted["claimed"]
+    assert interrupted["progress"]["files"] == batch
+    assert turn()["phase"] == "verify"
+    assert turn()["phase"] == "publish"
+    assert turn()["phase"] == "retire"
+    recovered = turn()
+    assert recovered["finished"] and recovered["phase"] == "complete"
+    assert turn("status") == recovered
+    confirmed = recovered["evidence"]["publish"]
+    assert confirmed == recovered["evidence"]["verify"]
+    assert confirmed["scope"] == "authenticated_primary_inventory"
+    assert confirmed["key_reference"] == active
+    for key in (
+        "stores_sha256",
+        "copy_sha256",
+        "plan_sha256",
+        "verified_copies",
+        "files",
+    ):
+        assert confirmed[key] == receipt[key]
+    assert confirmed["completion_sha256"] == file_sha256(completion).hex()
+    assert confirmed["inventory_sha256"] == file_sha256(rotated).hex()
+    assert not confirmed["consensus_replay_verified"]
+    assert not confirmed["serving_reads_verified"]
+    assert not confirmed["retirement_authorized"]
+    assert not recovered["evidence"]["retire"]["keys_destroyed"]
     return receipt

@@ -35,6 +35,12 @@ from .generations import current_generations
 from .operations import Step, require
 
 
+def _migration_input(ctx, plan):
+    pins = pin_file(plan["source"])
+    require(0 < pins[-1][1][2] <= ctx.max_bytes, "migration source exceeds byte limit")
+    return pins, digest([[str(name), list(generation)] for name, generation in pins])
+
+
 class ManagedAdapter:
     """Shared admission, cold opening, input identity and ownership checks."""
 
@@ -183,6 +189,18 @@ class ManagedAdapter:
             require(current_generations(observed), "managed operation inputs changed")
             location()
             pin.check()
+            if (
+                self.kind == "migrate"
+                and pin.stage is not None
+                and ctx.phase != "cancel"
+            ):
+                # A small plaintext source may expand into a larger Lite file.
+                # StorePin binds exactly one location, including resumed renames.
+                _, staged, installed = pin.stage[2]
+                require(
+                    (staged or installed)[2] <= ctx.max_bytes,
+                    "staged migration exceeds byte limit",
+                )
             ctx.check()
 
         check()
@@ -193,6 +211,26 @@ class ManagedAdapter:
         check()
         if retain := getattr(self, "retain_pins", None):
             retain(pin, tuple(observed))
+
+    def _migration_jobs(self, db, secret, pin):
+        jobs = [
+            job
+            for job in native.migration_reservations(db, secret)
+            if job["table"] == self.table
+        ]
+        # An adoption grants authority over just the sealed receipt. Recheck
+        # it on execution and cancellation, not just during preparation.
+        if "retained_stage" in self.spec:
+            require(len(jobs) == 1, "missing retained stage")
+            saved = self.spec["retained_stage"]
+            stage = native._verified_stage(db, self.plan, saved, secret, pin.pin_stage)
+            require(
+                type(saved["rows"]) is int
+                and saved
+                == dict(stage, file_id=jobs[0]["file_id"], rows=jobs[0]["rows"]),
+                "retained stage changed",
+            )
+        return jobs
 
     def validate(self, ctx, progress):
         require(not progress, "unexpected initial managed progress")
@@ -205,30 +243,15 @@ class ManagedAdapter:
         with self.opened(ctx, progress) as (db, secret, pin, check, binding):
             if self.kind == "migrate":
                 require(self.table not in db.list_tables(), "migration target exists")
-                jobs = [
-                    job
-                    for job in native.migration_reservations(db, secret)
-                    if job["table"] == self.table
-                ]
-                source = {}
+                jobs = self._migration_jobs(db, secret, pin)
                 if "retained_stage" not in self.spec:
                     require(
                         not jobs, "another operation owns the migration reservation"
                     )
+                    _, generation = _migration_input(ctx, self.plan)
+                    source = {"input_generation": generation}
                 else:
-                    require(len(jobs) == 1, "missing retained stage")
-                    saved = self.spec["retained_stage"]
-                    stage = native._verified_stage(
-                        db, self.plan, saved, secret, pin.pin_stage
-                    )
-                    require(
-                        saved
-                        == dict(
-                            stage, file_id=jobs[0]["file_id"], rows=jobs[0]["rows"]
-                        ),
-                        "retained stage changed",
-                    )
-                    source = {"adopted": saved["file_id"]}
+                    source = {"adopted": jobs[0]["file_id"]}
             else:
                 table = db.protected_table(self.table)
                 with native._active_inventory(
@@ -293,11 +316,7 @@ class ManagedAdapter:
 class Migration(ManagedAdapter):
     def execute(self, ctx, progress):
         with self.opened(ctx, progress) as (db, secret, pin, check, _):
-            jobs = [
-                job
-                for job in native.migration_reservations(db, secret)
-                if job["table"] == self.table
-            ]
+            jobs = self._migration_jobs(db, secret, pin)
             expected = progress.get("file_id", progress.get("adopted"))
             if jobs and "adopted" not in progress:
                 require(
@@ -326,6 +345,8 @@ class Migration(ManagedAdapter):
                     and after <= jobs[0]["rows"] <= after + ctx.max_rows,
                     "unexpected completed stage",
                 )
+                if "adopted" not in progress:
+                    pin.pin_stage(jobs[0]["table_id"], jobs[0]["stage_id"])
                 check()
                 result = native._migrate(
                     db,
@@ -337,21 +358,18 @@ class Migration(ManagedAdapter):
                     pin.pin_stage,
                 )
                 require(result["phase"] == "staged", "premature migration cutover")
+                if "adopted" not in progress:
+                    result["batches"] = progress.get("batches", 0) + 1
                 return Step(result)
             require(
                 not jobs or jobs[0]["state"] == "copying",
                 "unexpected migration cancellation",
             )
-            pins = pin_file(self.plan["source"])
-            generation = digest([[str(name), list(pin_id)] for name, pin_id in pins])
+            pins, generation = _migration_input(ctx, self.plan)
             require(
-                progress.get("input_generation", generation) == generation,
-                "migration source changed",
+                progress["input_generation"] == generation, "migration source changed"
             )
-            with open_pinned(pins) as (_, size):
-                require(
-                    0 < size <= ctx.max_bytes, "migration source exceeds byte limit"
-                )
+            with open_pinned(pins):
                 check()
                 receipt = db.migrate_plaintext_table(
                     self.table,
@@ -403,7 +421,6 @@ class Migration(ManagedAdapter):
                 dict(
                     progress,
                     phase="staged" if verified else "copying",
-                    input_generation=generation,
                     rows=count,
                     file_id=file_id,
                     batches=progress.get("batches", 0) + 1,
@@ -414,8 +431,17 @@ class Migration(ManagedAdapter):
 
     def verify(self, ctx, progress):
         with self.opened(ctx, progress) as (db, secret, pin, check, _):
-            # Enter through the native stage-only path on a new mount. The
-            # engine validates policy, source receipt and file before rename.
+            # A stage-only call can start a fresh import when no reservation
+            # exists. Admit only the sealed copy from the bounded execution.
+            stage = native._verified_stage(
+                db, self.plan, progress, secret, pin.pin_stage
+            )
+            require(
+                all(progress.get(key) == value for key, value in stage.items())
+                and self.table not in db.list_tables(),
+                "staged migration changed",
+            )
+            check()
             observed = native._migrate(
                 db,
                 self.plan,
@@ -488,11 +514,7 @@ class Migration(ManagedAdapter):
                 return Step(
                     state, evidence={"unpublished": True, "removed": state["file_id"]}
                 )
-            jobs = [
-                j
-                for j in native.migration_reservations(db, secret)
-                if j["table"] == self.table
-            ]
+            jobs = self._migration_jobs(db, secret, pin)
             if not jobs:
                 require(
                     "file_id" not in progress and "adopted" not in progress,
@@ -513,8 +535,17 @@ class Migration(ManagedAdapter):
                 )
                 return super().cancel(ctx, progress)
             require(
-                progress.get("file_id", job["file_id"]) == job["file_id"]
-                and job["source_sha256"] == self.plan["source_sha256"],
+                all(
+                    key not in progress or progress[key] == job[key]
+                    for key in ("file_id", "stage_id", "table_id")
+                )
+                and job["source_sha256"] == self.plan["source_sha256"]
+                and (
+                    "staged_file_sha256" not in progress
+                    or job["state"] == "verified"
+                    and job["file_sha256"] == progress["staged_file_sha256"]
+                    and job["rows"] == progress["rows"]
+                ),
                 "migration changed during cancellation",
             )
             if job["state"] == "verified":
@@ -529,7 +560,13 @@ class Migration(ManagedAdapter):
                     evidence={"unpublished": True, "retained_stage": receipt},
                 )
             table_id, stage_id = native._copy_reservation(
-                db, self.plan, secret, job["file_id"], check
+                db,
+                self.plan,
+                secret,
+                job["file_id"],
+                check,
+                progress.get("table_id"),
+                progress.get("stage_id"),
             )
             # Claim the exact reservation in a separate durable turn first.
             return Step(
