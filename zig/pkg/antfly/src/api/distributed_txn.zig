@@ -1889,7 +1889,7 @@ pub const HostedParticipantWorker = struct {
                     budget.server_budget_ms,
                 ) catch |err| {
                     if (!shouldTryAnotherPreDecisionAttempt(err, &delivery_tracker)) return err;
-                    if (!isPreDecisionTransportUnavailable(err))
+                    if (!isTransportUnavailable(err))
                         logPreDecisionSetupFailure(group_id, attempted_node_id, "initial-request", err);
                     return try self.beginGroupFromCandidates(alloc, group_id, table_name, req, attempted_node_id, body, deadline_ns);
                 };
@@ -2061,7 +2061,7 @@ pub const HostedParticipantWorker = struct {
             budget.server_budget_ms,
         ) catch |err| {
             if (shouldTryAnotherPreDecisionAttempt(err, &delivery_tracker)) {
-                if (!isPreDecisionTransportUnavailable(err))
+                if (!isTransportUnavailable(err))
                     logPreDecisionSetupFailure(group_id, node_id, "candidate-request", err);
                 return false;
             }
@@ -2214,7 +2214,7 @@ pub const HostedParticipantWorker = struct {
                 return null;
             }
             if (err == error.TlsHandshakeFailed or err == error.TlsCertificateError or err == error.TlsError) return err;
-            if (isPreDecisionCandidateMiss(err) or err == error.NotLeader or isPreDecisionTransportUnavailable(err)) return null;
+            if (isPreDecisionCandidateMiss(err) or err == error.NotLeader or isTransportUnavailable(err)) return null;
             return err;
         };
         defer response.deinit(a);
@@ -2590,10 +2590,10 @@ fn retainedBeginOutcomeUnknown(err: anyerror) bool {
     return err == error.RaftBatchWriteOutcomeUnknown or
         err == error.UnexpectedHttpStatus or
         err == error.ClientShuttingDown or
-        isPreDecisionTransportUnavailable(err);
+        isTransportUnavailable(err);
 }
 
-fn isPreDecisionTransportUnavailable(err: anyerror) bool {
+fn isTransportUnavailable(err: anyerror) bool {
     return switch (err) {
         error.Timeout,
         error.ConnectionTimeout,
@@ -3285,12 +3285,16 @@ pub const ExternalAuthority = struct {
     fn advanceDelivery(self: *const ExternalAuthority, a: std.mem.Allocator, owner: external_registry.Owner, before: ExternalRecord, action: ExternalAction) !ExternalRecord {
         return self.advance(self.ptr, a, before, action) catch |err| {
             if (err != error.CatalogGenerationChanged) return err;
-            const current = (try self.readOwned(a, owner)) orelse return err;
-            if (current.revision <= before.revision or current.decision == null) return err;
-            if (before.decision != null and !std.meta.eql(before.decision, current.decision))
-                return error.ExternalTransactionDecisionChanged;
-            return current;
+            return (try self.newerDecision(a, owner, before)) orelse return err;
         };
+    }
+
+    fn newerDecision(self: *const ExternalAuthority, a: std.mem.Allocator, owner: external_registry.Owner, before: ExternalRecord) !?ExternalRecord {
+        const current = (try self.readOwned(a, owner)) orelse return null;
+        if (current.revision <= before.revision or current.decision == null) return null;
+        if (before.decision != null and !std.meta.eql(before.decision, current.decision))
+            return error.ExternalTransactionDecisionChanged;
+        return current;
     }
 };
 const publication_wire = @import("logical_replication_capture_worker.zig");
@@ -4030,9 +4034,9 @@ pub fn rejectedSessionVote(err: anyerror) bool {
 }
 
 fn runExternalFanout(a: std.mem.Allocator, worker: ParticipantWorker, authority: ExternalAuthority, record: ExternalRecord, preparation: ?*const ExternalPreparation, operation: ExternalFanoutTask.Operation, slots: *[external_registry.max_participants]ExternalFanoutTask.Slot, options: ExecuteOptions) !void {
+    for (slots) |*slot| slot.* = .{};
     const owner = try record.identity.owner(a);
     const dag_source_resolver = options.dag_source_resolver orelse authority.dag_source_resolver;
-    for (slots) |*slot| slot.* = .{};
     const skip = switch (operation) {
         .statement_vote => record.mask() & ~record.statementMask(),
         .vote => record.votes,
@@ -4255,6 +4259,63 @@ fn releaseParticipantReceipts(
     try admission.token().check();
 }
 
+/// Persist successful deliveries even when a sibling reply was lost. Only
+/// the same sealed decision can resolve an ambiguous participant outcome.
+/// The ordinary successful path performs no additional observation.
+fn deliverExternalPhase(
+    a: std.mem.Allocator,
+    worker: ParticipantWorker,
+    authority: ExternalAuthority,
+    owner: external_registry.Owner,
+    record: ExternalRecord,
+    operation: ExternalFanoutTask.Operation,
+    slots: *[external_registry.max_participants]ExternalFanoutTask.Slot,
+    options: ExecuteOptions,
+) !ExternalRecord {
+    const failure: ?anyerror = failed: {
+        runExternalFanout(a, worker, authority, record, null, operation, slots, options) catch |err| break :failed err;
+        break :failed null;
+    };
+    var complete: u64 = 0;
+    var repair: u64 = 0;
+    var lost: u64 = 0;
+    var definite: ?anyerror = null;
+    for (slots[0..record.participants.len], 0..) |slot, i| {
+        const bit = @as(u64, 1) << @intCast(i);
+        if (slot.completed) {
+            complete |= bit;
+            if (slot.repair) repair |= bit;
+        } else if (slot.err) |err| {
+            if (isTransportUnavailable(err) or retryStatementDelivery(err) or
+                (operation == .visibility and err == error.EnrichmentWaitTimeout))
+            {
+                lost |= bit;
+            } else if (definite == null) definite = err;
+        }
+    }
+    const next = if (complete == 0) record else try authority.advanceDelivery(a, owner, record, switch (operation) {
+        .activate => .{ .activate = complete },
+        .resolve => .{ .resolve = complete },
+        .visibility => .{ .visibility = .{ .complete = complete, .repair = repair } },
+        else => unreachable,
+    });
+    const delivery_error = failure orelse return next;
+    if (definite) |cause| return cause;
+    if (lost == 0) return delivery_error;
+    if (options.external_deadline_ns) |deadline| try ensureDecisionRecoveryDeadline(deadline);
+    // If every reply was lost we had no CAS on which to see a competitor.
+    // A missing operation or an unrelated advance proves no delivery.
+    const winner = if (complete != 0) next else (try authority.newerDecision(a, owner, record)) orelse return delivery_error;
+    const acknowledged = switch (operation) {
+        .activate => winner.activations,
+        .resolve => winner.resolutions,
+        .visibility => winner.visibility,
+        else => unreachable,
+    };
+    if (acknowledged & lost != lost) return delivery_error;
+    return winner;
+}
+
 /// Bind every recovery pass to the admission selected by the caller. The
 /// lookup key can be reused after retirement. Even the first native cleanup
 /// or expiry decision must belong to that admission.
@@ -4289,16 +4350,7 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
             .locking => record = try authority.advance(authority.ptr, a, record, .lock_handoff),
             .decided, .active => {
                 const operation: ExternalFanoutTask.Operation = if (record.decision.?.status == .committed and record.phase == .decided) .activate else .resolve;
-                const failure: ?anyerror = failure: {
-                    runExternalFanout(a, worker, authority, record, null, operation, &slots, options) catch |err| break :failure err;
-                    break :failure null;
-                };
-                var completed: u64 = 0;
-                for (slots[0..record.participants.len], 0..) |slot, i| if (slot.completed) {
-                    completed |= @as(u64, 1) << @intCast(i);
-                };
-                if (completed != 0) record = try authority.advanceDelivery(a, owner, record, if (operation == .activate) .{ .activate = completed } else .{ .resolve = completed });
-                if (failure) |err| return err;
+                record = try deliverExternalPhase(a, worker, authority, owner, record, operation, &slots, options);
             },
             .resolved => {
                 // Row-resolution ACKs are durable before lock retirement.
@@ -4316,19 +4368,7 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
                     continue;
                 }
                 if (record.visibility != record.visibilityMask()) {
-                    const failure: ?anyerror = failure: {
-                        runExternalFanout(a, worker, authority, record, null, .visibility, &slots, options) catch |err| break :failure err;
-                        break :failure null;
-                    };
-                    var complete: u64 = 0;
-                    var repair: u64 = 0;
-                    for (slots[0..record.participants.len], 0..) |slot, i| if (slot.completed) {
-                        const bit = @as(u64, 1) << @intCast(i);
-                        complete |= bit;
-                        if (slot.repair) repair |= bit;
-                    };
-                    if (complete != 0) record = try authority.advanceDelivery(a, owner, record, .{ .visibility = .{ .complete = complete, .repair = repair } });
-                    if (failure) |err| return err;
+                    record = try deliverExternalPhase(a, worker, authority, owner, record, .visibility, &slots, options);
                     continue;
                 }
                 if (options.external_deadline_ns) |deadline| try ensureDecisionRecoveryDeadline(deadline);
@@ -15606,6 +15646,14 @@ test "distributed txn external coordinator freezes authority and resumes every l
             if (action == .handoff) return error.SqlPreparedTransactionNotFound;
             return advanced;
         }
+        fn winVisibilityBeforeRead(raw: *anyopaque, a: std.mem.Allocator, id: [16]u8) anyerror!?ExternalRecord {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.visibility_calls == 2 and self.record.visibility == 0) {
+                _ = try advance(raw, a, self.record, .{ .visibility = .{ .complete = 3, .repair = 1 } });
+            }
+            return read(raw, a, id);
+        }
+
         fn raceLostReply(raw: *anyopaque, a: std.mem.Allocator, prior: ExternalRecord, action: ExternalAction) anyerror!ExternalRecord {
             // The second participant applied its command before the response
             // was lost. A concurrent worker received both acknowledgements.
@@ -15959,6 +16007,21 @@ test "distributed txn external coordinator freezes authority and resumes every l
             try std.testing.expectEqual(manifest.len, race.row_resolution_calls);
             try std.testing.expectEqual(manifest.len, race.visibility_calls);
         }
+
+        // With no local ACK there is no registry write. One same-owner
+        // observation can recover the winning repair result, but a missing
+        // or unchanged receipt still leaves the barrier unsatisfied.
+        race = .{ .record = prepared, .visibility_retry = 3 };
+        authority.advance = Harness.advance;
+        try std.testing.expectError(error.EnrichmentWaitTimeout, recoverExternalTransaction(a, race.worker(), authority, session_owner, 1000, .{}));
+        try std.testing.expectEqual(.indexing, race.record.commitProgress());
+        race = .{ .record = prepared, .visibility_retry = 3 };
+        authority.read = Harness.winVisibilityBeforeRead;
+        const observed = try recoverExternalTransaction(a, race.worker(), authority, session_owner, 1000, .{});
+        try std.testing.expectEqual(.retired, observed.phase);
+        try std.testing.expectEqual(.repair_required, observed.commitProgress());
+        try std.testing.expectEqual(manifest.len, race.visibility_calls);
+        authority.read = Harness.read;
 
         race = .{ .record = prepared };
         authority.advance = Harness.loseHandoff;
