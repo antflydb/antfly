@@ -679,6 +679,16 @@ def test_recovery_matrix_extends_public_routes_without_duplicate_pairs():
             )
             == 1
         )
+        for interruption in (
+            "dag_source_commit_reply-lost_reply",
+            "dag_source_commit_reply-blocked_delivery",
+            "dag_source_cleanup_reply-lost_cleanup",
+        ):
+            node = (
+                "test_graph.py::test_hosted_dag_transactions_across_replica_sets"
+                f"[{interruption}-{engine}]"
+            )
+            assert recovery.count(node) == 1
         for shards in (1, 2):
             node = f"test_graph.py::test_hosted_generated_dag_publication[{shards}-{engine}]"
             assert recovery.count(node) == 1
