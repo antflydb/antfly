@@ -306,6 +306,34 @@ when the reader streams miss slots. Repeat with `balanced` as a control.
 For an isolated measurement use `large`, `serial` and a zero reader period.
 This runs the same row count with one reader at a time, then 100 writes.
 
+### Native main comparisons
+
+Use a clean checkout of `origin/main` alongside the candidate. Both
+builds must include native statement visibility. Run the supervisor
+from the candidate checkout with an unused output path in that worktree.
+
+```sh
+uv run --frozen --project zig/e2e/antfly python \
+  scripts/ci/zig-statement-compare.py ../bench-main \
+  zig/.zig-cache/statement-paced --native-main --size release \
+  --reader-period-ms 100
+```
+
+The comparison builds each revision serially with `--release=fast`,
+`-Dstatement-terminal-trace=false -Dstrip=true -j1`. Each trial uses
+a new data directory and the candidate's fixture. The release order
+is main, candidate, candidate, main. Both arms must prove native
+coverage, revision progress, correct buckets and complete admission
+clocks. A control above a latency target still measures the baseline.
+The engineering targets apply to the candidate. Never pool the repeats.
+
+For paced traffic, record the scheduled, issued and missed requests
+per stream. If a stream issued too few requests to observe its offered
+p99, the report preserves verified service timings in `issued_p99` and
+excludes the trial from the paced comparison. A missing slot has no
+measured latency. A competing compiler, an incomplete transaction or a
+mixed revision disqualifies the affected timing evidence.
+
 ### Historical comparisons
 
 Use `scripts/ci/zig-statement-compare.py` with a clean upstream checkout,
