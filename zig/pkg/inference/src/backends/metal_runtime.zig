@@ -14684,9 +14684,11 @@ test "metal paged attention masks value rows without divergent branching" {
     defer std.testing.allocator.free(source);
 
     const masked_accumulation = "value += weight * select(float(v_col[as_type<uint>(phys_tokens[ki - scratch_begin]) * p.v_row_stride]), 0.0f, weight == 0.0f)";
-    // Both entry points instantiate the one original masked accumulation body.
+    // The compatibility paged attention entry instantiates the one original
+    // masked accumulation body; the generated decode-1x entry that also did
+    // was deleted (c203be55aa), so its instantiation must stay gone.
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, masked_accumulation));
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "antfly_paged_decode_body<antfly_paged_attention_1x_params, 256u>("));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, source, "antfly_paged_decode_body<antfly_paged_attention_1x_params, 256u>("));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, source, "antfly_paged_decode_body<antfly_metal_paged_attention_params, 256u>("));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, source, "if (weight != 0.0f) value += weight"));
 }
