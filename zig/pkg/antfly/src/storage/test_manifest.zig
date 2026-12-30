@@ -296,6 +296,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_derived_derived_worker;
     _ = @import("antfly_local_sources").storage_db_derived_index_generation_manifest;
     _ = @import("antfly_local_sources").storage_db_derived_index_repair_state;
+    _ = @import("antfly_local_sources").storage_db_derived_derived_executor;
     _ = @import("antfly_local_sources").storage_db_derived_io_threaded_runtime;
     _ = @import("antfly_local_sources").storage_db_derived_replay_budget;
     _ = @import("antfly_local_sources").storage_db_derived_replay_chunks;
@@ -323,8 +324,6 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_enrichment_document_extraction_client;
     _ = @import("antfly_local_sources").storage_db_enrichment_document_extraction_completion;
     _ = @import("antfly_local_sources").storage_db_enrichment_document_unit_fingerprint;
-    _ = @import("antfly_local_sources").storage_db_enrichment_grounded_page;
-    _ = @import("antfly_local_sources").storage_db_enrichment_pdf_evidence;
     _ = @import("antfly_local_sources").storage_db_enrichment_embedder;
     _ = @import("antfly_local_sources").storage_db_enrichment_enrichment_runtime;
     _ = @import("antfly_local_sources").storage_db_enrichment_enrichment_state;
@@ -336,6 +335,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_enrichment_scoped_retries;
     _ = @import("antfly_local_sources").storage_db_enrichment_scoped_retry_backlog;
     _ = @import("antfly_local_sources").storage_db_enrichment_scoped_retry_source;
+    _ = @import("antfly_local_sources").storage_db_enrichment_statement_audience;
     _ = @import("antfly_local_sources").storage_db_enrichment_vector_labels;
     _ = @import("antfly_local_sources").storage_db_context_api;
     _ = @import("antfly_local_sources").storage_db_context_dependency_db;
@@ -402,6 +402,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_query_streamed_projection;
     _ = @import("antfly_local_sources").storage_db_query_validated_ranges;
     _ = @import("antfly_local_sources").storage_db_query_validation_scopes;
+    _ = @import("antfly_local_sources").storage_db_query_projected_batch;
     _ = @import("antfly_local_sources").storage_db_query_projection;
     _ = @import("antfly_local_sources").storage_db_query_projection_output;
     _ = @import("antfly_local_sources").storage_db_query_relational_projection;
@@ -744,6 +745,8 @@ test {
     _ = @import("antfly_local_sources").storage_db_logical_replication_prepare_frame;
     _ = @import("antfly_local_sources").storage_db_logical_replication_request;
     _ = @import("antfly_local_sources").storage_db_logical_replication_terminal_frame;
+    _ = @import("antfly_local_sources").storage_db_flight;
+    _ = @import("antfly_local_sources").storage_db_mutation_admission;
     _ = @import("antfly_local_sources").storage_db_mutation_coalescing;
     _ = @import("antfly_local_sources").storage_db_native_empty_generation;
     _ = @import("antfly_local_sources").storage_db_native_empty_image_attempt;
@@ -758,6 +761,10 @@ test {
     _ = @import("antfly_local_sources").storage_db_replication_source_apply_store;
     _ = @import("antfly_local_sources").storage_db_replication_source_commit_participant;
     _ = @import("antfly_local_sources").storage_db_row_policy_schema_pair_test;
+    _ = @import("antfly_local_sources").storage_db_operation_metrics;
+    _ = @import("antfly_local_sources").storage_db_operation_trace;
+    _ = @import("antfly_local_sources").storage_db_temporal_delta;
+    _ = @import("antfly_local_sources").storage_db_timeline_vector_proof;
     _ = @import("antfly_local_sources").storage_db_temporal_integrity_contract;
     _ = @import("antfly_local_sources").storage_db_text_analysis_config;
     _ = @import("antfly_local_sources").storage_document_revision_control;
