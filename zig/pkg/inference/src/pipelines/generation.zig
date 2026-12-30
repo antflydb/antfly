@@ -3901,6 +3901,7 @@ pub const NativeGenerationPipeline = struct {
             defer if (cache_scope) |*scope| scope.deinit();
             break :attach try decoder_storage.attachPromptPrefix(&self.cb, prefix_binding, decode_state, &self.gpt_config, self.prompt_cache, prefix_request, token_ids[0..seq_len], self.execution_control);
         };
+        debugGenerationStage("prompt prefix cache={} enabled={} keyed={} speculation={} compiled={} attached={d}", .{ self.prompt_cache != null, prefix_request.enabled, prefix_request.namespace != null, prefix_request.speculation, prefix_request.compiled, cached_prompt_tokens });
         const prefill_ids = token_ids[cached_prompt_tokens..seq_len];
         if (native_work_enabled) {
             std.debug.print("native_work_prefill_request: pipeline={d} source_tokens={d} cached_prefix={d} declared_query_tokens={d} prepared_qwen={} prepared_other={}\n", .{ @intFromPtr(self), seq_len, cached_prompt_tokens, prefill_ids.len, prepared_qwen3vl_prompt != null, prepared_multimodal_prompt != null });
