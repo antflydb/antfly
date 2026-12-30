@@ -925,6 +925,14 @@ one voter without changing the replicated route. A sealed voter that
 refuses admission triggers a routing refresh. Once submission is possible
 the caller must reconcile an uncertain result before replaying a write.
 
+For ordinary document mutations the [mounted table](../../pkg/antfly/src/data/quepaxa_table.zig)
+pins one mount, samples a quorum prefix once per submission attempt and checks
+the receipt at that prefix. A durable identity can refer to a row written
+before the mount was activated. Only a proven absence in the current store
+permits lookup in the earlier log. A replay returns the original result
+without advancing the shard. A conflicting payload fails. Transactions and
+worker publications still validate the prefix used to prepare their plan.
+
 A [document join](../../pkg/antfly/src/api/distributed_join.zig) captures
 the right table's document view and any text index needed by its filters
 under the same statement fence. Each owner checks that its text projection
@@ -1947,6 +1955,21 @@ an invariant violation. Run `make -C zig tla-check-quepaxa-membership-five`
 from the repository root. The model assumes durable single-slot agreement.
 
 ## Production qualification
+
+### December 30 UTC encrypted recovery and graph handoff
+
+The [receipt recovery](../../e2e/antfly/test_replication_conformance.py)
+and [DAG handoff](../../e2e/antfly/test_graph.py) runs passed 40 distinct
+cases on stripped Debug server
+`a1ff38ccbe9e2049e6099cd854f8d1e4b4ddc85bebd40fb0ae0cb05ec9756aa3`.
+The first run passed 36 cases. A second run enabled disposable encrypted
+APFS volumes for the four remaining cases.
+
+Raft, QuePaxa and hot standby recovered an older receipt while preserving
+a newer four-row image. QuePaxa installed a compacted donor checkpoint
+and rotated the transfer key. Both consensus engines replayed an identified
+batch across DAG activation and preserved a receipt through an online merge
+with the index active or retired. These runs check correctness on one host.
 
 ### December 30 UTC concurrent document increments
 
