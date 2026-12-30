@@ -410,6 +410,13 @@ pub const bf16_rows_projection_entries = .{
     .f32_split32_rows24 = "antfly_bf16_rows_projection_f32_split32_rows24",
     .bf16_split32_rows16 = "antfly_bf16_rows_projection_bf16_split32_rows16",
     .bf16_split32_rows24 = "antfly_bf16_rows_projection_bf16_split32_rows24",
+    .q8_f32_split32 = "antfly_q8_rows_projection_f32_split32",
+    .q8_f32_split32_rows16 = "antfly_q8_rows_projection_f32_split32_rows16",
+    .q8_f32_split32_rows24 = "antfly_q8_rows_projection_f32_split32_rows24",
+    .q8_bf16_split32 = "antfly_q8_rows_projection_bf16_split32",
+    .q8_bf16_split32_rows16 = "antfly_q8_rows_projection_bf16_split32_rows16",
+    .q8_bf16_split32_rows24 = "antfly_q8_rows_projection_bf16_split32_rows24",
+    .q8_restore_bf16 = "antfly_q8_rows_restore_bf16",
 };
 pub const bf16_rows_projection = nativeProfile("bf16_rows_projection", "bf16_rows_projection.ptx", "bf16_rows_projection.cu", 80, bf16_rows_projection_entries, &.{ "--fmad=false", "-std=c++17" });
 pub const block_decoder_bf16 = nativeProfile("block_decoder_bf16", "block_decoder_bf16.ptx", "block_decoder_bf16.cu", 80, block_decoder_bf16_entries, &.{ "--fmad=false", "-std=c++17" });

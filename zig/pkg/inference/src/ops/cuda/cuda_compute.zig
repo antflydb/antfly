@@ -31396,6 +31396,7 @@ fn copyElementsOp(ctx: *anyopaque, request: *const ops.CopyElementsRequest) anye
 
 fn bf16LinearOp(ctx: *anyopaque, request: *const ops.Bf16LinearRequest) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (request.weight_format == .q8_0) return q8RowsLinear(self, request);
     const blas = if (self.cublaslt) |*value| value else return null;
     if (request.softcap > 0 and !request.f32_output) return null;
     if (request.f32_output and request.activation != .none) return null;
@@ -31439,6 +31440,56 @@ fn bf16LinearOp(ctx: *anyopaque, request: *const ops.Bf16LinearRequest) anyerror
     }
     if (request.f32_output and request.softcap > 0) try self.residual_mix.softcap(&self.ctx, output.buffer, request.rows * request.out_width, request.softcap);
     try geluInPlace(self, request, output.buffer);
+    const result = output.intoTensor();
+    if (!request.f32_output) tensorFromCt(result).dtype = .bf16;
+    return result;
+}
+
+/// `bf16Linear` over a Q8_0 rows weight (`Bf16LinearRequest.weight_format`).
+/// One to 24 rows take the rows projection's Q8 entries, each plane at the
+/// whole call's schedule; wider calls restore the BF16 products of code and
+/// scale into a temporary and project those.
+fn q8RowsLinear(self: *CudaCompute, request: *const ops.Bf16LinearRequest) !?CT {
+    const rows_projection = @import("bf16_rows_projection.zig");
+    const description = @import("antfly_tile").bf16_rows_projection;
+    if (request.bias != null or request.activation != .none or (request.softcap > 0 and !request.f32_output)) return null;
+    if (request.in_width % description.q8_width_multiple != 0) return null;
+    const input = tensorFromCt(request.input).buffer;
+    const weight = tensorFromCt(request.weight).buffer;
+    const row_bytes = description.q8RowBytes(request.in_width);
+    if (weight.len < @as(usize, request.out_width) * row_bytes) return error.InvalidShape;
+    if (!rows_projection.Module.admitsQ8(request.rows, request.in_width, input, weight)) {
+        // Wide planes decline as the BF16 call does; the caller projects
+        // each part's rows.
+        if (self.cublaslt == null or request.plane_ends.len != 0) return null;
+        var restored = try bf16Output(self, request.out_width, request.in_width, false);
+        defer restored.deinit();
+        try self.rows_projection.restoreQ8(&self.ctx, restored.buffer, weight, request.in_width, request.out_width);
+        const bf16_weight = restored.intoTensor();
+        defer freeTensor(self, bf16_weight);
+        tensorFromCt(bf16_weight).dtype = .bf16;
+        var plain = request.*;
+        plain.weight_format = .bf16;
+        plain.weight = bf16_weight;
+        return bf16LinearOp(self, &plain);
+    }
+    var output = try bf16Output(self, request.rows, request.out_width, request.f32_output);
+    defer output.deinit();
+    const out_size: usize = if (request.f32_output) 4 else 2;
+    const rows: usize = request.rows;
+    const ends: []const u32 = if (request.plane_ends.len != 0) request.plane_ends else &.{request.out_width};
+    var begin: usize = 0;
+    for (ends) |end_u32| {
+        const end: usize = end_u32;
+        if (end <= begin or end > request.out_width) return error.InvalidShape;
+        const cols = end - begin;
+        const plane_weight = try weight.borrowRange(begin * row_bytes, cols * row_bytes);
+        const plane_out = try output.buffer.borrowRange(begin * rows * out_size, cols * rows * out_size);
+        try self.rows_projection.projectQ8(&self.ctx, plane_out, input, plane_weight, rows, request.in_width, cols, request.f32_output, request.out_width);
+        begin = end;
+    }
+    if (begin != request.out_width) return error.InvalidShape;
+    if (request.f32_output and request.softcap > 0) try self.residual_mix.softcap(&self.ctx, output.buffer, request.rows * request.out_width, request.softcap);
     const result = output.intoTensor();
     if (!request.f32_output) tensorFromCt(result).dtype = .bf16;
     return result;
