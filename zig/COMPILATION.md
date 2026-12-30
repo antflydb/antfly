@@ -453,7 +453,7 @@ measurement leaves the existing reservation in place.
 | Compiler | Mac Debug GiB | Linux Debug GiB | Mac Fast GiB | Linux Fast GiB |
 | --- | ---: | ---: | ---: | ---: |
 | API kernel | 13.29 | 16.76 | 22.75 | — |
-| Storage adapter | 11.59 | 14.53 | 20.12 | — |
+| Storage adapter | 11.59 | 14.53 | 26.63 | — |
 | Storage engine | 12.29 | 14.53 | 25.01 | 8.94 |
 | Distributed | 9.21 | 11.18 | 17.99 | — |
 | Serverless | 4.86 | 6.71 | 8.63 | — |
@@ -466,7 +466,7 @@ measurement leaves the existing reservation in place.
 | Debug entry | 0.49 | — | — | — |
 | Mapped Fast entry | — | — | 0.53 | — |
 | Native compiler runtime | 0.19 | — | 0.19 | — |
-| Zig executable link | — | 4.47 | 1.14 | — |
+| Zig executable link | — | 4.47 | 2.09 | — |
 
 The [Linux Debug job](https://github.com/antflydb/antfly/actions/runs/52357493112/job/161941604148)
 used the baseline GNU target and included local inference. We use its
@@ -488,8 +488,17 @@ with `-Dserver-link-map=true` on the same Mac reported a storage engine
 peak of 22,377,906,176 bytes. Zig reported the overrun of the previous
 21.60 GB reservation even though its final summary reported 86 successful
 steps. The table includes the higher measured peaks from this run and
-the compiler steps specific to the external link. The upper bound for
-the storage adapter uses the reported 17G bucket.
+the compiler steps specific to the external link. The initial storage
+adapter estimate used the reported 17G bucket.
+
+On Apple Silicon, Zig 0.17.0 reported peaks of 23,827,415,040 bytes for
+`antfly-storage-kernel` and 1,871,790,080 bytes for the `antfly` executable
+at c05aa09e80. This run used `--release=fast -Dstrip=true -j1`,
+`-Dlocal-inference=false` and `-Dstatement-terminal-trace=false` with
+the default link. Both compilers exceeded their reservations even though
+the build reported 83 successful steps. The updated values use the same
+20% headroom. The wrapper still enforces its host budget. This profile
+requires at least 26.63 GiB of scheduler capacity with a single worker.
 
 The initial cold Debug comparison used separate empty local caches, a
 shared toolchain, six jobs, and a temporary linker map. The original
