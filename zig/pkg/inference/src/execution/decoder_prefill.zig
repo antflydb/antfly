@@ -644,6 +644,10 @@ pub const ChunkCursor = struct {
     pending: ?Attempt = null,
     plan_decision: PlanDecision = .none,
     uncoalesced_chunk_size: usize = 0,
+    /// The next chunk takes at least this many rows (a run of rows that must
+    /// prefill together, longer than the chunk size); `next` clears it.
+    /// Ignored under an admitted plan.
+    widen_rows: usize = 0,
 
     pub const Selection = struct {
         configured_plan: ?Plan = null,
@@ -741,7 +745,8 @@ pub const ChunkCursor = struct {
         const chunk = if (self.options.admitted_plan) |plan| blk: {
             if (self.plan_index >= plan.chunks.len) return error.InvalidPrefillChunkPlan;
             break :blk plan.chunks[self.plan_index];
-        } else Chunk{ .rows = @max(@min(self.current_chunk_size, decoder_routes.schedulerChunkForPrefillIteration(scheduler_chunk, self.current_chunk_size, self.options.first_token_coalesced)), 1) };
+        } else Chunk{ .rows = @max(@min(self.current_chunk_size, decoder_routes.schedulerChunkForPrefillIteration(scheduler_chunk, self.current_chunk_size, self.options.first_token_coalesced)), 1, self.widen_rows) };
+        self.widen_rows = 0;
         const proposed = std.math.add(usize, self.processed, chunk.rows) catch return error.InvalidPrefillChunkState;
         const end = @min(self.options.query_tokens, proposed);
         if (self.options.admitted_plan != null and end - self.processed != chunk.rows) return error.InvalidPrefillChunkPlan;

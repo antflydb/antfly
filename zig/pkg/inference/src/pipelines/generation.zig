@@ -5240,7 +5240,7 @@ pub const NativeGenerationPipeline = struct {
                 .{ cursor.uncoalesced_chunk_size, cursor.current_chunk_size, query_len },
             );
             prompt_runtime.prepareChunkWindow(request, cursor.current_chunk_size);
-            while (try cursor.next(try prefillChunkLimit(prepared, prefilled_tokens + cursor.processed, if (self.scheduler_lease) |lease| lease.prefill_chunk_size else cursor.current_chunk_size))) |attempt| {
+            while (try cursor.next(nextChunkRows(&cursor, prepared, prefilled_tokens + cursor.processed, if (self.scheduler_lease) |lease| lease.prefill_chunk_size else cursor.current_chunk_size))) |attempt| {
                 defer cursor.cancel(attempt) catch {};
                 var direct_prefill_turn_acquired = false;
                 defer if (direct_prefill_turn_acquired) {
@@ -6887,17 +6887,26 @@ pub const NativeGenerationPipeline = struct {
     };
 
     /// The rows the next prompt chunk may take: `limit`, ending early so a
-    /// chunk never splits a visible span (its rows attend to later ones).
-    /// A span longer than `limit` cannot be prefilled in chunks this size.
-    fn prefillChunkLimit(prepared: ?PreparedPromptRows, processed: usize, limit: usize) !usize {
-        const rows = prepared orelse return limit;
-        const spans = rows.visible_spans orelse return limit;
+    /// chunk never splits a visible span (its rows attend to later ones). A
+    /// span that starts the chunk and is longer than `limit` widens the
+    /// chunk to the whole span (`ChunkCursor.widen_rows`).
+    const ChunkLimit = struct { rows: usize, widen: usize = 0 };
+    fn prefillChunkLimit(prepared: ?PreparedPromptRows, processed: usize, limit: usize) ChunkLimit {
+        const rows = prepared orelse return .{ .rows = limit };
+        const spans = rows.visible_spans orelse return .{ .rows = limit };
         var cut = processed + limit;
         for (spans) |span| if (span[0] < cut and span[1] > cut) {
-            cut = @max(span[0], processed);
+            if (span[0] <= processed) return .{ .rows = limit, .widen = span[1] - processed };
+            cut = span[0];
         };
-        if (cut == processed) return error.UnsupportedPreparedRows;
-        return cut - processed;
+        return .{ .rows = cut - processed };
+    }
+
+    /// `prefillChunkLimit` applied to the cursor's next chunk.
+    fn nextChunkRows(cursor: *decoder_prefill.ChunkCursor, prepared: ?PreparedPromptRows, processed: usize, limit: usize) usize {
+        const chosen = prefillChunkLimit(prepared, processed, limit);
+        cursor.widen_rows = chosen.widen;
+        return chosen.rows;
     }
 
     /// Whether rows `[start, end)` cut through a visible span.
@@ -6911,14 +6920,23 @@ pub const NativeGenerationPipeline = struct {
         const spans = [_][2]u32{ .{ 4, 10 }, .{ 12, 20 } };
         const rows = PreparedPromptRows{ .embeddings = undefined, .ple_ids = &.{}, .visible_spans = &spans };
         // A chunk of 8 from 0 would cut [4, 10): it ends at 4.
-        try std.testing.expectEqual(@as(usize, 4), try prefillChunkLimit(rows, 0, 8));
-        try std.testing.expectEqual(@as(usize, 8), try prefillChunkLimit(rows, 4, 8));
+        try std.testing.expectEqual(ChunkLimit{ .rows = 4 }, prefillChunkLimit(rows, 0, 8));
+        try std.testing.expectEqual(ChunkLimit{ .rows = 8 }, prefillChunkLimit(rows, 4, 8));
         // From 10, 8 rows would cut [12, 20): it ends at 12.
-        try std.testing.expectEqual(@as(usize, 2), try prefillChunkLimit(rows, 10, 8));
-        try std.testing.expectEqual(@as(usize, 8), try prefillChunkLimit(rows, 12, 8));
-        // A span longer than the chunk cannot be prefilled at that size.
-        try std.testing.expectError(error.UnsupportedPreparedRows, prefillChunkLimit(rows, 4, 4));
-        try std.testing.expectEqual(@as(usize, 3), try prefillChunkLimit(null, 0, 3));
+        try std.testing.expectEqual(ChunkLimit{ .rows = 2 }, prefillChunkLimit(rows, 10, 8));
+        try std.testing.expectEqual(ChunkLimit{ .rows = 8 }, prefillChunkLimit(rows, 12, 8));
+        // A span longer than the chunk widens the chunk that starts it.
+        try std.testing.expectEqual(ChunkLimit{ .rows = 4, .widen = 6 }, prefillChunkLimit(rows, 4, 4));
+        try std.testing.expectEqual(ChunkLimit{ .rows = 3 }, prefillChunkLimit(null, 0, 3));
+        var cursor = try decoder_prefill.ChunkCursor.init(.{ .query_tokens = 24, .prefilled_tokens = 0, .prompt_tokens = 24, .initial_chunk_rows = 4 });
+        const first = (try cursor.next(nextChunkRows(&cursor, rows, 0, 4))).?;
+        try std.testing.expectEqual(@as(usize, 4), first.end);
+        try cursor.commit(first);
+        const widened = (try cursor.next(nextChunkRows(&cursor, rows, 4, 4))).?;
+        try std.testing.expectEqual(@as(usize, 10), widened.end);
+        try cursor.commit(widened);
+        const after = (try cursor.next(nextChunkRows(&cursor, rows, 10, 4))).?;
+        try std.testing.expectEqual(@as(usize, 12), after.end);
         try std.testing.expect(splitsVisibleSpan(rows, 0, 6));
         try std.testing.expect(!splitsVisibleSpan(rows, 0, 4));
         try std.testing.expect(!splitsVisibleSpan(rows, 10, 12));
