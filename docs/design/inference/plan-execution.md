@@ -1477,8 +1477,15 @@ names under `src/` and `lib/tile`:
 |---|---:|
 | plan-2106 2ad8251590 | 904 |
 | plan-2106-images-r2 6d97d72146 (kernel cleanup and image round: Q16 flash prefill, generated Q6_K argmax, Memorilla fast prefill, the LightOn prefill DSO, generated GQA decode and split-K online decode) | 875 |
-| Deleted in this sweep | 332 |
-| Left | 543 |
+| plan-2106 c40c11a9b0 (r3 and r4 image rounds, the Metal sweep, DiffusionGemma conditioning, planned prefill, non-plan removals; 11 more names gone, 2 of them also in this sweep) | 862 |
+| Deleted in this sweep | 330 (332 against r2) |
+| Left | 532 |
+
+The vision tower move deletes three more (`CUDA_HD72_GEMM_ATTENTION`,
+`CUDA_HD72_EXACT_VIDEO_TILES`, `CUDA_SPATIAL_RMS_ROPE_HD72`) when it merges.
+`ANTFLY_DIFFUSIONGEMMA_CUDA_DEVICE_SAMPLING`, outside the counted prefixes, is
+gone too: DiffusionGemma samples on the device whenever the categorical-entropy
+kernel loads.
 
 The 332 deleted names, by kind:
 
@@ -1501,13 +1508,13 @@ leaves, `antfly_gemma4_e4b_{head,pair,down}_prefetch_l2`,
 `antfly_rms_norm_add_weighted_embedding_i32_q6_k_f32`, the Q4_0 tile16 argmax
 heads) is for the image owner. No image changed.
 
-The 543 left:
+The 532 left:
 
 | Group | Names | Why it stays |
 |---|---:|---|
-| Metal | 141 | The Metal sweep |
-| LightOnOCR-3 | 92 | Its shared decode is being changed |
-| Speculative decoding and MTP | 53 | The speculative-round owner |
+| Metal | 139 | The Metal sweep |
+| LightOnOCR-3 | 87 | Its shared decode is being changed |
+| Speculative decoding and MTP | 50 | The speculative-round owner |
 | Vision encoder | 44 | The vision block owner |
 | Inkling 2 | 37 | Row-of-eight and planned-step relaunch work in flight |
 | Audio front end and encoders | 26 | The audio owner |
@@ -1519,7 +1526,7 @@ The 543 left:
 | Plan opt-ins whose default is still non-plan (`PLAN_ARCHITECTURES`, `PLAN_SAFE_ARCHITECTURES`, `PLANNED_BATCH_CUDA`) | 3 | The non-plan audit |
 | Attention-matching research probes (`ATTENTION_MATCH_*`) | 30 | Drive the native-checkpoint research probes that `scripts/gemma4/qualify_attention_match_queries.py` and the scripts importing it set; serving takes the native checkpoint request instead. A follow-up moves them to tool flags with those scripts |
 | Qwen 3.5 recurrent core, gated-delta tile, LightOn K2560 head | 3 | LightOnOCR-3's recurrent path |
-| Real configuration | 21 | Library paths, backends, worker and supervisor, server URL, memory budget, CPU threads, BLAS, JIT mode, read batching, PJRT/XLA plugins, the native INT8 prefill option from the guides, JSON token-id output |
+| Real configuration | 20 | Library paths, backends, worker and supervisor, server URL, memory budget, CPU threads, BLAS, JIT mode, read batching, PJRT/XLA plugins, the native INT8 prefill option from the guides, JSON token-id output |
 | Test and bench harness | 22 | Test filters, fixture paths, bench switches |
 | C macro names, not env reads | 7 | `ANTFLY_CUDA_RMS_NORM_*_PARAMS` and the Q4/Q8 schedule macro prefix |
 | Diagnostics kept | 18 | Below |
