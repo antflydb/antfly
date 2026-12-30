@@ -425,22 +425,29 @@ pub const WAL = struct {
         };
     }
 
+    // Memtable nodes, filters and run indexes survive many WAL operations.
+    // Use a process-lifetime allocator that packs small objects, including
+    // when the WAL is owned by a worker other than the opening thread.
+    fn storeAllocator() Allocator {
+        return platform.allocator.processAllocator(platform.allocator.concurrentFallback());
+    }
+
     /// Open or create a WAL at the given path.
     pub fn open(path: [*:0]const u8, opts: WalOptions) !WAL {
         var physical = opts;
         const mount = if (opts.directory_keyring) |keys| blk: {
             if (opts.resolvedBackend() != .lsm or opts.no_sync or opts.lsm_options.directory_key != null or
                 opts.lsm_options.wal_protection != null) return error.UnsupportedKernelWalOptions;
-            const owned = try directory_keys.Mount.initReplica(std.heap.page_allocator, keys);
+            const owned = try directory_keys.Mount.initReplica(storeAllocator(), keys);
             physical.lsm_options.backend.create_if_missing = physical.lsm_options.backend.create_if_missing and keys.create_if_missing;
             physical.lsm_options.directory_key = owned.root();
             break :blk owned;
         } else null;
         errdefer if (mount) |owned| owned.deinit();
-        var store_owner = try openStoreOwner(std.heap.page_allocator, path, physical);
-        errdefer store_owner.close(std.heap.page_allocator);
+        var store_owner = try openStoreOwner(storeAllocator(), path, physical);
+        errdefer store_owner.close(storeAllocator());
 
-        var store = try store_owner.runtimeNamespaceStore(std.heap.page_allocator);
+        var store = try store_owner.runtimeNamespaceStore(storeAllocator());
         errdefer store.deinit();
 
         // Scan for the highest existing LSN
@@ -457,6 +464,7 @@ pub const WAL = struct {
         }
         var cur = try read_txn.cursor();
         defer cur.close();
+        cur.setKeysOnly();
 
         cur.setKeysOnly();
         const last = try cur.last();
@@ -486,7 +494,7 @@ pub const WAL = struct {
 
     pub fn close(self: *WAL) void {
         self.store.deinit();
-        self.store_owner.close(std.heap.page_allocator);
+        self.store_owner.close(storeAllocator());
         if (self.directory_keys_mount) |mount| mount.deinit();
         self.* = undefined;
     }
@@ -497,7 +505,7 @@ pub const WAL = struct {
     /// into the recovered generation.
     pub fn abandonAfterCrash(self: *WAL) void {
         self.store.deinit();
-        self.store_owner.abandonAfterCrash(std.heap.page_allocator);
+        self.store_owner.abandonAfterCrash(storeAllocator());
         if (self.directory_keys_mount) |mount| mount.deinit();
         self.* = undefined;
     }
@@ -815,7 +823,8 @@ pub const WAL = struct {
         {
             var cur = try txn.cursor();
             defer cur.close();
-            // Never materialize checkpoint payloads just to collect LSNs.
+            // A superseded checkpoint can span many blocks. Tombstones
+            // require only LSN keys, never the payload or its backing pages.
             cur.setKeysOnly();
 
             var maybe_entry = try cur.first();
@@ -867,7 +876,8 @@ pub const WAL = struct {
         {
             var cur = try txn.cursor();
             defer cur.close();
-            // Never materialize checkpoint payloads just to collect LSNs.
+            // A superseded checkpoint can span many blocks. Tombstones
+            // require only LSN keys, never the payload or its backing pages.
             cur.setKeysOnly();
 
             const start_key = std.mem.toBytes(std.mem.nativeToBig(u64, next_lsn));
@@ -2537,6 +2547,15 @@ fn runWalSoak(allocator: Allocator) !void {
     }
 }
 
+test "wal retained LSM objects use a suballocating process allocator" {
+    if (comptime !builtin.link_libc and builtin.single_threaded) return error.SkipZigTest;
+    var wal = try WAL.open("/wal-allocator", .{ .backend = .lsm_memory });
+    defer wal.close();
+    // Check the actual owner, not a temporary allocation used to open it.
+    const backend = wal.store_owner.lsm.backend;
+    try std.testing.expect(backend.allocator.vtable != std.heap.page_allocator.vtable);
+}
+
 test "wal defaults to adaptive commit backend" {
     const opts = WalOptions{};
     try std.testing.expectEqual(CommitBackend.adaptive, opts.commit_backend);
@@ -3512,6 +3531,40 @@ test "wal truncate" {
 
     // After truncation, only LSN 3 should remain
     try std.testing.expectEqual(@as(u64, 3), wal.lastLsn());
+}
+
+test "wal key-only truncation preserves the retained checkpoint and rewind cursor" {
+    var buf: [256]u8 = undefined;
+    const path = walTmpPath(&buf);
+    defer cleanupWalDir(path);
+    const a = std.testing.allocator;
+    const payload = try a.alloc(u8, 2 * 1024 * 1024);
+    defer a.free(payload);
+    @memset(payload, 0xa5);
+    {
+        var wal = try WAL.open(path, .{ .backend = .lsm });
+        defer wal.close();
+        _ = try wal.appendBatch(&.{ payload, "old", payload, "new", payload });
+        try wal.sync(true);
+    }
+    {
+        var wal = try WAL.open(path, .{ .backend = .lsm });
+        defer wal.close();
+        try wal.truncate(2);
+        try wal.truncateAfter(3);
+    }
+    var wal = try WAL.open(path, .{ .backend = .lsm });
+    defer wal.close();
+    try std.testing.expectEqual(3, wal.lastLsn());
+    const entries = try wal.iterateFrom(a, 1);
+    defer {
+        for (entries) |entry| a.free(entry.data);
+        a.free(entries);
+    }
+    try std.testing.expectEqual(1, entries.len);
+    try std.testing.expectEqual(3, entries[0].lsn);
+    try std.testing.expectEqualSlices(u8, payload, entries[0].data);
+    try std.testing.expectEqual(4, try wal.append("replacement"));
 }
 
 test "wal reopen preserves state" {

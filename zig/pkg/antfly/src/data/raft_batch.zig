@@ -107,7 +107,7 @@ pub fn encodeProtocolBarrier(
     table_name: []const u8,
     version: u16,
 ) ![]u8 {
-    if (version == 0 or version > maximum_decodable_protocol_version) return error.UnsupportedRaftBatchProtocolVersion;
+    if (!@import("../common/data_raft_protocol.zig").validBatchBarrier(version)) return error.UnsupportedRaftBatchProtocolVersion;
     return try std.fmt.allocPrint(
         alloc,
         "{{\"table\":{f},\"protocol_barrier\":{d},\"batch\":null}}",
@@ -115,13 +115,7 @@ pub fn encodeProtocolBarrier(
     );
 }
 
-/// Canonical client payload used for stable identities across engines.
-pub fn encodeIdentifiedRows(alloc: std.mem.Allocator, table: []const u8, incoming: db_mod.types.BatchRequest) ![]u8 {
-    var request = incoming;
-    request.seed_report = null;
-    if (request.commit_requires == .direct_enrichments) request.prepared_enrichments_json = null;
-    return encodeEnvelope(alloc, table, request, null, .identity);
-}
+pub const encodeIdentifiedRows = batch_api.encodeIdentifiedRows;
 
 pub fn encode(alloc: std.mem.Allocator, table_name: []const u8, req: db_mod.types.BatchRequest) ![]u8 {
     return try encodeWithStorageOwnerDescriptor(alloc, table_name, req, null);
@@ -138,19 +132,7 @@ pub fn encodeWithStorageOwnerDescriptor(
     req: db_mod.types.BatchRequest,
     descriptor: ?descriptor_contract.Descriptor,
 ) ![]u8 {
-    return encodeEnvelope(alloc, table_name, req, descriptor, .proposal);
-}
-
-const EnvelopePurpose = enum { proposal, identity };
-
-fn encodeEnvelope(
-    alloc: std.mem.Allocator,
-    table_name: []const u8,
-    req: db_mod.types.BatchRequest,
-    descriptor: ?descriptor_contract.Descriptor,
-    purpose: EnvelopePurpose,
-) ![]u8 {
-    return encodeWithStorageOwnerDescriptorOwned(alloc, table_name, req, descriptor, purpose) catch |err| switch (err) {
+    return encodeWithStorageOwnerDescriptorOwned(alloc, table_name, req, descriptor) catch |err| switch (err) {
         // This writer has no external I/O: WriteFailed means its allocator
         // exhausted memory, not an ambiguous replicated mutation outcome.
         error.WriteFailed => error.OutOfMemory,
@@ -182,8 +164,10 @@ fn encodeWithStorageOwnerDescriptorOwned(
     table_name: []const u8,
     req: db_mod.types.BatchRequest,
     descriptor: ?descriptor_contract.Descriptor,
-    purpose: EnvelopePurpose,
 ) ![]u8 {
+    // Only statement_entry.MergeCopy can bind donor-local data to a
+    // receiver namespace and an authorized, ordered copy attempt.
+    if (req.timeline_merge_timestamps.len != 0 or req.timeline_merge_vectors.len != 0) return error.InvalidBatchRequest;
     if (descriptor) |owner| if (owner.table_storage) |settings| try settings.requireServerPrimaryAvailable();
     if (internal_batch_forwarding.graphTransactionProtocol(req)) |required| {
         if (protocol_version < required) return error.UnsupportedRaftBatchProtocolVersion;
@@ -197,7 +181,7 @@ fn encodeWithStorageOwnerDescriptorOwned(
     if (try @import("../common/data_raft_protocol.zig").completionProtocolVersion(alloc, req)) |required| {
         if (protocol_version < required) return error.UnsupportedRaftBatchProtocolVersion;
     }
-    if (purpose == .proposal and req.commit_requires == .direct_enrichments and req.prepared_enrichments_json == null)
+    if (req.commit_requires == .direct_enrichments and req.prepared_enrichments_json == null)
         return error.InvalidBatchRequest;
     const batch_json = try batch_api.encodeBatchRequest(alloc, req);
     defer alloc.free(batch_json);
@@ -285,6 +269,10 @@ pub fn decodeForApply(alloc: std.mem.Allocator, payload: []const u8) !OwnedApply
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, payload, options);
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidReplicatedBatch;
+    // A timeline entry requires authenticated range dispatch. It cannot
+    // be projected, replayed or downgraded as a legacy row or barrier.
+    if (parsed.value.object.contains("statement_v1") or parsed.value.object.contains("statement_rows"))
+        return error.UnsupportedRaftBatchProtocolVersion;
     if (parsed.value.object.contains("history_commit_time_ns") or parsed.value.object.contains("row_batch_json")) {
         const clock = @import("history_clock_entry.zig");
         if (payload.len > clock.max_bytes) return error.InvalidReplicatedBatch;
@@ -310,37 +298,76 @@ pub fn decodeForApply(alloc: std.mem.Allocator, payload: []const u8) !OwnedApply
         if (payload.len > legacy.max_bytes) return error.InvalidReplicatedBatch;
         return .{ .source_legacy_terminal = try legacy.decodeValue(alloc, parsed.value) };
     }
-    if (parsed.value.object.contains("source_producer_closure")) {
-        const closure = @import("source_producer_closure_entry.zig");
-        if (payload.len > closure.max_bytes) return error.InvalidReplicatedBatch;
-        return .{ .source_producer_closure = try closure.decodeValue(alloc, parsed.value) };
-    }
-    if (parsed.value.object.contains("source_retirement")) {
-        const retirement = @import("source_retirement_entry.zig");
-        if (payload.len > retirement.max_bytes) return error.InvalidReplicatedBatch;
-        return .{ .source_retirement = try retirement.decodeValue(alloc, parsed.value) };
-    }
-    if (parsed.value.object.contains("source_scope_control")) {
-        const scope = @import("source_scope_entry.zig");
-        if (payload.len > scope.max_bytes) return error.InvalidReplicatedBatch;
-        return .{ .source_scope_control = try scope.decodeValue(alloc, parsed.value) };
-    }
-    if (parsed.value.object.contains("source_plan")) {
-        const plan = @import("source_plan_entry.zig");
-        if (payload.len > plan.max_bytes) return error.InvalidReplicatedBatch;
-        return .{ .source_plan = try plan.decodeValue(alloc, parsed.value) };
-    }
-    if (parsed.value.object.contains("history_control")) {
-        const history = @import("history_control_entry.zig");
-        if (payload.len > history.max_bytes) return error.InvalidReplicatedBatch;
-        return .{ .history_control = try history.decodeValue(alloc, parsed.value) };
+    if (try decodeOwnerControlValue(alloc, payload.len, parsed.value)) |control| {
+        return switch (control) {
+            inline else => |owned, tag| @unionInit(OwnedApplyEntry, @tagName(tag), owned),
+        };
     }
     return .{ .batch = try decodeBatchValue(alloc, parsed.value) };
+}
+
+/// A control decoder never needs the inline storage for every prepared
+/// row handoff in OwnedBatchRequest. Keep its stack footprint independent
+/// of that much larger type through validation, stamping and replay.
+pub const OwnedControl = union(enum) {
+    history_control: @FieldType(OwnedApplyEntry, "history_control"),
+    source_plan: @FieldType(OwnedApplyEntry, "source_plan"),
+    source_scope_control: @FieldType(OwnedApplyEntry, "source_scope_control"),
+    source_retirement: @FieldType(OwnedApplyEntry, "source_retirement"),
+    source_producer_closure: @FieldType(OwnedApplyEntry, "source_producer_closure"),
+
+    pub fn deinit(self: *OwnedControl) void {
+        switch (self.*) {
+            inline else => |*value| value.deinit(),
+        }
+        self.* = undefined;
+    }
+};
+
+/// A stamped control is a closed subset of the replication protocol. A
+/// legacy terminal can resolve rows and must not pass as metadata.
+pub fn decodeOwnerControl(alloc: std.mem.Allocator, payload: []const u8) !OwnedControl {
+    var options = batch_api.internal_json_options;
+    options.duplicate_field_behavior = .@"error";
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, payload, options);
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidReplicatedBatch;
+    return try decodeOwnerControlValue(alloc, payload.len, parsed.value) orelse error.UnsupportedTimelineEffect;
+}
+
+fn decodeOwnerControlValue(alloc: std.mem.Allocator, length: usize, value: std.json.Value) !?OwnedControl {
+    if (value.object.contains("source_producer_closure")) {
+        const closure = @import("source_producer_closure_entry.zig");
+        if (length > closure.max_bytes) return error.InvalidReplicatedBatch;
+        return .{ .source_producer_closure = try closure.decodeValue(alloc, value) };
+    }
+    if (value.object.contains("source_retirement")) {
+        const retirement = @import("source_retirement_entry.zig");
+        if (length > retirement.max_bytes) return error.InvalidReplicatedBatch;
+        return .{ .source_retirement = try retirement.decodeValue(alloc, value) };
+    }
+    if (value.object.contains("source_scope_control")) {
+        const scope = @import("source_scope_entry.zig");
+        if (length > scope.max_bytes) return error.InvalidReplicatedBatch;
+        return .{ .source_scope_control = try scope.decodeValue(alloc, value) };
+    }
+    if (value.object.contains("source_plan")) {
+        const plan = @import("source_plan_entry.zig");
+        if (length > plan.max_bytes) return error.InvalidReplicatedBatch;
+        return .{ .source_plan = try plan.decodeValue(alloc, value) };
+    }
+    if (value.object.contains("history_control")) {
+        const history = @import("history_control_entry.zig");
+        if (length > history.max_bytes) return error.InvalidReplicatedBatch;
+        return .{ .history_control = try history.decodeValue(alloc, value) };
+    }
+    return null;
 }
 
 fn decodeBatchValue(alloc: std.mem.Allocator, value: std.json.Value) !OwnedReplicatedBatch {
     if (value != .object) return error.InvalidReplicatedBatch;
     const root = value.object;
+    if (root.contains("statement_v1") or root.contains("statement_rows")) return error.UnsupportedRaftBatchProtocolVersion;
     if (root.contains("source_owner")) return error.UnsupportedRaftBatchProtocolVersion;
     if (root.contains("history_commit_time_ns") or root.contains("row_batch_json") or root.contains("source_legacy_terminal") or root.contains("history_control") or root.contains("source_plan") or root.contains("source_scope_control") or root.contains("source_retirement") or root.contains("source_producer_closure")) return error.UnsupportedRaftBatchProtocolVersion;
     const table_value = root.get("table") orelse return error.InvalidReplicatedBatch;
@@ -353,7 +380,7 @@ fn decodeBatchValue(alloc: std.mem.Allocator, value: std.json.Value) !OwnedRepli
         if (barrier_value != .number_string) return error.InvalidReplicatedBatch;
         const version = std.fmt.parseUnsigned(u16, barrier_value.number_string, 10) catch return error.InvalidReplicatedBatch;
         if (version == 0) return error.InvalidReplicatedBatch;
-        if (version > maximum_decodable_protocol_version) return error.UnsupportedRaftBatchProtocolVersion;
+        if (!@import("../common/data_raft_protocol.zig").validBatchBarrier(version)) return error.UnsupportedRaftBatchProtocolVersion;
         if (batch_value != .null) return error.InvalidReplicatedBatch;
         return .{
             .table_name = table_name,
@@ -840,6 +867,14 @@ fn consumerTests() type {
             var metadata = req;
             metadata.merge_artifacts = &.{.{ .key = "\x00\x00__metadata__:unsafe", .value = "{}" }};
             try std.testing.expectError(error.InvalidBatchRequest, encode(alloc, "docs", metadata));
+        }
+
+        test "raft batch never forwards private statement merge inputs" {
+            const a = std.testing.allocator;
+            const rows = db_mod.types.BatchRequest{ .timeline_merge_vectors = &.{&.{}} };
+            try std.testing.expectError(error.InvalidBatchRequest, encode(a, "docs", rows));
+            try std.testing.expectError(error.InvalidBatchRequest, encodeIdentifiedRows(a, "docs", rows));
+            try std.testing.expectError(error.InvalidBatchRequest, encode(a, "docs", .{ .timeline_merge_timestamps = &.{null} }));
         }
 
         test "raft batch round trips merge source transition" {

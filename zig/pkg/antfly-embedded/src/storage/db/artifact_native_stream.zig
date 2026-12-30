@@ -116,6 +116,27 @@ pub const Prepared = struct {
 };
 pub const Step = union(enum) { closed, pending, page: Prepared };
 
+const authored_receipt = @import("artifact_authored_acceptance.zig");
+const MissingEvidence = enum { budget, tombstone, no_receipt, stale_proof, absent_effect };
+
+/// Classify census stalls without disclosing rows, user-chosen index names
+/// or vector bytes. The physical cursor already owns this key.
+fn tracePending(a: std.mem.Allocator, authority: publication.Authority, plan: *const Plan, artifact: []const u8, reason: MissingEvidence, acceptance: authored_receipt.Lookup.Status) void {
+    if (comptime @import("builtin").mode != .debug) return;
+    const generated = detect: {
+        const parsed = (keys.parseEmbeddingArtifactKeyAlloc(a, artifact) catch null) orelse break :detect false;
+        defer a.free(parsed.doc_key);
+        defer a.free(parsed.artifact_name);
+        for (plan.generated_templates) |request| {
+            if (request.kind != .dense_embedding) continue;
+            const name = @import("enrichment/enrichment_types.zig").requestEmbeddingName(request);
+            if (std.mem.eql(u8, name, parsed.artifact_name)) break :detect true;
+        }
+        break :detect false;
+    };
+    std.log.debug("native producer census stalled shard={d} epoch={d} generated_dense={} reason={s} authored={s}", .{ publication.namespaceFromBytes(authority.namespace).shard_id, authority.epoch, generated, @tagName(reason), @tagName(acceptance) });
+}
+
 /// One immutable transient snapshot, one physical prefix cursor, at most one
 /// primary-row hash and bounded metadata witnesses. Physical cursor values
 /// stay unmaterialized: neither vector bodies nor external blob payloads are
@@ -167,6 +188,8 @@ pub fn prepare(alloc: std.mem.Allocator, txn: anytype, root: u128, document: []c
     var budget: @import("artifact_scan_budget.zig").Budget = .{ .max_visits = limits.visits, .max_bytes = limits.bytes, .deadline_ns = @import("antfly_platform").time.monotonicNs() +| 2 * std.time.ns_per_ms };
     var source: ?publication.Source = null;
     var advanced = false;
+    var missing: MissingEvidence = .budget;
+    var local_status: authored_receipt.Lookup.Status = .unbound;
     while (entry) |item| {
         if (!std.mem.startsWith(u8, item.key, range)) {
             entry = null;
@@ -181,16 +204,25 @@ pub fn prepare(alloc: std.mem.Allocator, txn: anytype, root: u128, document: []c
                 else => return err,
             };
             // A surviving vector under a tombstone still needs retirement.
-            if (!source.?.exists) break;
+            if (!source.?.exists) {
+                missing = .tombstone;
+                break;
+            }
             var accepted_digest: ?publication.Digest = null;
-            if (try @import("artifact_authored_acceptance.zig").readCurrent(txn, root, document, item.key)) |accepted| {
+            const local = try authored_receipt.lookup(txn, root, document, item.key);
+            local_status = local.status;
+            if (local.accepted) |accepted| {
                 if (!std.meta.eql(accepted.source.input_position, source.?.input_position) or accepted.source.timestamp != source.?.timestamp or
                     !std.mem.eql(u8, &accepted.source.content_digest, &source.?.content_digest)) return error.EnrichmentSourceChanged;
                 accepted_digest = accepted.output_digest;
             } else {
                 const provenance = @import("artifact_producer_provenance.zig");
+                missing = .no_receipt;
                 var proof = provenance.readCurrentArtifactMetadata(alloc, txn, item.key) catch |err| switch (err) {
-                    error.EnrichmentSourceChanged => null,
+                    error.EnrichmentSourceChanged => blk: {
+                        missing = .stale_proof;
+                        break :blk null;
+                    },
                     else => return err,
                 };
                 defer if (proof) |*value| value.deinit();
@@ -204,7 +236,7 @@ pub fn prepare(alloc: std.mem.Allocator, txn: anytype, root: u128, document: []c
                         try proof_observation.observeProof(document, value.proof);
                         try state.observation.merge(proof_observation);
                         accepted_digest = value.proof.publication_digest;
-                    }
+                    } else missing = .absent_effect;
                 }
             }
             const receipt = accepted_digest orelse break;
@@ -215,6 +247,7 @@ pub fn prepare(alloc: std.mem.Allocator, txn: anytype, root: u128, document: []c
     }
     if (entry) |item| {
         if (!advanced) {
+            tracePending(alloc, observation.authority, plan, item.key, missing, local_status);
             return .pending;
         }
         state.scan_cursor = try owned.dupe(u8, item.key);

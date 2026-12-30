@@ -111,6 +111,42 @@ pub const PlacementClass = enum {
 
 pub const TableRecord = @import("antfly_local_sources").metadata_local_catalog.TableRecord;
 
+/// Physical eligibility (no migration in progress) is distinct from the
+/// visibility protocol. Classify before checking eligibility so an invalid
+/// document destination cannot silently opt out of the distributed fence.
+const TimelineSchema = @import("antfly_local_sources").schema_mod.ParsedTableSchema;
+
+pub fn usesDocumentTimeline(table: TableRecord, schema: ?*const TimelineSchema) bool {
+    if (table.storage.engine != .local or table.sql_persistence != null or table.sql_materialized_view_id != null) return false;
+    const parsed = schema orelse return true; // implicit document schema
+    return isDocumentSchema(parsed);
+}
+
+// Classify the full authored definition before compact routing discards
+// its schema. A replacement may carry an old read schema during a rewrite.
+pub fn documentTimelineRequired(alloc: std.mem.Allocator, table: TableRecord) !bool {
+    return usesDocumentTimeline(table, null) and try documentSchemaRequiresTimeline(alloc, table.schema_json);
+}
+
+pub fn documentSchemaRequiresTimeline(alloc: std.mem.Allocator, authored: []const u8) !bool {
+    if (authored.len == 0) return true;
+    var schema = try @import("antfly_local_sources").schema_mod.parseValidatedTableSchema(alloc, authored);
+    defer schema.deinit(alloc);
+    return isDocumentSchema(&schema);
+}
+
+fn isDocumentSchema(schema: *const TimelineSchema) bool {
+    // Trigger attachments preserve SQL identity across a generation handoff.
+    // They do not change the visibility of the physical document rows.
+    return schema.storage_mode == .document;
+}
+
+pub fn freshDocumentTimeline(alloc: std.mem.Allocator, table: TableRecord) !bool {
+    if (!try documentTimelineRequired(alloc, table)) return false;
+    if (!table.eligibleForFreshTimeline()) return error.InvalidTableTopologyMutation;
+    return true;
+}
+
 /// Process-local authority captured before selecting a scan. Standalone HA
 /// fences the deployment epoch, while replicated catalogs fence the group.
 pub const PrivacyAuthority = union(enum) {
@@ -154,7 +190,9 @@ pub fn privacyPolicyInstallationMatches(a: std.mem.Allocator, before: TableRecor
 }
 
 pub fn tableDefinitionsEqual(lhs: TableDefinition, rhs: TableDefinition) bool {
-    return std.meta.eql(lhs.sql_persistence, rhs.sql_persistence) and std.mem.eql(u8, lhs.sql_native_indexes_json, rhs.sql_native_indexes_json) and lhs.sql_materialized_view_id == rhs.sql_materialized_view_id and std.meta.eql(lhs.schema_reader_requirements, rhs.schema_reader_requirements) and
+    return lhs.requires_statement_timeline == rhs.requires_statement_timeline and
+        std.meta.eql(lhs.statement_timeline, rhs.statement_timeline) and
+        std.meta.eql(lhs.sql_persistence, rhs.sql_persistence) and std.mem.eql(u8, lhs.sql_native_indexes_json, rhs.sql_native_indexes_json) and lhs.sql_materialized_view_id == rhs.sql_materialized_view_id and std.meta.eql(lhs.schema_reader_requirements, rhs.schema_reader_requirements) and
         (if (lhs.full_text_read_index) |name| if (rhs.full_text_read_index) |other| std.mem.eql(u8, name, other) else false else rhs.full_text_read_index == null) and
         @import("antfly_local_sources").common_vector_migration.admissionsEqual(lhs.storage_migration, rhs.storage_migration) and
         std.meta.eql(lhs.storage, rhs.storage) and
@@ -213,7 +251,15 @@ fn hashTableDefinitionPart(hasher: *std.crypto.hash.sha2.Sha256, value: []const 
 
 pub fn tableDefinitionFingerprint(table: TableDefinition) TableDefinitionFingerprint {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update("antfly-table-definition-v1");
+    // Preserve every existing definition digest, including previously activated tables.
+    if (table.requires_statement_timeline) hasher.update("antfly-table-requires-statement-v1");
+    if (table.statement_timeline) |timeline| {
+        hasher.update("antfly-table-definition-statement-v1");
+        hasher.update(&timeline.lineage);
+        var epoch: [8]u8 = undefined;
+        std.mem.writeInt(u64, &epoch, timeline.activation_epoch, .little);
+        hasher.update(&epoch);
+    } else hasher.update("antfly-table-definition-v1");
     if (table.sql_persistence) |descriptor| {
         hashTableDefinitionPart(&hasher, "sql-relation-persistence-v1");
         hasher.update(&descriptor.fingerprintUnchecked());
@@ -1887,6 +1933,9 @@ pub const TableManager = struct {
     }
 
     pub fn upsertTable(self: *TableManager, record: TableRecord) !void {
+        // A fresh manager can hydrate an activated record. Changing the
+        // timeline of a live table requires the fenced migration protocol.
+        if (record.statement_timeline) |timeline| try timeline.validate();
         if (try @import("antfly_local_sources").api_index_metadata.aliases.uses(self.alloc, record.indexes_json)) {
             var parsed = try std.json.parseFromSlice(std.json.Value, self.alloc, record.indexes_json, .{});
             defer parsed.deinit();
@@ -1900,6 +1949,9 @@ pub const TableManager = struct {
             }
         }
         if (self.tables.get(record.table_id)) |existing| {
+            if (existing.requires_statement_timeline != record.requires_statement_timeline or
+                !std.meta.eql(existing.statement_timeline, record.statement_timeline))
+                return error.StatementTimelineChanged;
             try validateObjectTableMutation(self.alloc, existing, record);
             try @import("antfly_local_sources").api_index_metadata.aliases.validateDependencyMutation(self.alloc, existing.indexes_json, record.indexes_json);
             if (existing.storage_migration != null and !tableDefinitionsEqual(existing, record))
@@ -2281,38 +2333,70 @@ pub const TableManager = struct {
         hydrated.items.len = 0;
     }
 
-    /// Reconstruct topology changes whose terminal transition marker committed
-    /// before all range records. The marker is a write-ahead intent: replay is
-    /// idempotent across authority handoff and every partially published prefix.
+    /// Ordinary terminal markers can precede range writes. A signed
+    /// successor instead publishes the full routing partition in one entry.
+    /// Its terminal row is only awaiting cleanup. A later schema edit,
+    /// split, merge or DROP can already have superseded both endpoints.
     pub fn applyProjectedTerminalTransitions(
         self: *TableManager,
         split_records: []const transition_state.SplitTransitionRecord,
         merge_records: []const transition_state.MergeTransitionRecord,
     ) !void {
-        for (split_records) |record| switch (record.phase) {
-            .finalized => {
+        var checked: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer checked.deinit(self.alloc);
+        for (split_records) |record| {
+            if (!transitionTerminal(record.phase)) continue;
+            if (record.phase == .finalized and !try self.publishedTerminal(&checked, record.table_contract.table_id, record.source_group_id, record.destination_group_id, .split)) {
                 try self.materializeFinalizedSplit(record);
-                _ = self.removeSplitIntent(record.transition_id);
-            },
-            .rolled_back => {
+            } else {
                 try record.table_contract.validateForSplit();
-                _ = self.removeSplitIntent(record.transition_id);
-            },
-            else => {},
-        };
-        for (merge_records) |record| switch (record.phase) {
-            .finalized => {
+                if (record.phase == .finalized and (record.split_key orelse return error.MissingSplitKey).len == 0) return error.InvalidSplitKey;
+            }
+            _ = self.removeSplitIntent(record.transition_id);
+        }
+        for (merge_records) |record| {
+            if (!transitionTerminal(record.phase)) continue;
+            if (record.phase == .finalized and !try self.publishedTerminal(&checked, record.table_contract.table_id, record.donor_group_id, record.receiver_group_id, .merge)) {
                 try self.materializeFinalizedMerge(record);
-                _ = self.removeMergeIntent(record.transition_id);
-            },
-            .rolled_back => {
-                try record.table_contract.validateForMerge(
-                    record.allow_doc_identity_reassignment,
-                );
-                _ = self.removeMergeIntent(record.transition_id);
-            },
-            else => {},
+            } else {
+                try record.table_contract.validateForMerge(record.allow_doc_identity_reassignment);
+            }
+            _ = self.removeMergeIntent(record.transition_id);
+        }
+    }
+
+    fn publishedTerminal(
+        self: *const TableManager,
+        checked: *std.AutoHashMapUnmanaged(u64, void),
+        table_id: u64,
+        source: u64,
+        destination: u64,
+        kind: enum { split, merge },
+    ) !bool {
+        const table = self.tables.getPtr(table_id) orelse {
+            if (self.ranges.contains(source) or self.ranges.contains(destination))
+                return error.TransitionTableContractViolated;
+            return true;
         };
+        if (table.statement_timeline == null) return false;
+        if (kind == .merge and self.ranges.contains(source)) return error.TransitionTopologyConflict;
+        for ([_]u64{ source, destination }) |endpoint| {
+            if (self.ranges.getPtr(endpoint)) |live| if (live.table_id != table_id) return error.TransitionTopologyConflict;
+        }
+        if ((try checked.getOrPut(self.alloc, table_id)).found_existing) return true;
+
+        // Validate today's partition once per affected table. Never
+        // reconstruct yesterday's ranges from a partial history of markers.
+        const Ref = *const RangeRecord;
+        var cover: std.ArrayList(Ref) = .empty;
+        defer cover.deinit(self.alloc);
+        var it = self.ranges.valueIterator();
+        while (it.next()) |range| {
+            if (range.table_id == table_id) try cover.append(self.alloc, range);
+        }
+        sortKeyspaceRanges(Ref, cover.items);
+        validateCompleteKeyspaceRanges(cover.items) catch return error.TransitionTopologyConflict;
+        return true;
     }
 
     pub fn removeSplitIntent(self: *TableManager, transition_id: u64) bool {
@@ -2354,6 +2438,11 @@ pub const TableManager = struct {
             if (std.mem.order(u8, split_key, source_range_end) != .lt)
                 return error.InvalidSplitKey;
         }
+        // Terminal records can outlive activation. Revalidate an applied
+        // split below, but never reconstruct either side on an active cut.
+        if (self.tables.get(source.table_id).?.statement_timeline != null and
+            (!optionalBytesEqual(source.end_key, split_key) or !self.ranges.contains(record.destination_group_id)))
+            return error.TransitionTopologyConflict;
         const source_already_narrowed = source.end_key != null and
             std.mem.eql(u8, source.end_key.?, split_key);
         if (!source_already_narrowed and
@@ -2431,6 +2520,14 @@ pub const TableManager = struct {
         try record.table_contract.validateForMerge(
             record.allow_doc_identity_reassignment,
         );
+        // A timeline decision has already installed the full successor.
+        // A later schema change or another merge can precede row cleanup.
+        if (self.tables.get(record.table_contract.table_id)) |table| {
+            if (table.statement_timeline != null) {
+                if (self.ranges.contains(record.donor_group_id)) return error.TransitionTopologyConflict;
+                return;
+            }
+        }
         try self.validateTransitionTable(record.table_contract);
         const receiver = self.ranges.get(record.receiver_group_id) orelse return error.UnknownReceiverRange;
         if (receiver.table_id != record.table_contract.table_id)
@@ -2739,6 +2836,8 @@ pub fn cloneRoutingTable(alloc: std.mem.Allocator, record: TableRecord) !TableRe
     const restore_location = try alloc.dupe(u8, "");
     errdefer alloc.free(restore_location);
     return .{
+        .requires_statement_timeline = record.requires_statement_timeline,
+        .statement_timeline = record.statement_timeline,
         .sql_persistence = record.sql_persistence,
         .storage = record.storage,
         .object_storage_generation = record.object_storage_generation,
@@ -2849,6 +2948,50 @@ pub fn cloneRoutingRange(alloc: std.mem.Allocator, record: RangeRecord) !RangeRe
     };
 }
 
+/// Routing and Raft cutover must hash exactly the same ordered physical
+/// ranges, including document namespaces retained through a split.
+pub const TopologyEpoch = struct {
+    hasher: std.hash.Wyhash,
+    pub fn init(table: TableRecord, count: usize) !@This() {
+        var hasher = std.hash.Wyhash.init(0);
+        if (table.requires_statement_timeline) hasher.update("antfly/requires-statement/v1");
+        if (table.statement_timeline) |timeline| {
+            try timeline.validate();
+            hasher.update("antfly/statement-timeline/v1");
+            var epoch: [8]u8 = undefined;
+            std.mem.writeInt(u64, &epoch, timeline.activation_epoch, .big);
+            hasher.update(&epoch);
+            hasher.update(&timeline.lineage);
+        }
+        hasher.update(table.name);
+        hasher.update(std.mem.asBytes(&table.table_id));
+        hasher.update(std.mem.asBytes(&@as(u64, @intCast(count))));
+        return .{ .hasher = hasher };
+    }
+
+    pub fn add(self: *@This(), range: *const RangeRecord) void {
+        self.addParts(range.group_id, range.range_id, rangeDocIdentityShardId(range.*), rangeDocIdentityRangeId(range.*), range.start_key, range.end_key);
+    }
+
+    pub fn addParts(self: *@This(), group_id: u64, range_id: u64, identity_shard_id: u64, identity_range_id: u64, start_key: []const u8, end_key: ?[]const u8) void {
+        self.hasher.update(std.mem.asBytes(&group_id));
+        self.hasher.update(std.mem.asBytes(&range_id));
+        self.hasher.update(std.mem.asBytes(&identity_shard_id));
+        self.hasher.update(std.mem.asBytes(&identity_range_id));
+        self.hasher.update(start_key);
+        if (end_key) |upper| {
+            self.hasher.update(&[_]u8{1});
+            self.hasher.update(upper);
+        } else {
+            self.hasher.update(&[_]u8{0});
+        }
+    }
+
+    pub fn finish(self: *@This()) u64 {
+        return self.hasher.final();
+    }
+};
+
 pub fn rangeDocIdentityShardId(record: RangeRecord) u64 {
     return if (record.doc_identity_shard_id == 0) record.group_id else record.doc_identity_shard_id;
 }
@@ -2885,6 +3028,53 @@ test "compact routing retains only the DAG declaration hint" {
     try std.testing.expect(compact.routing_has_dag);
 
     try std.testing.expect(!try indexSetDeclaresDag(a, "{\"g\":{\"type\":\"graph\",\"edge_types\":[{\"name\":\"dag\",\"topology\":\"tree\"}]}}"));
+}
+
+test "table manager preserves the statement timeline through projection and schema edits" {
+    const a = std.testing.allocator;
+    const legacy = TableRecord{ .table_id = 7, .name = "docs" };
+    const original = TableDefinitionFingerprint{ 0x91, 0x28, 0x37, 0xff, 0x84, 0x83, 0x2b, 0x0c, 0xe6, 0x0f, 0x9a, 0x26, 0x49, 0x91, 0xcd, 0xd9, 0xc3, 0xa0, 0x31, 0xb6, 0x1e, 0x31, 0x3d, 0x9e, 0x1c, 0x45, 0xc4, 0xee, 0xd0, 0x4a, 0x61, 0x37 };
+    try std.testing.expectEqual(original, tableDefinitionFingerprint(legacy));
+    var active = legacy;
+    active.requires_statement_timeline = true;
+    try std.testing.expect(!std.meta.eql(original, tableDefinitionFingerprint(active)));
+    try std.testing.expect(!tableDefinitionsEqual(active, legacy));
+    active.statement_timeline = .{ .lineage = @splat(0x17), .activation_epoch = 5 };
+    var manager = TableManager.init(a);
+    defer manager.deinit();
+    try manager.upsertTable(active);
+    var edit = (manager.findTableByName("docs") orelse return error.UnknownTable).*;
+    try std.testing.expectEqual(active.statement_timeline, edit.statement_timeline);
+    edit.schema_json = "{}";
+    try manager.upsertTable(edit);
+    const stored = manager.findTableByName("docs") orelse return error.UnknownTable;
+    const copy = try cloneTable(a, stored.*);
+    defer freeTable(a, copy);
+    const route = try cloneRoutingTable(a, copy);
+    defer freeTable(a, route);
+    try std.testing.expectEqual(active.statement_timeline, route.statement_timeline);
+    try std.testing.expect(route.requires_statement_timeline);
+    var downgrade = copy;
+    downgrade.requires_statement_timeline = false;
+    try std.testing.expectError(error.StatementTimelineChanged, manager.upsertTable(downgrade));
+    const compact = try cloneCompactRoutingTable(a, route);
+    defer freeTable(a, compact);
+    try std.testing.expectEqual(active.statement_timeline, compact.statement_timeline);
+
+    var next = active;
+    next.statement_timeline.?.activation_epoch += 1;
+    var wrong = active;
+    wrong.statement_timeline.?.lineage[0] ^= 1;
+    for ([_]TableRecord{ legacy, next, wrong }) |changed| {
+        try std.testing.expect(!tableDefinitionsEqual(active, changed));
+        try std.testing.expect(!std.meta.eql(tableDefinitionFingerprint(active), tableDefinitionFingerprint(changed)));
+        try std.testing.expectError(error.StatementTimelineChanged, manager.upsertTable(changed));
+    }
+    try std.testing.expectEqual(active.statement_timeline, manager.findTableByName("docs").?.statement_timeline);
+    var old = TableManager.init(a);
+    defer old.deinit();
+    try old.upsertTable(legacy);
+    try std.testing.expectError(error.StatementTimelineChanged, old.upsertTable(active));
 }
 
 test "routing clones exclude operational and schema payloads" {
@@ -3999,6 +4189,23 @@ test "table manager replays terminal split and merge topology idempotently" {
             .target_identity = .{ .shard_id = 201, .range_id = 201 },
         },
     };
+    var published = TableManager.init(std.testing.allocator);
+    defer published.deinit();
+    try published.upsertTable(.{
+        .table_id = 20,
+        .name = "events",
+        .requires_statement_timeline = true,
+        .statement_timeline = .{ .activation_epoch = 3, .lineage = @splat(4) },
+    });
+    try published.upsertRange(.{ .group_id = 202, .table_id = 20, .start_key = "" });
+    try std.testing.expectError(error.TransitionTopologyConflict, published.applyProjectedTerminalTransitions(&.{}, &.{terminal_merge}));
+    try std.testing.expect(published.removeRange(202));
+    // Even the old receiver can be retired by a later decision.
+    try published.upsertRange(.{ .group_id = 203, .table_id = 20, .start_key = "" });
+    try published.applyProjectedTerminalTransitions(&.{}, &.{terminal_merge});
+    try std.testing.expectEqual(1, published.ranges.count());
+    try std.testing.expect(published.ranges.contains(203));
+
     try merge_manager.applyProjectedTerminalTransitions(&.{}, &.{terminal_merge});
     try merge_manager.applyProjectedTerminalTransitions(&.{}, &.{terminal_merge});
     const merge_ranges = try merge_manager.listRanges(std.testing.allocator);

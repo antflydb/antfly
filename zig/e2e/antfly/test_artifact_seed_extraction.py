@@ -429,13 +429,6 @@ def test_page_repair_republishes_only_selected_ocr(
                 assert after[2]["provenance"]["reader_revision"] == "revision-b"
                 assert pdf_ocr_e2e_server.stats()["requests"] == reads
 
-            # Lite serves live reads. The cross-request snapshot used by the
-            # grep CLI is available on the native engine used by Grepstein.
-            if storage_engine == "lite":
-                repair_second_page()
-                failed = False
-                return
-
             config = tmp_path / "grep.json"
             config.write_text(
                 json.dumps(

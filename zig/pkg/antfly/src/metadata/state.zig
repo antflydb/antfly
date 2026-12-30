@@ -178,10 +178,12 @@ pub const MetadataState = struct {
             .pointer => |ptr| ptr.child,
             else => @TypeOf(service),
         };
-        // Hidden restore generations participate in placement, never public
-        // routing. Both namespaces come from one authoritative read revision.
-        var provisioning: ?@import("restore_staging.zig").ProvisioningProjection = if (comptime @hasDecl(Service, "captureProvisioningCatalog")) try service.captureProvisioningCatalog(self.alloc) else null;
-        defer if (provisioning) |*projection| projection.deinit(self.alloc);
+        // Hidden restore owners remain placement-only. Capture the ranges
+        // and their transition markers together, bypassing component caches
+        // that can refresh on opposite sides of an atomic cutover.
+        var catalog: ?@import("storage/raft_apply_contract.zig").ReconciliationCatalog = if (comptime @hasDecl(Service, "captureReconciliationCatalog")) try service.captureReconciliationCatalog(self.alloc) else null;
+        defer if (catalog) |*projection| projection.deinit(self.alloc);
+        const provisioning = if (catalog) |projection| projection.provisioning else null;
         const projected_tables = if (provisioning) |projection| projection.tables else try service.listProjectedTables(self.alloc);
         defer if (provisioning == null) service.freeProjectedTables(self.alloc, projected_tables);
         const projected_ranges = if (provisioning) |projection| projection.ranges else try service.listProjectedRanges(self.alloc);
@@ -201,10 +203,10 @@ pub const MetadataState = struct {
         defer freeProjectedNodes(self, service, projected_nodes);
         const projected_stores = try listProjectedStores(self, service);
         defer freeProjectedStores(self, service, projected_stores);
-        const split_records = try service.listProjectedSplitTransitions(self.alloc);
-        defer service.freeProjectedSplitTransitions(self.alloc, split_records);
-        const merge_records = try service.listProjectedMergeTransitions(self.alloc);
-        defer service.freeProjectedMergeTransitions(self.alloc, merge_records);
+        const split_records = if (catalog) |projection| projection.splits else try service.listProjectedSplitTransitions(self.alloc);
+        defer if (catalog == null) service.freeProjectedSplitTransitions(self.alloc, split_records);
+        const merge_records = if (catalog) |projection| projection.merges else try service.listProjectedMergeTransitions(self.alloc);
+        defer if (catalog == null) service.freeProjectedMergeTransitions(self.alloc, merge_records);
 
         // Reserve before taking ownership of cloned records. No append can
         // fail between cloning and handing the record to the state.
@@ -306,13 +308,17 @@ pub const MetadataState = struct {
             };
         }
         for (self.committed_merges.items, 0..) |record, i| {
+            const statement = if (self.projected.tables.get(record.table_contract.table_id)) |table|
+                metadata_reconciler.usesStatementMerge(table)
+            else
+                false;
             merge_observations[i] = .{
                 .transition_id = record.transition_id,
                 // Online merges have their own replicated receipts. Their
                 // driver holds the transition lock across bounded I/O; asking
                 // the ordinary observer here can recursively acquire it while
                 // building an admin/planning snapshot for route discovery.
-                .observation = if (record.online != null) defaultMergeObservation(record) else (service.observeMergeTransition(record.transition_id) catch |err| blk: {
+                .observation = if (statement or record.online != null) defaultMergeObservation(record) else (service.observeMergeTransition(record.transition_id) catch |err| blk: {
                     std.log.warn("merge transition observation failed transition_id={d} err={s}", .{ record.transition_id, @errorName(err) });
                     break :blk null;
                 }) orelse defaultMergeObservation(record),
@@ -1282,6 +1288,91 @@ test "metadata state folds finalized split before projected topology catches up"
     const splits = try state.desired.listDesiredSplitTransitions(std.testing.allocator);
     defer state.desired.freeSplitTransitions(std.testing.allocator, splits);
     try std.testing.expectEqual(@as(usize, 0), splits.len);
+}
+
+test "metadata state leaves terminal rows for cleanup after DROP on authority handoff" {
+    const alloc = std.testing.allocator;
+    var state = MetadataState.init(alloc);
+    defer state.deinit();
+    const contract: transition_state.TransitionTableContract = .{
+        .table_id = 7,
+        .table_name = "docs",
+        .indexes_json = "{}",
+        .source_identity = .{ .shard_id = 71, .range_id = 71 },
+        .target_identity = .{ .shard_id = 71, .range_id = 71 },
+    };
+    try state.committed_splits.append(alloc, try cloneSplitRecord(alloc, .{
+        .transition_id = 7001,
+        .attempt_epoch = 1,
+        .source_group_id = 71,
+        .destination_group_id = 72,
+        .phase = .finalized,
+        .split_key = "doc:m",
+        .table_contract = contract,
+    }));
+    try state.committed_merges.append(alloc, try cloneMergeRecord(alloc, .{
+        .transition_id = 7002,
+        .donor_group_id = 72,
+        .receiver_group_id = 71,
+        .phase = .finalized,
+        .table_contract = contract,
+    }));
+
+    try state.seedDesiredFromProjected();
+    try std.testing.expectEqual(0, state.desired.tables.count());
+    try std.testing.expectEqual(0, state.desired.ranges.count());
+    var reconciler = metadata_reconciler.Reconciler.init(alloc);
+    defer reconciler.deinit();
+    var plan = try reconciler.computePlan(&state.desired, &.{}, &.{}, .{
+        .split_transitions = state.committed_splits.items,
+        .merge_transitions = state.committed_merges.items,
+    });
+    defer plan.deinit(alloc);
+    try std.testing.expectEqualSlices(u64, &.{7001}, plan.split_removals);
+    try std.testing.expectEqualSlices(u64, &.{7002}, plan.merge_removals);
+    try std.testing.expectEqual(0, plan.range_upserts.len);
+
+    state.committed_merges.items[0].table_contract.table_id = 0;
+    try std.testing.expectError(error.InvalidTransitionTableContract, state.seedDesiredFromProjected());
+    state.committed_merges.items[0].table_contract.table_id = 7;
+    try state.projected.upsertTable(.{ .table_id = 8, .name = "events" });
+    try state.projected.upsertRange(.{ .group_id = 71, .table_id = 8, .start_key = "" });
+    try std.testing.expectError(error.TransitionTableContractViolated, state.seedDesiredFromProjected());
+
+    // A split followed by a merge can leave only the older split marker.
+    // Exercise both donor directions and a missing half of the live cover.
+    state.projected.clearTopology();
+    try state.projected.upsertTable(.{
+        .table_id = 7,
+        .name = "docs",
+        .requires_statement_timeline = true,
+        .statement_timeline = .{ .lineage = @splat(4), .activation_epoch = 3 },
+    });
+    for ([_]bool{ false, true }) |left| {
+        const merge = &state.committed_merges.items[0];
+        merge.donor_group_id = if (left) 71 else 72;
+        merge.receiver_group_id = if (left) 72 else 71;
+        var range = metadata_table_manager.RangeRecord{
+            .group_id = merge.receiver_group_id,
+            .table_id = 7,
+            .start_key = "",
+            .doc_identity_shard_id = 71,
+            .doc_identity_range_id = 71,
+            .end_key = "doc:m",
+        };
+        try state.projected.upsertRange(range);
+        try std.testing.expectError(error.TransitionTopologyConflict, state.seedDesiredFromProjected());
+        range.end_key = null;
+        try state.projected.upsertRange(range);
+        try state.seedDesiredFromProjected();
+        try std.testing.expectEqual(@as(usize, 1), state.desired.ranges.count());
+        try std.testing.expect(state.desired.ranges.contains(merge.receiver_group_id));
+        const saved = state.committed_merges.pop().?;
+        defer state.committed_merges.appendAssumeCapacity(saved);
+        try state.seedDesiredFromProjected();
+        try std.testing.expect(!state.desired.ranges.contains(saved.donor_group_id));
+        try std.testing.expect(state.projected.removeRange(saved.receiver_group_id));
+    }
 }
 
 test "metadata state skips orphan projected ranges during projected sync" {

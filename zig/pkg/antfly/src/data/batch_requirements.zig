@@ -15,6 +15,7 @@
 
 //! Admission requirements for a replicated table batch. Each engine proves
 //! the required reader support against its own current membership.
+const std = @import("std");
 const local = @import("antfly_local_sources");
 const types = local.storage_db_types;
 const protocol = @import("../common/data_raft_protocol.zig");
@@ -53,9 +54,73 @@ pub const BatchRequirements = struct {
         };
     }
 
+    /// A statement replays the chosen postimage, even on a table without
+    /// seed mappings. PREPARE must also preserve the checked predicate set.
+    /// Keep signed, already frozen and propose-only envelopes unchanged.
+    pub fn needsStatementPacket(self: BatchRequirements, req: types.BatchRequest) bool {
+        return self.seed_preparation != .none and
+            (req.transforms.len != 0 or (req.transaction != null and req.predicates.len != 0));
+    }
+
+    /// A command captures either one complete packet or none. Resolve this
+    /// only for new row effects. A receipt lookup or reservation never asks
+    /// the current producer to re-evaluate an earlier request.
+    pub const Packet = enum { none, explicit, mapped, required };
+    pub fn packet(self: BatchRequirements, req: types.BatchRequest, statement: bool) Packet {
+        if (req.prepared_enrichments_json != null or req.relational_topology != null) return .none;
+        if (req.transaction) |control| if (control != .prepare) return .none;
+        if (req.commit_requires == .direct_enrichments) return .required;
+        if (statement and self.needsStatementPacket(req)) return .required;
+        return switch (self.seed_preparation) {
+            .none => .none,
+            .explicit => .explicit,
+            .vote => .required,
+            .check_mappings => .mapped,
+        };
+    }
+
     /// Apply the outer envelope floor after any engine-specific adjustment
     /// to the underlying mutation version.
     pub fn envelopeVersion(self: BatchRequirements) u16 {
         return protocol.withExactEnvelopeFloor(self.version, self.exact_prepare).?;
+    }
+};
+
+pub fn mutatesDocuments(req: types.BatchRequest) bool {
+    return req.graph_endpoint_cleanup or req.writes.len != 0 or req.deletes.len != 0 or req.transforms.len != 0 or
+        req.graph_writes.len != 0 or req.graph_deletes.len != 0 or req.transaction != null;
+}
+
+/// Own only the bytes captured by this attempt. A caller-supplied frozen
+/// packet stays borrowed. Neither a failed capture nor a cancelled attempt
+/// may leave an envelope pointing at a discarded packet.
+pub const PreparedRows = struct {
+    bytes: ?[]u8 = null,
+
+    pub fn deinit(self: *PreparedRows, alloc: std.mem.Allocator) void {
+        if (self.bytes) |bytes| alloc.free(bytes);
+        self.* = .{};
+    }
+
+    pub fn freeze(
+        self: *PreparedRows,
+        alloc: std.mem.Allocator,
+        owner: anytype,
+        group: u64,
+        table: []const u8,
+        request: *types.BatchRequest,
+        deadline_ns: u64,
+        cancellation: types.CancellationToken,
+    ) !void {
+        if (self.bytes != null or request.prepared_enrichments_json != null) return error.InvalidBatchRequest;
+        try cancellation.check();
+        var captured = request.*;
+        if (mutatesDocuments(captured)) captured.document_version_scheme = .revision_v1;
+        const bytes = try owner.prepareEnrichments(alloc, group, table, captured, deadline_ns, cancellation);
+        errdefer alloc.free(bytes);
+        try cancellation.check();
+        self.bytes = bytes;
+        captured.prepared_enrichments_json = bytes;
+        request.* = captured;
     }
 };

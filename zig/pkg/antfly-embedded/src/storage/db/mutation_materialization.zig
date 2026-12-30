@@ -390,10 +390,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         const profileDelta = S.profileDelta;
         const recordProfileNs = S.recordProfileNs;
         const replayRecordHasTargetHint = S.replayRecordHasTargetHint;
-        const saveAppliedSequencesBatchContext = S.saveAppliedSequencesBatchContext;
         const shouldDeferBacklogPressureForExternalDenseBulk = S.shouldDeferBacklogPressureForExternalDenseBulk;
         const syncLevelParticipatesInDerivedBacklogPressure = S.syncLevelParticipatesInDerivedBacklogPressure;
-        const truncateReplayJournalIfSafeContext = S.truncateReplayJournalIfSafeContext;
         pub const DenseArtifactCounterBootstrap = struct {
             repair_id: u128,
             attempt_id: u128,
@@ -3157,81 +3155,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             ctx.executor.prioritizeBacklog(@min(sequence, throttle_target));
         }
 
-        pub fn applyDerivedBatchContextProfiled(ctx: *const BatchExecutionContext, batch: derived_types.DerivedBatch, profile: ?*BatchProfile) !void {
-            try applyDerivedBatchTargetsContextProfiled(ctx, batch, &.{}, profile);
-        }
-
-        pub fn applyDerivedBatchProfiled(self: anytype, batch: derived_types.DerivedBatch, profile: ?*BatchProfile) !void {
-            var ctx = self.batchContext();
-            try applyDerivedBatchContextProfiled(&ctx, batch, profile);
-            if (S.ownerField(self, "text_merge_runtime").*) |runtime| {
-                runtime.notify();
-            }
-            if (S.ownerField(self, "sparse_compaction_runtime").*) |runtime| runtime.notify();
-        }
-
-        pub fn applyDerivedBatchTargetsContextProfiled(ctx: *const BatchExecutionContext, batch: derived_types.DerivedBatch, index_names: []const []const u8, profile: ?*BatchProfile) !void {
-            const managed_indexes = try ctx.index_manager.managedIndexes(ctx.alloc);
-            defer {
-                for (managed_indexes) |index_ref| ctx.alloc.free(@constCast(index_ref.name));
-                ctx.alloc.free(managed_indexes);
-            }
-            var updates = std.ArrayListUnmanaged(apply_state.AppliedSequenceUpdate).empty;
-            defer updates.deinit(ctx.alloc);
-            for (managed_indexes) |index_ref| {
-                if (index_names.len != 0 and !indexNameInSlice(index_ref.name, index_names)) continue;
-                const advances = try batchAdvancesManagedIndexApplyState(ctx.index_manager, batch, index_ref);
-                {
-                    const async_ctx = AsyncContext{
-                        .shared_artifact_repair_issue_mutex = if (ctx.async_context) |owner| owner.artifactRepairIssueMutex() else null,
-                        .apply_exclusive_held = ctx.apply_exclusive_held,
-                        .alloc = ctx.alloc,
-                        .io = ctx.io,
-                        .store = ctx.store,
-                        .index_manager = ctx.index_manager,
-                        .apply_mutex = ctx.apply_mutex,
-                        .snapshot_replay_admission = ctx.snapshot_replay_admission,
-                        .dense_bulk_session_scope = ctx.dense_bulk_session_scope,
-                        .text_merge_runtime = if (ctx.async_context) |active| active.text_merge_runtime else null,
-                    };
-                    if (!advances) {
-                        try clearPublishedAssetArtifactRepairIssuesContext(ctx.async_context orelse &async_ctx, index_ref.name, batch.changed_artifact_keys, batch.sequence);
-                        continue;
-                    }
-                    try applyDerivedBatchToIndexContextProfiled(&async_ctx, batch, index_ref, profile, false, null);
-                    const index_sync_start_ns = monotonicTimeNs();
-                    try ctx.index_manager.syncReplayStateByName(ctx.store, index_ref.name);
-                    if (profile) |active_profile| recordProfileNs(profile, &active_profile.index_sync_ns, index_sync_start_ns);
-                    try updates.append(ctx.alloc, .{
-                        .index_name = index_ref.name,
-                        .sequence = batch.sequence,
-                    });
-                }
-            }
-            const applied_sequence_start_ns = monotonicTimeNs();
-            // Reached from a synchronous-ack caller when no background
-            // workers are running (DB.open with start_index_workers=false),
-            // as well as from the executor's own worker threads. Keep this
-            // commit durable rather than guess which call stack got here;
-            // only the unambiguously background entry points (replay
-            // catch-up, the applied-sequence coalescer's non-forced flush)
-            // defer their flush.
-            try saveAppliedSequencesBatchContext(ctx, updates.items, false);
-            if (profile) |active_profile| recordProfileNs(profile, &active_profile.applied_sequence_save_ns, applied_sequence_start_ns);
-            const truncate_start_ns = monotonicTimeNs();
-            try truncateReplayJournalIfSafeContext(ctx);
-            if (profile) |active_profile| recordProfileNs(profile, &active_profile.replay_journal_truncate_ns, truncate_start_ns);
-        }
-
-        pub fn applyDerivedBatchTargetsProfiled(self: anytype, batch: derived_types.DerivedBatch, index_names: []const []const u8, profile: ?*BatchProfile) !void {
-            var ctx = self.batchContext();
-            try applyDerivedBatchTargetsContextProfiled(&ctx, batch, index_names, profile);
-            if (S.ownerField(self, "text_merge_runtime").*) |runtime| {
-                runtime.notify();
-            }
-            if (S.ownerField(self, "sparse_compaction_runtime").*) |runtime| runtime.notify();
-        }
-
         /// WS4 phase 2: a prepared full_text inline publication, built by
         /// `prepareInlineTextPublication` and attached as a
         /// `commit_participant.Participant` so its segment, seal and
@@ -3473,6 +3396,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             index_manager: *index_manager_mod.IndexManager,
             batch: derived_types.DerivedBatch,
             journal_keys: []const []const u8,
+            pending_ordinals: *const doc_identity.PendingOrdinals,
             index_ref: index_manager_mod.ManagedIndexRef,
             merge_runtime: ?*text_merge_runtime_mod.TextMergeRuntime,
         ) !*InlineTextPublication {
@@ -3539,6 +3463,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 index_ref.name,
                 &publication_context,
                 collected.docs.items,
+                pending_ordinals,
             ) catch |err| switch (err) {
                 error.TextProjectionChanged => return error.InlineTextPublicationUnsupported,
                 else => return err,
@@ -4366,7 +4291,20 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 defer queue.view.?.alloc.free(owner);
                 if (!std.mem.eql(u8, owner, write.doc_key)) return error.InlineDensePublicationUnsupported;
             }
-            var staged = queue.view.?.insertWithMetadataStaged(assignment.vector_id, write.vector, write.doc_key) catch |err| switch (err) {
+            // The caller has proved the preceding replay prefix under the
+            // publication gate. The cursor alone cannot certify an ANN root.
+            const progress: apply_state.Progress = .{
+                .consumer = index_ref.name,
+                .sequence = sequence,
+                .generation = entry.config.coverage_generation,
+                .config_hash = types.indexConfigHash(entry.config),
+            };
+            var staged = queue.view.?.stageInlineProjection(assignment.vector_id, write.vector, write.doc_key, .{
+                .applied_sequence = progress.sequence,
+                .status = @backingInt(apply_state.ProjectionStatus.clean),
+                .generation = progress.generation,
+                .config_hash = progress.config_hash,
+            }) catch |err| switch (err) {
                 error.StagedPublicationUnsupported => return error.InlineDensePublicationUnsupported,
                 else => return err,
             };
@@ -4385,12 +4323,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 .vector_id = assignment.vector_id,
                 .vector = write.vector,
                 .coverage_plan = coverage_plan,
-                .progress = .{
-                    .consumer = index_ref.name,
-                    .sequence = sequence,
-                    .generation = entry.config.coverage_generation,
-                    .config_hash = types.indexConfigHash(entry.config),
-                },
+                .progress = progress,
             };
             return result;
         }
@@ -4445,8 +4378,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     if (self.apply_guard) |*guard| guard.unlock();
                     self.apply_guard = null;
                 }
+                @import("write_stall_trace.zig").sourcePhase("inline_algebraic_stage");
                 try self.entry.index.applyBatchWithOptionsView(view, self.batch, self.options);
                 _ = try apply_state.contributeProgressTxn(view, self.progress);
+                @import("write_stall_trace.zig").sourcePhase("inline_algebraic_staged");
             }
 
             /// `commit_participant.Participant.stage` runs before the
@@ -4542,13 +4477,27 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return try acquireSnapshotReplayAsyncContext(ctx);
         }
 
+        // A backup must still exclude preparation. A native reader can
+        // pin the old text generation while the worker builds private
+        // segments. Acquire in physical -> logical -> index order.
+        fn acquireTextPreparation(ctx: *const AsyncContext, batch: derived_types.DerivedBatch) !?snapshot_admission_mod.SnapshotAdmission.PhysicalMaintenanceLease {
+            if (!ctx.versioned_projection_replay or ctx.projection_only or ctx.relational_base_rows or
+                batch.sequence == 0 or batch.local_chunks != null or batch.changed_artifact_keys.len != 0 or batch.generated_enrichment_refs.len != 0)
+                return null;
+            const gate = ctx.snapshot_replay_admission orelse return null;
+            if (ctx.io) |io| return try gate.acquirePhysicalMaintenanceIo(io, @as(?types.CancellationToken, null));
+            return gate.acquirePhysicalMaintenance();
+        }
+
         fn applyTextReplayPage(
             ctx: *const AsyncContext,
             input: derived_types.DerivedBatch,
+            replay_input: *@import("document_collectors.zig").TextReplayInput,
             index_ref: index_manager_mod.ManagedIndexRef,
             publication_context: *index_manager_mod.TextPublicationContext,
             page_bytes: ?usize,
             profile: ?*BatchProfile,
+            delayed: ?*?snapshot_admission_mod.SnapshotAdmission.MutationLease,
         ) !usize {
             const text_replay_options: index_manager_mod.IndexBatchOptions = .{
                 .compact_text = false,
@@ -4570,12 +4519,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 .{
                     .publication_context = publication_context.*,
                     .unit_page_bytes = page_bytes,
+                    .replay_input = replay_input,
                     .prefer_inline_when_store_tip_matches_sequence = input.sequence,
                     .relational_base_rows = ctx.relational_base_rows,
                 },
             );
             defer collected.deinit();
+            // Do not retire missing input on retry counts. A later producer
+            // or explicit repair must supply durable evidence of the outcome.
             if (collected.missing_required != 0) return error.ReplayDocumentNotVisible;
+            const final_page = collected.consumed == input.documents.len;
+            if (final_page) replay_input.release();
             var batch = input;
             batch.documents = input.documents[0..collected.consumed];
             var replay_versions = try TextReplayVersions.init(ctx.alloc, batch, collected.docs.items, null);
@@ -4610,10 +4564,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     var applied_chunk = false;
                     var merge_permit: ?text_merge_runtime_mod.TextMergeRuntime.ProducerPermit = null;
                     if (ctx.text_merge_runtime) |runtime| {
-                        merge_permit = if (ctx.apply_exclusive_held)
-                            try runtime.acquireProducerPermitAssumeApply(index_ref.name, planned.estimate.segment_count, planned.estimate.byte_count)
-                        else
-                            try runtime.acquireProducerPermit(index_ref.name, planned.estimate.segment_count, planned.estimate.byte_count);
+                        merge_permit = try runtime.acquireProducerPermit(index_ref.name, planned.estimate.segment_count, planned.estimate.byte_count);
                     }
                     defer if (merge_permit) |*permit| permit.release();
 
@@ -4629,6 +4580,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         index_ref.name,
                         publication_context,
                         write_chunk,
+                        null,
                     ) catch |err| switch (err) {
                         error.TextProjectionChanged => {
                             if (profile) |active_profile| recordProfileNs(profile, &active_profile.full_text_prepare_ns, prepare_start_ns);
@@ -4639,7 +4591,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     };
                     if (profile) |active_profile| recordProfileNs(profile, &active_profile.full_text_prepare_ns, prepare_start_ns);
                     defer prepared_publication.deinit();
-
+                    // Keep the admission in the caller. Even a single page
+                    // can publish deletes, analyzers and multiple segments
+                    // separately. Never reopen admission between them.
+                    if (delayed) |lease| {
+                        if (lease.* == null) lease.* = try acquireSnapshotReplayAsyncContext(ctx);
+                    }
                     const apply_lock_wait_start_ns = monotonicTimeNs();
                     var index_apply_guard = try ctx.index_manager.lockManagedIndexApply(index_ref);
                     if (profile) |active_profile| recordProfileNs(profile, &active_profile.full_text_apply_lock_wait_ns, apply_lock_wait_start_ns);
@@ -4671,9 +4628,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                 publication_context.*,
                             );
                         defer if (delete_keys.len > 0) ctx.alloc.free(delete_keys);
-                        const versioned = if (ctx.index_manager.textIndexEntry(index_ref.name)) |entry| entry.persistent.versioned else false;
+                        const entry = ctx.index_manager.textIndexEntry(index_ref.name) orelse return error.IndexNotFound;
+                        const versioned = entry.persistent.versioned;
                         var deletes = if (versioned) try replay_versions.deletesAlloc(delete_keys) else TextReplayVersions.Deletes{ .keys = delete_keys };
                         defer if (versioned) deletes.deinit(ctx.alloc);
+                        // Key-only units can span pages. Non-versioned writers
+                        // apply all deletes first. Keep the previous complete
+                        // view across every page and admission yield, including
+                        // a first page that only retires missing units.
+                        if (!versioned and !applied_first_chunk and
+                            (!final_page or (deletes.keys.len != 0 and collected.docs.items.len != 0)))
+                            entry.persistent.writer.beginReplayPublication();
                         try ctx.index_manager.applyPreparedTextMapperPublicationByNameWithOptions(
                             ctx.store,
                             index_ref.name,
@@ -4682,6 +4647,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                             &prepared_publication,
                             text_replay_options,
                         );
+                        if (!versioned and final_page and write_end == collected.docs.items.len)
+                            entry.persistent.writer.finishReplayPublication();
                         applied_chunk = true;
                         const after_apply = try ctx.index_manager.refreshTextPublicationContextAssumeCatalogLocked(
                             index_ref.name,
@@ -4715,16 +4682,28 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             borrow_active_source_capture: bool,
             admitted_replay: ?*const snapshot_admission_mod.SnapshotAdmission.MutationLease,
         ) !void {
-            // Generated files and their publication metadata are one physical
-            // generation. Native capture takes the exclusive side of this admission
-            // while copying, so no async worker may rewrite an artifact mid-copy.
-            var snapshot_replay = try acquireReplayAdmission(ctx, admitted_replay);
-            defer if (snapshot_replay) |*lease| lease.release();
             if (index_ref.kind == .full_text) {
+                var physical = if (admitted_replay == null and borrow_active_source_capture)
+                    try acquireTextPreparation(ctx, batch)
+                else
+                    null;
+                defer if (physical) |*lease| lease.release();
+
+                const invalidate = !ctx.projection_only and (batch.deleted_keys.len != 0 or
+                    batch.overwritten_doc_keys.len != 0 or batch.generated_enrichment_refs.len != 0);
+                var publication = if (physical == null or invalidate) try acquireReplayAdmission(ctx, admitted_replay) else null;
+                defer if (publication) |*lease| lease.release();
                 const apply_start_ns = monotonicTimeNs();
                 var publication_context = try ctx.index_manager.acquireTextPublicationContext(ctx.alloc, index_ref.name);
                 defer publication_context.deinit();
-                if (!ctx.projection_only) try invalidateLocalArtifactProducerCoverage(ctx, batch, index_ref);
+                if (invalidate) {
+                    const changed = try invalidateLocalArtifactProducerCoverage(ctx, batch, index_ref);
+                    // Real invalidation is already the first visible write.
+                    if (physical != null and !changed) {
+                        publication.?.release();
+                        publication = null;
+                    }
+                }
                 // Replay workers already attach each document's original
                 // position, as does inline directory publication. Only split
                 // these inputs. Legacy batches derive positions by walking
@@ -4738,9 +4717,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     }
                     break :positioned 4 * 1024 * 1024;
                 };
+                var replay_input = @import("document_collectors.zig").TextReplayInput{ .sequence = batch.sequence };
+                defer replay_input.release();
                 var remaining = batch;
                 while (true) {
-                    const consumed = try applyTextReplayPage(ctx, remaining, index_ref, &publication_context, page_bytes, profile);
+                    const consumed = try applyTextReplayPage(ctx, remaining, &replay_input, index_ref, &publication_context, page_bytes, profile, if (physical != null) &publication else null);
                     if (consumed == remaining.documents.len) break;
                     std.debug.assert(consumed != 0);
                     // Delete and overwrite lanes run once before the suffix,
@@ -4756,6 +4737,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 return;
             }
 
+            var snapshot_replay = try acquireReplayAdmission(ctx, admitted_replay);
+            defer if (snapshot_replay) |*lease| lease.release();
             if (builtin.is_test and index_ref.kind == .graph) if (D.test_before_graph_replay_apply.*) |hook| hook.call(hook.ctx);
             // Enter before the catalog lease: imports may need catalog readers while
             // holding exclusive publication. A queued worker must not pin the catalog
@@ -5110,7 +5093,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 },
                 .graph => {
                     const apply_start_ns = monotonicTimeNs();
-                    if (!ctx.projection_only) try invalidateLocalArtifactProducerCoverageWithPlan(ctx, batch, index_ref, coverage_plan);
+                    if (!ctx.projection_only) _ = try invalidateLocalArtifactProducerCoverageWithPlan(ctx, batch, index_ref, coverage_plan);
                     try ctx.index_manager.deleteGraphDocsByName(index_ref.name, batch.deleted_keys);
                     try applyGraphDocClearsForIndex(ctx, batch.graph_doc_clears, index_ref.name);
 
@@ -9866,18 +9849,19 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return issue;
         }
 
-        fn invalidateLocalArtifactProducerCoverage(ctx: *const AsyncContext, batch: derived_types.DerivedBatch, index_ref: index_manager_mod.ManagedIndexRef) !void {
+        fn invalidateLocalArtifactProducerCoverage(ctx: *const AsyncContext, batch: derived_types.DerivedBatch, index_ref: index_manager_mod.ManagedIndexRef) !bool {
             var pinned = try ctx.index_manager.acquireWritePlanSnapshot();
             defer pinned.release();
             return invalidateLocalArtifactProducerCoverageWithPlan(ctx, batch, index_ref, pinned.plan());
         }
 
-        fn invalidateLocalArtifactProducerCoverageWithPlan(ctx: *const AsyncContext, batch: derived_types.DerivedBatch, index_ref: index_manager_mod.ManagedIndexRef, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot) !void {
-            try deleteDerivedCoverageForDocKeysWithPlan(ctx.alloc, ctx.store, ctx.index_manager, index_ref.name, batch.deleted_keys, plan);
-            try deleteDerivedCoverageForDocKeysWithPlan(ctx.alloc, ctx.store, ctx.index_manager, index_ref.name, batch.overwritten_doc_keys, plan);
+        fn invalidateLocalArtifactProducerCoverageWithPlan(ctx: *const AsyncContext, batch: derived_types.DerivedBatch, index_ref: index_manager_mod.ManagedIndexRef, plan: *const index_manager_mod.IndexManager.WritePlanSnapshot) !bool {
+            const deleted = try retireDerivedCoverage(ctx.alloc, ctx.store, ctx.index_manager, index_ref.name, batch.deleted_keys, plan);
+            const overwritten = try retireDerivedCoverage(ctx.alloc, ctx.store, ctx.index_manager, index_ref.name, batch.overwritten_doc_keys, plan);
             const pending = try pendingGeneratedCoverageDocKeysForIndexAlloc(ctx.alloc, ctx.index_manager, index_ref.name, index_ref.kind, batch.generated_enrichment_refs);
             defer ctx.alloc.free(pending);
-            try deleteDerivedCoverageForDocKeysWithPlan(ctx.alloc, ctx.store, ctx.index_manager, index_ref.name, pending, plan);
+            const generated = try retireDerivedCoverage(ctx.alloc, ctx.store, ctx.index_manager, index_ref.name, pending, plan);
+            return deleted or overwritten or generated;
         }
 
         pub fn deleteDerivedCoverageForDocKeys(
@@ -9901,12 +9885,24 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             doc_keys: []const []const u8,
             plan: *const index_manager_mod.IndexManager.WritePlanSnapshot,
         ) !void {
-            if (doc_keys.len == 0) return;
-            if (try orderedCoverageActive(store)) return;
+            _ = try retireDerivedCoverage(alloc, store, index_manager, index_name, doc_keys, plan);
+        }
+
+        // Report actual commits from the existing writer transaction. A
+        // separate existence probe could race a producer's receipt.
+        fn retireDerivedCoverage(
+            alloc: Allocator,
+            store: *docstore_mod.DocStore,
+            index_manager: *index_manager_mod.IndexManager,
+            index_name: []const u8,
+            doc_keys: []const []const u8,
+            plan: *const index_manager_mod.IndexManager.WritePlanSnapshot,
+        ) !bool {
+            if (doc_keys.len == 0 or try orderedCoverageActive(store)) return false;
             var local_coverage_guard = index_manager.lockLocalCoverage();
             defer local_coverage_guard.release();
-            const generation = index_manager.coverageGenerationForIndex(index_name) orelse return;
-            try deleteDerivedCoverageScopeForDocKeys(alloc, store, index_name, generation, doc_keys);
+            const generation = index_manager.coverageGenerationForIndex(index_name) orelse return false;
+            var changed = try deleteDerivedCoverageScopeForDocKeys(alloc, store, index_name, generation, doc_keys);
             const sources = try index_manager.artifactSourceNamesForIndexAlloc(alloc, index_name);
             defer {
                 for (sources) |source| alloc.free(source);
@@ -9915,8 +9911,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             for (sources) |source| {
                 const scope = try @import("artifact_producer_readiness.zig").localScopeAlloc(alloc, index_name, source, plan);
                 defer alloc.free(scope);
-                try deleteDerivedCoverageScopeForDocKeys(alloc, store, scope, generation, doc_keys);
+                if (try deleteDerivedCoverageScopeForDocKeys(alloc, store, scope, generation, doc_keys)) changed = true;
             }
+            return changed;
         }
 
         fn deleteDerivedCoverageScopeForDocKeys(
@@ -9925,7 +9922,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             index_name: []const u8,
             generation: u64,
             doc_keys: []const []const u8,
-        ) !void {
+        ) !bool {
             // Read receipts, revalidate their primary revisions, and retire their
             // counters in one writer transaction. A missing marker observed before
             // acquiring the writer must never erase a concurrent completion.
@@ -9961,10 +9958,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try counts.?.apply(marker_key, outcome, null);
                 try txn.delete(marker_key);
             }
-            if (counts == null) return;
+            if (counts == null) return false;
             try counts.?.write(&txn);
             try txn.commit();
             committed = true;
+            return true;
         }
 
         pub fn denseApplyUsesLocalStreamingSession(ctx: *const AsyncContext, index_name: []const u8) bool {

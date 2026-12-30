@@ -48,6 +48,8 @@ class TableStatus:
             are nested under representations. Declared sortable fields validate
             coverage on first use. Computed _score ordering requires a score-bearing query.
         table_id (str | Unset): Immutable physical table identity, preserved by catalog renames.
+        statement_ready (bool | Unset): False while a distributed table awaits its initial statement timeline. Omitted
+            for tables without this requirement.
         artifact_enrichments (list[EnrichmentConfig] | Unset): Table-level generated artifact enrichments registered
             outside a specific index.
     """
@@ -63,6 +65,7 @@ class TableStatus:
     replication_sources: list[ReplicationSource] | Unset = UNSET
     field_capabilities: list[FieldCapability] | Unset = UNSET
     table_id: str | Unset = UNSET
+    statement_ready: bool | Unset = UNSET
     artifact_enrichments: list[EnrichmentConfig] | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
@@ -105,6 +108,8 @@ class TableStatus:
 
         table_id = self.table_id
 
+        statement_ready = self.statement_ready
+
         artifact_enrichments: list[dict[str, Any]] | Unset = UNSET
         if not isinstance(self.artifact_enrichments, Unset):
             artifact_enrichments = []
@@ -136,6 +141,8 @@ class TableStatus:
             field_dict["field_capabilities"] = field_capabilities
         if table_id is not UNSET:
             field_dict["table_id"] = table_id
+        if statement_ready is not UNSET:
+            field_dict["statement_ready"] = statement_ready
         if artifact_enrichments is not UNSET:
             field_dict["artifact_enrichments"] = artifact_enrichments
 
@@ -205,6 +212,8 @@ class TableStatus:
 
         table_id = d.pop("table_id", UNSET)
 
+        statement_ready = d.pop("statement_ready", UNSET)
+
         _artifact_enrichments = d.pop("artifact_enrichments", UNSET)
         artifact_enrichments: list[EnrichmentConfig] | Unset = UNSET
         if _artifact_enrichments is not UNSET:
@@ -226,6 +235,7 @@ class TableStatus:
             replication_sources=replication_sources,
             field_capabilities=field_capabilities,
             table_id=table_id,
+            statement_ready=statement_ready,
             artifact_enrichments=artifact_enrichments,
         )
 

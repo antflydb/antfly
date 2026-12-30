@@ -143,6 +143,11 @@ pub const MetadataServer = struct {
     http_observer_lease: ?@import("antfly_local_sources").storage_background_runtime.BackendRuntime.WorkerLease = null,
     owned_http_runtime: ?*httpx.HttpRuntime = null,
     owned_admin_listener: ?*MetadataAdminHttpRuntime = null,
+    statement_parent_after: u64 = 0,
+    statement_split_after: u64 = 0,
+    statement_pending_after: service.MetadataHttpService.ActivationCursor = .{},
+    statement_pending_busy: std.atomic.Value(bool) = .init(false),
+    statement_pending_retry: std.atomic.Value(u64) = .init(0),
     restore_supervisor_owner_id: u64 = 0,
     restore_supervisor_stop: std.atomic.Value(bool) = .init(false),
     maintenance: catalog_maintenance.Background(catalog_maintenance.Host(service.MetadataHttpService)) = .{},
@@ -636,6 +641,59 @@ pub const MetadataServer = struct {
         self.index_supervisor_owner_id = 0;
     }
 
+    // Reuse the supervisor shutdown domain, never its polling thread.
+    fn schedulePreparedStatement(self: *MetadataServer) !void {
+        if (self.restore_supervisor_stop.load(.acquire)) return;
+        const runtime = self.svc.backend_runtime orelse return;
+        if (runtime.durable_jobs.executesInline() or @import("antfly_platform").time.monotonicNs() < self.statement_pending_retry.load(.acquire) or
+            self.statement_pending_busy.swap(true, .acq_rel)) return;
+        errdefer self.statement_pending_busy.store(false, .release);
+        try runtime.durable_jobs.submit(.{
+            .owner_id = self.restore_supervisor_owner_id,
+            .class = .maintenance,
+            .ptr = self,
+            .run = runPreparedStatement,
+            .deinit = finishPreparedStatement,
+        });
+    }
+
+    fn runPreparedStatement(ptr: *anyopaque) !void {
+        const self: *MetadataServer = @ptrCast(@alignCast(ptr));
+        if (self.restore_supervisor_stop.load(.acquire)) return;
+        // Standalone metadata owners have no local data replica. Use the
+        // same recovery scans as co-located owners with remote delivery.
+        const remote = service.MetadataHttpService.StatementInstaller{ .ptr = self.svc, .deliver = service.MetadataHttpService.deliverRemoteStatement };
+        if (self.statement_pending_after.siblingRecoveryDue(@import("antfly_platform").time.monotonicNs())) {
+            self.svc.resumeStatementParents(&self.statement_parent_after, null, remote, .fromAtomic(&self.restore_supervisor_stop)) catch |err|
+                std.log.warn("statement parent recovery deferred err={s}", .{@errorName(err)});
+            if (self.restore_supervisor_stop.load(.acquire)) return;
+            self.svc.resumeStatementSplit(&self.statement_split_after, null, .fromAtomic(&self.restore_supervisor_stop)) catch |err|
+                std.log.warn("statement split delivery deferred err={s}", .{@errorName(err)});
+            if (self.restore_supervisor_stop.load(.acquire)) return;
+        }
+        self.svc.resumePreparedStatement(&self.statement_pending_after, remote, .fromAtomic(&self.restore_supervisor_stop)) catch |err| {
+            if (!self.restore_supervisor_stop.load(.acquire))
+                std.log.warn("statement activation deferred err={s}", .{@errorName(err)});
+            return err;
+        };
+    }
+
+    fn finishPreparedStatement(ptr: *anyopaque) void {
+        const self: *MetadataServer = @ptrCast(@alignCast(ptr));
+        self.statement_pending_retry.store(@import("antfly_platform").time.monotonicNs() +| self.statement_pending_after.takeRetryDelayNs(), .release);
+        self.statement_pending_busy.store(false, .release);
+    }
+
+    // Share the supervisor's authority probe. Recovery itself runs on the
+    // bounded job executor and revalidates ownership before publishing.
+    fn prepareSupervisorWork(self: *MetadataServer, mux: *MetadataAdminMux) !bool {
+        if (!try mux.ensureRestoreLeadershipIfLocalLeader()) return false;
+        self.schedulePreparedStatement() catch |err| {
+            std.log.warn("statement activation scheduling deferred err={s}", .{@errorName(err)});
+        };
+        return true;
+    }
+
     fn restoreSupervisorRun(ptr: *anyopaque) !void {
         const self: *MetadataServer = @ptrCast(@alignCast(ptr));
         const runtime = try self.svc.ensureBackendRuntime();
@@ -646,7 +704,7 @@ pub const MetadataServer = struct {
             const now = @import("antfly_platform").time.monotonicNs();
             self.maintenance.tick(self.catalogMaintenanceHost(), runtime.durable_jobs, self.restore_supervisor_owner_id, now);
             if (self.owned_admin_mux) |mux| {
-                poller.tick(&mux.app.server, &self.restore_supervisor_stop, MetadataAdminMux.ensureRestoreLeadershipIfLocalLeader, .{mux});
+                poller.tick(&mux.app.server, &self.restore_supervisor_stop, prepareSupervisorWork, .{ self, mux });
             } else if (self.owned_public_http_server) |api| {
                 catalog_maintenance.scheduleSessions(api);
             }
@@ -1935,7 +1993,7 @@ fn exerciseMetadataAdminListener(reject_supervisor: bool) !void {
     const guard = try api.txn_sessions.mutation(std.heap.page_allocator, durable_session.txn_id, public_cfg.session_router.?.localNodeId());
     try std.testing.expect(try api.txn_sessions.retireBeforeExecution(std.heap.page_allocator, guard, durable_session.version, false));
 
-    try server.svc.upsertTable(.{ .table_id = 77, .name = "docs" });
+    try server.svc.upsertTable(.{ .table_id = 77, .requires_statement_timeline = true, .name = "docs" });
 
     var rounds: usize = 0;
     while (rounds < 8) : (rounds += 1) try server.runRound();

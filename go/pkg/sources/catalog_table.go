@@ -18,6 +18,7 @@ package sources
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"time"
@@ -171,6 +172,11 @@ func (s CatalogStore) Publish(ctx context.Context, record CatalogRecord) error {
 	}
 }
 
+// ErrCatalogUnavailable identifies a temporary failure of the indexed query.
+// It never authorizes use of an earlier page or an unverified catalog entry.
+// A federated resolver may still offer independently authorized live targets.
+var ErrCatalogUnavailable = errors.New("indexed catalog temporarily unavailable")
+
 // Read uses bounded ID queries, never an unbounded tenant-wide scan. Missing
 // records are pending, not permission to reconstruct searchable state elsewhere.
 func (s CatalogStore) Read(ctx context.Context, ids []string) (map[string]CatalogRecord, error) {
@@ -204,6 +210,12 @@ func (s CatalogStore) Read(ctx context.Context, ids []string) (map[string]Catalo
 		}
 		if err := json.Unmarshal(data, &result); err != nil {
 			return nil, err
+		}
+		if len(result.Responses) == 1 {
+			switch result.Responses[0].Status {
+			case 502, 503, 504:
+				return nil, ErrCatalogUnavailable
+			}
 		}
 		if len(result.Responses) != 1 || result.Responses[0].Status != 200 || !result.Responses[0].readable() || len(result.Responses[0].Error) > 0 && string(result.Responses[0].Error) != "null" {
 			return nil, fmt.Errorf("catalog query requires a successful snapshot")
@@ -260,7 +272,11 @@ func (s CatalogStore) readPage(ctx context.Context, keys []string) ([]byte, erro
 	if err != nil {
 		return nil, err
 	}
-	return s.Client.Query(ctx, s.table(), query)
+	raw, err := s.Client.Query(ctx, s.table(), query)
+	if err != nil {
+		return nil, fmt.Errorf("source catalog lookup: %w", err)
+	}
+	return raw, nil
 }
 
 func (p *Publisher) Query(ctx context.Context, table string, body []byte) ([]byte, error) {

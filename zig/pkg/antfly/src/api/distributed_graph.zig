@@ -278,7 +278,6 @@ pub const Worker = struct {
             if (!std.mem.eql(u8, source.table, table_name) or !std.mem.eql(u8, source.index, controlled.index_name))
                 return error.UnsupportedQueryRequest;
             controlled.artifact_scope = source.scope;
-            controlled.allow_legacy_wire_fallback = false;
         }
     }
 
@@ -4842,7 +4841,6 @@ const DistributedEdgeReader = struct {
             .max_edges = @intCast(max_edges),
             .max_owned_bytes = @intCast(max_owned_bytes),
             .max_scanned_rows = @intCast(max_scanned_rows),
-            .allow_legacy_wire_fallback = try catalogGraphIndexAllowsLegacyWire(a, self.catalog, table_state.table_name, self.index_name),
         };
         var response = try self.worker.executeGraphGetEdges(a, group_id, table_state.table_name, req, self.consistency);
         errdefer response.deinit(a);
@@ -7038,7 +7036,6 @@ fn executeDistributedTraverse(
                     var step_req = try makeGraphExpandRequestWithAlgebraicMode(alloc, graph_query, frontier, entry.value_ptr.frontier_ids.items, exclude_nodes, @constCast((&[_][]u8{})[0..]), include_paths, algebraic_semiring_selected);
                     step_req.work_limits = req.graph_execution_limits;
                     step_req.ttl_now_ns = req.graph_ttl_now_ns;
-                    step_req.allow_legacy_wire_fallback = try catalogGraphIndexAllowsLegacyWire(alloc, catalog, batch_table, graph_query.query.index_name);
                     step_req.topology_epoch = entry.value_ptr.topology_epoch;
                     step_req.identity_read_generation = entry.value_ptr.identity_read_generation;
                     if (request_work_budget.remaining_physical_edges == 0) return error.GraphExploredEdgesBudgetExceeded;
@@ -7085,13 +7082,6 @@ fn executeDistributedTraverse(
             } else {
                 const fanout_start_ns = platform_time.monotonicNs();
                 if (request_work_budget.remaining_physical_edges == 0) return error.GraphExploredEdgesBudgetExceeded;
-                var allow_legacy_wire_fallback = true;
-                for (batch_entries) |entry| {
-                    if (!(try catalogGraphIndexAllowsLegacyWire(alloc, catalog, entry.table_name, graph_query.query.index_name))) {
-                        allow_legacy_wire_fallback = false;
-                        break;
-                    }
-                }
                 var scratch = @import("antfly_platform").allocator.SynchronizedAllocator.forScratch(alloc);
                 const slots = try executeGraphExpandBatchesParallel(
                     scratch.allocator(),
@@ -7107,7 +7097,6 @@ fn executeDistributedTraverse(
                     req.graph_ttl_now_ns,
                     req.graph_execution_limits,
                     @intCast(@min(request_work_budget.remaining_physical_edges, graph_pattern_mod.default_max_explored_edges)),
-                    allow_legacy_wire_fallback,
                     consistency,
                 );
                 recordGraphParallelFanout(.expand, @intCast(platform_time.monotonicNs() - fanout_start_ns));
@@ -7157,7 +7146,6 @@ fn executeDistributedTraverse(
                 var step_req = try makeGraphExpandRequestWithAlgebraicMode(alloc, graph_query, frontier, entry.value_ptr.frontier_ids.items, exclude_nodes, @constCast((&[_][]u8{})[0..]), include_paths, algebraic_semiring_selected);
                 step_req.work_limits = req.graph_execution_limits;
                 step_req.ttl_now_ns = req.graph_ttl_now_ns;
-                step_req.allow_legacy_wire_fallback = !canonical_batch and try catalogGraphIndexAllowsLegacyWire(alloc, catalog, batch_table, graph_query.query.index_name);
                 step_req.topology_epoch = entry.value_ptr.topology_epoch;
                 step_req.identity_read_generation = entry.value_ptr.identity_read_generation;
                 if (request_work_budget.remaining_physical_edges == 0) return error.GraphExploredEdgesBudgetExceeded;
@@ -8257,7 +8245,6 @@ fn findDistributedShortestPath(
             var step_req = try makeGraphExpandRequestWithAlgebraicMode(alloc, graph_query, layer_items, entry.value_ptr.frontier_ids.items, exclude_node_refs, exclude_edge_keys, true, algebraic_semiring_selected);
             step_req.work_limits = req.graph_execution_limits;
             step_req.ttl_now_ns = req.graph_ttl_now_ns;
-            step_req.allow_legacy_wire_fallback = try catalogGraphIndexAllowsLegacyWire(alloc, catalog, entry.key_ptr.table_name, graph_query.query.index_name);
             if (request_work_budget.remaining_physical_edges == 0) return error.GraphExploredEdgesBudgetExceeded;
             step_req.max_scanned_rows = @intCast(@min(request_work_budget.remaining_physical_edges, graph_pattern_mod.default_max_explored_edges));
             step_req.topology_epoch = entry.value_ptr.topology_epoch;
@@ -8610,8 +8597,7 @@ fn executeIncomingProbe(
     };
     errdefer response.deinit(alloc);
     if (!response.incoming_index_identity.eql(index_identity)) return error.IndexGenerationMismatch;
-    // A legacy peer must never certify a negative using its current clock or
-    // unbounded scans. No legacy wire retry is allowed for this contract.
+    // A negative probe must prove the pinned clock and bounded scan.
     if (response.incoming_ttl_now_ns == null or response.incoming_scanned_rows == null)
         return error.UnsupportedQueryRequest;
     if (response.incoming_ttl_now_ns.? != options.ttl_now_ns or response.incoming_scanned_rows.? > allowance)
@@ -9609,7 +9595,6 @@ fn executeGraphExpandBatchesParallel(
     ttl_now_ns: u64,
     work_limits: graph_work_budget.Limits,
     max_scanned_rows: u32,
-    allow_legacy_wire_fallback: bool,
     consistency: raft_mod.ReadConsistency,
 ) ![]GraphExpandFanoutSlot {
     const slots = try initGraphExpandFanoutSlots(alloc, entries.len);
@@ -9628,7 +9613,6 @@ fn executeGraphExpandBatchesParallel(
             ttl_now_ns_inner: u64,
             work_limits_inner: graph_work_budget.Limits,
             max_scanned_rows_inner: u32,
-            allow_legacy_wire_fallback_inner: bool,
             consistency_inner: raft_mod.ReadConsistency,
         ) void {
             const arena = slot.arena.allocator();
@@ -9648,7 +9632,6 @@ fn executeGraphExpandBatchesParallel(
             step_req.topology_epoch = entry.topology_epoch;
             step_req.work_limits = work_limits_inner;
             step_req.ttl_now_ns = ttl_now_ns_inner;
-            step_req.allow_legacy_wire_fallback = allow_legacy_wire_fallback_inner;
             step_req.max_scanned_rows = max_scanned_rows_inner;
             step_req.identity_read_generation = entry.identity_read_generation;
             slot.result = worker_inner.executeGraphExpand(arena, entry.group_id, entry.table_name, step_req, consistency_inner) catch |err| {
@@ -9676,7 +9659,6 @@ fn executeGraphExpandBatchesParallel(
                 ttl_now_ns,
                 work_limits,
                 max_scanned_rows,
-                allow_legacy_wire_fallback,
                 consistency,
             });
         }
@@ -10503,7 +10485,6 @@ test "distributed graph root probe retires resolved keys between shard waves" {
             try std.testing.expectEqual(state.expect_audience, req.recorded_context_audience != null);
             if (state.expect_audience) {
                 try std.testing.expect(!req.recorded_context_audience_owned);
-                try std.testing.expectError(error.UnsupportedQueryRequest, encodeLegacyGraphHydrateRequest(a, req));
                 const encoded = try encodeGraphHydrateRequest(a, req);
                 defer a.free(encoded);
                 var decoded = try parseGraphHydrateRequest(a, encoded);
@@ -10655,27 +10636,16 @@ fn finalizeHydratedHits(
 }
 
 pub fn encodeGraphHydrateRequest(alloc: std.mem.Allocator, req: GraphHydrateRequest) ![]u8 {
-    return encodeGraphHydrateRequestWithWireMode(alloc, req, false);
-}
-
-pub fn encodeLegacyGraphHydrateRequest(alloc: std.mem.Allocator, req: GraphHydrateRequest) ![]u8 {
-    if (req.recorded_context_audience != null) return error.UnsupportedQueryRequest;
-    if (req.metric_reads.len != 0 or req.metric_index_name.len != 0) return error.GraphMetricGlobalMaterializationRequired;
-    if (req.incoming_index_name.len != 0 and (req.incoming_ttl_now_ns != 0 or req.incoming_max_scanned_rows != graph_pattern_mod.default_max_explored_edges)) return error.UnsupportedQueryRequest;
-    return encodeGraphHydrateRequestWithWireMode(alloc, req, true);
-}
-
-fn encodeGraphHydrateRequestWithWireMode(alloc: std.mem.Allocator, req: GraphHydrateRequest, legacy: bool) ![]u8 {
     const metric_reads = try graphMetricReadJsonAlloc(alloc, req.metric_reads);
     defer if (metric_reads.len > 0) alloc.free(metric_reads);
     try req.validateRecordedAudience();
     const encoded = try jsonStringifyAlloc(alloc, GraphHydrateRequestJson{
         ._recorded_context_audience = req.recorded_context_audience,
         .keys = req.keys,
-        .metric_index_name = if (legacy) null else req.metric_index_name,
-        .metric_index_incarnation = if (legacy) null else req.metric_index_identity.incarnation,
-        .metric_index_config_hash = if (legacy) null else req.metric_index_identity.config_hash,
-        .metric_reads = if (legacy) null else metric_reads,
+        .metric_index_name = req.metric_index_name,
+        .metric_index_incarnation = req.metric_index_identity.incarnation,
+        .metric_index_config_hash = req.metric_index_identity.config_hash,
+        .metric_reads = metric_reads,
         .topology_epoch = req.topology_epoch,
         .identity_read_generation = req.identity_read_generation,
         ._filter_query_json = req.filter_query_json,
@@ -10687,8 +10657,8 @@ fn encodeGraphHydrateRequestWithWireMode(alloc: std.mem.Allocator, req: GraphHyd
         .incoming_index_name = req.incoming_index_name,
         .incoming_index_incarnation = req.incoming_index_identity.incarnation,
         .incoming_index_config_hash = req.incoming_index_identity.config_hash,
-        .incoming_ttl_now_ns = if (legacy or req.incoming_index_name.len == 0) null else req.incoming_ttl_now_ns,
-        .incoming_max_scanned_rows = if (legacy or req.incoming_index_name.len == 0) null else req.incoming_max_scanned_rows,
+        .incoming_ttl_now_ns = if (req.incoming_index_name.len == 0) null else req.incoming_ttl_now_ns,
+        .incoming_max_scanned_rows = if (req.incoming_index_name.len == 0) null else req.incoming_max_scanned_rows,
     });
     if (req.resolved_doc_filter == null) return encoded;
     defer alloc.free(encoded);
@@ -10710,13 +10680,13 @@ pub fn parseGraphHydrateResponse(alloc: std.mem.Allocator, body: []const u8) !Gr
         for (hits) |*hit| hit.deinit(alloc);
         if (hits.len > 0) alloc.free(hits);
     }
-    const metric_scores = if (parsed.value.metric_scores != null and parsed.value.metric_scores.?.len > 0)
-        try alloc.dupe(?f64, parsed.value.metric_scores.?)
+    const metric_scores = if (parsed.value.metric_scores.len > 0)
+        try alloc.dupe(?f64, parsed.value.metric_scores)
     else
         @constCast((&[_]?f64{})[0..]);
     errdefer if (metric_scores.len > 0) alloc.free(metric_scores);
-    const metric_status = if (parsed.value.metric_status != null and parsed.value.metric_status.?.len > 0)
-        try cloneGraphMetricStatuses(alloc, parsed.value.metric_status.?)
+    const metric_status = if (parsed.value.metric_status.len > 0)
+        try cloneGraphMetricStatuses(alloc, parsed.value.metric_status)
     else
         @constCast((&[_]db_mod.types.GraphMetricStatus{})[0..]);
     errdefer db_mod.types.freeGraphMetricStatuses(alloc, metric_status);
@@ -10761,18 +10731,6 @@ test "graph hydrate response wire flattens index identity" {
 const identityGenerationFromResolvedFilterEnvelope = @import("antfly_local_sources").api_local_graph.identityGenerationFromResolvedFilterEnvelope;
 
 pub fn encodeGraphEdgesRequest(alloc: std.mem.Allocator, req: GraphEdgesRequest) ![]u8 {
-    return encodeGraphEdgesRequestWithWireMode(alloc, req, false);
-}
-
-pub fn encodeLegacyGraphEdgesRequest(alloc: std.mem.Allocator, req: GraphEdgesRequest) ![]u8 {
-    if (req.artifact_scope != null) return error.UnsupportedQueryRequest;
-    if (req.keys.len != 0) return error.GraphEdgesBatchUnsupported;
-    if (!req.allow_legacy_wire_fallback or req.max_scanned_rows != graph_pattern_mod.default_max_explored_edges)
-        return error.GraphExploredEdgesBudgetExceeded;
-    return encodeGraphEdgesRequestWithWireMode(alloc, req, true);
-}
-
-fn encodeGraphEdgesRequestWithWireMode(alloc: std.mem.Allocator, req: GraphEdgesRequest, legacy: bool) ![]u8 {
     try validateGraphEdgesTensorAccessPath(alloc, req);
     try validateGraphEdgesReadLimits(req.max_edges, req.max_owned_bytes, req.max_scanned_rows);
     const tensor_path = req.tensor_access_path orelse return error.InvalidQueryRequest;
@@ -10788,17 +10746,23 @@ fn encodeGraphEdgesRequestWithWireMode(alloc: std.mem.Allocator, req: GraphEdges
         .edge_types = req.edge_types,
         .direction = @tagName(req.direction),
         .topology_epoch = req.topology_epoch,
-        .ttl_now_ns = if (legacy) null else req.ttl_now_ns,
+        .ttl_now_ns = req.ttl_now_ns,
         .identity_read_generation = req.identity_read_generation,
         .max_edges = req.max_edges,
         .max_owned_bytes = req.max_owned_bytes,
-        .max_scanned_rows = if (legacy) null else req.max_scanned_rows,
+        .max_scanned_rows = req.max_scanned_rows,
         .tensor_access_path = tensor_path,
         .tensor_program = tensor_program,
     });
 }
 
-pub const parseGraphEdgesRequest = @import("antfly_local_sources").api_local_graph.parseGraphEdgesRequest;
+pub fn parseGraphEdgesRequest(alloc: std.mem.Allocator, body: []const u8) !GraphEdgesRequest {
+    var parsed = try std.json.parseFromSlice(GraphEdgesRequestJson, alloc, body, .{});
+    defer parsed.deinit();
+    // A remote worker must use the coordinator's exact clock and allowance.
+    if (parsed.value.ttl_now_ns == null or parsed.value.max_scanned_rows == null) return error.MissingField;
+    return @import("antfly_local_sources").api_local_graph.graphEdgesRequestFromJson(alloc, parsed.value);
+}
 
 const validateGraphEdgesReadLimits = @import("antfly_local_sources").api_local_graph.validateGraphEdgesReadLimits;
 
@@ -10909,7 +10873,7 @@ pub fn parseGraphEdgesResponseWithScratch(alloc: std.mem.Allocator, scratch_allo
     }
     _ = try scanner.next();
     if (try scanner.next() != .end_of_document or seen & 1 == 0) return error.InvalidGraphEdgesResponse;
-    const counted = scanned_rows orelse @as(u32, graph_pattern_mod.default_max_explored_edges);
+    const counted = scanned_rows orelse return error.InvalidGraphEdgesResponse;
     if ((partial_key == null) != (continuation == null) or (partial_key == null and partial_edges.items.len != 0)) return error.InvalidGraphEdgesResponse;
     if (counted < edges.items.len + partial_edges.items.len or (offsets == null) != (scans == null)) return error.InvalidGraphEdgesResponse;
     if (offsets) |values| if (values.len != 0) {
@@ -13167,40 +13131,6 @@ fn catalogGraphIndexNeedsCanonicalEdgeReads(
     return false;
 }
 
-/// The old graph wire format has no contributor identity or shard-wide TTL
-/// clock. Only one full-range, direct, untimed shard can use it safely.
-pub fn catalogGraphIndexAllowsLegacyWire(
-    alloc: std.mem.Allocator,
-    catalog: table_catalog.CatalogSource,
-    table_name: []const u8,
-    index_name: []const u8,
-) !bool {
-    var snapshot = try catalog.adminSnapshot();
-    defer catalog.freeAdminSnapshot(&snapshot);
-    const table = tables_api.findTableByName(&snapshot, table_name) orelse return false;
-    if (snapshot.split_transitions.len != 0 or snapshot.merge_transitions.len != 0) return false;
-    var full_ranges: usize = 0;
-    for (snapshot.ranges) |range| {
-        if (range.table_id != table.table_id) continue;
-        if (range.start_key.len != 0 or range.end_key != null) return false;
-        full_ranges += 1;
-    }
-    if (full_ranges != 1) return false;
-    var lookup = (try indexes_api.lookupSingleIndexConfig(alloc, table.indexes_json, index_name)) orelse return false;
-    defer lookup.deinit();
-    if (indexes_api.inferIndexType(index_name, lookup.config) != .graph or lookup.config != .object) return false;
-    const config = lookup.config.object;
-    if (config.contains("ttl") or config.contains("ttl_duration") or
-        config.contains("source") or config.contains("sources") or config.contains("artifact")) return false;
-    if (config.get("edge_types")) |edge_types| {
-        if (edge_types != .array) return false;
-        for (edge_types.array.items) |edge_type| {
-            if (edge_type != .object or edge_type.object.contains("field")) return false;
-        }
-    }
-    return true;
-}
-
 fn catalogTableHasGraphIndex(
     alloc: std.mem.Allocator,
     catalog: table_catalog.CatalogSource,
@@ -13216,7 +13146,7 @@ fn catalogTableHasGraphIndex(
     return indexes_api.inferIndexType(index_name, lookup.config) == .graph;
 }
 
-test "legacy graph wire admits direct indexes and fences contributor indexes" {
+test "graph edge reads distinguish direct and contributor indexes" {
     const FakeCatalog = struct {
         const indexes_json =
             \\{"direct":{"type":"graph"},"ttl_graph":{"type":"graph","ttl":{"duration":"7d"}},"sourced":{"type":"graph","sources":[{"artifact_name":"edges"}]},"field_graph":{"type":"graph","edge_types":[{"name":"links","field":"links"}]}}
@@ -13259,13 +13189,13 @@ test "legacy graph wire admits direct indexes and fences contributor indexes" {
     };
     const alloc = std.testing.allocator;
     const catalog = FakeCatalog.iface();
-    try std.testing.expect(try catalogGraphIndexAllowsLegacyWire(alloc, catalog, "docs", "direct"));
-    try std.testing.expect(!try catalogGraphIndexAllowsLegacyWire(alloc, catalog, "sharded", "direct"));
-    for ([_][]const u8{ "ttl_graph", "sourced", "field_graph", "missing" }) |name|
-        try std.testing.expect(!try catalogGraphIndexAllowsLegacyWire(alloc, catalog, "docs", name));
+    for ([_][]const u8{ "docs", "sharded" }) |name| {
+        try std.testing.expect(try catalogTableHasGraphIndex(alloc, catalog, name, "direct"));
+        try std.testing.expect(!try catalogGraphIndexNeedsCanonicalEdgeReads(alloc, catalog, name, "direct"));
+    }
+    try std.testing.expect(!try catalogTableHasGraphIndex(alloc, catalog, "docs", "missing"));
     for ([_][]const u8{ "ttl_graph", "sourced", "field_graph" }) |name|
         try std.testing.expect(try catalogGraphIndexNeedsCanonicalEdgeReads(alloc, catalog, "docs", name));
-    try std.testing.expect(!try catalogGraphIndexNeedsCanonicalEdgeReads(alloc, catalog, "docs", "direct"));
 }
 
 test "cross-table graph index availability fails closed for terminal expansion" {
@@ -13458,25 +13388,12 @@ fn validateDistributedPathMetricExecution(query: graph_query_mod.GraphQuery) !vo
         return error.GraphMetricGlobalMaterializationRequired;
 }
 
-pub fn encodeGraphExpandRequest(alloc: std.mem.Allocator, req: GraphExpandRequest) ![]u8 {
-    return encodeGraphExpandRequestWithWireMode(alloc, req, false);
-}
-
 fn graphExpandWireLimits(req: GraphExpandRequest) ?graph_work_budget.Limits {
     const limits = req.work_limits orelse return null;
     return if (std.meta.eql(limits, graph_work_budget.Limits{})) null else limits;
 }
 
-pub fn encodeLegacyGraphExpandRequest(alloc: std.mem.Allocator, req: GraphExpandRequest) ![]u8 {
-    // An old worker cannot honor non-default execution policy. Never silently
-    // drop it while negotiating the legacy wire format.
-    if (graphExpandWireLimits(req) != null) return error.UnsupportedQueryRequest;
-    if (!req.allow_legacy_wire_fallback or req.max_scanned_rows != graph_pattern_mod.default_max_explored_edges)
-        return error.GraphExploredEdgesBudgetExceeded;
-    return encodeGraphExpandRequestWithWireMode(alloc, req, true);
-}
-
-fn encodeGraphExpandRequestWithWireMode(alloc: std.mem.Allocator, req: GraphExpandRequest, legacy: bool) ![]u8 {
+pub fn encodeGraphExpandRequest(alloc: std.mem.Allocator, req: GraphExpandRequest) ![]u8 {
     try validateGraphExpandTensorAccessPath(alloc, req);
     if (req.max_scanned_rows == 0 or req.max_scanned_rows > graph_pattern_mod.default_max_explored_edges)
         return error.InvalidQueryRequest;
@@ -13525,9 +13442,9 @@ fn encodeGraphExpandRequestWithWireMode(alloc: std.mem.Allocator, req: GraphExpa
         .include_metric_status = req.include_metric_status,
         .defer_result_limit = req.defer_result_limit,
         .topology_epoch = req.topology_epoch,
-        .ttl_now_ns = if (legacy) null else req.ttl_now_ns,
-        .max_scanned_rows = if (legacy) null else req.max_scanned_rows,
-        .work_limits = if (legacy) null else graphExpandWireLimits(req),
+        .ttl_now_ns = req.ttl_now_ns,
+        .max_scanned_rows = req.max_scanned_rows,
+        .work_limits = graphExpandWireLimits(req),
         .identity_read_generation = req.identity_read_generation,
         .params = .{
             .edge_types = req.params.edge_types,
@@ -15238,12 +15155,7 @@ test "distributed graph expansion charges physical rows with no visible nodes" {
     try std.testing.expectEqual(@as(usize, 5), budget.remaining_edges);
     try std.testing.expectError(error.GraphWorkBudgetExceeded, consumeDistributedExpansionWork(&budget, decoded));
 
-    var legacy = try parseGraphExpandResponse(alloc, "{\"expansions\":[]}");
-    defer legacy.deinit(alloc);
-    try std.testing.expectEqual(@as(u32, @intCast(graph_pattern_mod.default_max_explored_edges)), legacy.scanned_rows);
-    var legacy_budget = graph_pattern_mod.WorkBudget.init(10, graph_pattern_mod.default_max_explored_edges);
-    try consumeDistributedExpansionWork(&legacy_budget, legacy);
-    try std.testing.expectEqual(@as(usize, 0), legacy_budget.remaining_physical_edges);
+    try std.testing.expectError(error.MissingField, parseGraphExpandResponse(alloc, "{\"expansions\":[]}"));
 }
 
 test "artifact graph expansion scopes every named traversal before fanout" {
@@ -15278,7 +15190,6 @@ test "artifact graph expansion scopes every named traversal before fanout" {
             const scope = request.artifact_scope orelse return error.MissingArtifactScope;
             try std.testing.expectEqual(47, scope.incarnation);
             try std.testing.expectEqualStrings("facts", scope.audience.artifacts[0]);
-            try std.testing.expect(!request.allow_legacy_wire_fallback);
             self.paged = true;
             return error.GraphEdgesBatchUnsupported;
         }
@@ -15297,7 +15208,6 @@ test "artifact graph expansion scopes every named traversal before fanout" {
             try std.testing.expectEqual(47, scope.incarnation);
             try std.testing.expectEqualStrings("facts", scope.audience.artifacts[0]);
             try std.testing.expectEqualStrings("t:1", scope.audience.allowed_source_ids[0]);
-            try std.testing.expect(!request.allow_legacy_wire_fallback);
             self.seen[if (std.mem.eql(u8, request.key, "a")) @as(usize, 0) else 1] = true;
             return .{ .edges = &.{} };
         }
@@ -15703,12 +15613,11 @@ test "artifact graph expansion binds audience and incarnation through the worker
         .tensor_program = try graphEdgesTensorProgramEnvelopeAlloc(alloc, "relations"),
     };
     defer req.deinit(alloc);
-    req.allow_legacy_wire_fallback = true;
     req.artifact_scope = .{ .audience = audience, .incarnation = 47 };
-    try std.testing.expectError(error.UnsupportedQueryRequest, encodeLegacyGraphEdgesRequest(alloc, req));
     var parsed = blk: {
         const wire = try encodeGraphEdgesRequest(alloc, req);
         defer alloc.free(wire);
+        try expectGraphFieldRequired(parseGraphEdgesRequest, wire, "max_scanned_rows");
         break :blk try parseGraphEdgesRequest(alloc, wire);
     };
     defer parsed.deinit(alloc);
@@ -15721,7 +15630,17 @@ test "artifact graph expansion binds audience and incarnation through the worker
     try std.testing.expectError(error.InvalidQueryRequest, encodeGraphEdgesRequest(alloc, req));
 }
 
-test "legacy graph expansion wire omits new controls and remains budget fenced" {
+fn expectGraphFieldRequired(comptime parse: anytype, wire: []const u8, field: []const u8) !void {
+    const alloc = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, wire, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.object.orderedRemove(field));
+    const incomplete = try jsonStringifyAlloc(alloc, parsed.value);
+    defer alloc.free(incomplete);
+    try std.testing.expectError(error.MissingField, parse(alloc, incomplete));
+}
+
+test "graph expansion wire requires a pinned clock and physical scan budget" {
     const alloc = std.testing.allocator;
     var frontier = [_]FrontierState{.{ .key = try alloc.dupe(u8, "doc:a") }};
     defer frontier[0].deinit(alloc);
@@ -15730,22 +15649,16 @@ test "legacy graph expansion wire omits new controls and remains budget fenced" 
         .query = .{ .query_type = .neighbors, .index_name = "graph_idx", .start_nodes = .{ .keys = &.{"doc:a"} } },
     }, frontier[0..], &.{0}, &.{}, &.{}, false);
     defer req.deinit(alloc);
-    req.allow_legacy_wire_fallback = true;
     req.ttl_now_ns = 42;
-    const wire = try encodeLegacyGraphExpandRequest(alloc, req);
+    req.max_scanned_rows = 23;
+    const wire = try encodeGraphExpandRequest(alloc, req);
     defer alloc.free(wire);
-    try std.testing.expect(std.mem.indexOf(u8, wire, "\"ttl_now_ns\"") == null);
-    try std.testing.expect(std.mem.indexOf(u8, wire, "\"max_scanned_rows\"") == null);
     var parsed = try parseGraphExpandRequest(alloc, wire);
     defer parsed.deinit(alloc);
-    try std.testing.expectEqual(@as(u64, 0), parsed.ttl_now_ns);
-    try std.testing.expectEqual(@as(u32, @intCast(graph_pattern_mod.default_max_explored_edges)), parsed.max_scanned_rows);
-    try std.testing.expect(parsed.legacy_wire_request);
-    const legacy_response = try encodeGraphExpandResponseForWire(alloc, .{ .expansions = &.{}, .scanned_rows = 3 }, parsed.legacy_wire_request);
-    defer alloc.free(legacy_response);
-    try std.testing.expect(std.mem.indexOf(u8, legacy_response, "\"scanned_rows\"") == null);
-    req.max_scanned_rows -= 1;
-    try std.testing.expectError(error.GraphExploredEdgesBudgetExceeded, encodeLegacyGraphExpandRequest(alloc, req));
+    try std.testing.expectEqual(req.ttl_now_ns, parsed.ttl_now_ns);
+    try std.testing.expectEqual(req.max_scanned_rows, parsed.max_scanned_rows);
+    try expectGraphFieldRequired(parseGraphExpandRequest, wire, "ttl_now_ns");
+    try expectGraphFieldRequired(parseGraphExpandRequest, wire, "max_scanned_rows");
 }
 
 test "distributed graph expand request preserves algebraic semiring planning flag" {
@@ -15830,7 +15743,7 @@ test "distributed graph expand request preserves algebraic semiring planning fla
     try std.testing.expectEqual(@as(usize, 300_000), search.graph_execution_limits.max_intermediate_states);
     try std.testing.expectEqual(@as(usize, 128 * 1024 * 1024), search.graph_execution_limits.max_retained_state_bytes);
     try std.testing.expectEqual(@as(usize, 23), search.graph_execution_limits.max_explored_edges);
-    try std.testing.expectError(error.UnsupportedQueryRequest, encodeLegacyGraphExpandRequest(alloc, req));
+    try expectGraphFieldRequired(parseGraphExpandRequest, encoded, "max_scanned_rows");
     try std.testing.expect(parsed.resolved_doc_filter != null);
     try std.testing.expect(parsed.resolved_doc_filter_owned);
     try std.testing.expect(parsed.resolved_doc_filter_wire_context.?.namespace.eql(.{ .table_id = 1, .shard_id = 2, .range_id = 3 }));
@@ -16179,6 +16092,8 @@ test "distributed graph expand request rejects semiring flag without typed acces
         \\  "name": "walk",
         \\  "index_name": "graph_idx",
         \\  "frontier": [{"id": 0, "key": "doc:a"}],
+        \\  "ttl_now_ns": 42,
+        \\  "max_scanned_rows": 23,
         \\  "params": {"algebraic_semiring": true}
         \\}
     ;
@@ -16254,7 +16169,7 @@ test "distributed graph edges request preserves typed graph edge access path" {
     try std.testing.expectError(error.InvalidQueryRequest, encodeGraphEdgesRequest(alloc, parsed));
 }
 
-test "legacy graph edges request requires the full physical scan ceiling" {
+test "graph edges wire requires a pinned clock and physical scan budget" {
     const alloc = std.testing.allocator;
     var req = GraphEdgesRequest{
         .index_name = try alloc.dupe(u8, "graph_idx"),
@@ -16262,19 +16177,18 @@ test "legacy graph edges request requires the full physical scan ceiling" {
         .direction = .out,
         .tensor_access_path = try cloneGraphTensorAccessPathAlloc(alloc, algebraic_ir.graphEdgeAccessPath("graph_idx")),
         .tensor_program = try graphEdgesTensorProgramEnvelopeAlloc(alloc, "graph_idx"),
-        .allow_legacy_wire_fallback = true,
     };
     defer req.deinit(alloc);
-    const wire = try encodeLegacyGraphEdgesRequest(alloc, req);
+    req.ttl_now_ns = 42;
+    req.max_scanned_rows = 23;
+    const wire = try encodeGraphEdgesRequest(alloc, req);
     defer alloc.free(wire);
-    try std.testing.expect(std.mem.indexOf(u8, wire, "\"ttl_now_ns\"") == null);
-    try std.testing.expect(std.mem.indexOf(u8, wire, "\"max_scanned_rows\"") == null);
     var parsed = try parseGraphEdgesRequest(alloc, wire);
     defer parsed.deinit(alloc);
-    try std.testing.expect(parsed.legacy_wire_request);
-    try std.testing.expectEqual(@as(u32, graph_pattern_mod.default_max_explored_edges), parsed.max_scanned_rows);
-    req.max_scanned_rows -= 1;
-    try std.testing.expectError(error.GraphExploredEdgesBudgetExceeded, encodeLegacyGraphEdgesRequest(alloc, req));
+    try std.testing.expectEqual(req.ttl_now_ns, parsed.ttl_now_ns);
+    try std.testing.expectEqual(req.max_scanned_rows, parsed.max_scanned_rows);
+    try expectGraphFieldRequired(parseGraphEdgesRequest, wire, "ttl_now_ns");
+    try expectGraphFieldRequired(parseGraphEdgesRequest, wire, "max_scanned_rows");
 }
 
 test "distributed graph edge reader routes outgoing and fans out incoming adjacency" {
@@ -16918,14 +16832,8 @@ test "distributed graph edges response round trips owned edges" {
     const encoded = try encodeGraphEdgesResponse(alloc, .{ .edges = edges[0..], .scanned_rows = 3 });
     defer alloc.free(encoded);
     try std.testing.expectError(error.InvalidGraphEdgesResponse, encodeGraphEdgesResponse(alloc, .{ .edges = edges[0..], .scanned_rows = 0 }));
-    var legacy = try parseGraphEdgesResponse(alloc, "{\"edges\":[]}");
-    defer legacy.deinit(alloc);
-    try std.testing.expectEqual(@as(u32, graph_pattern_mod.default_max_explored_edges), legacy.scanned_rows);
-    const legacy_wire = try encodeGraphEdgesResponseForWire(alloc, .{ .edges = edges[0..], .scanned_rows = 3 }, true);
-    defer alloc.free(legacy_wire);
-    try std.testing.expect(std.mem.indexOf(u8, legacy_wire, "\"scanned_rows\"") == null);
-    try std.testing.expect(std.mem.indexOf(u8, legacy_wire, "\"winner_rank\"") == null);
-    try std.testing.expect(std.mem.indexOf(u8, legacy_wire, "\"winner_key_hex\"") == null);
+    try std.testing.expectError(error.InvalidGraphEdgesResponse, parseGraphEdgesResponse(alloc, "{\"edges\":[]}"));
+    try std.testing.expectError(error.InvalidGraphEdgesResponse, parseGraphEdgesResponse(alloc, "{\"edges\":[],\"scanned_rows\":null}"));
 
     const FailureCase = struct {
         fn run(allocator: std.mem.Allocator, body: []const u8) !void {
@@ -19613,7 +19521,8 @@ test "graph hydrate incoming probe wire carries pinned clock and physical allowa
     defer decoded.deinit(alloc);
     try std.testing.expectEqual(request.incoming_ttl_now_ns, decoded.incoming_ttl_now_ns);
     try std.testing.expectEqual(request.incoming_max_scanned_rows, decoded.incoming_max_scanned_rows);
-    try std.testing.expectError(error.UnsupportedQueryRequest, encodeLegacyGraphHydrateRequest(alloc, request));
+    try expectGraphFieldRequired(parseGraphHydrateRequest, encoded, "incoming_ttl_now_ns");
+    try expectGraphFieldRequired(parseGraphHydrateRequest, encoded, "incoming_max_scanned_rows");
     const response_bytes = try encodeGraphHydrateResponse(alloc, .{
         .incoming_index_identity = request.incoming_index_identity,
         .incoming_ttl_now_ns = request.incoming_ttl_now_ns,
@@ -19628,17 +19537,8 @@ test "graph hydrate incoming probe wire carries pinned clock and physical allowa
     try std.testing.expectEqual(@as(?u32, 11), response.incoming_scanned_rows);
     try std.testing.expectEqualSlices(bool, &.{false}, response.has_incoming);
     try std.testing.expectEqualSlices(bool, &.{true}, response.has_physical_incoming);
-    var legacy = try parseGraphHydrateResponse(alloc, "{}");
-    defer legacy.deinit(alloc);
-    try std.testing.expect(legacy.incoming_ttl_now_ns == null);
-    try std.testing.expect(legacy.incoming_scanned_rows == null);
+    try std.testing.expectError(error.MissingField, parseGraphHydrateResponse(alloc, "{}"));
 }
-
-pub const encodeGraphHydrateResponseForWire = @import("antfly_local_sources").api_local_graph.encodeGraphHydrateResponseForWire;
-
-pub const encodeGraphEdgesResponseForWire = @import("antfly_local_sources").api_local_graph.encodeGraphEdgesResponseForWire;
-
-pub const encodeGraphExpandResponseForWire = @import("antfly_local_sources").api_local_graph.encodeGraphExpandResponseForWire;
 
 test "artifact graph expansion and graph hydration recheck the recorded audience independently" {
     const alloc = std.testing.allocator;
@@ -19652,7 +19552,6 @@ test "artifact graph expansion and graph hydration recheck the recorded audience
             const store: *dependencies.MemoryStore = @ptrCast(@alignCast(ptr));
             try std.testing.expectEqualStrings("docs", table);
             try std.testing.expect(!request.recorded_context_audience_owned);
-            try std.testing.expectError(error.UnsupportedQueryRequest, encodeLegacyGraphHydrateRequest(a, request));
             var decoded = blk: {
                 const wire = try encodeGraphHydrateRequest(a, request);
                 defer a.free(wire);
@@ -19706,34 +19605,32 @@ test "artifact graph expansion and graph hydration recheck the recorded audience
     worker.artifact_source.?.scope.audience.allowed_source_ids = &.{ "t:1", "t:2" };
     var permitted = try worker.executeGraphHydrate(alloc, 1, "docs", req, .read_index);
     defer permitted.deinit(alloc);
-    try std.testing.expectError(error.InvalidQueryRequest, parseGraphHydrateRequest(alloc,
+    try std.testing.expectError(error.MissingField, parseGraphHydrateRequest(alloc,
         \\{"keys":["target"],"_recorded_context_audience":{"artifacts":["summary"],"allowed_source_ids":[]}}
     ));
     try std.testing.expectError(error.InvalidQueryRequest, parseGraphHydrateRequest(alloc,
-        \\{"keys":["target"],"metric_reads":[],"_recorded_context_audience":{"artifacts":["summary"],"allowed_source_ids":["t:2","t:1"]}}
+        \\{"keys":["target"],"metric_index_name":"","metric_index_incarnation":0,"metric_index_config_hash":0,"metric_reads":[],"_recorded_context_audience":{"artifacts":["summary"],"allowed_source_ids":["t:2","t:1"]}}
     ));
 }
 
-test "legacy graph hydrate wire omits metric fields in both directions" {
+test "graph hydrate wire requires metric fields in both directions" {
     const alloc = std.testing.allocator;
     var req = GraphHydrateRequest{ .keys = try dupKeys(alloc, &.{"doc:a"}) };
     defer req.deinit(alloc);
-    const encoded = try encodeLegacyGraphHydrateRequest(alloc, req);
+    const encoded = try encodeGraphHydrateRequest(alloc, req);
     defer alloc.free(encoded);
-    try std.testing.expect(std.mem.indexOf(u8, encoded, "\"metric_index_name\"") == null);
-    try std.testing.expect(std.mem.indexOf(u8, encoded, "\"metric_reads\"") == null);
-    var parsed = try parseGraphHydrateRequest(alloc, encoded);
-    defer parsed.deinit(alloc);
-    try std.testing.expect(parsed.legacy_wire_request);
-    const response = try encodeGraphHydrateResponseForWire(alloc, .{}, parsed.legacy_wire_request);
+    for ([_][]const u8{ "metric_index_name", "metric_index_incarnation", "metric_index_config_hash", "metric_reads" }) |field|
+        try expectGraphFieldRequired(parseGraphHydrateRequest, encoded, field);
+    const response = try encodeGraphHydrateResponse(alloc, .{});
     defer alloc.free(response);
-    try std.testing.expect(std.mem.indexOf(u8, response, "\"metric_scores\"") == null);
-    try std.testing.expect(std.mem.indexOf(u8, response, "\"metric_status\"") == null);
-    var legacy_response = try parseGraphHydrateResponse(alloc, response);
-    defer legacy_response.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 0), legacy_response.metric_scores.len);
+    try expectGraphFieldRequired(parseGraphHydrateResponse, response, "metric_scores");
+    try expectGraphFieldRequired(parseGraphHydrateResponse, response, "metric_status");
     req.metric_reads = try dupGraphMetricReads(alloc, &.{.{ .name = "rank" }});
-    try std.testing.expectError(error.GraphMetricGlobalMaterializationRequired, encodeLegacyGraphHydrateRequest(alloc, req));
+    const with_metrics = try encodeGraphHydrateRequest(alloc, req);
+    defer alloc.free(with_metrics);
+    var parsed = try parseGraphHydrateRequest(alloc, with_metrics);
+    defer parsed.deinit(alloc);
+    try std.testing.expectEqualStrings("rank", parsed.metric_reads[0].name);
 }
 
 test "distributed graph metric post processing applies max results after filter and order shared columns rollback" {
@@ -20585,9 +20482,9 @@ test "distributed graph metric post processing applies max results after filter 
     const Runner = struct {
         fn run(a: std.mem.Allocator, uniform: bool) !void {
             const input = if (uniform)
-                "{\"expansions\":[{\"frontier_id\":0,\"frontier_key\":\"root\",\"name\":\"g\",\"total\":2,\"nodes\":[{\"key\":\"a\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":3}]},{\"key\":\"b\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":null}]}]}]}"
+                "{\"scanned_rows\":3,\"expansions\":[{\"frontier_id\":0,\"frontier_key\":\"root\",\"name\":\"g\",\"total\":2,\"nodes\":[{\"key\":\"a\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":3}]},{\"key\":\"b\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":null}]}]}]}"
             else
-                "{\"expansions\":[{\"frontier_id\":0,\"frontier_key\":\"root\",\"name\":\"g\",\"total\":2,\"nodes\":[{\"key\":\"a\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":3}]},{\"key\":\"b\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"degree\",\"score\":null}]}]}]}";
+                "{\"scanned_rows\":3,\"expansions\":[{\"frontier_id\":0,\"frontier_key\":\"root\",\"name\":\"g\",\"total\":2,\"nodes\":[{\"key\":\"a\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":3}]},{\"key\":\"b\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"degree\",\"score\":null}]}]}]}";
             const wire = try a.dupe(u8, input);
             var wire_owned = true;
             defer if (wire_owned) a.free(wire);
@@ -20685,7 +20582,7 @@ test "distributed graph metric post processing applies max results after filter 
             defer decoded.deinit(a);
             a.free(wire);
             wire_owned = false;
-            expected.value.scanned_rows = decoded.scanned_rows;
+            try std.testing.expectEqual(expected.value.scanned_rows, decoded.scanned_rows);
             for (expected.value.expansions) |expansion| {
                 for (@constCast(expansion.nodes)) |*node| {
                     node.metrics_owned = false;
@@ -20700,13 +20597,13 @@ test "distributed graph metric post processing applies max results after filter 
         }
     };
     const cases = [_][]const u8{
-        "{\"scanned_rows\":null,\"expansions\":[]}",
+        "{\"scanned_rows\":0,\"expansions\":[]}",
         "{\"expansions\":[{\"nodes\":[{\"metrics\":[{\"score\":null,\"name\":\"r\\u0061nk\"}],\"distance\":1,\"depth\":1,\"key\":\"a\\u002fb\",\"path\":[\"s\",\"a/b\"],\"path_tables\":[null,\"t\"],\"provenance\":[\"p\\u002fq\"],\"table\":\"t\"}],\"metric_status\":[{\"name\":\"rank\",\"build_worker_id\":\"w\\u002f1\",\"last_error\":\"detail\"}],\"hits\":[{\"id\":\"a/b\",\"score\":2}],\"total\":1,\"name\":\"g\",\"frontier_key\":\"s\",\"frontier_id\":0}],\"scanned_rows\":3}",
-        "{\"expansions\":[{\"frontier_id\":0,\"frontier_key\":\"s\",\"name\":\"g\",\"total\":3,\"nodes\":[{\"key\":\"a\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":2}]},{\"key\":\"b\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":3}]},{\"key\":\"c\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"degree\",\"score\":null},{\"name\":\"rank\",\"score\":4}]}]}]}",
+        "{\"scanned_rows\":3,\"expansions\":[{\"frontier_id\":0,\"frontier_key\":\"s\",\"name\":\"g\",\"total\":3,\"nodes\":[{\"key\":\"a\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":2}]},{\"key\":\"b\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":3}]},{\"key\":\"c\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"degree\",\"score\":null},{\"name\":\"rank\",\"score\":4}]}]}]}",
     };
     const inaccurate = [_][]const u8{
-        "{\"expansions\":[{\"frontier_id\":0,\"frontier_key\":\"s\",\"name\":\"g\",\"total\":0,\"nodes\":[{\"key\":\"a\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":3}]},{\"key\":\"b\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":4}]}]}]}",
-        "{\"expansions\":[{\"frontier_id\":0,\"frontier_key\":\"s\",\"name\":\"g\",\"total\":1000000,\"nodes\":[{\"key\":\"a\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":3}]}]}]}",
+        "{\"scanned_rows\":3,\"expansions\":[{\"frontier_id\":0,\"frontier_key\":\"s\",\"name\":\"g\",\"total\":0,\"nodes\":[{\"key\":\"a\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":3}]},{\"key\":\"b\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":4}]}]}]}",
+        "{\"scanned_rows\":3,\"expansions\":[{\"frontier_id\":0,\"frontier_key\":\"s\",\"name\":\"g\",\"total\":1000000,\"nodes\":[{\"key\":\"a\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":3}]}]}]}",
     };
     for (inaccurate) |body| {
         try Runner.run(std.testing.allocator, body);
@@ -20718,6 +20615,7 @@ test "distributed graph metric post processing applies max results after filter 
     }
     const bad = [_][]const u8{
         "{}",
+        "{\"scanned_rows\":null,\"expansions\":[]}",
         "{\"expansions\":[],\"extra\":0}",
         "{\"expansions\":[],\"expansions\":[]}",
         "{\"expansions\":null}",
@@ -20806,7 +20704,7 @@ fn parseGraphExpandResponseBeforeStreaming(alloc: std.mem.Allocator, body: []con
 
     // Older workers did not report physical scans. Their local expansion is
     // bounded by the default per-shard ceiling, so charge that whole ceiling.
-    return .{ .expansions = expansions, .scanned_rows = parsed.value.scanned_rows orelse @intCast(graph_pattern_mod.default_max_explored_edges) };
+    return .{ .expansions = expansions, .scanned_rows = parsed.value.scanned_rows };
 }
 
 test "distributed graph metric post processing applies max results after filter and order streaming underestimated growth" {

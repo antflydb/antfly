@@ -1538,7 +1538,6 @@ def test_seed_write_recovers_only_an_observed_commit():
 
 class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
     pgwire_idle_timeout_ms = None
-    enroll_quepaxa_roots = True
     auth_enabled = True
     previous_metadata_index = 2
     previous_data_index = 2

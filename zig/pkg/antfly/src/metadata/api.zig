@@ -14,7 +14,6 @@
 // limitations under the License.
 
 const std = @import("std");
-const platform_time = @import("antfly_platform").time;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const metadata_state = @import("state.zig");
 const metadata_reconciler = @import("reconciler.zig");
@@ -37,10 +36,46 @@ pub const MetadataRaftVoterSetFingerprint = [table_manager.voter_set_fingerprint
 /// replaced metadata group from superseding current control-plane work.
 pub const CatalogMutationStamp = @import("antfly_local_sources").metadata_catalog_mutation_stamp.CatalogMutationStamp;
 
+/// Version 1 covers timeline activation, complete split parents, and both
+/// Raft and mounted split formats. It never enables data-plane activation.
+pub const statement_decoder_header = "X-Antfly-Statement-Decoder";
+pub const statement_decoder_version = "1";
+
+pub fn observedStatementDecoder(headers: anytype) bool {
+    var seen = false;
+    for (headers) |header| {
+        if (!std.ascii.eqlIgnoreCase(header.name, statement_decoder_header)) continue;
+        if (seen or !std.mem.eql(u8, header.value, statement_decoder_version)) return false;
+        seen = true;
+    }
+    return seen;
+}
+
+test "metadata table topology protocol requires one exact statement decoder vote" {
+    const H = struct { name: []const u8 = statement_decoder_header, value: []const u8 = "1" };
+    const vote = H{ .name = "x-antfly-statement-decoder" };
+    try std.testing.expect(observedStatementDecoder(&[_]H{vote}));
+    try std.testing.expect(!observedStatementDecoder(&[_]H{}));
+    try std.testing.expect(!observedStatementDecoder(&[_]H{ .{}, vote }));
+    for ([_][]const u8{ "", "0", "01", "2", "1, 1", "1 " }) |invalid| {
+        try std.testing.expect(!observedStatementDecoder(&[_]H{.{ .value = invalid }}));
+        try std.testing.expect(!observedStatementDecoder(&[_]H{ vote, .{ .value = invalid } }));
+    }
+    // Even the full set of former headers predates the unified contract.
+    try std.testing.expect(!observedStatementDecoder(&[_]H{
+        .{ .name = "X-Antfly-Statement-Timeline-Decoder" },
+        .{ .name = "X-Antfly-Statement-Split-Decoder-V5" },
+        .{ .name = "X-Antfly-Mounted-Timeline-Decoder-V1" },
+        .{ .name = "X-Antfly-Statement-Split-Parents-V1" },
+        .{ .name = "X-Antfly-Mounted-Split-Decoder-V2" },
+    }));
+}
+
 /// Allocation-free subset of `/status` used by rolling-upgrade admission
 /// probes. Keeping this separate from MetadataStatus avoids parsing and
 /// retaining unrelated status strings on every table DDL operation.
 pub const TableTopologyProtocolStatus = struct {
+    statement_decoder: bool = false,
     metadata_group_id: u64,
     table_topology_protocol_version: u16 = 0,
     metadata_incarnation: ?MetadataClusterIncarnation = null,
@@ -341,6 +376,60 @@ pub const AdminSnapshot = struct {
     split_observations: []transition_state.SplitObservationRecord = &.{},
     merge_observations: []transition_state.MergeObservationRecord = &.{},
     merged_group_statuses: []metadata_reconciler.MergedGroupStatus = &.{},
+
+    pub const Readiness = enum { quorum, all };
+
+    pub fn tableReady(snapshot: *const AdminSnapshot, table: *const table_manager.TableRecord, required: Readiness) bool {
+        if (table.awaitingStatementTimeline()) return false;
+        if (table.storage.engine == .object or table.sql_persistence != null) return true;
+        var has_range = false;
+        for (snapshot.ranges) |range| {
+            if (range.table_id != table.table_id) continue;
+            has_range = true;
+            if (!snapshot.rangeReady(range.group_id, required)) return false;
+        }
+        return has_range;
+    }
+
+    // Structural reconciliation can publish the catalog entry before all
+    // groups can serve. QuePaxa publishes voter evidence without a Raft leader.
+    pub fn rangeReady(snapshot: *const AdminSnapshot, group_id: u64, required: Readiness) bool {
+        const merged = for (snapshot.merged_group_statuses) |status| {
+            if (status.group_id == group_id) break status;
+        } else return false;
+        if (merged.joint_consensus or merged.transition_pending or merged.restore_pending or
+            (merged.replay_required and !merged.replay_caught_up)) return false;
+        if (required == .all and (merged.updated_at_millis == 0 or
+            (merged.voter_count_known and merged.healthy_voter_reports < merged.voter_count))) return false;
+        var quepaxa: ?bool = null;
+        var placed: usize = 0;
+        var healthy: usize = 0;
+        var leader_ready = false;
+        for (snapshot.placement_intents) |intent| {
+            if (intent.record.group_id != group_id) continue;
+            const leaderless = intent.record.bootstrap_mode == .quepaxa_genesis;
+            if (quepaxa != null and quepaxa.? != leaderless) return false;
+            quepaxa = leaderless;
+            placed += 1;
+            const owner = for (snapshot.stores) |store| {
+                if (store.store_id == intent.store_id) break store;
+            } else continue;
+            if (!owner.live or !std.mem.eql(u8, owner.health_class, "healthy")) continue;
+            for (owner.group_statuses) |status| {
+                if (status.group_id != group_id or !status.local_voter or
+                    status.relocation_generation != intent.relocation_generation) continue;
+                healthy += 1;
+                if (merged.leader_known and merged.leader_store_id != 0 and owner.store_id == merged.leader_store_id) leader_ready = true;
+                break;
+            }
+        }
+        if (merged.voter_count_known and merged.voter_count != placed) return false;
+        if (placed == 0 or (!quepaxa.? and !leader_ready)) return false;
+        return switch (required) {
+            .quorum => healthy > placed / 2,
+            .all => healthy == placed,
+        };
+    }
 };
 
 /// Atomic projected catalog view used only for table-to-group routing. It
@@ -374,8 +463,13 @@ pub const DecisionAdmissionRequest = struct {
     pub const RouteCheck = struct {
         topology_epoch: u64,
         route: CatalogGroupRoute,
+        statement_timeline: ?table_manager.TableRecord.StatementTimeline = null,
         // The caller already verified this exact route on this revision.
         verified_revision: ?u64 = null,
+
+        pub fn matches(self: @This(), epoch: u64, timeline: ?table_manager.TableRecord.StatementTimeline, route: CatalogGroupRoute) bool {
+            return self.topology_epoch == epoch and std.meta.eql(self.statement_timeline, timeline) and std.meta.eql(self.route, route);
+        }
     };
 };
 pub const DecisionAdmission = struct {
@@ -529,6 +623,48 @@ pub const CatalogRoutePlan = struct {
     table_id: u64,
     topology_epoch: u64,
     groups: []CatalogGroupRoute,
+    requires_statement_timeline: bool = false,
+    statement_timeline: @FieldType(CatalogRouteFence, "statement_timeline") = null,
+
+    // Only distributed document routes carry timeline metadata.
+    pub fn nativeJsonSkipField(self: @This(), comptime field: []const u8) bool {
+        if (comptime std.mem.eql(u8, field, "requires_statement_timeline")) return !self.requires_statement_timeline;
+        return (comptime std.mem.eql(u8, field, "statement_timeline")) and self.statement_timeline == null;
+    }
+
+    pub fn jsonStringify(self: @This(), writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(@This()).@"struct".field_names) |field| {
+            if (!self.nativeJsonSkipField(field)) {
+                try writer.objectField(field);
+                try writer.write(@field(self, field));
+            }
+        }
+        try writer.endObject();
+    }
+
+    /// Validate the table once, even for table-only lookups with no groups.
+    /// Both ends of the RPC must preserve the complete execution descriptor.
+    pub fn cloneForServing(self: @This(), alloc: std.mem.Allocator, budget: anytype) !@This() {
+        try budget.checkpoint();
+        if (self.requires_statement_timeline and self.statement_timeline == null)
+            return error.StorageReadTemporarilyUnavailable;
+        if (self.statement_timeline) |timeline| try timeline.requireAuthority(self.metadata_incarnation, self.table_id);
+        var result = self;
+        result.groups = try alloc.alloc(CatalogGroupRoute, self.groups.len);
+        errdefer alloc.free(result.groups);
+        for (self.groups, result.groups, 0..) |group, *target, index| {
+            try budget.checkpointIndex(index);
+            if (group.identity_namespace.table_id != self.table_id or group.group_id == 0)
+                return error.InvalidCatalogRouteResponse;
+            try group.execution.validate();
+            if (self.statement_timeline != null and group.execution != .replicated)
+                return error.InvalidCatalogRouteResponse;
+            target.* = group;
+        }
+        try budget.checkpoint();
+        return result;
+    }
 
     pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
         alloc.free(self.groups);
@@ -644,7 +780,16 @@ pub const CatalogProjectionIndex = struct {
         ranges: []const table_manager.RangeRecord,
         deadline_ns: ?u64,
     ) !CatalogProjectionIndex {
-        try catalogProjectionCheckpoint(deadline_ns, 0);
+        return initWithBudget(alloc, tables, ranges, .{ .deadline_ns = deadline_ns });
+    }
+
+    pub fn initWithBudget(
+        alloc: std.mem.Allocator,
+        tables: []const table_manager.TableRecord,
+        ranges: []const table_manager.RangeRecord,
+        budget: @import("antfly_local_sources").api_routing_budget.RoutingBudget,
+    ) !CatalogProjectionIndex {
+        try budget.checkpoint();
         var self: CatalogProjectionIndex = .{};
         errdefer self.deinit(alloc);
         try self.table_indexes.ensureTotalCapacity(alloc, @intCast(tables.len));
@@ -653,7 +798,7 @@ pub const CatalogProjectionIndex = struct {
         try self.table_topologies.ensureTotalCapacity(alloc, @intCast(tables.len));
 
         for (tables, 0..) |table, index| {
-            try catalogProjectionCheckpoint(deadline_ns, index);
+            try budget.checkpointIndex(index);
             if (self.table_indexes.contains(table.table_id)) return error.InvalidCatalogProjection;
             self.table_indexes.putAssumeCapacity(table.table_id, index);
             self.table_name_indexes.putAssumeCapacity(table.name, index);
@@ -663,7 +808,7 @@ pub const CatalogProjectionIndex = struct {
             });
         }
         for (ranges, 0..) |range, index| {
-            try catalogProjectionCheckpoint(deadline_ns, index);
+            try budget.checkpointIndex(index);
             if (self.range_indexes.contains(range.group_id)) return error.InvalidCatalogProjection;
             self.range_indexes.putAssumeCapacity(range.group_id, index);
             // Partial indexes intentionally ignore ranges for tables outside
@@ -675,7 +820,7 @@ pub const CatalogProjectionIndex = struct {
         var iterator = self.table_topologies.iterator();
         var topology_index: usize = 0;
         while (iterator.next()) |entry| {
-            try catalogProjectionCheckpoint(deadline_ns, topology_index);
+            try budget.checkpointIndex(topology_index);
             entry.value_ptr.digest = finalizeCatalogTableTopology(
                 entry.key_ptr.*,
                 entry.value_ptr.range_count,
@@ -683,7 +828,7 @@ pub const CatalogProjectionIndex = struct {
             );
             topology_index += 1;
         }
-        try catalogProjectionDeadline(deadline_ns);
+        try budget.checkpoint();
         return self;
     }
 
@@ -754,16 +899,6 @@ pub const CatalogProjectionIndex = struct {
         };
     }
 };
-
-fn catalogProjectionCheckpoint(deadline_ns: ?u64, index: usize) !void {
-    if (index % 64 == 0) try catalogProjectionDeadline(deadline_ns);
-}
-
-fn catalogProjectionDeadline(deadline_ns: ?u64) !void {
-    if (deadline_ns) |deadline| {
-        if (platform_time.monotonicNs() >= deadline) return error.CatalogRoutingSnapshotTimeout;
-    }
-}
 
 fn catalogIdentityMatches(
     expected_group_id: u64,

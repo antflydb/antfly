@@ -3381,3 +3381,59 @@ def test_stopped_index_rechecks_pinned_envelope_after_reading_all_rows(tmp_path)
 
     with pytest.raises(ValueError, match="envelope"):
         verify_text_inventory([tmp_path], rows(), "body")
+
+
+@pytest.mark.parametrize("shadow", ["", ".repair-shadow-" + "1" * 32])
+@pytest.mark.parametrize("generation", [0, 0xF123456789ABCDEF])
+def test_cursor_inventory_binds_index_generation_and_owner(
+    tmp_path, shadow, generation
+):
+    from recovery.index_controls import PublishedRoots, secondary_members
+
+    root = tmp_path.resolve()
+    index = root / shadow / "indexes/body"
+    index.mkdir(parents=True)
+    suffix = f".g-{generation:016x}" if generation else ""
+    cursor = index / ("rebuild.state" + suffix)
+    cursor.write_bytes(b"opaque")
+    files = retention.directory_envelope_members(root)[2]
+    (entry,) = list(secondary_members(files, {root}))
+    primary, member, identity = entry
+    assert (primary, member) == (root, cursor)
+    assert identity == dict(
+        format="directory_index_artifact",
+        kind="index_rebuild_cursor",
+        index_name="body",
+        artifact_id=generation,
+    )
+    roots = PublishedRoots()
+    receipt = dict(status="verified", index_cipher="aes256-gcm")
+    roots.record(primary, cursor, identity, receipt)
+    assert not roots.targets  # A resume point never certifies an index.
+    for override in (dict(index_name="foreign"), dict(artifact_id=1), dict(shard=1)):
+        with pytest.raises(ValueError, match="rebuild cursor receipt"):
+            roots.record(primary, cursor, dict(identity, **override), receipt)
+    with pytest.raises(ValueError, match="rebuild cursor receipt"):
+        roots.record(primary, cursor, identity, dict(receipt, status="unverified"))
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "nested/rebuild.state",
+        "rebuild.state.g-0000000000000000",
+        "rebuild.state.g-deadbeef",
+        "rebuild.state.g-ffffffffffffffff.tmp-123",
+        "rebuild.state.unrecognized",
+    ],
+)
+def test_cursor_inventory_rejects_unknown_or_incomplete_files(tmp_path, name):
+    from recovery.index_controls import secondary_members
+
+    root = tmp_path.resolve()
+    cursor = root / "indexes/body" / name
+    cursor.parent.mkdir(parents=True)
+    cursor.write_bytes(b"unknown")
+    files = retention.directory_envelope_members(root)[2]
+    with pytest.raises(ValueError, match="rebuild cursor|unfinished secondary"):
+        list(secondary_members(files, {root}))

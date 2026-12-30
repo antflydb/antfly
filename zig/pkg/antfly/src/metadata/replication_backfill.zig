@@ -10394,7 +10394,8 @@ test "metadata http service live snapshot and later streaming insert through inj
     var create_req = try tables_api.parseCreateTableRequest(alloc, create_body);
     defer create_req.deinit(alloc);
 
-    const table = tables_api.deriveTableRecord("docs", create_req);
+    var table = tables_api.deriveTableRecord("docs", create_req);
+    table.requires_statement_timeline = try metadata_table_manager.freshDocumentTimeline(alloc, table);
     const ranges = try tables_api.deriveInitialRanges(alloc, table);
     defer {
         for (ranges) |record| metadata_table_manager.freeRange(alloc, record);

@@ -266,11 +266,18 @@ func TestFederationMixedNativeAndLive(t *testing.T) {
 }
 
 func TestHybridSearch(t *testing.T) {
+	var revoked atomic.Bool
 	var calls atomic.Int32
 	view := func(id string) SearchTarget {
 		return fixtureTarget("repo", liveFixture(func(context.Context, RankedQuery) (RankedPage, error) {
 			calls.Add(1)
-			return RankedPage{Hits: []management.RankedHit{{ItemId: id}, {ItemId: "both"}}}, nil
+			p := RankedPage{Hits: []management.RankedHit{{ItemId: id}, {ItemId: "both"}}}
+			if id == "indexed" {
+				p.proofs = []viewerProof{{items: []ViewerItem{{FileID: id}}, check: func(context.Context, []ViewerItem) ([]bool, error) {
+					return []bool{!revoked.Load()}, nil
+				}}}
+			}
+			return p, nil
 		}))
 	}
 	a, b := view("indexed"), view("live")
@@ -296,6 +303,11 @@ func TestHybridSearch(t *testing.T) {
 	require.True(t, r.Truncated)
 	require.Equal(t, "both", r.Hits[0].ItemId)
 	require.Equal(t, int32(2), calls.Load())
+	revoked.Store(true)
+	r, err = f.RankedSearch(t.Context(), q)
+	require.Error(t, err)
+	require.Empty(t, r.Hits)
+	require.Equal(t, "access_changed", r.Outcomes[0].Status)
 }
 
 func TestProjectedRankedEvidence(t *testing.T) {
@@ -425,4 +437,539 @@ func TestActivityTime(t *testing.T) {
 	} {
 		require.Equal(t, want, activityTime([]byte(raw), "m"))
 	}
+}
+
+func TestRankedGenerationRetry(t *testing.T) {
+	plan, stream, _, err := BuildTextProcessing(TextProcessingPreset{Name: "content", Field: "content.text"})
+	require.NoError(t, err)
+	var revision atomic.Uint64
+	var changes atomic.Int32
+	var retained, replaceIndex atomic.Bool
+	native := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			incarnation := "g-1"
+			if replaceIndex.Load() {
+				incarnation = fmt.Sprint("g-", revision.Load())
+			}
+			json.NewEncoder(w).Encode(map[string]any{"config": plan.Indexes[0].Config, "status": map[string]any{"incarnation": incarnation, "readiness": map[string]any{"queryable": true, "complete": true, "published_revision": revision.Load()}}})
+			return
+		}
+		if changes.Add(-1) >= 0 {
+			revision.Add(1)
+		}
+		var query map[string]json.RawMessage
+		if json.NewDecoder(r.Body).Decode(&query) != nil || !strings.Contains(string(query["filter_query"]), testSourceID) {
+			http.Error(w, "unscoped", 400)
+			return
+		}
+		mode := `"live_read":true`
+		if retained.Load() {
+			mode = `"remote_snapshot":"retained"`
+		}
+		fmt.Fprint(w, `{"responses":[{"status":200,`+mode+`,"hits":{"total":{"value":1,"relation":"eq"},"hits":[{"_id":"k","_source":{"source":{"uri":"gdrive://adr","path":"Decision record"}},"hierarchy":{"matches":[{"_source":{"$":"first match"}}]}}]}}]}`)
+	}))
+	defer native.Close()
+	until := time.Now().Add(time.Minute).Unix()
+	rec := NewCatalogRecord(Binding{ID: testSourceID, Alias: "drive", Table: "docs", Filter: SourceFilter(testSourceID), SearchVersion: 2, Streams: []SearchStream{stream}, Status: "searchable", ValidUntil: &until}, ProviderGoogleDrive, "revision", Permissions{})
+	f := Federation{Scope: "caller", Resolve: func(context.Context) ([]SearchTarget, error) {
+		return []SearchTarget{IndexedTarget(rec, &Publisher{Endpoint: native.URL}, "policy")}, nil
+	}}
+	pg, err := f.RankedCatalog(t.Context(), 100, "")
+	require.NoError(t, err)
+	req := management.RankedRequest{Text: "replication", Revision: pg.Revision, Sources: []string{testSourceID}}
+	for _, n := range []int32{0, 1, 2} {
+		changes.Store(n)
+		out, err := f.RankedSearch(t.Context(), req)
+		if n == 2 {
+			require.Equal(t, management.Failure(503, "all_sources_failed"), err)
+			require.Empty(t, out.Hits)
+			require.Zero(t, changes.Load())
+		} else {
+			require.NoError(t, err)
+			require.Len(t, out.Hits, 1)
+			require.Equal(t, int32(-1), changes.Load())
+		}
+	}
+	retained.Store(true)
+	changes.Store(100)
+	for range 20 {
+		out, err := f.RankedSearch(t.Context(), req)
+		require.NoError(t, err)
+		require.Len(t, out.Hits, 1)
+	}
+	require.Equal(t, int32(80), changes.Load())
+	replaceIndex.Store(true)
+	_, err = f.RankedSearch(t.Context(), req)
+	require.Equal(t, management.Failure(503, "all_sources_failed"), err)
+
+}
+
+func TestPublishedExternalVectorRead(t *testing.T) {
+	space := testVectorSpace()
+	index, err := ExternalVectorIndex("original_vectors", space)
+	require.NoError(t, err)
+	stream := SearchStream{Name: "original", ResourceField: "content.resource", Retrieval: &RetrievalBindings{Semantic: &management.SemanticRetrieval{
+		Index: index.Name, External: true, VectorSpace: space, QueryInputs: []management.SemanticRetrievalQueryInputs{"vector"},
+	}}}
+	until := time.Now().Add(time.Minute).Unix()
+	binding := Binding{ID: testSourceID, Table: "docs", SearchVersion: 2, Streams: []SearchStream{stream}, Filter: SourceFilter(testSourceID), Status: "searchable", ValidUntil: &until}
+	req := SearchRequest{Stream: stream.Name, Mode: "semantic", Vector: []float32{0, 1, 0}, VectorSpace: &space, Limit: 1}
+	for _, fault := range []string{"", "wrong recipe", "missing metric", "fractional dimension", "rounded dimension", "invalid sparse", "wrong producer", "missing proof"} {
+		t.Run("distributed "+fault, func(t *testing.T) {
+			var calls atomic.Int32
+			native := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				var q map[string]json.RawMessage
+				if r.Method != "POST" || json.NewDecoder(r.Body).Decode(&q) != nil || string(q["consistency"]) != `{"mode":"published"}` ||
+					!strings.Contains(string(q["filter_query"]), testSourceID) || !strings.Contains(string(q["filter_query"]), VectorSpaceIdentity(space)) {
+					http.Error(w, "unexpected request", 400)
+					return
+				}
+				var shards []any
+				for _, id := range []int{7, 19} {
+					cfg, _ := ExternalVectorIndex(index.Name, space)
+					if id == 19 {
+						switch fault {
+						case "wrong recipe":
+							cfg.Config["external_vector_space"] = "other"
+						case "missing metric":
+							delete(cfg.Config, "distance_metric")
+						case "fractional dimension":
+							cfg.Config["dimension"] = 3.5
+						case "rounded dimension":
+							cfg.Config["dimension"] = json.Number("3.0000000000000001")
+						case "invalid sparse":
+							cfg.Config["sparse"] = "false"
+						case "wrong producer":
+							cfg.Config["external"] = false
+						case "missing proof":
+							cfg.Config = nil
+						}
+					}
+					shards = append(shards, map[string]any{"group_id": id,
+						"consistency": map[string]any{"mode": "published", "index": index.Name, "config": cfg.Config, "read_revision": id},
+						"freshness":   map[string]any{"target_revision": id + 1, "caught_up": false}})
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": 200, "hits": map[string]any{"hits": []any{}}, "shard_reads": shards})
+			}))
+			defer native.Close()
+			p := &Publisher{Endpoint: native.URL}
+			require.False(t, publishedStream(PublishedTextClient{p}, req))
+			published := req
+			published.RequirePublished = true
+			out, err := SearchIndexed(t.Context(), p, binding, published)
+			require.EqualValues(t, 1, calls.Load())
+			if fault != "" {
+				require.Error(t, err)
+				require.Empty(t, out)
+				return
+			}
+			require.NoError(t, err)
+			page, err := indexedPage(out, req, nil, "")
+			require.NoError(t, err)
+			require.Equal(t, "published", page.Consistency)
+			require.Len(t, page.ShardFreshness, 2)
+			require.Nil(t, page.Freshness)
+		})
+	}
+}
+
+func TestPublishedReadRequiresCompleteResult(t *testing.T) {
+	plan, stream, _, err := BuildTextProcessing(TextProcessingPreset{Name: "content", Field: "content.text"})
+	require.NoError(t, err)
+	until := time.Now().Add(time.Minute).Unix()
+	b := Binding{ID: testSourceID, Alias: "drive", Table: "docs", Filter: SourceFilter(testSourceID), SearchVersion: 2, Streams: []SearchStream{stream}, Status: "searchable", ValidUntil: &until}
+	for _, fault := range []string{"transport", "envelope", "result", "missing status"} {
+		t.Run(fault, func(t *testing.T) {
+			var calls atomic.Int32
+			native := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				result := map[string]any{
+					"status":      200,
+					"consistency": map[string]any{"index": stream.Retrieval.FullText.Index, "config": plan.Indexes[0].Config, "mode": "published", "read_revision": 103},
+					"freshness":   map[string]any{"target_revision": 105, "caught_up": false},
+					"hits":        map[string]any{"hits": []any{map[string]any{"_id": "partial"}}},
+				}
+				env := map[string]any{"responses": []any{result}}
+				switch fault {
+				case "transport":
+					w.WriteHeader(http.StatusPartialContent)
+				case "envelope":
+					env["status"] = http.StatusPartialContent
+				case "result":
+					result["status"] = http.StatusPartialContent
+				case "missing status":
+					delete(result, "status")
+				}
+				_ = json.NewEncoder(w).Encode(env)
+			}))
+			defer native.Close()
+			out, err := SearchIndexed(t.Context(), PublishedTextClient{&Publisher{Endpoint: native.URL}}, b, SearchRequest{Mode: "full_text", Text: "replication", Limit: 1})
+			require.Error(t, err)
+			require.Empty(t, out)
+			require.Equal(t, int32(1), calls.Load())
+		})
+	}
+}
+
+func TestRankedPublishedRead(t *testing.T) {
+	plan, stream, _, err := BuildTextProcessing(TextProcessingPreset{Name: "content", Field: "content.text"})
+	require.NoError(t, err)
+	until := time.Now().Add(time.Minute).Unix()
+	b := Binding{ID: testSourceID, Alias: "drive", Table: "docs", Filter: SourceFilter(testSourceID), SearchVersion: 2, Streams: []SearchStream{stream}, Status: "searchable", ValidUntil: &until}
+	var calls atomic.Int32
+	native := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		var q map[string]json.RawMessage
+		if r.Method != "POST" || json.NewDecoder(r.Body).Decode(&q) != nil || !strings.Contains(string(q["filter_query"]), testSourceID) || string(q["consistency"]) != `{"mode":"published"}` {
+			http.Error(w, "unexpected request", 400)
+			return
+		}
+		proof := map[string]any{"index": stream.Retrieval.FullText.Index, "config": plan.Indexes[0].Config, "mode": "published", "read_revision": 103}
+		freshness := map[string]any{"target_revision": 105, "caught_up": false}
+		if n >= 6 {
+			second := map[string]any{"index": stream.Retrieval.FullText.Index, "config": plan.Indexes[0].Config, "mode": "published", "read_revision": 8}
+			other := map[string]any{"group_id": 23, "consistency": second, "freshness": map[string]any{"target_revision": 8, "caught_up": true}}
+			result := map[string]any{"status": 200, "hits": map[string]any{"hits": []any{}}, "shard_reads": []any{
+				map[string]any{"group_id": 19, "consistency": proof, "freshness": freshness}, other,
+			}}
+			switch n {
+			case 7:
+				other["group_id"] = 19
+			case 8:
+				other["group_id"] = 0
+			case 9:
+				delete(second, "config")
+			case 10:
+				second["index"] = "wrong"
+			case 11:
+				second["read_revision"] = 7
+			case 12:
+				result["freshness"] = freshness
+			case 13:
+				result["shard_reads"] = []any{}
+			case 14:
+				result["status"] = 206
+			case 15:
+				second["config"] = map[string]any{"type": "full_text", "field": "secret"}
+			}
+			json.NewEncoder(w).Encode(map[string]any{"responses": []any{result}})
+			return
+		}
+		switch n {
+		case 2:
+			delete(proof, "read_revision")
+		case 3:
+			freshness["caught_up"] = true
+		case 4:
+			proof["index"] = "wrong"
+		case 5:
+			proof["config"] = map[string]any{"type": "full_text", "field": "secret"}
+		}
+		json.NewEncoder(w).Encode(map[string]any{"responses": []any{map[string]any{"status": 200, "consistency": proof, "freshness": freshness, "hits": map[string]any{"hits": []any{}}}}})
+	}))
+	defer native.Close()
+	p := PublishedTextClient{&Publisher{Endpoint: native.URL}}
+	for i := 1; i <= 15; i++ {
+		out, err := SearchIndexed(t.Context(), p, b, SearchRequest{Mode: "full_text", Text: "replication", Limit: 5, Matches: 1})
+		require.Equal(t, int32(i), calls.Load())
+		if i == 1 {
+			require.NoError(t, err)
+			require.Contains(t, string(out), `"consistency":"published"`)
+			require.Contains(t, string(out), `"read_revision":103`)
+			page, err := indexedPage(out, SearchRequest{Mode: "full_text", Limit: 5}, nil, "")
+			require.NoError(t, err)
+			require.NotNil(t, page.Freshness)
+			require.Equal(t, uint64(103), page.Freshness.ReadRevision)
+			require.Equal(t, uint64(105), page.Freshness.TargetRevision)
+			require.False(t, page.Freshness.CaughtUp)
+		} else if i == 6 {
+			require.NoError(t, err)
+			page, err := indexedPage(out, SearchRequest{Mode: "full_text", Limit: 5}, nil, "")
+			require.NoError(t, err)
+			require.Nil(t, page.Freshness)
+			require.Equal(t, "published", page.Consistency)
+			require.Equal(t, []management.ShardFreshness{
+				{GroupId: 19, ReadRevision: 103, TargetRevision: 105},
+				{GroupId: 23, ReadRevision: 8, TargetRevision: 8, CaughtUp: true},
+			}, page.ShardFreshness)
+		} else {
+			require.Error(t, err)
+			require.Empty(t, out)
+		}
+	}
+}
+
+type rankedHTTPFixture struct {
+	localManagement
+	ranked Federation
+}
+
+func (b rankedHTTPFixture) Federation() management.RankedService { return b.ranked }
+
+func TestGrepafDistributedPublishedRead(t *testing.T) {
+	bin := os.Getenv("GREPAF_TEST_BINARY")
+	if bin == "" {
+		t.Skip("set GREPAF_TEST_BINARY for the native ranked search contract")
+	}
+	plan, stream, _, err := BuildTextProcessing(TextProcessingPreset{Name: "content", Field: "content.text"})
+	require.NoError(t, err)
+	until := time.Now().Add(time.Minute).Unix()
+	b := Binding{ID: testSourceID, Alias: "drive", Table: "docs", Filter: SourceFilter(testSourceID), SearchVersion: 2, Streams: []SearchStream{stream}, Status: "searchable", ValidUntil: &until}
+	proof := func(group, read, target uint64) any {
+		return map[string]any{"group_id": group, "consistency": map[string]any{
+			"index": stream.Retrieval.FullText.Index, "config": plan.Indexes[0].Config, "mode": "published", "read_revision": read,
+		}, "freshness": map[string]any{"target_revision": target, "caught_up": read == target}}
+	}
+	var calls atomic.Int32
+	var revokeDuringQuery, revoked atomic.Bool
+	native := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var q map[string]json.RawMessage
+		if r.Method != "POST" || json.NewDecoder(r.Body).Decode(&q) != nil || string(q["consistency"]) != `{"mode":"published"}` || !strings.Contains(string(q["filter_query"]), testSourceID) {
+			http.Error(w, "expected one scoped query", 400)
+			return
+		}
+		// Change access after the provider accepted the scoped request but
+		// before it returns valid hits and fresh per-shard evidence.
+		if revokeDuringQuery.Load() {
+			revoked.Store(true)
+		}
+		json.NewEncoder(w).Encode(map[string]any{"responses": []any{map[string]any{
+			"status": 200, "shard_reads": []any{proof(19, 103, 105), proof(23, 8, 8)},
+			"hits": map[string]any{"hits": []any{map[string]any{"_id": "decision", "_source": map[string]any{}}}},
+		}}})
+	}))
+	defer native.Close()
+	target := (Profile{RequirePublishedText: true}).indexedTarget(NewCatalogRecord(b, "google_workspace", "r1", Permissions{}), &Publisher{Endpoint: native.URL}, "policy")
+	svc := &Service{token: strings.Repeat("s", 32)}
+	backend := rankedHTTPFixture{localManagement{svc}, Federation{Scope: "standalone-admin", Resolve: func(context.Context) ([]SearchTarget, error) {
+		if revoked.Load() {
+			return nil, nil
+		}
+		return []SearchTarget{target}, nil
+	}}}
+	run := driveSearchCommand(t, bin, svc, backend)
+	for _, machine := range []bool{false, true} {
+		raw, err := run(machine)
+		require.NoError(t, err, "%s", raw)
+		if !machine {
+			require.Contains(t, string(raw), "drive is catching up on 1 of 2 shards.")
+			require.Contains(t, string(raw), "decision")
+			continue
+		}
+		var result management.RankedResponse
+		require.NoError(t, json.Unmarshal(raw, &result))
+		require.Len(t, result.Outcomes, 1)
+		out := result.Outcomes[0]
+		require.Nil(t, out.Freshness)
+		require.Equal(t, "published", out.Consistency)
+		require.Equal(t, []management.ShardFreshness{
+			{GroupId: 19, ReadRevision: 103, TargetRevision: 105},
+			{GroupId: 23, ReadRevision: 8, TargetRevision: 8, CaughtUp: true},
+		}, out.ShardFreshness)
+	}
+	require.Equal(t, int32(2), calls.Load())
+	revokeDuringQuery.Store(true)
+	for _, machine := range []bool{false, true} {
+		revoked.Store(false)
+		raw, err := run(machine)
+		require.Error(t, err)
+		require.True(t, revoked.Load())
+		require.NotContains(t, string(raw), "decision")
+		require.NotContains(t, string(raw), "shard_freshness")
+		require.NotContains(t, string(raw), "catching up")
+	}
+	require.Equal(t, int32(4), calls.Load())
+}
+
+func driveSearchCommand(t *testing.T, bin string, svc *Service, backend rankedHTTPFixture) func(bool) ([]byte, error) {
+	handler := http.StripPrefix("/sources/v1", management.Handler(backend))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+svc.token {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	return func(machine bool) ([]byte, error) {
+		args := []string{"--source", "drive", "--search", "protocol"}
+		if machine {
+			args = append(args, "--json")
+		}
+		cmd := exec.CommandContext(t.Context(), bin, args...)
+		cmd.Env = []string{"HOME=" + t.TempDir(), "ANTFLY_SOURCES_URL=" + server.URL + "/sources/v1", "ANTFLY_SOURCES_TOKEN=" + svc.token}
+		return cmd.CombinedOutput()
+	}
+}
+
+func TestViewerRevocationAtFederatedDelivery(t *testing.T) {
+	for _, provider := range []string{ProviderGoogleWorkspace, ProviderMicrosoft365} {
+		t.Run(provider, func(t *testing.T) {
+			var queried, revoked atomic.Bool
+			raw := []byte(`{"hits":{"hits":[{"_id":"private","_source":{"source":{"path":"private/secret","revision":"1"},"metadata":{"provider":"` + provider + `","resource":"drive","file_id":"f"}}}]}}`)
+			f := Federation{Scope: "reader", Resolve: func(context.Context) ([]SearchTarget, error) {
+				if queried.Load() {
+					revoked.Store(true)
+				}
+				drive := fixtureTarget("drive", liveFixture(func(ctx context.Context, q RankedQuery) (RankedPage, error) {
+					p, err := viewerPage(ctx, raw, SearchRequest{Limit: q.Limit}, nil, "text", func(_ context.Context, items []ViewerItem) ([]bool, error) {
+						if len(items) != 1 || items[0].FileID != "f" || items[0].Provider != provider {
+							t.Error("wrong viewer identity")
+						}
+						return []bool{!revoked.Load()}, nil
+					})
+					queried.Store(true)
+					return p, err
+				}))
+				drive.Source.Mode = "indexed"
+				drive.Source.Status = "searchable"
+				return []SearchTarget{drive}, nil
+			}}
+			catalog, err := f.RankedCatalog(t.Context(), 10, "")
+			require.NoError(t, err)
+			out, err := f.RankedSearch(t.Context(), management.RankedRequest{Revision: catalog.Revision, Text: "secret", Sources: []string{"drive"}})
+			require.True(t, revoked.Load())
+			require.Error(t, err)
+			require.Empty(t, out.Hits)
+			require.Empty(t, out.Answer)
+			if bin := os.Getenv("GREPAF_TEST_BINARY"); bin != "" {
+				svc := &Service{token: strings.Repeat("s", 32)}
+				run := driveSearchCommand(t, bin, svc, rankedHTTPFixture{localManagement{svc}, f})
+				for _, machine := range []bool{false, true} {
+					queried.Store(false)
+					revoked.Store(false)
+					response, err := run(machine)
+					require.Error(t, err)
+					require.True(t, revoked.Load(), "%s", response)
+					require.NotContains(t, string(response), "secret")
+					require.NotContains(t, string(response), "private")
+				}
+			}
+		})
+	}
+}
+
+func TestRankedGrantRevokedDuringViewerRecheck(t *testing.T) {
+	plan, stream, _, err := BuildTextProcessing(TextProcessingPreset{Name: "content", Field: "content.text"})
+	require.NoError(t, err)
+	until := time.Now().Add(time.Minute).Unix()
+	b := Binding{ID: testSourceID, Table: "docs", Filter: SourceFilter(testSourceID), SearchVersion: 2, Streams: []SearchStream{stream}, Status: "searchable", ValidUntil: &until}
+	rec := NewCatalogRecord(b, ProviderGoogleWorkspace, "r1", Permissions{Mode: "provider"})
+	for _, tc := range []struct {
+		name, task                       string
+		revokeAt, decisions, generations int32
+	}{
+		{"delivery", "", 2, 0, 0},
+		{"before_decision", "answer", 2, 0, 0},
+		{"before_generation", "answer", 3, 1, 0},
+		{"after_generation", "answer", 4, 1, 1},
+		{"unchanged", "answer", 0, 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var revoked atomic.Bool
+			var queries, checks, decisions, generations atomic.Int32
+			native := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/tables/docs/query":
+					queries.Add(1)
+					var q map[string]json.RawMessage
+					if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&q) != nil || string(q["consistency"]) != `{"mode":"published"}` || !strings.Contains(string(q["filter_query"]), testSourceID) {
+						t.Error("expected one scoped published query")
+					}
+					json.NewEncoder(w).Encode(map[string]any{
+						"status":      200,
+						"consistency": map[string]any{"mode": "published", "index": stream.Retrieval.FullText.Index, "config": plan.Indexes[0].Config, "read_revision": 3},
+						"freshness":   map[string]any{"target_revision": 4, "caught_up": false},
+						"hits":        json.RawMessage(`{"hits":[{"_id":"secret","_source":{"source":{"revision":"1","path":"private"},"metadata":{"provider":"google_workspace","resource":"drive","file_id":"file"}}}]}`),
+					})
+				case "/decisions":
+					decisions.Add(1)
+					fmt.Fprint(w, `{"data":[{"input_index":0,"id":"1","answers":[{"name":"relevant","type":"predicate","decision_method":"typed","probability":0.9}]}]}`)
+				case "/generate":
+					generations.Add(1)
+					fmt.Fprint(w, `{"generation":"Private [1]"}`)
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			defer native.Close()
+			viewer := func(_ context.Context, items []ViewerItem) ([]bool, error) {
+				if len(items) != 1 || items[0].FileID != "file" {
+					return nil, errors.New("unexpected viewer input")
+				}
+				// The file remains readable while the containing source loses
+				// its grant during a provider call. The first call admits the hit.
+				if checks.Add(1) == tc.revokeAt {
+					revoked.Store(true)
+				}
+				return []bool{true}, nil
+			}
+			client := PublishedTextClient{&Publisher{Endpoint: native.URL}}
+			f := Federation{Scope: "reader", RequiredSource: testSourceID,
+				Inference: &SourceInference{DecisionModel: "fixture", DecisionsURL: native.URL + "/decisions", AgentURL: native.URL + "/generate", Generator: json.RawMessage(`{"model":"fixture"}`)},
+				Resolve: func(context.Context) ([]SearchTarget, error) {
+					if revoked.Load() {
+						return nil, nil
+					}
+					return []SearchTarget{ViewerIndexedTarget(rec, client, "grant", viewer)}, nil
+				},
+			}
+			catalog, err := f.RankedCatalog(t.Context(), 10, "")
+			require.NoError(t, err)
+			out, err := f.RankedSearch(t.Context(), management.RankedRequest{Revision: catalog.Revision, Sources: []string{testSourceID}, Text: "private", Task: tc.task})
+			require.Equal(t, int32(1), queries.Load())
+			require.Equal(t, tc.decisions, decisions.Load())
+			require.Equal(t, tc.generations, generations.Load())
+			if tc.revokeAt == 0 {
+				require.NoError(t, err)
+				require.Equal(t, "Private [1]", out.Answer)
+				require.Len(t, out.Hits, 1)
+				return
+			}
+			require.True(t, revoked.Load())
+			require.Equal(t, tc.revokeAt, checks.Load())
+			if tc.revokeAt == 2 {
+				require.Equal(t, management.Failure(403, "required_source_failed"), err)
+			} else {
+				require.Equal(t, management.Failure(409, "access_changed"), err)
+			}
+			require.Empty(t, out.Hits)
+			require.Empty(t, out.Answer)
+			require.Empty(t, out.Outcomes)
+		})
+	}
+}
+
+func TestStandalonePublishedTextPolicy(t *testing.T) {
+	_, stream, _, err := BuildTextProcessing(TextProcessingPreset{Name: "content", Field: "content.text"})
+	require.NoError(t, err)
+	until := time.Now().Add(time.Minute).Unix()
+	b := Binding{ID: testSourceID, Alias: "drive", Table: "docs", Filter: SourceFilter(testSourceID), SearchVersion: 2, Streams: []SearchStream{stream}, Status: "searchable", ValidUntil: &until}
+	rec := NewCatalogRecord(b, "google_workspace", "r1", Permissions{})
+	var calls atomic.Int32
+	native := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var q map[string]json.RawMessage
+		if r.Method != "POST" || json.NewDecoder(r.Body).Decode(&q) != nil || string(q["consistency"]) != `{"mode":"published"}` {
+			http.Error(w, "expected published read", 400)
+			return
+		}
+		// Older servers may ignore the requested mode and return valid hits.
+		_, _ = w.Write([]byte(`{"status":200,"hits":{"hits":[]}}`))
+	}))
+	defer native.Close()
+	client := &Publisher{Endpoint: native.URL}
+	var profile Profile
+	require.NoError(t, decodeJSONExact([]byte(`{"require_published_text":true}`), &profile))
+	strict := cloneProfile(profile).indexedTarget(rec, client, "policy")
+	compatible := (Profile{}).indexedTarget(rec, client, "policy")
+	require.NotEqual(t, compatible.Fence, strict.Fence)
+	require.Same(t, client, compatible.Provider.(indexedProvider).client)
+	raw, err := SearchIndexed(t.Context(), strict.Provider.(indexedProvider).client, b, SearchRequest{Mode: "full_text", Text: "replication"})
+	require.ErrorContains(t, err, "published read evidence")
+	require.Empty(t, raw)
+	require.Equal(t, int32(1), calls.Load())
 }

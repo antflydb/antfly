@@ -183,10 +183,7 @@ pub fn createTable(allocator: std.mem.Allocator, io: std.Io, client: *antfly_cli
         if (shards != null) {
             cli.argumentError("--shards with --file is not supported; put num_shards in {s}", .{path});
         }
-        try client.createTable(name, parsed.value);
-        try cli.output.acknowledge("create_table");
-        if (!cli.isAgent()) cli.output.notice("Create table command successful.\n", .{});
-        return;
+        return submitTableCreate(client, name, parsed.value);
     }
 
     if (shards) |s| body.num_shards = s;
@@ -208,7 +205,25 @@ pub fn createTable(allocator: std.mem.Allocator, io: std.Io, client: *antfly_cli
         body.indexes = indexes;
     }
 
-    try client.createTable(name, body);
+    return submitTableCreate(client, name, body);
+}
+
+fn submitTableCreate(client: *antfly_client.AntflyClient, name: []const u8, body: antfly_client.types.CreateTableRequest) !void {
+    client.createTable(name, body) catch |err| {
+        const message: []const u8 = switch (err) {
+            error.TableCreatePending => "Table creation committed. Readiness is still pending. Check table status without resubmitting CREATE.",
+            error.TableCreateRepairUnavailable => "Table creation committed. Repair is unavailable. Check table status before proceeding.",
+            error.TableCreateSuperseded => "A later change superseded table creation. Inspect the current table before proceeding.",
+            error.TableCreateUnconfirmed => "The server returned an unexpected CREATE outcome. Check table status before proceeding.",
+            else => return err,
+        };
+        if (cli.isAgent()) {
+            cli.output.emitError(@errorName(err), .command, null, .{ .string = message });
+        } else {
+            cli.output.notice("{s}\n", .{message});
+        }
+        return err;
+    };
     try cli.output.acknowledge("create_table");
     if (!cli.isAgent()) cli.output.notice("Create table command successful.\n", .{});
 }
@@ -421,4 +436,88 @@ test "table create sends the exact quickstart inline index through the HTTP clie
     try server.handleOne();
     try group.await(io);
     try std.testing.expect(succeeded.load(.acquire));
+}
+
+const CreateTableFixture = struct {
+    const table = "/db/v1/tables/events";
+    const scoped = "/db/v1/databases/metrics/namespaces/ingest/tables/events";
+    const pending = "{\"status\":\"committed_visibility_pending\"}";
+    const fields = "{\"name\":\"events\",\"indexes\":{},\"shards\":{},\"storage_status\":{}";
+    const awaiting = fields ++ ",\"table_id\":\"34\",\"statement_ready\":false}";
+    const ready = fields ++ ",\"table_id\":\"34\",\"statement_ready\":true}";
+
+    fn serve(server: *httpx.TestServer) std.Io.Cancelable!void {
+        for (server.routes) |_| server.handleOne() catch return;
+    }
+
+    fn auth(info: httpx.testing_mod.RequestInfo) !void {
+        try std.testing.expectEqualStrings("Bearer create-test", info.header("Authorization").?);
+    }
+
+    fn run(routes: []const httpx.testing_mod.Route, scoped_path: bool, timeout_ms: u64, expected: ?anyerror) !void {
+        const alloc = std.testing.allocator;
+        const io = std.testing.io;
+        var server = try httpx.TestServer.start(alloc, io, routes);
+        defer server.deinit();
+        var http = httpx.Client.initWithConfig(alloc, io, .{
+            .keep_alive = false,
+            .retry_policy = .{ .max_retries = 2, .initial_delay_ms = 0, .retry_only_idempotent = false },
+        });
+        defer http.deinit();
+        var client = try antfly_client.AntflyClient.init(alloc, &http, server.baseUrl());
+        defer client.deinit();
+        if (scoped_path) client.catalog_scope = .{ .database = "metrics", .namespace = "ingest" };
+        try client.setBearer("create-test");
+        var group: std.Io.Group = .init;
+        try group.concurrent(io, serve, .{&server});
+        errdefer group.cancel(io);
+        if (expected) |err| {
+            try std.testing.expectError(err, client.createTableWithReadinessTimeout("events", .{}, timeout_ms));
+        } else if (timeout_ms == 0) {
+            try submitTableCreate(&client, "events", .{});
+        } else {
+            try client.createTableWithReadinessTimeout("events", .{}, timeout_ms);
+        }
+        // Never wait for a connection that a correct deadline may preempt.
+        group.cancel(io);
+        try std.testing.expectEqual(@as(usize, 1), server.route_hits[0]);
+        if (expected == null or expected.? != error.TableCreatePending) {
+            for (server.route_hits[1..]) |hits| try std.testing.expectEqual(@as(usize, 1), hits);
+        }
+    }
+};
+
+test "table create observes committed readiness without replay on both catalog paths" {
+    const Fixture = CreateTableFixture;
+    for ([_]bool{ false, true }) |scoped| {
+        const path = if (scoped) Fixture.scoped else Fixture.table;
+        try Fixture.run(&.{
+            .{ .method = .POST, .path = path, .respond = .{ .status = 202, .body = Fixture.pending }, .assert_request = Fixture.auth },
+            .{ .method = .GET, .path = path, .max_uses = 1, .respond = .{ .status = 404 }, .assert_request = Fixture.auth },
+            .{ .method = .GET, .path = path, .max_uses = 1, .respond = .{ .body = Fixture.awaiting }, .assert_request = Fixture.auth },
+            .{ .method = .GET, .path = path, .respond = .{ .body = Fixture.ready }, .assert_request = Fixture.auth },
+        }, scoped, 3000, null);
+    }
+    try Fixture.run(&.{
+        .{ .method = .POST, .path = Fixture.scoped, .respond = .{ .status = 201, .body = Fixture.ready } },
+    }, true, 0, null);
+}
+
+test "table create bounds a delayed status read and never accepts a replacement" {
+    const Fixture = CreateTableFixture;
+    const start = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
+    try Fixture.run(&.{
+        .{ .method = .POST, .path = Fixture.table, .respond = .{ .status = 202, .body = Fixture.pending } },
+        .{ .method = .GET, .path = Fixture.table, .respond = .{ .delay_ns = 2000 * std.time.ns_per_ms, .body = Fixture.ready } },
+    }, false, 50, error.TableCreatePending);
+    try std.testing.expect(std.Io.Clock.awake.now(std.testing.io).nanoseconds - start < 1000 * std.time.ns_per_ms);
+
+    try Fixture.run(&.{
+        .{ .method = .POST, .path = Fixture.table, .respond = .{ .status = 202, .body = Fixture.pending } },
+        .{ .method = .GET, .path = Fixture.table, .max_uses = 1, .respond = .{ .body = Fixture.awaiting } },
+        .{ .method = .GET, .path = Fixture.table, .respond = .{ .body = Fixture.fields ++ ",\"table_id\":\"35\",\"statement_ready\":true}" } },
+    }, false, 3000, error.TableCreateSuperseded);
+    try Fixture.run(&.{
+        .{ .method = .POST, .path = Fixture.scoped, .respond = .{ .status = 202, .body = "{\"status\":\"committed_repair_unavailable\"}" } },
+    }, true, 3000, error.TableCreateRepairUnavailable);
 }

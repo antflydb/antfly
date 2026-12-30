@@ -61,8 +61,8 @@ pub fn componentAt(bytes: []const u8, start: usize) !Component {
     const payload_len = try std.fmt.parseInt(usize, bytes[len_start..pos], 10);
     pos += 1;
     const payload_start = pos;
+    if (payload_len > bytes.len - payload_start) return error.InvalidTokenComponent;
     const payload_end = payload_start + payload_len;
-    if (payload_end > bytes.len) return error.InvalidTokenComponent;
     return .{ .payload = bytes[payload_start..payload_end], .next = payload_end };
 }
 

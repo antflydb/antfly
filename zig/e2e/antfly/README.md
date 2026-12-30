@@ -236,12 +236,12 @@ known pre-commit rejection, never after an unknown transaction outcome.
 
 ### Signed storage proofs
 
-Use `@_replication_backends(enroll_store_roots=True)` for a shared scenario
-that requires signed storage proofs, such as schema validation. Registration
-alone tells metadata which voters are running. Enrollment binds each
-physical root and its signing key to the catalog incarnation. The fixture
-enrolls the initial cohort before the test runs. When adding a new voter,
-enroll its root before requesting a proof from it.
+Both replicated backends enroll every initial storage root before a test
+runs. Registration tells metadata which voters are running. Enrollment
+binds each physical root and its signing key to the catalog incarnation.
+For tests of missing proofs, pass the initial node IDs in
+`snapshot_enrollment_nodes`. An empty tuple withholds all proofs. Enroll
+replacement roots explicitly before requesting signed evidence from them.
 
 ### Authenticated SQL population and lock recovery
 

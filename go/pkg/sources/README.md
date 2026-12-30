@@ -232,12 +232,12 @@ applies. URL pins do not replace the normal per-run content and permission audit
 
 The runner creates a missing destination through the normal table API, writes
 canonical rows with a write barrier, and checks revision, content digest and
-permissions through a snapshot-capable query before declaring them searchable. On Lite, which
-cannot retain a snapshot, the same query reads live state and says so with `live_read`.
-An empty live result does not prove absence while inserts are awaiting indexing.
-Lite therefore checks authoritative cleanup against primary storage through scoped
-merge, with `full_index` visibility before completion. Catalog publication and
-retirement also use `full_index`. Retained snapshots keep the no-op cleanup shortcut.
+permissions through a query before declaring them searchable. Lite and distributed
+tables can return `live_read`. An empty live result does not prove absence while
+inserts are awaiting indexing. When a cleanup query reads live state, the runner
+uses a scoped merge against primary storage and waits for `full_index` visibility.
+Catalog publication and retirement also use `full_index`. Retained snapshots
+keep the no-op cleanup shortcut.
 Multiple sources may share an ingestion destination. The runner never imports
 arbitrary application rows into its ownership ledger. All queries use existing Antfly table endpoints;
 self-hosted grep never invokes `antfly-cloud`.
@@ -422,6 +422,25 @@ catalog revision. Hybrid reads cannot promise a single retained snapshot.
 Exact grep covers the indexed view only.
 
 ## Federated ranked retrieval
+
+For a self-hosted database that supports scoped published full-text reads,
+set `"require_published_text": true` in the top level of the profile used
+by `antfly-source serve`. Each full-text search then sends one scoped query
+and requires matching index configuration, read revision and freshness
+evidence for every reported shard. Missing evidence fails the request.
+For direct searches on a qualified server, use
+`antfly-source search --require-published` or set `SearchRequest.RequirePublished`
+in Go. This works with full-text searches and externally supplied vectors.
+Each shard must prove the external vector space, dimension, metric and
+producer. The query retains the source filter and document embedding receipt.
+Both HTTP and the individual query must report a complete result. Partial
+responses and incompatible or missing proofs fail without a compatibility
+retry. Managed embeddings and explicit snapshots cannot use this option.
+
+The `--vector` file accepts a JSON object up to 1 MiB containing `vector`,
+`vector_space` and optionally `require_snapshot`. Only command-line options
+control source selection, verification scans and their budgets.
+The federated service takes text input. It does not generate external vectors.
 
 The [management API](../../../specs/openapi/sources/management.yaml) advertises
 `federated_search`. On the authenticated source service mount, page through
@@ -1042,6 +1061,14 @@ ETag is this original-byte SHA-256. Provider ETags/checksums remain separate.
 Catalog bindings advertise media document version 2; text consumers skip media
 bindings and continue accepting version-1 text. Older pre-hash media descriptors
 are revoked; resync to issue verified descriptors after upgrading.
+
+Resource transcription and extraction presets bind the native producer to
+`content.resource.version` and `content.resource.mime_type`. This lets a new
+search index reuse a published transcript or document when the source and
+recipe still match. Explicit extraction source mappings take precedence.
+A receipt without verifiable input identity can require reprocessing.
+To update an older saved recipe, preview the preset again and apply the
+new declaration. The mappings participate in the artifact name.
 
 ### Opting a text stream into indexed substring search
 

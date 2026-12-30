@@ -123,7 +123,7 @@ func TestLocalAntflySourcePipeline(t *testing.T) {
 	_, freshness, err := decodeSyncPage(proof)
 	require.NoError(t, err)
 	// Live indexes cannot prove absence, even on an unchanged inventory.
-	// Each source therefore reconciles primary storage on every full Lite run.
+	// A full sync with live reads reconciles each source against primary storage.
 	cleanupPerRun := 0
 	if freshness.LiveRead {
 		cleanupPerRun = len(profile.Sources)

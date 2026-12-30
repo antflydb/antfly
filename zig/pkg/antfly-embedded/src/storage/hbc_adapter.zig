@@ -3940,14 +3940,20 @@ const ExperimentalPostingReadState = struct {
             try self.inheritDeltaScans(previous, dims, metric);
             if (self.staging_build) |worker| worker.reader_prefix_segments = lower - 1;
         }
-        var segment_bytes: u64 = 0;
-        for (self.retained_segments) |segment| segment_bytes +|= segment.len();
-        self.compact_obsolete_scans = shouldCompactObsoletePostingScans(segment_bytes, self.obsolete_delta_scan_bytes);
+        self.compact_obsolete_scans = shouldCompactObsoletePostingScans(self.retainedSegmentBytes(), self.obsolete_delta_scan_bytes);
         self.delta_metadata_ranges = ranges;
         self.delta_metadata_membership = filters;
         filters = null;
         if (self.delta_metadata_membership) |m| std.debug.print("passage_delta_metadata_filter layers={d} bytes={d}\n", .{ self.segments.len - 1, m.bytes() });
         self.leaf_scan_shadows_ready = true;
+    }
+
+    // Read lengths from the retained owners. A protected segment need
+    // never be opened as a contiguous plaintext image to count its bytes.
+    fn retainedSegmentBytes(self: *const ExperimentalPostingReadState) u64 {
+        var total: u64 = 0;
+        for (self.retained_segments) |segment| total +|= segment.len();
+        return total;
     }
 
     /// Newest segment that can shadow this kind, plus one. A recursive patch
@@ -9611,6 +9617,7 @@ pub const HBCIndex = struct {
     construction_cancellation: ?@import("antfly_cancellation").CancellationToken = null,
     alloc: Allocator,
     env_owner: EnvOwner,
+    borrowed_env: bool = false,
     store: vectorindex_store.NamespaceStore,
     config: HBCConfig,
     metadata: IndexMetadata,
@@ -9879,6 +9886,11 @@ pub const HBCIndex = struct {
     /// Set for `algorithm: leann` indexes. Writes, deletes, searches, stats
     /// and sync route here; the HBC tree underneath stays empty.
     leann: ?*leann_store_mod.LeannStore = null,
+    // Weak reuse slot. Only serving cuts and active statements own roots.
+    // The dense apply guard serializes captures. Synchronize a final release
+    // with a capture taking a new reference, never with graph decode or free.
+    leann_statement_mutex: std.atomic.Mutex = .unlocked,
+    leann_statement: ?*NamespaceRead = null,
     external_vector_scratch_loader: ?ExternalVectorScratchLoader = null,
     external_previous_vector_scratch_loader: ?ExternalVectorScratchLoader = null,
     external_vector_batch_scratch_loader: ?ExternalVectorBatchScratchLoader = null,
@@ -10310,6 +10322,153 @@ pub const HBCIndex = struct {
 
     fn mapBackendNamespace(namespace: vectorindex_store.Namespace) !backend_types.Namespace {
         return runtimeNamespace(namespace);
+    }
+
+    /// A reference to the posting namespace at replay publication.
+    /// An isolated read runtime owns its caches and borrows the live backend
+    /// lifetime. Its only store entry point forks this immutable transaction.
+    pub const NamespaceRead = struct {
+        const Root = union(enum) {
+            catalog: @typeInfo(@typeInfo(@TypeOf(native_catalog_backend.Backend.beginRead)).@"fn".return_type.?).error_union.payload,
+            leann: leann_store_mod.LeannStore.StatementPin,
+            lsm: @typeInfo(@typeInfo(@TypeOf(lsm_backend.Backend.beginRead)).@"fn".return_type.?).error_union.payload,
+        };
+        refs: std.atomic.Value(usize) = .init(1),
+        owner: *HBCIndex,
+        revision: u64,
+        root: Root,
+        runtime: std.atomic.Value(?*HBCIndex) = .init(null),
+        preparing: std.atomic.Mutex = .unlocked,
+        file_budget: ?*resource_manager_mod.DenseFileBudget = null,
+        file_bytes: usize = 0,
+        graph_memory: ?*resource_manager_mod.BudgetedAllocator = null,
+        leann_metadata: ?IndexMetadata = null,
+
+        pub fn retain(self: *@This()) *@This() {
+            _ = self.refs.fetchAdd(1, .monotonic);
+            return self;
+        }
+        pub fn release(self: *@This()) void {
+            if (self.root == .leann) {
+                while (!self.owner.leann_statement_mutex.tryLock()) std.atomic.spinLoopHint();
+                defer self.owner.leann_statement_mutex.unlock();
+                if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+                if (self.owner.leann_statement == self) self.owner.leann_statement = null;
+            } else if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+            if (self.runtime.load(.acquire)) |index| {
+                index.close();
+                self.owner.alloc.destroy(index);
+            }
+            switch (self.root) {
+                .leann => |*pin| pin.deinit(),
+                inline else => |*txn| txn.abort(),
+            }
+            if (self.graph_memory) |memory| {
+                memory.deinit();
+                self.owner.alloc.destroy(memory);
+            }
+            if (self.file_budget) |budget| budget.release(self.file_bytes);
+            self.owner.alloc.destroy(self);
+        }
+        fn beginRead(alloc: Allocator, ptr: *anyopaque) anyerror!vectorindex_store.NamespaceReadTxn {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            switch (self.root) {
+                .leann => return error.DenseSnapshotNeedsPrimary,
+                inline else => |*txn| {
+                    var child = try txn.forkRead();
+                    errdefer child.abort();
+                    return vectorindex_store.namespaceReadTxnFrom(alloc, child, backend_types.Namespace, mapBackendNamespace);
+                },
+            }
+        }
+        const vtable: vectorindex_store.NamespaceStore.VTable = .{
+            .deinit = NativeStoreShell.deinit,
+            .begin_read = beginRead,
+            .begin_write = NativeStoreShell.beginWrite,
+            .begin_batch = NativeStoreShell.beginBatch,
+        };
+        pub fn reader(self: *@This()) !HBCIndex {
+            const src = self.owner;
+            var store = vectorindex_store.NamespaceStore{ .allocator = src.alloc, .ptr = self, .vtable = &vtable };
+            const metadata = self.leann_metadata orelse blk: {
+                var txn = try store.beginRead();
+                defer txn.abort();
+                break :blk IndexMetadata.decode(try txn.get(.meta, meta_key));
+            };
+            var config = src.config;
+            config.max_cached_nodes = @min(config.max_cached_nodes, 64);
+            config.max_cached_metadata = 0;
+            config.max_cached_vectors = 0;
+            var result = try initRuntimeForOwner(src.alloc, src.cache_path, config, src.env_owner, store, metadata, self.root == .leann);
+            result.borrowed_env = true;
+            errdefer result.close();
+            if (self.root == .leann) {
+                result.leann = try self.root.leann.reader(if (self.graph_memory) |memory| memory.allocator() else src.alloc);
+                result.experimental_posting_native_authority_persisted = false;
+                result.experimental_posting_authority_transition_permitted = false;
+            }
+            return result;
+        }
+    };
+
+    pub fn supportsNamespaceRead(self: *const HBCIndex) bool {
+        if (self.leann) |graph| return !self.borrowed_env and !graph.opts.transient;
+        return self.env_owner != .native and !self.experimentalPostingWalAuthoritative();
+    }
+
+    /// The caller validated the primary replay checkpoint and owns the
+    /// dense apply guard. The empty HBC wrapper is never a graph witness.
+    pub fn captureLeannRead(self: *HBCIndex, revision: u64, pin: leann_store_mod.LeannStore.StatementPin, budget: *resource_manager_mod.DenseFileBudget) !?*NamespaceRead {
+        var incoming = pin;
+        var adopted = false;
+        defer if (!adopted) incoming.deinit();
+        if (self.leann == null or !self.supportsNamespaceRead()) return null;
+        {
+            if (!self.leann_statement_mutex.tryLock()) return error.DensePublicationBusy;
+            defer self.leann_statement_mutex.unlock();
+            if (self.leann_statement) |root| {
+                if (root.revision == revision and root.root.leann.same(&incoming)) return root.retain();
+            }
+        }
+        const result = try self.alloc.create(NamespaceRead);
+        errdefer self.alloc.destroy(result);
+        // A statement may retain the replaced file even when another
+        // publication has advanced the owner. Reserve before adopting it.
+        const bytes = std.math.cast(usize, incoming.fileBytes() +| @sizeOf(NamespaceRead)) orelse return error.ResourceBudgetExceeded;
+        if (!budget.tryReserve(bytes)) return error.ResourceBudgetExceeded;
+        errdefer budget.release(bytes);
+        var memory: ?*resource_manager_mod.BudgetedAllocator = null;
+        if (incoming.file != null) if (self.resource_manager) |resources| {
+            const charge = try self.alloc.create(resource_manager_mod.BudgetedAllocator);
+            charge.* = resource_manager_mod.BudgetedAllocator.init(resources, .dense_search_working_set, self.alloc, 1);
+            memory = charge;
+        };
+        result.* = .{
+            .owner = self,
+            .revision = revision,
+            .root = .{ .leann = incoming },
+            .leann_metadata = self.metadata,
+            .file_budget = budget,
+            .file_bytes = bytes,
+            .graph_memory = memory,
+        };
+        adopted = true;
+        while (!self.leann_statement_mutex.tryLock()) std.atomic.spinLoopHint();
+        self.leann_statement = result;
+        self.leann_statement_mutex.unlock();
+        return result;
+    }
+
+    pub fn captureNamespaceRead(self: *HBCIndex, revision: u64) !?*NamespaceRead {
+        if (self.leann != null or !self.supportsNamespaceRead()) return null;
+        const result = try self.alloc.create(NamespaceRead);
+        errdefer self.alloc.destroy(result);
+        result.* = .{ .owner = self, .revision = revision, .root = switch (self.env_owner) {
+            .native_catalog => |backend| .{ .catalog = try backend.beginRead() },
+            .lsm => |handle| .{ .lsm = try handle.backend.beginRead() },
+            .native => unreachable,
+        } };
+        return result;
     }
 
     const NativeStoreShell = struct {
@@ -11051,6 +11210,10 @@ pub const HBCIndex = struct {
     }
 
     fn initOwnedRuntime(alloc: Allocator, path: []const u8, config: HBCConfig, opened: EnvOwner, store: vectorindex_store.NamespaceStore, metadata: IndexMetadata) !HBCIndex {
+        return initRuntimeForOwner(alloc, path, config, opened, store, metadata, false);
+    }
+
+    fn initRuntimeForOwner(alloc: Allocator, path: []const u8, config: HBCConfig, opened: EnvOwner, store: vectorindex_store.NamespaceStore, metadata: IndexMetadata, leann_reader: bool) !HBCIndex {
         var effective_config = config;
         if (metadata.version != hbc_index_version) return error.UnsupportedVersion;
         if (metadata.dims != config.dims) return error.DimensionMismatch;
@@ -11123,7 +11286,9 @@ pub const HBCIndex = struct {
         const cache_identity = try hbcCacheIdentityAlloc(alloc, path);
         errdefer alloc.free(cache_identity.stable_path);
 
-        const posting_wal_authoritative = if (opened == .native)
+        const posting_wal_authoritative = if (leann_reader)
+            false
+        else if (opened == .native)
             true
         else blk: {
             var readable_store = store;
@@ -13079,6 +13244,8 @@ pub const HBCIndex = struct {
         }
         if (self.native_posting_startup_snapshot) |*snapshot| snapshot.deinit();
         self.native_posting_startup_snapshot = null;
+        // The catalog lease outlives every pin borrowing its graph scope.
+        std.debug.assert(self.leann_statement == null);
         if (self.leann) |store| {
             store.deinit();
             self.leann = null;
@@ -13177,10 +13344,8 @@ pub const HBCIndex = struct {
         self.alloc.free(self.cache_path);
         self.alloc.destroy(self.vector_cache_fill_epochs);
         self.store.deinit();
-        if (abandon_after_crash) {
-            self.env_owner.abandonAfterCrash(self.alloc);
-        } else {
-            self.env_owner.close(self.alloc);
+        if (!self.borrowed_env) {
+            if (abandon_after_crash) self.env_owner.abandonAfterCrash(self.alloc) else self.env_owner.close(self.alloc);
         }
         releaseCompatibilityKey(self.alloc, self.compatibility_key);
         self.* = undefined;
@@ -15307,9 +15472,7 @@ pub const HBCIndex = struct {
         if (!self.row_checkpoint_schedule.idleForRewrite(root.row_observed_ns, nowNs())) return false;
         const excess = root.row_space.excess(root.row_manifests.count(), self.config.dims);
         if (excess == 0) return false;
-        var total: u64 = 0;
-        for (root.retained_segments) |segment| total +|= segment.bytes().len;
-        return RowSpace.warrantsRewrite(excess +| root.obsolete_delta_scan_bytes, total);
+        return RowSpace.warrantsRewrite(excess +| root.obsolete_delta_scan_bytes, root.retainedSegmentBytes());
     }
 
     /// Called by the resident posting worker with the backup pin and index
@@ -19005,8 +19168,7 @@ pub const HBCIndex = struct {
         if (build) |worker| worker.reader_debt_ns = elapsedSince(admission_end);
         if (resource_manager) |manager| {
             if (manager.dense_idle_row_gc and segments.len > 1 and state.row_space.stored > 0) {
-                var total: u64 = 0;
-                for (state.retained_segments) |segment| total +|= segment.bytes().len;
+                const total = state.retainedSegmentBytes();
                 std.log.info("dense row space segments={} bytes={} stored={} live={} shadowed_base={} obsolete_scans={} estimated_excess={}", .{
                     segments.len,                    total,                                                                                                        state.row_space.stored, state.row_space.live, state.row_space.shadowed_base,
                     state.obsolete_delta_scan_bytes, state.row_space.excess(state.row_manifests.count(), metadata_config.dims) +| state.obsolete_delta_scan_bytes,
@@ -21778,12 +21940,37 @@ pub const HBCIndex = struct {
             var parked = false;
             defer if (!parked) writer.close();
             {
-                var first = try writer.insertWithMetadataStaged(11, &.{ 1.0, 0.0 }, "");
+                // A queued member sees its predecessor's private root before
+                // either member reaches the serving index or durable sink.
+                const base = idx.projectionCheckpointMetadata();
+                var checkpoint = base;
+                checkpoint.applied_sequence += 1;
+                checkpoint.generation = 7;
+                checkpoint.config_hash = 23;
+                var first = try writer.stageInlineProjection(11, &.{ 1.0, 0.0 }, "", checkpoint);
                 defer writer.abortStagedWrite(&first);
+                try std.testing.expectEqualDeep(base, writer.projectionCheckpointMetadata());
                 try writer.advancePrivateStagedWrite(&first);
-                var next = try writer.insertWithMetadataStaged(12, &.{ 0.0, 1.0 }, "");
+                try std.testing.expectEqualDeep(checkpoint, writer.projectionCheckpointMetadata());
+
+                // A duplicate position must not mutate the private tree.
+                if (writer.stageInlineProjection(12, &.{ 0.0, 1.0 }, "", checkpoint)) |unexpected| {
+                    var rejected = unexpected;
+                    writer.abortStagedWrite(&rejected);
+                    return error.TestUnexpectedResult;
+                } else |err| try std.testing.expect(err == error.StagedPublicationUnsupported);
+                var following = checkpoint;
+                following.applied_sequence += 1;
+                var aborted = try writer.stageInlineProjection(12, &.{ 0.0, 1.0 }, "", following);
+                writer.abortStagedWrite(&aborted);
+                try std.testing.expectEqualDeep(checkpoint, writer.projectionCheckpointMetadata());
+                try std.testing.expectEqual(@as(u64, 1), writer.publishedActiveCount());
+
+                var next = try writer.stageInlineProjection(12, &.{ 0.0, 1.0 }, "", following);
                 defer writer.abortStagedWrite(&next);
                 try writer.advancePrivateStagedWrite(&next);
+                try std.testing.expectEqualDeep(following, writer.projectionCheckpointMetadata());
+                try std.testing.expectEqualDeep(base, idx.projectionCheckpointMetadata());
                 try std.testing.expectEqual(@as(u64, 2), writer.publishedActiveCount());
                 try std.testing.expectEqual(@as(u64, 0), idx.publishedActiveCount());
                 try std.testing.expectEqual(submit_calls, test_sink.submit_calls);
@@ -21794,6 +21981,7 @@ pub const HBCIndex = struct {
             var reused = try idx.forkInlineWriter();
             defer reused.close();
             try std.testing.expectEqual(reused_backend, reused.env_owner.native_catalog);
+            try std.testing.expectEqualDeep(idx.projectionCheckpointMetadata(), reused.projectionCheckpointMetadata());
             try std.testing.expectEqual(@as(u64, 0), reused.publishedActiveCount());
         }
 
@@ -25284,13 +25472,32 @@ pub const HBCIndex = struct {
         try vectorindex_hbc_index.insertWithMetadata(self, vector_id, vector_data, metadata_value, nowNs, elapsedSince);
     }
 
-    /// Stage-only counterpart of `insertWithMetadata`:
-    /// lite-single-commit-write-path.md §3.3a's dense extension of WS4
-    /// phase 2. See `vectorindex_hbc_index.StagedWrite`'s doc comment for
-    /// the full stage/install/abort contract. Returns
-    /// `error.StagedPublicationUnsupported` for a leann-backed index (no
-    /// stage-without-commit mode) or any backend but `.native_catalog`
-    /// (checked by the library call itself; see `nativeCatalogScope`).
+    /// Only the private inline writer may stamp a pending publication. Its
+    /// metadata mutation goes into the same catalog commit as the postings,
+    /// primary rows and replay cursor. Failed staging cannot advance the live
+    /// checkpoint or the checkpoint cached by the next private write.
+    pub fn stageInlineProjection(
+        self: *HBCIndex,
+        vector_id: u64,
+        vector_data: []const f32,
+        metadata_value: []const u8,
+        next: ProjectionCheckpointMetadata,
+    ) !vectorindex_hbc_index.StagedWrite {
+        if (self.env_owner != .native_catalog or self.env_owner.native_catalog.writer_view_parent == null or
+            self.env_owner.native_catalog.writer_view_parked)
+            return error.StagedPublicationUnsupported;
+        const prior = self.metadata.projectionCheckpoint();
+        if (next.applied_sequence == 0 or prior.applied_sequence >= next.applied_sequence or
+            prior.status != next.status or (prior.config_hash != 0 and prior.config_hash != next.config_hash) or
+            (prior.generation != 0 and prior.generation != next.generation))
+            return error.StagedPublicationUnsupported;
+        self.metadata.setProjectionCheckpoint(next);
+        defer self.metadata.setProjectionCheckpoint(prior);
+        return self.insertWithMetadataStaged(vector_id, vector_data, metadata_value);
+    }
+
+    /// Stage-only counterpart of `insertWithMetadata`. The caller must
+    /// install or abort the staged write. Only native catalog supports it.
     pub fn insertWithMetadataStaged(self: *HBCIndex, vector_id: u64, vector_data: []const f32, metadata_value: []const u8) !vectorindex_hbc_index.StagedWrite {
         if (self.leann != null) return error.StagedPublicationUnsupported;
         try self.captureExactVectorBatch(&.{.{
@@ -26037,11 +26244,14 @@ pub const HBCIndex = struct {
         previous: ?*@This() = null,
         active: bool = false,
 
+        pub fn forkStatement(self: *const @This()) @This() {
+            self.generation.retain();
+            return .{ .index = self.index, .generation = self.generation, .cache_fill_epoch = self.cache_fill_epoch, .source_sequence = self.source_sequence };
+        }
+
         pub fn retainedFileBytes(self: *const @This()) u64 {
             var total = self.generation.wal_committed_bytes.load(.acquire);
-            if (experimentalPostingRootState(self.generation)) |root| {
-                for (root.retained_segments) |segment| total +|= segment.bytes().len;
-            }
+            if (experimentalPostingRootState(self.generation)) |root| total +|= root.retainedSegmentBytes();
             return total;
         }
 
@@ -26864,6 +27074,18 @@ pub const HBCIndex = struct {
         return store.searchWithWorkingAllocatorAndStats(self.alloc, if (working) |*budget| budget.allocator() else self.alloc, req, search_stats);
     }
 
+    pub fn scoreStatementLeann(self: *HBCIndex, req: SearchRequest) !SearchResults {
+        if (!self.borrowed_env) return error.DenseSnapshotNeedsPrimary;
+        const graph = self.leann orelse return error.DenseSnapshotNeedsPrimary;
+        if (req.query.len != graph.opts.dims) return error.DimensionMismatch;
+        var working = if (self.resource_manager) |manager|
+            resource_manager_mod.BudgetedAllocator.init(manager, .dense_search_working_set, self.alloc, 1)
+        else
+            null;
+        defer if (working) |*budget| budget.deinit();
+        return graph.searchStatementPrimary(self.alloc, if (working) |*budget| budget.allocator() else self.alloc, req);
+    }
+
     pub fn searchWithRequest(self: *HBCIndex, req: SearchRequest) !SearchResults {
         if (self.leann) |store| return try self.searchLeann(store, req, null);
         return try vectorindex_hbc_index.searchWithRequest(self, req, nowNs, elapsedSince);
@@ -27207,6 +27429,17 @@ pub const HBCIndex = struct {
         try backend.applyExternallyCommittedMutations(converted);
     }
 
+    fn stagedMetadata(staged: *const vectorindex_hbc_index.StagedWrite) !IndexMetadata {
+        var metadata: ?IndexMetadata = null;
+        for (staged.mutations) |mutation| {
+            const namespace = mutation.namespace orelse continue;
+            if (!std.mem.eql(u8, namespace, runtimeNamespace(.meta).name.?) or !std.mem.eql(u8, mutation.key, meta_key)) continue;
+            if (mutation.is_delete or !IndexMetadata.isSupportedEncodedLen(mutation.value.len)) return error.InvalidQueuedIndexMetadata;
+            metadata = IndexMetadata.decode(mutation.value);
+        }
+        return metadata orelse return error.InvalidQueuedIndexMetadata;
+    }
+
     /// Advances only the private runtime. The host still owns the queued
     /// mutation bytes and releases them when the durable ticket resolves.
     pub fn advancePrivateStagedWrite(self: *HBCIndex, staged: *vectorindex_hbc_index.StagedWrite) !void {
@@ -27214,20 +27447,16 @@ pub const HBCIndex = struct {
         std.debug.assert(self.env_owner.native_catalog.writer_view_parent != null);
         defer staged.publishing = false;
         errdefer self.abortPublishedSearchStateRefresh();
+        const next = try stagedMetadata(staged);
         try self.applyStagedCatalogMutations(staged.mutations);
+        self.metadata = next;
         self.finishPublishedSearchStateRefresh();
     }
 
     /// Publishes a previously prepared mutation on the durable serving
     /// tree. Routing metadata and cache invalidation share its search epoch.
     pub fn publishQueuedStagedWrite(self: *HBCIndex, staged: *const vectorindex_hbc_index.StagedWrite, vector_id: u64) !void {
-        var metadata: ?IndexMetadata = null;
-        for (staged.mutations) |mutation| {
-            const namespace = mutation.namespace orelse continue;
-            if (std.mem.eql(u8, namespace, runtimeNamespace(.meta).name.?) and std.mem.eql(u8, mutation.key, meta_key) and !mutation.is_delete)
-                metadata = IndexMetadata.decode(mutation.value);
-        }
-        const next = metadata orelse return error.InvalidQueuedIndexMetadata;
+        const next = try stagedMetadata(staged);
         try self.beginPublishedSearchStateRefreshIo();
         errdefer self.abortPublishedSearchStateRefresh();
         try self.markPublishedSearchStateCommitting();

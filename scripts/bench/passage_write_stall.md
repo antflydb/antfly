@@ -444,7 +444,7 @@ A separate request waited 6.015 s for DB access. The symbolized acquisition trac
 
 The scoped Zig regression pauses an alpha query after it captures the primary transaction, algebraic tenant filter, ANN generation and exact-vector source. An exclusive checkpoint installs a freshly opened source at the same logical sequence. A beta query using the same query vector returns only its own document before the alpha query resumes and returns its original result. An explicit document exclusion returns zero hits. Two distinct source/ANN bundles may be pinned per index. Concurrent readers share each bundle; a third distinct bundle falls back to synchronized search. For overlapping bundles the earlier bundle's counted file extents must fit within the incoming bundle's extent size. This accounts for vector blocks, posting segments and their committed WAL extents. It is a logical file-retention bound, separate from RSS and primary-store snapshot accounting.
 
-Eligible document-scoped dense queries use this path by default. Setting `ANTFLY_EXPERIMENT_QUERY_SNAPSHOT=0` disables it, and `1` also enables eligible unfiltered queries. A store with an incomplete generation, residual filter, unavailable ordinal proof, or an unsupported visibility policy uses synchronized execution. The catalog lease continues to protect the lifetime of the index.
+Eligible dense queries on local and Lite tables attempt statement capture even with `ANTFLY_EXPERIMENT_QUERY_SNAPSHOT=0`. Check the observed search route before comparing capture with synchronized execution. The catalog lease continues to protect the lifetime of the index.
 
 Run `zig build install-source-vector-checkpoint-bench --release=fast` from `zig/` for a native build. On Linux, pass that binary to `sh scripts/bench/dense-layout-matrix.sh` from the repository root. For comparable device receipts, put the runner in a disposable cgroup capped at 300 read IOPS and set `ANTFLY_BENCH_DENSE_IO_DEVICE` to the backing device's major:minor. This local trial used four virtual CPUs, 512 MiB and one fresh file per arm. Eight fixed callers each queried one member or 709 members drawn from neighboring lists. Every returned coordinate and exact L2 score was checked. The narrow fixture has one primary placement per member and overlapping query windows. Production multi-list membership and shortlist dispersion can reduce locality.
 
@@ -1828,11 +1828,6 @@ The standalone filtered passage test accepts these independent controls.
   time, memory, reads and bytes separately. Building the cover warms primary
   files, so compare only to an equivalently prepared control. This experimental
   in-memory view has no persistence or live invalidation mechanism.
-* `ANTFLY_EXPERIMENT_INTERACTIVE_REPLAY=1` limits unforced dense replay to a
-  single window of at most 1 MiB of source data per turn when the resource
-  manager has active queries. An indivisible record may exceed this budget.
-  This is a work quantum, not an IOPS limit. Forced drains retain their
-  existing policy. Compare catch-up time alongside serving latency.
 
 The forward ordinal hint is request-local. A mapped primary-only filter may
 retain at most 65,536 ordinals. For pages up to 1,024 hits, reverse misses
@@ -1977,14 +1972,9 @@ digest fixed across all storage arms of the same precision.
   that time and I/O separately. This evaluates a fixed set of predicates
   and a page-only projection in memory. Mutable data and policy changes
   require lifecycle support before such a cover can serve live requests.
-* `ANTFLY_EXPERIMENT_INTERACTIVE_REPLAY=1` on a server with a shared
-  resource manager gives each background dense worker one bounded window
-  under foreground demand. After advancing, the worker yields its scheduler
-  slot for up to four times the work duration, capped at 50 ms. Explicit
-  drains bypass pacing and fresh notifications can accelerate dispatch.
-  Measure foreground reads, recovery reads and time to convergence together.
-  The delay is a per-worker scheduling experiment. It provides no fixed
-  device IOPS reservation. Separate processes require device-level controls.
+* When replay overlaps serving, measure foreground reads, recovery reads
+  and time to convergence together. Use device-level controls to bound
+  IOPS across processes.
 
 #### Matched DB precision results on December 11
 
@@ -4094,11 +4084,6 @@ the WAL admission limit and 24 MiB. It skips amounts below 8 MiB and
 leaves at least 1 GiB available at the time of the check. The storage
 manager also applies its normal floor. KEEP_SIZE preserves logical EOF.
 A missed reservation leaves ordinary WAL appends in place.
-
-With `ANTFLY_EXPERIMENT_SYNC_PRIORITY=1`, a checkpoint builder finishes
-a new shard sync inline while a foreground append sync is active.
-Existing workers still drain. This limits new fan-out per builder and
-does not preempt a device operation or remove a durability barrier.
 
 ### Interpreting source admission
 

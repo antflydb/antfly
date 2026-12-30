@@ -91,32 +91,30 @@ func waitForDocuments(ctx context.Context, query func(context.Context, string, [
 	if sourceRows {
 		fields = sourceRowFields()
 	}
-	request, _ := json.Marshal(map[string]any{"query": documentIDsQuery(keys), "fields": fields, "limit": len(keys), "order_by": []any{map[string]any{"field": "_id", "desc": false}}})
 	wait, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	page := idReadPages{limit: len(keys)}
 	for {
-		raw, err := query(wait, table, request)
-		if err != nil {
-			return err
-		}
-		hits, err := decodeSyncHits(raw)
-		if err != nil {
-			return err
-		}
 		seen := map[string]bool{}
 		returned := map[string]bool{}
-		for _, hit := range hits {
-			want, ok := expected[hit.ID]
-			if !ok || returned[hit.ID] {
-				return fmt.Errorf("unexpected canonical readiness identity")
-			}
-			returned[hit.ID] = true
-			got, err := projectionDigest(hit.Source.Document)
+		for page.ids = keys; len(page.ids) > 0; {
+			_, hits, err := page.next(wait, query, table, fields)
 			if err != nil {
 				return err
 			}
-			if got == want && (!sourceRows || sourceRowMatches(hit, configString(documents[hit.ID].Metadata, "source_id"))) {
-				seen[hit.ID] = true
+			for _, hit := range hits {
+				want, ok := expected[hit.ID]
+				if !ok || returned[hit.ID] {
+					return fmt.Errorf("unexpected canonical readiness identity")
+				}
+				returned[hit.ID] = true
+				got, err := projectionDigest(hit.Source.Document)
+				if err != nil {
+					return err
+				}
+				if got == want && (!sourceRows || sourceRowMatches(hit, configString(documents[hit.ID].Metadata, "source_id"))) {
+					seen[hit.ID] = true
+				}
 			}
 		}
 		if len(seen) == len(expected) {

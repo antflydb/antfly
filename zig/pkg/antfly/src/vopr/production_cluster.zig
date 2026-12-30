@@ -73,6 +73,8 @@ test "production distributed join oracle accepts broadcast without a shuffle led
         \\{"responses":[{"hits":{"hits":[{"_source":{"title":"production-tenant","docs.title":"production-left"}},{"_source":{"title":"production-tenant","docs.title":"production-right"}}]},"profile":{"join":{"distributed_execution":true,"groups_queried":2,"rows_matched":2}}}]}
     ;
     try std.testing.expect(try fixture.joinResponseComplete(body));
+    try std.testing.expectError(error.JoinIndexNotPublished, fixture.joinResponseComplete("{\"responses\":[{\"hits\":{\"hits\":[]}}]}"));
+    try std.testing.expect(!try fixture.joinResponseComplete("{\"responses\":[{\"hits\":{\"hits\":[{\"_source\":{\"title\":\"production-tenant\",\"docs.title\":\"unexpected\"}}]}}]}"));
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
     const join = parsed.value.object.getPtr("responses").?.array.items[0].object.getPtr("profile").?.object.getPtr("join").?;
@@ -87,14 +89,14 @@ test "production distributed join oracle accepts broadcast without a shuffle led
     try std.testing.expect(!try fixture.joinResponseComplete(incomplete));
 }
 
-const ModeledCapacitySource = struct {
+pub const ModeledCapacitySource = struct {
     sim: *vopr.vopr_io.VoprIo,
     root: []const u8,
     catalog: []const u8,
     capacity_bytes: u64,
     domain_id: resource_manager.CapacityDomainId,
 
-    fn source(self: *@This()) resource_manager.CapacitySource {
+    pub fn source(self: *@This()) resource_manager.CapacitySource {
         return .{
             .ptr = self,
             .domain_id = self.domain_id,
@@ -167,6 +169,10 @@ const PublicAuthorizationExecutor = struct {
 };
 
 pub const Fixture = struct {
+    // The public document workload consults the system catalog on writes.
+    // Exercise the normal signed settings path on every simulated member.
+    pub const settings_issuer = "statement-simulation";
+    pub const settings_key = "production-cluster-vopr-local-settings";
     pub const FaultMode = enum {
         clean,
         graph_transport_failure,
@@ -334,6 +340,10 @@ pub const Fixture = struct {
     metadata: ?*metadata_vopr.VoprPublicClusterFixture = null,
     metadata_sources: [node_count]metadata_vopr.MetadataAdminVoprSource = undefined,
     metadata_servers: [node_count]metadata_http_server.MetadataHttpServer = undefined,
+    metadata_auth: @import("../metadata/catalog_admission.zig").ServiceAuth = .{
+        .primary = .{ .secret = internal_service_secret, .issuer = internal_service_issuer },
+    },
+    statements_ready: bool = false,
     metadata_server_count: usize = 0,
     metadata_listeners: [node_count]metadata_http_test_runtime.Runtime = undefined,
     metadata_listener_count: usize = 0,
@@ -350,6 +360,7 @@ pub const Fixture = struct {
     http_disconnect_probe: http_disconnect.Probe = undefined,
     transition_executor: io_http_executor.IoHttpExecutor = undefined,
     transition_executor_live: bool = false,
+    transition_probe: TransitionProbe = undefined,
     backend_runtimes: [node_count]background_runtime.BackendRuntimeHandle = undefined,
     backend_runtime_count: usize = 0,
     durable_job_lanes: [node_count]vopr_durable_job_lane.Lane = undefined,
@@ -393,6 +404,7 @@ pub const Fixture = struct {
     tenant_client: api_http_client.ApiHttpClient = undefined,
     driver_future: ?std.Io.Future(void) = null,
     metadata_driver_future: ?std.Io.Future(void) = null,
+    metadata_driver_turn: std.Io.Mutex = .init,
     raft_driver_futures: [node_count]?std.Io.Future(void) = @splat(null),
     workload_future: ?std.Io.Future(void) = null,
     driver_stop: bool = false,
@@ -400,6 +412,7 @@ pub const Fixture = struct {
     driver_done: bool = false,
     raft_driver_done: [node_count]bool = @splat(false),
     raft_driver_active: [node_count]bool = @splat(false),
+    raft_wakes: [node_count]RaftWake = undefined,
     data_server_paused: [node_count]bool = @splat(false),
     driver_failure: ?anyerror = null,
     driver_rounds: u64 = 0,
@@ -1195,12 +1208,15 @@ pub const Fixture = struct {
                     "doc:d",
                     .{},
                     .stale,
-                ) catch null;
+                ) catch |err| pending: {
+                    try requireRecoveringLocalRead(err);
+                    break :pending null;
+                };
                 if (recovered) |recovered_value| {
                     var lookup = recovered_value;
                     defer lookup.deinit(self.alloc);
-                    self.replication_owner_restart_durable_row_recovered =
-                        std.mem.indexOf(u8, lookup.json, "alpha") != null;
+                    try requireFixedRow(self.alloc, "doc:d", .name, "alpha", lookup.json);
+                    self.replication_owner_restart_durable_row_recovered = true;
                 }
             }
 
@@ -1228,8 +1244,7 @@ pub const Fixture = struct {
                 defer response.deinit(self.alloc);
                 self.replication_owner_restart_direct_read_status = response.status;
                 self.replication_owner_restart_direct_read_error_code = 0;
-                self.replication_owner_restart_direct_read = response.status == 200 and
-                    std.mem.indexOf(u8, response.body, "production-left") != null;
+                self.replication_owner_restart_direct_read = try fixedLookupVisible(self.alloc, "doc:c", .title, "production-left", response.status, response.body);
             }
 
             if (self.replication_owner_restart_durable_row_recovered and
@@ -1271,14 +1286,13 @@ pub const Fixture = struct {
                         "docs",
                         document.key,
                         null,
-                    ) catch {
+                    ) catch |err| {
+                        try requireTransientRead(err);
                         route_sound = false;
                         break;
                     };
                     defer response.deinit(self.alloc);
-                    if (response.status != 200 or
-                        std.mem.indexOf(u8, response.body, document.value) == null)
-                    {
+                    if (!try fixedLookupVisible(self.alloc, document.key, .name, document.value, response.status, response.body)) {
                         route_sound = false;
                         break;
                     }
@@ -1453,6 +1467,30 @@ pub const Fixture = struct {
     }
 
     pub fn bootstrap(self: *Fixture) !void {
+        try self.bootstrapFor(.full_cluster);
+    }
+
+    // The event lives with the fixture so replacing a data server never
+    // invalidates a waiting driver or its notification target.
+    const RaftWake = struct {
+        io: std.Io,
+        event: std.Io.Event = .unset,
+
+        fn notify(ptr: *anyopaque) void {
+            const wake: *@This() = @ptrCast(@alignCast(ptr));
+            wake.event.set(wake.io);
+        }
+    };
+
+    /// Start the real servers, voters and control drivers. The calling
+    /// scenario creates its own tables and drives its own public requests.
+    pub fn startPublicScenario(self: *Fixture) !void {
+        try self.bootstrapFor(.public_scenario);
+        self.startDrivers();
+    }
+
+    fn bootstrapFor(self: *Fixture, comptime mode: enum { full_cluster, public_scenario }) !void {
+        for (&self.raft_wakes) |*wake| wake.* = .{ .io = self.sim.io() };
         if (self.phase != .created) return error.ProductionFixtureAlreadyBootstrapped;
         if (self.graph_hydration_enabled and !self.graph_enabled)
             return error.InvalidProductionClusterGraphHydrationMode;
@@ -1514,7 +1552,10 @@ pub const Fixture = struct {
         const alloc = self.alloc;
         const sim = self.sim;
         self.metadata = try metadata_vopr.VoprPublicClusterFixture.create(alloc, sim);
-        try self.metadata.?.bootstrapExternalDataPlane();
+        switch (mode) {
+            .full_cluster => try self.metadata.?.bootstrapExternalDataPlane(),
+            .public_scenario => try self.metadata.?.bootstrapExternalQuorum(),
+        }
         try self.ensureMetadataIncarnation();
         self.phase = .metadata_quorum_ready;
         std.log.debug("production data-plane VOPR initialized metadata-only quorum", .{});
@@ -1523,14 +1564,19 @@ pub const Fixture = struct {
             self.metadata_sources[index] = .{ .node = self.metadata.?.cluster.node(index) };
             self.metadata_servers[index] = metadata_http_server.MetadataHttpServer.init(
                 alloc,
-                .{},
+                .{
+                    .internal_service_auth_capability = @import("../api/internal_service_auth.zig").capability(.enforce, false),
+                    .setting_authority_secret = settings_key,
+                    .setting_authority_issuer = settings_issuer,
+                },
                 self.metadata_sources[index].iface(),
             );
             self.metadata_server_count += 1;
-            self.metadata_listeners[index] = try metadata_http_test_runtime.Runtime.startShared(
+            self.metadata_listeners[index] = try metadata_http_test_runtime.Runtime.startSharedWithAdmission(
                 alloc,
                 self.sim.io(),
                 &self.metadata_servers[index],
+                self.metadata_auth.privateListener(),
             );
             self.metadata_listener_count += 1;
             self.metadata_base_uris[index] = try self.metadata_listeners[index].baseUri(alloc);
@@ -1555,14 +1601,7 @@ pub const Fixture = struct {
             .pool_max_per_host = 16,
         });
         self.raft_executor_live = true;
-        self.public_executor = io_http_executor.IoHttpExecutor.init(alloc, self.sim.io(), .{
-            .keep_alive = true,
-            .connect_timeout_ms = 0,
-            .read_timeout_ms = 0,
-            .write_timeout_ms = 0,
-            .pool_max_connections = 16,
-            .pool_max_per_host = 8,
-        });
+        self.public_executor = self.newPublicExecutor();
         self.public_executor_live = true;
         if (self.liveAuthorizationEnabled()) {
             self.auth_store = usermgr.MemoryStore.init(alloc);
@@ -1639,6 +1678,7 @@ pub const Fixture = struct {
         self.transition_executor_live = true;
         for (self.metadata_base_uris[0..self.metadata_uri_count]) |uri|
             try self.waitForHttpListener(self.executor.executor(), uri);
+        try self.metadata.?.configureStatementTransport(self.executor.executor());
         self.phase = .metadata_http_ready;
         std.log.debug("production data-plane VOPR started metadata HTTP listeners", .{});
 
@@ -1706,10 +1746,12 @@ pub const Fixture = struct {
         try self.waitForPublishedDataServerEndpoints();
         self.phase = .endpoints_published;
         std.log.debug("production data-plane VOPR published DataServer endpoints", .{});
-        try self.waitForDataRaftTopology();
-        self.phase = .topology_ready;
-        try self.waitForInitialDataLeaders();
-        self.phase = .leaders_ready;
+        if (mode == .full_cluster) {
+            try self.waitForDataRaftTopology();
+            self.phase = .topology_ready;
+            try self.waitForInitialDataLeaders();
+            self.phase = .leaders_ready;
+        }
         try self.installExternalTransitionRouting();
         self.client = api_http_client.ApiHttpClient.init(
             alloc,
@@ -1756,6 +1798,8 @@ pub const Fixture = struct {
                 .user_manager = if (self.liveAuthorizationEnabled()) &self.auth_manager else null,
                 .internal_service_secret = internal_service_secret,
                 .internal_service_issuer = internal_service_issuer,
+                .setting_authority_secret = settings_key,
+                .setting_authority_issuer = settings_issuer,
                 .distributed_join_lifecycle_hook = .{
                     .ptr = &self.join_lifecycle_observers[index],
                     .reach_fn = observeDistributedJoinLifecycle,
@@ -1795,6 +1839,9 @@ pub const Fixture = struct {
             if (self.work_cost_ports) |ports| ports.graph[index] else null,
         );
         const data_raft = self.data_servers[index].data_raft orelse return error.MissingDataRaft;
+        const progress = self.data_servers[index].raftProgressSource();
+        try progress.acquire_owner.?(progress.ptr, .{ .ptr = &self.raft_wakes[index], .notify_fn = RaftWake.notify });
+        errdefer progress.release_owner.?(progress.ptr);
         self.data_raft_listeners[index] = try raft_transport.HttpxRuntime.startAt(
             self.alloc,
             self.sim.io(),
@@ -1832,7 +1879,85 @@ pub const Fixture = struct {
         self.data_api_ports[index] = (try parseHttpBaseUriAddress(self.data_api_uris[index])).getPort();
     }
 
+    // This fixture's hosted adapter erases the response status on failure.
+    // Sample only the status and an allowlisted cause, never the URI or body.
+    const TransitionProbe = struct {
+        fixture: *Fixture,
+        inner: common_http.RequestExecutor,
+        failures: u64 = 0,
+        internal_errors: u64 = 0,
+
+        fn executor(self: *@This()) common_http.RequestExecutor {
+            return .{
+                .ptr = self,
+                .vtable = &.{ .execute = execute },
+                .realtime_ns_fn = if (self.inner.realtime_ns_fn != null) realtimeNs else null,
+                .clock_io = self.inner.clock_io,
+            };
+        }
+
+        fn realtimeNs(ptr: *anyopaque) i128 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return self.inner.realtimeNs().?;
+        }
+
+        // The adapter uses GET for the median and POST for transition RPCs.
+        // Count every unexpected reply even when its diagnostic is sampled out.
+        fn pending(method: common_http.Method, status: u16, body: []const u8) ?[]const u8 {
+            const text: []const u8 = switch (status) {
+                404 => "not found",
+                408 => "request canceled",
+                409 => "topology changed",
+                504 => "request deadline exceeded",
+                503 => {
+                    if (std.mem.eql(u8, body, "group leader unavailable")) return "group_leader_unavailable";
+                    if (method == .POST) {
+                        inline for (.{ error.TransitionOperationBusy, error.TransactionTopologyBusy, error.SplitSourceProjectionNotReady, error.SplitSourceProjectionAdvanced, error.DurableRootIncarnationUnavailable }) |err| {
+                            if (std.mem.eql(u8, body, @errorName(err))) return @errorName(err);
+                        }
+                    } else if (method == .GET) {
+                        for ([_][]const u8{ "storage read temporarily unavailable", "temporarily unavailable", "ReadIndexTimeout", "CapacityUnavailable" }) |cause| {
+                            if (std.mem.eql(u8, body, cause)) return cause;
+                        }
+                    }
+                    return null;
+                },
+                else => return null,
+            };
+            return if (std.mem.eql(u8, body, text)) text else null;
+        }
+
+        fn observe(self: *@This(), method: common_http.Method, status: u16, body: []const u8) ?[]const u8 {
+            if (status == 200) return null;
+            self.failures +|= 1;
+            const cause = pending(method, status, body);
+            if (cause == null) self.internal_errors +|= 1;
+            if ((cause == null and self.internal_errors == 1) or self.failures <= 6 or
+                self.failures & (self.failures - 1) == 0) return cause orelse "unclassified";
+            return null;
+        }
+
+        fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: common_http.HttpRequest) anyerror!common_http.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const fixture = self.fixture;
+            var target: ?usize = null;
+            for (fixture.data_api_uris, 0..) |uri, i| {
+                if (fixture.data_api_uri_live[i] and std.mem.startsWith(u8, request.uri, uri)) target = i + 1;
+            }
+            const request_started = fixture.sim.monotonic_ns;
+            const response = try self.inner.execute(alloc, request);
+            if (self.observe(request.method, response.status, response.body)) |code| {
+                std.debug.print("vopr private transition t={} elapsed={} round={} attempt={} target={?d} status={} cause={s}\n", .{
+                    request_started, fixture.sim.monotonic_ns -| request_started, fixture.driver_rounds, self.failures, target, response.status, code,
+                });
+            }
+            return response;
+        }
+    };
+
     fn installExternalTransitionRouting(self: *Fixture) !void {
+        self.transition_probe = .{ .fixture = self, .inner = self.transition_executor.executor() };
+        const executor = self.transition_probe.executor();
         for (0..node_count) |index| {
             self.transition_routers[index] = api_table_router.CatalogBackedGroupRouter.init(
                 try self.metadata.?.externalCatalogSource(index),
@@ -1842,7 +1967,7 @@ pub const Fixture = struct {
                 self.alloc,
                 try self.metadata.?.externalCatalogSource(index),
                 self.transition_routers[index].router(),
-                self.transition_executor.executor(),
+                executor,
                 .{ .ptr = self, .readiness = externalTransitionReadiness },
                 null,
             );
@@ -2413,34 +2538,66 @@ pub const Fixture = struct {
         return error.ProductionHttpListenerStartupTimeout;
     }
 
-    fn publishDataServerEndpoint(self: *Fixture, index: usize) !void {
-        for (0..128) |round| {
-            const leader_index = self.metadata.?.cluster.currentMetadataLeaderIndex() orelse {
-                try self.recoverMetadataLeadership(round);
-                try self.metadata.?.cluster.stepAll();
-                continue;
-            };
-            self.metadata.?.cluster.node(leader_index).upsertStore(.{
-                .store_id = index + 1,
-                .node_id = index + 1,
-                .api_url = self.data_api_uris[index],
-                .raft_url = self.data_raft_uris[index],
-                .role = "data",
-                .health_class = "healthy",
-                .failure_domain = if (index == 0) "rack-a" else if (index == 1) "rack-b" else "rack-c",
-                .live = true,
-            }) catch |err| switch (err) {
-                error.NotLeader => {
-                    try self.recoverMetadataLeadership(round);
+    fn registerDataServer(self: *Fixture, server: *DataServer) !void {
+        for (0..256) |_| {
+            server.registerNodeIfConfigured() catch |err| switch (err) {
+                // Enrollment reads the current incarnation before publishing.
+                // A ReadIndex round lost to leadership change must re-enter
+                // the entire fenced registration and visibility check.
+                error.NotLeader,
+                error.MetadataLinearizableReadTimeout,
+                error.StoreRegistrationNotVisible,
+                => {
+                    if (self.metadata.?.cluster.currentMetadataLeaderIndex() == null) {
+                        if (try self.metadata.?.cluster.campaignBestMetadataCandidate())
+                            self.metadata_recovery_campaigns +|= 1;
+                    }
+                    // Keep the restart fencing handshake metadata-only. A
+                    // full data-control round publishes more competing status
+                    // mutations before the replacement incarnation is
+                    // registered and can starve leader recovery.
                     try self.metadata.?.cluster.stepAll();
+                    try self.sim.io().sleep(.fromMilliseconds(1), .awake);
                     continue;
                 },
                 else => return err,
             };
-            try self.data_servers[index].acceptAuthoritativeStoreRegistration(index + 1, index + 1);
             return;
         }
         return error.ProductionDataServerEndpointPublicationTimeout;
+    }
+
+    fn publishDataServerEndpoint(self: *Fixture, index: usize) !void {
+        try self.enrollDataServer(&self.data_servers[index], self.data_roots[index]);
+    }
+
+    pub fn enrollDataServer(self: *Fixture, server: *DataServer, root: []const u8) !void {
+        const registration = server.store_registration orelse return error.StoreRegistrationRequired;
+        // Both initial registration and restart publish the root, live reporter
+        // and actual transport addresses through the normal registration RPC.
+        try self.registerDataServer(server);
+
+        // The simulated cluster owns these disposable physical roots. Enroll
+        // them once. A restarted server has to recover the same identity.
+        const keys = @import("antfly_local_sources").storage_db_root_signing_identity;
+        const enrollment = @import("../metadata/store_root_enrollment.zig");
+        const cluster = &self.metadata.?.cluster;
+        const leader = cluster.node(cluster.currentMetadataLeaderIndex() orelse return error.MetadataLeaderUnavailable);
+        var identity = try keys.load(self.alloc, self.sim.io(), root);
+        defer std.crypto.secureZero(u8, &identity.seed);
+        var pq = try keys.preparePqIdentity(self.alloc, self.sim.io(), root);
+        defer std.crypto.secureZero(u8, &pq.seed);
+        var proof: enrollment.HybridProof = undefined;
+        const request = try proof.sign(.{
+            .metadata_incarnation = (try leader.metadataIncarnation()) orelse return error.MetadataIncarnationUnavailable,
+            .node_id = registration.node_id,
+            .store_id = registration.store_id,
+            .root_incarnation = identity.root_incarnation,
+            .public_key = identity.public_key,
+        }, identity, &pq);
+        const encoded = try std.json.Stringify.valueAlloc(self.alloc, request, .{});
+        defer self.alloc.free(encoded);
+        try leader.proposeTransitionCommand(.{ .apply_store_root_enrollment = encoded });
     }
 
     fn waitForPublishedDataServerEndpoints(self: *Fixture) !void {
@@ -2455,6 +2612,8 @@ pub const Fixture = struct {
                     var found = false;
                     for (snapshot.stores) |store| {
                         if (store.store_id != store_index + 1 or store.node_id != store_index + 1) continue;
+                        if (store.reporter_incarnation == 0 or store.replica_root_incarnation == 0 or
+                            std.mem.allEqual(u8, &store.replica_root_public_key, 0)) continue;
                         if (!std.mem.eql(u8, store.api_url, self.data_api_uris[store_index]) or
                             !std.mem.eql(u8, store.raft_url, self.data_raft_uris[store_index])) continue;
                         found = true;
@@ -2569,7 +2728,14 @@ pub const Fixture = struct {
         std.debug.assert(!self.control_round_active);
         self.control_round_active = true;
         defer self.control_round_active = false;
+        var stage: []const u8 = "data";
+        errdefer std.debug.print("vopr control t={} round={} stage={s}\n", .{ self.sim.monotonic_ns, self.driver_rounds, stage });
         try self.runDataControlRound();
+        stage = "statement";
+        // Run the same recovery owner outside the Raft driver. An install
+        // must be able to commit on the independent data driver while we wait.
+        if (try self.metadata.?.runStatementRound()) self.statements_ready = true;
+        stage = "metadata";
         self.noteStandbyScalingWait("metadata quorum progress", 0);
         try self.metadata.?.cluster.stepAll();
         if (self.metadata.?.cluster.currentMetadataLeaderIndex() == null and self.driver_rounds % 8 == 7) {
@@ -2588,7 +2754,7 @@ pub const Fixture = struct {
         }
     }
 
-    fn runOneControlRound(self: *Fixture) !void {
+    pub fn runOneControlRound(self: *Fixture) !void {
         if (self.driver_failure) |err| return err;
         if (self.driver_stop or self.control_driver_stop) return error.ProductionDataControlDriverStopped;
         self.control_requests.post(self.sim.io());
@@ -2614,19 +2780,25 @@ pub const Fixture = struct {
     fn driveMetadataRaft(self: *Fixture) void {
         var rounds: usize = 0;
         while (!self.driver_stop) {
-            self.metadata.?.cluster.stepAll() catch |err| {
-                self.driver_failure = err;
-                self.driver_stop = true;
-                return;
-            };
-            rounds +|= 1;
-            if (rounds % 8 == 0 and self.metadata.?.cluster.currentMetadataLeaderIndex() == null) {
-                const campaigned = self.metadata.?.cluster.campaignBestMetadataCandidate() catch |err| {
+            {
+                self.metadata_driver_turn.lockUncancelable(self.sim.io());
+                defer self.metadata_driver_turn.unlock(self.sim.io());
+                if (self.driver_stop) return;
+                self.metadata.?.cluster.stepAll() catch |err| {
+                    std.debug.print("vopr metadata driver t={} err={s}\n", .{ self.sim.monotonic_ns, @errorName(err) });
                     self.driver_failure = err;
                     self.driver_stop = true;
                     return;
                 };
-                if (campaigned) self.metadata_recovery_campaigns +|= 1;
+                rounds +|= 1;
+                if (rounds % 8 == 0 and self.metadata.?.cluster.currentMetadataLeaderIndex() == null) {
+                    const campaigned = self.metadata.?.cluster.campaignBestMetadataCandidate() catch |err| {
+                        self.driver_failure = err;
+                        self.driver_stop = true;
+                        return;
+                    };
+                    if (campaigned) self.metadata_recovery_campaigns +|= 1;
+                }
             }
             self.sim.io().sleep(.fromMilliseconds(raft_runtime_loop.RuntimeCadence.default_raft_tick_ms), .awake) catch |err| {
                 if (err == error.Canceled and self.driver_stop) return;
@@ -2644,6 +2816,8 @@ pub const Fixture = struct {
         // 1 ms control quantum accelerated election timeouts 100x relative to
         // the simulated network and production request deadlines.
         const cadence_ms = raft_runtime_loop.RuntimeCadence.default_raft_tick_ms;
+        const wake = &self.raft_wakes[index];
+        var next_tick_ns: i96 = 0;
         while (!self.driver_stop) {
             if (self.data_server_paused[index] or !self.data_server_live[index]) {
                 self.sim.io().sleep(.fromMilliseconds(1), .awake) catch |err| {
@@ -2654,16 +2828,48 @@ pub const Fixture = struct {
                 };
                 continue;
             }
+            // A three-voter ReadIndex needs an outbound heartbeat, the
+            // follower's reply and a leader turn to deliver the result.
+            // Service those wakes between ticks as ManagedProgressDriver
+            // does. Only the cadence deadline can advance election time.
+            const now = self.sim.monotonic_ns;
+            const tick = now >= next_tick_ns;
+            if (!tick and !wake.event.isSet()) {
+                wake.event.waitTimeout(wake.io, .{ .duration = .{
+                    .raw = .fromNanoseconds(next_tick_ns - now),
+                    .clock = .awake,
+                } }) catch |err| switch (err) {
+                    error.Timeout => continue,
+                    error.Canceled => {
+                        if (!self.driver_stop) {
+                            self.driver_failure = err;
+                            self.driver_stop = true;
+                        }
+                        return;
+                    },
+                };
+                continue;
+            }
+            wake.event.reset();
             self.raft_driver_active[index] = true;
-            const advanced = self.data_servers[index].tryRunRaftProgressRoundOnly() catch |err| {
+            const advanced = self.data_servers[index].tryRunRaftTurn(tick) catch |err| {
+                std.debug.print("vopr data driver t={} node={} err={s}\n", .{ self.sim.monotonic_ns, index + 1, @errorName(err) });
                 self.raft_driver_active[index] = false;
                 self.driver_failure = err;
                 self.driver_stop = true;
                 return;
             };
             self.raft_driver_active[index] = false;
-            if (advanced) self.raft_driver_rounds[index] +|= 1;
-            self.sim.io().sleep(.fromMilliseconds(cadence_ms), .awake) catch |err| {
+            if (advanced) {
+                if (tick) {
+                    self.raft_driver_rounds[index] +|= 1;
+                    next_tick_ns = now + cadence_ms * std.time.ns_per_ms;
+                }
+                continue;
+            }
+            // Keep a deferred turn pending while the suspended owner runs.
+            wake.event.set(wake.io);
+            wake.io.sleep(.fromMilliseconds(1), .awake) catch |err| {
                 if (err == error.Canceled and self.driver_stop) return;
                 self.driver_failure = err;
                 self.driver_stop = true;
@@ -2672,7 +2878,7 @@ pub const Fixture = struct {
         }
     }
 
-    fn runDataControlRound(self: *Fixture) !void {
+    pub fn runDataControlRound(self: *Fixture) !void {
         for (&self.data_servers, 0..) |*server, index| {
             if (self.data_server_paused[index] or !self.data_server_live[index]) continue;
             self.noteStandbyScalingWait("data control round", index + 1);
@@ -2690,22 +2896,28 @@ pub const Fixture = struct {
         try self.data_servers[server_index].runStoreStatusRoundOnly();
     }
 
-    fn runManagedIndexMaintenance(self: *Fixture, server_index: usize) !void {
+    pub fn runManagedIndexMaintenance(self: *Fixture, server_index: usize) !void {
         // Root reconciliation can make runtime status dirty after a refresh
         // that was scheduled in the same turn. Two production scheduling
         // passes preserve that causal order without running unrelated control
         // lanes or inspecting derived state from the fixture.
-        for (0..2) |_| {
-            try self.data_servers[server_index].requestIndexPublicationMaintenanceRoundOnly();
-            var settled = false;
-            for (0..512) |_| {
-                if (!self.data_servers[server_index].indexPublicationMaintenanceActive()) {
-                    settled = true;
-                    break;
+        const server = &self.data_servers[server_index];
+        for (0..2) |pass| {
+            const already_active = server.indexPublicationMaintenanceActive();
+            try server.requestIndexPublicationMaintenanceRoundOnly();
+            // Check on wake as well, including the last scheduled turn.
+            var waits: usize = 0;
+            while (server.indexPublicationMaintenanceActive()) : (waits += 1) {
+                if (waits >= 512) {
+                    std.debug.print("vopr publication wait node={} round={} pass={} existing={} root={} status={} catch_up={} repair={} http={} raft={}\n", .{
+                        server_index + 1,                                      self.driver_rounds,                                  pass + 1,                                                  already_active,
+                        server.provisioned_root_refresh_active.load(.acquire), server.runtime_status_refresh_active.load(.acquire), server.provisioned_startup_catch_up_active.load(.acquire), server.provisioned_index_repair_active.load(.acquire),
+                        self.executor.activeRequestCount(),                    self.raft_executor.activeRequestCount(),
+                    });
+                    return error.ProductionManagedIndexMaintenanceTimeout;
                 }
                 try self.sim.io().sleep(.fromMilliseconds(1), .awake);
             }
-            if (!settled) return error.ProductionManagedIndexMaintenanceTimeout;
         }
     }
 
@@ -2827,6 +3039,75 @@ pub const Fixture = struct {
         self.global_query_restart_recovered.post(self.sim.io());
     }
 
+    // Only a failed transport without a response can be retried in these
+    // bounded observations. Propagate canceled work and decoder failures.
+    fn requireTransientRead(err: anyerror) !void {
+        switch (err) {
+            error.HttpConnectionClosing, error.EndOfStream => return,
+            else => {},
+        }
+        if (@import("../api/read_operational_errors.zig").normalizeDistributedReadTransportError(err) !=
+            error.StorageReadTemporarilyUnavailable) return err;
+    }
+
+    fn requireRecoveringLocalRead(err: anyerror) !void {
+        // Stale point reads can race an election or owner publication.
+        // Corruption, descriptor mismatch and cancellation must reach the run.
+        switch (err) {
+            error.TopologyChanged,
+            error.CatalogGenerationChanged,
+            error.UnknownGroup,
+            error.NotLeader,
+            error.LeaderUnavailable,
+            error.GroupLeaderUnavailable,
+            error.ReadIndexTimeout,
+            error.ReadUnavailable,
+            error.StorageBusy,
+            error.ResidentDbRetryRequired,
+            error.GenerationTransitionActive,
+            => return,
+            else => try requireTransientRead(err),
+        }
+    }
+
+    const WitnessField = enum { title, body, name };
+
+    // These fixture keys are immutable within a history. Replication and
+    // ordinary documents have different schemas. A title alone cannot even
+    // distinguish tenant:q from tenant:r.
+    fn requireFixedRow(alloc: std.mem.Allocator, key: []const u8, field: WitnessField, expected: []const u8, json: []const u8) !void {
+        const Row = struct {
+            title: ?[]const u8 = null,
+            body: ?[]const u8 = null,
+            customer_id: ?[]const u8 = null,
+            id: ?[]const u8 = null,
+            name: ?[]const u8 = null,
+        };
+        var parsed = std.json.parseFromSlice(Row, alloc, json, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.UnexpectedLookupValue,
+        };
+        defer parsed.deinit();
+        const row = parsed.value;
+        const actual = switch (field) {
+            .title => row.title,
+            .body => row.body,
+            .name => row.name,
+        };
+        if (!std.mem.eql(u8, actual orelse return error.UnexpectedLookupValue, expected)) return error.UnexpectedLookupValue;
+        if (field == .name and !std.mem.eql(u8, row.id orelse "", key)) return error.UnexpectedLookupValue;
+        if (std.mem.eql(u8, key, "tenant:q") and !std.mem.eql(u8, row.customer_id orelse "", "doc:c")) return error.UnexpectedLookupValue;
+    }
+
+    fn fixedLookupVisible(alloc: std.mem.Allocator, key: []const u8, field: WitnessField, expected: []const u8, status: u16, body: []const u8) !bool {
+        if (status == 200) {
+            try requireFixedRow(alloc, key, field, expected, body);
+            return true;
+        }
+        if (try metadata_vopr.publicReadPending(alloc, .lookup, status, body)) return false;
+        return error.UnexpectedHttpStatus;
+    }
+
     /// Reconstruction is not ready merely because the stable Raft identity
     /// and routing catalog are live again. Require the rebound public listener
     /// on the exact replacement process to accept and serve a durable read.
@@ -2839,18 +3120,15 @@ pub const Fixture = struct {
                 "tenant:q",
                 null,
             ) catch |err| {
+                try requireTransientRead(err);
                 last_transport_error = err;
                 try self.sim.io().sleep(.fromMilliseconds(1), .awake);
                 continue;
             };
-            const status = response.status;
-            const sound = status == 200 and
-                std.mem.indexOf(u8, response.body, "production-tenant") != null;
-            response.deinit(self.alloc);
-            if (sound) return true;
-            if (status != 200 and status != 404 and status != 409 and
-                status != 503 and status != 504)
-                return error.UnexpectedHttpStatus;
+            {
+                defer response.deinit(self.alloc);
+                if (try fixedLookupVisible(self.alloc, "tenant:q", .title, "production-tenant", response.status, response.body)) return true;
+            }
             try self.sim.io().sleep(.fromMilliseconds(1), .awake);
         }
         if (last_transport_error) |err| return err;
@@ -2901,6 +3179,12 @@ pub const Fixture = struct {
         self.join_restart_recovered.post(self.sim.io());
     }
 
+    fn deinitDataServer(self: *Fixture, index: usize) void {
+        const progress = self.data_servers[index].raftProgressSource();
+        progress.release_owner.?(progress.ptr);
+        self.data_servers[index].deinit();
+    }
+
     fn stopDataServerForRestart(self: *Fixture, index: usize) !void {
         if (index >= self.data_server_count or !self.data_server_live[index])
             return error.ProductionDataRestartTargetUnavailable;
@@ -2923,14 +3207,60 @@ pub const Fixture = struct {
         self.noteStandbyScalingWait("Raft listener stopped", index + 1);
         self.data_raft_listeners[index].deinit();
         self.noteStandbyScalingWait("DataServer stopped", index + 1);
-        self.data_servers[index].deinit();
+        self.deinitDataServer(index);
         self.alloc.free(self.data_api_uris[index]);
         self.data_api_uri_live[index] = false;
         self.alloc.free(self.data_raft_uris[index]);
         self.data_raft_uri_live[index] = false;
     }
 
+    // The scenario issues control rounds synchronously. The independent
+    // metadata driver can still be in a hosted RPC when that scenario asks
+    // for a restart. Yield to that turn before draining its registration,
+    // then keep the driver out until the replacement has its routes back.
+    pub fn restartHostedMetadataNode(self: *Fixture, index: usize) !void {
+        std.debug.assert(!self.control_round_active);
+        try self.metadata_driver_turn.lock(self.sim.io());
+        defer self.metadata_driver_turn.unlock(self.sim.io());
+        if (self.driver_failure) |err| return err;
+        if (self.driver_stop) return error.Canceled;
+        self.transition_registrations[index].?.deinit();
+        self.transition_registrations[index] = null;
+        try self.metadata.?.restartWireNode(index);
+        self.transition_registrations[index] = try self.metadata.?.replaceExternalTransitionOps(
+            index,
+            self.transition_adapters[index].adapter(),
+        );
+    }
+
+    fn newPublicExecutor(self: *Fixture) io_http_executor.IoHttpExecutor {
+        return io_http_executor.IoHttpExecutor.init(self.alloc, self.sim.io(), .{
+            .keep_alive = true,
+            .connect_timeout_ms = 0,
+            .read_timeout_ms = 0,
+            .write_timeout_ms = 0,
+            .pool_max_connections = 16,
+            .pool_max_per_host = 8,
+        });
+    }
+
+    pub fn restartPublicScenarioDataServer(self: *Fixture, index: usize) !void {
+        try self.stopDataServerForRestart(index);
+        errdefer self.data_server_paused[index] = false;
+        try self.restartDataServerFor(index, .public_scenario);
+        // This scenario starts a new verification client after the process
+        // fault. Invalidate pooled sockets to the retired listener even if
+        // its replacement bound the same URL. Preserve the internal pools.
+        if (self.public_executor.activeRequestCount() != 0) return error.PublicClientBusy;
+        self.public_executor.deinit();
+        self.public_executor = self.newPublicExecutor();
+    }
+
     fn restartDataServer(self: *Fixture, index: usize) !void {
+        try self.restartDataServerFor(index, .full_cluster);
+    }
+
+    fn restartDataServerFor(self: *Fixture, index: usize, comptime mode: enum { full_cluster, public_scenario }) !void {
         try self.initializeDataServer(index);
         errdefer {
             if (self.data_raft_listener_live[index]) {
@@ -2942,7 +3272,7 @@ pub const Fixture = struct {
                 self.data_server_live[index] = false;
                 self.data_servers[index].beginTeardown();
                 self.data_servers[index].quiesceBackgroundWork();
-                self.data_servers[index].deinit();
+                self.deinitDataServer(index);
             }
             if (self.data_api_uri_live[index]) {
                 self.alloc.free(self.data_api_uris[index]);
@@ -2957,37 +3287,17 @@ pub const Fixture = struct {
         // the reporter incarnation and rebinding its advertised endpoints.
         // Register through the production metadata path so delayed reports
         // from the destroyed process are fenced and leader routing can move.
-        var registered = false;
-        for (0..256) |_| {
-            self.data_servers[index].registerNodeIfConfigured() catch |err| switch (err) {
-                error.NotLeader,
-                error.StoreRegistrationNotVisible,
-                => {
-                    if (self.metadata.?.cluster.currentMetadataLeaderIndex() == null) {
-                        if (try self.metadata.?.cluster.campaignBestMetadataCandidate())
-                            self.metadata_recovery_campaigns +|= 1;
-                    }
-                    // Keep the restart fencing handshake metadata-only. A
-                    // full data-control round publishes more competing status
-                    // mutations before the replacement incarnation is
-                    // registered and can starve leader recovery.
-                    try self.metadata.?.cluster.stepAll();
-                    try self.sim.io().sleep(.fromMilliseconds(1), .awake);
-                    continue;
-                },
-                else => return err,
-            };
-            registered = true;
-            break;
-        }
-        if (!registered) return error.ProductionDataRestartRegistrationTimeout;
+        try self.registerDataServer(&self.data_servers[index]);
         for (self.data_servers[0..self.data_server_count], 0..) |*server, server_index| {
             if (!self.data_server_live[server_index]) continue;
             try server.refreshRemoteMetadataSnapshot();
         }
         self.data_server_paused[index] = false;
-        try self.waitForStableDataLeaders();
-        try self.waitForDataRoutingReady();
+        // The public scenario checks its own groups and acknowledged keys.
+        if (mode == .full_cluster) {
+            try self.waitForStableDataLeaders();
+            try self.waitForDataRoutingReady();
+        }
     }
 
     /// Execute one cacheable embedding computation on the cache owned by the
@@ -3132,7 +3442,8 @@ pub const Fixture = struct {
                         probe.key,
                         .{},
                         .stale,
-                    ) catch {
+                    ) catch |err| {
+                        try requireRecoveringLocalRead(err);
                         all_routes_ready = false;
                         break;
                     } orelse {
@@ -3140,10 +3451,7 @@ pub const Fixture = struct {
                         break;
                     };
                     defer lookup.deinit(self.alloc);
-                    if (std.mem.indexOf(u8, lookup.json, probe.expected) == null) {
-                        all_routes_ready = false;
-                        break;
-                    }
+                    try requireFixedRow(self.alloc, probe.key, .title, probe.expected, lookup.json);
                 }
                 if (!all_routes_ready) break;
             }
@@ -3160,7 +3468,7 @@ pub const Fixture = struct {
         return error.ProductionDataRoutingRecoveryTimeout;
     }
 
-    pub fn start(self: *Fixture) void {
+    fn startDrivers(self: *Fixture) void {
         std.debug.assert(self.driver_future == null);
         std.debug.assert(self.workload_future == null);
         for (0..node_count) |index| {
@@ -3170,6 +3478,10 @@ pub const Fixture = struct {
         std.debug.assert(self.metadata_driver_future == null);
         self.metadata_driver_future = self.sim.io().async(driveMetadataRaft, .{self});
         self.driver_future = self.sim.io().async(driveControl, .{self});
+    }
+
+    pub fn start(self: *Fixture) void {
+        self.startDrivers();
         self.workload_future = self.sim.io().async(runWorkload, .{self});
         self.phase = .workload_started;
     }
@@ -3241,6 +3553,20 @@ pub const Fixture = struct {
         // completes every post-recovery public read.
         self.topology_sound = self.metadata.?.cluster.currentMetadataLeaderIndex() != null and
             (!self.active_split_enabled or self.split_sound);
+        self.finishDriversAndRuntime();
+    }
+
+    /// Called on the public scenario's live simulator task. Store close can
+    /// still need an I/O wait while it drains its final durability ticket.
+    pub fn finishPublicScenario(self: *Fixture) !void {
+        std.debug.assert(self.workload_future == null);
+        self.workload_body_done = true;
+        self.workload_done = true;
+        self.finishDriversAndRuntime();
+        if (self.failure) |err| return err;
+    }
+
+    fn finishDriversAndRuntime(self: *Fixture) void {
         self.driver_stop = true;
         if (self.driver_future) |*future| {
             // The driver polls this stop bit at a 1 ms logical cadence. Join
@@ -3279,6 +3605,10 @@ pub const Fixture = struct {
             return;
         }
         self.cleanupRuntime();
+        // Both public and full-cluster runs have now drained the hosted adapter.
+        // A later successful retry cannot erase a failure from the summary.
+        if (self.failure == null and self.transition_probe.internal_errors != 0)
+            self.failure = error.InternalTransitionFailure;
         self.complete = true;
         self.phase = .complete;
     }
@@ -3324,6 +3654,11 @@ pub const Fixture = struct {
             std.log.debug("production data-plane VOPR elected group leader group={}", .{group_id});
         }
 
+        for (0..128) |_| {
+            try self.runOneControlRound();
+            if (self.statements_ready) break;
+        } else return error.ProductionStatementInitializationTimeout;
+        for (&self.data_servers) |*server| try server.refreshRemoteMetadataSnapshot();
         var left_write = self.sim.io().async(runWrite, .{
             self,
             0,
@@ -3686,16 +4021,14 @@ pub const Fixture = struct {
                 durable_join_query_body
             else
                 join_query_body;
-            var response = self.client.fetchQueryRaw(uri, "tenant_b_docs", query_body) catch |err| switch (err) {
-                error.Canceled => return err,
-                else => {
-                    try self.sim.io().sleep(.fromMilliseconds(1), .awake);
-                    continue;
-                },
+            var response = self.client.fetchQueryRaw(uri, "tenant_b_docs", query_body) catch |err| {
+                try requireTransientRead(err);
+                try self.sim.io().sleep(.fromMilliseconds(1), .awake);
+                continue;
             };
             defer response.deinit(self.alloc);
             if (response.status != 200) {
-                if (response.status != 409 and response.status != 503) {
+                if (!try metadata_vopr.publicReadPending(self.alloc, .query, response.status, response.body)) {
                     std.debug.print("production distributed join status={} body={s}\n", .{
                         response.status,
                         response.body,
@@ -3705,16 +4038,19 @@ pub const Fixture = struct {
                 try self.sim.io().sleep(.fromMilliseconds(1), .awake);
                 continue;
             }
-            if (try self.joinResponseComplete(response.body)) return true;
-            if (attempt + 1 == node_count * 4) std.debug.print(
-                "production distributed join incomplete response: {s}\n",
-                .{response.body},
-            );
-            // A fixed-ID full-index write may be committed before every
-            // derived reader on a different production owner has published
-            // the indexed generation. Never accept the empty 200 as the join
-            // witness; rotate ingress and wait for the complete result.
-            try self.sim.io().sleep(.fromMilliseconds(10), .awake);
+            const complete = self.joinResponseComplete(response.body) catch |err| switch (err) {
+                error.JoinIndexNotPublished => {
+                    if (attempt + 1 == node_count * 4) std.debug.print(
+                        "production distributed join incomplete response: {s}\n",
+                        .{response.body},
+                    );
+                    try self.sim.io().sleep(.fromMilliseconds(10), .awake);
+                    continue;
+                },
+                else => return err,
+            };
+            if (!complete) return error.UnexpectedJoinValue;
+            return true;
         }
         return false;
     }
@@ -3868,15 +4204,7 @@ pub const Fixture = struct {
         if (self.join_cancellation_owner_restart_enabled) {
             self.join_owner_restart_recovery_join = self.join_sound;
             if (!self.join_owner_restart_recovery_join) return false;
-            var rebuilt_read = self.client.fetchLookupResponse(
-                self.data_api_uris[self.join_owner_restart_target_index],
-                "tenant_b_docs",
-                "tenant:q",
-                null,
-            ) catch return false;
-            defer rebuilt_read.deinit(self.alloc);
-            self.join_owner_restart_post_reconstruction_read = rebuilt_read.status == 200 and
-                std.mem.indexOf(u8, rebuilt_read.body, "production-tenant") != null;
+            self.join_owner_restart_post_reconstruction_read = self.rebuiltJoinOwnerRead();
             self.join_owner_restart_sound =
                 self.join_owner_restart_post_reconstruction_read;
         }
@@ -4026,16 +4354,32 @@ pub const Fixture = struct {
         // Address the rebuilt endpoint directly. This is stronger than merely
         // observing the replacement worker: it proves the destroyed process
         // rebound its stable listener and can serve production routing again.
-        var rebuilt_read = self.client.fetchLookupResponse(
+        self.join_owner_restart_post_reconstruction_read = self.rebuiltJoinOwnerRead();
+        return self.join_owner_restart_post_reconstruction_read;
+    }
+
+    fn rebuiltJoinOwnerRead(self: *Fixture) bool {
+        // The replacement binds the same URL. Probe that listener once on
+        // a new connection, leaving the workload's keep-alive pool intact.
+        var executor = self.newPublicExecutor();
+        defer executor.deinit();
+        var client = self.client;
+        var auth: PublicAuthorizationExecutor = undefined;
+        if (self.liveAuthorizationEnabled()) {
+            auth = self.public_authorization_executor;
+            auth.inner = executor.executor();
+            client.executor = auth.iface();
+        } else {
+            client.executor = executor.executor();
+        }
+        var response = client.fetchLookupResponse(
             self.data_api_uris[self.join_owner_restart_target_index],
             "tenant_b_docs",
             "tenant:q",
             null,
         ) catch return false;
-        defer rebuilt_read.deinit(self.alloc);
-        self.join_owner_restart_post_reconstruction_read = rebuilt_read.status == 200 and
-            std.mem.indexOf(u8, rebuilt_read.body, "production-tenant") != null;
-        return self.join_owner_restart_post_reconstruction_read;
+        defer response.deinit(self.alloc);
+        return fixedLookupVisible(self.alloc, "tenant:q", .title, "production-tenant", response.status, response.body) catch false;
     }
 
     fn fetchJoinQuery(
@@ -4049,19 +4393,20 @@ pub const Fixture = struct {
     fn joinResponseComplete(self: *Fixture, body: []const u8) !bool {
         var parsed = try std.json.parseFromSlice(std.json.Value, self.alloc, body, .{});
         defer parsed.deinit();
+        if (parsed.value != .object or parsed.value.object.contains("error")) return false;
         const responses_value = parsed.value.object.get("responses") orelse return false;
         if (responses_value != .array or responses_value.array.items.len != 1) return false;
         const response_value = responses_value.array.items[0];
-        if (response_value != .object) return false;
+        if (response_value != .object or response_value.object.contains("error")) return false;
         const hits_value = response_value.object.get("hits") orelse return false;
         if (hits_value != .object) return false;
         const hit_items_value = hits_value.object.get("hits") orelse return false;
         const durable = self.durableJoinEnabled();
         const expected_rows: usize = if (durable) durable_join_row_count else 2;
-        if (hit_items_value != .array or hit_items_value.array.items.len != expected_rows) return false;
+        if (hit_items_value != .array or hit_items_value.array.items.len > expected_rows) return false;
 
-        var saw_left = false;
-        var saw_right = false;
+        var left_matches: usize = 0;
+        var right_matches: usize = 0;
         for (hit_items_value.array.items) |hit_value| {
             if (hit_value != .object) return false;
             const source_value = hit_value.object.get("_source") orelse return false;
@@ -4070,13 +4415,28 @@ pub const Fixture = struct {
             if (title != .string or !std.mem.eql(u8, title.string, "production-tenant")) return false;
             const joined_title = source_value.object.get("docs.title") orelse return false;
             if (joined_title != .string) return false;
-            saw_left = saw_left or std.mem.eql(u8, joined_title.string, "production-left");
-            saw_right = saw_right or std.mem.eql(u8, joined_title.string, "production-right");
+            if (std.mem.eql(u8, joined_title.string, "production-left"))
+                left_matches += 1
+            else if (std.mem.eql(u8, joined_title.string, "production-right"))
+                right_matches += 1
+            else
+                return false;
         }
 
-        const profile_value = response_value.object.get("profile") orelse return false;
+        // Both fixture batches are evenly divided between doc:c and doc:x.
+        // An incomplete index may omit matches, never add new ones. An empty
+        // left scan exits before distributed_join attaches its join profile.
+        const count = hit_items_value.array.items.len;
+        if (left_matches > expected_rows / 2 or right_matches > expected_rows / 2) return false;
+        const profile_value = response_value.object.get("profile") orelse {
+            if (count == 0) return error.JoinIndexNotPublished;
+            return false;
+        };
         if (profile_value != .object) return false;
-        const join_value = profile_value.object.get("join") orelse return false;
+        const join_value = profile_value.object.get("join") orelse {
+            if (count == 0) return error.JoinIndexNotPublished;
+            return false;
+        };
         if (join_value != .object) return false;
         const distributed = join_value.object.get("distributed_execution") orelse return false;
         const groups = join_value.object.get("groups_queried") orelse return false;
@@ -4090,10 +4450,13 @@ pub const Fixture = struct {
             worker_attempts == .array and worker_attempts.array.items.len > 0
         else
             groups == .integer and groups.integer >= 2;
-        const base_sound = saw_left and saw_right and distributed == .bool and distributed.bool and
-            ownership_sound and
-            rows == .integer and rows.integer == expected_rows;
-        if (!base_sound or !durable) return base_sound;
+        if (rows != .integer or rows.integer != count or distributed != .bool or !distributed.bool) return false;
+        if (count < expected_rows) {
+            if (durable and !ownership_sound) return false;
+            if (!durable and (groups != .integer or groups.integer < 1)) return false;
+            return error.JoinIndexNotPublished;
+        }
+        if (!ownership_sound or !durable) return ownership_sound;
 
         const strategy = join_value.object.get("strategy_used") orelse return false;
         const execution_mode = join_value.object.get("execution_mode") orelse return false;
@@ -4537,16 +4900,14 @@ pub const Fixture = struct {
         // never reinterpret a successful partial response as transient.
         for (0..node_count * 4) |attempt| {
             const uri = self.data_api_uris[attempt % node_count];
-            var response = self.client.fetchQueryRaw(uri, "docs", query_body) catch |err| switch (err) {
-                error.Canceled => return err,
-                else => {
-                    try self.sim.io().sleep(.fromMilliseconds(1), .awake);
-                    continue;
-                },
+            var response = self.client.fetchQueryRaw(uri, "docs", query_body) catch |err| {
+                try requireTransientRead(err);
+                try self.sim.io().sleep(.fromMilliseconds(1), .awake);
+                continue;
             };
             defer response.deinit(self.alloc);
             if (response.status != 200) {
-                if (response.status != 409 and response.status != 503)
+                if (!try metadata_vopr.publicReadPending(self.alloc, .query, response.status, response.body))
                     return error.UnexpectedHttpStatus;
                 try self.sim.io().sleep(.fromMilliseconds(1), .awake);
                 continue;
@@ -4572,16 +4933,14 @@ pub const Fixture = struct {
 
         for (0..node_count * 4) |attempt| {
             const uri = self.data_api_uris[attempt % node_count];
-            var response = self.client.fetchQueryRaw(uri, "docs", query_body) catch |err| switch (err) {
-                error.Canceled => return err,
-                else => {
-                    try self.sim.io().sleep(.fromMilliseconds(1), .awake);
-                    continue;
-                },
+            var response = self.client.fetchQueryRaw(uri, "docs", query_body) catch |err| {
+                try requireTransientRead(err);
+                try self.sim.io().sleep(.fromMilliseconds(1), .awake);
+                continue;
             };
             defer response.deinit(self.alloc);
             if (response.status != 200) {
-                if (response.status != 409 and response.status != 503)
+                if (!try metadata_vopr.publicReadPending(self.alloc, .query, response.status, response.body))
                     return error.UnexpectedHttpStatus;
                 try self.sim.io().sleep(.fromMilliseconds(1), .awake);
                 continue;
@@ -5536,9 +5895,15 @@ pub const Fixture = struct {
         for (0..4) |_| {
             var absent: usize = 0;
             for (self.data_api_uris[0..self.data_api_uri_count]) |uri| {
-                var response = self.client.fetchLookupResponse(uri, table_name, key, null) catch break;
+                var response = self.client.fetchLookupResponse(uri, table_name, key, null) catch |err| {
+                    try requireTransientRead(err);
+                    break;
+                };
                 defer response.deinit(self.alloc);
                 if (response.status == 200) return false;
+                // A malformed 404 must never authorize resubmitting the write.
+                if (!try metadata_vopr.publicReadPending(self.alloc, .lookup, response.status, response.body))
+                    return error.UnexpectedHttpStatus;
                 if (response.status == 404) absent += 1;
             }
             if (absent == self.data_api_uri_count) return true;
@@ -5555,23 +5920,17 @@ pub const Fixture = struct {
     ) !bool {
         // Span several production Raft ticks so a committed outcome-unknown
         // write can resume after capacity returns before the fixed-ID retry is
-        // considered. This helper is resource-campaign-only.
+        // considered. The standby promotion probes also use immutable keys.
         for (0..node_count * 32) |attempt| {
             const uri = self.data_api_uris[attempt % self.data_api_uri_count];
-            var response = self.client.fetchLookupResponse(uri, table_name, key, null) catch {
+            var response = self.client.fetchLookupResponse(uri, table_name, key, null) catch |err| {
+                try requireTransientRead(err);
                 try self.sim.io().sleep(.fromMilliseconds(10), .awake);
                 continue;
             };
             defer response.deinit(self.alloc);
-            if (response.status == 200 and std.mem.indexOf(u8, response.body, expected) != null)
-                return true;
-            if (response.status != 200 and response.status != 404 and response.status != 503) {
-                std.debug.print("production resource resolution read status={} body={s}\n", .{
-                    response.status,
-                    response.body,
-                });
-                return error.UnexpectedHttpStatus;
-            }
+            const field: WitnessField = if (std.mem.startsWith(u8, key, "pressure:")) .body else .title;
+            if (try fixedLookupVisible(self.alloc, key, field, expected, response.status, response.body)) return true;
             try self.sim.io().sleep(.fromMilliseconds(10), .awake);
         }
         return false;
@@ -5850,7 +6209,7 @@ pub const Fixture = struct {
                 return std.mem.lessThan(u8, left.start_key, right.start_key);
             }
         }.less);
-        if (ordered.items.len == 0 or !std.mem.eql(u8, ordered.items[0].start_key, "doc:a") or
+        if (ordered.items.len == 0 or ordered.items[0].start_key.len != 0 or
             ordered.items[ordered.items.len - 1].end_key != null)
             return error.ProductionStandbyScalingInvalidRangeCover;
         for (ordered.items, 0..) |range, index| {
@@ -6028,13 +6387,7 @@ pub const Fixture = struct {
         // Retire the old process's callback admission before reconstruction;
         // the new metadata owner must reinstall its production shard RPCs.
         self.beginStandbyScalingOperation("restart metadata leader during split");
-        self.transition_registrations[old_metadata_leader].?.deinit();
-        self.transition_registrations[old_metadata_leader] = null;
-        try self.metadata.?.cluster.restartNode(old_metadata_leader);
-        self.transition_registrations[old_metadata_leader] = try self.metadata.?.replaceExternalTransitionOps(
-            old_metadata_leader,
-            self.transition_adapters[old_metadata_leader].adapter(),
-        );
+        try self.restartHostedMetadataNode(old_metadata_leader);
         self.beginStandbyScalingOperation("stop fenced standalone primary");
         owners.stopPrimary();
         self.beginStandbyScalingOperation("promote standby replica");
@@ -6367,7 +6720,6 @@ pub const Fixture = struct {
             var response = self.publicClientForTable(table_name).fetchLookupResponse(uri, table_name, key, null) catch |err|
                 return .{ .failure = err };
             const status = response.status;
-            const visible = status == 200 and std.mem.indexOf(u8, response.body, expected) != null;
             self.read_statuses[operation_index] = status;
             self.read_body_digests[operation_index] = std.hash.Wyhash.hash(0, response.body);
             if (status != 200 and status != 404) {
@@ -6376,11 +6728,12 @@ pub const Fixture = struct {
                     .{ operation_index, table_name, key, status, response.body },
                 );
             }
+            const visible = fixedLookupVisible(self.alloc, key, .title, expected, status, response.body) catch |err| {
+                response.deinit(self.alloc);
+                return .{ .failure = err };
+            };
             response.deinit(self.alloc);
             if (visible) return .{ .success = true };
-            if (status != 200 and status != 404 and status != 409 and status != 503 and status != 504) {
-                return .{ .failure = error.UnexpectedHttpStatus };
-            }
             self.sim.io().sleep(.fromMilliseconds(self.driverCadenceMs()), .awake) catch |err|
                 return .{ .failure = err };
         }
@@ -6536,7 +6889,7 @@ pub const Fixture = struct {
         while (server_index > 0) {
             server_index -= 1;
             if (!self.data_server_live[server_index]) continue;
-            self.data_servers[server_index].deinit();
+            self.deinitDataServer(server_index);
             self.data_server_live[server_index] = false;
         }
         self.data_server_count = 0;
@@ -6730,6 +7083,9 @@ pub const Fixture = struct {
 
     pub fn beginTeardown(self: *Fixture) void {
         if (self.teardown_started) return;
+        if (self.sim.firstCapabilityViolation()) |failure| {
+            std.debug.print("production data-plane VOPR capability violation operation={s} phase={s} round={d}\n", .{ @tagName(failure.operation), @tagName(self.phase), self.driver_rounds });
+        }
         if (!self.complete and self.phase != .created) std.debug.print(
             "production data-plane VOPR cutoff phase={s} driver_rounds={} workload_done={} split_finalized={} split_published={} failure={s} driver_failure={s}\n",
             .{
@@ -7247,3 +7603,32 @@ pub const Fixture = struct {
         return self.final_resource_usage[index];
     }
 };
+
+test "full cluster production data plane baseline exact replay records private failures before sampling" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect(!try Fixture.fixedLookupVisible(alloc, "doc:d", .name, "alpha", 404, "not found"));
+    try std.testing.expectError(error.UnexpectedHttpStatus, Fixture.fixedLookupVisible(alloc, "doc:d", .name, "alpha", 404, "wrong route"));
+    try std.testing.expectError(error.UnexpectedHttpStatus, Fixture.fixedLookupVisible(alloc, "doc:d", .name, "alpha", 500, "internal server error"));
+    try std.testing.expect(try Fixture.fixedLookupVisible(alloc, "doc:d", .name, "alpha", 200, "{\"id\":\"doc:d\",\"name\":\"alpha\"}"));
+    try std.testing.expectError(error.UnexpectedLookupValue, Fixture.fixedLookupVisible(alloc, "doc:d", .name, "alpha", 200, "{\"id\":\"doc:e\",\"name\":\"alpha\"}"));
+    try std.testing.expectError(error.UnexpectedLookupValue, Fixture.fixedLookupVisible(alloc, "tenant:q", .title, "production-tenant", 200, "{\"title\":\"production-tenant\",\"customer_id\":\"doc:x\"}"));
+    try std.testing.expectError(error.UnexpectedLookupValue, Fixture.fixedLookupVisible(alloc, "doc:c", .title, "production-left", 200, "{\"title\":\"wrong\",\"body\":\"production-left\"}"));
+    try Fixture.requireRecoveringLocalRead(error.StorageBusy);
+    try std.testing.expectError(error.StorageKernelOwnerStaleDescriptor, Fixture.requireRecoveringLocalRead(error.StorageKernelOwnerStaleDescriptor));
+    var probe = Fixture.TransitionProbe{ .fixture = undefined, .inner = undefined };
+    try Fixture.requireTransientRead(error.ConnectionResetByPeer);
+    try std.testing.expectError(error.ResponseTooLarge, Fixture.requireTransientRead(error.ResponseTooLarge));
+    try std.testing.expectError(error.OutOfMemory, Fixture.requireTransientRead(error.OutOfMemory));
+    try std.testing.expectError(error.Canceled, Fixture.requireTransientRead(error.Canceled));
+    for (0..6) |_| _ = probe.observe(.POST, 503, "SplitSourceProjectionNotReady");
+    try std.testing.expectEqual(@as(u64, 0), probe.internal_errors);
+    // Attempt seven is outside the regular diagnostic sample.
+    try std.testing.expectEqualStrings("unclassified", probe.observe(.POST, 503, "not TransitionOperationBusy").?);
+    _ = probe.observe(.POST, 503, "SplitSourceProjectionAdvanced");
+    _ = probe.observe(.POST, 500, "internal server error");
+    _ = probe.observe(.POST, 409, "doc identity namespace mismatch");
+    _ = probe.observe(.GET, 503, "storage read temporarily unavailable");
+    _ = probe.observe(.POST, 503, "storage read temporarily unavailable");
+    _ = probe.observe(.POST, 200, "{}");
+    try std.testing.expectEqual(@as(u64, 4), probe.internal_errors);
+}

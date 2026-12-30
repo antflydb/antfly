@@ -78,7 +78,7 @@ fn observeCreate(server: *Server, request: convergence.Request, local: Server.Co
         quorum.demand = .write_quorum;
         return wait(server, quorum);
     }
-    // A local writer already created the table. Only the projected name
+    // A local writer already created the table. Only the name and its required timeline
     // is needed here, even when the source also offers a routing barrier.
     return observeProjection(server, request, 10 * std.time.ns_per_s);
 }
@@ -156,7 +156,7 @@ const Projection = struct {
             break :blk (try server.source.adminSnapshot()) orelse return error.UnsupportedOperation;
         };
         defer server.source.freeAdminSnapshot(&snapshot);
-        if (demand == .lifecycle) return (tables.findTableByName(&snapshot, name) != null) == (demand.lifecycle == .present);
+        if (demand == .lifecycle) return demand.lifecycle.matchesProjection(tables.findTableByName(&snapshot, name));
         return demand.matches(server.alloc, &snapshot, name, .local);
     }
 

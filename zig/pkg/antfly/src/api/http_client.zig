@@ -707,8 +707,25 @@ pub const ApiHttpClient = struct {
 
     pub const DataRaftCapabilities = struct {
         data_raft_batch_protocol_version: u16 = 0,
+        statement_v1: u16 = 0,
         artifact_effect_protocol: u16 = 0,
     };
+
+    test "statement decoder capability is independent of numeric batch version" {
+        const current = @import("../common/data_raft_protocol.zig").statement_version;
+        for ([_][]const u8{
+            "{\"data_raft_batch_protocol_version\":65535}",
+            "{\"data_raft_batch_protocol_version\":82,\"statement_v1\":0}",
+            "{\"data_raft_batch_protocol_version\":31,\"statement_v1\":1}",
+            "{\"data_raft_batch_protocol_version\":99,\"artifact_effect_protocol\":1}",
+            std.fmt.comptimePrint("{{\"data_raft_batch_protocol_version\":31,\"statement_v1\":{d}}}", .{current}),
+        }, 0..) |body, i| {
+            const parsed = try std.json.parseFromSlice(DataRaftCapabilities, std.testing.allocator, body, .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            try std.testing.expectEqual(if (i == 4) current else @as(u16, @intFromBool(i == 2)), parsed.value.statement_v1);
+            try std.testing.expectEqual(@as(u16, @intFromBool(i == 3)), parsed.value.artifact_effect_protocol);
+        }
+    }
 
     pub fn fetchDataRaftCapabilities(
         self: *ApiHttpClient,
@@ -4336,68 +4353,6 @@ pub const ApiHttpClient = struct {
         return result;
     }
 
-    pub fn claimGraphRequest(
-        self: *ApiHttpClient,
-        base_uri: []const u8,
-        fence: route_metadata_api.CatalogRouteFence,
-        table: []const u8,
-        batch: @import("antfly_local_sources").storage_db_types.BatchRequest,
-        id: u128,
-        context: @import("antfly_local_sources").api_operation.RequestContext,
-    ) !@import("graph_request_claim.zig").Claim {
-        if (self.internal_service == null) return error.Unauthorized;
-        try fence.validate();
-        try context.ensureActive();
-        if (id == 0 or table.len == 0 or table.len > 1024 or fence.route.execution != .replicated or fence.protocol == route_metadata_api.CatalogRouteFence.decision_protocol) return error.InvalidCatalogRouteFence;
-        if (batch.sync_level != .write or !batch.hasOnlyOrdinaryDocumentEffects()) return error.InvalidBatchRequest;
-        const encoded_table = try percentEncodePathComponent(self.alloc, table);
-        defer self.alloc.free(encoded_table);
-        const path = try std.fmt.allocPrint(self.alloc, "{s}{d}{s}{s}{s}", .{ routes.Routes.internal_groups_prefix, fence.route.group_id, routes.Routes.tables_prefix, encoded_table, routes.Routes.graph_request_claim_suffix });
-        defer self.alloc.free(path);
-        const uri = try self.joinRoute(base_uri, path);
-        defer self.alloc.free(uri);
-        const body = try @import("antfly_local_sources").api_internal_batch.encodeRoutedBatchRequest(self.alloc, batch);
-        defer self.alloc.free(body);
-        if (body.len > @import("antfly_public_limits").max_request_body_bytes) return error.InvalidBatchRequest;
-        const route_json = try std.json.Stringify.valueAlloc(self.alloc, fence, .{});
-        defer self.alloc.free(route_json);
-        if (route_json.len > 16384) return error.InvalidCatalogRouteFence;
-        const timeout_ms = @min(try context.remainingTimeoutMs() orelse route_metadata_api.catalog_route_default_deadline_ms, route_metadata_api.catalog_route_max_deadline_ms);
-        var id_buffer: [32]u8 = undefined;
-        var timeout_buffer: [10]u8 = undefined;
-        const cancellation: http_common.RequestCancellation = .{ .borrowed_token = context.cancellation };
-        var response = self.executeRequest(.{
-            .method = .POST,
-            .uri = uri,
-            .content_type = "application/json",
-            .body = body,
-            .headers = &.{
-                .{ .name = internal_batch_forwarding.request_id_header, .value = try std.fmt.bufPrint(&id_buffer, "{x:0>32}", .{id}) },
-                .{ .name = route_metadata_api.catalog_route_fence_header, .value = route_json },
-                .{ .name = route_metadata_api.catalog_route_deadline_ms_header, .value = try std.fmt.bufPrint(&timeout_buffer, "{d}", .{timeout_ms}) },
-            },
-            .timeout_ms = timeout_ms,
-            .cancellation = &cancellation,
-            .max_response_bytes = 256,
-        }) catch return error.RaftBatchWriteOutcomeUnknown;
-        defer response.deinit(self.alloc);
-        if (response.status == 401 or response.status == 403) return error.Unauthorized;
-        const ack = response.header(route_metadata_api.catalog_route_fence_ack_header) orelse return error.RaftBatchWriteOutcomeUnknown;
-        if (!std.mem.eql(u8, ack, route_metadata_api.catalog_route_fence_ack_value) or
-            response.header(internal_batch_forwarding.outcome_header) != null) return error.RaftBatchWriteOutcomeUnknown;
-        if (response.status == 200) {
-            context.ensureActive() catch return error.RaftBatchWriteOutcomeUnknown;
-            return std.meta.stringToEnum(@import("graph_request_claim.zig").Claim, response.body) orelse error.RaftBatchWriteOutcomeUnknown;
-        }
-        if (response.status == 501 and std.mem.eql(u8, response.body, "IdentifiedBatchUnsupported")) return error.IdentifiedBatchUnsupported;
-        if (response.status == 409) {
-            inline for (.{ error.RequestConflict, error.GraphConstraintNotReady, error.TopologyChanged }) |err| {
-                if (std.mem.eql(u8, response.body, @errorName(err))) return err;
-            }
-        }
-        return error.RaftBatchWriteOutcomeUnknown;
-    }
-
     pub fn fetchGroupBatchWithForwarding(
         self: *ApiHttpClient,
         base_uri: []const u8,
@@ -4509,13 +4464,13 @@ pub const ApiHttpClient = struct {
             routes.Routes.routed_batch_suffix
         else
             routes.Routes.batch_suffix;
-        const suffix = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
-            routes.Routes.tables_prefix,
-            table_name,
-            suffix_route,
+        // Identified transports receive literal table names. Some unkeyed
+        // callers already supply a path component and must not be escaped twice.
+        const encoded_table = if (identity != null) try percentEncodePathComponent(self.alloc, table_name) else null;
+        defer if (encoded_table) |encoded| self.alloc.free(encoded);
+        const path = try std.fmt.allocPrint(self.alloc, "{s}{d}{s}{s}{s}", .{
+            routes.Routes.internal_groups_prefix, group_id, routes.Routes.tables_prefix, encoded_table orelse table_name, suffix_route,
         });
-        defer self.alloc.free(suffix);
-        const path = try std.fmt.allocPrint(self.alloc, "{s}{d}{s}", .{ routes.Routes.internal_groups_prefix, group_id, suffix });
         defer self.alloc.free(path);
         const uri = try self.joinRoute(base_uri, path);
         defer self.alloc.free(uri);
@@ -4575,6 +4530,16 @@ pub const ApiHttpClient = struct {
             };
             header_count += 1;
         }
+        if (identity) |key| {
+            if (key.submission) |submission| {
+                if (key.id != submission.id or windowed != null or submission.result != null) return error.InvalidRequestIdentity;
+            }
+            if (windowed == null) {
+                const intent = if (key.submission) |submission| submission.intent else internal_batch_forwarding.mutation.Intent.rows;
+                request_headers[header_count] = .{ .name = internal_batch_forwarding.intent_header, .value = @tagName(intent) };
+                header_count += 1;
+            }
+        }
         if (windowed) |scope| {
             scope_buf = scope.encode();
             request_headers[header_count] = .{
@@ -4627,14 +4592,17 @@ pub const ApiHttpClient = struct {
             return err;
         };
         defer resp.deinit(self.alloc);
+        if (identity != null and (resp.status == 401 or resp.status == 403)) return error.Unauthorized;
         if (encoded_route_fence != null and resp.status >= 200 and resp.status < 300) {
-            const ack = resp.header(route_metadata_api.catalog_route_fence_ack_header) orelse
+            const ack = (resp.singleHeader(route_metadata_api.catalog_route_fence_ack_header) catch return error.RaftBatchWriteOutcomeUnknown) orelse
                 return error.RaftBatchWriteOutcomeUnknown;
             if (!std.mem.eql(u8, ack, route_metadata_api.catalog_route_fence_ack_value))
                 return error.RaftBatchWriteOutcomeUnknown;
         }
         if (resp.status != 201) {
-            const outcome = resp.header(internal_batch_forwarding.outcome_header);
+            if (identity != null and resp.header(internal_batch_forwarding.claim_header) != null)
+                return error.RaftBatchWriteOutcomeUnknown;
+            const outcome = resp.singleHeader(internal_batch_forwarding.outcome_header) catch return error.RaftBatchWriteOutcomeUnknown;
             if (resp.status == 202) {
                 const outcome_body = std.mem.trim(u8, resp.body, " \t\r\n");
                 if ((outcome != null and std.mem.eql(u8, outcome.?, internal_batch_forwarding.outcome_committed_repair_required_v1)) or
@@ -4649,13 +4617,16 @@ pub const ApiHttpClient = struct {
             {
                 return error.RaftBatchWriteOutcomeUnknown;
             }
-            if (resp.status == 409 and std.mem.eql(u8, resp.body, "IdentifiedGraphRequired")) {
-                if (identity != null and outcome != null and
-                    std.mem.eql(u8, outcome.?, internal_batch_forwarding.outcome_not_proposed_v1)) return error.IdentifiedGraphRequired;
-                return error.RaftBatchWriteOutcomeUnknown;
-            }
             if (identity != null and outcome == null) {
-                if (resp.status == 409 and std.mem.eql(u8, resp.body, "RequestConflict")) return error.RequestConflict;
+                if (resp.status == 409) {
+                    if (std.mem.eql(u8, resp.body, "RequestConflict")) return error.RequestConflict;
+                    if (std.mem.eql(u8, resp.body, "GraphConstraintNotReady")) return error.GraphConstraintNotReady;
+                    if (windowed == null and identity.?.submission != null) {
+                        inline for (.{ error.IntentConflict, error.VersionConflict }) |reason| {
+                            if (std.mem.eql(u8, resp.body, @errorName(reason))) return reason;
+                        }
+                    }
+                }
                 if (resp.status == 400 and std.mem.eql(u8, resp.body, "IdentifiedBatchUnsupported")) return error.IdentifiedBatchUnsupported;
             }
             if (windowed != null and outcome == null) {
@@ -4699,7 +4670,9 @@ pub const ApiHttpClient = struct {
                         return error.RaftBatchWriteOutcomeUnknown;
                     return error.OnlineMergeArtifactCatalogUncoordinated;
                 }
-                return remoteGroupConflictError(resp.body);
+                const conflict = remoteGroupConflictError(resp.body);
+                if (forwarding != null and conflict == error.UnexpectedHttpStatus) return error.RaftBatchWriteOutcomeUnknown;
+                return conflict;
             }
             if (resp.status == 429 and outcome == null and std.mem.eql(u8, std.mem.trim(u8, resp.body, " \t\r\n"), "HistoryFull"))
                 return error.HistoryFull;
@@ -4731,12 +4704,20 @@ pub const ApiHttpClient = struct {
                 }
                 return error.RaftBatchWriteOutcomeUnknown;
             }
-            const preview = resp.body[0..@min(resp.body.len, 256)];
-            std.log.warn("internal group batch returned unexpected status={} uri={s} body={s}", .{ resp.status, uri, preview });
+            std.log.warn("internal group batch returned unexpected status={} group_id={}", .{ resp.status, group_id });
+            if (forwarding != null) return error.RaftBatchWriteOutcomeUnknown;
             return error.UnexpectedHttpStatus;
         }
         if (identity != null and resp.header(internal_batch_forwarding.outcome_header) != null)
             return error.RaftBatchWriteOutcomeUnknown;
+        if (identity) |key| if (windowed == null) {
+            const raw_claim = (resp.singleHeader(internal_batch_forwarding.claim_header) catch return error.RaftBatchWriteOutcomeUnknown) orelse
+                return error.RaftBatchWriteOutcomeUnknown;
+            const claim = std.meta.stringToEnum(internal_batch_forwarding.mutation.Claim, raw_claim) orelse return error.RaftBatchWriteOutcomeUnknown;
+            if (key.submission) |submission| {
+                submission.result = claim;
+            } else if (claim != .ordinary_applied) return error.TopologyChanged;
+        };
         const response = BatchResponse{
             .owner_allocator = resp.owner_allocator orelse self.alloc,
             .status = resp.status,
@@ -5405,6 +5386,21 @@ pub const ApiHttpClient = struct {
         return try fetchInternalPostEmpty(self, base_uri, group_id, table_name, routes.Routes.txn_resolve_suffix, body, null, cancellation);
     }
 
+    /// Collect an applied coordinator receipt while the underlying response
+    /// is still owned. A missing receipt falls back to the ordinary probe.
+    pub fn fetchGroupTxnResolveReceipt(
+        self: *ApiHttpClient,
+        base_uri: []const u8,
+        group_id: u64,
+        table_name: []const u8,
+        body: []const u8,
+        timeout_ms: ?u32,
+        cancellation: ?*const http_common.RequestCancellation,
+        out: ?*?txn_contract.DecisionReceipt,
+    ) !EmptyResponse {
+        return fetchInternalPostEmptyWithCapabilities(self, base_uri, group_id, table_name, routes.Routes.txn_resolve_suffix, body, timeout_ms, cancellation, false, out);
+    }
+
     pub fn fetchGroupTxnResolveWithControlAndTimeout(
         self: *ApiHttpClient,
         base_uri: []const u8,
@@ -5423,22 +5419,23 @@ pub const ApiHttpClient = struct {
         group_id: u64,
         table_name: []const u8,
         body: []const u8,
+        timeout_ms: ?u32,
+        cancellation: ?*const http_common.RequestCancellation,
     ) !EmptyResponse {
-        return try fetchInternalPostEmpty(self, base_uri, group_id, table_name, routes.Routes.txn_acknowledge_suffix, body, null, null);
+        return fetchInternalPostEmpty(self, base_uri, group_id, table_name, routes.Routes.txn_acknowledge_suffix, body, timeout_ms, cancellation);
     }
 
-    pub fn fetchGroupTxnAcknowledgeWithTimeout(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, body: []const u8, timeout_ms: u32) !EmptyResponse {
-        return fetchInternalPostEmpty(self, base_uri, group_id, table_name, routes.Routes.txn_acknowledge_suffix, body, timeout_ms, null);
-    }
-
-    pub fn fetchGroupTxnAcknowledgeManyWithTimeout(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, body: []const u8, timeout_ms: u32) !EmptyResponse {
-        return fetchInternalPostEmptyWithCapabilities(self, base_uri, group_id, table_name, routes.Routes.txn_acknowledge_many_suffix, body, timeout_ms, null, true);
-    }
-
-    pub fn fetchGroupTxnAcknowledgeMany(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, body: []const u8) !EmptyResponse {
-        // This private capability route is absent on v0.2.x. Only a definite
-        // unsupported response enables the worker's idempotent single-ACK path.
-        return fetchInternalPostEmptyWithCapabilities(self, base_uri, group_id, table_name, routes.Routes.txn_acknowledge_many_suffix, body, null, null, true);
+    pub fn fetchGroupTxnAcknowledgeMany(
+        self: *ApiHttpClient,
+        base_uri: []const u8,
+        group_id: u64,
+        table_name: []const u8,
+        body: []const u8,
+        timeout_ms: ?u32,
+        cancellation: ?*const http_common.RequestCancellation,
+    ) !EmptyResponse {
+        // Only a definite capability miss permits the idempotent single-ACK path.
+        return fetchInternalPostEmptyWithCapabilities(self, base_uri, group_id, table_name, routes.Routes.txn_acknowledge_many_suffix, body, timeout_ms, cancellation, true, null);
     }
 
     pub fn fetchGroupPublicationCapture(self: *ApiHttpClient, base_uri: []const u8, group: u64, table_name: []const u8, request: @import("logical_replication_capture_worker.zig").Capture.Request, timeout_ms: u32, cancellation: ?*const http_common.RequestCancellation) !@import("logical_replication_capture_worker.zig").Receipt {
@@ -5598,6 +5595,88 @@ pub const ApiHttpClient = struct {
         body: []const u8,
         timeout_ms: ?u32,
     ) !QueryResponse {
+        return self.fetchGroupTxnControl(base_uri, group_id, table_name, body, timeout_ms, .status);
+    }
+
+    pub const statement_participant_busy = "statement participant busy";
+    const statement_install_busy = "statement install busy";
+    const statement_prefix_changed = "statement prefix changed";
+
+    /// A live signer could not certify this prefix. Use the same small
+    /// deferral vocabulary locally and over the internal HTTP boundary.
+    /// None of these replies is authority to select an alternate voter.
+    pub fn statementInstallDeferral(cause: anyerror) ?[]const u8 {
+        return switch (cause) {
+            error.PrefixChanged, error.InvalidTimelinePosition => statement_prefix_changed,
+            error.StorageBusy, error.RaftApplyWriterUnavailable, error.CatalogRoutingSnapshotTimeout => statement_install_busy,
+            else => null,
+        };
+    }
+    pub const statement_participant_header = "X-Antfly-Statement-Participant";
+
+    pub fn fetchGroupStatementParticipant(
+        self: *ApiHttpClient,
+        base_uri: []const u8,
+        group_id: u64,
+        table_name: []const u8,
+        body: []const u8,
+        timeout_ms: u32,
+        cancellation: db_mod.types.CancellationToken,
+    ) !QueryResponse {
+        if (self.internal_service == null) return error.Unauthorized;
+        try cancellation.check();
+        var control = http_common.RequestCancellation.fromToken(cancellation);
+        return self.fetchGroupTxnControlWithCancellation(base_uri, group_id, table_name, body, timeout_ms, .participant, &control);
+    }
+
+    pub const statement_handoff_version = "handoff-1";
+    pub const statement_clock_version = "clock-1";
+
+    pub fn fetchGroupStatementClock(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, body: []const u8, timeout_ms: u32, cancellation: db_mod.types.CancellationToken) !QueryResponse {
+        if (self.internal_service == null) return error.Unauthorized;
+        try cancellation.check();
+        var control = http_common.RequestCancellation.fromToken(cancellation);
+        return self.fetchGroupTxnControlWithCancellation(base_uri, group_id, table_name, body, timeout_ms, .clock, &control);
+    }
+
+    pub fn submitGroupStatementHandoff(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, body: []const u8, timeout_ms: u32) !QueryResponse {
+        if (self.internal_service == null) return error.Unauthorized;
+        return self.fetchGroupTxnControl(base_uri, group_id, table_name, body, timeout_ms, .handoff);
+    }
+
+    pub fn fetchGroupStatementInstall(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, body: []const u8, timeout_ms: u32) !QueryResponse {
+        return self.fetchGroupTxnControl(base_uri, group_id, table_name, body, timeout_ms, .install);
+    }
+
+    pub fn fetchStatementMergePage(self: *ApiHttpClient, base_uri: []const u8, group_id: u64, table_name: []const u8, body: []const u8, timeout_ms: u32) !QueryResponse {
+        if (self.internal_service == null) return error.Unauthorized;
+        return self.fetchGroupTxnControl(base_uri, group_id, table_name, body, timeout_ms, .merge_page);
+    }
+
+    const TxnControlOperation = enum { status, participant, handoff, clock, install, merge_page };
+
+    fn fetchGroupTxnControl(
+        self: *ApiHttpClient,
+        base_uri: []const u8,
+        group_id: u64,
+        table_name: []const u8,
+        body: []const u8,
+        timeout_ms: ?u32,
+        operation: TxnControlOperation,
+    ) !QueryResponse {
+        return self.fetchGroupTxnControlWithCancellation(base_uri, group_id, table_name, body, timeout_ms, operation, null);
+    }
+
+    fn fetchGroupTxnControlWithCancellation(
+        self: *ApiHttpClient,
+        base_uri: []const u8,
+        group_id: u64,
+        table_name: []const u8,
+        body: []const u8,
+        timeout_ms: ?u32,
+        operation: TxnControlOperation,
+        cancellation: ?*http_common.RequestCancellation,
+    ) !QueryResponse {
         const server_budget_ms = if (timeout_ms) |value| blk: {
             if (value <= txn_contract.status_server_response_reserve_ms) return error.Timeout;
             break :blk @min(
@@ -5610,14 +5689,27 @@ pub const ApiHttpClient = struct {
             try std.fmt.bufPrint(&timeout_buffer, "{d}", .{value})
         else
             null;
-        const headers = if (timeout_value) |value|
-            &[_]http_common.RequestHeader{.{ .name = txn_contract.status_remaining_ms_header, .value = value }}
-        else
-            &[_]http_common.RequestHeader{};
+        var status_headers: [2]http_common.RequestHeader = undefined;
+        var header_count: usize = 0;
+        if (timeout_value) |value| {
+            status_headers[header_count] = .{ .name = txn_contract.status_remaining_ms_header, .value = value };
+            header_count += 1;
+        }
+        const version: ?[]const u8 = switch (operation) {
+            .participant => "1",
+            .handoff => statement_handoff_version,
+            .clock => statement_clock_version,
+            .status, .install, .merge_page => null,
+        };
+        if (version) |value| {
+            status_headers[header_count] = .{ .name = statement_participant_header, .value = value };
+            header_count += 1;
+        }
+        const headers = status_headers[0..header_count];
         const suffix = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
             routes.Routes.tables_prefix,
             table_name,
-            routes.Routes.txn_status_suffix,
+            if (operation == .install or operation == .merge_page) routes.Routes.statement_install_suffix else routes.Routes.txn_status_suffix,
         });
         defer self.alloc.free(suffix);
         const path = try std.fmt.allocPrint(self.alloc, "{s}{d}{s}", .{ routes.Routes.internal_groups_prefix, group_id, suffix });
@@ -5631,13 +5723,30 @@ pub const ApiHttpClient = struct {
             .content_type = "application/json",
             .body = body,
             .headers = headers,
+            .max_response_bytes = switch (operation) {
+                .install => txn_contract.max_split_install_reply_bytes,
+                .merge_page => txn_contract.max_merge_page_reply_bytes,
+                .clock => 1024,
+                else => null,
+            },
             .timeout_ms = timeout_ms,
+            .cancellation = cancellation,
         });
         defer resp.deinit(self.alloc);
         switch (resp.status) {
             200 => {},
             409 => return remoteGroupConflictError(resp.body),
-            503 => return error.GroupLeaderUnavailable,
+            // A busy native owner conveys no change in leadership. Only
+            // classify the exact response for the operation that issued it.
+            503 => {
+                if (operation == .participant and std.mem.eql(u8, resp.body, statement_participant_busy))
+                    return error.ReadUnavailable;
+                if (operation == .install or operation == .merge_page) {
+                    if (std.mem.eql(u8, resp.body, statement_install_busy)) return error.StorageBusy;
+                    if (std.mem.eql(u8, resp.body, statement_prefix_changed)) return error.PrefixChanged;
+                }
+                return error.GroupLeaderUnavailable;
+            },
             else => return error.UnexpectedHttpStatus,
         }
         return .{ .body = try self.alloc.dupe(u8, resp.body) };
@@ -5883,7 +5992,7 @@ pub const ApiHttpClient = struct {
         timeout_ms: ?u32,
         cancellation: ?*const http_common.RequestCancellation,
     ) !EmptyResponse {
-        return fetchInternalPostEmptyWithCapabilities(self, base_uri, group_id, table_name, suffix_name, body, timeout_ms, cancellation, false);
+        return fetchInternalPostEmptyWithCapabilities(self, base_uri, group_id, table_name, suffix_name, body, timeout_ms, cancellation, false, null);
     }
 
     fn fetchInternalPostEmptyWithCapabilities(
@@ -5896,6 +6005,7 @@ pub const ApiHttpClient = struct {
         timeout_ms: ?u32,
         cancellation: ?*const http_common.RequestCancellation,
         unsupported_route: bool,
+        decision: ?*?txn_contract.DecisionReceipt,
     ) !EmptyResponse {
         const suffix = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
             routes.Routes.tables_prefix,
@@ -5908,24 +6018,48 @@ pub const ApiHttpClient = struct {
         const uri = try self.joinRoute(base_uri, path);
         defer self.alloc.free(uri);
 
+        // A socket timeout alone lets the participant begin new work
+        // after its caller has already started recovery. Carry the time
+        // left as a duration, never a foreign monotonic timestamp.
+        const resolving = std.mem.eql(u8, suffix_name, routes.Routes.txn_resolve_suffix);
+        const completion = resolving or std.mem.eql(u8, suffix_name, routes.Routes.txn_acknowledge_suffix) or
+            std.mem.eql(u8, suffix_name, routes.Routes.txn_acknowledge_many_suffix);
+        const limits = @import("antfly_public_limits").Execution;
+        var digits: [16]u8 = undefined;
+        var headers: [1]http_common.RequestHeader = undefined;
+        const bounded = completion and timeout_ms != null;
+        if (bounded) {
+            if (timeout_ms.? == 0) return error.DeadlineExceeded;
+            headers[0] = .{ .name = limits.timeout_header, .value = try std.fmt.bufPrint(&digits, "{d}", .{@min(timeout_ms.?, limits.max_timeout_ms)}) };
+        }
         var resp = try self.executeRequest(.{
             .method = .POST,
             .uri = uri,
             .content_type = "application/json",
             .body = body,
+            .headers = if (bounded) &headers else &.{},
             .timeout_ms = timeout_ms,
             .cancellation = cancellation,
         });
         defer resp.deinit(self.alloc);
-        if (unsupported_route) if (resp.header(internal_batch_forwarding.outcome_header)) |outcome| {
-            if (std.mem.eql(u8, outcome, internal_batch_forwarding.outcome_unknown_v1)) return error.RaftBatchWriteOutcomeUnknown;
-        };
-        // Preserve a participant's explicit decision deadline. A generic
-        // gateway 504 is not evidence about the participant's state.
-        if (resp.status == 504 and std.mem.eql(u8, suffix_name, routes.Routes.txn_resolve_suffix) and
-            std.mem.eql(u8, resp.body, "request deadline exceeded")) return error.DeadlineExceeded;
+        if (completion) {
+            // An uncertain dispatch takes precedence over a timeout or
+            // capability miss. Never retry it through the single-ACK fallback.
+            if (resp.header(internal_batch_forwarding.outcome_header)) |outcome| {
+                if (std.mem.eql(u8, outcome, internal_batch_forwarding.outcome_unknown_v1)) return error.RaftBatchWriteOutcomeUnknown;
+            }
+            // A gateway timeout alone says nothing about participant state.
+            if (resp.status == 504 and std.mem.eql(u8, resp.body, "request deadline exceeded")) return error.DeadlineExceeded;
+            if (resp.status == 408 and std.mem.eql(u8, resp.body, "request canceled")) return error.Canceled;
+            if (resp.status == 503 and std.mem.eql(u8, resp.body, "storage read temporarily unavailable")) return error.StorageReadTemporarilyUnavailable;
+        }
         switch (resp.status) {
-            200 => return .{},
+            200 => {
+                if (decision) |out| if (txn_contract.DecisionReceipt.readResponse(self.alloc, resp.body)) |receipt| {
+                    out.* = receipt;
+                };
+                return .{};
+            },
             202 => {
                 if (std.mem.eql(u8, resp.body, "committed_repair_required"))
                     return error.EnrichmentWorkerFailed;
@@ -6492,10 +6626,7 @@ fn isDocIdentityNamespaceMismatchConflictMessage(body: []const u8) bool {
 // Both group query encodings reach the same owner operation. Preserve
 // only its explicit public capability errors across the private HTTP hop.
 fn remoteGroupQueryRejection(body: []const u8) anyerror {
-    inline for (.{ error.UnsupportedHierarchyGrouping, error.ValueSearchLimitExceeded, error.ValueSearchRequiresScan }) |reason| {
-        if (std.mem.eql(u8, body, @errorName(reason))) return reason;
-    }
-    return error.UnexpectedHttpStatus;
+    return @import("query_capability_errors.zig").decode(body) orelse error.UnexpectedHttpStatus;
 }
 
 fn remoteGroupConflictError(body: []const u8) anyerror {
@@ -6858,13 +6989,90 @@ test "online merge catalog rejection requires a not-proposed receipt before canc
     try std.testing.expectError(error.OnlineMergeArtifactCatalogUncoordinated, client.fetchGroupBatchWithForwarding("http://node:8080", 7, "docs", "{}", 1000, forwarding, null, null));
 }
 
-test "identified DAG routing requires a matching not-proposed receipt" {
+test "identified forwarding escapes a literal table and requires one acknowledged claim independent of intent" {
+    const alloc = std.testing.allocator;
+    const hop = internal_batch_forwarding;
+    const mutation = hop.mutation;
+    const secret = "identified-batch-forwarding-test-secret";
+    const body = "{\"deletes\":[\"x\"]}";
+    const reply = "{\"deleted\":1}";
+    const fence = "{\"table_id\":17}";
+    const forwarding: hop.Context = .{ .remaining_ms = 1000, .forwards_remaining = 1, .campaign_allowed = false, .previous_node_id = 2 };
+    const Executor = struct {
+        const Mode = enum { applied, reserved, missing, malformed, duplicate, ambiguous, missing_ack, duplicate_ack, intent_conflict, version_conflict, ambiguous_conflict };
+        intent: mutation.Intent,
+        mode: Mode,
+        calls: usize = 0,
+
+        fn execute(ptr: *anyopaque, allocator: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try std.testing.expectEqualStrings("http://node:8080/internal/v1/groups/7/tables/path%2Ftable%2520%23/batch-identified-v2", req.uri);
+            try std.testing.expectEqualStrings(body, req.body);
+            try internal_service_auth.verifyToken(allocator, req.header(internal_service_auth.header_name).?, .{ .secret = secret, .issuer = "identified-test" }, @intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
+            try std.testing.expectEqualDeep(forwarding, (try hop.parse(req)).?);
+            try std.testing.expectEqualStrings(fence, req.header(route_metadata_api.catalog_route_fence_header).?);
+            try std.testing.expectEqualStrings("0000000000000000000000000000002a", req.header(hop.request_id_header).?);
+            try std.testing.expectEqualStrings(@tagName(self.intent), req.header(hop.intent_header).?);
+            try std.testing.expect(req.header(hop.request_scope_header) == null);
+            self.calls += 1;
+
+            const Header = @typeInfo(@typeInfo(@TypeOf(http_route_helpers.jsonWithHeadersResponse)).@"fn".param_types[3].?).pointer.child;
+            const ack: Header = .{ .name = route_metadata_api.catalog_route_fence_ack_header, .value = route_metadata_api.catalog_route_fence_ack_value };
+            const applied: Header = .{ .name = hop.claim_header, .value = "ordinary_applied" };
+            const reserved: Header = .{ .name = hop.claim_header, .value = "graph_reserved" };
+            const conflict = self.mode == .intent_conflict or self.mode == .version_conflict or self.mode == .ambiguous_conflict;
+            const status: u16 = if (conflict) 409 else 201;
+            const payload = if (conflict) (if (self.mode == .intent_conflict) "IntentConflict" else "VersionConflict") else reply;
+            return http_route_helpers.jsonWithHeadersResponse(allocator, status, payload, switch (self.mode) {
+                .intent_conflict, .version_conflict => &.{},
+                .ambiguous_conflict => &.{.{ .name = hop.outcome_header, .value = hop.outcome_unknown_v1 }},
+                .applied => &.{ ack, applied },
+                .reserved => &.{ ack, reserved },
+                .missing => &.{ack},
+                .malformed => &.{ ack, .{ .name = hop.claim_header, .value = "rows" } },
+                .duplicate => &.{ ack, applied, reserved },
+                .ambiguous => &.{ ack, applied, .{ .name = hop.outcome_header, .value = hop.outcome_unknown_v1 } },
+                .missing_ack => &.{reserved},
+                .duplicate_ack => &.{ ack, ack, reserved },
+            });
+        }
+    };
+    for ([_]mutation.Intent{ .rows, .reserve_graph }) |intent| {
+        for (std.enums.values(Executor.Mode)) |mode| {
+            var executor: Executor = .{ .intent = intent, .mode = mode };
+            var client = ApiHttpClient.init(alloc, .{ .ptr = &executor, .vtable = &.{ .execute = Executor.execute } });
+            _ = client.withInternalServiceAuth(secret, "identified-test");
+            var submission: mutation.Submission = .{ .id = 42, .intent = intent };
+            const result = client.fetchGroupBatchWithIdentity("http://node:8080", 7, "path/table%20#", body, 1000, forwarding, null, fence, .{ .id = submission.id, .submission = &submission });
+            switch (mode) {
+                .applied, .reserved => {
+                    var response = try result;
+                    defer response.deinit(alloc);
+                    try std.testing.expectEqualStrings(reply, response.body);
+                    try std.testing.expectEqual(if (mode == .applied) mutation.Claim.ordinary_applied else mutation.Claim.graph_reserved, try submission.completed());
+                },
+                else => {
+                    const expected: anyerror = switch (mode) {
+                        .intent_conflict => error.IntentConflict,
+                        .version_conflict => error.VersionConflict,
+                        else => error.RaftBatchWriteOutcomeUnknown,
+                    };
+                    try std.testing.expectError(expected, result);
+                    try std.testing.expect(submission.result == null);
+                },
+            }
+            try std.testing.expectEqual(@as(usize, 1), executor.calls);
+        }
+    }
+}
+
+test "unrecognized routing responses never authorize a second identified proposal" {
     const alloc = std.testing.allocator;
     const Executor = struct {
         outcome: ?[]const u8 = null,
         fn execute(ptr: *anyopaque, allocator: std.mem.Allocator, _: http_common.HttpRequest) !http_common.HttpResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            return @import("http_route_helpers.zig").textResponseWithHeaders(allocator, 409, "IdentifiedGraphRequired", if (self.outcome) |outcome| &.{.{
+            return @import("http_route_helpers.zig").textResponseWithHeaders(allocator, 409, "unrecognized route", if (self.outcome) |outcome| &.{.{
                 .name = internal_batch_forwarding.outcome_header,
                 .value = outcome,
             }} else &.{});
@@ -6879,7 +7087,7 @@ test "identified DAG routing requires a matching not-proposed receipt" {
     try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, client.fetchGroupBatchForwarded(uri, 7, "docs", "{}", 1000, forwarding, null, "{}", 42));
     executor.outcome = internal_batch_forwarding.outcome_not_proposed_v1;
     try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, client.fetchGroupBatchWithForwarding(uri, 7, "docs", "{}", 1000, forwarding, null, "{}"));
-    try std.testing.expectError(error.IdentifiedGraphRequired, client.fetchGroupBatchForwarded(uri, 7, "docs", "{}", 1000, forwarding, null, "{}", 42));
+    try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, client.fetchGroupBatchForwarded(uri, 7, "docs", "{}", 1000, forwarding, null, "{}", 42));
 }
 
 fn isRetainedPreDecisionPressure(resp: http_common.HttpResponse) bool {
@@ -6943,6 +7151,45 @@ pub fn expectGroupArtifactRepairRunMapsCancelUnavailableForTest() !void {
         error.RepairCancelUnavailable,
         client.fetchGroupArtifactRepairRun("http://127.0.0.1:1", 7, "docs", "{\"target\":\"index\"}"),
     );
+}
+
+pub fn expectStatementParticipantBusyForTest() !void {
+    const Busy = struct {
+        body: []const u8 = ApiHttpClient.statement_participant_busy,
+
+        fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, _: http_common.HttpRequest) anyerror!http_common.HttpResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            return .{ .status = 503, .body = try alloc.dupe(u8, self.body) };
+        }
+    };
+    var busy = Busy{};
+    var client = ApiHttpClient.init(std.testing.allocator, .{ .ptr = &busy, .vtable = &.{ .execute = Busy.execute } });
+    const uri = "http://127.0.0.1:7777";
+    try std.testing.expectError(error.ReadUnavailable, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .participant));
+    try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .status));
+    try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .install));
+    busy.body = ApiHttpClient.statement_install_busy;
+    try std.testing.expectError(error.StorageBusy, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .install));
+    try std.testing.expectError(error.StorageBusy, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .merge_page));
+    try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .participant));
+    try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .status));
+    busy.body = ApiHttpClient.statement_prefix_changed;
+    try std.testing.expectError(error.PrefixChanged, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .install));
+    try std.testing.expectError(error.PrefixChanged, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .merge_page));
+    try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .participant));
+    for ([_]anyerror{ error.InvalidTimelinePosition, error.CatalogRoutingSnapshotTimeout, error.RaftApplyWriterUnavailable }) |cause| {
+        busy.body = ApiHttpClient.statementInstallDeferral(cause).?;
+        const expected = if (cause == error.InvalidTimelinePosition) error.PrefixChanged else error.StorageBusy;
+        try std.testing.expectError(expected, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .install));
+        try std.testing.expectError(expected, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .merge_page));
+        try std.testing.expectEqualStrings(busy.body, ApiHttpClient.statementInstallDeferral(expected).?);
+        try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .participant));
+    }
+    for ([_]anyerror{ error.GroupLeaderUnavailable, error.InvalidMergePage, error.NotLeader, error.ConnectionRefused, error.InvalidTimelineOwner }) |cause| {
+        try std.testing.expect(ApiHttpClient.statementInstallDeferral(cause) == null);
+    }
+    busy.body = "statement participant unavailable";
+    try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupTxnControl(uri, 7, "docs", "{}", 250, .participant));
 }
 
 // Shared control tests belong to the consumer root, even when the physical
@@ -7579,7 +7826,7 @@ fn consumerTests() type {
             try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupTxnBegin(base_uri, 7, "docs", "{}"));
             try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupTxnPrepare(base_uri, 7, "docs", "{}"));
             try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupTxnResolve(base_uri, 7, "docs", "{}"));
-            try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupTxnAcknowledge(base_uri, 7, "docs", "{}"));
+            try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupTxnAcknowledge(base_uri, 7, "docs", "{}", null, null));
             try std.testing.expectError(error.GroupLeaderUnavailable, client.fetchGroupTxnStatus(base_uri, 7, "docs", "{}"));
 
             executor.marked_not_proposed = false;
@@ -9397,9 +9644,12 @@ fn consumerTests() type {
         }
 
         test "api http client transports txn resolve cancellation and visibility reason" {
-            const ResolveExecutor = struct {
+            const CompletionExecutor = struct {
                 body: []const u8,
+                status: u16 = 202,
+                unknown: bool = false,
                 expected_timeout_ms: ?u32 = null,
+                expected_suffix: []const u8 = routes.Routes.txn_resolve_suffix,
 
                 fn executor(self: *@This()) http_common.RequestExecutor {
                     return .{ .ptr = self, .vtable = &.{ .execute = execute } };
@@ -9407,15 +9657,43 @@ fn consumerTests() type {
 
                 fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) anyerror!http_common.HttpResponse {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
-                    try std.testing.expect(req.cancellation != null);
+                    try std.testing.expect(std.mem.endsWith(u8, req.uri, self.expected_suffix));
+                    try std.testing.expectEqual(std.mem.eql(u8, self.expected_suffix, routes.Routes.txn_resolve_suffix), req.cancellation != null);
                     try std.testing.expectEqual(self.expected_timeout_ms, req.timeout_ms);
-                    return .{ .status = 202, .body = try alloc.dupe(u8, self.body) };
+                    const remaining = req.header(@import("antfly_public_limits").Execution.timeout_header);
+                    if (self.expected_timeout_ms) |ms| {
+                        const cap = @import("antfly_public_limits").Execution.max_timeout_ms;
+                        try std.testing.expectEqual(@min(ms, cap), try std.fmt.parseUnsigned(u32, remaining orelse return error.TestUnexpectedResult, 10));
+                    } else try std.testing.expect(remaining == null);
+                    if (self.unknown) return @import("http_route_helpers.zig").textResponseWithHeaders(alloc, self.status, self.body, &.{
+                        .{ .name = internal_batch_forwarding.outcome_header, .value = internal_batch_forwarding.outcome_unknown_v1 },
+                    });
+                    return .{ .status = self.status, .body = try alloc.dupe(u8, self.body) };
                 }
             };
 
-            var executor = ResolveExecutor{ .body = "committed_visibility_pending" };
-            var client = ApiHttpClient.init(std.testing.allocator, executor.executor());
+            const a = std.testing.allocator;
+            const proof = txn_contract.DecisionReceipt{ .logical_hex = @splat('1'), .identity_hex = @splat('2') };
+            const reply = try std.json.Stringify.valueAlloc(a, .{ .decision_receipt = proof }, .{});
+            defer a.free(reply);
+            var executor = CompletionExecutor{ .status = 200, .body = reply };
+            var client = ApiHttpClient.init(a, executor.executor());
             var cancellation = http_common.RequestCancellation{};
+            var receipt: ?txn_contract.DecisionReceipt = null;
+            // The transport frees its response immediately, including on a
+            // successful recovery via another voter.
+            _ = try client.fetchGroupTxnResolveReceipt("http://127.0.0.1:1", 7, "docs", "{}", null, &cancellation, &receipt);
+            try std.testing.expectEqualDeep(proof, receipt.?);
+            receipt = null;
+            executor.expected_timeout_ms = 100;
+            executor.body = "{}";
+            _ = try client.fetchGroupTxnResolveReceipt("http://127.0.0.1:1", 7, "docs", "{}", 100, &cancellation, &receipt);
+            try std.testing.expect(receipt == null);
+            executor.body = reply;
+            executor.unknown = true;
+            try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, client.fetchGroupTxnResolveReceipt("http://127.0.0.1:1", 7, "docs", "{}", 100, &cancellation, &receipt));
+            try std.testing.expect(receipt == null);
+            executor = .{ .body = "committed_visibility_pending" };
             try std.testing.expectError(
                 error.CommitVisibilityNotSatisfied,
                 client.fetchGroupTxnResolveWithControl("http://127.0.0.1:1", 7, "docs", "{}", &cancellation),
@@ -9425,11 +9703,54 @@ fn consumerTests() type {
                 error.EnrichmentWorkerFailed,
                 client.fetchGroupTxnResolveWithControl("http://127.0.0.1:1", 7, "docs", "{}", &cancellation),
             );
+            try std.testing.expectError(error.DeadlineExceeded, client.fetchGroupTxnResolveWithControlAndTimeout("http://127.0.0.1:1", 7, "docs", "{}", 0, &cancellation));
             executor.expected_timeout_ms = 137;
             try std.testing.expectError(
                 error.EnrichmentWorkerFailed,
                 client.fetchGroupTxnResolveWithControlAndTimeout("http://127.0.0.1:1", 7, "docs", "{}", 137, &cancellation),
             );
+            const uri = "http://127.0.0.1:1";
+            try std.testing.expectError(error.DeadlineExceeded, client.fetchGroupTxnAcknowledge(uri, 7, "docs", "{}", 0, null));
+            try std.testing.expectError(error.DeadlineExceeded, client.fetchGroupTxnAcknowledgeMany(uri, 7, "docs", "{}", 0, null));
+            for ([_]struct { status: u16, body: []const u8, unknown: bool = false, failure: anyerror }{
+                .{ .status = 504, .body = "request deadline exceeded", .failure = error.DeadlineExceeded },
+                .{ .status = 504, .body = "transaction outcome unknown", .unknown = true, .failure = error.RaftBatchWriteOutcomeUnknown },
+                .{ .status = 409, .body = "write outcome unknown", .unknown = true, .failure = error.RaftBatchWriteOutcomeUnknown },
+                .{ .status = 404, .body = "not found", .unknown = true, .failure = error.RaftBatchWriteOutcomeUnknown },
+                .{ .status = 504, .body = "gateway timeout", .failure = error.UnexpectedHttpStatus },
+                .{ .status = 408, .body = "request canceled", .failure = error.Canceled },
+                .{ .status = 503, .body = "storage read temporarily unavailable", .failure = error.StorageReadTemporarilyUnavailable },
+                .{ .status = 503, .body = "group leader unavailable", .failure = error.GroupLeaderUnavailable },
+                .{ .status = 409, .body = "decision conflict", .failure = error.DecisionConflict },
+                .{ .status = 405, .body = "method not allowed", .failure = error.UnsupportedOperation },
+                .{ .status = 500, .body = "internal server error", .failure = error.UnexpectedHttpStatus },
+                .{ .status = 202, .body = "pending", .failure = error.UnexpectedHttpStatus },
+            }) |case| {
+                executor = .{ .status = case.status, .body = case.body, .unknown = case.unknown };
+                try std.testing.expectError(case.failure, client.fetchGroupTxnResolveWithControl(uri, 7, "docs", "{}", &cancellation));
+                executor.expected_timeout_ms = 137;
+                executor.expected_suffix = routes.Routes.txn_acknowledge_suffix;
+                try std.testing.expectError(case.failure, client.fetchGroupTxnAcknowledge(uri, 7, "docs", "{}", 137, null));
+                executor.expected_suffix = routes.Routes.txn_acknowledge_many_suffix;
+                try std.testing.expectError(case.failure, client.fetchGroupTxnAcknowledgeMany(uri, 7, "docs", "{}", 137, null));
+            }
+
+            // Only the newer batched route treats a bare 404 as a
+            // missing peer capability. An ordinary ACK names a missing group.
+            executor = .{ .status = 404, .body = "not found", .expected_suffix = routes.Routes.txn_acknowledge_suffix };
+            try std.testing.expectError(error.UnknownGroup, client.fetchGroupTxnAcknowledge(uri, 7, "docs", "{}", null, null));
+            executor.expected_suffix = routes.Routes.txn_acknowledge_many_suffix;
+            try std.testing.expectError(error.UnsupportedOperation, client.fetchGroupTxnAcknowledgeMany(uri, 7, "docs", "{}", null, null));
+
+            // Keep the caller's transport timeout even when the server
+            // clamps its application budget to the largest supported value.
+            const long = std.math.maxInt(u32);
+            executor = .{ .status = 200, .body = "{}", .expected_suffix = routes.Routes.txn_acknowledge_suffix, .expected_timeout_ms = long };
+            var single = try client.fetchGroupTxnAcknowledge(uri, 7, "docs", "{}", long, null);
+            defer single.deinit(std.testing.allocator);
+            executor.expected_suffix = routes.Routes.txn_acknowledge_many_suffix;
+            var many = try client.fetchGroupTxnAcknowledgeMany(uri, 7, "docs", "{}", long, null);
+            defer many.deinit(std.testing.allocator);
         }
 
         test "api http client preserves transaction size admission failures" {

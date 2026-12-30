@@ -1373,6 +1373,7 @@ fn mountedSelfFk(lost_replies: bool, restart_after_ack: bool, leader_transfer: b
     if (snapshot_probe) {
         const published_reads = if (data.http_server) |*server| server.table_reads orelse return error.OwnerReadNotReady else return error.OwnerReadNotReady;
         try std.testing.expect(published_reads.remote_statement_fences_safe);
+        try std.testing.expect(published_reads.remote_published_prefix);
         const physical = try tableGroup(alloc, &metadata, table_id);
         defer alloc.free(physical.name);
         try awaitRestartedLocalIntegrityCatalog(alloc, io, &data, physical.name, physical.group_id);

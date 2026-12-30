@@ -106,10 +106,7 @@ pub const AcrossGroupsFanout = struct {
     }
 };
 
-pub fn usesRetainedQueryCarrier(req: db_mod.types.SearchRequest) bool {
-    const cut = req.native_query_cut orelse return false;
-    return !cut.create and cut.cover.len != 0;
-}
+const usesRetainedQueryCarrier = db_mod.types.SearchRequest.usesRetainedQueryCarrier;
 
 /// Several groups fuse at the coordinator: every request with traversal
 /// retrievers, and every request that fuses more than one ranked list (each
@@ -180,14 +177,8 @@ fn unionRequest(req: db_mod.types.SearchRequest) db_mod.types.SearchRequest {
     if (hasCoordinatorStages(req)) {
         union_req.offset = 0;
         union_req.limit = control_contract.distributedShardLimit(req);
-        union_req.reranker = null;
-        union_req.reranker_query_text = "";
-        union_req.pruner = null;
+        union_req.clearCoordinatorScoring();
         union_req.graph_metric_rerank = null;
-        union_req.evaluation_json = "";
-        union_req.evaluation_limit = 0;
-        union_req.evaluation_matches = false;
-        union_req.evaluation_graph = false;
     }
     return union_req;
 }

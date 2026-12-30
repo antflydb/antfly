@@ -43,20 +43,33 @@ fn projectionApplication(store: anytype, comptime format: returned.Format) retur
             };
         }
 
-        fn lookup(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, plan: [32]u8, request_id: u128, invocation: returned.Invocation) !?write_contract.CommandResult {
+        fn lookup(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, plan: [32]u8, request_id: u128, invocation: returned.Invocation) !?returned.ReturnedRequest {
             const projection: *Store = @ptrCast(@alignCast(ptr));
             const receipt = (try projection.raftReturnReceiptMatching(alloc, group, plan, request_id, switch (invocation) {
-                .admitted => |bytes| if (try request_identity.RaftRequest.decode(bytes)) |request| blk: {
-                    if (request.id != request_id) return error.InvalidRequestIdentity;
-                    break :blk .{ .logical = request.fingerprint };
-                } else .{ .encoded = qp.commandDigest(request_id, bytes) },
-                .canonical => |batch| .{ .logical = request_identity.digest(batch) },
+                .admitted => |bytes| blk: {
+                    if (try request_identity.RaftRequest.decode(bytes)) |request| {
+                        if (request.id != request_id) return error.InvalidRequestIdentity;
+                        break :blk .{ .logical = request.fingerprint };
+                    }
+                    if (format == .native and @import("statement_entry.zig").looksLikeEntry(bytes)) {
+                        if (try request_identity.Statement.decode(bytes)) |statement| {
+                            if (statement.id != request_id) return error.InvalidRequestIdentity;
+                            break :blk .{ .logical = statement.fingerprint };
+                        }
+                    }
+                    // Raw commands may carry an older digest-only prefix.
+                    break :blk .{ .encoded = qp.commandDigest(request_id, bytes) };
+                },
+                .history => .history,
             })) orelse return null;
             defer receipt.deinit(alloc);
-            return .{ .applied_index = receipt.index, .rejection = try outcome_codec.decode(receipt.outcome()) };
+            return .{
+                .fingerprint = receipt.fingerprint,
+                .outcome = .{ .applied_index = receipt.index, .rejection = try outcome_codec.decode(receipt.outcome()) },
+            };
         }
     };
-    return .{ .format = format, .ptr = store, .vtable = &.{ .verify = Adapter.verify, .outcome = Adapter.lookup } };
+    return .{ .format = format, .ptr = store, .vtable = &.{ .verify = Adapter.verify, .lookup = Adapter.lookup } };
 }
 
 /// Borrow the guarded projection and the ordinary writer for the same mounted

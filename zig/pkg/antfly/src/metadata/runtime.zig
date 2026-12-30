@@ -318,6 +318,7 @@ pub const HealthSource = struct {
         const raft_storage = self.server.metadataRaftStorageDiagnostics();
         const backend_runtime = self.server.server.svc.ensureBackendRuntime() catch null;
 
+        try @import("antfly_local_sources").api_query_contract.operation_trace.writePrometheus(writer);
         const append = antfly.common.health_server.appendPromMetric;
 
         if (self.supervisor) |supervisor| {
@@ -419,6 +420,18 @@ pub const HealthSource = struct {
         try append(writer, "antfly_service_applied_updates_total", "counter", "Total applied metadata updates", @intCast(svc_metrics.applied_updates));
         try append(writer, "antfly_service_sync_rounds_total", "counter", "Total metadata sync rounds", @intCast(svc_metrics.sync_rounds));
         try append(writer, "antfly_service_read_index_requests_total", "counter", "Total Raft ReadIndex requests", @intCast(svc_metrics.read_index_requests));
+        const reads = svc.readAdmissionCounts();
+        try append(writer, "antfly_metadata_read_registrations_total", "counter", "Logical metadata read registrations", reads.registrations);
+        try append(writer, "antfly_metadata_read_joins_total", "counter", "Reads joined before quorum submission", reads.joins);
+        try append(writer, "antfly_metadata_read_submissions_total", "counter", "Metadata quorum submission attempts including retries", reads.submissions);
+        try append(writer, "antfly_metadata_read_retries_total", "counter", "Retransmissions of closed metadata read batches", reads.retries);
+        try append(writer, "antfly_metadata_read_runtime_waits_total", "counter", "Contended metadata read runtime turns", reads.runtime_waits);
+        try append(writer, "antfly_metadata_read_runtime_wait_ns_total", "counter", "Time waiting for metadata read runtime turns in nanoseconds", reads.runtime_wait_ns);
+        try append(writer, "antfly_metadata_read_coalesced_waits_total", "counter", "Waiters that observed another member submit before acquiring the runtime", reads.coalesced_waits);
+        try append(writer, "antfly_metadata_read_completed_total", "counter", "Metadata quorum read cohorts crossing their local applied boundary", reads.completed);
+        try append(writer, "antfly_metadata_read_submit_to_ready_ns_total", "counter", "Time from first ReadIndex submission through readiness including retries in nanoseconds", reads.submit_to_ready_ns);
+        try append(writer, "antfly_metadata_read_observed_total", "counter", "Completed metadata read cohorts seen by at least one caller", reads.observed);
+        try append(writer, "antfly_metadata_read_ready_to_observe_ns_total", "counter", "Time from local readiness to first caller observation in nanoseconds", reads.ready_to_observe_ns);
         try append(writer, "antfly_service_split_transitions_queued", "gauge", "Queued split transitions", @intCast(svc_metrics.queued_split_transitions));
         try append(writer, "antfly_service_split_transitions_completed_total", "counter", "Completed split transitions", @intCast(svc_metrics.completed_split_transitions));
         try append(writer, "antfly_service_merge_transitions_queued", "gauge", "Queued merge transitions", @intCast(svc_metrics.queued_merge_transitions));
@@ -1831,16 +1844,44 @@ fn runCatalog(server: anytype, io: std.Io, supervisor: *antfly.common.runtime_li
             try workers.concurrent(io, Runtime.runCatalogPublication, .{ server, io, options.api.resource_manager });
             if (cdc_payload != null or lake_resolver != null)
                 try workers.concurrent(io, Runtime.runReplicationSources, .{ server, io, options.root, options.api, cdc_payload, lake_resolver });
-            if (server.host.profile.runsSuccessorWorker())
-                try workers.concurrent(io, Runtime.runSuccessorReconciliation, .{ server, io, options.allocation });
-            if (server.host.profile.initial_placement_backend == .quepaxa) {
-                try workers.concurrent(io, Runtime.runSplitReconciliation, .{ server, io, options.allocation });
-                try workers.concurrent(io, Runtime.runOnlineMergeReconciliation, .{ server, io });
-            }
+            try startCatalogRangeWorkers(&workers, io, server, options.allocation);
             try supervisor.publishReady();
             active = true;
         }
         try std.Io.sleep(io, .fromMilliseconds(100), .awake);
+    }
+}
+
+fn startCatalogRangeWorkers(workers: anytype, io: std.Io, server: anytype, allocation: antfly.metadata.reconciler.Reconciler.Config) !void {
+    const Runtime = @TypeOf(server.*);
+    if (server.host.profile.runsSuccessorWorker())
+        try workers.concurrent(io, Runtime.runSuccessorReconciliation, .{ server, io, allocation });
+    // Initial placement policy controls new work. Existing transitions and
+    // terminal records still need their owners after a policy change.
+    try workers.concurrent(io, Runtime.runStatementReconciliation, .{ server, io });
+    try workers.concurrent(io, Runtime.runSplitReconciliation, .{ server, io, allocation });
+    try workers.concurrent(io, Runtime.runOnlineMergeReconciliation, .{ server, io });
+}
+
+test "QuePaxa merge recovery starts after changing initial placement to Raft" {
+    const Fixture = struct {
+        host: struct { profile: catalog_voter.Profile },
+        starts: usize = 0,
+
+        fn concurrent(_: *@This(), _: std.Io, comptime callback: anytype, args: anytype) !void {
+            @call(.auto, callback, args);
+        }
+        fn runSuccessorReconciliation(_: *@This(), _: std.Io, _: antfly.metadata.reconciler.Reconciler.Config) void {}
+        fn runStatementReconciliation(_: *@This(), _: std.Io) void {}
+        fn runSplitReconciliation(_: *@This(), _: std.Io, _: antfly.metadata.reconciler.Reconciler.Config) void {}
+        fn runOnlineMergeReconciliation(self: *@This(), _: std.Io) void {
+            self.starts += 1;
+        }
+    };
+    for ([_]@import("initial_placement.zig").Backend{ .raft, .quepaxa }) |backend| {
+        var fixture: Fixture = .{ .host = .{ .profile = .{ .group = 21, .incarnation = @splat(1), .initial_placement = true, .initial_placement_backend = backend } } };
+        try startCatalogRangeWorkers(&fixture, std.testing.io, &fixture, .{});
+        try std.testing.expectEqual(@as(usize, 1), fixture.starts);
     }
 }
 
@@ -3030,6 +3071,7 @@ test "metadata runtime metrics expose memory ownership buckets" {
     try health.metricsWriter().writeMetrics(&writer);
     const output = writer.buffered();
 
+    try expectMetricPresent(output, "antfly_operation_duration_seconds");
     try expectMetricPresent(output, "antfly_process_memory_available");
     try expectMetricPresent(output, "antfly_metadata_projected_core_snapshot_estimated_bytes");
     try expectMetricPresent(output, "antfly_metadata_projected_store_lsm_wal_retained_bytes");
@@ -3095,6 +3137,7 @@ test "metadata runtime memory soak diagnostic" {
         defer soak_alloc.free(table_name);
         try svc.upsertTable(.{
             .table_id = table_id,
+            .requires_statement_timeline = true,
             .name = table_name,
             .desired_replica_count = 3,
             .min_ranges = @intCast(ranges_per_table),
@@ -3350,6 +3393,7 @@ test "metadata runtime preserves projected tables across restart" {
 
         try server.metadataHttpService().upsertTable(.{
             .table_id = 77,
+            .requires_statement_timeline = true,
             .name = "docs",
         });
 
@@ -3578,7 +3622,7 @@ test "metadata ownership excludes colliding data placements across control round
                 .capacity_bytes = 1024,
                 .available_bytes = 900,
             });
-            try svc.upsertTable(.{ .table_id = 77, .name = "seeded", .desired_replica_count = 1 });
+            try svc.upsertTable(.{ .table_id = 77, .requires_statement_timeline = true, .name = "seeded", .desired_replica_count = 1 });
             try svc.upsertRange(.{ .group_id = 1951, .table_id = 77, .start_key = "" });
             try svc.upsertReplicaIntent(.{
                 .record = .{ .group_id = 1951, .replica_id = 1, .local_node_id = 3, .bootstrap_mode = .empty },
@@ -3605,7 +3649,7 @@ test "metadata ownership excludes colliding data placements across control round
         try std.testing.expect(svc.reconcileLeaseStats().held_by_local);
         std.debug.print("OWNERSHIP_ASSERT placements boot={d} placement_epoch\n", .{boot});
         try std.testing.expectEqual(svc.placement_epoch.load(.monotonic), svc.local_placement_epoch.?);
-        try svc.upsertTable(.{ .table_id = 77, .name = if (boot == 0) "first" else "restarted" });
+        try svc.upsertTable(.{ .table_id = 77, .requires_statement_timeline = true, .name = if (boot == 0) "first" else "restarted" });
         for (0..8) |_| try server.runRound();
         try awaitMetadataTestPrefix(&server);
         const tables = try svc.listProjectedTables(alloc);
@@ -3731,7 +3775,7 @@ fn exerciseMetadataOwnershipProjection(case: MetadataOwnershipProjectionCase) !v
                 .active_backfills = 7,
                 .backfill_progress_millis = 250,
             });
-            try svc.upsertTable(.{ .table_id = 77, .name = "docs", .desired_replica_count = 1 });
+            try svc.upsertTable(.{ .table_id = 77, .requires_statement_timeline = true, .name = "docs", .desired_replica_count = 1 });
             try svc.upsertRange(.{
                 .group_id = data_group_id,
                 .table_id = 77,

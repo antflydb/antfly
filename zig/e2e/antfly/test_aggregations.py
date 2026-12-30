@@ -24,7 +24,14 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 import requests
 from conftest import finish_create_table
-from helpers import wait_until
+from helpers import independent_batch, read_during_write, wait_until
+from test_hourly_statement import (
+    confirm_batch,
+    hourly_config,
+    hourly_fields,
+    shard_proof_error,
+    statement_read_time,
+)
 
 
 def _check_age_aggregation(payload, kind):
@@ -264,7 +271,11 @@ def _domain_top(pick, query, n, predicate=lambda _i: True):
     return [key for _, key in scored[:n]]
 
 
-def _create_domain_table(api, name, num_shards):
+def _spread_key(i):
+    return f"{('0', 'm', '愛')[i % 3]}:{i:05d}"
+
+
+def _create_domain_table(api, name, num_shards, key_for=_domain_key):
     schema = {
         "default_type": "doc",
         "document_schemas": {
@@ -294,13 +305,13 @@ def _create_domain_table(api, name, num_shards):
         inserts = {}
         for i in range(start, min(start + 500, _DOMAIN_DOCS)):
             va, vb = _domain_vectors(i)
-            inserts[_domain_key(i)] = {
+            inserts[key_for(i)] = {
                 "body": (
                     ("needle " if i in _TEXT_IDS else "")
                     + ("boundary " if i < 100 else "")
                     + "filler words here"
                 ),
-                "key": _domain_key(i),
+                "key": key_for(i),
                 "price": i,
                 "status": "active" if i % 2 == 0 else "inactive",
                 "_embeddings": {"va": va, "vb": vb},
@@ -404,6 +415,19 @@ def test_hybrid_aggregation_domain(stateful_api, num_shards):
     for label, (shape, expected) in shapes.items():
         page = _domain_query(stateful_api, name, shape)
         counted = _domain_query(stateful_api, name, shape, _DOMAIN_TERMS)
+        if label != "keyword" and num_shards > 1:
+            for result in (page, counted):
+                observations = result.get("shard_reads") or []
+                assert len(observations) == num_shards, (label, observations)
+                assert len({s["group_id"] for s in observations}) == num_shards
+                for shard in observations:
+                    read = shard["consistency"]
+                    fresh = shard["freshness"]
+                    assert read["mode"] == "published"
+                    assert read["read_revision"] <= fresh["target_revision"]
+                    assert fresh["caught_up"] == (
+                        read["read_revision"] == fresh["target_revision"]
+                    )
         assert {hit["_id"] for hit in page["hits"]["hits"]} <= expected, label
         keys = {bucket["key"] for bucket in counted["aggregations"]["keys"]["buckets"]}
         assert keys == expected, (label, sorted(keys ^ expected)[:20])
@@ -415,6 +439,114 @@ def test_hybrid_aggregation_domain(stateful_api, num_shards):
         assert [hit["_id"] for hit in counted["hits"]["hits"]] == [
             hit["_id"] for hit in page["hits"]["hits"]
         ], label
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("named", [False, True])
+def test_hybrid_statement_versions(stateful_api, named):
+    """Three owner ranges must agree on the batch in both buckets and hits."""
+    api = stateful_api
+    name = f"hybrid_versions_{time.time_ns()}"
+    table = f"/tables/{name}"
+    schema = {
+        "default_type": "doc",
+        "document_schemas": {
+            "doc": {
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "body": {"type": "string", "x-antfly-types": ["text"]},
+                        "epoch": {"type": "string", "x-antfly-types": ["keyword"]},
+                    },
+                }
+            }
+        },
+    }
+    finish_create_table(
+        api, name, api._request("POST", table, {"num_shards": 3, "schema": schema})
+    )
+    api.post(
+        f"{table}/indexes/va",
+        {"name": "va", "type": "embeddings", "external": True, "dimension": 3},
+    )
+    prefixes = ("0", "m", "愛")
+    size = 60
+
+    def write(epoch, barrier=None):
+        docs = {
+            f"{prefixes[i % 3]}:{i}": {
+                "body": f"needle version {epoch}",
+                "epoch": str(epoch),
+                "_embeddings": {"va": _domain_vectors(i)[0]},
+            }
+            for i in range(size)
+        }
+        return independent_batch(api, name, docs, barrier)
+
+    def read():
+        payload = {
+            "full_text_search": {"match": "needle", "field": "body"},
+            "embeddings": {"va": _QUERY_A},
+            "indexes": ["va"],
+            "merge_config": _DOMAIN_MERGE,
+            "fields": ["body"],
+            "limit": 5,
+            "aggregations": {"versions": {"type": "terms", "field": "epoch"}},
+        }
+        if named:
+            payload = {
+                "retrievers": {
+                    "text": {
+                        "text": {
+                            "query": {"match": {"field": "body", "text": "needle"}}
+                        }
+                    },
+                    "a": {"semantic": {"index": "va", "vector": _QUERY_A}},
+                },
+                "fusion": {"method": "rrf"},
+                "limit": 5,
+                "fields": ["body"],
+                "aggregations": {
+                    label: {"type": "terms", "field": "epoch", "from": relation}
+                    for label, relation in {
+                        "versions": "$hits",
+                        "vectors": "$retrievers.a",
+                        "texts": "$retrievers.text",
+                        "fused": "$fused",
+                    }.items()
+                },
+            }
+        result = api.query_table(name, payload)["responses"][0]
+        assert result.get("status", 200) == 200, result
+        shards = result.get("shard_reads", [])
+        assert len(shards) == len({s["group_id"] for s in shards}) == 3
+        buckets = result["aggregations"]["versions"]["buckets"]
+        assert len(buckets) == 1 and buckets[0]["doc_count"] == (
+            5 if named else size
+        ), buckets
+        if named:
+            for label in ("texts", "vectors", "fused"):
+                assert result["aggregations"][label]["buckets"] == buckets, result
+        epoch = int(buckets[0]["key"])
+        hits = result["hits"]["hits"]
+        assert len(hits) == 5
+        for hit in hits:
+            assert hit["_source"] == {"body": f"needle version {epoch}"}, hit
+        return epoch
+
+    write(0)
+    assert read() == 0
+    overlaps = 0
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        for epoch in range(1, 13):
+            observed, overlap = read_during_write(pool, write, epoch, read)
+            assert observed in (epoch - 1, epoch)
+            overlaps += int(overlap)
+            deadline = time.monotonic() + 15
+            while (observed := read()) != epoch:
+                assert observed == epoch - 1 and time.monotonic() < deadline, observed
+                time.sleep(0.02)
+    assert overlaps > 0, "reader and writer never overlapped"
 
 
 @pytest.mark.e2e_resource("antfly_process")
@@ -506,8 +638,21 @@ def test_multi_list_fusion_matches_one_shard(stateful_api):
     # document, not a merge of per-shard fusions.
     stamp = time.time_ns()
     one, three = f"fusion_one_{stamp}", f"fusion_three_{stamp}"
-    _create_domain_table(stateful_api, one, 1)
-    _create_domain_table(stateful_api, three, 3)
+    _create_domain_table(stateful_api, one, 1, _spread_key)
+    _create_domain_table(stateful_api, three, 3, _spread_key)
+
+    # A single list has no rank transformation. Compare its original
+    # scores with the one-owner plan, including the reduction path.
+    single = {"embeddings": {"va": _QUERY_A}, "indexes": ["va"]}
+    baseline = _domain_query(stateful_api, one, single)["hits"]["hits"]
+    for reduction in (None, _DOMAIN_TERMS):
+        result = _domain_query(stateful_api, three, single, reduction)
+        assert len(result.get("shard_reads", [])) == 3
+        actual = result["hits"]["hits"]
+        assert [h["_id"] for h in actual] == [h["_id"] for h in baseline]
+        assert [h["_score"] for h in actual] == pytest.approx(
+            [h["_score"] for h in baseline]
+        )
 
     def ids(name, shape):
         return [
@@ -575,6 +720,7 @@ def test_aggregations_read_named_relations(stateful_api, num_shards):
     )["responses"][0]
     assert response.get("status", 200) == 200, response
     page = [hit["_id"] for hit in response["hits"]["hits"]]
+    assert len(response.get("shard_reads", [])) == num_shards, response
     assert len(page) == _DOMAIN_LIMIT
     assert _bucket_keys(response, "page") == set(page), response["aggregations"]
     assert _bucket_keys(response, "list_a") == set(top_a), response["aggregations"]
@@ -601,6 +747,7 @@ def test_aggregations_read_named_relations(stateful_api, num_shards):
         },
     )["responses"][0]
     assert ranged.get("status", 200) == 200, ranged
+    assert len(ranged.get("shard_reads", [])) == num_shards, ranged
     bucket = ranged["aggregations"]["range"]["buckets"][0]
     assert bucket["key"] == "page_range"
     assert bucket["from"] == 0
@@ -625,6 +772,10 @@ def test_aggregations_read_named_relations(stateful_api, num_shards):
         },
     )["responses"][0]
     assert filtered.get("status", 200) == 200, filtered
+    assert len(filtered.get("shard_reads", [])) == num_shards, filtered
+    expected = sum(i % 2 == 0 for i in _TEXT_IDS)
+    assert filtered["aggregations"]["all"]["buckets"][0]["doc_count"] == expected
+    assert filtered["hits"]["total"] == {"value": expected, "relation": "exact"}
     assert _bucket_keys(filtered, "all") == {"active"}
     page_counts = filtered["aggregations"]["page"]["buckets"]
     assert page_counts == [{"key": "active", "doc_count": 3}], page_counts
@@ -635,8 +786,8 @@ def test_highlighted_and_text_filtered_fusion_matches_one_shard(stateful_api):
     # Highlighting and text filters no longer fall back to per-shard fusion.
     stamp = time.time_ns()
     one, three = f"hl_one_{stamp}", f"hl_three_{stamp}"
-    _create_domain_table(stateful_api, one, 1)
-    _create_domain_table(stateful_api, three, 3)
+    _create_domain_table(stateful_api, one, 1, _spread_key)
+    _create_domain_table(stateful_api, three, 3, _spread_key)
     body = {
         "retrievers": {
             "text": {"text": {"query": {"match": {"field": "body", "text": "needle"}}}},
@@ -697,6 +848,7 @@ def test_relation_aggregations_preserve_a_single_retriever_page(
         )
     )
 
+    assert len(observed.get("shard_reads", [])) == num_shards, observed
     assert observed["hits"] == baseline["hits"]
     page = {hit["_id"] for hit in baseline["hits"]["hits"]}
     first_three = {
@@ -705,3 +857,323 @@ def test_relation_aggregations_preserve_a_single_retriever_page(
     assert _bucket_keys(observed, "page") == page
     for name in ("list", "fused", "candidates"):
         assert _bucket_keys(observed, name) == first_three
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("shards", [1, 3])
+def test_distributed_minimum_revisions(stateful_api, shards):
+    """Reuse one opaque bound across ranking, hybrid and aggregate requests."""
+    api = stateful_api
+    name = f"minimum_{time.time_ns()}"
+    _create_domain_table(api, name, shards, _spread_key)
+    timeline = api.get_table(name).get("statement_ready") is True
+    if api.uses_stateful_raft:
+        assert timeline, "replicated CREATE did not activate its statement timeline"
+    issued_times = {}
+    search = {
+        "full_text_search": {"match": "needle", "field": "body"},
+        "fields": ["key"],
+        "limit": 5,
+    }
+
+    def read(body, floors=None, timeout_ms=5000):
+        data = dict(body, timeout_ms=timeout_ms)
+        if timeline:
+            data["profile"] = True
+        if floors is not None:
+            data["consistency"] = {
+                "mode": "at_least",
+                "minimum_revision_token": floors,
+            }
+        response = api.s.post(f"{api.url}/tables/{name}/query", json=data, timeout=12)
+        if not response.ok:
+            return response.status_code, {"error": response.text[:512]}
+        result = response.json()
+        result = result.get("responses", [result])[0]
+        status = result.get("status", response.status_code)
+        if timeline and status == 200:
+            mode = "published" if floors is None else "at_least"
+            instant = statement_read_time(
+                result, shards, mode, minimum=issued_times.get(floors, 0)
+            )
+            assert issued_times.setdefault(result["revision_token"], instant) == instant
+        return status, result
+
+    def revisions(result, mode):
+        proofs = result.get("shard_reads", [])
+        if shards == 1 and not timeline:
+            assert not proofs and result["consistency"]["mode"] == mode, result
+            return {0: result["consistency"]["read_revision"]}
+        assert len(proofs) == shards, result
+        assert all(p["consistency"]["mode"] == mode for p in proofs), result
+        return {p["group_id"]: p["consistency"]["read_revision"] for p in proofs}
+
+    status, baseline = read(search)
+    assert status == 200, baseline
+    current = revisions(baseline, "published")
+    floors = baseline["revision_token"]
+    assert isinstance(floors, str) and floors
+    for invalid in ("", floors[:-1], "bad" + floors):
+        status, error = read(search, invalid)
+        assert status in (400, 422), error
+        assert "hits" not in error
+
+    status, exact = read(search, floors)
+    assert status == 200 and exact["hits"] == baseline["hits"], exact
+    assert revisions(exact, "at_least") == current
+    rows = {
+        _spread_key(i): {
+            "key": _spread_key(i),
+            "body": "needle updated",
+            "status": "active",
+            "_embeddings": {"va": _QUERY_A, "vb": _QUERY_B},
+        }
+        for i in range(3)
+    }
+    independent_batch(api, name, rows)
+    status, resumed = read(search, floors)
+    assert status == 200, resumed
+    future = resumed["revision_token"]
+    observed = revisions(resumed, "at_least")
+    # The routing split can leave a group empty. Require progress on
+    # every populated range and a valid proof for the untouched one.
+    assert sum(rev > 0 for rev in current.values()) >= min(2, shards)
+    assert all(observed[group] >= rev + int(rev > 0) for group, rev in current.items())
+    assert resumed["hits"]["total"]["value"] == len(_TEXT_IDS) + 3
+    hybrid = dict(
+        search, embeddings={"va": _QUERY_A}, indexes=["va"], merge_config=_DOMAIN_MERGE
+    )
+    status, fused = read(hybrid, future)
+    assert status == 200 and revisions(fused, "at_least") == observed, fused
+    if timeline:
+        # The same profile that proves the statement time must describe
+        # the vector votes on this page, even when several shards voted.
+        profile = fused["profile"]["dense_indexes"]["va"]
+        votes = sum(
+            "va" in (hit.get("_index_scores") or {}) for hit in fused["hits"]["hits"]
+        )
+        assert 0 < votes == profile["page_hits"]
+    aggregate = dict(
+        search,
+        limit=0,
+        fields=[],
+        aggregations={"states": {"type": "terms", "field": "status"}},
+    )
+    # Implicit and explicit reads cross the same local storage ABI as
+    # normal search. A legacy reduction can return correct counts while
+    # silently discarding the revision that established their visibility.
+    for options in ({}, {"consistency": {"mode": "published"}}):
+        status, page = read(dict(aggregate, **options))
+        assert status == 200 and revisions(page, "published") == observed, page
+        # Idle closures may advance logical time without changing any
+        # physical versions. Standalone tokens must remain byte-identical.
+        if timeline:
+            assert issued_times[page["revision_token"]] >= issued_times[future]
+        else:
+            assert page["revision_token"] == future
+    status, reduced = read(aggregate, future)
+    assert status == 200 and revisions(reduced, "at_least") == observed, reduced
+    assert (
+        sum(b["doc_count"] for b in reduced["aggregations"]["states"]["buckets"])
+        == len(_TEXT_IDS) + 3
+    )
+
+    # Two identically named children operate on the exact same foreground.
+    # The second background is restricted to matching documents. Superseded
+    # versions of rows 0..2 no longer contribute to either count.
+    def nested(background):
+        child = {"type": "significant_terms", "field": "body"}
+        if background:
+            child["background_filter"] = {"match": {"body": "needle"}}
+        return {
+            "type": "terms",
+            "field": "status",
+            "sub_aggregations": {"sig": child},
+        }
+
+    grouped = dict(
+        aggregate, aggregations={"all": nested(False), "subset": nested(True)}
+    )
+    status, counts = read(grouped, future)
+    assert status == 200 and revisions(counts, "at_least") == observed, counts
+    for key, expected in (("all", _DOMAIN_DOCS - 3), ("subset", len(_TEXT_IDS))):
+        parents = counts["aggregations"][key]["buckets"]
+        assert len(parents) == 2, counts
+        for parent in parents:
+            buckets = parent["sub_aggregations"]["sig"]["buckets"]
+            frequencies = {item["key"]: item["bg_count"] for item in buckets}
+            assert frequencies["filler"] == expected, counts
+
+    # Equal names, cardinalities and revision counters must not make an old
+    # floor usable after a new physical incarnation replaces the table.
+    if api.supports_restart:
+        assert floors.startswith("rev3_" if timeline else "rev2_")
+        if shards == 1:
+            api.restart_server()
+            status, reopened = read(search, future)
+            assert status == 200 and revisions(reopened, "at_least") == observed, (
+                reopened
+            )
+            if not timeline:
+                assert reopened["revision_token"] == future, reopened
+        api.delete_table(name)
+        _create_domain_table(api, name, shards, _spread_key)
+        if api.uses_stateful_raft:
+            assert api.get_table(name).get("statement_ready") is True
+        status, replacement = read(search)
+        assert status == 200, replacement
+        assert replacement["revision_token"] != floors
+        for shape in (search, hybrid, aggregate):
+            status, rejected = read(shape, floors)
+            assert status in (400, 422), rejected
+            assert not {"hits", "shard_reads", "aggregations"} & rejected.keys()
+            status, accepted = read(shape, replacement["revision_token"])
+            assert status == 200, accepted
+
+
+@pytest.mark.e2e_resource("antfly_process")
+@pytest.mark.parametrize("shards", [1, 3])
+def test_grouped_hourly_statement(stateful_api, shards):
+    """Rank the merged series and count every matching row at one revision."""
+    api = stateful_api
+    name = f"grouped_hourly_{shards}_{time.time_ns()}"
+    config, recipe = hourly_config(shards, "indexed")
+    properties = config["schema"]["document_schemas"]["trip"]["schema"]["properties"]
+    for field in ("device", "region"):
+        properties[field] = {
+            "type": "string",
+            "x-antfly-field": {"type": "keyword", "sortable": True},
+        }
+    # The filtered total also covers a row with no device.
+    count = recipe["aggregates"][0]
+    config["indexes"]["counts"]["aggregates"] = [
+        dict(count, name="devices", group_by=["device", "region"]),
+        dict(count, name="regions", group_by=["region"]),
+    ]
+    finish_create_table(api, name, api._request("POST", f"/tables/{name}", config))
+    timeline = api.get_table(name).get("statement_ready") is True
+    if api.uses_stateful_raft:
+        assert timeline, "replicated CREATE did not activate its statement timeline"
+
+    hours, _ = hourly_fields()
+    bounds = {"start": hours[0], "end": hours[3]}
+    query = {
+        "limit": 0,
+        "count": True,
+        "profile": True,
+        "query": {
+            "bool": {
+                "filter": [
+                    dict(bounds, field="at", inclusive_start=True, inclusive_end=False),
+                    {"field": "region", "equals": "west"},
+                ]
+            }
+        },
+        "aggregations": {
+            "series": {
+                "type": "terms",
+                "fields": ["device"],
+                "exclude_null": True,
+                "size": 1,
+                "sub_aggregations": {
+                    "points": {
+                        "type": "date_histogram",
+                        "field": "at",
+                        "calendar_interval": "hour",
+                        "date_bounds": bounds,
+                        "min_doc_count": 0,
+                    }
+                },
+            }
+        },
+    }
+    token = None
+    instant = 0
+
+    def read(scan):
+        nonlocal token, instant
+        mode = "published" if token is None else "at_least"
+        body = dict(query, consistency={"mode": mode})
+        if token is not None:
+            body["consistency"]["minimum_revision_token"] = token
+        if scan:
+            # Every match is already west. An exclusion forces the row scan.
+            body["exclusion_query"] = {"term": {"path": "/region", "value": "east"}}
+        payload = api.query_table(name, body)
+        result = payload.get("responses", [payload])[0]
+        assert result.get("status", 200) == 200 and not result.get("error"), payload
+        route = result["profile"]["aggregation_execution"]
+        if scan:
+            assert route == "scan" or route.startswith("scan_"), result
+        else:
+            assert route == "materialized_temporal", result
+        token = result["revision_token"]
+        assert isinstance(token, str) and token
+        if timeline:
+            instant = statement_read_time(result, shards, mode, minimum=instant)
+        if shards == 1 and not timeline:
+            assert result["consistency"]["mode"] == mode, result
+            revisions = {0: result["consistency"]["read_revision"]}
+        else:
+            proofs = result["shard_reads"]
+            assert shard_proof_error(proofs, shards, mode, quiet=True) is None, result
+            revisions = {
+                p["group_id"]: p["consistency"]["read_revision"] for p in proofs
+            }
+        return result, revisions
+
+    def compare(total, winner, counts):
+        indexed, revisions = read(scan=False)
+        exact, observed = read(scan=True)
+        assert observed == revisions
+        assert indexed["aggregations"] == exact["aggregations"]
+        for result in (indexed, exact):
+            hits = result["hits"]
+            assert not hits.get("hits")
+            assert (
+                hits["total"]["relation"] == "exact" and hits["total"]["value"] == total
+            ), hits
+        (series,) = indexed["aggregations"]["series"]["buckets"]
+        assert (series["key"], series["doc_count"]) == (winner, sum(counts))
+        points = series["sub_aggregations"]["points"]["buckets"]
+        assert [(b["key"], b["doc_count"]) for b in points] == list(
+            zip(hours[:3], counts, strict=True)
+        )
+        return revisions
+
+    def row(device, hour, region="west"):
+        return {"device": device, "region": region, "at": hours[hour]}
+
+    def key(i):
+        # The initial three-range split points are "5555" and "aaaa".
+        return f"{('0', 'Z', '愛')[i % 3]}:{i:05d}"
+
+    # Each prefix has a local leader with three rows. The shared series
+    # contributes only two there and wins with six after the global merge.
+    docs = {
+        key(3 * slot + lane): row("shared" if slot < 2 else f"local{lane}", hour)
+        for lane in range(3)
+        for slot, hour in enumerate((0, 1, 0, 1, 1))
+    }
+    docs[key(15)] = {"region": "west", "at": hours[1]}
+    docs[key(16)] = row("shared", 0, "east")
+    docs[key(17)] = row("shared", 3)
+    confirm_batch(api, name, docs, indexed=True)
+    before = compare(16, "shared", [3, 3, 0])
+
+    api.batch_write(
+        name,
+        inserts={key(i): row("local0", 2) for i in (1, 2)},
+        deletes=[key(3)],
+        sync_level="full_index",
+    )
+    after = compare(15, "local0", [1, 2, 2])
+    assert after.keys() == before.keys()
+    assert all(after[g] > before[g] for g in before)
+
+    # Removing just the ungrouped row changes only the hit count.
+    api.batch_write(name, deletes=[key(15)], sync_level="full_index")
+    final = compare(14, "local0", [1, 2, 2])
+    assert final.keys() == after.keys()
+    assert all(final[g] >= after[g] for g in after)
+    assert sum(final[g] > after[g] for g in after) == 1

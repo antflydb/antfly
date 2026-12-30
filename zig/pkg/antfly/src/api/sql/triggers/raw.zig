@@ -86,6 +86,32 @@ pub fn resolvePhysicalBindings(source: anytype, arena: A, request: operation.Req
     return resolved;
 }
 
+/// Share a finite backoff budget across all keys and tables. Replay only the
+/// failed preimage lookup, never row transforms, trigger effects or a decision.
+pub const CaptureReads = struct {
+    retries: u8 = 0,
+
+    pub fn lookup(self: *CaptureReads, comptime original: bool, request: operation.RequestContext, io: std.Io, reader: anytype, a: A, table: []const u8, key: []const u8, options: types.LookupOptions) !?local.api_table_read_source.LookupResponse {
+        while (true) {
+            try request.ensureActive();
+            const result = if (original)
+                reader.lookupMutationPreimage(a, table, key, options)
+            else
+                reader.lookup(a, table, key, options, .read_index);
+            return result catch |err| {
+                if (err != error.StorageReadTemporarilyUnavailable) return err;
+                const remaining = try request.remainingTimeoutMs();
+                if (self.retries == 8) return err;
+                const ms = @min(@as(u32, 1) << @intCast(self.retries), 8);
+                if (remaining) |limit| if (ms >= limit) return err;
+                self.retries += 1;
+                try io.sleep(.fromMilliseconds(ms), .awake);
+                continue;
+            };
+        }
+    }
+};
+
 pub fn provesNoIncoming(cut: @import("../../../system_catalog/trigger_snapshot.zig").Snapshot, revision: u64) !bool {
     if (cut.revision != revision) return error.CatalogGenerationChanged;
     const proof: domain.QualifiedIncomingForeignKeys = .{ .coverage_revision = cut.coverage_revision, .stamp = cut.incoming_stamp };
@@ -94,6 +120,7 @@ pub fn provesNoIncoming(cut: @import("../../../system_catalog/trigger_snapshot.z
 }
 
 pub const Owner = struct {
+    reads: CaptureReads = .{},
     backing: A,
     arena: std.heap.ArenaAllocator,
     identity: ?http.AuthenticatedIdentity = null,
@@ -272,7 +299,7 @@ pub const Owner = struct {
             if (record.schema_json.len == 0) {
                 const capsule = self.schema_absent.get(record.table_id) orelse return error.CatalogGenerationChanged;
                 const before_bytes = capsule.bytes;
-                table.* = capsule.prepare(table.*) catch |err| return self.opaqueFailure(err);
+                table.* = capsule.prepare(table.*, &self.reads) catch |err| return self.opaqueFailure(err);
                 try self.charge(capsule.bytes - before_bytes);
                 continue;
             }
@@ -423,7 +450,7 @@ pub const Owner = struct {
             options.row_policy_principal_proof = proof.token;
             options.row_policy_database = proof.database;
         };
-        const old = try reader.lookupMutationPreimage(a, record.name, key, options);
+        const old = try self.reads.lookup(true, self.context, self.adapter.server.embedding_provider_runtime.io, reader, a, record.name, key, options);
         if (old) |value| {
             if (value.version == 0 or value.expected_content_digest == null) return error.MissingPrimaryObservation;
             try self.charge(value.json.len);

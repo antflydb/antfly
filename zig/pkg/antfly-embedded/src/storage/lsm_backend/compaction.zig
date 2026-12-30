@@ -6836,12 +6836,13 @@ fn makePersistedRunsFromSelectedRunsWithForegroundPolicy(
 }
 
 pub const SplitRange = union(enum) {
-    left: []const u8,
+    outside: struct { lower: []const u8, upper: ?[]const u8 },
     right: []const u8,
 
     fn contains(self: SplitRange, key: []const u8) bool {
         return switch (self) {
-            .left => |bound| byte_copy.orderBytes(key, bound) == .lt,
+            .outside => |range| byte_copy.orderBytes(key, range.lower) == .lt or
+                (range.upper != null and byte_copy.orderBytes(key, range.upper.?) != .lt),
             .right => |bound| byte_copy.orderBytes(key, bound) != .lt,
         };
     }

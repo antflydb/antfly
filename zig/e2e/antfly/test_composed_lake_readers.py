@@ -417,6 +417,7 @@ def test_composed_lake_preparation_reuses_pins_and_keeps_restart_cursors(
                 requirements = query["read_requirements"]
                 assert requirements["visibility"] == "published"
                 assert requirements["after_write"]
+                prior = metrics()
             deadline = time.monotonic() + setup_timeout
             conflicts = 0
             while True:
@@ -440,6 +441,22 @@ def test_composed_lake_preparation_reuses_pins_and_keeps_restart_cursors(
                         }, value
                         conflicts += 1
                     else:
+                        if (
+                            publication_barrier
+                            and value.get("code") != "index_rebuilding"
+                        ):
+                            # Metrics are cached for five seconds. Keep the
+                            # failing response and sample once after expiry.
+                            time.sleep(6)
+                            delta = {
+                                key: count - prior.get(key, 0)
+                                for key, count in metrics().items()
+                                if key.startswith("antfly_lake_query_unavailable_")
+                                and count > prior.get(key, 0)
+                            }
+                            pytest.fail(
+                                f"Published barrier failed {value}, unavailable deltas {delta}"
+                            )
                         assert (
                             value.get("code") == "index_rebuilding"
                             and value.get("retryable") is True
@@ -1146,37 +1163,52 @@ def test_composed_lake_preparation_reuses_pins_and_keeps_restart_cursors(
             stop = threading.Event()
             first_read = threading.Event()
             reads = []
-            rebuilding = []
 
-            def searching():
-                unavailable_since = None
+            # Each checkpoint adds a pair. A consistent searchable view can
+            # lag by any whole number of batches, never by half of one.
+            pairs = [
+                (archive_rows + 1000 + i, archive_rows + 1010 + i) for i in range(3, 6)
+            ]
+            prefixes = [
+                {key for pair in pairs[:count] for key in pair}
+                for count in range(len(pairs) + 1)
+            ]
+            expected_new_ids = prefixes[-1]
+            fresh_query = {
+                **query,
+                "full_text_search": {"match": "raceproof", "field": "body"},
+                "filter_query": {
+                    "disjuncts": [
+                        {"term": {"path": "/id", "value": value}}
+                        for value in sorted(expected_new_ids)
+                    ]
+                },
+                "limit": 10,
+            }
+            observed = []
+            prefix_ready = threading.Event()
+
+            def searching(check_batches=False):
                 while not stop.is_set():
                     started = time.monotonic()
                     response = requests.post(
                         server.api_url + "/query",
-                        json=query,
+                        json=fresh_query if check_batches else query,
                         auth=("admin", AUTH_BOOTSTRAP_PASSWORD),
                         timeout=60,
                     )
                     ended = time.monotonic()
                     elapsed = (ended - started) * 1000
-                    if response.status_code == 503:
-                        failure = response.json()
-                        assert (
-                            failure.get("code") == "index_rebuilding"
-                            and failure.get("retryable") is True
-                        ), failure
-                        rebuilding.append(elapsed)
-                        if unavailable_since is None:
-                            unavailable_since = ended
-                        assert ended - unavailable_since < 120, failure
-                        stop.wait(0.05)
-                        continue
                     assert response.ok, (
                         f"Search during publication: {response.status_code}"
                     )
-                    unavailable_since = None
                     result = response.json()["responses"][0]
+                    if check_batches:
+                        ids = [h["_source"]["id"] for h in result["hits"]["hits"]]
+                        assert len(ids) == len(set(ids)) and set(ids) in prefixes, ids
+                        observed.append((started, ended, len(ids)))
+                        prefix_ready.set()
+                        continue
                     assert len(result["hits"]["hits"]) == 7
                     assert result["next_source_cursor"].startswith("source3:")
                     reads.append((started, ended, elapsed))
@@ -1184,9 +1216,20 @@ def test_composed_lake_preparation_reuses_pins_and_keeps_restart_cursors(
 
             receipts = []
             with ThreadPoolExecutor(max_workers=3) as pool:
-                readers = [pool.submit(searching) for _ in range(3)]
+                readers = [pool.submit(searching, i == 0) for i in range(3)]
                 try:
-                    assert first_read.wait(60), "No successful search before writes"
+
+                    def check_workers():
+                        for reader in readers:
+                            if reader.done():
+                                reader.result()
+                                raise AssertionError("Reader exited before shutdown")
+
+                    deadline = time.monotonic() + 60
+                    while not (first_read.is_set() and prefix_ready.is_set()):
+                        check_workers()
+                        assert time.monotonic() < deadline, "Missing initial Lake reads"
+                        time.sleep(0.01)
                     publication_started = time.monotonic()
                     for checkpoint in range(3, 6):
                         _, receipt = call(
@@ -1203,20 +1246,18 @@ def test_composed_lake_preparation_reuses_pins_and_keeps_restart_cursors(
                                     {
                                         "op": "upsert",
                                         "row": {
-                                            "id": archive_rows + 1000 + checkpoint,
+                                            "id": key,
                                             "body": "raceproof quasar",
                                             "deleted": False,
                                         },
                                     }
+                                    for key in pairs[checkpoint - 3]
                                 ],
                             },
                         )
                         assert receipt["read_receipt"]
                         receipts.append(receipt["read_receipt"])
                     last_ack = time.monotonic()
-                    expected_new_ids = {
-                        archive_rows + 1000 + checkpoint for checkpoint in range(3, 6)
-                    }
                     # A receipt is table-scoped: first establish accepted
                     # visibility on current, then verify the fresh composition.
                     accepted = wait_query(
@@ -1235,33 +1276,6 @@ def test_composed_lake_preparation_reuses_pins_and_keeps_restart_cursors(
                     assert {
                         hit["_source"]["id"] for hit in accepted["hits"]["hits"]
                     } == expected_new_ids
-                    fresh_query = {
-                        **query,
-                        "full_text_search": {"match": "raceproof", "field": "body"},
-                        "filter_query": {
-                            "disjuncts": [
-                                {"term": {"path": "/id", "value": value}}
-                                for value in sorted(expected_new_ids)
-                            ]
-                        },
-                        "limit": 10,
-                    }
-                    fresh_deadline = time.monotonic() + 120
-                    while True:
-                        status, fresh = call(
-                            "POST", "/query", fresh_query, allow=(503,)
-                        )
-                        if status == 200:
-                            break
-                        assert (
-                            fresh.get("code") == "index_rebuilding"
-                            and fresh.get("retryable") is True
-                            and time.monotonic() < fresh_deadline
-                        ), fresh
-                        time.sleep(0.05)
-                    assert {
-                        hit["_source"]["id"] for hit in fresh["hits"]["hits"]
-                    } == expected_new_ids, fresh
                     published = wait_query(
                         "current",
                         {
@@ -1279,10 +1293,22 @@ def test_composed_lake_preparation_reuses_pins_and_keeps_restart_cursors(
                     assert {
                         hit["_source"]["id"] for hit in published["hits"]["hits"]
                     } == expected_new_ids, published
+                    # An accepted receipt need not advance published coverage.
+                    # Require the complete composition after publication.
+                    _, fresh = call("POST", "/query", fresh_query)
+                    assert {
+                        hit["_source"]["id"] for hit in fresh["hits"]["hits"]
+                    } == expected_new_ids, fresh
                     deadline = time.monotonic() + 120
-                    while not any(started >= last_ack for started, _, _ in reads):
+                    while not any(
+                        started >= last_ack for started, _, _ in reads
+                    ) or not any(
+                        started >= last_ack and size == len(expected_new_ids)
+                        for started, _, size in observed
+                    ):
+                        check_workers()
                         assert time.monotonic() < deadline, (
-                            "No successful search after the final acknowledgment"
+                            "Lake reads did not converge after the final acknowledgment"
                         )
                         time.sleep(0.05)
                     publication_finished = time.monotonic()
@@ -1296,6 +1322,7 @@ def test_composed_lake_preparation_reuses_pins_and_keeps_restart_cursors(
                 for started, ended, _ in reads
             )
             assert overlapping_reads > 0
+            record_property("concurrent_whole_batch_reads", len(observed))
             cursor = pinned["next_source_cursor"]
             seen = {hit["_source"]["id"] for hit in pinned["hits"]["hits"]}
             while cursor:
@@ -1311,9 +1338,6 @@ def test_composed_lake_preparation_reuses_pins_and_keeps_restart_cursors(
             )
             record_property(
                 "concurrent_publication_successful_reads", overlapping_reads
-            )
-            record_property(
-                "concurrent_retryable_rebuild_query_ms", json.dumps(rebuilding)
             )
             record_property("concurrent_ingestion_batches", len(receipts))
         failed = False

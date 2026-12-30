@@ -233,6 +233,73 @@ test "db transaction recovery enabled requires backend runtime io" {
     }));
 }
 
+test "db late transaction recovery registration rolls back failed startup and retries" {
+    const local = @import("antfly_local_sources");
+    const contract = local.storage_db_transaction_recovery_contract;
+    const Probe = struct {
+        db: *DB,
+        factory: contract.Factory,
+        refusing: *background_runtime_mod.BackendRuntime,
+        refused_before_publication: bool = false,
+
+        fn create(raw: *anyopaque, _: Allocator, store: local.storage_backend_erased.Store, backend: *background_runtime_mod.BackendRuntime, context: contract.CreateContext) !contract.OwnedRuntime {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            // Exercise the server's real start and deinit paths. Only the first
+            // scheduler launch fails. Track both owners with the test allocator.
+            const lane = if (self.refused_before_publication) backend else self.refusing;
+            return self.factory.create(self.factory.ptr, std.testing.allocator, store, lane, context);
+        }
+
+        fn refuse(raw: ?*anyopaque, _: usize, _: std.mem.Alignment, _: []const u8, _: std.mem.Alignment, _: *const fn (*const anyopaque, *anyopaque) void) Io.ConcurrentError!*Io.AnyFuture {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.refused_before_publication = self.db.transaction_runtime == null and
+                self.db.transaction_recovery_local_context.?.execution != null;
+            return error.ConcurrencyUnavailable;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var probe: Probe = undefined;
+    var vtable = Io.failing.vtable.*;
+    vtable.concurrent = Probe.refuse;
+    var refusing = try background_runtime_mod.BackendRuntimeHandle.init(alloc, .{
+        .backend = .manual,
+        .borrowed_io = .{ .general = .{ .userdata = &probe, .vtable = &vtable } },
+    });
+    defer refusing.deinit();
+    var backend = try background_runtime_mod.BackendRuntimeHandle.init(alloc, .{});
+    defer backend.deinit();
+    const scheduler = try backend.ptr().maintenanceScheduler();
+    var directory = try TestDirectory.init("transaction-recovery-retry");
+    defer directory.cleanup();
+    var resolver: u8 = 0;
+    const server_config: server_recovery.Config = .{
+        .enabled = true,
+        .resolver_ctx = &resolver,
+        .resolve_participant_fn = TestTransactionRecoveryResolver.resolve,
+    };
+    {
+        var db = try DB.open(alloc, directory.path(), .{ .backend_runtime = backend.ptr(), .start_index_workers = false });
+        defer db.close();
+        probe = .{ .db = &db, .factory = server_recovery.borrowedConfig(&server_config).factory.?, .refusing = refusing.ptr() };
+        const config: contract.Config = .{ .enabled = true, .factory = .{ .ptr = &probe, .create = Probe.create } };
+        try std.testing.expectError(error.ConcurrencyUnavailable, db.ensureTransactionRecoveryRuntime(config));
+        try std.testing.expect(probe.refused_before_publication);
+        try std.testing.expect(db.transaction_runtime == null);
+        try std.testing.expect(db.transaction_owner.runtime == null and db.transaction_owner.context == null);
+        try std.testing.expect(db.transaction_recovery_identity_context == null and db.transaction_recovery_local_context == null);
+
+        try db.ensureTransactionRecoveryRuntime(config);
+        const runtime = db.transaction_runtime orelse return error.TestExpectedEqual;
+        try std.testing.expect(runtime.isStarted());
+        try std.testing.expect(db.transaction_recovery_identity_context == &db.transaction_owner.context.?.identity);
+        try std.testing.expect(db.transaction_recovery_local_context == &db.transaction_owner.context.?.local);
+        try db.ensureTransactionRecoveryRuntime(config);
+        try std.testing.expect(db.transaction_runtime == runtime);
+    }
+    try std.testing.expectEqual(@as(usize, 0), scheduler.snapshot().registrations);
+}
+
 test "relational replicated admission is identical across local memory envelopes" {
     const alloc = std.testing.allocator;
     for ([_]u64{ 256 * 1024, 4 * 1024 * 1024 }) |capacity| {
@@ -2646,6 +2713,14 @@ fn testScopedNativeArtifactRestore(standby: bool, replace_generated: bool, unver
         const key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, "doc", "whole_vector");
         defer alloc.free(key);
         try std.testing.expectError(error.NotFound, target.core.store.get(alloc, key));
+        // The hidden pages and duplicate receipts can finish, but an ordinary
+        // caller still cannot claim indexed visibility for this same cut.
+        try std.testing.expectError(error.EnrichmentRetryInProgress, target.runDerivedUntil(target.core.nextDerivedSequence()));
+        try std.testing.expect(!try target.prepareRestoreStagingIndexesStep(alloc, scope.digest()));
+        var progress = (try target.restoreStagingStatus(alloc)).?;
+        defer progress.deinit();
+        try std.testing.expect(progress.value.phase == .imported);
+        try std.testing.expectEqual(source_calls, counting.calls);
         return;
     }
     if (replace_generated) {
@@ -2666,6 +2741,12 @@ fn testScopedNativeArtifactRestore(standby: bool, replace_generated: bool, unver
     }
     _ = try target.finishRestoreStaging(alloc, scope.digest(), .validated);
     _ = try target.finishRestoreStaging(alloc, scope.digest(), .published);
+    {
+        var published = try target.search(alloc, .{ .index_name = "explicit", .dense = .{ .vector = &.{ 1, 0, 0 }, .k = 1 } });
+        defer published.deinit();
+        try std.testing.expectEqual(@as(u32, 1), published.total_hits);
+        try std.testing.expectEqualStrings("doc", published.hits[0].id);
+    }
     target.close();
     target = try DB.open(alloc, target_path, target_options);
     const reopened_stats = try target.stats(alloc);

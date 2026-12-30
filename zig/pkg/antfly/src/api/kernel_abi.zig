@@ -68,7 +68,9 @@ pub const StatusDetail = error_abi.Detail;
 // Version 62 binds context statement membership to the source and row image.
 // Version 63 binds a statement audience to the whole page, including empty results.
 // Version 64 carries the caller budget through leader, health and endpoint resolution.
-pub const abi_version: u32 = 64;
+// Version 65 carries the caller’s delivery authorization and checked result consumers.
+// Version 66 transports stable owner and participant errors and coordinated cursor counts.
+pub const abi_version: u32 = 66;
 pub const statusFromError = error_abi.statusFromError;
 pub const errorFromStatus = error_abi.errorFromStatus;
 

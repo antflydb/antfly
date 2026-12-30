@@ -116,6 +116,7 @@ const SocketState = struct {
     datagrams: std.ArrayListUnmanaged(Datagram) = .empty,
     read_open: bool = true,
     write_open: bool = true,
+    blocked_writers: usize = 0,
     peer_write_open: bool = true,
     peer_read_open: bool = true,
     read_abandon_queued: bool = false,
@@ -349,9 +350,12 @@ pub const Network = struct {
             }
         }
         while (self.queued_bytes >= self.config.stream_capacity) {
+            source.blocked_writers += 1;
+            defer source.blocked_writers -= 1;
             self.wait_port.?.wait(source.writeResource()) catch |err| return mapWaitWriteError(err);
             if (source.closed or !source.write_open) return error.SocketUnconnected;
             if (self.faults.network_down) return error.NetworkDown;
+            if (destination.closed or !destination.read_open) return error.ConnectionResetByPeer;
         }
         var allowed = @min(requested, self.config.stream_capacity - self.queued_bytes);
         if (scoped_partial_write_limit) |limit| allowed = @min(allowed, limit);
@@ -468,7 +472,12 @@ pub const Network = struct {
     pub fn shutdown(self: *Network, handle: std.Io.net.Socket.Handle, how: std.Io.net.ShutdownHow) std.Io.net.ShutdownError!void {
         const socket_state = self.getSocket(handle) orelse return error.SocketUnconnected;
         switch (how) {
-            .recv => socket_state.read_open = false,
+            .recv => {
+                socket_state.read_open = false;
+                if (socket_state.peer) |peer_handle| if (self.getSocket(peer_handle)) |peer| {
+                    self.wakeBlockedWriters(peer) catch return error.Unexpected;
+                };
+            },
             .send => self.closeWrite(socket_state) catch return error.Unexpected,
             .both => {
                 socket_state.read_open = false;
@@ -516,12 +525,13 @@ pub const Network = struct {
         self.open_sockets -= 1;
         socket_state.read_open = false;
         socket_state.write_open = false;
+        try self.wakeBlockedWriters(socket_state);
         if (socket_state.peer) |peer_handle| if (self.getSocket(peer_handle)) |peer| {
             if (!peer.closed) {
                 peer.peer_write_open = false;
                 peer.peer_hard_disconnected = true;
                 try self.wait_port.?.wake(peer.readResource(), std.math.maxInt(u32));
-                try self.wait_port.?.wake(peer.writeResource(), std.math.maxInt(u32));
+                try self.wakeBlockedWriters(peer);
             }
         };
         try self.wait_port.?.wake(socket_state.readResource(), std.math.maxInt(u32));
@@ -585,7 +595,7 @@ pub const Network = struct {
             if (packet.close_peer_read) {
                 if (destination != null and !destination.?.closed) {
                     destination.?.peer_read_open = false;
-                    try self.wait_port.?.wake(destination.?.writeResource(), 1);
+                    try self.wakeBlockedWriters(destination.?);
                 }
             }
             if (!packet.close_write and !packet.close_peer_read and !packet.drop and destination != null and !destination.?.closed and destination.?.read_open) {
@@ -604,7 +614,11 @@ pub const Network = struct {
                 }
                 try self.wait_port.?.wake(destination.?.readResource(), 1);
             }
-            if (source) |source_state| try self.wait_port.?.wake(source_state.writeResource(), 1);
+            // Capacity is global, while scheduler identities belong to sockets.
+            // A blocked writer may have no packets of its own in the queue.
+            if (packet_len != 0 and self.queued_bytes == self.config.stream_capacity) {
+                for (self.socket_order.items) |socket_state| try self.wakeBlockedWriters(socket_state);
+            }
             self.queued_bytes -= packet_len;
             if (packet.bytes.len != 0) self.allocator.free(packet.bytes);
             _ = self.packets.orderedRemove(index);
@@ -846,11 +860,18 @@ pub const Network = struct {
         self.allocator.destroy(socket_state);
     }
 
+    fn wakeBlockedWriters(self: *Network, socket_state: *const SocketState) !void {
+        if (socket_state.blocked_writers != 0) {
+            try self.wait_port.?.wake(socket_state.writeResource(), std.math.maxInt(u32));
+        }
+    }
+
     fn closeWrite(self: *Network, socket_state: *SocketState) !void {
         const close_write = socket_state.write_open;
         const close_peer_read = !socket_state.read_open and !socket_state.read_abandon_queued;
         if (!close_write and !close_peer_read) return;
         socket_state.write_open = false;
+        try self.wakeBlockedWriters(socket_state);
         if (close_peer_read) socket_state.read_abandon_queued = true;
         if (socket_state.peer) |peer_handle| if (self.getSocket(peer_handle)) |peer| {
             if (peer.closed) return;
@@ -1397,6 +1418,50 @@ test "first stream payload preserves logical owner independent of connect order"
 
     try std.testing.expectEqual(first.getSocket(first_alpha.handle).?.id, second.getSocket(second_alpha.handle).?.id);
     try std.testing.expectEqual(first.getSocket(first_beta.handle).?.id, second.getSocket(second_beta.handle).?.id);
+}
+
+test "shared network capacity wakes unrelated stream writers and rechecks disconnected peers" {
+    const Probe = struct {
+        network: *Network,
+        waiting: ?ids.StableId = null,
+        woken: bool = false,
+        abort_peer: ?std.Io.net.Socket.Handle = null,
+
+        fn wait(raw: *anyopaque, id: ids.StableId) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.waiting = id;
+            defer self.waiting = null;
+            self.woken = false;
+            if (self.abort_peer) |peer| try self.network.abort(peer);
+            var sink: event.Sink = .{};
+            defer sink.deinit(std.testing.allocator);
+            const packet_id = self.network.packets.items[0].id;
+            try std.testing.expect(try self.network.executeReady(packet_id, &sink, std.testing.allocator));
+            if (!self.woken) return error.MissingWriteWake;
+        }
+
+        fn wake(raw: *anyopaque, id: ids.StableId, n: u32) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (n != 0 and self.waiting == id) self.woken = true;
+        }
+
+        const vtable = WaitPort.VTable{ .wait = wait, .wake = wake };
+    };
+
+    var network = try Network.init(std.testing.allocator, .{ .stream_capacity = 4 });
+    defer network.deinit();
+    var probe: Probe = .{ .network = &network };
+    network.bindWaitPort(.{ .ptr = &probe, .vtable = &Probe.vtable });
+    const a = try network.createPair(.{ .family = .ip4, .mode = .stream }, 1);
+    const b = try network.createPair(.{ .family = .ip4, .mode = .stream }, 2);
+    try std.testing.expectEqual(@as(usize, 4), try network.write(a[0].handle, "", &.{"full"}, 1));
+    try std.testing.expectEqual(@as(usize, 4), try network.write(b[0].handle, "", &.{"next"}, 1));
+    try std.testing.expect(probe.woken);
+
+    // Capacity becomes available after A's peer aborts but before A resumes.
+    probe.abort_peer = a[1].handle;
+    try std.testing.expectError(error.ConnectionResetByPeer, network.write(a[0].handle, "", &.{"x"}, 1));
+    try std.testing.expectEqual(@as(usize, 0), network.queued_bytes);
 }
 
 test "stream FIN never overtakes earlier payload when reordering is enabled" {
