@@ -5,6 +5,58 @@ admin override while checks were outstanding. The merge and checkpoint
 have identical file trees. The earlier evidence below remains scoped to
 the builds it names.
 
+**Supported recovery scope.** Keep the consensus backend fixed. Raft
+and QuePaxa each have their own replacement, rejoin, backup, restore
+and rotation cases. There is no supported transition between them.
+Historical archive interoperability experiments and native return
+benchmarks below are excluded from release qualification. Retained
+files from those experiments still count toward key retirement.
+
+## Current acceptance criteria for PR #2300
+
+Implementation status covers the audited paths. The [local results](#december-30-utc-statement-proofs-and-retained-recovery)
+identify the builds tested. Earlier results stay attached to those builds.
+
+### Engine correctness
+
+| Area | Implemented and checked locally | Remaining verification |
+| --- | --- | --- |
+| Inherited storage protection | [Secondary indexes, scratch, derived artifacts and retained generations](#december-28-utc-index-protection-and-retained-generations) | Exercise the full reader lifetime below. |
+| Key lifecycle | Live voter and retained-copy reconciliation, including detached disks and backup versions | Verify retirement after recovery on the candidate package. |
+| Authorization | Remote revocation, graph traversal, named embeddings and scan delivery | Run the integrated revocation checks on the candidate package. |
+| Hybrid proofs | Three issuers across 4,096 ranges, cold recovery, split workers and escaped reply size limits | Keep the bounded proof and framing tests in the release checks. |
+| Protocol validation | Backend-specific markers and statement decoder checks | Resolve staged restore admission failures and rerun the affected cases. |
+
+For each supported mode, hold a reader on encrypted generation A while
+publishing B under a replacement key. Verify an authorized reader keeps
+its original view and a revoked reader cannot deliver results. Block
+reclamation while any reader holds A. Exercise close and cancellation,
+then reclaim A and reopen B after restart. Before retiring the old key,
+check that no retained copy still depends on it.
+
+- [ ] Raft — verify the reader lifetime across snapshot installation and voter replacement.
+- [ ] QuePaxa — verify it across interrupted checkpoint transfer and learner rejoin.
+- [ ] Hot standby — verify it across replay and promotion, including fencing of stale readers.
+
+### Release qualification
+
+- [ ] Verify released plaintext migration, interruption and recovery with the same backend. Check rows and indexes after cold reopen.
+- [ ] Run the packaged regression and local kind recovery checks. Record exact binaries, SDK versions and compatibility limits.
+- [ ] Measure encrypted indexes, queries, backup throughput and restore memory with stripped ReleaseFast builds.
+
+Track the v0.3.12 mixed-version plaintext batch rejection and unrelated
+upstream CI failures separately. Reclassify them as encryption blockers
+if they expose a regression from this change or prevent verification of
+a supported encryption guarantee.
+
+### Hosted qualification and future work
+
+- [ ] Before hosted rollout, verify GCP recovery with deployed identities, retained backups, KMS and volume attachment evidence. Verify hybrid TLS on every deployed hop. Keep AWS exercises offline.
+
+Hosted evidence is independent of engine implementation status. Track
+additional pgcrypto functions and broader protected query optimization
+as enhancements beyond the currently documented behavior.
+
 ## Checks for the #2289 checkpoint
 
 Use `-Dlocal-inference=false -Dstrip=true -j1` for encryption builds.
@@ -101,6 +153,109 @@ tests but was below the minimum for the locked SQLx dependency. The same
 macOS library also passed 25 native tests with Rust 1.95.0, including all
 five [protected storage tests](../../rs/crates/embedded/tests/protected.rs),
 six SQLx tests and 14 concurrency and error handling tests.
+
+### December 30 UTC statement proofs and retained recovery
+
+The stripped arm64 Debug build with source manifest `9913160122d1`
+passed all 50 frontier cases and the separate full-size
+[activation test](../../zig/pkg/antfly/src/metadata/storage/apply_store.zig).
+Three enrolled signers issued 4,096 independent hybrid acknowledgments.
+The test restored a checkpoint with 63 pages in a fresh metadata store.
+It checked both keys across the last page boundary and rejected a
+classical verifier paired with a different signer’s ML-DSA fingerprint.
+Missing, stale and damaged evidence left the table pending. Supplying
+the last valid page activated it. Replaying the activation and a stale
+page preserved the receipt and left no staged pages.
+
+| Measurement | Bytes |
+| --- | ---: |
+| Largest of 64 witness pages | 462,073 |
+| Compact activation command | 1,278,064 |
+| Checkpoint with the first 63 pages and the catalog | 32,014,455 |
+
+The checkpoint uses snapshot transfer. Only the commands must fit the
+4 MiB statement limit. This test covers local apply and cold install.
+The 4,096 ranges share three store roots. The test does not measure
+network throughput or simulate 4,096 independent voters.
+The [wire tests](../../zig/pkg/antfly/src/metadata/storage/statement_activation.zig)
+also bound the mounted merge, publication and retirement encodings at
+4,096 ranges. See the [protocol](../design/statement-visibility.md#bounded-statement-proofs)
+for page ownership and historical verification.
+
+[Managed lifecycle](../../scripts/recovery/lifecycle.py) and
+[rolling recovery](../../scripts/test_rolling_recovery.py) passed 1,131
+offline cases. All 16 native cases passed separately with library
+`ce79f2b52934`. Both managed CLIs accept `--timeout-seconds`. A native
+call can finish after the deadline. A retry reads the authenticated
+intent and uses a fresh time budget. An operator that supplies the fleet
+retirement callback must supply it again on retry. A fresh quorum check
+is required on both sides of the final inventory read.
+
+The stripped Debug CLI `125210341f67` passed all four
+[encrypted statement recovery cases](../../zig/e2e/antfly/test_replication_conformance.py)
+in 110 seconds. The test commits rows, replaces them, recovers and
+retries the original transaction. The receipt must match the first
+decision and the current rows must still show the replacement.
+
+| Backend | Recovery exercised |
+| --- | --- |
+| Raft | A returning voter installed a checkpoint, became leader and handled a retry before the donor rejoined. The test rewrapped directory keys and restarted a cold majority. |
+| QuePaxa | Two donors compacted. A returning voter installed a transferred checkpoint and accepted new statements. Retries across a cold restart preserved the decisions. |
+| Hot standby | Seed, metadata rewrap, further replication and promotion. A pending increment required the original acknowledgement policy. After a hard restart the promoted node served the original receipt with the old primary offline. |
+
+The two stronger standby restart cases passed in 21 seconds on the
+same CLI. Before the crash the old primary rejected new and replayed
+writes. Startup then returned `HAFencedPrimary`. The offline CLI read
+the original fence receipt and log position. This checks logical
+recovery even when opening the log changes its checkpoint files.
+
+The [remote grant tests](../../zig/e2e/antfly/test_remote_document_revocation.py)
+passed on both backends in 139 seconds. The owner had already sent a
+result when the grant changed. The gateway withheld graph traversals and
+named embedding projections. The 34 retained graph tests and four
+focused admission tests covered direct reads, shortest paths, statement
+generations and cancellation before scan delivery.
+
+On source manifest `e44631bcf187`, 40 statement worker tests, 50
+frontier tests and seven storage tests passed. The receiver reconstructs
+one validated plan for each split response. A later authority check
+still reads a fresh decision. The sender counts escaped donor URIs and
+the base64 payload before transmission. One full-size frame fit exactly
+and one extra escaped byte prevented encoding.
+
+The [retirement verifier](../../scripts/verify_key_retirement_evidence.py)
+passed 2,342 cases, including the opt-in cases with CLI `ce6f01ba6d78`
+and library `ce79f2b52934`. The tests cover audited GCP disks and EBS
+volumes using local evidence. Production provider identity and attachment
+records still need verification in a hosted drill.
+
+CLI `bb29605f87a5` passed a signed local restore with six client builds.
+The public Python 0.3.1 wheel read every restored document and its
+version. Its completed-job decoder rejected `durable` on CLI
+`125210341f67`. Treat the older wheel as a document reader only.
+
+The ordered statement route uses the mounted backend’s current root.
+Each voter checks its own local generation before apply. Ordered
+controls still carry the original issuer’s generation. This separates
+a physical cache refresh on a receiver from a logical route change.
+
+On source manifest `b79a96a422b7`, nine native snapshot tests, 17
+timeline tests and seven embedded graph tests passed. A staged native
+install compares the verified donor and ordered projection before
+rewriting the local physical owner. It validates compact receipts in
+pages of at most 128 rows. The tests cover two reopens of a protected
+LEANN index, a second page of receipts, a different donor and cancellation.
+These checks leave the current generation untouched on failure.
+
+CLI `3112ae0b59b4` passed the
+[clustered managed SQL range test](../../zig/e2e/antfly/test_managed_enrollment.py)
+in 913 seconds. A mixed-storage left join uses both `left` and
+`split_part` on public keys while checking access to a protected
+column in the join condition. The test repeats reads after an election
+and revocation. The
+[PostgreSQL comparison](../../zig/e2e/antfly/test_pgcrypto.py)
+also passed on that CLI in 37 seconds, including direct conversions
+between the supported Cyrillic code pages.
 
 ### December 29 UTC after merging main through `8ba98bcc24`
 
