@@ -69038,7 +69038,10 @@ pub const DB = struct {
         }
 
         fn expandPassages(self: *@This(), a: Allocator, hit: *types.SearchHit, scoped: types.SearchRequest, term: types.TextQuery, execution: db_query_search.SearchTextQueryExecutor) !void {
-            if (hit.stored_data == null or hit.chunk_hits.len != 0) return error.IndexRebuilding;
+            // An ID-only source winner can still carry matching descendants.
+            // Validate it against the ordinal retained by the ranking pass.
+            if ((scoped.include_stored and hit.stored_data == null) or hit.chunk_hits.len != 0)
+                return error.IndexRebuilding;
             const ordinal = hit.doc_ordinal orelse return error.UnsupportedQueryRequest;
             if (self.mixed_members) {
                 // Descendants replace the original predicate with one ordinal.
@@ -72497,7 +72500,7 @@ pub const DB = struct {
                 req.field_projection_json.len != 0 or
                 req.doc_filter_bindings.len != 0 or req.list_filters.len != 0 or
                 (req.return_mode != .member and req.return_mode != .parent and
-                    !(req.return_mode == .parent_with_chunks and req.hierarchy_grouped_matches and req.include_stored and req.max_chunks_per_parent != 0)))
+                    !(req.return_mode == .parent_with_chunks and req.hierarchy_grouped_matches and req.max_chunks_per_parent != 0)))
                 return error.UnsupportedQueryRequest;
             for (req.order_by) |sort| if (!std.mem.eql(u8, sort.field, "_id")) return error.UnsupportedQueryRequest;
             var kind: TextStatement.MemberSource.Kind = .chunk;

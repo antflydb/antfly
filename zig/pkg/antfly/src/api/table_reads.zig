@@ -13487,7 +13487,7 @@ fn planShard(alloc: std.mem.Allocator, coordinator: db_mod.types.SearchRequest, 
         (req.hierarchy_group_level == .unit and (req.limit == 0 or req.full_text_queries.len > 1 or req.highlight != null or
             (if (req.hierarchy_grouped_matches) req.return_mode != .unit_with_chunks else req.return_mode != .unit))) or
         (req.hierarchy_group_level == .source and req.hierarchy_grouped_matches and
-            (req.return_mode != .parent_with_chunks or req.full_text_queries.len > 1 or !req.include_stored or req.highlight != null)) or
+            (req.return_mode != .parent_with_chunks or req.full_text_queries.len > 1 or req.highlight != null)) or
         req.hierarchy_children != null or req.fusion_union or
         req.hasHitEvaluation() or req.reranker != null or req.pruner != null or req.graph_queries.len != 0 or
         req.graph_metric_queries.len != 0 or req.graph_metric_rerank != null or req.dense != null or
