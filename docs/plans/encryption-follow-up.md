@@ -14,7 +14,8 @@ files from those experiments still count toward key retirement.
 
 ## Current acceptance criteria for PR #2300
 
-Implementation status covers the audited paths. The [local results](#december-30-utc-statement-proofs-and-retained-recovery)
+The [lifecycle and query results](#december-30-utc-lifecycle-and-query-planning)
+and [statement and recovery results](#december-30-utc-statement-proofs-and-retained-recovery)
 identify the builds tested. Earlier results stay attached to those builds.
 
 ### Engine correctness
@@ -25,7 +26,7 @@ identify the builds tested. Earlier results stay attached to those builds.
 | Key lifecycle | Live voter and retained-copy reconciliation, including detached disks and backup versions | Verify retirement after recovery on the candidate package. |
 | Authorization | Remote revocation, graph traversal, named embeddings and scan delivery | Run the integrated revocation checks on the candidate package. |
 | Hybrid proofs | Three issuers across 4,096 ranges, cold recovery, split workers and escaped reply size limits | Keep the bounded proof and framing tests in the release checks. |
-| Protocol validation | Backend-specific markers and statement decoder checks | Resolve staged restore admission failures and rerun the affected cases. |
+| Protocol validation | Backend-specific markers and statement decoder checks | Recheck linked and standalone restore with the complete roster. |
 
 For each supported mode, hold a reader on encrypted generation A while
 publishing B under a replacement key. Verify an authorized reader keeps
@@ -44,10 +45,10 @@ check that no retained copy still depends on it.
 - [ ] Run the packaged regression and local kind recovery checks. Record exact binaries, SDK versions and compatibility limits.
 - [ ] Measure encrypted indexes, queries, backup throughput and restore memory with stripped ReleaseFast builds.
 
-Track the v0.3.12 mixed-version plaintext batch rejection and unrelated
-upstream CI failures separately. Reclassify them as encryption blockers
-if they expose a regression from this change or prevent verification of
-a supported encryption guarantee.
+The v0.3.12 mixed-version plaintext batch regression passed on
+[the stripped macOS candidate](#december-30-utc-same-backend-recovery-matrix).
+Keep the other roll orders, topology sizes and ingress paths separate
+until each has passed.
 
 ### Hosted qualification and future work
 
@@ -153,7 +154,190 @@ macOS library also passed 25 native tests with Rust 1.95.0, including all
 five [protected storage tests](../../rs/crates/embedded/tests/protected.rs),
 six SQLx tests and 14 concurrency and error handling tests.
 
+### December 30 UTC lifecycle and query planning
+
+The macOS arm64 Debug build from the `1812645e8c` source set used
+`-Dstrip=true -Dlocal-inference=false -Dmetal=false -Dcuda=false -j1`.
+It passed 193 build steps and 108 focused tests. Build inputs and
+the two installed files have the following SHA-256 digests.
+
+| Input or artifact | SHA-256 |
+| --- | --- |
+| Source manifest | `133f987adc3bb1b64a89fd495d565225efba4155ce87b025f90b708cf7de9d0e` |
+| antfly | `28c9cf258a5a426c3997d2382db34eca98108884030d42690fc348a371d9575a` |
+| libantfly.dylib | `5b0786d7f80849809b1a827ed83b7f704f91c48f6a7ee49e86656d091156a3c0` |
+
+The following local tests used these binaries. Durations include fixture
+setup and teardown. They measure correctness runs.
+
+| Exercise | Passed | Seconds |
+| --- | ---: | ---: |
+| [Clustered managed SQL](../../zig/e2e/antfly/test_managed_enrollment.py) | 1 | 720.49 |
+| Managed document roles and multiple fields | 2 | 104.81 |
+| Replicated rotation and quorum checks | 2 | 347.83 |
+| [Original six-case migration matrix](../../zig/e2e/antfly/test_encryption_qualification.py) | 6 | 853.34 |
+| [Remote grant revocation and held reads](../../zig/e2e/antfly/test_remote_document_revocation.py) | 2 | 112.56 |
+| Raft v0.3.12 multi-voter leader-first document upgrade | 1 | 71.61 |
+| [PostgreSQL 18 pgcrypto comparisons](../../zig/e2e/antfly/test_pgcrypto.py) | 16 | 102.06 |
+| Native lifecycle controller and recovery adapters | 2,342 | 292.86 |
+
+The clustered SQL case exercised protected aliases, mixed native inputs,
+256 sparse alternatives, grouped and filtered aggregates, grant revocation,
+encrypted spill cleanup and leader failover. The SQL checks distinguished a
+public top-one order from a residual private condition that can remove the
+otherwise winning row. Each remote case held a statement across an
+acknowledged update to the same key, compared it to a fresh read and checked
+denials after grant changes for both storage modes. The first attempt to
+intercept that update missed the outbound read. The reported run reached
+the retained owner's next-page request in all four combinations.
+
+The [controller runbook](../operations/encryption-lifecycle.md) links the
+plan and report schemas. Fifteen offline conformance tests exercised the
+28 advertised routes, sample plans, file and pipe input, stage transitions
+and both kinds of error report. These checks validate the contract. The
+adapter must still obtain fresh authority before advancing an operation.
+
+The measured package predates the source-free migration finish API,
+native batch byte and time limits, CLI document filter flag and public
+projection narrowing. It does not qualify the final release package,
+a hosted recovery identity or a deployed network path.
+
+#### Managed copy limits and metadata takeover
+
+A later stripped Debug source manifest
+`d5f676347c494df7822af960c4c8b3a2948ba5dfc6b3adc1bc01f59964ff72bf`
+passed 222 build steps and 130 focused tests. The CLI and shared library
+used the same settings as the preceding Debug build.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| antfly | `2c60ac221af99b7b278eb881a52b27cf0ff07ce28d4dc4c1cb7c0bb4740f2b8e` |
+| libantfly.dylib | `3b9c5e058babae6142a7ca7c7dc6df6158e5cffa7336a151abb866c9a775ffd7` |
+
+With this library, 2,380 local controller tests passed in 260.42 seconds.
+Two Python migration tests, five Go tests and three CLI cases exercised
+copy limits, sealed reservations, offline completion, field rotation,
+restore and a document filter. The final copy receipt permitted cold
+verification and publication with the plaintext input unavailable.
+
+All four [metadata takeover cases](../../zig/e2e/antfly/test_replica_takeover.py)
+passed in 180.62 seconds on encrypted APFS. Both Raft and QuePaxa restored
+document and relational inputs within their own backend. Each receipt
+required a new worker, a newer epoch and attempt, the original job and
+manifest, one published table and cold recovery. The controller takeover
+release check accepted the four distinct receipts and the executable hash.
+
+A separate rerun of the six migration cases passed in 804.91 seconds on
+the same macOS executable. The updated [qualification contract](../../scripts/recovery/encryption_qualification.py)
+accepted the six reports, including the local posting probes on replacement
+document voters and the hot standby seeded-row rewrite. The report for a
+routed assertion remains distinct from a local owner probe.
+
+These checks predate the independent file rewrap stages and the measured
+query work counters. The takeover fixture uses a current writer. Released
+writers retain their own backend-specific upgrade tests.
+
+#### Staged rewrap and managed read measurements
+
+Two stripped Debug builds on macOS arm64 passed 339 build steps and 501
+focused tests each, including all 11 checks in the
+[engine contract](../../scripts/recovery/encryption_release.py). The tests
+covered the 4,096-placement proof and held reads through Raft snapshot
+installation, interrupted QuePaxa enrollment and hot standby promotion.
+They exercised cancellation, revocation and expiry before the last borrow
+released its physical generation. These are owner tests. Cluster membership
+and archive reconciliation require the separate recovery runs.
+
+| Input or artifact | First build SHA-256 | Second build SHA-256 |
+| --- | --- | --- |
+| Source manifest | `50febb257a3715d5c52c4bb75bcfeb004c8018d9bb305ef17cd175f7ffa5371a` | `953e1a05e3832b920aa501fa445edf445cf88708ab855687a22ac9ba7a0482fc` |
+| antfly | `21ac162a94624d74eadeaaf650865764e933abc80076b62c638182b0e5b46ea6` | `4bad2f4757670b397ebd2662178a47102da51eaf612a691900bc5c176500565f` |
+| libantfly.dylib | `8592a71f2d334ca2ea5bdd6c4042058ef20769e865728ae07ba08618fcaf2ab6` | `b438c023431f61a233515f30c7ef6cc09780bf0c446dbe32c700b56fb7c436a5` |
+
+The first executable passed both clustered document-grant cases in
+100.16 seconds. A four-table managed SQL join timed out after election in
+one run. The isolated rerun passed in 739.19 seconds with the original
+deadline. The test treated cancellation as terminal in both runs. It also
+checked the range protocol, public scoring, measured owner work, decrypt
+counts, prepared reads and grant changes. These measurements predate
+direct point counters and public comparisons inferred across join keys.
+
+The first library changed a sealed predecessor during an offline verification
+because closing its idle writer could checkpoint the file. The second library
+opens that predecessor read-only. Seven focused Python cases passed in
+5.01 seconds, including document and column source identity checks and a
+139-row query spanning several hydration batches. Another 32 controller
+and cohort tests passed in 157.95 seconds. These checks include failure
+after staging, verification against the signed envelope and safe retries
+after interrupted publication. Keep the first executable's cluster results
+separate from evidence for the corrected library.
+
+The corrected library also passed 2,478 controller and adapter tests in
+383.34 seconds, 77 Python embedded tests in 43.44 seconds, the Go protected
+SDK cases and six Rust protected SDK tests. These runs overlap the focused
+tests above. They used the repository SDK sources with the pinned native
+library.
+
+The second executable passed the Raft and QuePaxa catalog quorum loss
+and lost retirement reply tests in 21.44 seconds. All four packaged
+[statement recovery cases](../../zig/e2e/antfly/test_replication_conformance.py)
+passed in 90.15 seconds. These include hot standby promotion and preservation
+of the acknowledgement requirement for a pending increment.
+
+Five of the six same-backend migration cases passed together. QuePaxa
+document recovery stopped at a pending posting journal. A recovered LSM
+writer can publish this journal at shutdown. The fixture now reopens the
+voter, verifies document and index reads, waits for the writer to drain and
+repeats the full stopped-file audit before rewrap. The isolated case passed
+in 209.14 seconds. Eight deterministic tests exercised the pending-journal
+paths. This isolated rerun does not establish a complete release report.
+
+#### Local ReleaseFast restore
+
+The [archive benchmark](../../scripts/bench/embedded_archive_restore.py)
+ran on encrypted APFS with a stripped arm64 ReleaseFast library built
+without local inference, CUDA or Metal. The run used 34,816 random
+31,744-byte values before hex encoding, AES-256-GCM and no text index.
+The runner checked the archive digest before restoring and verified
+integrity through a separate cold reopen.
+
+| Input or artifact | SHA-256 |
+| --- | --- |
+| Source manifest | `24a781e966d0af43e5c429efd0337368531bc533ce16b8ec2393b34d1d4c7ede` |
+| libantfly.dylib | `2ae2dd68ec6b3a7e84f7a355867ceab7bd7974b0f6b1d8466289e33da64e3ad4` |
+| 2,223,192,738-byte archive | `309a483ccf054a4dce21fa245abcae82ec60791ce136b684103055895e31c51a` |
+
+| Phase | Seconds | Peak RSS |
+| --- | ---: | ---: |
+| Archive export | 57.19 | 118.1 MiB for preparation and export |
+| Restore including close | 204.45 | 292.1 MiB |
+| Through integrity verification | | 292.1 MiB |
+| Separate cold reopen | | 286.7 MiB |
+
+Export processed 37.07 MiB per second and restore 10.37 MiB per second
+using archive bytes. Import took 160.55 seconds and close took 43.88.
+Each restore worker stayed below its 1 GiB limit. These measurements
+cover a single local workload on the earlier ReleaseFast source set.
+
 ### December 30 UTC statement proofs and retained recovery
+
+On source manifest `cbe7ee1729aa` the 4,096-range case repeated the
+measurements below. All 50 frontier cases, 42 worker cases and 11 data
+cases passed. The cold-install case checked that a retry recognizes only
+the identical page in its original slot. The data tests fetched one
+full preparation per cached vector and required fresh confirmations on
+subsequent reads. A separate ABI test still expected version 101. After
+moving the check to the new status codes and pinning 102, all 39
+failure-identity tests passed on manifest `12cb57d21fbe`.
+
+[The owner tests](../../zig/pkg/antfly/src/storage/kernel_owner_test.zig)
+on the latter manifest passed both encrypted interrupted-transfer cases
+and the plaintext QuePaxa enrollment case. Each encrypted donor had
+distinct active, canceled and revoked reads. The pinned physical store
+matched the donor envelope. Exclusive reclamation waited for the last
+reader. A cold recipient used its replacement key and rejected a token
+from the original registry. These are owner tests. The cluster tests
+below exercise election and restart separately.
 
 The stripped arm64 Debug build with source manifest `9913160122d1`
 passed all 50 frontier cases and the separate full-size
@@ -389,7 +573,35 @@ rotated copy. The local transport suite passed 1,515 checks, including
 On CLI `125210341f67` both encrypted relational handoffs passed. The
 QuePaxa document case stopped replay after a committed import reported
 pending vector visibility. The Raft document case could not serve a
-graph edge on a restored voter. Both document cases require a rerun.
+graph edge on a restored voter.
+
+Stripped Debug CLI `dee65f4ff0e4` passed all four encrypted statement
+recovery cases in 92 seconds. Both relational handoffs and the QuePaxa
+document handoff passed. Ordered restore now preserves the enclosing
+replay wait policy until later pages can supply the vectors. Publication
+still requires complete local coverage. The Raft document handoff
+reproduced the graph failure. Counter repair discarded the reverse
+generation even after both replay heads reached sequence 2.
+
+After preserving the forward and reverse generations during counter
+repair, all four encrypted replica handoffs passed in 286 seconds on
+stripped Debug CLI `cfc0a5d99c48` from the merge at `1b94f8364d`.
+Both the document and relational runs restored into new stores on the
+same consensus backend, once per backend. The document tests checked
+the graph, dense and sparse indexes. Manifest `12cb57d21fbe` also
+passed 16 staged restore cases, 11 data runtime cases, eight owner
+handoff cases, three protected transfer cases and 39 ABI tests.
+The mixed native cohort recorded its transaction acknowledgments at
+the coordinator before publication.
+
+CLI `dee65f4ff0e4` passed multi-shard relational rolling upgrades from
+v0.3.10 and v0.3.12 through a restarted data voter with data upgraded
+first. The eight
+separate released transfer cases used four combinations per source
+version, v0.3.10 and v0.3.12. Primary protection covered encrypted
+portable documents and native relational tables. Transfer protection
+covered native documents and encrypted portable relational tables.
+All eight kept Raft on both sides.
 
 ### December 30 UTC restore admission and transfer ownership
 
