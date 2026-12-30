@@ -4693,6 +4693,12 @@ pub const CudaCompute = struct {
     /// Exact original Decide identity; independent of other GLiNER profiles.
     qualified_decide_fp32: bool = false,
     qualified_decide_q8: bool = false,
+    /// Q8_0 decoder-layer projections keep only the tensor-core layout
+    /// (`q8_0_hmma`, packed at load), not the GGUF bytes beside it. Set for
+    /// sessions whose every projection is a several-row prefill (the Qwen3
+    /// generative rerankers): one weight copy, and no projection left on the
+    /// SIMT kernel for want of a packed copy.
+    q8_packed_projections: bool = false,
     laya_optimizations: bool = false,
     laya_fusion: bool = false,
     /// Training retains many small gradients alongside large model tensors.
@@ -8494,6 +8500,8 @@ pub const CudaCompute = struct {
                 self.stats.resident_weight_bytes += data.len * @sizeOf(f32);
                 return;
             }
+            if (self.q8_packed_projections and q8PackedProjectionWeight(owned_key, storage) and cudaTensorCoreQuantAvailable(self))
+                return self.insertQ8PackedProjection(owned_key, storage);
             const elem_count = try elementCountFromShape(storage.shape);
             const shape = try self.allocator.dupe(i64, storage.shape);
             errdefer self.allocator.free(shape);
@@ -8616,6 +8624,42 @@ pub const CudaCompute = struct {
             return self.insertWeightFromTensorBorrowedKey(owned_key, &converted);
         }
         try self.insertWeightFromTensorBorrowedKey(owned_key, &loaded.tensor);
+    }
+
+    /// Uploads a Q8_0 projection in the tensor-core layout only: the packed
+    /// bytes (same size as the GGUF blocks, scales and quants separated) are
+    /// the tensor's one device copy, and its raw buffer stays empty, so any
+    /// kernel reading GGUF blocks fails its byte check instead of reading
+    /// the packed bytes.
+    fn insertQ8PackedProjection(self: *CudaCompute, owned_key: []const u8, storage: weight_source_mod.QuantizedStorage) !void {
+        const out_dim: usize = @intCast(storage.shape[0]);
+        const in_dim: usize = @intCast(storage.shape[1]);
+        const elem_count = try elementCountFromShape(storage.shape);
+        const packed_quant = try packQ8_0TensorCore(self.allocator, storage.raw_bytes, in_dim, out_dim);
+        defer self.allocator.free(packed_quant.bytes);
+        const shape = try self.allocator.dupe(i64, storage.shape);
+        errdefer self.allocator.free(shape);
+        var device = try allocRetainedDeviceBuffer(self, packed_quant.bytes.len);
+        errdefer discardUnpublishedDeviceBuffer(self, &device);
+        try copyFromHostTracked(self, device, packed_quant.bytes);
+        // H2D is asynchronous: the host staging is freed on return.
+        try synchronizeAndDrainDeferredDeviceFrees(self);
+        try self.resident_weights.put(self.allocator, owned_key, .{
+            .buffer = .{},
+            .dtype = .u8,
+            .shape = shape,
+            .elem_count = elem_count,
+            .quant_type = storage.tensor_type,
+            .tc_quant = .{
+                .buffer = device,
+                .layout = .q8_0_hmma,
+                .row_blocks = packed_quant.row_blocks,
+                .bytes = packed_quant.bytes.len,
+            },
+            .owned_by_tensor = false,
+        });
+        self.stats.resident_weight_bytes += packed_quant.bytes.len;
+        self.dispatch_stats.note(self.allocator, .tc_pack, .q8_0, .tc_pack, .none, .none, 0, in_dim, out_dim, packed_quant.bytes.len);
     }
 
     fn insertGemma4PleHostWeight(self: *CudaCompute, owned_key: []const u8, storage: weight_source_mod.QuantizedStorage) !void {
@@ -11459,6 +11503,86 @@ test "several-row Q8_0 projections of any 64-aligned width take the tiled kernel
     try std.testing.expect(!q8PairTakesTiledProjections(1, 1024, 3072));
 }
 
+test "Q8_0 packed-only uploads take decoder layer projections and keep tables raw" {
+    var storage = weight_source_mod.QuantizedStorage{ .tensor_type = .{ .known = .Q8_0 }, .raw_bytes = &.{}, .shape = &.{ 2048, 1024 }, .allocator = std.testing.allocator };
+    for ([_][]const u8{ "model.layers.0.self_attn.q_proj.weight", "model.layers.27.mlp.down_proj.weight", "blk.3.attn_q.weight", "blk.0.ffn_down.weight" }) |key|
+        try std.testing.expect(q8PackedProjectionWeight(key, storage));
+    for ([_][]const u8{ "model.embed_tokens.weight", "lm_head.weight", "token_embd.weight", "output.weight", "model.layers.0.input_layernorm.weight" }) |key|
+        try std.testing.expect(!q8PackedProjectionWeight(key, storage));
+    storage.shape = &.{ 2048, 1000 };
+    try std.testing.expect(!q8PackedProjectionWeight("model.layers.0.self_attn.q_proj.weight", storage));
+    storage.shape = &.{ 2048, 1024 };
+    storage.tensor_type = .{ .known = .Q4_0 };
+    try std.testing.expect(!q8PackedProjectionWeight("model.layers.0.self_attn.q_proj.weight", storage));
+}
+
+test "CUDA packed-only Q8_0 projections match the GGUF upload at one and several rows" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = try CudaCompute.testing.init(a);
+    defer compute.deinit();
+    if (!cudaTensorCoreQuantAvailable(&compute)) return error.SkipZigTest;
+    const cb = compute.computeBackend();
+    const in_dim = 256;
+    const out_dim = 128;
+    var raw: [out_dim * (in_dim / 32) * 34]u8 = undefined;
+    for (0..out_dim * (in_dim / 32)) |block| {
+        const scale: f16 = @floatCast(0.01 + 0.001 * @as(f32, @floatFromInt(block % 7)));
+        std.mem.writeInt(u16, raw[block * 34 ..][0..2], @bitCast(scale), .little);
+        for (raw[block * 34 + 2 ..][0..32], 0..) |*q, i| q.* = @bitCast(@as(i8, @intCast(@as(i32, @intCast((block * 31 + i * 17) % 255)) - 127)));
+    }
+    const weight_names = [_][]const u8{ "model.layers.0.mlp.gate_proj.weight", "model.layers.0.mlp.up_proj.weight" };
+    for ([_]bool{ false, true }, 0..) |packed_only, arm| {
+        compute.q8_packed_projections = packed_only;
+        for (weight_names) |name| {
+            var key_buf: [64]u8 = undefined;
+            const key = try std.fmt.bufPrint(&key_buf, "{s}{s}", .{ if (arm == 0) "raw." else "", name });
+            const loaded = weight_source_mod.LoadedWeight{
+                .tensor = .{ .data = &.{}, .dtype = .f32, .shape = &.{}, .name = "", .allocator = a, .owns_data = false, .owns_shape = false },
+                .quantized = true,
+                .quantized_storage = .{ .tensor_type = .{ .known = .Q8_0 }, .raw_bytes = &raw, .shape = &.{ out_dim, in_dim }, .allocator = a },
+            };
+            try compute.insertWeightFromLoaded(try a.dupe(u8, key), &loaded);
+        }
+    }
+    compute.q8_packed_projections = false;
+    const packed_entry = compute.resident_weights.getPtr(weight_names[0]).?;
+    try std.testing.expect(q8PackedOnly(packed_entry));
+    try std.testing.expectEqual(@as(usize, raw.len), packed_entry.tc_quant.?.bytes);
+    try std.testing.expect(!q8PackedOnly(compute.resident_weights.getPtr("raw." ++ "model.layers.0.mlp.gate_proj.weight").?));
+
+    var input_values: [5 * in_dim]f32 = undefined;
+    for (&input_values, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast(i % 23)) - 11)) * 0.05;
+    var expected: [5 * out_dim]f32 = undefined;
+    {
+        var dense: [out_dim * in_dim]f32 = undefined;
+        try quant_codec.dequantizeToFloat32(.{ .known = .Q8_0 }, &raw, &dense);
+        for (0..5) |r| for (0..out_dim) |c| {
+            var sum: f64 = 0;
+            for (0..in_dim) |k| sum += @as(f64, input_values[r * in_dim + k]) * dense[c * in_dim + k];
+            expected[r * out_dim + c] = @floatCast(sum);
+        };
+    }
+    const packed_gate = try cb.getWeight(weight_names[0]);
+    defer cb.free(packed_gate);
+    const packed_up = try cb.getWeight(weight_names[1]);
+    defer cb.free(packed_up);
+    for ([_]usize{ 1, 5 }) |rows| {
+        const input = try cb.fromFloat32Shape(input_values[0 .. rows * in_dim], &.{ @intCast(rows), in_dim });
+        defer cb.free(input);
+        const single = try cb.linearNoBias(input, packed_gate, rows, in_dim, out_dim);
+        defer cb.free(single);
+        const pair = try cb.linearNoBiasPair(input, packed_gate, packed_up, rows, in_dim, out_dim);
+        defer cb.free(pair.first);
+        defer cb.free(pair.second);
+        for ([_]CT{ single, pair.first, pair.second }) |output| {
+            const actual = try cb.toFloat32(output, a);
+            defer a.free(actual);
+            for (actual, expected[0 .. rows * out_dim]) |got, want| try std.testing.expectApproxEqAbs(want, got, 5e-2 + 2e-3 * @abs(want));
+        }
+    }
+}
+
 test "Decide Q8 projection mirrors bind exact encoder roles" {
     var loaded = weight_source_mod.LoadedWeight{
         .tensor = .{ .data = &.{}, .dtype = .f32, .shape = &.{}, .name = "", .allocator = std.testing.allocator, .owns_data = false, .owns_shape = false },
@@ -11576,6 +11700,28 @@ fn q8PairTakesTiledProjections(rows: usize, in_dim: usize, out_dim: usize) bool 
 /// tensor-core copy run its SIMT variant.
 fn q8MultiRowTiledShape(rows: usize, in_dim: usize, out_dim: usize) bool {
     return rows >= 2 and in_dim % 256 == 0 and out_dim >= 64 and out_dim % 64 == 0;
+}
+
+/// A decoder layer's attention or MLP projection (Hugging Face or GGUF
+/// names) of a tiled Q8_0 shape. Embedding and output tables keep their
+/// GGUF rows: lookups and the reranker head read them directly.
+fn q8PackedProjectionWeight(key: []const u8, storage: weight_source_mod.QuantizedStorage) bool {
+    if (!isKnownQuantStorage(storage, .Q8_0) or storage.shape.len != 2 or storage.shape[0] <= 0 or storage.shape[1] <= 0) return false;
+    if (!q8MultiRowTiledShape(2, @intCast(storage.shape[1]), @intCast(storage.shape[0]))) return false;
+    const hf_layer = std.mem.startsWith(u8, key, "model.layers.") and std.mem.endsWith(u8, key, "_proj.weight") and
+        (std.mem.indexOf(u8, key, ".self_attn.") != null or std.mem.indexOf(u8, key, ".mlp.") != null);
+    const gguf_layer = std.mem.startsWith(u8, key, "blk.") and inline for (.{ ".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight", ".ffn_gate.weight", ".ffn_up.weight", ".ffn_down.weight" }) |suffix| {
+        if (std.mem.endsWith(u8, key, suffix)) break true;
+    } else false;
+    return hf_layer or gguf_layer;
+}
+
+/// A Q8_0 weight uploaded in the tensor-core layout only
+/// (`insertQ8PackedProjection`): every projection over it takes the
+/// tensor-core kernel, at any row count, and fused kernels that read GGUF
+/// blocks decline it.
+fn q8PackedOnly(weight: *const CudaTensor) bool {
+    return weight.buffer.len == 0 and isKnownQuant(weight, .Q8_0) and tcQuantBuffer(weight, .q8_0_hmma) != null;
 }
 
 /// One row without a bias stays off the tensor-core kernel, for the same
@@ -26063,7 +26209,7 @@ fn linearNoBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_t
     } else if (weight_tensor.quant_type) |quant_type| {
         switch (quant_type) {
             .known => |known| switch (known) {
-                .Q8_0 => if (q8NoBiasVariant(rows, in_dim, out_dim)) |variant| {
+                .Q8_0 => if (if (q8PackedOnly(weight_tensor)) .tc_hmma else q8NoBiasVariant(rows, in_dim, out_dim)) |variant| {
                     if (try launchQ8TcHmmaNoBias(self, variant, device, input_tensor.buffer, weight_tensor, rows, in_dim, out_dim)) {
                         self.dispatch_stats.note(self.allocator, .linear_no_bias, .q8_0, .q8_tc_hmma, .none, .none, rows, in_dim, out_dim, 0);
                     } else {
@@ -27444,6 +27590,7 @@ fn linearNoBiasQkv(ctx: *anyopaque, input: CT, q_weight: CT, k_weight: CT, v_wei
     const q_weight_bf16 = if (use_hybrid_bf16) q_mirror.? else q_weight_tensor.buffer;
     const k_weight_bf16 = if (use_hybrid_bf16) k_mirror.? else k_weight_tensor.buffer;
     const v_weight_bf16 = if (use_hybrid_bf16) v_mirror.? else v_weight_tensor.buffer;
+    if (q8PackedOnly(q_weight_tensor) or q8PackedOnly(k_weight_tensor) or q8PackedOnly(v_weight_tensor)) return null;
     const use_q8 = !use_hybrid_bf16 and isKnownQuant(q_weight_tensor, .Q8_0) and isKnownQuant(k_weight_tensor, .Q8_0) and isKnownQuant(v_weight_tensor, .Q8_0);
     const use_q4_0 = !use_hybrid_bf16 and isKnownQuant(q_weight_tensor, .Q4_0) and isKnownQuant(k_weight_tensor, .Q4_0) and isKnownQuant(v_weight_tensor, .Q4_0);
     // Single-row Q4_K projections take the q8_1 integer dots one by one.
@@ -27952,7 +28099,7 @@ fn linearNoBiasPair(ctx: *anyopaque, input: CT, weight_a: CT, weight_b: CT, rows
     // A prompt-sized Q8_0 pair is two tiled projections: the tile4 pair
     // kernel reads both matrices once per row.
     const use_q8 = !use_hybrid_bf16 and isKnownQuant(weight_a_tensor, .Q8_0) and isKnownQuant(weight_b_tensor, .Q8_0) and
-        !q8PairTakesTiledProjections(rows, in_dim, out_dim);
+        !q8PairTakesTiledProjections(rows, in_dim, out_dim) and !q8PackedOnly(weight_a_tensor) and !q8PackedOnly(weight_b_tensor);
     const use_q4_0 = !use_hybrid_bf16 and isKnownQuant(weight_a_tensor, .Q4_0) and isKnownQuant(weight_b_tensor, .Q4_0);
     // A prompt-sized pair is two matrix-tile (or plane GEMM) projections;
     // the fused pair kernel is per-value. The branch below already prefers
@@ -31447,7 +31594,7 @@ fn linearNoBiasGatedDown(
     }
     if (weight_tensor.elem_count != try checkedMul(out_dim, in_dim)) return error.InvalidShape;
 
-    const use_q8 = isKnownQuant(weight_tensor, .Q8_0);
+    const use_q8 = isKnownQuant(weight_tensor, .Q8_0) and !q8PackedOnly(weight_tensor);
     const use_q4_0 = isKnownQuant(weight_tensor, .Q4_0);
     const use_q4 = isKnownQuant(weight_tensor, .Q4_K);
     const use_q6 = isKnownQuant(weight_tensor, .Q6_K);
