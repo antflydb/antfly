@@ -14831,6 +14831,17 @@ fn sandwichTowerPlans() *plan_mod.Cache {
 fn encodeSandwichTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, positioned: CT, geometry: Geometry, batch: usize) !ResidentImage {
     defer cb.free(positioned);
     const input: SandwichTowerInput = .{ .positioned = positioned, .geometry = geometry, .batch = batch };
+    // DIAGNOSTIC: the source tower's Metal schedule toggles.
+    const Metal = @import("../ops/metal_compute.zig").MetalCompute;
+    const diag_toggles = comptime @import("build_options").enable_metal;
+    const row_norm = if (diag_toggles) platform.env.getenvBool("ANTFLY_G4V_DIAG_TOGGLES") and Metal.setVisionRowNorm(cb, true) else false;
+    defer if (diag_toggles) if (row_norm) {
+        _ = Metal.setVisionRowNorm(cb, false);
+    };
+    const mpp = if (diag_toggles) row_norm and Metal.setVisionMppProjections(cb, true) else false;
+    defer if (diag_toggles) if (mpp) {
+        _ = Metal.setVisionMppProjections(cb, false);
+    };
     // Native runs the ops eagerly, one layer's converted weights at a time.
     const planned = plan_mod.requested() and cb.kind() != .native;
     var weights = try SandwichTowerWeights.load(store, allocator, cfg, planned);
