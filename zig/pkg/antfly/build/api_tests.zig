@@ -2982,6 +2982,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "trigger native integrity-only FK participants retain no row receipts and uncaptured effects fail closed",
             "trigger native TRUNCATE metadata transport binds empty generation cohort custody and unknown admission",
             "SQL trigger demanded division retains its native client error and PostgreSQL diagnostic",
+            "SQL trigger adoption retains JSON null markers after producer page reuse",
             "SQL native graph",
             "SQL scope retirement population",
             "sequence catalog HTTP grants bind exact bodies",
@@ -3419,7 +3420,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const copy_input_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, &.{ "mounted SQL original COPY input preserves PostgreSQL atomic batches constraints and cold owners", "SQL pgwire retained mutation preparation", "SQL schema cache COPY validator leases" });
     copy_input_run.addArg("--require-no-skips");
     b.step("antfly-api-sql-copy-input-lifecycle-test", "Verify atomic COPY input through authenticated native transactions and cold owners").dependOn(&copy_input_run.step);
-    const trigger_native_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, &.{ "trigger native preparation fences user authority owner body preimages and no-refire ordered replay", "trigger native v3 wire owns receipt program and proof and forbids public or downgraded admission", "trigger native integrity-only FK participants retain no row receipts and uncaptured effects fail closed", "trigger native TRUNCATE metadata transport binds empty generation cohort custody and unknown admission", "SQL trigger demanded division retains its native client error and PostgreSQL diagnostic" });
+    const trigger_native_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, &.{ "trigger native preparation fences user authority owner body preimages and no-refire ordered replay", "trigger native v3 wire owns receipt program and proof and forbids public or downgraded admission", "trigger native integrity-only FK participants retain no row receipts and uncaptured effects fail closed", "trigger native TRUNCATE metadata transport binds empty generation cohort custody and unknown admission", "SQL trigger demanded division retains its native client error and PostgreSQL diagnostic", "SQL trigger adoption retains JSON null markers after producer page reuse" });
     trigger_native_run.addArg("--require-no-skips");
     b.step("antfly-api-sql-trigger-native-contract-test", "Verify native trigger receipt and signed preparation admission without replaying logical effects").dependOn(&trigger_native_run.step);
     const lifetime_contract_run = addFilteredTestRunArtifactWithRuntimeFilters(b, sql_owner_lifecycle_tests, &.{ "SQL relation lifetime", "volatile source failed close retains its owner and bounds foreground and drain retries" });
