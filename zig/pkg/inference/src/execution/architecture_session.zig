@@ -9334,7 +9334,20 @@ fn architectureListed(variable: [:0]const u8, name: []const u8) bool {
 /// a trial one keeps them visible, so a forward that relies on one runs
 /// eagerly with its fast path.
 fn planRegions(self: *const ArchSession) plan_mod.RegionPolicy {
-    return if (planSafe(self)) .hidden else .fallback;
+    return if (planSafe(self) or qwen3RerankerPlanned(self)) .hidden else .fallback;
+}
+
+/// Qwen3 and Qwen3-VL generative rerankers score through a plan on Metal
+/// and CUDA by default, with regions hidden: the yes/no forward takes its
+/// fast paths through backend rewrites, not the decoder region frame
+/// (docs/design/inference/plan-execution.md, "Qwen3 rerankers on plans").
+fn qwen3RerankerPlanned(self: *const ArchSession) bool {
+    if (self.task != .classifier) return false;
+    if (self.backend_type != .metal and self.backend_type != .cuda) return false;
+    return switch (self.arch_config) {
+        .gpt => |cfg| isQwen3GenerativeRerankerFamily(cfg.family),
+        else => false,
+    };
 }
 
 /// Whether the resident encoder forward runs through a plan.
@@ -9348,7 +9361,7 @@ fn planEnabled(self: *ArchSession) bool {
 /// when an environment list names the architecture.
 fn planEnabledForDispatch(self: *ArchSession) bool {
     if (self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) return false;
-    if (planSafeListed(self)) return true;
+    if (planSafeListed(self) or qwen3RerankerPlanned(self)) return true;
     return architectureListed("ANTFLY_INFERENCE_PLAN_ARCHITECTURES", @tagName(self.arch_config));
 }
 
