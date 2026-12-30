@@ -154,3 +154,55 @@ def test_archive_cli_receipt_limit_preserves_unbounded_drill_diagnostics(tmp_pat
     normal = drills.recovery_cli(args, tmp_path)
     result = normal(*_worker('print("denied", file=sys.stderr)\nsys.exit(7)')[1:])
     assert result.returncode == 7 and result.stderr == b"denied\n"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "time.sleep(10)",
+        "os.close(1); time.sleep(10)",
+        "while True: os.write(1, b'a'); time.sleep(0.001)",
+    ],
+)
+def test_readers_observe_revoked_progress_while_busy_silent_or_draining(body):
+    checks = 0
+
+    def revoked():
+        nonlocal checks
+        checks += 1
+        if checks > 1:
+            raise InterruptedError("read cancelled")
+
+    with pytest.raises(InterruptedError, match="read cancelled"):
+        native.native_report(_worker(body), 4, memory_bytes=4 << 20, read_check=revoked)
+    assert checks == 2
+
+
+def test_authority_rechecked_after_native_completion_before_parsing():
+    def stop_at_delivery():
+        nonlocal checked
+        if checked:
+            raise InterruptedError("receipt withdrawn")
+        checked = True
+
+    checked = False
+    with pytest.raises(InterruptedError, match="receipt withdrawn"):
+        native.native_report(
+            _worker("print('not JSON')"),
+            5,
+            memory_bytes=4 << 20,
+            read_check=stop_at_delivery,
+        )
+
+
+def test_report_controls_require_a_budget_and_valid_limit():
+    with pytest.raises(ValueError, match="require a memory budget"):
+        native.native_report([], 2, read_check=lambda: None)
+    for limit in (0, False, -1):
+        with pytest.raises(ValueError, match="invalid native report limit"):
+            native.run_command(
+                [],
+                deadline=time.monotonic() + 2,
+                memory_bytes=4 << 20,
+                report_limit=limit,
+            )

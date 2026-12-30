@@ -53,7 +53,15 @@ def verification_timeout(args):
 
 
 def _bounded_report(
-    command, *, timeout, memory_bytes, input=None, check=False, **options
+    command,
+    *,
+    timeout,
+    memory_bytes,
+    input=None,
+    check=False,
+    read_check=None,
+    report_limit=None,
+    **options,
 ):
     """Drain a private binary report while feeding the worker's optional request."""
     # Leave room for decoded text, JSON containers, and the caller's inventory.
@@ -61,6 +69,10 @@ def _bounded_report(
     if type(memory_bytes) is not int or memory_bytes < 32:
         raise ValueError("invalid native report memory budget")
     limit = min(16 << 20, memory_bytes // 32)
+    if report_limit is not None:
+        if type(report_limit) is not int or report_limit < 1:
+            raise ValueError("invalid native report limit")
+        limit = min(limit, report_limit)
     if (
         options.get("stdout") != subprocess.PIPE
         or options.get("stderr") not in (subprocess.DEVNULL, subprocess.PIPE)
@@ -82,6 +94,26 @@ def _bounded_report(
             raise subprocess.TimeoutExpired(command, timeout)
         return left
 
+    # Limit the interval between checks even when a child has closed its
+    # output early, is waiting for stdin, or has a continuously readable
+    # pipe. Only disposable readers can be stopped at this boundary. A
+    # writer keeps its lease through completion or the hard deadline.
+    next_check = None
+
+    def poll_timeout():
+        nonlocal next_check
+        if read_check is None:
+            return remaining()
+        now = time.monotonic()
+        if next_check is None or now >= next_check:
+            remaining()
+            read_check()
+            now = time.monotonic()
+            next_check = now + 0.25
+        return min(remaining(), next_check - now)
+
+    poll_timeout()  # A revoked or expired request cannot dispatch.
+
     with (
         selectors.DefaultSelector() as pipes,
         subprocess.Popen(command, bufsize=0, **options) as worker,
@@ -94,7 +126,7 @@ def _bounded_report(
                 os.set_blocking(worker.stdin.fileno(), False)
                 pipes.register(worker.stdin, selectors.EVENT_WRITE)
             while pipes.get_map():
-                for key, event in pipes.select(remaining()):
+                for key, event in pipes.select(poll_timeout()):
                     if event & selectors.EVENT_WRITE:
                         try:
                             sent = os.write(key.fd, pending[:65536])
@@ -116,7 +148,13 @@ def _bounded_report(
                         else:
                             key.data.extend(block)
                             available -= len(block)
-            status = worker.wait(timeout=remaining())
+            while True:
+                wait_for = poll_timeout()
+                try:
+                    status = worker.wait(timeout=wait_for)
+                    break
+                except subprocess.TimeoutExpired:
+                    remaining()
             remaining()
         except BaseException:
             if worker.poll() is None:
@@ -129,7 +167,16 @@ def _bounded_report(
     )
 
 
-def run_command(command, *, deadline, timeout=None, memory_bytes=None, **options):
+def run_command(
+    command,
+    *,
+    deadline,
+    timeout=None,
+    memory_bytes=None,
+    read_check=None,
+    report_limit=None,
+    **options,
+):
     """Keep the per-command cap and charge every process to the same turn."""
     if deadline is None:
         if timeout is None:
@@ -139,8 +186,14 @@ def run_command(command, *, deadline, timeout=None, memory_bytes=None, **options
         timeout = left if timeout is None else min(timeout, left)
     try:
         if memory_bytes is None:
+            if read_check is not None or report_limit is not None:
+                raise ValueError("controlled native reports require a memory budget")
             result = subprocess.run(command, timeout=timeout, **options)
         else:
+            if read_check is not None:
+                options["read_check"] = read_check
+            if report_limit is not None:
+                options["report_limit"] = report_limit
             result = _bounded_report(
                 command, timeout=timeout, memory_bytes=memory_bytes, **options
             )
@@ -151,6 +204,8 @@ def run_command(command, *, deadline, timeout=None, memory_bytes=None, **options
         raise TimeoutError("native command expired") from None
     # Process creation and final output collection can exceed communicate's
     # timeout. A late mutation is reconciled from disk by the next turn.
+    if read_check is not None:
+        read_check()
     if deadline is not None:
         remaining_seconds(deadline)
     return result
@@ -164,6 +219,7 @@ def native_report(
     scratch=None,
     deadline=None,
     memory_bytes=None,
+    read_check=None,
 ):
     env = None
     if scratch is not None and (timeout is None or timeout > 0):
@@ -182,6 +238,7 @@ def native_report(
         command,
         deadline=deadline,
         memory_bytes=memory_bytes,
+        read_check=read_check,
         stdin=subprocess.DEVNULL if request is None else None,
         input=request,
         env=env,

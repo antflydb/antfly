@@ -790,3 +790,52 @@ def test_expired_mount_probe_cannot_dispatch(monkeypatch, tmp_path):
     ctx = SimpleNamespace(check=check, memory_bytes=4 << 20)
     with pytest.raises(TimeoutError):
         archive._native(ctx, [], tmp_path)
+
+
+def test_archive_writer_keeps_lease_until_report_completion(tmp_path):
+    # A stop request during an admitted write must leave the writer to
+    # finish. The controller will reconcile the private output on retry.
+    completed = tmp_path / "complete"
+
+    lease = os.open(tmp_path, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        fcntl.flock(lease, fcntl.LOCK_EX)
+        marker = tmp_path / "started"
+        program = (
+            "import os,pathlib,sys,time\n"
+            "pathlib.Path(sys.argv[1]).touch()\n"
+            "time.sleep(0.4)\n"
+            f"assert os.fstat({lease}).st_ino == {tmp_path.stat().st_ino}\n"
+            "pathlib.Path(sys.argv[2]).touch()"
+        )
+
+        def stop_after_dispatch():
+            if marker.is_file():
+                assert completed.is_file()
+                raise InterruptedError("writer returned")
+
+        ctx = SimpleNamespace(
+            check=stop_after_dispatch,
+            memory_bytes=4 << 20,
+            deadline=time.monotonic() + 5,
+        )
+        with pytest.raises(InterruptedError, match="writer returned"):
+            archive._native(
+                ctx,
+                [sys.executable, "-I", "-c", program, marker, completed],
+                tmp_path,
+                lock=lease,
+            )
+    finally:
+        os.close(lease)
+    assert completed.is_file()
+
+
+def test_archive_report_size_limit_is_stricter_than_native_default(tmp_path):
+    ctx = SimpleNamespace(
+        check=lambda: None, memory_bytes=1 << 30, deadline=time.monotonic() + 5
+    )
+    with pytest.raises(ValueError, match="exceeds memory budget"):
+        archive._native(
+            ctx, [sys.executable, "-I", "-c", "print('0' + ' ' * (1 << 20))"], tmp_path
+        )

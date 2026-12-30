@@ -31,7 +31,6 @@ import json
 import os
 import re
 import secrets
-import selectors
 import stat
 import subprocess
 from contextlib import contextmanager
@@ -44,11 +43,11 @@ from .evidence import (
     _publish_new_checkpoint,
     canonical_json_sha256 as digest,
     file_generation,
-    remaining_seconds,
     unique_fields,
 )
 from .generations import current_generations, scratch_environment, scratch_identity
 from .key_dependency import EnvelopeDependency, archive_ciphers, valid_nonempty_pin
+from .native import run_command
 from .operations import Step, require
 
 _INPUTS = ("antfly", "archive", "archive_keyring", "successor_keyring")
@@ -63,52 +62,27 @@ _AES = {"cipher": "aes256-gcm", "envelope_cipher": "aes256-gcm"}
 
 
 def _native(ctx, command, scratch, *, lock=None):
-    """Cap report size before JSON parsing, with no plaintext report file."""
-    limit = min(1 << 20, ctx.memory_bytes // 32)
-    output = bytearray()
+    """The writer retains only its destination lock, even after parent exit."""
     ctx.check()
     env = scratch_environment(scratch)
     # A mount probe may have consumed the remaining dispatch budget.
     ctx.check()
-    with (
-        selectors.DefaultSelector() as reader,
-        subprocess.Popen(
-            command,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            # If the controller exits before its writer, the child still
-            # excludes a second transform until the native process exits.
-            pass_fds=() if lock is None else (lock,),
-        ) as worker,
-    ):
-        try:
-            reader.register(worker.stdout, selectors.EVENT_READ)
-            while True:
-                if not reader.select(remaining_seconds(ctx.deadline)):
-                    raise TimeoutError("archive command expired")
-                chunk = os.read(
-                    worker.stdout.fileno(), min(65536, limit + 1 - len(output))
-                )
-                if not chunk:
-                    break
-                output.extend(chunk)
-                require(len(output) <= limit, "archive report exceeds memory budget")
-            require(
-                worker.wait(timeout=remaining_seconds(ctx.deadline)) == 0,
-                "archive command rejected",
-            )
-        except subprocess.TimeoutExpired:
-            worker.kill()
-            raise TimeoutError("archive command expired") from None
-        except BaseException:
-            if worker.poll() is None:
-                worker.kill()
-            raise
+    result = run_command(
+        command,
+        deadline=ctx.deadline,
+        memory_bytes=ctx.memory_bytes,
+        report_limit=1 << 20,
+        read_check=ctx.check if lock is None else None,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        pass_fds=() if lock is None else (lock,),
+    )
+    require(result.returncode == 0, "archive command rejected")
     ctx.check()
     if lock is None:
-        return json.loads(output, object_pairs_hook=unique_fields)
+        return json.loads(result.stdout, object_pairs_hook=unique_fields)
 
 
 def _file(path, *, private=False, links=1):

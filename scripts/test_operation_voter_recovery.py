@@ -39,7 +39,9 @@ case = shared.case
 def budgeted_verifier(case, monkeypatch):
     # The detached voter fixture models verification with subprocess.run
     # and reserves Popen for its separate, leased audit process.
-    def bounded(command, *, memory_bytes, **options):
+    def bounded(command, *, memory_bytes, read_check=None, **options):
+        if read_check is not None:
+            read_check()
         assert memory_bytes == case.plan["limits"]["memory_bytes"]
         return subprocess.run(command, **options)
 
