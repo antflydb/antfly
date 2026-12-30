@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const run_reads = @import("run_reads.zig");
 const byte_copy = @import("../../common/byte_copy.zig");
 const platform_sync = @import("antfly_platform").sync;
@@ -6010,7 +6011,7 @@ fn getFromDirectoryPointCandidatesPlanned(
     }
     if (count == 0) return error.NotFound;
     const handles = if (count <= inline_handles.len) inline_handles[0..count] else overflow.items;
-    std.mem.sort(Directory.Handle, handles, {}, Directory.readLess);
+    stable_sort.sort(Directory.Handle, handles, {}, Directory.readLess);
     var inline_runs: [16]Run = undefined;
     var inline_indices: [16]usize = undefined;
     const runs = if (count <= inline_runs.len) inline_runs[0..count] else try scratch.alloc(Run, count);
@@ -6261,7 +6262,7 @@ fn readManySortedDirectoryCandidates(
         while (cursor.next(&budget)) |handle| try selected.append(scratch, handle);
     }
     const handles = selected.items;
-    std.mem.sort(Directory.Handle, handles, {}, Directory.readLess);
+    stable_sort.sort(Directory.Handle, handles, {}, Directory.readLess);
     const runs = try scratch.alloc(Run, handles.len);
     defer scratch.free(runs);
     for (runs, handles) |*run, handle| {
@@ -6430,7 +6431,7 @@ fn buildRunGroups(allocator: Allocator, runs: []const Run) ![]RunGroup {
             .largest_key = run.largest_key,
         };
     }
-    std.mem.sort(IndexedRun, indexed, {}, struct {
+    stable_sort.sort(IndexedRun, indexed, {}, struct {
         fn lessThan(_: void, lhs: IndexedRun, rhs: IndexedRun) bool {
             return compareRunBound(lhs.smallest_namespace_name, lhs.smallest_key, rhs.smallest_namespace_name, rhs.smallest_key) == .lt;
         }
@@ -6462,7 +6463,7 @@ fn buildRunGroups(allocator: Allocator, runs: []const Run) ![]RunGroup {
             group_largest_namespace_name,
             group_largest_key,
         )) {
-            std.mem.sort(usize, current.items, {}, std.sort.asc(usize));
+            stable_sort.sort(usize, current.items, {}, std.sort.asc(usize));
             try groups.ensureUnusedCapacity(allocator, 1);
             groups.appendAssumeCapacity(.{
                 .smallest_namespace_name = group_smallest_namespace_name,
@@ -6489,7 +6490,7 @@ fn buildRunGroups(allocator: Allocator, runs: []const Run) ![]RunGroup {
         try current.append(allocator, run.run_index);
     }
 
-    std.mem.sort(usize, current.items, {}, std.sort.asc(usize));
+    stable_sort.sort(usize, current.items, {}, std.sort.asc(usize));
     try groups.ensureUnusedCapacity(allocator, 1);
     groups.appendAssumeCapacity(.{
         .smallest_namespace_name = group_smallest_namespace_name,

@@ -16,6 +16,7 @@
 //! Authenticated HA-created owners which do not belong to public Raft placement.
 //! Immutable per-owner records survive replay restart and offline reseeding.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const native = @import("antfly_local_sources").storage_db_restore_staging_contract;
 const backup = @import("antfly_local_sources").storage_db_native_backup;
 const fs = @import("antfly_runtime_fs").fs_paths;
@@ -173,7 +174,7 @@ pub fn loadWithTerminalSnapshot(alloc: std.mem.Allocator, io: std.Io, metadata_r
         try fs.syncDirPortable(io, path);
         reclaimed = false;
     }
-    std.mem.sort(Owner, owners.items, {}, struct {
+    stable_sort.sort(Owner, owners.items, {}, struct {
         fn less(_: void, left: Owner, right: Owner) bool {
             return left.scope.target_namespace.shard_id < right.scope.target_namespace.shard_id;
         }

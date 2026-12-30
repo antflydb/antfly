@@ -17,6 +17,8 @@
 //! one parent/table edge; its lanes distinguish their independent lifetimes.
 //! A populated directory is not proof of complete catalog coverage.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 pub const max_parents = 512;
 // The directory is keyed by physical storage identities. Qualified restore
@@ -64,7 +66,7 @@ fn fromSchemas(a: A, active: []const u8, retained: []const u8) ![]Reference {
     defer parents.deinit(a);
     inline for (.{ active, retained }, .{ Lanes.active, Lanes.retained }) |schema, lane| {
         if (schema.len != 0) {
-            const value = std.json.parseFromSliceLeaky(struct {
+            const value = record_reader.parseFromSliceLeaky(struct {
                 foreign_keys: ?[]const struct { parent_table: []const u8 } = null,
             }, a, schema, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) err else invalid;
             const foreign_keys = value.foreign_keys orelse &.{};
@@ -79,7 +81,7 @@ fn fromSchemas(a: A, active: []const u8, retained: []const u8) ![]Reference {
     if (parents.count() > max_parents) return invalid;
     const result = try a.alloc(Reference, parents.count());
     for (result, parents.keys(), parents.values()) |*item, parent, lanes| item.* = .{ .parent = parent, .lanes = lanes };
-    std.mem.sort(Reference, result, {}, less);
+    stable_sort.sort(Reference, result, {}, less);
     return result;
 }
 pub fn tableKey(buffer: []u8, group: u64, table: u64) ![]const u8 {
@@ -359,7 +361,7 @@ pub fn captureSelectedWithContext(a: A, txn: anytype, group: u64, parent: []cons
         try tables.append(a, table);
     }
     if (count != (if (lanes == .active) captured.active_count else captured.count)) return invalid;
-    std.mem.sort(u64, tables.items, {}, std.sort.asc(u64));
+    stable_sort.sort(u64, tables.items, {}, std.sort.asc(u64));
     return .{ .tables = try tables.toOwnedSlice(a), .stamp = captured, .matching = matching };
 }
 

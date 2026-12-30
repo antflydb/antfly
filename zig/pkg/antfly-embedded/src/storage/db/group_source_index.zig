@@ -19,6 +19,7 @@
 //! out-of-order replicated copies of source text. Reverse/outbox records are
 //! document-owned so range transfer can reconstruct their forward companions.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const groups = @import("group_sources.zig");
 const A = std.mem.Allocator;
 const V = std.json.Value;
@@ -151,7 +152,7 @@ fn recordPayload(key: []const u8, raw: []const u8) ![]const u8 {
     return raw[4 .. raw.len - 32];
 }
 fn decode(comptime T: type, a: A, key: []const u8, raw: []const u8) !T {
-    return std.json.parseFromSliceLeaky(T, a, try recordPayload(key, raw), .{ .allocate = .alloc_always }) catch |err| if (err == error.OutOfMemory) err else error.GroupedSourceCorrupt;
+    return record_reader.parseFromSliceLeaky(T, a, try recordPayload(key, raw), .{ .allocate = .alloc_always }) catch |err| if (err == error.OutOfMemory) err else error.GroupedSourceCorrupt;
 }
 /// The covering row accelerates text reads; only the document-owned reverse
 /// afterimage authorizes membership. Extra local hints cannot revive old text.

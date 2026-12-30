@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const vectorindex = @import("antfly_vectorindex");
 
@@ -102,7 +103,7 @@ pub const CandidateDifference = struct {
     ) !CandidateDifference {
         const candidate_storage = try alloc.dupe(u64, include_ids);
         errdefer alloc.free(candidate_storage);
-        std.mem.sort(u64, candidate_storage, {}, std.sort.asc(u64));
+        stable_sort.sort(u64, candidate_storage, {}, std.sort.asc(u64));
         const sorted_unique_candidates = candidate_storage[0..uniqueSortedU64(candidate_storage)];
 
         var owned_exclude_storage: ?[]u64 = null;
@@ -112,7 +113,7 @@ pub const CandidateDifference = struct {
         else blk: {
             const storage = try alloc.dupe(u64, exclude_ids);
             owned_exclude_storage = storage;
-            std.mem.sort(u64, storage, {}, std.sort.asc(u64));
+            stable_sort.sort(u64, storage, {}, std.sort.asc(u64));
             break :blk storage[0..uniqueSortedU64(storage)];
         };
 

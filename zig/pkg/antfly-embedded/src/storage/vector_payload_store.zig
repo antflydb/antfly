@@ -17,6 +17,8 @@
 //! Immutable identities include the complete logical artifact key and envelope.
 //! Primary commit, not preparation in this store, selects visible artifacts.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const payload = @import("artifact_payload.zig");
 const native = @import("vector_block_store.zig");
 const source_control = @import("source_vector_control.zig");
@@ -574,7 +576,7 @@ pub const Store = struct {
                     if (record.kind == .upsert) try self.addWal(alloc, record.key, record.dims, record.batch_id);
                 }
                 try self.addTree(alloc, next.wal_tree);
-                if (self.delta) std.mem.sort(WalEvent, self.wal_events.items, {}, WalEvent.less);
+                if (self.delta) stable_sort.sort(WalEvent, self.wal_events.items, {}, WalEvent.less);
             }
             self.segments.deinit(alloc);
             self.segments = next_segments;
@@ -722,7 +724,7 @@ pub const Store = struct {
                 return std.mem.order(u8, a, b) == .lt;
             }
         };
-        std.mem.sort([]u8, names, {}, Order.less);
+        stable_sort.sort([]u8, names, {}, Order.less);
         for (names) |name| {
             if (!std.mem.eql(u8, name, "CURRENT") and !std.mem.endsWith(u8, name, ".afvw")) continue;
             const path = try std.fs.path.join(self.alloc, &.{ root, name });
@@ -758,7 +760,7 @@ pub const Store = struct {
         var checksum: payload.Digest = undefined;
         std.crypto.hash.sha2.Sha256.hash(bytes[40..], &checksum, .{});
         if (!std.mem.eql(u8, &checksum, bytes[8..40])) return false;
-        const parsed = std.json.parseFromSlice(CheckpointReceipt, self.alloc, bytes[40..], .{}) catch return false;
+        const parsed = record_reader.parseFromSlice(CheckpointReceipt, self.alloc, bytes[40..], .{}) catch return false;
         defer parsed.deinit();
         const receipt = parsed.value;
         if (!std.mem.eql(u8, &receipt.source, &try self.sourceAuthorityDigest())) return false;
@@ -1285,7 +1287,7 @@ pub const Store = struct {
                 collection.items[pos] = .{ .digest = item.key_ptr.*, .dims = item.value_ptr.*, .hash = hash, .shard = @intCast(hash & (collection.shards - 1)) };
             }
             std.debug.assert(pos == collection.items.len);
-            std.mem.sort(CollectionItem, collection.items, {}, CollectionItem.less);
+            stable_sort.sort(CollectionItem, collection.items, {}, CollectionItem.less);
             const elapsed = time.monotonicNs() -| start;
             self.lock();
             collection.plan_ready = true;
@@ -3492,7 +3494,7 @@ pub const Store = struct {
             // an already useful dense collection. Empty segments do not count
             // as reclaimable work and must not suppress sparse progress.
             if (self.sparse_gc_copy_bytes != 0 and !selected_reclaimable) {
-                std.mem.sort(SparseSegment, sparse.items, {}, SparseSegment.less);
+                stable_sort.sort(SparseSegment, sparse.items, {}, SparseSegment.less);
                 for (sparse.items) |candidate| {
                     // Always admit the best nonempty candidate to make progress
                     // even when one segment exceeds the target. Copying still
@@ -3557,7 +3559,7 @@ pub const Store = struct {
                 const hash = vector_block.keyHash(&item.key_ptr.*);
                 items[pos] = .{ .digest = item.key_ptr.*, .dims = item.value_ptr.*, .hash = hash, .shard = @intCast(hash & (shards - 1)) };
             }
-            std.mem.sort(CollectionItem, items, {}, CollectionItem.less);
+            stable_sort.sort(CollectionItem, items, {}, CollectionItem.less);
         }
         const generation = try std.math.add(u64, manifest.latest_generation, 1);
         const selected_owned = if (partial) try selected.toOwnedSlice(self.alloc) else null;

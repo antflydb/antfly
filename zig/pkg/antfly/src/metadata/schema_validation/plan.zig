@@ -18,6 +18,7 @@
 //! The accepting metadata writer must independently compare the exact catalog,
 //! complete live owner cover, physical preparation and decoder/reader barriers.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const contract = local.storage_db_relational_schema_owner_contract;
 const records = local.common_topology_records;
@@ -612,14 +613,14 @@ pub const Prepared = struct {
         if (plan.type_change) |change| {
             const bytes = try std.json.Stringify.valueAlloc(alloc, change.request, .{});
             defer alloc.free(bytes);
-            type_request = try std.json.parseFromSlice(@import("../../system_catalog/named_types.zig").Mutation, alloc, bytes, .{ .allocate = .alloc_always });
+            type_request = try record_reader.parseFromSlice(@import("../../system_catalog/named_types.zig").Mutation, alloc, bytes, .{ .allocate = .alloc_always });
         }
         var sequence_request: ?std.json.Parsed(@import("../../system_catalog/sequence_catalog.zig").Mutation) = null;
         errdefer if (sequence_request) |*value| value.deinit();
         if (plan.sequence_change) |change| {
             const bytes = try std.json.Stringify.valueAlloc(alloc, change.request, .{});
             defer alloc.free(bytes);
-            sequence_request = try std.json.parseFromSlice(@import("../../system_catalog/sequence_catalog.zig").Mutation, alloc, bytes, .{ .allocate = .alloc_always });
+            sequence_request = try record_reader.parseFromSlice(@import("../../system_catalog/sequence_catalog.zig").Mutation, alloc, bytes, .{ .allocate = .alloc_always });
         }
         return .{ .alloc = alloc, .encoded = encoded, .head = head, .owners = owners, .sequence_request = sequence_request, .participants = if (plan.cohort()) try plan.participantDirectory() else null, .type_request = type_request, .type_after = if (plan.type_change) |change| .{ .id = change.after.identity.id, .generation = change.after.identity.generation } else null };
     }
@@ -635,7 +636,7 @@ pub const Prepared = struct {
 
 pub fn parse(alloc: A, encoded: []const u8) !std.json.Parsed(Plan) {
     if (encoded.len == 0 or encoded.len > max_bytes) return error.InvalidGenerationPublication;
-    var parsed = try std.json.parseFromSlice(Plan, alloc, encoded, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice(Plan, alloc, encoded, .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
     _ = try parsed.value.validate(alloc);
     const canonical = try parsed.value.encodeAlloc(alloc);

@@ -15,6 +15,7 @@
 
 //! Notifications are owned SQL intents, never a request-side delivery effect.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const execution = @import("../execution/execution.zig");
 const producer = @import("../session/command_producer.zig");
@@ -76,7 +77,7 @@ fn bindIdentityMode(root: *execution.Adapter, a: std.mem.Allocator, comptime wir
     const wire: WireBinding = .{ .frame = frame, .registration = bound.registration, .port = port };
     const bytes = try port.call(port.ptr, a, .{ .sql_lock_read = .{ .incarnation = frame.fence.backend.incarnation, .standalone = frame.fence.standalone, .actor = frame.actor, .database = frame.fence.database, .backend = frame.fence.backend } });
     defer a.free(bytes);
-    var cut = try std.json.parseFromSlice(authority.Snapshot, a, bytes, .{});
+    var cut = try record_reader.parseFromSlice(authority.Snapshot, a, bytes, .{});
     defer cut.deinit();
     if (!cut.value.notification_capable) return null;
     if (cut.value.group != frame.fence.group or !std.mem.eql(u8, &cut.value.incarnation, &frame.fence.backend.incarnation) or cut.value.standalone != frame.fence.standalone) return error.CatalogGenerationChanged;

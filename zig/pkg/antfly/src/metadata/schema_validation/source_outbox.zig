@@ -18,6 +18,7 @@
 //! close, and MUST close the file guard before any RPC. Missing metadata
 //! receipts never authorize replay, replacement, or image retirement.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const checkpoints = local.storage_db_root_audit_checkpoint_io;
 const signing = local.storage_db_root_signing_identity;
@@ -379,7 +380,7 @@ pub const Store = struct {
             break :blk try self.crypt(payload[0..16].*, payload[16..], false);
         } else null;
         defer if (clear) |*value| value.deinit(self.guard.alloc);
-        var parsed = std.json.parseFromSlice(Record, self.guard.alloc, if (clear) |value| value.bytes else payload, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .max_value_len = max_payload_bytes }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidGenerationPublication;
+        var parsed = record_reader.parseFromSlice(Record, self.guard.alloc, if (clear) |value| value.bytes else payload, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .max_value_len = max_payload_bytes }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidGenerationPublication;
         errdefer parsed.deinit();
         if (grant != parsed.value.intent.isManagedGrant() or
             (parsed.value.intent.image.managed != null) != (grant or std.mem.eql(u8, bytes[0..8], managed_magic)) or
@@ -532,7 +533,7 @@ pub const Store = struct {
         const current = self.record() orelse return error.SchemaValidationJobRequired;
         if (current.intent.image.managed != null) return error.UnsupportedSnapshotFormat;
         if (retained.application_manifest.len > 64 * 1024) return error.InvalidSnapshot;
-        var parsed = try std.json.parseFromSlice(wire.MaterializationWitness, self.guard.alloc, retained.application_manifest, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .max_value_len = 64 * 1024 });
+        var parsed = try record_reader.parseFromSlice(wire.MaterializationWitness, self.guard.alloc, retained.application_manifest, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .max_value_len = 64 * 1024 });
         defer parsed.deinit();
         return self.captureWitness(retained, parsed.value, null);
     }
@@ -954,7 +955,7 @@ pub fn advanceParentAdmission(location: Location, client: anytype, base_uri: []c
             return err;
         };
         defer client.alloc.free(response);
-        break :blk try std.json.parseFromSlice(receipts.Observation, location.alloc, response, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        break :blk try record_reader.parseFromSlice(receipts.Observation, location.alloc, response, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
     } else try client.readSchemaValidationReceipt(base_uri, expected, try location.timeout(maximum_ms), cancellation);
     defer observed.deinit();
     var store = try location.finishStore();

@@ -16,6 +16,7 @@
 //! Private metadata-owned native resolver authority contract. Ingress supplies
 //! fenced component edits; public SQL and table/index bodies never decode it.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 pub const records = local.storage_db_resolver_authority;
 const c = @import("antfly_resolver").curation;
@@ -124,11 +125,7 @@ pub fn schemaFingerprint(a: A, table: metadata.TableRecord) ![32]u8 {
     inline for (.{ marker, owners_key, "_resolver_namespaces", "_curation_proposals" }) |key| _ = root.object.swapRemove(key);
     local.privacy_catalog.removeProgress(&root);
     const keys = try a.dupe([]const u8, root.object.keys());
-    std.mem.sort([]const u8, keys, {}, struct {
-        fn less(_: void, l: []const u8, r: []const u8) bool {
-            return std.mem.lessThan(u8, l, r);
-        }
-    }.less);
+    @import("sort_strings.zig").sort(keys);
     var sorted: std.json.ObjectMap = .empty;
     for (keys) |key| try sorted.put(a, key, root.object.get(key).?);
     copy.indexes_json = try std.json.Stringify.valueAlloc(a, std.json.Value{ .object = sorted }, .{});
@@ -146,11 +143,7 @@ pub fn sourceDefinitionFingerprint(a: A, indexes: []const u8) ![32]u8 {
     inline for (.{ marker, owners_key, "_resolver_namespaces", "_curation_proposals", "_resolver_curation" }) |key| _ = root.object.swapRemove(key);
     local.privacy_catalog.removeProgress(&root);
     const keys = try a.dupe([]const u8, root.object.keys());
-    std.mem.sort([]const u8, keys, {}, struct {
-        fn less(_: void, x: []const u8, y: []const u8) bool {
-            return std.mem.lessThan(u8, x, y);
-        }
-    }.less);
+    @import("sort_strings.zig").sort(keys);
     var sorted: std.json.ObjectMap = .empty;
     for (keys) |key| try sorted.put(a, key, root.object.get(key).?);
     var buffer: [1024]u8 = undefined;
@@ -187,7 +180,7 @@ fn observeMutation(svc: anytype, a: A, write: Write, receipt: anytype, rejected:
     defer a.free(receipt_id);
     const bytes = try store.resolverCatalogRead(a, svc.metadata_group_id, .{ .table_name = "native", .table_id = write.table_id, .mode = .authority, .authority = .{ .mode = .receipt, .id = receipt_id } });
     errdefer a.free(bytes);
-    const result = try std.json.parseFromSlice(View, a, bytes, .{});
+    const result = try record_reader.parseFromSlice(View, a, bytes, .{});
     defer result.deinit();
     if (!result.value.receipt) {
         // The edit and its content-bound receipt share one transaction.

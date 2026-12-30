@@ -18,6 +18,7 @@
 //! decided commit and aborts an interrupted preparation without replaying SQL.
 const h = @import("handles.zig");
 const std = h.std;
+const record_reader = @import("antfly-json").records;
 const dependencies = h.antfly.capi_dependencies;
 const contract = dependencies.api_distributed_txn_contract;
 const catalog = dependencies.sql_catalog;
@@ -34,7 +35,7 @@ pub fn hasAdmission(handle: *h.Handle, id: h.db_mod.types.TxnId) !bool {
         error.NotFound => return false,
         else => return err,
     };
-    const record = try std.json.parseFromSlice(Record, handle.alloc, bytes, .{});
+    const record = try record_reader.parseFromSlice(Record, handle.alloc, bytes, .{});
     defer record.deinit();
     return std.mem.eql(u8, &record.value.id, &id);
 }
@@ -128,7 +129,7 @@ fn recoverLocked(handle: *h.Handle) !void {
         },
         else => return err,
     };
-    const parsed = try std.json.parseFromSlice(Record, handle.alloc, bytes, .{});
+    const parsed = try record_reader.parseFromSlice(Record, handle.alloc, bytes, .{});
     defer parsed.deinit();
     if (!h.liteOpenModeCanWrite(handle.open_mode)) return error.SqlStatementReadUnavailable;
     const record = parsed.value;
@@ -352,7 +353,7 @@ fn testPreparedCoordinator(graph: bool) !void {
             var read = try self.root.db.core.store.beginReadTxn();
             defer read.abort();
             const raw = try read.get(key);
-            const record = try std.json.parseFromSlice(Record, std.testing.allocator, raw, .{});
+            const record = try record_reader.parseFromSlice(Record, std.testing.allocator, raw, .{});
             defer record.deinit();
             try std.testing.expectEqual(h.transactions_mod.TxnStatus.pending, try self.root.db.getTransactionStatus(record.value.id));
             var coordinator = try self.root.db.core.initTxnManager();

@@ -20,6 +20,7 @@
 //! capability issuer; the independently compiled dispatcher sees no DB type.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const abi = @import("local_query_abi");
 const error_identity = @import("kernel_error_identity");
 const db_mod = @import("antfly_source_root").antfly_sources.selected_db;
@@ -123,7 +124,7 @@ fn dispatchLocalQuery(
     if (body == .object) if (body.object.get("_native_cut")) |input| {
         const bytes = std.json.Stringify.valueAlloc(alloc, input, .{}) catch |err| return fail(err, .validate_request, out_failure);
         defer alloc.free(bytes);
-        var descriptor = std.json.parseFromSlice(@typeInfo(@FieldType(db_mod.types.SearchRequest, "native_query_cut")).optional.child, alloc, bytes, .{}) catch |err| return fail(err, .validate_request, out_failure);
+        var descriptor = record_reader.parseFromSlice(@typeInfo(@FieldType(db_mod.types.SearchRequest, "native_query_cut")).optional.child, alloc, bytes, .{}) catch |err| return fail(err, .validate_request, out_failure);
         defer descriptor.deinit();
         if (!descriptor.value.create and descriptor.value.cover.len > 1) {
             // The public coordinator sends the original cover to one current

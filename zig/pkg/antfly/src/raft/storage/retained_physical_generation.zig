@@ -16,6 +16,8 @@
 //! Key dependency audit for one stopped physical managed cohort generation.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const snapshot_files = @import("../../storage/snapshot_files.zig");
 const cohort = @import("retained_cohort_evidence.zig");
@@ -487,7 +489,7 @@ const Scan = struct {
         if (self.manifest_ciphers != null) for (self.manifest_owners) |owner| {
             if (!owner.sealed and (!owner.saw_checkpoint or !owner.saw_first_journal)) return error.InvalidManifest;
         };
-        std.mem.sort(Member, self.members.items, {}, struct {
+        stable_sort.sort(Member, self.members.items, {}, struct {
             fn lessThan(_: void, lhs: Member, rhs: Member) bool {
                 return std.mem.lessThan(u8, lhs.path, rhs.path);
             }
@@ -1328,7 +1330,7 @@ pub const qualification = if (@import("builtin").is_test) struct {
         @setEvalBranchQuota(4000);
         const Row = struct { role: []const u8, wrapping_key_id: []const u8, key_dependency: record.KeyDependency.Descriptor };
         const Report = struct { format: []const u8, sha256: []const u8, descriptor: Descriptor, wrappers: []const Row };
-        const parsed = try std.json.parseFromSlice(Report, t.allocator, bytes, .{ .ignore_unknown_fields = true });
+        const parsed = try record_reader.parseFromSlice(Report, t.allocator, bytes, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const report = parsed.value;
         try t.expectEqualStrings("raft_physical_generation", report.format);

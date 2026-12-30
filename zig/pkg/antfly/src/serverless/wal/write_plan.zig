@@ -17,6 +17,7 @@
 //! a hint only. Its exact dependencies and original WAL ETag are checked by
 //! the final native transactional-store commit before any receipt is returned.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const objects = @import("objectstore");
 const tx = objects.transactional_store;
 const A = std.mem.Allocator;
@@ -61,7 +62,7 @@ pub const Plan = struct {
         for (rows, 0..) |optional, i| {
             const bytes = optional orelse continue;
             original[i] = bytes;
-            const value = (try std.json.parseFromSlice(EncodedRecord, m, bytes, .{ .allocate = .alloc_always })).value;
+            const value = (try record_reader.parseFromSlice(EncodedRecord, m, bytes, .{ .allocate = .alloc_always })).value;
             if ((value.body.__antfly_bytes == null) == (value.body.__antfly_utf8 == null)) return error.InvalidNativeWritePlan;
             const body = value.body.__antfly_bytes orelse value.body.__antfly_utf8.?;
             if (body.len > 4096 or value.etag.len == 0 or value.etag.len > 128) return error.InvalidNativeWritePlan;

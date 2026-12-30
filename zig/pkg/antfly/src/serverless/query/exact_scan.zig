@@ -16,6 +16,7 @@
 //! Bounded exact-vector scans. The embedding host authenticates continuation
 //! state before calling this private kernel; every step reopens a pinned version.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const A = std.mem.Allocator;
 const indexed = @import("indexed_reader.zig");
 const runtime = @import("runtime.zig");
@@ -240,7 +241,7 @@ const Refinement = struct {
         defer self.clear();
         // Group residual references so each reserved immutable pack needs at
         // most one load, independently of the bounded reader cache's eviction.
-        std.mem.sort(Item, self.pending.items, {}, struct {
+        stable_sort.sort(Item, self.pending.items, {}, struct {
             fn less(_: void, x: Item, y: Item) bool {
                 const digest = std.mem.order(u8, &x.blob.digest, &y.blob.digest);
                 if (digest != .eq) return digest == .lt;
@@ -530,7 +531,7 @@ pub fn scan(a: A, session: *runtime.QuerySession, query: []const f32, limit: usi
     const visited = try std.fmt.allocPrint(a, "{d}", .{scanned});
     errdefer a.free(visited);
     const top = try selection.rows.toOwnedSlice(a);
-    std.mem.sort(indexed.ScoredDoc, top, {}, indexed.lessScoredDoc);
+    stable_sort.sort(indexed.ScoredDoc, top, {}, indexed.lessScoredDoc);
     return .{ .state = .{ .format = 2, .pending = deferred, .refined_records = refined_text, .pruned_records = pruned_text, .generation = gen, .cutoff = cutoff, .query = binding, .after = position, .scanned = visited, .top = top }, .complete = scanned == total, .step_records = count, .page_reads = meter.reads, .read_bytes = 4 * 1024 * 1024 - remaining, .refined_records = refinement.refined, .pruned_records = refinement.pruned, .residual_fetches = source_blocks.fetches, .body_refinements = refinement.body_refinements };
 }
 
@@ -586,7 +587,7 @@ fn oracleTop(a: A, entries: []const @import("../vector_segment/mod.zig").Entry, 
             try all.append(a, .{ .doc_id = id, .score = indexed.scoreFromSimilarity(similarity), .distance = distance });
         }
     }
-    std.mem.sort(indexed.ScoredDoc, all.items, {}, indexed.lessScoredDoc);
+    stable_sort.sort(indexed.ScoredDoc, all.items, {}, indexed.lessScoredDoc);
     const n = @min(limit, all.items.len);
     for (all.items[n..]) |row| a.free(row.doc_id);
     all.shrinkRetainingCapacity(n);
@@ -695,7 +696,7 @@ fn selectionFailure(a: A) !void {
     try selection.add(a, .{ .doc_id = "c", .score = 3, .distance = 0.7 });
     try selection.add(a, .{ .doc_id = "a", .score = 5, .distance = 0.5 });
     try selection.add(a, .{ .doc_id = "d", .score = 4, .distance = 0.6 });
-    std.mem.sort(indexed.ScoredDoc, selection.rows.items, {}, indexed.lessScoredDoc);
+    stable_sort.sort(indexed.ScoredDoc, selection.rows.items, {}, indexed.lessScoredDoc);
     try std.testing.expectEqualStrings("a", selection.rows.items[0].doc_id);
     try std.testing.expectEqualStrings("d", selection.rows.items[1].doc_id);
     try std.testing.expectEqualStrings("c", selection.rows.items[2].doc_id);

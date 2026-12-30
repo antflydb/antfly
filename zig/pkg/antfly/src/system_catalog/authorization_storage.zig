@@ -16,6 +16,7 @@
 //! Catalog-transaction SQL principals and ACL records. Authoritative rows and
 //! derived membership/dependency directories share the caller's transaction.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const records = local.system_catalog_privileges;
 const storage = @import("storage.zig");
@@ -90,7 +91,7 @@ fn referenceKey(a: A, group: u64, principal: Principal, scope: Scope) ![]u8 {
 pub fn roleForName(a: A, txn: anytype, group: u64, name: []const u8) !?records.Role {
     const resource = (try storage.find(a, txn, group, .role, 0, name)) orelse return null;
     defer resource.deinit();
-    const role = try std.json.parseFromSliceLeaky(records.Role, a, resource.value.source_json, .{ .allocate = .alloc_always });
+    const role = try record_reader.parseFromSliceLeaky(records.Role, a, resource.value.source_json, .{ .allocate = .alloc_always });
     try role.validate();
     if (role.id != resource.value.id or !std.mem.eql(u8, role.name, resource.value.name) or resource.value.parent_id != 0) return error.InvalidCatalogRecord;
     return role;
@@ -98,7 +99,7 @@ pub fn roleForName(a: A, txn: anytype, group: u64, name: []const u8) !?records.R
 pub fn roleById(a: A, txn: anytype, group: u64, id: u64) !?records.Role {
     const resource = (try storage.getById(a, txn, group, .role, id)) orelse return null;
     defer resource.deinit();
-    const role = try std.json.parseFromSliceLeaky(records.Role, a, resource.value.source_json, .{ .allocate = .alloc_always });
+    const role = try record_reader.parseFromSliceLeaky(records.Role, a, resource.value.source_json, .{ .allocate = .alloc_always });
     try role.validate();
     if (role.id != id or !std.mem.eql(u8, role.name, resource.value.name) or resource.value.parent_id != 0) return error.InvalidCatalogRecord;
     return role;
@@ -124,7 +125,7 @@ pub fn read(a: A, txn: anytype, group: u64, scope: Scope) !?Record {
         error.NotFound => return null,
         else => return err,
     };
-    const record = try std.json.parseFromSliceLeaky(Record, a, raw, .{ .allocate = .alloc_always });
+    const record = try record_reader.parseFromSliceLeaky(Record, a, raw, .{ .allocate = .alloc_always });
     record.validate(a) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCatalogRecord;
     if (!record.scope.eql(scope)) return error.InvalidCatalogRecord;
     return record;
@@ -272,7 +273,7 @@ pub fn eraseNamespace(backing: A, txn: anytype, group: u64, namespace: u64) !voi
         var arena = std.heap.ArenaAllocator.init(backing);
         defer arena.deinit();
         const a = arena.allocator();
-        const record = try std.json.parseFromSliceLeaky(Record, a, entry.value, .{ .allocate = .alloc_always });
+        const record = try record_reader.parseFromSliceLeaky(Record, a, entry.value, .{ .allocate = .alloc_always });
         try record.validate(a);
         const canonical = try objectKey(a, group, record.scope);
         if (!std.mem.eql(u8, canonical, entry.key)) return error.InvalidCatalogRecord;
@@ -290,7 +291,7 @@ pub fn loadAll(a: A, txn: anytype, group: u64) ![]Record {
     var entry = try cursor.seekAtOrAfter(prefix);
     while (entry) |row| : (entry = try cursor.next()) {
         if (!std.mem.startsWith(u8, row.key, prefix)) break;
-        const record = try std.json.parseFromSliceLeaky(Record, a, row.value, .{ .allocate = .alloc_always });
+        const record = try record_reader.parseFromSliceLeaky(Record, a, row.value, .{ .allocate = .alloc_always });
         try record.validate(a);
         const canonical = try objectKey(a, group, record.scope);
         defer a.free(canonical);
@@ -319,7 +320,7 @@ pub fn closure(a: A, txn: anytype, group: u64, principal: Principal, mode: recor
         var entry = try cursor.seekAtOrAfter(prefix);
         while (entry) |row| : (entry = try cursor.next()) {
             if (!std.mem.startsWith(u8, row.key, prefix)) break;
-            const member = try std.json.parseFromSliceLeaky(Member, a, row.value, .{});
+            const member = try record_reader.parseFromSliceLeaky(Member, a, row.value, .{});
             if (mode == .inherit and !member.inherit or mode == .set and !member.set) continue;
             const current = (try roleById(a, txn, group, member.role_id)) orelse return error.InvalidCatalogRecord;
             if (!std.mem.eql(u8, &current.instance, &member.instance)) return error.InvalidCatalogRecord;
@@ -342,7 +343,7 @@ pub fn references(a: A, txn: anytype, group: u64, principal: Principal) ![]Scope
     while (entry) |row| : (entry = try cursor.next()) {
         if (!std.mem.startsWith(u8, row.key, prefix)) break;
         if (result.items.len == 4096) return error.SqlProgramLimitExceeded;
-        const scope = try std.json.parseFromSliceLeaky(Scope, a, row.value, .{});
+        const scope = try record_reader.parseFromSliceLeaky(Scope, a, row.value, .{});
         try scope.validate();
         try result.append(a, scope);
     }

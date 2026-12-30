@@ -16,6 +16,7 @@
 //! Client for the HA HTTP admin adapter.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const admin_api = @import("../../admin/mod.zig");
 const http_common = @import("antfly_local_sources").common_http_http_common;
@@ -567,7 +568,7 @@ pub const Client = struct {
         const body = resp.body;
         resp.body = &.{};
         errdefer self.alloc.free(body);
-        const parsed = try std.json.parseFromSlice(
+        const parsed = try record_reader.parseFromSlice(
             T,
             self.alloc,
             body,

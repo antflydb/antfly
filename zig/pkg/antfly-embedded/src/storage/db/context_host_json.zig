@@ -25,6 +25,7 @@
 //! adapter.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const context_dependency_db = @import("context_dependency_db.zig");
 const reader_mod = @import("context_source_db_reader.zig");
@@ -145,7 +146,7 @@ pub const Host = struct {
         defer alloc.free(encoded);
         const out = try self.call.call(alloc, .lookup, encoded);
         defer alloc.free(out);
-        const parsed = try std.json.parseFromSlice(struct { value: ?[]const u8 = null }, alloc, out, .{ .ignore_unknown_fields = true });
+        const parsed = try record_reader.parseFromSlice(struct { value: ?[]const u8 = null }, alloc, out, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         return if (parsed.value.value) |v| try alloc.dupe(u8, v) else null;
     }
@@ -181,7 +182,7 @@ pub const Host = struct {
         defer alloc.free(encoded);
         const out = try self.call.call(alloc, .edges, encoded);
         defer alloc.free(out);
-        const parsed = try std.json.parseFromSlice([]const struct { edge_type: []const u8, neighbor: []const u8, outgoing: bool }, alloc, out, .{ .ignore_unknown_fields = true });
+        const parsed = try record_reader.parseFromSlice([]const struct { edge_type: []const u8, neighbor: []const u8, outgoing: bool }, alloc, out, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const list = try alloc.alloc(resolution.Edge, parsed.value.len);
         var filled: usize = 0;
@@ -244,7 +245,7 @@ const PageRequest = struct { table_id: []const u8, request_json: []const u8, k: 
 
 fn pageFrom(alloc: Allocator, owned: []u8, expected: ?PageRequest) !resolution.Page {
     defer alloc.free(owned);
-    const parsed = try std.json.parseFromSlice(WirePage, alloc, owned, .{ .ignore_unknown_fields = true });
+    const parsed = try record_reader.parseFromSlice(WirePage, alloc, owned, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     const statement_evidence = if (expected) |spec| blk: {
         const statement = try wire.checkStatementPage(alloc, spec.table_id, spec.request_json, spec.k, parsed.value);

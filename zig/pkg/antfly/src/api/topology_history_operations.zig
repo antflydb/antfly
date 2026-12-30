@@ -15,6 +15,7 @@
 
 //! Fenced split predecessor and merge donor history reads.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const metadata = @import("../metadata/api.zig");
 pub const Split = Contract(local.storage_committed_history.SplitCut);
@@ -45,12 +46,12 @@ fn Contract(comptime Cut: type) type {
             try context.ensureActive();
             if (group == 0 or body.len > max_bytes or context.catalog_route_fence_json.len == 0 or context.catalog_route_fence_json.len > 16384)
                 return error.InvalidCatalogRouteFence;
-            var decoded_fence = std.json.parseFromSlice(metadata.CatalogRouteFence, a, context.catalog_route_fence_json, .{}) catch |err|
+            var decoded_fence = record_reader.parseFromSlice(metadata.CatalogRouteFence, a, context.catalog_route_fence_json, .{}) catch |err|
                 return if (err == error.OutOfMemory) err else error.InvalidCatalogRouteFence;
             defer decoded_fence.deinit();
             const fence = decoded_fence.value;
             if (group != fence.route.group_id) return error.InvalidCatalogRouteFence;
-            var parsed = std.json.parseFromSlice(wire.Request, a, body, .{}) catch |err|
+            var parsed = record_reader.parseFromSlice(wire.Request, a, body, .{}) catch |err|
                 return if (err == error.OutOfMemory) err else error.InvalidHistoryAdmission;
             defer parsed.deinit();
             try validate(parsed.value, fence, table);

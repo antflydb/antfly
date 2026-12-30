@@ -16,6 +16,7 @@
 //! Public SQL producer for immutable namespace-owned type publication. Native
 //! catalog transactions retain the outcome; ambiguity only permits observation.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const types = @import("../../../system_catalog/named_types.zig");
 const catalog = local.sql_catalog;
@@ -33,7 +34,7 @@ pub fn snapshot(root: *execution.Adapter, a: A, request: types.SnapshotRequest) 
     private.setting_admin = true;
     const bytes = try root.server.source.systemCatalog(a, private, .{ .sql_type_snapshot = request });
     defer a.free(bytes);
-    const cut = try std.json.parseFromSliceLeaky(types.Snapshot, a, bytes, .{ .allocate = .alloc_always });
+    const cut = try record_reader.parseFromSliceLeaky(types.Snapshot, a, bytes, .{ .allocate = .alloc_always });
     try cut.validate(a, request);
     return cut;
 }

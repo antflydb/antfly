@@ -32,6 +32,7 @@
 //! the upserts return.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const platform_sync = @import("antfly_platform").sync;
 const AtomicU64 = @import("antfly_platform").atomic.Value(u64);
 const resolver_lib = @import("antfly_resolver");
@@ -366,7 +367,7 @@ fn processResolutionArtifactWithCatalog(
     if (prior_raw) |state_raw| {
         const value = try std.json.parseFromSliceLeaky(std.json.Value, a, state_raw, .{});
         if (value == .object and value.object.get("pending") != null and value.object.get("pending").? == .object) {
-            const intent = try std.json.parseFromSliceLeaky(PromotionIntent, a, state_raw, .{});
+            const intent = try record_reader.parseFromSliceLeaky(PromotionIntent, a, state_raw, .{});
             if (intent.version == 2) {
                 if (intent.external_principal.len == 0) return error.UnsupportedPromotionIntent;
                 // Reauthorization may replace the key for the same resolver.

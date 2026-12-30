@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const builtin = @import("builtin");
 const chunker_mod = if (builtin.os.tag == .freestanding)
     @import("../storage/db/enrichment/chunker_stub.zig")
@@ -98,7 +99,7 @@ pub fn listFullTextIndexNamesAlloc(
         names.appendAssumeCapacity(try alloc.dupe(u8, entry.key_ptr.*));
     }
 
-    std.mem.sort([]u8, names.items, {}, lessString);
+    stable_sort.sort([]u8, names.items, {}, lessString);
     return try names.toOwnedSlice(alloc);
 }
 
@@ -136,7 +137,7 @@ pub fn listFullTextIndexSpecsAlloc(
         });
     }
 
-    std.mem.sort(FullTextIndexSpec, specs.items, {}, lessSpec);
+    stable_sort.sort(FullTextIndexSpec, specs.items, {}, lessSpec);
     return try specs.toOwnedSlice(alloc);
 }
 
@@ -193,7 +194,7 @@ pub fn listChunkedFullTextSourcesAlloc(
         try sources.append(alloc, try extractChunkedFullTextSourceAlloc(alloc, entry.key_ptr.*, entry.value_ptr.*));
     }
 
-    std.mem.sort(ChunkedFullTextSource, sources.items, {}, lessChunkedSource);
+    stable_sort.sort(ChunkedFullTextSource, sources.items, {}, lessChunkedSource);
     return try sources.toOwnedSlice(alloc);
 }
 

@@ -10,20 +10,21 @@ const antfly_privacy_openapi = @import("antfly_privacy_openapi");
 const antfly_resolvers_openapi = @import("antfly_resolvers_openapi");
 const antfly_schema_openapi = @import("antfly_schema_openapi");
 
+const request_json = @import("antfly-json").openApi;
 /// --- Extractors (framework-agnostic) ---
 /// Parse the JSON request body for queryBuilderAgent.
 pub fn parseQueryBuilderAgentBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.QueryBuilderRequest) {
-    return std.json.parseFromSlice(types.QueryBuilderRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.QueryBuilderRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for researchAgent.
 pub fn parseResearchAgentBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.ResearchAgentRequest) {
-    return std.json.parseFromSlice(types.ResearchAgentRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.ResearchAgentRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for startResearchJob.
 pub fn parseStartResearchJobBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.ResearchJobStartRequest) {
-    return std.json.parseFromSlice(types.ResearchJobStartRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.ResearchJobStartRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Get a durable research job
@@ -40,7 +41,7 @@ pub const AdvanceResearchJobPathParams = struct {
 
 /// Parse the JSON request body for advanceResearchJob.
 pub fn parseAdvanceResearchJobBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.ResearchJobAdvanceRequest) {
-    return std.json.parseFromSlice(types.ResearchJobAdvanceRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.ResearchJobAdvanceRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Cancel a durable research job
@@ -51,12 +52,12 @@ pub const CancelResearchJobPathParams = struct {
 
 /// Parse the JSON request body for retrievalAgent.
 pub fn parseRetrievalAgentBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RetrievalAgentRequest) {
-    return std.json.parseFromSlice(types.RetrievalAgentRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RetrievalAgentRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for backup.
 pub fn parseBackupBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.ClusterBackupRequest) {
-    return std.json.parseFromSlice(types.ClusterBackupRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.ClusterBackupRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 pub const ListBackupsParams = struct {
@@ -72,7 +73,7 @@ pub const ListBackupsParams = struct {
 
 /// Parse the JSON request body for multiBatchWrite.
 pub fn parseMultiBatchWriteBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.MultiBatchRequest) {
-    return std.json.parseFromSlice(types.MultiBatchRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.MultiBatchRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 pub const ListConnectionsParams = struct {
@@ -91,7 +92,7 @@ pub const GetChatGPTAttemptPathParams = struct {
 
 /// Parse the JSON request body for authorizeChatGPT.
 pub fn parseAuthorizeChatGPTBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.ChatGPTAuthorize) {
-    return std.json.parseFromSlice(types.ChatGPTAuthorize, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.ChatGPTAuthorize, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// disconnectChatGPT
@@ -113,7 +114,7 @@ pub const InvokeInferenceConnectionPathParams = struct {
 
 /// Parse the JSON request body for invokeInferenceConnection.
 pub fn parseInvokeInferenceConnectionBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(std.json.ArrayHashMap(std.json.Value)) {
-    return std.json.parseFromSlice(std.json.ArrayHashMap(std.json.Value), allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(std.json.ArrayHashMap(std.json.Value), allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Get database
@@ -164,7 +165,7 @@ pub const RenameNamespacePathParams = struct {
 
 /// Parse the JSON request body for renameNamespace.
 pub fn parseRenameNamespaceBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RenameCatalogResourceRequest) {
-    return std.json.parseFromSlice(types.RenameCatalogResourceRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RenameCatalogResourceRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// List tables in namespace
@@ -206,7 +207,7 @@ pub const CreateNamespaceTablePathParams = struct {
 
 /// Parse the JSON request body for createNamespaceTable.
 pub fn parseCreateNamespaceTableBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.CreateTableRequest) {
-    return std.json.parseFromSlice(types.CreateTableRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.CreateTableRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Drop namespace table
@@ -231,7 +232,7 @@ pub const BackupNamespaceTablePathParams = struct {
 
 /// Parse the JSON request body for backupNamespaceTable.
 pub fn parseBackupNamespaceTableBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.BackupRequest) {
-    return std.json.parseFromSlice(types.BackupRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.BackupRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Perform batch inserts and deletes on an explicit namespace table
@@ -246,7 +247,7 @@ pub const BatchNamespaceTablePathParams = struct {
 
 /// Parse the JSON request body for batchNamespaceTable.
 pub fn parseBatchNamespaceTableBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.BatchRequest) {
-    return std.json.parseFromSlice(types.BatchRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.BatchRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Repair version-conditional rows after failed or diagnosed constraint activation
@@ -258,7 +259,7 @@ pub const RepairNamespaceRelationalConstraintsPathParams = struct {
 
 /// Parse the JSON request body for repairNamespaceRelationalConstraints.
 pub fn parseRepairNamespaceRelationalConstraintsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RelationalRowMutationRequest) {
-    return std.json.parseFromSlice(types.RelationalRowMutationRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RelationalRowMutationRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Retire unique and foreign-key definitions safely
@@ -270,7 +271,7 @@ pub const RetireNamespaceRelationalConstraintsPathParams = struct {
 
 /// Parse the JSON request body for retireNamespaceRelationalConstraints.
 pub fn parseRetireNamespaceRelationalConstraintsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RelationalConstraintRetirementRequest) {
-    return std.json.parseFromSlice(types.RelationalConstraintRetirementRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RelationalConstraintRetirementRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Restart failed UNIQUE/FK/CHECK validation after administrative repair
@@ -282,7 +283,7 @@ pub const RetryNamespaceRelationalConstraintsPathParams = struct {
 
 /// Parse the JSON request body for retryNamespaceRelationalConstraints.
 pub fn parseRetryNamespaceRelationalConstraintsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RelationalConstraintRetryRequest) {
-    return std.json.parseFromSlice(types.RelationalConstraintRetryRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RelationalConstraintRetryRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read distributed UNIQUE, foreign-key, and CHECK validation coverage
@@ -315,7 +316,7 @@ pub const NamespaceProposeCurationPathParams = struct {
 
 /// Parse the JSON request body for namespaceProposeCuration.
 pub fn parseNamespaceProposeCurationBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.CurationProposalRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.CurationProposalRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.CurationProposalRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// getCurationProposal
@@ -336,7 +337,7 @@ pub const NamespaceAcceptCurationProposalPathParams = struct {
 
 /// Parse the JSON request body for namespaceAcceptCurationProposal.
 pub fn parseNamespaceAcceptCurationProposalBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.CurationProposalDecisionRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.CurationProposalDecisionRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.CurationProposalDecisionRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// rejectCurationProposal
@@ -349,7 +350,7 @@ pub const NamespaceRejectCurationProposalPathParams = struct {
 
 /// Parse the JSON request body for namespaceRejectCurationProposal.
 pub fn parseNamespaceRejectCurationProposalBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.CurationProposalDecisionRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.CurationProposalDecisionRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.CurationProposalDecisionRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Retrieve a document by key from an explicit namespace table
@@ -406,7 +407,7 @@ pub const NamespacePinEntitiesDistinctPathParams = struct {
 
 /// Parse the JSON request body for namespacePinEntitiesDistinct.
 pub fn parseNamespacePinEntitiesDistinctBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.EntityDistinctRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.EntityDistinctRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.EntityDistinctRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// merge entity
@@ -419,7 +420,7 @@ pub const NamespaceMergeEntityPathParams = struct {
 
 /// Parse the JSON request body for namespaceMergeEntity.
 pub fn parseNamespaceMergeEntityBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.EntityMergeRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.EntityMergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.EntityMergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// suppress entity
@@ -432,7 +433,7 @@ pub const NamespaceSuppressEntityPathParams = struct {
 
 /// Parse the JSON request body for namespaceSuppressEntity.
 pub fn parseNamespaceSuppressEntityBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.EntitySuppressRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.EntitySuppressRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.EntitySuppressRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// unmerge entity
@@ -445,7 +446,7 @@ pub const NamespaceUnmergeEntityPathParams = struct {
 
 /// Parse the JSON request body for namespaceUnmergeEntity.
 pub fn parseNamespaceUnmergeEntityBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverUnmergeRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// unsuppress entity
@@ -458,7 +459,7 @@ pub const NamespaceUnsuppressEntityPathParams = struct {
 
 /// Parse the JSON request body for namespaceUnsuppressEntity.
 pub fn parseNamespaceUnsuppressEntityBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverUnmergeRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Inspect an index alias
@@ -479,7 +480,7 @@ pub const PutNamespaceTableIndexAliasPathParams = struct {
 
 /// Parse the JSON request body for putNamespaceTableIndexAlias.
 pub fn parsePutNamespaceTableIndexAliasBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_indexes_openapi.IndexAliasRequest) {
-    return std.json.parseFromSlice(antfly_indexes_openapi.IndexAliasRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_indexes_openapi.IndexAliasRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Conditionally delete an index alias
@@ -526,7 +527,7 @@ pub const CreateNamespaceTableIndexPathParams = struct {
 
 /// Parse the JSON request body for createNamespaceTableIndex.
 pub fn parseCreateNamespaceTableIndexBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_indexes_openapi.CreateIndexRequest) {
-    return std.json.parseFromSlice(antfly_indexes_openapi.CreateIndexRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_indexes_openapi.CreateIndexRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Drop an index from an explicit namespace table
@@ -575,7 +576,7 @@ pub const RepairNamespaceIndexPathParams = struct {
 
 /// Parse the JSON request body for repairNamespaceIndex.
 pub fn parseRepairNamespaceIndexBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_indexes_openapi.IndexMaintenanceRequest) {
-    return std.json.parseFromSlice(antfly_indexes_openapi.IndexMaintenanceRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_indexes_openapi.IndexMaintenanceRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Retry a failed index build
@@ -588,7 +589,7 @@ pub const RetryNamespaceIndexPathParams = struct {
 
 /// Parse the JSON request body for retryNamespaceIndex.
 pub fn parseRetryNamespaceIndexBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_indexes_openapi.IndexMaintenanceRequest) {
-    return std.json.parseFromSlice(antfly_indexes_openapi.IndexMaintenanceRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_indexes_openapi.IndexMaintenanceRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read table privacy policy and coverage
@@ -607,7 +608,7 @@ pub const PutNamespaceTablePrivacyPathParams = struct {
 
 /// Parse the JSON request body for putNamespaceTablePrivacy.
 pub fn parsePutNamespaceTablePrivacyBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_privacy_openapi.PrivacyPolicy) {
-    return std.json.parseFromSlice(antfly_privacy_openapi.PrivacyPolicy, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_privacy_openapi.PrivacyPolicy, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// List current privacy findings
@@ -635,7 +636,7 @@ pub const QueryNamespaceTablePrivacyFindingsPathParams = struct {
 
 /// Parse the JSON request body for queryNamespaceTablePrivacyFindings.
 pub fn parseQueryNamespaceTablePrivacyFindingsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_privacy_openapi.PrivacyFindingsRequest) {
-    return std.json.parseFromSlice(antfly_privacy_openapi.PrivacyFindingsRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_privacy_openapi.PrivacyFindingsRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Inspect a bounded sample without saving the policy
@@ -647,7 +648,7 @@ pub const PreviewNamespaceTablePrivacyPathParams = struct {
 
 /// Parse the JSON request body for previewNamespaceTablePrivacy.
 pub fn parsePreviewNamespaceTablePrivacyBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_privacy_openapi.PrivacyPreviewRequest) {
-    return std.json.parseFromSlice(antfly_privacy_openapi.PrivacyPreviewRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_privacy_openapi.PrivacyPreviewRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Start a durable privacy rescan
@@ -659,7 +660,7 @@ pub const StartNamespaceTablePrivacyScanPathParams = struct {
 
 /// Parse the JSON request body for startNamespaceTablePrivacyScan.
 pub fn parseStartNamespaceTablePrivacyScanBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_privacy_openapi.PrivacyScanRequest) {
-    return std.json.parseFromSlice(antfly_privacy_openapi.PrivacyScanRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_privacy_openapi.PrivacyScanRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read privacy scan progress
@@ -682,7 +683,7 @@ pub const QueryNamespaceTablePathParams = struct {
 
 /// Parse the JSON request body for queryNamespaceTable.
 pub fn parseQueryNamespaceTableBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.QueryRequest) {
-    return std.json.parseFromSlice(types.QueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.QueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Rename catalog resource
@@ -694,7 +695,7 @@ pub const RenameNamespaceTablePathParams = struct {
 
 /// Parse the JSON request body for renameNamespaceTable.
 pub fn parseRenameNamespaceTableBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RenameCatalogResourceRequest) {
-    return std.json.parseFromSlice(types.RenameCatalogResourceRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RenameCatalogResourceRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// list resolvers
@@ -738,7 +739,7 @@ pub const NamespaceMergeResolverKeysPathParams = struct {
 
 /// Parse the JSON request body for namespaceMergeResolverKeys.
 pub fn parseNamespaceMergeResolverKeysBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverMergeRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverMergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverMergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// unmerge resolver key
@@ -756,7 +757,7 @@ pub const NamespaceUnmergeResolverKeyParams = struct {
 
 /// Parse the JSON request body for namespaceUnmergeResolverKey.
 pub fn parseNamespaceUnmergeResolverKeyBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverUnmergeRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// list resolver reviews
@@ -783,7 +784,7 @@ pub const NamespaceReviewResolverMentionPathParams = struct {
 
 /// Parse the JSON request body for namespaceReviewResolverMention.
 pub fn parseNamespaceReviewResolverMentionBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverReviewDecision) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverReviewDecision, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverReviewDecision, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// list resolver suppressions
@@ -804,7 +805,7 @@ pub const NamespaceSuppressResolverKeysPathParams = struct {
 
 /// Parse the JSON request body for namespaceSuppressResolverKeys.
 pub fn parseNamespaceSuppressResolverKeysBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverSuppressionRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverSuppressionRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverSuppressionRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// unsuppress resolver key
@@ -818,7 +819,7 @@ pub const NamespaceUnsuppressResolverKeyPathParams = struct {
 
 /// Parse the JSON request body for namespaceUnsuppressResolverKey.
 pub fn parseNamespaceUnsuppressResolverKeyBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverUnmergeRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// set resolver namespace
@@ -831,7 +832,7 @@ pub const NamespaceSetResolverNamespacePathParams = struct {
 
 /// Parse the JSON request body for namespaceSetResolverNamespace.
 pub fn parseNamespaceSetResolverNamespaceBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverNamespaceRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverNamespaceRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverNamespaceRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// render resolver key
@@ -844,7 +845,7 @@ pub const NamespaceRenderResolverKeyPathParams = struct {
 
 /// Parse the JSON request body for namespaceRenderResolverKey.
 pub fn parseNamespaceRenderResolverKeyBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverRenderRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverRenderRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverRenderRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// resolve resolver query
@@ -857,7 +858,7 @@ pub const NamespaceResolveResolverQueryPathParams = struct {
 
 /// Parse the JSON request body for namespaceResolveResolverQuery.
 pub fn parseNamespaceResolveResolverQueryBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverResolveRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverResolveRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverResolveRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Restore an explicit namespace table from backup
@@ -872,7 +873,7 @@ pub const RestoreNamespaceTablePathParams = struct {
 
 /// Parse the JSON request body for restoreNamespaceTable.
 pub fn parseRestoreNamespaceTableBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RestoreRequest) {
-    return std.json.parseFromSlice(types.RestoreRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RestoreRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Atomically replace or delete version-conditional typed rows
@@ -884,7 +885,7 @@ pub const MutateNamespaceRelationalRowsPathParams = struct {
 
 /// Parse the JSON request body for mutateNamespaceRelationalRows.
 pub fn parseMutateNamespaceRelationalRowsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RelationalRowMutationRequest) {
-    return std.json.parseFromSlice(types.RelationalRowMutationRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RelationalRowMutationRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Query projected typed relational rows
@@ -896,7 +897,7 @@ pub const QueryNamespaceRelationalRowsPathParams = struct {
 
 /// Parse the JSON request body for queryNamespaceRelationalRows.
 pub fn parseQueryNamespaceRelationalRowsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RelationalRowQueryRequest) {
-    return std.json.parseFromSlice(types.RelationalRowQueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RelationalRowQueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Replace a table's schema
@@ -911,7 +912,7 @@ pub const UpdateNamespaceTableSchemaPathParams = struct {
 
 /// Parse the JSON request body for updateNamespaceTableSchema.
 pub fn parseUpdateNamespaceTableSchemaBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_schema_openapi.TableSchema) {
-    return std.json.parseFromSlice(antfly_schema_openapi.TableSchema, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_schema_openapi.TableSchema, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Patch a table's schema
@@ -926,7 +927,7 @@ pub const PatchNamespaceTableSchemaPathParams = struct {
 
 /// Parse the JSON request body for patchNamespaceTableSchema.
 pub fn parsePatchNamespaceTableSchemaBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.TableSchemaPatch) {
-    return std.json.parseFromSlice(types.TableSchemaPatch, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.TableSchemaPatch, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Observe an exact namespaced validation-only schema publication
@@ -947,7 +948,7 @@ pub const SetNamespaceTableTablespacePathParams = struct {
 
 /// Parse the JSON request body for setNamespaceTableTablespace.
 pub fn parseSetNamespaceTableTablespaceBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.CatalogTablespaceBindingRequest) {
-    return std.json.parseFromSlice(types.CatalogTablespaceBindingRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.CatalogTablespaceBindingRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Clear namespace tablespace
@@ -969,7 +970,7 @@ pub const SetNamespaceTablespacePathParams = struct {
 
 /// Parse the JSON request body for setNamespaceTablespace.
 pub fn parseSetNamespaceTablespaceBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.CatalogTablespaceBindingRequest) {
-    return std.json.parseFromSlice(types.CatalogTablespaceBindingRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.CatalogTablespaceBindingRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Clear namespace tablespace
@@ -987,7 +988,7 @@ pub const RenameDatabasePathParams = struct {
 
 /// Parse the JSON request body for renameDatabase.
 pub fn parseRenameDatabaseBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RenameCatalogResourceRequest) {
-    return std.json.parseFromSlice(types.RenameCatalogResourceRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RenameCatalogResourceRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Set database tablespace
@@ -998,7 +999,7 @@ pub const SetDatabaseTablespacePathParams = struct {
 
 /// Parse the JSON request body for setDatabaseTablespace.
 pub fn parseSetDatabaseTablespaceBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.CatalogTablespaceBindingRequest) {
-    return std.json.parseFromSlice(types.CatalogTablespaceBindingRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.CatalogTablespaceBindingRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Clear database tablespace
@@ -1009,7 +1010,7 @@ pub const ClearDatabaseTablespacePathParams = struct {
 
 /// Parse the JSON request body for evaluate.
 pub fn parseEvaluateBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_eval_openapi.EvalRequest) {
-    return std.json.parseFromSlice(antfly_eval_openapi.EvalRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_eval_openapi.EvalRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Get graph
@@ -1024,7 +1025,7 @@ pub const CreateGraphPathParams = struct {
 
 /// Parse the JSON request body for createGraph.
 pub fn parseCreateGraphBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.GraphDefinition) {
-    return std.json.parseFromSlice(types.GraphDefinition, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.GraphDefinition, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Update graph definition
@@ -1034,7 +1035,7 @@ pub const UpdateGraphPathParams = struct {
 
 /// Parse the JSON request body for updateGraph.
 pub fn parseUpdateGraphBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.GraphDefinitionUpdate) {
-    return std.json.parseFromSlice(types.GraphDefinitionUpdate, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.GraphDefinitionUpdate, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Drop graph
@@ -1049,17 +1050,17 @@ pub const ExecuteGraphQueryPathParams = struct {
 
 /// Parse the JSON request body for executeGraphQuery.
 pub fn parseExecuteGraphQueryBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.GraphQueryRequest) {
-    return std.json.parseFromSlice(types.GraphQueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.GraphQueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for globalQuery.
 pub fn parseGlobalQueryBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.GlobalStatefulQueryRequest) {
-    return std.json.parseFromSlice(types.GlobalStatefulQueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.GlobalStatefulQueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for restore.
 pub fn parseRestoreBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.ClusterRestoreRequest) {
-    return std.json.parseFromSlice(types.ClusterRestoreRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.ClusterRestoreRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 pub const ListRestoreJobsParams = struct {
@@ -1088,7 +1089,7 @@ pub const PutSecretPathParams = struct {
 
 /// Parse the JSON request body for putSecret.
 pub fn parsePutSecretBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.SecretWriteRequest) {
-    return std.json.parseFromSlice(types.SecretWriteRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.SecretWriteRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Delete a secret
@@ -1099,7 +1100,7 @@ pub const DeleteSecretPathParams = struct {
 
 /// Parse the JSON request body for administerSqlSettings.
 pub fn parseAdministerSqlSettingsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.SqlSettingMutationRequest) {
-    return std.json.parseFromSlice(types.SqlSettingMutationRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.SqlSettingMutationRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Get saved query source
@@ -1114,7 +1115,7 @@ pub const CreateQuerySourcePathParams = struct {
 
 /// Parse the JSON request body for createQuerySource.
 pub fn parseCreateQuerySourceBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(std.json.Value) {
-    return std.json.parseFromSlice(std.json.Value, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(std.json.Value, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Drop saved query source
@@ -1124,12 +1125,12 @@ pub const DropQuerySourcePathParams = struct {
 
 /// Parse the JSON request body for executeSQL.
 pub fn parseExecuteSQLBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.SQLRequest) {
-    return std.json.parseFromSlice(types.SQLRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.SQLRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for openSQLConnection.
 pub fn parseOpenSQLConnectionBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.SQLConnectionOpenRequest) {
-    return std.json.parseFromSlice(types.SQLConnectionOpenRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.SQLConnectionOpenRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Close an idle SQL connection and its prepared resources
@@ -1144,17 +1145,17 @@ pub const PollSQLNotificationsPathParams = struct {
 
 /// Parse the JSON request body for pollSQLNotifications.
 pub fn parsePollSQLNotificationsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.SQLNotificationPollRequest) {
-    return std.json.parseFromSlice(types.SQLNotificationPollRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.SQLNotificationPollRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for getSQLCatalogOperation.
 pub fn parseGetSQLCatalogOperationBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.SQLCatalogRecoveryRequest) {
-    return std.json.parseFromSlice(types.SQLCatalogRecoveryRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.SQLCatalogRecoveryRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for prepareSQL.
 pub fn parsePrepareSQLBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.SQLPrepareRequest) {
-    return std.json.parseFromSlice(types.SQLPrepareRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.SQLPrepareRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Release a durable prepared SQL resource
@@ -1169,17 +1170,17 @@ pub const ExecutePreparedSQLPathParams = struct {
 
 /// Parse the JSON request body for executePreparedSQL.
 pub fn parseExecutePreparedSQLBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.SQLPreparedExecutionRequest) {
-    return std.json.parseFromSlice(types.SQLPreparedExecutionRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.SQLPreparedExecutionRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for enrollStoreRoot.
 pub fn parseEnrollStoreRootBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.StoreRootEnrollmentRequest) {
-    return std.json.parseFromSlice(types.StoreRootEnrollmentRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.StoreRootEnrollmentRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for getStoreRootEnrollmentStatus.
 pub fn parseGetStoreRootEnrollmentStatusBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.StoreRootEnrollmentIdentity) {
-    return std.json.parseFromSlice(types.StoreRootEnrollmentIdentity, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.StoreRootEnrollmentIdentity, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 pub const ListTablesParams = struct {
@@ -1207,7 +1208,7 @@ pub const CreateTablePathParams = struct {
 
 /// Parse the JSON request body for createTable.
 pub fn parseCreateTableBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.CreateTableRequest) {
-    return std.json.parseFromSlice(types.CreateTableRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.CreateTableRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Drop a table
@@ -1232,7 +1233,7 @@ pub const PutArtifactEnrichmentPathParams = struct {
 
 /// Parse the JSON request body for putArtifactEnrichment.
 pub fn parsePutArtifactEnrichmentBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_indexes_openapi.EnrichmentConfig) {
-    return std.json.parseFromSlice(antfly_indexes_openapi.EnrichmentConfig, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_indexes_openapi.EnrichmentConfig, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Delete an artifact enrichment
@@ -1253,7 +1254,7 @@ pub const ReplaceArtifactModelPathParams = struct {
 
 /// Parse the JSON request body for replaceArtifactModel.
 pub fn parseReplaceArtifactModelBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.ArtifactModelReplacement) {
-    return std.json.parseFromSlice(types.ArtifactModelReplacement, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.ArtifactModelReplacement, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Reprocess a derived artifact across a table range
@@ -1266,7 +1267,7 @@ pub const ReprocessDocumentArtifactRangePathParams = struct {
 
 /// Parse the JSON request body for reprocessDocumentArtifactRange.
 pub fn parseReprocessDocumentArtifactRangeBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.DocumentArtifactTableReprocessRequest) {
-    return std.json.parseFromSlice(types.DocumentArtifactTableReprocessRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.DocumentArtifactTableReprocessRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Create a derived document artifact reprocess job
@@ -1279,7 +1280,7 @@ pub const StartDocumentArtifactReprocessJobPathParams = struct {
 
 /// Parse the JSON request body for startDocumentArtifactReprocessJob.
 pub fn parseStartDocumentArtifactReprocessJobBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.DocumentArtifactReprocessJobStartRequest) {
-    return std.json.parseFromSlice(types.DocumentArtifactReprocessJobStartRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.DocumentArtifactReprocessJobStartRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Get derived document artifact reprocess job status
@@ -1320,7 +1321,7 @@ pub const BackupTablePathParams = struct {
 
 /// Parse the JSON request body for backupTable.
 pub fn parseBackupTableBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.BackupRequest) {
-    return std.json.parseFromSlice(types.BackupRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.BackupRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Perform batch inserts and deletes on a table
@@ -1331,7 +1332,7 @@ pub const BatchWritePathParams = struct {
 
 /// Parse the JSON request body for batchWrite.
 pub fn parseBatchWriteBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.BatchRequest) {
-    return std.json.parseFromSlice(types.BatchRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.BatchRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Repair version-conditional rows after failed or diagnosed constraint activation
@@ -1341,7 +1342,7 @@ pub const RepairRelationalConstraintsPathParams = struct {
 
 /// Parse the JSON request body for repairRelationalConstraints.
 pub fn parseRepairRelationalConstraintsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RelationalRowMutationRequest) {
-    return std.json.parseFromSlice(types.RelationalRowMutationRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RelationalRowMutationRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Retire unique and foreign-key definitions safely
@@ -1351,7 +1352,7 @@ pub const RetireRelationalConstraintsPathParams = struct {
 
 /// Parse the JSON request body for retireRelationalConstraints.
 pub fn parseRetireRelationalConstraintsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RelationalConstraintRetirementRequest) {
-    return std.json.parseFromSlice(types.RelationalConstraintRetirementRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RelationalConstraintRetirementRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Restart failed UNIQUE/FK/CHECK validation after administrative repair
@@ -1361,7 +1362,7 @@ pub const RetryRelationalConstraintsPathParams = struct {
 
 /// Parse the JSON request body for retryRelationalConstraints.
 pub fn parseRetryRelationalConstraintsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RelationalConstraintRetryRequest) {
-    return std.json.parseFromSlice(types.RelationalConstraintRetryRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RelationalConstraintRetryRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read distributed UNIQUE, foreign-key, and CHECK validation coverage
@@ -1388,7 +1389,7 @@ pub const ProposeCurationPathParams = struct {
 
 /// Parse the JSON request body for proposeCuration.
 pub fn parseProposeCurationBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.CurationProposalRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.CurationProposalRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.CurationProposalRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// getCurationProposal
@@ -1405,7 +1406,7 @@ pub const AcceptCurationProposalPathParams = struct {
 
 /// Parse the JSON request body for acceptCurationProposal.
 pub fn parseAcceptCurationProposalBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.CurationProposalDecisionRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.CurationProposalDecisionRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.CurationProposalDecisionRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// rejectCurationProposal
@@ -1416,7 +1417,7 @@ pub const RejectCurationProposalPathParams = struct {
 
 /// Parse the JSON request body for rejectCurationProposal.
 pub fn parseRejectCurationProposalBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.CurationProposalDecisionRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.CurationProposalDecisionRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.CurationProposalDecisionRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Find generated artifacts that consumed a source document
@@ -1427,7 +1428,7 @@ pub const AnalyzeDependencyImpactPathParams = struct {
 
 /// Parse the JSON request body for analyzeDependencyImpact.
 pub fn parseAnalyzeDependencyImpactBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.DependencyImpactRequest) {
-    return std.json.parseFromSlice(types.DependencyImpactRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.DependencyImpactRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Adopt stored write destinations with the current credential
@@ -1444,7 +1445,7 @@ pub const ScanKeysPathParams = struct {
 
 /// Parse the JSON request body for scanKeys.
 pub fn parseScanKeysBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.ScanKeysRequest) {
-    return std.json.parseFromSlice(types.ScanKeysRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.ScanKeysRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Retrieve a document by key
@@ -1527,7 +1528,7 @@ pub const CountEnrichmentOutputsPathParams = struct {
 
 /// Parse the JSON request body for countEnrichmentOutputs.
 pub fn parseCountEnrichmentOutputsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.EnrichmentCountsRequest) {
-    return std.json.parseFromSlice(types.EnrichmentCountsRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.EnrichmentCountsRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// List a bounded page of entity consumer replay progress
@@ -1555,7 +1556,7 @@ pub const PinEntitiesDistinctPathParams = struct {
 
 /// Parse the JSON request body for pinEntitiesDistinct.
 pub fn parsePinEntitiesDistinctBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.EntityDistinctRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.EntityDistinctRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.EntityDistinctRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// merge entity
@@ -1566,7 +1567,7 @@ pub const MergeEntityPathParams = struct {
 
 /// Parse the JSON request body for mergeEntity.
 pub fn parseMergeEntityBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.EntityMergeRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.EntityMergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.EntityMergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// suppress entity
@@ -1577,7 +1578,7 @@ pub const SuppressEntityPathParams = struct {
 
 /// Parse the JSON request body for suppressEntity.
 pub fn parseSuppressEntityBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.EntitySuppressRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.EntitySuppressRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.EntitySuppressRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// unmerge entity
@@ -1588,7 +1589,7 @@ pub const UnmergeEntityPathParams = struct {
 
 /// Parse the JSON request body for unmergeEntity.
 pub fn parseUnmergeEntityBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverUnmergeRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// unsuppress entity
@@ -1599,7 +1600,7 @@ pub const UnsuppressEntityPathParams = struct {
 
 /// Parse the JSON request body for unsuppressEntity.
 pub fn parseUnsuppressEntityBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverUnmergeRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Inspect an index alias
@@ -1616,7 +1617,7 @@ pub const PutTableIndexAliasPathParams = struct {
 
 /// Parse the JSON request body for putTableIndexAlias.
 pub fn parsePutTableIndexAliasBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_indexes_openapi.IndexAliasRequest) {
-    return std.json.parseFromSlice(antfly_indexes_openapi.IndexAliasRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_indexes_openapi.IndexAliasRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Conditionally delete an index alias
@@ -1649,7 +1650,7 @@ pub const CreateIndexPathParams = struct {
 
 /// Parse the JSON request body for createIndex.
 pub fn parseCreateIndexBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_indexes_openapi.CreateIndexRequest) {
-    return std.json.parseFromSlice(antfly_indexes_openapi.CreateIndexRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_indexes_openapi.CreateIndexRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Drop an index from a table
@@ -1686,7 +1687,7 @@ pub const RepairIndexPathParams = struct {
 
 /// Parse the JSON request body for repairIndex.
 pub fn parseRepairIndexBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_indexes_openapi.IndexMaintenanceRequest) {
-    return std.json.parseFromSlice(antfly_indexes_openapi.IndexMaintenanceRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_indexes_openapi.IndexMaintenanceRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Retry a failed index build
@@ -1697,7 +1698,7 @@ pub const RetryIndexPathParams = struct {
 
 /// Parse the JSON request body for retryIndex.
 pub fn parseRetryIndexBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_indexes_openapi.IndexMaintenanceRequest) {
-    return std.json.parseFromSlice(antfly_indexes_openapi.IndexMaintenanceRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_indexes_openapi.IndexMaintenanceRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// getLakeCatalog
@@ -1712,7 +1713,7 @@ pub const InitializeLakeCatalogPathParams = struct {
 
 /// Parse the JSON request body for initializeLakeCatalog.
 pub fn parseInitializeLakeCatalogBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.LakeCatalogCreateRequest) {
-    return std.json.parseFromSlice(types.LakeCatalogCreateRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.LakeCatalogCreateRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// ingestLakeChanges
@@ -1722,7 +1723,7 @@ pub const IngestLakeChangesPathParams = struct {
 
 /// Parse the JSON request body for ingestLakeChanges.
 pub fn parseIngestLakeChangesBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(std.json.Value) {
-    return std.json.parseFromSlice(std.json.Value, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(std.json.Value, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// commitLakeCatalog
@@ -1732,7 +1733,7 @@ pub const CommitLakeCatalogPathParams = struct {
 
 /// Parse the JSON request body for commitLakeCatalog.
 pub fn parseCommitLakeCatalogBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.LakeCatalogCommitRequest) {
-    return std.json.parseFromSlice(types.LakeCatalogCommitRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.LakeCatalogCommitRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// getLakeCommitOutcome
@@ -1752,7 +1753,7 @@ pub const MaintainLakeTablePathParams = struct {
 
 /// Parse the JSON request body for maintainLakeTable.
 pub fn parseMaintainLakeTableBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(std.json.Value) {
-    return std.json.parseFromSlice(std.json.Value, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(std.json.Value, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Synchronize data from external sources (Shopify, Postgres, S3) using a linear merge
@@ -1763,7 +1764,7 @@ pub const LinearMergePathParams = struct {
 
 /// Parse the JSON request body for linearMerge.
 pub fn parseLinearMergeBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.LinearMergeRequest) {
-    return std.json.parseFromSlice(types.LinearMergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.LinearMergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read table privacy policy and coverage
@@ -1778,7 +1779,7 @@ pub const PutTablePrivacyPathParams = struct {
 
 /// Parse the JSON request body for putTablePrivacy.
 pub fn parsePutTablePrivacyBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_privacy_openapi.PrivacyPolicy) {
-    return std.json.parseFromSlice(antfly_privacy_openapi.PrivacyPolicy, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_privacy_openapi.PrivacyPolicy, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// List current privacy findings
@@ -1802,7 +1803,7 @@ pub const QueryTablePrivacyFindingsPathParams = struct {
 
 /// Parse the JSON request body for queryTablePrivacyFindings.
 pub fn parseQueryTablePrivacyFindingsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_privacy_openapi.PrivacyFindingsRequest) {
-    return std.json.parseFromSlice(antfly_privacy_openapi.PrivacyFindingsRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_privacy_openapi.PrivacyFindingsRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Inspect a bounded sample without saving the policy
@@ -1812,7 +1813,7 @@ pub const PreviewTablePrivacyPathParams = struct {
 
 /// Parse the JSON request body for previewTablePrivacy.
 pub fn parsePreviewTablePrivacyBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_privacy_openapi.PrivacyPreviewRequest) {
-    return std.json.parseFromSlice(antfly_privacy_openapi.PrivacyPreviewRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_privacy_openapi.PrivacyPreviewRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Start a durable privacy rescan
@@ -1822,7 +1823,7 @@ pub const StartTablePrivacyScanPathParams = struct {
 
 /// Parse the JSON request body for startTablePrivacyScan.
 pub fn parseStartTablePrivacyScanBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_privacy_openapi.PrivacyScanRequest) {
-    return std.json.parseFromSlice(antfly_privacy_openapi.PrivacyScanRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_privacy_openapi.PrivacyScanRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read privacy scan progress
@@ -1839,7 +1840,7 @@ pub const QueryTablePathParams = struct {
 
 /// Parse the JSON request body for queryTable.
 pub fn parseQueryTableBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.QueryRequest) {
-    return std.json.parseFromSlice(types.QueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.QueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Start a durable index control job
@@ -1850,7 +1851,7 @@ pub const StartTableRepairControlJobPathParams = struct {
 
 /// Parse the JSON request body for startTableRepairControlJob.
 pub fn parseStartTableRepairControlJobBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.TableRepairControlJobStartRequest) {
-    return std.json.parseFromSlice(types.TableRepairControlJobStartRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.TableRepairControlJobStartRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// List table repair issues
@@ -1861,7 +1862,7 @@ pub const ListTableRepairIssuesPathParams = struct {
 
 /// Parse the JSON request body for listTableRepairIssues.
 pub fn parseListTableRepairIssuesBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RepairIssueListRequest) {
-    return std.json.parseFromSlice(types.RepairIssueListRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RepairIssueListRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Start a durable table repair job
@@ -1872,7 +1873,7 @@ pub const StartTableRepairJobPathParams = struct {
 
 /// Parse the JSON request body for startTableRepairJob.
 pub fn parseStartTableRepairJobBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.TableRepairJobStartRequest) {
-    return std.json.parseFromSlice(types.TableRepairJobStartRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.TableRepairJobStartRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Get a table repair job
@@ -1907,7 +1908,7 @@ pub const RunTableRepairPathParams = struct {
 
 /// Parse the JSON request body for runTableRepair.
 pub fn parseRunTableRepairBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RepairRunRequest) {
-    return std.json.parseFromSlice(types.RepairRunRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RepairRunRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// list resolvers
@@ -1941,7 +1942,7 @@ pub const MergeResolverKeysPathParams = struct {
 
 /// Parse the JSON request body for mergeResolverKeys.
 pub fn parseMergeResolverKeysBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverMergeRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverMergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverMergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// unmerge resolver key
@@ -1957,7 +1958,7 @@ pub const UnmergeResolverKeyParams = struct {
 
 /// Parse the JSON request body for unmergeResolverKey.
 pub fn parseUnmergeResolverKeyBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverUnmergeRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// list resolver reviews
@@ -1980,7 +1981,7 @@ pub const ReviewResolverMentionPathParams = struct {
 
 /// Parse the JSON request body for reviewResolverMention.
 pub fn parseReviewResolverMentionBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverReviewDecision) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverReviewDecision, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverReviewDecision, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// list resolver suppressions
@@ -1997,7 +1998,7 @@ pub const SuppressResolverKeysPathParams = struct {
 
 /// Parse the JSON request body for suppressResolverKeys.
 pub fn parseSuppressResolverKeysBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverSuppressionRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverSuppressionRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverSuppressionRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// unsuppress resolver key
@@ -2009,7 +2010,7 @@ pub const UnsuppressResolverKeyPathParams = struct {
 
 /// Parse the JSON request body for unsuppressResolverKey.
 pub fn parseUnsuppressResolverKeyBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverUnmergeRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverUnmergeRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// set resolver namespace
@@ -2020,7 +2021,7 @@ pub const SetResolverNamespacePathParams = struct {
 
 /// Parse the JSON request body for setResolverNamespace.
 pub fn parseSetResolverNamespaceBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverNamespaceRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverNamespaceRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverNamespaceRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// render resolver key
@@ -2031,7 +2032,7 @@ pub const RenderResolverKeyPathParams = struct {
 
 /// Parse the JSON request body for renderResolverKey.
 pub fn parseRenderResolverKeyBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverRenderRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverRenderRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverRenderRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// resolve resolver query
@@ -2042,7 +2043,7 @@ pub const ResolveResolverQueryPathParams = struct {
 
 /// Parse the JSON request body for resolveResolverQuery.
 pub fn parseResolveResolverQueryBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_resolvers_openapi.ResolverResolveRequest) {
-    return std.json.parseFromSlice(antfly_resolvers_openapi.ResolverResolveRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_resolvers_openapi.ResolverResolveRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Restore a table from backup
@@ -2053,7 +2054,7 @@ pub const RestoreTablePathParams = struct {
 
 /// Parse the JSON request body for restoreTable.
 pub fn parseRestoreTableBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RestoreRequest) {
-    return std.json.parseFromSlice(types.RestoreRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RestoreRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Atomically replace or delete version-conditional typed rows
@@ -2063,7 +2064,7 @@ pub const MutateRelationalRowsPathParams = struct {
 
 /// Parse the JSON request body for mutateRelationalRows.
 pub fn parseMutateRelationalRowsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RelationalRowMutationRequest) {
-    return std.json.parseFromSlice(types.RelationalRowMutationRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RelationalRowMutationRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Query projected typed relational rows
@@ -2073,7 +2074,7 @@ pub const QueryRelationalRowsPathParams = struct {
 
 /// Parse the JSON request body for queryRelationalRows.
 pub fn parseQueryRelationalRowsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RelationalRowQueryRequest) {
-    return std.json.parseFromSlice(types.RelationalRowQueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RelationalRowQueryRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Replace a table's schema
@@ -2089,7 +2090,7 @@ pub const UpdateSchemaParams = struct {
 
 /// Parse the JSON request body for updateSchema.
 pub fn parseUpdateSchemaBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(antfly_schema_openapi.TableSchema) {
-    return std.json.parseFromSlice(antfly_schema_openapi.TableSchema, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(antfly_schema_openapi.TableSchema, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Patch a table's schema
@@ -2105,7 +2106,7 @@ pub const PatchSchemaParams = struct {
 
 /// Parse the JSON request body for patchSchema.
 pub fn parsePatchSchemaBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.TableSchemaPatch) {
-    return std.json.parseFromSlice(types.TableSchemaPatch, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.TableSchemaPatch, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Observe an exact validation-only schema publication
@@ -2120,7 +2121,7 @@ pub const CreateTableStorageMigrationPathParams = struct {
 
 /// Parse the JSON request body for createTableStorageMigration.
 pub fn parseCreateTableStorageMigrationBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(std.json.Value) {
-    return std.json.parseFromSlice(std.json.Value, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(std.json.Value, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read a table storage migration receipt
@@ -2137,7 +2138,7 @@ pub const AdvanceTableStorageMigrationPathParams = struct {
 
 /// Parse the JSON request body for advanceTableStorageMigration.
 pub fn parseAdvanceTableStorageMigrationBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(std.json.Value) {
-    return std.json.parseFromSlice(std.json.Value, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(std.json.Value, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Get tablespace
@@ -2154,7 +2155,7 @@ pub const CreateTablespacePathParams = struct {
 
 /// Parse the JSON request body for createTablespace.
 pub fn parseCreateTablespaceBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.CreateTablespaceRequest) {
-    return std.json.parseFromSlice(types.CreateTablespaceRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.CreateTablespaceRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Drop tablespace
@@ -2170,12 +2171,12 @@ pub const RenameTablespacePathParams = struct {
 
 /// Parse the JSON request body for renameTablespace.
 pub fn parseRenameTablespaceBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RenameCatalogResourceRequest) {
-    return std.json.parseFromSlice(types.RenameCatalogResourceRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RenameCatalogResourceRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for beginTransaction.
 pub fn parseBeginTransactionBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.TransactionBeginRequest) {
-    return std.json.parseFromSlice(types.TransactionBeginRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.TransactionBeginRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 pub const CleanupTransactionSessionsParams = struct {
@@ -2184,7 +2185,7 @@ pub const CleanupTransactionSessionsParams = struct {
 
 /// Parse the JSON request body for commitTransaction.
 pub fn parseCommitTransactionBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.TransactionCommitRequest) {
-    return std.json.parseFromSlice(types.TransactionCommitRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.TransactionCommitRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Get transaction session details
@@ -2204,7 +2205,7 @@ pub const CommitTransactionSessionPathParams = struct {
 
 /// Parse the JSON request body for commitTransactionSession.
 pub fn parseCommitTransactionSessionBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.TransactionCommitRequest) {
-    return std.json.parseFromSlice(types.TransactionCommitRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.TransactionCommitRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Stage a transaction delete
@@ -2214,7 +2215,7 @@ pub const StageTransactionDeletePathParams = struct {
 
 /// Parse the JSON request body for stageTransactionDelete.
 pub fn parseStageTransactionDeleteBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.TransactionStageDeleteRequest) {
-    return std.json.parseFromSlice(types.TransactionStageDeleteRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.TransactionStageDeleteRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Stage a transaction read version
@@ -2224,7 +2225,7 @@ pub const StageTransactionReadPathParams = struct {
 
 /// Parse the JSON request body for stageTransactionRead.
 pub fn parseStageTransactionReadBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.TransactionStageReadRequest) {
-    return std.json.parseFromSlice(types.TransactionStageReadRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.TransactionStageReadRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Create a transaction savepoint
@@ -2245,7 +2246,7 @@ pub const StageTransactionSessionPathParams = struct {
 
 /// Parse the JSON request body for stageTransactionSession.
 pub fn parseStageTransactionSessionBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.TransactionCommitRequest) {
-    return std.json.parseFromSlice(types.TransactionCommitRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.TransactionCommitRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Inspect your transaction receipt
@@ -2260,7 +2261,7 @@ pub const StageTransactionWritePathParams = struct {
 
 /// Parse the JSON request body for stageTransactionWrite.
 pub fn parseStageTransactionWriteBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.TransactionStageWriteRequest) {
-    return std.json.parseFromSlice(types.TransactionStageWriteRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.TransactionStageWriteRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Route metadata for all operations.
@@ -2783,25 +2784,25 @@ pub fn ServerRouter(comptime Impl: type) type {
 
         /// Register all routes on the server with explicit instance context.
         pub fn register(self: *const @This(), server: anytype) !void {
-            try server.post("/agents/query-builder", httpx.Handler.bind(self.impl, queryBuilderAgent));
-            try server.post("/agents/research", httpx.Handler.bind(self.impl, researchAgent));
-            try server.post("/agents/research/jobs", httpx.Handler.bind(self.impl, startResearchJob));
+            try server.post("/agents/query-builder", httpx.Handler.bind(self.impl, Impl.queryBuilderAgent));
+            try server.post("/agents/research", httpx.Handler.bind(self.impl, Impl.researchAgent));
+            try server.post("/agents/research/jobs", httpx.Handler.bind(self.impl, Impl.startResearchJob));
             try server.get("/agents/research/jobs/:jobId", httpx.Handler.bind(self.impl, getResearchJob));
             try server.post("/agents/research/jobs/:jobId/advance", httpx.Handler.bind(self.impl, advanceResearchJob));
             try server.post("/agents/research/jobs/:jobId/cancel", httpx.Handler.bind(self.impl, cancelResearchJob));
-            try server.post("/agents/retrieval", httpx.Handler.bind(self.impl, retrievalAgent));
-            try server.post("/backup", httpx.Handler.bind(self.impl, backup));
+            try server.post("/agents/retrieval", httpx.Handler.bind(self.impl, Impl.retrievalAgent));
+            try server.post("/backup", httpx.Handler.bind(self.impl, Impl.backup));
             try server.get("/backups", httpx.Handler.bind(self.impl, listBackups));
-            try server.post("/batch", httpx.Handler.bind(self.impl, multiBatchWrite));
-            try server.get("/cluster", httpx.Handler.bind(self.impl, getCluster));
+            try server.post("/batch", httpx.Handler.bind(self.impl, Impl.multiBatchWrite));
+            try server.get("/cluster", httpx.Handler.bind(self.impl, Impl.getCluster));
             try server.get("/connections", httpx.Handler.bind(self.impl, listConnections));
-            try server.get("/connections/chatgpt/accounts", httpx.Handler.bind(self.impl, listChatGPTAccounts));
+            try server.get("/connections/chatgpt/accounts", httpx.Handler.bind(self.impl, Impl.listChatGPTAccounts));
             try server.get("/connections/chatgpt/attempts/:attempt_id", httpx.Handler.bind(self.impl, getChatGPTAttempt));
-            try server.post("/connections/chatgpt/authorize", httpx.Handler.bind(self.impl, authorizeChatGPT));
+            try server.post("/connections/chatgpt/authorize", httpx.Handler.bind(self.impl, Impl.authorizeChatGPT));
             try server.post("/connections/:connection_id/chatgpt/disconnect", httpx.Handler.bind(self.impl, disconnectChatGPT));
             try server.get("/connections/:connection_id/chatgpt/models", httpx.Handler.bind(self.impl, listChatGPTModels));
             try server.post("/connections/:connection_id/inference/:operation", httpx.Handler.bind(self.impl, invokeInferenceConnection));
-            try server.get("/databases", httpx.Handler.bind(self.impl, listDatabases));
+            try server.get("/databases", httpx.Handler.bind(self.impl, Impl.listDatabases));
             try server.get("/databases/:databaseName", httpx.Handler.bind(self.impl, getDatabase));
             try server.post("/databases/:databaseName", httpx.Handler.bind(self.impl, createDatabase));
             try server.delete("/databases/:databaseName", httpx.Handler.bind(self.impl, dropDatabase));
@@ -2879,37 +2880,37 @@ pub fn ServerRouter(comptime Impl: type) type {
             try server.post("/databases/:databaseName/rename", httpx.Handler.bind(self.impl, renameDatabase));
             try server.put("/databases/:databaseName/tablespace", httpx.Handler.bind(self.impl, setDatabaseTablespace));
             try server.delete("/databases/:databaseName/tablespace", httpx.Handler.bind(self.impl, clearDatabaseTablespace));
-            try server.post("/eval", httpx.Handler.bind(self.impl, evaluate));
-            try server.get("/graphs", httpx.Handler.bind(self.impl, listGraphs));
+            try server.post("/eval", httpx.Handler.bind(self.impl, Impl.evaluate));
+            try server.get("/graphs", httpx.Handler.bind(self.impl, Impl.listGraphs));
             try server.get("/graphs/:graphName", httpx.Handler.bind(self.impl, getGraph));
             try server.post("/graphs/:graphName", httpx.Handler.bind(self.impl, createGraph));
             try server.put("/graphs/:graphName", httpx.Handler.bind(self.impl, updateGraph));
             try server.delete("/graphs/:graphName", httpx.Handler.bind(self.impl, dropGraph));
             try server.post("/graphs/:graphName/query", httpx.Handler.bind(self.impl, executeGraphQuery));
-            try server.post("/query", httpx.Handler.bind(self.impl, globalQuery));
-            try server.post("/restore", httpx.Handler.bind(self.impl, restore));
+            try server.post("/query", httpx.Handler.bind(self.impl, Impl.globalQuery));
+            try server.post("/restore", httpx.Handler.bind(self.impl, Impl.restore));
             try server.get("/restore/jobs", httpx.Handler.bind(self.impl, listRestoreJobs));
             try server.get("/restore/jobs/:job_id", httpx.Handler.bind(self.impl, getRestoreJob));
             try server.delete("/restore/jobs/:job_id", httpx.Handler.bind(self.impl, cancelRestoreJob));
-            try server.get("/secrets", httpx.Handler.bind(self.impl, listSecrets));
+            try server.get("/secrets", httpx.Handler.bind(self.impl, Impl.listSecrets));
             try server.put("/secrets/:key", httpx.Handler.bind(self.impl, putSecret));
             try server.delete("/secrets/:key", httpx.Handler.bind(self.impl, deleteSecret));
-            try server.post("/settings", httpx.Handler.bind(self.impl, administerSqlSettings));
-            try server.get("/sources", httpx.Handler.bind(self.impl, listQuerySources));
+            try server.post("/settings", httpx.Handler.bind(self.impl, Impl.administerSqlSettings));
+            try server.get("/sources", httpx.Handler.bind(self.impl, Impl.listQuerySources));
             try server.get("/sources/:sourceName", httpx.Handler.bind(self.impl, getQuerySource));
             try server.post("/sources/:sourceName", httpx.Handler.bind(self.impl, createQuerySource));
             try server.delete("/sources/:sourceName", httpx.Handler.bind(self.impl, dropQuerySource));
-            try server.post("/sql", httpx.Handler.bind(self.impl, executeSQL));
-            try server.post("/sql/connections", httpx.Handler.bind(self.impl, openSQLConnection));
+            try server.post("/sql", httpx.Handler.bind(self.impl, Impl.executeSQL));
+            try server.post("/sql/connections", httpx.Handler.bind(self.impl, Impl.openSQLConnection));
             try server.delete("/sql/connections/:connection_id", httpx.Handler.bind(self.impl, closeSQLConnection));
             try server.post("/sql/connections/:connection_id/notifications", httpx.Handler.bind(self.impl, pollSQLNotifications));
-            try server.post("/sql/operations/status", httpx.Handler.bind(self.impl, getSQLCatalogOperation));
-            try server.post("/sql/prepared", httpx.Handler.bind(self.impl, prepareSQL));
+            try server.post("/sql/operations/status", httpx.Handler.bind(self.impl, Impl.getSQLCatalogOperation));
+            try server.post("/sql/prepared", httpx.Handler.bind(self.impl, Impl.prepareSQL));
             try server.delete("/sql/prepared/:prepared_id", httpx.Handler.bind(self.impl, closePreparedSQL));
             try server.post("/sql/prepared/:prepared_id/execute", httpx.Handler.bind(self.impl, executePreparedSQL));
-            try server.get("/status", httpx.Handler.bind(self.impl, getStatus));
-            try server.post("/store-roots/enroll", httpx.Handler.bind(self.impl, enrollStoreRoot));
-            try server.post("/store-roots/enrollment-status", httpx.Handler.bind(self.impl, getStoreRootEnrollmentStatus));
+            try server.get("/status", httpx.Handler.bind(self.impl, Impl.getStatus));
+            try server.post("/store-roots/enroll", httpx.Handler.bind(self.impl, Impl.enrollStoreRoot));
+            try server.post("/store-roots/enrollment-status", httpx.Handler.bind(self.impl, Impl.getStoreRootEnrollmentStatus));
             try server.get("/tables", httpx.Handler.bind(self.impl, listTables));
             try server.get("/tables/:tableName", httpx.Handler.bind(self.impl, getTable));
             try server.post("/tables/:tableName", httpx.Handler.bind(self.impl, createTable));
@@ -3006,15 +3007,15 @@ pub fn ServerRouter(comptime Impl: type) type {
             try server.post("/tables/:tableName/storage/migrations", httpx.Handler.bind(self.impl, createTableStorageMigration));
             try server.get("/tables/:tableName/storage/migrations/:jobId", httpx.Handler.bind(self.impl, getTableStorageMigration));
             try server.post("/tables/:tableName/storage/migrations/:jobId", httpx.Handler.bind(self.impl, advanceTableStorageMigration));
-            try server.get("/tablespaces", httpx.Handler.bind(self.impl, listTablespaces));
+            try server.get("/tablespaces", httpx.Handler.bind(self.impl, Impl.listTablespaces));
             try server.get("/tablespaces/:tablespaceName", httpx.Handler.bind(self.impl, getTablespace));
             try server.post("/tablespaces/:tablespaceName", httpx.Handler.bind(self.impl, createTablespace));
             try server.delete("/tablespaces/:tablespaceName", httpx.Handler.bind(self.impl, dropTablespace));
             try server.post("/tablespaces/:tablespaceName/rename", httpx.Handler.bind(self.impl, renameTablespace));
-            try server.get("/transactions", httpx.Handler.bind(self.impl, listTransactionSessions));
-            try server.post("/transactions/begin", httpx.Handler.bind(self.impl, beginTransaction));
+            try server.get("/transactions", httpx.Handler.bind(self.impl, Impl.listTransactionSessions));
+            try server.post("/transactions/begin", httpx.Handler.bind(self.impl, Impl.beginTransaction));
             try server.post("/transactions/cleanup", httpx.Handler.bind(self.impl, cleanupTransactionSessions));
-            try server.post("/transactions/commit", httpx.Handler.bind(self.impl, commitTransaction));
+            try server.post("/transactions/commit", httpx.Handler.bind(self.impl, Impl.commitTransaction));
             try server.get("/transactions/:transaction_id", httpx.Handler.bind(self.impl, getTransactionSession));
             try server.post("/transactions/:transaction_id/abort", httpx.Handler.bind(self.impl, abortTransactionSession));
             try server.post("/transactions/:transaction_id/commit", httpx.Handler.bind(self.impl, commitTransactionSession));
@@ -3027,79 +3028,41 @@ pub fn ServerRouter(comptime Impl: type) type {
             try server.post("/transactions/:transaction_id/write", httpx.Handler.bind(self.impl, stageTransactionWrite));
         }
 
-        /// Build a search query from natural language
-        /// POST /agents/query-builder
-        fn queryBuilderAgent(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.queryBuilderAgent(ctx);
-        }
-
-        /// Research Agent - Bounded multi-phase research with a cited report
-        /// POST /agents/research
-        fn researchAgent(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.researchAgent(ctx);
-        }
-
-        /// Start a durable research job
-        /// POST /agents/research/jobs
-        fn startResearchJob(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.startResearchJob(ctx);
+        fn openApiMissingParameter(ctx: *httpx.Context, code: []const u8, message: []const u8) !httpx.Response {
+            return ctx.status(400).json(.{ .@"error" = code, .message = message });
         }
 
         /// Get a durable research job
         /// GET /agents/research/jobs/{jobId}
         fn getResearchJob(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const job_id = ctx.param("jobId") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: jobId" });
+            const job_id = ctx.param("jobId") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: jobId");
             return impl.getResearchJob(ctx, job_id);
         }
 
         /// Advance a durable research job
         /// POST /agents/research/jobs/{jobId}/advance
         fn advanceResearchJob(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const job_id = ctx.param("jobId") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: jobId" });
+            const job_id = ctx.param("jobId") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: jobId");
             return impl.advanceResearchJob(ctx, job_id);
         }
 
         /// Cancel a durable research job
         /// POST /agents/research/jobs/{jobId}/cancel
         fn cancelResearchJob(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const job_id = ctx.param("jobId") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: jobId" });
+            const job_id = ctx.param("jobId") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: jobId");
             return impl.cancelResearchJob(ctx, job_id);
-        }
-
-        /// Retrieval Agent - Agentic document retrieval with tool calling
-        /// POST /agents/retrieval
-        fn retrievalAgent(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.retrievalAgent(ctx);
-        }
-
-        /// Backup all tables or selected tables
-        /// POST /backup
-        fn backup(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.backup(ctx);
         }
 
         /// List available backups
         /// GET /backups
         fn listBackups(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
             const query_params = ListBackupsParams{
-                .location = (try ctx.queryDecoded("location")) orelse return ctx.status(400).json(.{ .@"error" = "missing_query_param", .message = "Missing required query parameter: location" }),
-                .connection = (try ctx.queryDecoded("connection")) orelse return ctx.status(400).json(.{ .@"error" = "missing_query_param", .message = "Missing required query parameter: connection" }),
+                .location = (try ctx.queryDecoded("location")) orelse return openApiMissingParameter(ctx, "missing_query_param", "Missing required query parameter: location"),
+                .connection = (try ctx.queryDecoded("connection")) orelse return openApiMissingParameter(ctx, "missing_query_param", "Missing required query parameter: connection"),
                 .limit = try ctx.queryDecoded("limit"),
                 .cursor = try ctx.queryDecoded("cursor"),
             };
             return impl.listBackups(ctx, query_params);
-        }
-
-        /// Cross-table batch operations
-        /// POST /batch
-        fn multiBatchWrite(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.multiBatchWrite(ctx);
-        }
-
-        /// Get cluster topology
-        /// GET /cluster
-        fn getCluster(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.getCluster(ctx);
         }
 
         /// List configured external connections
@@ -3113,110 +3076,92 @@ pub fn ServerRouter(comptime Impl: type) type {
             return impl.listConnections(ctx, query_params);
         }
 
-        /// listChatGPTAccounts
-        /// GET /connections/chatgpt/accounts
-        fn listChatGPTAccounts(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.listChatGPTAccounts(ctx);
-        }
-
         /// getChatGPTAttempt
         /// GET /connections/chatgpt/attempts/{attempt_id}
         fn getChatGPTAttempt(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const attempt_id = ctx.param("attempt_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: attempt_id" });
+            const attempt_id = ctx.param("attempt_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: attempt_id");
             return impl.getChatGPTAttempt(ctx, attempt_id);
-        }
-
-        /// authorizeChatGPT
-        /// POST /connections/chatgpt/authorize
-        fn authorizeChatGPT(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.authorizeChatGPT(ctx);
         }
 
         /// disconnectChatGPT
         /// POST /connections/{connection_id}/chatgpt/disconnect
         fn disconnectChatGPT(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const connection_id = ctx.param("connection_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: connection_id" });
+            const connection_id = ctx.param("connection_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: connection_id");
             return impl.disconnectChatGPT(ctx, connection_id);
         }
 
         /// listChatGPTModels
         /// GET /connections/{connection_id}/chatgpt/models
         fn listChatGPTModels(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const connection_id = ctx.param("connection_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: connection_id" });
+            const connection_id = ctx.param("connection_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: connection_id");
             return impl.listChatGPTModels(ctx, connection_id);
         }
 
         /// Invoke an Antfly-compatible inference connection
         /// POST /connections/{connection_id}/inference/{operation}
         fn invokeInferenceConnection(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const connection_id = ctx.param("connection_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: connection_id" });
-            const operation = ctx.param("operation") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: operation" });
+            const connection_id = ctx.param("connection_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: connection_id");
+            const operation = ctx.param("operation") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: operation");
             return impl.invokeInferenceConnection(ctx, connection_id, operation);
-        }
-
-        /// List databases
-        /// GET /databases
-        fn listDatabases(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.listDatabases(ctx);
         }
 
         /// Get database
         /// GET /databases/{databaseName}
         fn getDatabase(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
             return impl.getDatabase(ctx, database_name);
         }
 
         /// Create database
         /// POST /databases/{databaseName}
         fn createDatabase(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
             return impl.createDatabase(ctx, database_name);
         }
 
         /// Drop database
         /// DELETE /databases/{databaseName}
         fn dropDatabase(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
             return impl.dropDatabase(ctx, database_name);
         }
 
         /// List namespaces
         /// GET /databases/{databaseName}/namespaces
         fn listNamespaces(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
             return impl.listNamespaces(ctx, database_name);
         }
 
         /// Create namespace
         /// POST /databases/{databaseName}/namespaces/{namespaceName}
         fn createNamespace(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
             return impl.createNamespace(ctx, database_name, namespace_name);
         }
 
         /// Drop namespace
         /// DELETE /databases/{databaseName}/namespaces/{namespaceName}
         fn dropNamespace(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
             return impl.dropNamespace(ctx, database_name, namespace_name);
         }
 
         /// Rename catalog resource
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/rename
         fn renameNamespace(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
             return impl.renameNamespace(ctx, database_name, namespace_name);
         }
 
         /// List tables in namespace
         /// GET /databases/{databaseName}/namespaces/{namespaceName}/tables
         fn listNamespaceTables(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
             const query_params = ListNamespaceTablesParams{
                 .prefix = try ctx.queryDecoded("prefix"),
                 .limit = try ctx.queryDecoded("limit"),
@@ -3228,90 +3173,90 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// Get namespace table details
         /// GET /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}
         fn getNamespaceTable(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.getNamespaceTable(ctx, database_name, namespace_name, table_name);
         }
 
         /// Create namespace table
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}
         fn createNamespaceTable(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.createNamespaceTable(ctx, database_name, namespace_name, table_name);
         }
 
         /// Drop namespace table
         /// DELETE /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}
         fn dropNamespaceTable(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.dropNamespaceTable(ctx, database_name, namespace_name, table_name);
         }
 
         /// Backup an explicit namespace table
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/backup
         fn backupNamespaceTable(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.backupNamespaceTable(ctx, database_name, namespace_name, table_name);
         }
 
         /// Perform batch inserts and deletes on an explicit namespace table
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/batch
         fn batchNamespaceTable(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.batchNamespaceTable(ctx, database_name, namespace_name, table_name);
         }
 
         /// Repair version-conditional rows after failed or diagnosed constraint activation
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/constraints/repair
         fn repairNamespaceRelationalConstraints(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.repairNamespaceRelationalConstraints(ctx, database_name, namespace_name, table_name);
         }
 
         /// Retire unique and foreign-key definitions safely
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/constraints/retire
         fn retireNamespaceRelationalConstraints(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.retireNamespaceRelationalConstraints(ctx, database_name, namespace_name, table_name);
         }
 
         /// Restart failed UNIQUE/FK/CHECK validation after administrative repair
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/constraints/retry
         fn retryNamespaceRelationalConstraints(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.retryNamespaceRelationalConstraints(ctx, database_name, namespace_name, table_name);
         }
 
         /// Read distributed UNIQUE, foreign-key, and CHECK validation coverage
         /// GET /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/constraints/status
         fn getNamespaceRelationalConstraintStatus(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.getNamespaceRelationalConstraintStatus(ctx, database_name, namespace_name, table_name);
         }
 
         /// listCurationProposals
         /// GET /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/curation/proposals
         fn namespaceListCurationProposals(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             const query_params = NamespaceListCurationProposalsParams{
                 .state = try ctx.queryDecoded("state"),
                 .action = try ctx.queryDecoded("action"),
@@ -3324,49 +3269,49 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// proposeCuration
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/curation/proposals
         fn namespaceProposeCuration(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.namespaceProposeCuration(ctx, database_name, namespace_name, table_name);
         }
 
         /// getCurationProposal
         /// GET /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/curation/proposals/{proposalId}
         fn namespaceGetCurationProposal(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const proposal_id = ctx.param("proposalId") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: proposalId" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const proposal_id = ctx.param("proposalId") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: proposalId");
             return impl.namespaceGetCurationProposal(ctx, database_name, namespace_name, table_name, proposal_id);
         }
 
         /// acceptCurationProposal
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/curation/proposals/{proposalId}:accept
         fn namespaceAcceptCurationProposal(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const proposal_id = ctx.param("proposalId") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: proposalId" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const proposal_id = ctx.param("proposalId") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: proposalId");
             return impl.namespaceAcceptCurationProposal(ctx, database_name, namespace_name, table_name, proposal_id);
         }
 
         /// rejectCurationProposal
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/curation/proposals/{proposalId}:reject
         fn namespaceRejectCurationProposal(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const proposal_id = ctx.param("proposalId") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: proposalId" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const proposal_id = ctx.param("proposalId") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: proposalId");
             return impl.namespaceRejectCurationProposal(ctx, database_name, namespace_name, table_name, proposal_id);
         }
 
         /// Retrieve a document by key from an explicit namespace table
         /// GET /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/documents/{key}
         fn lookupNamespaceTableDocument(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const key = ctx.param("key") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: key");
             const query_params = LookupNamespaceTableDocumentParams{
                 .fields = try ctx.queryDecoded("fields"),
                 .artifact_view = try ctx.queryDecoded("artifact_view"),
@@ -3379,10 +3324,10 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// List a bounded page of entity consumer replay progress
         /// GET /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/entities/{key}/progress
         fn namespaceListEntityResolverProgress(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const key = ctx.param("key") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: key");
             const query_params = NamespaceListEntityResolverProgressParams{
                 .limit = try ctx.queryDecoded("limit"),
                 .cursor = try ctx.queryDecoded("cursor"),
@@ -3393,198 +3338,198 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// list entity resolver state
         /// GET /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/entities/{key}/redirects
         fn namespaceListEntityResolverState(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const key = ctx.param("key") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: key");
             return impl.namespaceListEntityResolverState(ctx, database_name, namespace_name, table_name, key);
         }
 
         /// pinEntitiesDistinct
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/entities/{key}:distinct
         fn namespacePinEntitiesDistinct(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const key = ctx.param("key") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: key");
             return impl.namespacePinEntitiesDistinct(ctx, database_name, namespace_name, table_name, key);
         }
 
         /// merge entity
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/entities/{key}:merge
         fn namespaceMergeEntity(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const key = ctx.param("key") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: key");
             return impl.namespaceMergeEntity(ctx, database_name, namespace_name, table_name, key);
         }
 
         /// suppress entity
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/entities/{key}:suppress
         fn namespaceSuppressEntity(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const key = ctx.param("key") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: key");
             return impl.namespaceSuppressEntity(ctx, database_name, namespace_name, table_name, key);
         }
 
         /// unmerge entity
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/entities/{key}:unmerge
         fn namespaceUnmergeEntity(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const key = ctx.param("key") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: key");
             return impl.namespaceUnmergeEntity(ctx, database_name, namespace_name, table_name, key);
         }
 
         /// unsuppress entity
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/entities/{key}:unsuppress
         fn namespaceUnsuppressEntity(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const key = ctx.param("key") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: key");
             return impl.namespaceUnsuppressEntity(ctx, database_name, namespace_name, table_name, key);
         }
 
         /// Inspect an index alias
         /// GET /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/index-aliases/{aliasName}
         fn getNamespaceTableIndexAlias(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const alias_name = ctx.param("aliasName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: aliasName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const alias_name = ctx.param("aliasName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: aliasName");
             return impl.getNamespaceTableIndexAlias(ctx, database_name, namespace_name, table_name, alias_name);
         }
 
         /// Atomically create or swap an index alias
         /// PUT /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/index-aliases/{aliasName}
         fn putNamespaceTableIndexAlias(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const alias_name = ctx.param("aliasName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: aliasName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const alias_name = ctx.param("aliasName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: aliasName");
             return impl.putNamespaceTableIndexAlias(ctx, database_name, namespace_name, table_name, alias_name);
         }
 
         /// Conditionally delete an index alias
         /// DELETE /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/index-aliases/{aliasName}
         fn deleteNamespaceTableIndexAlias(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const alias_name = ctx.param("aliasName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: aliasName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const alias_name = ctx.param("aliasName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: aliasName");
             return impl.deleteNamespaceTableIndexAlias(ctx, database_name, namespace_name, table_name, alias_name);
         }
 
         /// List indexes for an explicit namespace table
         /// GET /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes
         fn listNamespaceTableIndexes(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.listNamespaceTableIndexes(ctx, database_name, namespace_name, table_name);
         }
 
         /// Get index details for an explicit namespace table
         /// GET /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName}
         fn getNamespaceTableIndex(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const index_name = ctx.param("indexName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: indexName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const index_name = ctx.param("indexName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: indexName");
             return impl.getNamespaceTableIndex(ctx, database_name, namespace_name, table_name, index_name);
         }
 
         /// Add an index to an explicit namespace table
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName}
         fn createNamespaceTableIndex(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const index_name = ctx.param("indexName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: indexName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const index_name = ctx.param("indexName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: indexName");
             return impl.createNamespaceTableIndex(ctx, database_name, namespace_name, table_name, index_name);
         }
 
         /// Drop an index from an explicit namespace table
         /// DELETE /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName}
         fn dropNamespaceTableIndex(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const index_name = ctx.param("indexName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: indexName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const index_name = ctx.param("indexName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: indexName");
             return impl.dropNamespaceTableIndex(ctx, database_name, namespace_name, table_name, index_name);
         }
 
         /// Execute a graph metric operational action
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName}/graph-metrics/{metricName}:{action}
         fn executeNamespaceTableGraphMetricAction(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const index_name = ctx.param("indexName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: indexName" });
-            const metric_name = ctx.param("metricName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: metricName" });
-            const action = ctx.param("action") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: action" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const index_name = ctx.param("indexName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: indexName");
+            const metric_name = ctx.param("metricName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: metricName");
+            const action = ctx.param("action") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: action");
             return impl.executeNamespaceTableGraphMetricAction(ctx, database_name, namespace_name, table_name, index_name, metric_name, action);
         }
 
         /// Observe an exact index publication in an explicit namespace
         /// GET /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName}/publication
         fn getNamespaceTableIndexPublication(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const index_name = ctx.param("indexName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: indexName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const index_name = ctx.param("indexName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: indexName");
             return impl.getNamespaceTableIndexPublication(ctx, database_name, namespace_name, table_name, index_name);
         }
 
         /// Repair an index generation
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName}/repair
         fn repairNamespaceIndex(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const index_name = ctx.param("indexName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: indexName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const index_name = ctx.param("indexName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: indexName");
             return impl.repairNamespaceIndex(ctx, database_name, namespace_name, table_name, index_name);
         }
 
         /// Retry a failed index build
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/indexes/{indexName}/retry
         fn retryNamespaceIndex(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const index_name = ctx.param("indexName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: indexName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const index_name = ctx.param("indexName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: indexName");
             return impl.retryNamespaceIndex(ctx, database_name, namespace_name, table_name, index_name);
         }
 
         /// Read table privacy policy and coverage
         /// GET /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy
         fn getNamespaceTablePrivacy(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.getNamespaceTablePrivacy(ctx, database_name, namespace_name, table_name);
         }
 
         /// Apply table privacy policy
         /// PUT /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy
         fn putNamespaceTablePrivacy(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.putNamespaceTablePrivacy(ctx, database_name, namespace_name, table_name);
         }
 
         /// List current privacy findings
         /// GET /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy/findings
         fn listNamespaceTablePrivacyFindings(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             const query_params = ListNamespaceTablePrivacyFindingsParams{
                 .cursor = try ctx.queryDecoded("cursor"),
                 .document = try ctx.queryDecoded("document"),
@@ -3599,115 +3544,115 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// List current privacy findings with body filters
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy/findings
         fn queryNamespaceTablePrivacyFindings(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.queryNamespaceTablePrivacyFindings(ctx, database_name, namespace_name, table_name);
         }
 
         /// Inspect a bounded sample without saving the policy
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy/preview
         fn previewNamespaceTablePrivacy(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.previewNamespaceTablePrivacy(ctx, database_name, namespace_name, table_name);
         }
 
         /// Start a durable privacy rescan
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy/scans
         fn startNamespaceTablePrivacyScan(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.startNamespaceTablePrivacyScan(ctx, database_name, namespace_name, table_name);
         }
 
         /// Read privacy scan progress
         /// GET /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/privacy/scans/{scanId}
         fn getNamespaceTablePrivacyScan(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const scan_id = ctx.param("scanId") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: scanId" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const scan_id = ctx.param("scanId") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: scanId");
             return impl.getNamespaceTablePrivacyScan(ctx, database_name, namespace_name, table_name, scan_id);
         }
 
         /// Query an explicit namespace table
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/query
         fn queryNamespaceTable(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.queryNamespaceTable(ctx, database_name, namespace_name, table_name);
         }
 
         /// Rename catalog resource
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/rename
         fn renameNamespaceTable(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.renameNamespaceTable(ctx, database_name, namespace_name, table_name);
         }
 
         /// list resolvers
         /// GET /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers
         fn namespaceListResolvers(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.namespaceListResolvers(ctx, database_name, namespace_name, table_name);
         }
 
         /// get resolver
         /// GET /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}
         fn namespaceGetResolver(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const resolver_name = ctx.param("resolverName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: resolverName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const resolver_name = ctx.param("resolverName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: resolverName");
             return impl.namespaceGetResolver(ctx, database_name, namespace_name, table_name, resolver_name);
         }
 
         /// drop resolver identity
         /// DELETE /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}
         fn namespaceDropResolverIdentity(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const resolver_name = ctx.param("resolverName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: resolverName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const resolver_name = ctx.param("resolverName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: resolverName");
             return impl.namespaceDropResolverIdentity(ctx, database_name, namespace_name, table_name, resolver_name);
         }
 
         /// list resolver redirects
         /// GET /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}/redirects
         fn namespaceListResolverRedirects(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const resolver_name = ctx.param("resolverName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: resolverName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const resolver_name = ctx.param("resolverName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: resolverName");
             return impl.namespaceListResolverRedirects(ctx, database_name, namespace_name, table_name, resolver_name);
         }
 
         /// merge resolver keys
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}/redirects
         fn namespaceMergeResolverKeys(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const resolver_name = ctx.param("resolverName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: resolverName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const resolver_name = ctx.param("resolverName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: resolverName");
             return impl.namespaceMergeResolverKeys(ctx, database_name, namespace_name, table_name, resolver_name);
         }
 
         /// unmerge resolver key
         /// DELETE /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}/redirects/{key}
         fn namespaceUnmergeResolverKey(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const resolver_name = ctx.param("resolverName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: resolverName" });
-            const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const resolver_name = ctx.param("resolverName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: resolverName");
+            const key = ctx.param("key") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: key");
             const query_params = NamespaceUnmergeResolverKeyParams{
                 .pin_distinct = try ctx.queryDecoded("pin_distinct"),
             };
@@ -3717,10 +3662,10 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// list resolver reviews
         /// GET /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}/reviews
         fn namespaceListResolverReviews(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const resolver_name = ctx.param("resolverName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: resolverName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const resolver_name = ctx.param("resolverName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: resolverName");
             const query_params = NamespaceListResolverReviewsParams{
                 .cursor = try ctx.queryDecoded("cursor"),
                 .limit = try ctx.queryDecoded("limit"),
@@ -3731,241 +3676,217 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// review resolver mention
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}/reviews/{reviewId}
         fn namespaceReviewResolverMention(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const resolver_name = ctx.param("resolverName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: resolverName" });
-            const review_id = ctx.param("reviewId") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: reviewId" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const resolver_name = ctx.param("resolverName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: resolverName");
+            const review_id = ctx.param("reviewId") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: reviewId");
             return impl.namespaceReviewResolverMention(ctx, database_name, namespace_name, table_name, resolver_name, review_id);
         }
 
         /// list resolver suppressions
         /// GET /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}/suppressions
         fn namespaceListResolverSuppressions(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const resolver_name = ctx.param("resolverName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: resolverName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const resolver_name = ctx.param("resolverName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: resolverName");
             return impl.namespaceListResolverSuppressions(ctx, database_name, namespace_name, table_name, resolver_name);
         }
 
         /// suppress resolver keys
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}/suppressions
         fn namespaceSuppressResolverKeys(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const resolver_name = ctx.param("resolverName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: resolverName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const resolver_name = ctx.param("resolverName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: resolverName");
             return impl.namespaceSuppressResolverKeys(ctx, database_name, namespace_name, table_name, resolver_name);
         }
 
         /// unsuppress resolver key
         /// DELETE /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}/suppressions/{key}
         fn namespaceUnsuppressResolverKey(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const resolver_name = ctx.param("resolverName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: resolverName" });
-            const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const resolver_name = ctx.param("resolverName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: resolverName");
+            const key = ctx.param("key") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: key");
             return impl.namespaceUnsuppressResolverKey(ctx, database_name, namespace_name, table_name, resolver_name, key);
         }
 
         /// set resolver namespace
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}:namespace
         fn namespaceSetResolverNamespace(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const resolver_name = ctx.param("resolverName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: resolverName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const resolver_name = ctx.param("resolverName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: resolverName");
             return impl.namespaceSetResolverNamespace(ctx, database_name, namespace_name, table_name, resolver_name);
         }
 
         /// render resolver key
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}:render
         fn namespaceRenderResolverKey(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const resolver_name = ctx.param("resolverName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: resolverName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const resolver_name = ctx.param("resolverName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: resolverName");
             return impl.namespaceRenderResolverKey(ctx, database_name, namespace_name, table_name, resolver_name);
         }
 
         /// resolve resolver query
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/resolvers/{resolverName}:resolve
         fn namespaceResolveResolverQuery(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const resolver_name = ctx.param("resolverName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: resolverName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const resolver_name = ctx.param("resolverName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: resolverName");
             return impl.namespaceResolveResolverQuery(ctx, database_name, namespace_name, table_name, resolver_name);
         }
 
         /// Restore an explicit namespace table from backup
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/restore
         fn restoreNamespaceTable(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.restoreNamespaceTable(ctx, database_name, namespace_name, table_name);
         }
 
         /// Atomically replace or delete version-conditional typed rows
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/rows/mutate
         fn mutateNamespaceRelationalRows(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.mutateNamespaceRelationalRows(ctx, database_name, namespace_name, table_name);
         }
 
         /// Query projected typed relational rows
         /// POST /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/rows/query
         fn queryNamespaceRelationalRows(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.queryNamespaceRelationalRows(ctx, database_name, namespace_name, table_name);
         }
 
         /// Replace a table's schema
         /// PUT /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/schema
         fn updateNamespaceTableSchema(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.updateNamespaceTableSchema(ctx, database_name, namespace_name, table_name);
         }
 
         /// Patch a table's schema
         /// PATCH /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/schema
         fn patchNamespaceTableSchema(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.patchNamespaceTableSchema(ctx, database_name, namespace_name, table_name);
         }
 
         /// Observe an exact namespaced validation-only schema publication
         /// GET /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/schema/publication
         fn getNamespaceSchemaValidationPublication(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.getNamespaceSchemaValidationPublication(ctx, database_name, namespace_name, table_name);
         }
 
         /// Set namespace tablespace
         /// PUT /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/tablespace
         fn setNamespaceTableTablespace(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
             return impl.setNamespaceTableTablespace(ctx, table_name, database_name, namespace_name);
         }
 
         /// Clear namespace tablespace
         /// DELETE /databases/{databaseName}/namespaces/{namespaceName}/tables/{tableName}/tablespace
         fn clearNamespaceTableTablespace(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
             return impl.clearNamespaceTableTablespace(ctx, table_name, database_name, namespace_name);
         }
 
         /// Set namespace tablespace
         /// PUT /databases/{databaseName}/namespaces/{namespaceName}/tablespace
         fn setNamespaceTablespace(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
             return impl.setNamespaceTablespace(ctx, database_name, namespace_name);
         }
 
         /// Clear namespace tablespace
         /// DELETE /databases/{databaseName}/namespaces/{namespaceName}/tablespace
         fn clearNamespaceTablespace(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
-            const namespace_name = ctx.param("namespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: namespaceName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
+            const namespace_name = ctx.param("namespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: namespaceName");
             return impl.clearNamespaceTablespace(ctx, database_name, namespace_name);
         }
 
         /// Rename catalog resource
         /// POST /databases/{databaseName}/rename
         fn renameDatabase(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
             return impl.renameDatabase(ctx, database_name);
         }
 
         /// Set database tablespace
         /// PUT /databases/{databaseName}/tablespace
         fn setDatabaseTablespace(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
             return impl.setDatabaseTablespace(ctx, database_name);
         }
 
         /// Clear database tablespace
         /// DELETE /databases/{databaseName}/tablespace
         fn clearDatabaseTablespace(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const database_name = ctx.param("databaseName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: databaseName" });
+            const database_name = ctx.param("databaseName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: databaseName");
             return impl.clearDatabaseTablespace(ctx, database_name);
-        }
-
-        /// Standalone evaluation endpoint
-        /// POST /eval
-        fn evaluate(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.evaluate(ctx);
-        }
-
-        /// List graphs
-        /// GET /graphs
-        fn listGraphs(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.listGraphs(ctx);
         }
 
         /// Get graph
         /// GET /graphs/{graphName}
         fn getGraph(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const graph_name = ctx.param("graphName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: graphName" });
+            const graph_name = ctx.param("graphName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: graphName");
             return impl.getGraph(ctx, graph_name);
         }
 
         /// Create graph
         /// POST /graphs/{graphName}
         fn createGraph(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const graph_name = ctx.param("graphName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: graphName" });
+            const graph_name = ctx.param("graphName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: graphName");
             return impl.createGraph(ctx, graph_name);
         }
 
         /// Update graph definition
         /// PUT /graphs/{graphName}
         fn updateGraph(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const graph_name = ctx.param("graphName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: graphName" });
+            const graph_name = ctx.param("graphName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: graphName");
             return impl.updateGraph(ctx, graph_name);
         }
 
         /// Drop graph
         /// DELETE /graphs/{graphName}
         fn dropGraph(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const graph_name = ctx.param("graphName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: graphName" });
+            const graph_name = ctx.param("graphName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: graphName");
             return impl.dropGraph(ctx, graph_name);
         }
 
         /// Execute Cypher against a named graph
         /// POST /graphs/{graphName}/query
         fn executeGraphQuery(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const graph_name = ctx.param("graphName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: graphName" });
+            const graph_name = ctx.param("graphName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: graphName");
             return impl.executeGraphQuery(ctx, graph_name);
-        }
-
-        /// Perform a global query
-        /// POST /query
-        fn globalQuery(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.globalQuery(ctx);
-        }
-
-        /// Restore multiple tables from a backup
-        /// POST /restore
-        fn restore(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.restore(ctx);
         }
 
         /// List durable restore jobs
@@ -3983,138 +3904,78 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// Get durable restore job status
         /// GET /restore/jobs/{job_id}
         fn getRestoreJob(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const job_id = ctx.param("job_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: job_id" });
+            const job_id = ctx.param("job_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: job_id");
             return impl.getRestoreJob(ctx, job_id);
         }
 
         /// Request cooperative restore cancellation
         /// DELETE /restore/jobs/{job_id}
         fn cancelRestoreJob(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const job_id = ctx.param("job_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: job_id" });
+            const job_id = ctx.param("job_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: job_id");
             return impl.cancelRestoreJob(ctx, job_id);
-        }
-
-        /// List secrets status
-        /// GET /secrets
-        fn listSecrets(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.listSecrets(ctx);
         }
 
         /// Store a secret
         /// PUT /secrets/{key}
         fn putSecret(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
+            const key = ctx.param("key") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: key");
             return impl.putSecret(ctx, key);
         }
 
         /// Delete a secret
         /// DELETE /secrets/{key}
         fn deleteSecret(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
+            const key = ctx.param("key") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: key");
             return impl.deleteSecret(ctx, key);
-        }
-
-        /// Publish or remove a durable SQL setting
-        /// POST /settings
-        fn administerSqlSettings(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.administerSqlSettings(ctx);
-        }
-
-        /// List saved query sources
-        /// GET /sources
-        fn listQuerySources(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.listQuerySources(ctx);
         }
 
         /// Get saved query source
         /// GET /sources/{sourceName}
         fn getQuerySource(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const source_name = ctx.param("sourceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: sourceName" });
+            const source_name = ctx.param("sourceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: sourceName");
             return impl.getQuerySource(ctx, source_name);
         }
 
         /// Create saved query source
         /// POST /sources/{sourceName}
         fn createQuerySource(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const source_name = ctx.param("sourceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: sourceName" });
+            const source_name = ctx.param("sourceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: sourceName");
             return impl.createQuerySource(ctx, source_name);
         }
 
         /// Drop saved query source
         /// DELETE /sources/{sourceName}
         fn dropQuerySource(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const source_name = ctx.param("sourceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: sourceName" });
+            const source_name = ctx.param("sourceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: sourceName");
             return impl.dropQuerySource(ctx, source_name);
-        }
-
-        /// Execute a SQL statement
-        /// POST /sql
-        fn executeSQL(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.executeSQL(ctx);
-        }
-
-        /// Open a durable idle HTTP SQL connection
-        /// POST /sql/connections
-        fn openSQLConnection(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.openSQLConnection(ctx);
         }
 
         /// Close an idle SQL connection and its prepared resources
         /// DELETE /sql/connections/{connection_id}
         fn closeSQLConnection(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const connection_id = ctx.param("connection_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: connection_id" });
+            const connection_id = ctx.param("connection_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: connection_id");
             return impl.closeSQLConnection(ctx, connection_id);
         }
 
         /// Receive and acknowledge committed SQL notifications
         /// POST /sql/connections/{connection_id}/notifications
         fn pollSQLNotifications(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const connection_id = ctx.param("connection_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: connection_id" });
+            const connection_id = ctx.param("connection_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: connection_id");
             return impl.pollSQLNotifications(ctx, connection_id);
-        }
-
-        /// Observe an exact retained SQL catalog operation
-        /// POST /sql/operations/status
-        fn getSQLCatalogOperation(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.getSQLCatalogOperation(ctx);
-        }
-
-        /// Create a durable prepared SQL resource
-        /// POST /sql/prepared
-        fn prepareSQL(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.prepareSQL(ctx);
         }
 
         /// Release a durable prepared SQL resource
         /// DELETE /sql/prepared/{prepared_id}
         fn closePreparedSQL(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const prepared_id = ctx.param("prepared_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: prepared_id" });
+            const prepared_id = ctx.param("prepared_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: prepared_id");
             return impl.closePreparedSQL(ctx, prepared_id);
         }
 
         /// Execute a durable prepared SQL resource
         /// POST /sql/prepared/{prepared_id}/execute
         fn executePreparedSQL(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const prepared_id = ctx.param("prepared_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: prepared_id" });
+            const prepared_id = ctx.param("prepared_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: prepared_id");
             return impl.executePreparedSQL(ctx, prepared_id);
-        }
-
-        /// Get cluster status
-        /// GET /status
-        fn getStatus(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.getStatus(ctx);
-        }
-
-        /// Approve a physical store-root signing identity
-        /// POST /store-roots/enroll
-        fn enrollStoreRoot(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.enrollStoreRoot(ctx);
-        }
-
-        /// Check one exact physical store-root enrollment
-        /// POST /store-roots/enrollment-status
-        fn getStoreRootEnrollmentStatus(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.getStoreRootEnrollmentStatus(ctx);
         }
 
         /// List all tables
@@ -4132,144 +3993,144 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// Get table details
         /// GET /tables/{tableName}
         fn getTable(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.getTable(ctx, table_name);
         }
 
         /// Create a new table
         /// POST /tables/{tableName}
         fn createTable(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.createTable(ctx, table_name);
         }
 
         /// Drop a table
         /// DELETE /tables/{tableName}
         fn dropTable(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.dropTable(ctx, table_name);
         }
 
         /// List table artifact enrichments
         /// GET /tables/{tableName}/artifacts
         fn listArtifactEnrichments(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.listArtifactEnrichments(ctx, table_name);
         }
 
         /// Register or replace an artifact enrichment
         /// PUT /tables/{tableName}/artifacts/{artifactName}/enrichment
         fn putArtifactEnrichment(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const artifact_name = ctx.param("artifactName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: artifactName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const artifact_name = ctx.param("artifactName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: artifactName");
             return impl.putArtifactEnrichment(ctx, table_name, artifact_name);
         }
 
         /// Delete an artifact enrichment
         /// DELETE /tables/{tableName}/artifacts/{artifactName}/enrichment
         fn deleteArtifactEnrichment(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const artifact_name = ctx.param("artifactName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: artifactName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const artifact_name = ctx.param("artifactName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: artifactName");
             return impl.deleteArtifactEnrichment(ctx, table_name, artifact_name);
         }
 
         /// Replace a compatible artifact model
         /// PATCH /tables/{tableName}/artifacts/{artifactName}/enrichment
         fn replaceArtifactModel(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const artifact_name = ctx.param("artifactName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: artifactName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const artifact_name = ctx.param("artifactName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: artifactName");
             return impl.replaceArtifactModel(ctx, table_name, artifact_name);
         }
 
         /// Reprocess a derived artifact across a table range
         /// POST /tables/{tableName}/artifacts/{artifactName}/reprocess
         fn reprocessDocumentArtifactRange(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const artifact_name = ctx.param("artifactName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: artifactName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const artifact_name = ctx.param("artifactName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: artifactName");
             return impl.reprocessDocumentArtifactRange(ctx, table_name, artifact_name);
         }
 
         /// Create a derived document artifact reprocess job
         /// POST /tables/{tableName}/artifacts/{artifactName}/reprocess-jobs
         fn startDocumentArtifactReprocessJob(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const artifact_name = ctx.param("artifactName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: artifactName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const artifact_name = ctx.param("artifactName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: artifactName");
             return impl.startDocumentArtifactReprocessJob(ctx, table_name, artifact_name);
         }
 
         /// Get derived document artifact reprocess job status
         /// GET /tables/{tableName}/artifacts/{artifactName}/reprocess-jobs/{jobId}
         fn getDocumentArtifactReprocessJob(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const artifact_name = ctx.param("artifactName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: artifactName" });
-            const job_id = ctx.param("jobId") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: jobId" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const artifact_name = ctx.param("artifactName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: artifactName");
+            const job_id = ctx.param("jobId") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: jobId");
             return impl.getDocumentArtifactReprocessJob(ctx, table_name, artifact_name, job_id);
         }
 
         /// Advance a derived document artifact reprocess job
         /// POST /tables/{tableName}/artifacts/{artifactName}/reprocess-jobs/{jobId}/advance
         fn advanceDocumentArtifactReprocessJob(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const artifact_name = ctx.param("artifactName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: artifactName" });
-            const job_id = ctx.param("jobId") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: jobId" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const artifact_name = ctx.param("artifactName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: artifactName");
+            const job_id = ctx.param("jobId") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: jobId");
             return impl.advanceDocumentArtifactReprocessJob(ctx, table_name, artifact_name, job_id);
         }
 
         /// Cancel a derived document artifact reprocess job
         /// POST /tables/{tableName}/artifacts/{artifactName}/reprocess-jobs/{jobId}/cancel
         fn cancelDocumentArtifactReprocessJob(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const artifact_name = ctx.param("artifactName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: artifactName" });
-            const job_id = ctx.param("jobId") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: jobId" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const artifact_name = ctx.param("artifactName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: artifactName");
+            const job_id = ctx.param("jobId") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: jobId");
             return impl.cancelDocumentArtifactReprocessJob(ctx, table_name, artifact_name, job_id);
         }
 
         /// Backup a table
         /// POST /tables/{tableName}/backup
         fn backupTable(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.backupTable(ctx, table_name);
         }
 
         /// Perform batch inserts and deletes on a table
         /// POST /tables/{tableName}/batch
         fn batchWrite(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.batchWrite(ctx, table_name);
         }
 
         /// Repair version-conditional rows after failed or diagnosed constraint activation
         /// POST /tables/{tableName}/constraints/repair
         fn repairRelationalConstraints(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.repairRelationalConstraints(ctx, table_name);
         }
 
         /// Retire unique and foreign-key definitions safely
         /// POST /tables/{tableName}/constraints/retire
         fn retireRelationalConstraints(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.retireRelationalConstraints(ctx, table_name);
         }
 
         /// Restart failed UNIQUE/FK/CHECK validation after administrative repair
         /// POST /tables/{tableName}/constraints/retry
         fn retryRelationalConstraints(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.retryRelationalConstraints(ctx, table_name);
         }
 
         /// Read distributed UNIQUE, foreign-key, and CHECK validation coverage
         /// GET /tables/{tableName}/constraints/status
         fn getRelationalConstraintStatus(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.getRelationalConstraintStatus(ctx, table_name);
         }
 
         /// listCurationProposals
         /// GET /tables/{tableName}/curation/proposals
         fn listCurationProposals(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             const query_params = ListCurationProposalsParams{
                 .state = try ctx.queryDecoded("state"),
                 .action = try ctx.queryDecoded("action"),
@@ -4282,60 +4143,60 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// proposeCuration
         /// POST /tables/{tableName}/curation/proposals
         fn proposeCuration(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.proposeCuration(ctx, table_name);
         }
 
         /// getCurationProposal
         /// GET /tables/{tableName}/curation/proposals/{proposalId}
         fn getCurationProposal(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const proposal_id = ctx.param("proposalId") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: proposalId" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const proposal_id = ctx.param("proposalId") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: proposalId");
             return impl.getCurationProposal(ctx, table_name, proposal_id);
         }
 
         /// acceptCurationProposal
         /// POST /tables/{tableName}/curation/proposals/{proposalId}:accept
         fn acceptCurationProposal(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const proposal_id = ctx.param("proposalId") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: proposalId" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const proposal_id = ctx.param("proposalId") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: proposalId");
             return impl.acceptCurationProposal(ctx, table_name, proposal_id);
         }
 
         /// rejectCurationProposal
         /// POST /tables/{tableName}/curation/proposals/{proposalId}:reject
         fn rejectCurationProposal(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const proposal_id = ctx.param("proposalId") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: proposalId" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const proposal_id = ctx.param("proposalId") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: proposalId");
             return impl.rejectCurationProposal(ctx, table_name, proposal_id);
         }
 
         /// Find generated artifacts that consumed a source document
         /// POST /tables/{tableName}/dependencies/impact
         fn analyzeDependencyImpact(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.analyzeDependencyImpact(ctx, table_name);
         }
 
         /// Adopt stored write destinations with the current credential
         /// POST /tables/{tableName}/destination-authorization
         fn reauthorizeTableDestinations(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.reauthorizeTableDestinations(ctx, table_name);
         }
 
         /// Scan documents in a table within a key range
         /// POST /tables/{tableName}/documents
         fn scanKeys(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.scanKeys(ctx, table_name);
         }
 
         /// Retrieve a document by key
         /// GET /tables/{tableName}/documents/{key}
         fn lookupKey(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const key = ctx.param("key") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: key");
             const query_params = LookupKeyParams{
                 .fields = try ctx.queryDecoded("fields"),
                 .artifact_view = try ctx.queryDecoded("artifact_view"),
@@ -4348,8 +4209,8 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// List derived document artifact manifests
         /// GET /tables/{tableName}/documents/{key}/artifacts
         fn listDocumentArtifactManifests(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const key = ctx.param("key") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: key");
             const query_params = ListDocumentArtifactManifestsParams{
                 .detail = try ctx.queryDecoded("detail"),
             };
@@ -4359,9 +4220,9 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// Inspect a derived document artifact manifest
         /// GET /tables/{tableName}/documents/{key}/artifacts/{artifactName}
         fn getDocumentArtifactManifest(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
-            const artifact_name = ctx.param("artifactName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: artifactName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const key = ctx.param("key") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: key");
+            const artifact_name = ctx.param("artifactName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: artifactName");
             const query_params = GetDocumentArtifactManifestParams{
                 .detail = try ctx.queryDecoded("detail"),
             };
@@ -4371,9 +4232,9 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// Inspect an artifact's context dependencies and freshness
         /// GET /tables/{tableName}/documents/{key}/artifacts/{artifactName}/dependencies
         fn getArtifactDependencies(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
-            const artifact_name = ctx.param("artifactName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: artifactName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const key = ctx.param("key") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: key");
+            const artifact_name = ctx.param("artifactName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: artifactName");
             const query_params = GetArtifactDependenciesParams{
                 .freshness = try ctx.queryDecoded("freshness"),
                 .wait_timeout_ms = try ctx.queryDecoded("wait_timeout_ms"),
@@ -4384,24 +4245,24 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// Reprocess a derived artifact
         /// POST /tables/{tableName}/documents/{key}/artifacts/{artifactName}/reprocess
         fn reprocessDocumentArtifact(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
-            const artifact_name = ctx.param("artifactName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: artifactName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const key = ctx.param("key") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: key");
+            const artifact_name = ctx.param("artifactName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: artifactName");
             return impl.reprocessDocumentArtifact(ctx, table_name, key, artifact_name);
         }
 
         /// Count enrichment outputs by origin
         /// POST /tables/{tableName}/enrichments/counts
         fn countEnrichmentOutputs(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.countEnrichmentOutputs(ctx, table_name);
         }
 
         /// List a bounded page of entity consumer replay progress
         /// GET /tables/{tableName}/entities/{key}/progress
         fn listEntityResolverProgress(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const key = ctx.param("key") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: key");
             const query_params = ListEntityResolverProgressParams{
                 .limit = try ctx.queryDecoded("limit"),
                 .cursor = try ctx.queryDecoded("cursor"),
@@ -4412,175 +4273,175 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// list entity resolver state
         /// GET /tables/{tableName}/entities/{key}/redirects
         fn listEntityResolverState(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const key = ctx.param("key") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: key");
             return impl.listEntityResolverState(ctx, table_name, key);
         }
 
         /// pinEntitiesDistinct
         /// POST /tables/{tableName}/entities/{key}:distinct
         fn pinEntitiesDistinct(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const key = ctx.param("key") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: key");
             return impl.pinEntitiesDistinct(ctx, table_name, key);
         }
 
         /// merge entity
         /// POST /tables/{tableName}/entities/{key}:merge
         fn mergeEntity(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const key = ctx.param("key") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: key");
             return impl.mergeEntity(ctx, table_name, key);
         }
 
         /// suppress entity
         /// POST /tables/{tableName}/entities/{key}:suppress
         fn suppressEntity(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const key = ctx.param("key") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: key");
             return impl.suppressEntity(ctx, table_name, key);
         }
 
         /// unmerge entity
         /// POST /tables/{tableName}/entities/{key}:unmerge
         fn unmergeEntity(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const key = ctx.param("key") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: key");
             return impl.unmergeEntity(ctx, table_name, key);
         }
 
         /// unsuppress entity
         /// POST /tables/{tableName}/entities/{key}:unsuppress
         fn unsuppressEntity(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const key = ctx.param("key") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: key");
             return impl.unsuppressEntity(ctx, table_name, key);
         }
 
         /// Inspect an index alias
         /// GET /tables/{tableName}/index-aliases/{aliasName}
         fn getTableIndexAlias(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const alias_name = ctx.param("aliasName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: aliasName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const alias_name = ctx.param("aliasName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: aliasName");
             return impl.getTableIndexAlias(ctx, table_name, alias_name);
         }
 
         /// Atomically create or swap an index alias
         /// PUT /tables/{tableName}/index-aliases/{aliasName}
         fn putTableIndexAlias(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const alias_name = ctx.param("aliasName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: aliasName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const alias_name = ctx.param("aliasName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: aliasName");
             return impl.putTableIndexAlias(ctx, table_name, alias_name);
         }
 
         /// Conditionally delete an index alias
         /// DELETE /tables/{tableName}/index-aliases/{aliasName}
         fn deleteTableIndexAlias(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const alias_name = ctx.param("aliasName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: aliasName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const alias_name = ctx.param("aliasName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: aliasName");
             return impl.deleteTableIndexAlias(ctx, table_name, alias_name);
         }
 
         /// List all indexes for a table
         /// GET /tables/{tableName}/indexes
         fn listIndexes(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.listIndexes(ctx, table_name);
         }
 
         /// Get index details
         /// GET /tables/{tableName}/indexes/{indexName}
         fn getIndex(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const index_name = ctx.param("indexName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: indexName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const index_name = ctx.param("indexName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: indexName");
             return impl.getIndex(ctx, table_name, index_name);
         }
 
         /// Add an index to a table
         /// POST /tables/{tableName}/indexes/{indexName}
         fn createIndex(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const index_name = ctx.param("indexName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: indexName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const index_name = ctx.param("indexName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: indexName");
             return impl.createIndex(ctx, table_name, index_name);
         }
 
         /// Drop an index from a table
         /// DELETE /tables/{tableName}/indexes/{indexName}
         fn dropIndex(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const index_name = ctx.param("indexName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: indexName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const index_name = ctx.param("indexName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: indexName");
             return impl.dropIndex(ctx, table_name, index_name);
         }
 
         /// Execute a graph metric operational action
         /// POST /tables/{tableName}/indexes/{indexName}/graph-metrics/{metricName}:{action}
         fn executeGraphMetricAction(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const index_name = ctx.param("indexName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: indexName" });
-            const metric_name = ctx.param("metricName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: metricName" });
-            const action = ctx.param("action") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: action" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const index_name = ctx.param("indexName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: indexName");
+            const metric_name = ctx.param("metricName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: metricName");
+            const action = ctx.param("action") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: action");
             return impl.executeGraphMetricAction(ctx, table_name, index_name, metric_name, action);
         }
 
         /// Observe an exact index publication
         /// GET /tables/{tableName}/indexes/{indexName}/publication
         fn getIndexPublication(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const index_name = ctx.param("indexName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: indexName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const index_name = ctx.param("indexName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: indexName");
             return impl.getIndexPublication(ctx, table_name, index_name);
         }
 
         /// Repair an index generation
         /// POST /tables/{tableName}/indexes/{indexName}/repair
         fn repairIndex(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const index_name = ctx.param("indexName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: indexName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const index_name = ctx.param("indexName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: indexName");
             return impl.repairIndex(ctx, table_name, index_name);
         }
 
         /// Retry a failed index build
         /// POST /tables/{tableName}/indexes/{indexName}/retry
         fn retryIndex(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const index_name = ctx.param("indexName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: indexName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const index_name = ctx.param("indexName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: indexName");
             return impl.retryIndex(ctx, table_name, index_name);
         }
 
         /// getLakeCatalog
         /// GET /tables/{tableName}/lake/catalog
         fn getLakeCatalog(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.getLakeCatalog(ctx, table_name);
         }
 
         /// initializeLakeCatalog
         /// POST /tables/{tableName}/lake/catalog
         fn initializeLakeCatalog(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.initializeLakeCatalog(ctx, table_name);
         }
 
         /// ingestLakeChanges
         /// POST /tables/{tableName}/lake/changes
         fn ingestLakeChanges(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.ingestLakeChanges(ctx, table_name);
         }
 
         /// commitLakeCatalog
         /// POST /tables/{tableName}/lake/commits
         fn commitLakeCatalog(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.commitLakeCatalog(ctx, table_name);
         }
 
         /// getLakeCommitOutcome
         /// GET /tables/{tableName}/lake/commits/{commitId}
         fn getLakeCommitOutcome(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const commit_id = ctx.param("commitId") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: commitId" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const commit_id = ctx.param("commitId") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: commitId");
             const query_params = GetLakeCommitOutcomeParams{
-                .request_hash = (try ctx.queryDecoded("request_hash")) orelse return ctx.status(400).json(.{ .@"error" = "missing_query_param", .message = "Missing required query parameter: request_hash" }),
+                .request_hash = (try ctx.queryDecoded("request_hash")) orelse return openApiMissingParameter(ctx, "missing_query_param", "Missing required query parameter: request_hash"),
             };
             return impl.getLakeCommitOutcome(ctx, table_name, commit_id, query_params);
         }
@@ -4588,35 +4449,35 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// Maintain a writable Iceberg table
         /// POST /tables/{tableName}/lake/maintenance
         fn maintainLakeTable(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.maintainLakeTable(ctx, table_name);
         }
 
         /// Synchronize data from external sources (Shopify, Postgres, S3) using a linear merge
         /// POST /tables/{tableName}/merge
         fn linearMerge(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.linearMerge(ctx, table_name);
         }
 
         /// Read table privacy policy and coverage
         /// GET /tables/{tableName}/privacy
         fn getTablePrivacy(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.getTablePrivacy(ctx, table_name);
         }
 
         /// Apply table privacy policy
         /// PUT /tables/{tableName}/privacy
         fn putTablePrivacy(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.putTablePrivacy(ctx, table_name);
         }
 
         /// List current privacy findings
         /// GET /tables/{tableName}/privacy/findings
         fn listTablePrivacyFindings(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             const query_params = ListTablePrivacyFindingsParams{
                 .cursor = try ctx.queryDecoded("cursor"),
                 .document = try ctx.queryDecoded("document"),
@@ -4631,136 +4492,136 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// List current privacy findings with body filters
         /// POST /tables/{tableName}/privacy/findings
         fn queryTablePrivacyFindings(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.queryTablePrivacyFindings(ctx, table_name);
         }
 
         /// Inspect a bounded sample without saving the policy
         /// POST /tables/{tableName}/privacy/preview
         fn previewTablePrivacy(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.previewTablePrivacy(ctx, table_name);
         }
 
         /// Start a durable privacy rescan
         /// POST /tables/{tableName}/privacy/scans
         fn startTablePrivacyScan(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.startTablePrivacyScan(ctx, table_name);
         }
 
         /// Read privacy scan progress
         /// GET /tables/{tableName}/privacy/scans/{scanId}
         fn getTablePrivacyScan(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const scan_id = ctx.param("scanId") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: scanId" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const scan_id = ctx.param("scanId") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: scanId");
             return impl.getTablePrivacyScan(ctx, table_name, scan_id);
         }
 
         /// Query a specific table
         /// POST /tables/{tableName}/query
         fn queryTable(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.queryTable(ctx, table_name);
         }
 
         /// Start a durable index control job
         /// POST /tables/{tableName}/repair/control-jobs
         fn startTableRepairControlJob(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.startTableRepairControlJob(ctx, table_name);
         }
 
         /// List table repair issues
         /// POST /tables/{tableName}/repair/issues
         fn listTableRepairIssues(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.listTableRepairIssues(ctx, table_name);
         }
 
         /// Start a durable table repair job
         /// POST /tables/{tableName}/repair/jobs
         fn startTableRepairJob(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.startTableRepairJob(ctx, table_name);
         }
 
         /// Get a table repair job
         /// GET /tables/{tableName}/repair/jobs/{jobId}
         fn getTableRepairJob(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const job_id = ctx.param("jobId") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: jobId" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const job_id = ctx.param("jobId") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: jobId");
             return impl.getTableRepairJob(ctx, table_name, job_id);
         }
 
         /// Advance a table repair job
         /// POST /tables/{tableName}/repair/jobs/{jobId}/advance
         fn advanceTableRepairJob(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const job_id = ctx.param("jobId") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: jobId" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const job_id = ctx.param("jobId") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: jobId");
             return impl.advanceTableRepairJob(ctx, table_name, job_id);
         }
 
         /// Cancel a table repair job
         /// POST /tables/{tableName}/repair/jobs/{jobId}/cancel
         fn cancelTableRepairJob(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const job_id = ctx.param("jobId") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: jobId" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const job_id = ctx.param("jobId") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: jobId");
             return impl.cancelTableRepairJob(ctx, table_name, job_id);
         }
 
         /// Run a bounded table repair pass
         /// POST /tables/{tableName}/repair/run
         fn runTableRepair(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.runTableRepair(ctx, table_name);
         }
 
         /// list resolvers
         /// GET /tables/{tableName}/resolvers
         fn listResolvers(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.listResolvers(ctx, table_name);
         }
 
         /// get resolver
         /// GET /tables/{tableName}/resolvers/{resolverName}
         fn getResolver(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const resolver_name = ctx.param("resolverName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: resolverName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const resolver_name = ctx.param("resolverName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: resolverName");
             return impl.getResolver(ctx, table_name, resolver_name);
         }
 
         /// drop resolver identity
         /// DELETE /tables/{tableName}/resolvers/{resolverName}
         fn dropResolverIdentity(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const resolver_name = ctx.param("resolverName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: resolverName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const resolver_name = ctx.param("resolverName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: resolverName");
             return impl.dropResolverIdentity(ctx, table_name, resolver_name);
         }
 
         /// list resolver redirects
         /// GET /tables/{tableName}/resolvers/{resolverName}/redirects
         fn listResolverRedirects(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const resolver_name = ctx.param("resolverName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: resolverName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const resolver_name = ctx.param("resolverName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: resolverName");
             return impl.listResolverRedirects(ctx, table_name, resolver_name);
         }
 
         /// merge resolver keys
         /// POST /tables/{tableName}/resolvers/{resolverName}/redirects
         fn mergeResolverKeys(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const resolver_name = ctx.param("resolverName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: resolverName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const resolver_name = ctx.param("resolverName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: resolverName");
             return impl.mergeResolverKeys(ctx, table_name, resolver_name);
         }
 
         /// unmerge resolver key
         /// DELETE /tables/{tableName}/resolvers/{resolverName}/redirects/{key}
         fn unmergeResolverKey(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const resolver_name = ctx.param("resolverName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: resolverName" });
-            const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const resolver_name = ctx.param("resolverName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: resolverName");
+            const key = ctx.param("key") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: key");
             const query_params = UnmergeResolverKeyParams{
                 .pin_distinct = try ctx.queryDecoded("pin_distinct"),
             };
@@ -4770,8 +4631,8 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// list resolver reviews
         /// GET /tables/{tableName}/resolvers/{resolverName}/reviews
         fn listResolverReviews(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const resolver_name = ctx.param("resolverName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: resolverName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const resolver_name = ctx.param("resolverName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: resolverName");
             const query_params = ListResolverReviewsParams{
                 .cursor = try ctx.queryDecoded("cursor"),
                 .limit = try ctx.queryDecoded("limit"),
@@ -4782,86 +4643,86 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// review resolver mention
         /// POST /tables/{tableName}/resolvers/{resolverName}/reviews/{reviewId}
         fn reviewResolverMention(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const resolver_name = ctx.param("resolverName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: resolverName" });
-            const review_id = ctx.param("reviewId") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: reviewId" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const resolver_name = ctx.param("resolverName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: resolverName");
+            const review_id = ctx.param("reviewId") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: reviewId");
             return impl.reviewResolverMention(ctx, table_name, resolver_name, review_id);
         }
 
         /// list resolver suppressions
         /// GET /tables/{tableName}/resolvers/{resolverName}/suppressions
         fn listResolverSuppressions(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const resolver_name = ctx.param("resolverName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: resolverName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const resolver_name = ctx.param("resolverName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: resolverName");
             return impl.listResolverSuppressions(ctx, table_name, resolver_name);
         }
 
         /// suppress resolver keys
         /// POST /tables/{tableName}/resolvers/{resolverName}/suppressions
         fn suppressResolverKeys(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const resolver_name = ctx.param("resolverName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: resolverName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const resolver_name = ctx.param("resolverName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: resolverName");
             return impl.suppressResolverKeys(ctx, table_name, resolver_name);
         }
 
         /// unsuppress resolver key
         /// DELETE /tables/{tableName}/resolvers/{resolverName}/suppressions/{key}
         fn unsuppressResolverKey(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const resolver_name = ctx.param("resolverName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: resolverName" });
-            const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const resolver_name = ctx.param("resolverName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: resolverName");
+            const key = ctx.param("key") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: key");
             return impl.unsuppressResolverKey(ctx, table_name, resolver_name, key);
         }
 
         /// set resolver namespace
         /// POST /tables/{tableName}/resolvers/{resolverName}:namespace
         fn setResolverNamespace(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const resolver_name = ctx.param("resolverName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: resolverName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const resolver_name = ctx.param("resolverName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: resolverName");
             return impl.setResolverNamespace(ctx, table_name, resolver_name);
         }
 
         /// render resolver key
         /// POST /tables/{tableName}/resolvers/{resolverName}:render
         fn renderResolverKey(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const resolver_name = ctx.param("resolverName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: resolverName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const resolver_name = ctx.param("resolverName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: resolverName");
             return impl.renderResolverKey(ctx, table_name, resolver_name);
         }
 
         /// resolve resolver query
         /// POST /tables/{tableName}/resolvers/{resolverName}:resolve
         fn resolveResolverQuery(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const resolver_name = ctx.param("resolverName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: resolverName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const resolver_name = ctx.param("resolverName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: resolverName");
             return impl.resolveResolverQuery(ctx, table_name, resolver_name);
         }
 
         /// Restore a table from backup
         /// POST /tables/{tableName}/restore
         fn restoreTable(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.restoreTable(ctx, table_name);
         }
 
         /// Atomically replace or delete version-conditional typed rows
         /// POST /tables/{tableName}/rows/mutate
         fn mutateRelationalRows(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.mutateRelationalRows(ctx, table_name);
         }
 
         /// Query projected typed relational rows
         /// POST /tables/{tableName}/rows/query
         fn queryRelationalRows(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.queryRelationalRows(ctx, table_name);
         }
 
         /// Replace a table's schema
         /// PUT /tables/{tableName}/schema
         fn updateSchema(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             const query_params = UpdateSchemaParams{
                 .rewrite = try ctx.queryDecoded("rewrite"),
             };
@@ -4871,7 +4732,7 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// Patch a table's schema
         /// PATCH /tables/{tableName}/schema
         fn patchSchema(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             const query_params = PatchSchemaParams{
                 .rewrite = try ctx.queryDecoded("rewrite"),
             };
@@ -4881,77 +4742,59 @@ pub fn ServerRouter(comptime Impl: type) type {
         /// Observe an exact validation-only schema publication
         /// GET /tables/{tableName}/schema/publication
         fn getSchemaValidationPublication(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.getSchemaValidationPublication(ctx, table_name);
         }
 
         /// Create or resume a table storage migration job
         /// POST /tables/{tableName}/storage/migrations
         fn createTableStorageMigration(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
             return impl.createTableStorageMigration(ctx, table_name);
         }
 
         /// Read a table storage migration receipt
         /// GET /tables/{tableName}/storage/migrations/{jobId}
         fn getTableStorageMigration(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const job_id = ctx.param("jobId") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: jobId" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const job_id = ctx.param("jobId") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: jobId");
             return impl.getTableStorageMigration(ctx, table_name, job_id);
         }
 
         /// Advance, publish or cancel a table storage migration job
         /// POST /tables/{tableName}/storage/migrations/{jobId}
         fn advanceTableStorageMigration(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
-            const job_id = ctx.param("jobId") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: jobId" });
+            const table_name = ctx.param("tableName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tableName");
+            const job_id = ctx.param("jobId") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: jobId");
             return impl.advanceTableStorageMigration(ctx, table_name, job_id);
-        }
-
-        /// List tablespaces
-        /// GET /tablespaces
-        fn listTablespaces(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.listTablespaces(ctx);
         }
 
         /// Get tablespace
         /// GET /tablespaces/{tablespaceName}
         fn getTablespace(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const tablespace_name = ctx.param("tablespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tablespaceName" });
+            const tablespace_name = ctx.param("tablespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tablespaceName");
             return impl.getTablespace(ctx, tablespace_name);
         }
 
         /// Create tablespace
         /// POST /tablespaces/{tablespaceName}
         fn createTablespace(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const tablespace_name = ctx.param("tablespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tablespaceName" });
+            const tablespace_name = ctx.param("tablespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tablespaceName");
             return impl.createTablespace(ctx, tablespace_name);
         }
 
         /// Drop tablespace
         /// DELETE /tablespaces/{tablespaceName}
         fn dropTablespace(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const tablespace_name = ctx.param("tablespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tablespaceName" });
+            const tablespace_name = ctx.param("tablespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tablespaceName");
             return impl.dropTablespace(ctx, tablespace_name);
         }
 
         /// Rename catalog resource
         /// POST /tablespaces/{tablespaceName}/rename
         fn renameTablespace(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const tablespace_name = ctx.param("tablespaceName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tablespaceName" });
+            const tablespace_name = ctx.param("tablespaceName") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: tablespaceName");
             return impl.renameTablespace(ctx, tablespace_name);
-        }
-
-        /// List transaction sessions
-        /// GET /transactions
-        fn listTransactionSessions(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.listTransactionSessions(ctx);
-        }
-
-        /// Begin a transaction session
-        /// POST /transactions/begin
-        fn beginTransaction(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.beginTransaction(ctx);
         }
 
         /// Clean up expired transaction sessions
@@ -4963,80 +4806,74 @@ pub fn ServerRouter(comptime Impl: type) type {
             return impl.cleanupTransactionSessions(ctx, query_params);
         }
 
-        /// Commit an OCC transaction
-        /// POST /transactions/commit
-        fn commitTransaction(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.commitTransaction(ctx);
-        }
-
         /// Get transaction session details
         /// GET /transactions/{transaction_id}
         fn getTransactionSession(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const transaction_id = ctx.param("transaction_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: transaction_id" });
+            const transaction_id = ctx.param("transaction_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: transaction_id");
             return impl.getTransactionSession(ctx, transaction_id);
         }
 
         /// Abort a transaction session
         /// POST /transactions/{transaction_id}/abort
         fn abortTransactionSession(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const transaction_id = ctx.param("transaction_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: transaction_id" });
+            const transaction_id = ctx.param("transaction_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: transaction_id");
             return impl.abortTransactionSession(ctx, transaction_id);
         }
 
         /// Commit a transaction session
         /// POST /transactions/{transaction_id}/commit
         fn commitTransactionSession(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const transaction_id = ctx.param("transaction_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: transaction_id" });
+            const transaction_id = ctx.param("transaction_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: transaction_id");
             return impl.commitTransactionSession(ctx, transaction_id);
         }
 
         /// Stage a transaction delete
         /// POST /transactions/{transaction_id}/delete
         fn stageTransactionDelete(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const transaction_id = ctx.param("transaction_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: transaction_id" });
+            const transaction_id = ctx.param("transaction_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: transaction_id");
             return impl.stageTransactionDelete(ctx, transaction_id);
         }
 
         /// Stage a transaction read version
         /// POST /transactions/{transaction_id}/read
         fn stageTransactionRead(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const transaction_id = ctx.param("transaction_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: transaction_id" });
+            const transaction_id = ctx.param("transaction_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: transaction_id");
             return impl.stageTransactionRead(ctx, transaction_id);
         }
 
         /// Create a transaction savepoint
         /// POST /transactions/{transaction_id}/savepoints
         fn createTransactionSavepoint(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const transaction_id = ctx.param("transaction_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: transaction_id" });
+            const transaction_id = ctx.param("transaction_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: transaction_id");
             return impl.createTransactionSavepoint(ctx, transaction_id);
         }
 
         /// Roll back a transaction session to a savepoint
         /// POST /transactions/{transaction_id}/savepoints/{savepoint_id}/rollback
         fn rollbackTransactionSavepoint(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const transaction_id = ctx.param("transaction_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: transaction_id" });
-            const savepoint_id = ctx.param("savepoint_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: savepoint_id" });
+            const transaction_id = ctx.param("transaction_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: transaction_id");
+            const savepoint_id = ctx.param("savepoint_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: savepoint_id");
             return impl.rollbackTransactionSavepoint(ctx, transaction_id, savepoint_id);
         }
 
         /// Stage a transaction commit request
         /// POST /transactions/{transaction_id}/stage
         fn stageTransactionSession(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const transaction_id = ctx.param("transaction_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: transaction_id" });
+            const transaction_id = ctx.param("transaction_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: transaction_id");
             return impl.stageTransactionSession(ctx, transaction_id);
         }
 
         /// Inspect your transaction receipt
         /// GET /transactions/{transaction_id}/status
         fn getTransactionStatus(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const transaction_id = ctx.param("transaction_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: transaction_id" });
+            const transaction_id = ctx.param("transaction_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: transaction_id");
             return impl.getTransactionStatus(ctx, transaction_id);
         }
 
         /// Stage a transaction write
         /// POST /transactions/{transaction_id}/write
         fn stageTransactionWrite(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const transaction_id = ctx.param("transaction_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: transaction_id" });
+            const transaction_id = ctx.param("transaction_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: transaction_id");
             return impl.stageTransactionWrite(ctx, transaction_id);
         }
     };

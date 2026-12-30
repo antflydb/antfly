@@ -17,6 +17,7 @@
 //! supplies an authenticated full catalog cut and pins its metadata authority.
 //! No peer transport, native table writer, or retained snapshot is admitted.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const snapshot_files = @import("../storage/snapshot_files.zig");
 const local = @import("antfly_local_sources");
 const metadata = @import("../metadata/api.zig");
@@ -58,7 +59,7 @@ pub const CohortSelection = cohort_selection.CohortSelection;
 const CohortSelectionRecord = cohort_selection.CohortSelectionRecord;
 
 fn requireRotationTicket(a: std.mem.Allocator, encoded: []const u8, plan: managed_file.Plan, reporter: u64, sequence: u64, selection: CohortSelection, wrapping: ReplicaCheckpointWrappingIds) ![32]u8 {
-    const parsed = try std.json.parseFromSlice(managed_file.Ticket, a, encoded, .{ .duplicate_field_behavior = .@"error" });
+    const parsed = try record_reader.parseFromSlice(managed_file.Ticket, a, encoded, .{ .duplicate_field_behavior = .@"error" });
     defer parsed.deinit();
     const ticket = parsed.value;
     try ticket.validate(a);
@@ -457,7 +458,7 @@ pub const Node = struct {
     pub fn stageManagedFileRotation(self: Node, a: std.mem.Allocator, io: std.Io, owner: ManagedFileOwnerRef, mounted_ticket: managed_file.Ticket, operator_secret: []const u8, catalog: ManagedFileCatalog, context: RequestContext, input: RotationStage) !void {
         const encoded = try self.fetchManagedFileRotation(a, io, mounted_ticket, catalog, context, .{ .sequence = input.sequence });
         defer a.free(encoded);
-        const parsed = try std.json.parseFromSlice(managed_file.Ticket, a, encoded, .{});
+        const parsed = try record_reader.parseFromSlice(managed_file.Ticket, a, encoded, .{});
         defer parsed.deinit();
         if (parsed.value.entry.previous_selection) |previous| {
             try Replica.requireRotationFloor(previous.request, try self.readCohortSelection(a, io, mounted_ticket.entry.plan));
@@ -485,7 +486,7 @@ pub const Node = struct {
     fn fencedRotationTicket(self: Node, a: std.mem.Allocator, io: std.Io, ticket: managed_file.Ticket, catalog: ManagedFileCatalog, context: RequestContext, sequence: u64) !std.json.Parsed(managed_file.Ticket) {
         const encoded = try self.fetchManagedFileRotation(a, io, ticket, catalog, context, .{ .sequence = sequence, .recovery = true });
         defer a.free(encoded);
-        const parsed = try std.json.parseFromSlice(managed_file.Ticket, a, encoded, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
+        const parsed = try record_reader.parseFromSlice(managed_file.Ticket, a, encoded, .{ .allocate = .alloc_always, .duplicate_field_behavior = .@"error" });
         errdefer parsed.deinit();
         try parsed.value.validate(a);
         if (parsed.value.reporter != ticket.reporter or !std.meta.eql(parsed.value.entry.plan, ticket.entry.plan))
@@ -538,7 +539,7 @@ pub const Node = struct {
         const bytes = try catalog.call(catalog.ptr, a, context, .{ .managed_cohort_attestation_scope = request });
         defer a.free(bytes);
         if (bytes.len > cohort.max_attestation_bytes) return error.CatalogCommandTooLarge;
-        const parsed = try std.json.parseFromSlice(cohort.Scope, a, bytes, .{});
+        const parsed = try record_reader.parseFromSlice(cohort.Scope, a, bytes, .{});
         defer parsed.deinit();
         var scope = parsed.value;
         const key_id = scope.attestation_pq_key_id;
@@ -559,7 +560,7 @@ pub const Node = struct {
         const bytes = try catalog.call(catalog.ptr, a, context, .{ .managed_file_offer_assignment = request });
         defer a.free(bytes);
         if (bytes.len > managed_file.max_offer_bytes) return error.CatalogCommandTooLarge;
-        const parsed = try std.json.parseFromSlice(managed_file.OfferRequest, a, bytes, .{});
+        const parsed = try record_reader.parseFromSlice(managed_file.OfferRequest, a, bytes, .{});
         defer parsed.deinit();
         if (!std.meta.eql(parsed.value, expected) or !std.meta.eql(parsed.value.slot.identity, request.identity)) return error.StoreRootEnrollmentChanged;
         const path = try self.registry.keyringPath(a, io, .{ .bytes = expected.scope.primary_policy });
@@ -1047,7 +1048,7 @@ pub const ManagedFileSweep = struct {
         const bytes = try catalog.call(catalog.ptr, a, context, .{ .managed_file_work_page = request });
         defer a.free(bytes);
         if (bytes.len > page_size * 512) return error.InvalidManagedFileWorkPage;
-        const page = try std.json.parseFromSlice(managed_file.WorkPage, a, bytes, .{});
+        const page = try record_reader.parseFromSlice(managed_file.WorkPage, a, bytes, .{});
         defer page.deinit();
         try page.value.validate(request);
 
@@ -1075,7 +1076,7 @@ pub const ManagedFileSweep = struct {
         const bytes = try catalog.call(catalog.ptr, a, context, .{ .managed_raft_bootstrap_ticket = request });
         defer a.free(bytes);
         if (bytes.len > managed_file.max_bootstrap_ticket_bytes) return error.CatalogCommandTooLarge;
-        const ticket = try std.json.parseFromSlice(managed_file.BootstrapTicket, a, bytes, .{});
+        const ticket = try record_reader.parseFromSlice(managed_file.BootstrapTicket, a, bytes, .{});
         defer ticket.deinit();
         const plan = ticket.value.file.entry.plan;
         if (plan.group.namespace.table_id != item.table_id or !std.mem.eql(u8, &plan.expected.file_id, &item.file_id))
@@ -1102,7 +1103,7 @@ pub const ManagedFileSweep = struct {
         try context.ensureActive();
         const result = try catalog.call(catalog.ptr, a, context, .{ .managed_table_file = .{ .acknowledge = .{ .plan = plan, .installed = ack } } });
         defer a.free(result);
-        const status = try std.json.parseFromSlice(managed_file.Status, a, result, .{});
+        const status = try record_reader.parseFromSlice(managed_file.Status, a, result, .{});
         defer status.deinit();
         if (status.value.phase != .installed or !std.mem.eql(u8, &status.value.file_id, &item.file_id)) return error.MetadataMutationOutcomeUnknown;
     }
@@ -1149,7 +1150,7 @@ fn prepareReservedFile(a: std.mem.Allocator, io: std.Io, node: Node, ticket: man
         .selection_generation = generation orelse 0,
     }, &output));
     defer abi.antfly_storage_owner_buffer_destroy(&output);
-    const parsed = try std.json.parseFromSlice(?managed_file.Acknowledgment, a, output.slice(), .{});
+    const parsed = try record_reader.parseFromSlice(?managed_file.Acknowledgment, a, output.slice(), .{});
     defer parsed.deinit();
     return parsed.value;
 }
@@ -1979,7 +1980,7 @@ pub const ManagedFileOwnerRef = struct {
             .operator_secret = .fromSlice(secret),
         }, &output));
         defer abi.antfly_storage_owner_buffer_destroy(&output);
-        const parsed = try std.json.parseFromSlice(managed_file.Acknowledgment, a, output.slice(), .{});
+        const parsed = try record_reader.parseFromSlice(managed_file.Acknowledgment, a, output.slice(), .{});
         defer parsed.deinit();
         return parsed.value;
     }
@@ -3542,7 +3543,7 @@ pub const Replica = struct {
         defer dir.close(io);
         const stored = try dir.readFileAlloc(io, "rotation.json", a, .limited(managed_file.max_command_bytes));
         defer a.free(stored);
-        const parsed = try std.json.parseFromSlice(managed_file.Rotation, a, stored, .{});
+        const parsed = try record_reader.parseFromSlice(managed_file.Rotation, a, stored, .{});
         defer parsed.deinit();
         const intent = parsed.value;
         if (!intent.local_capture or intent.sequence != sequence) return error.InvalidManagedApplyIdentity;

@@ -178,11 +178,7 @@ pub fn validateCanonicalValueForSchemaAndLayout(
             if (!cell.is_json or cell.is_null) continue;
             try validateCanonicalJsonCell(alloc, cell.value.bytes_val, table_schema.requires_jsonb_display);
         }
-        std.mem.sort(row_codec.Cell, cells, table_schema.relational_columns, struct {
-            fn lessThan(columns: []const schema.RelationalColumn, lhs: row_codec.Cell, rhs: row_codec.Cell) bool {
-                return std.mem.lessThan(u8, columns[lhs.ordinal].name, columns[rhs.ordinal].name);
-            }
-        }.lessThan);
+        row_codec.sortCellsByName(cells, table_schema.relational_columns);
         const computed_hash = try document_content_hash.hashRelationalSparseCellsCanonicalWithLayout(alloc, cells, table_schema, layout);
         if (!std.mem.eql(u8, &stored_hash, &computed_hash)) return error.RelationalRowSemanticHashMismatch;
         return;

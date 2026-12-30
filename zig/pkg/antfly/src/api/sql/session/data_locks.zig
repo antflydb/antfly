@@ -17,6 +17,7 @@
 //! controls. Each accepting leader replaces caller-supplied metadata cuts with
 //! a fresh linearizable observation before it appends an ordinary owner entry.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const native = local.storage_pessimistic_lock_control;
 const authority = @import("../../../system_catalog/lock_authority.zig");
@@ -195,7 +196,7 @@ fn requireAbortedReference(server: *Server, a: A, context: operation.RequestCont
     const bytes = try server.source.systemCatalog(a, private, .{ .sql_prepared_read = .{ .operation = control.owner.operation_id } });
     defer a.free(bytes);
     if (bytes.len > registry.max_bytes + 4096) return error.InvalidSqlBackendResponse;
-    var parsed = try std.json.parseFromSlice(registry.Snapshot, a, bytes, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice(registry.Snapshot, a, bytes, .{ .allocate = .alloc_always });
     defer parsed.deinit();
     if (parsed.value.records.len != 1 or !std.mem.eql(u8, &std.fmt.bytesToHex(parsed.value.incarnation, .lower), &control.owner.metadata_incarnation)) return error.ExternalTransactionDecisionChanged;
     const record = parsed.value.records[0];
@@ -387,13 +388,13 @@ fn observeOnce(server: *Server, a: A, context: operation.RequestContext, table: 
             var response = try client.fetchGroupLookupWithOptions(route.remote.base_uri, group, table, "", null, "read_index", try context.remainingTimeoutMs(), &cancellation, .{ .sql_lock_query_json = raw, .catalog_route_fence = if (fence) |value| if (value.route.execution == .native_local) value else null else null });
             defer response.deinit(a);
             if (response.body.len > 65536) return error.InvalidSqlBackendResponse;
-            return std.json.parseFromSliceLeaky(native.Snapshot, a, response.body, .{ .allocate = .alloc_always });
+            return record_reader.parseFromSliceLeaky(native.Snapshot, a, response.body, .{ .allocate = .alloc_always });
         }
     }
     var response = (try reads.lookupGroupLocal(a, group, table, "", .{ .relation_owner_minter = minter, .sql_lock_query_json = raw, .execution_deadline_ns = (try context.platformDeadline()).deadline_ns, .cancellation = context.cancellation }, .read_index)) orelse return error.GroupLeaderUnavailable;
     defer response.deinit(a);
     if (response.json.len > 65536) return error.InvalidSqlBackendResponse;
-    return std.json.parseFromSliceLeaky(native.Snapshot, a, response.json, .{ .allocate = .alloc_always });
+    return record_reader.parseFromSliceLeaky(native.Snapshot, a, response.json, .{ .allocate = .alloc_always });
 }
 
 /// At most one native mutation per pass. A terminal control can be
@@ -488,7 +489,7 @@ fn beforeMetadataMutationAt(server: *Server, backing: A, context: operation.Requ
             .{ .data_retire = .{ .generation = generation, .native = state } };
         const acknowledged = try server.source.systemCatalog(a, private, .{ .sql_lock_mutate = ack });
         defer a.free(acknowledged);
-        const outcome = try std.json.parseFromSliceLeaky(?authority.outcomes.Outcome, a, acknowledged, .{});
+        const outcome = try record_reader.parseFromSliceLeaky(?authority.outcomes.Outcome, a, acknowledged, .{});
         _ = try (outcome orelse return error.MetadataMutationOutcomeUnknown).result();
         return false;
     }
@@ -580,7 +581,7 @@ fn readLockSnapshot(server: *Server, a: A, private: operation.RequestContext, qu
     };
     defer a.free(bytes);
     if (max_bytes) |limit| if (bytes.len > limit) return error.InvalidSqlBackendResponse;
-    return std.json.parseFromSliceLeaky(authority.Snapshot, a, bytes, .{ .allocate = .alloc_always });
+    return record_reader.parseFromSliceLeaky(authority.Snapshot, a, bytes, .{ .allocate = .alloc_always });
 }
 
 /// Freeze every native lock participant into the same manifest as row intents,
@@ -734,7 +735,7 @@ pub fn transactionQuantum(server: *Server, backing: A, context: operation.Reques
                         const request: authority.Request = .{ .admission = .{ .head = metadata.head, .nonce = nonce }, .incarnation = query.incarnation, .standalone = query.standalone, .actor = query.actor, .database = query.database, .backend = query.backend.?, .operation = .{ .data_retire = .{ .generation = ref.admission.generation, .native = cut } } };
                         phase = .metadata_retire;
                         const raw = try server.source.systemCatalog(a, private, .{ .sql_lock_mutate = request });
-                        const result = (try std.json.parseFromSliceLeaky(?authority.outcomes.Outcome, a, raw, .{})) orelse return error.MetadataMutationOutcomeUnknown;
+                        const result = (try record_reader.parseFromSliceLeaky(?authority.outcomes.Outcome, a, raw, .{})) orelse return error.MetadataMutationOutcomeUnknown;
                         _ = try result.result();
                         return false;
                     };
@@ -777,7 +778,7 @@ pub fn transactionQuantum(server: *Server, backing: A, context: operation.Reques
             try server.embedding_provider_runtime.io.randomSecure(&nonce);
             const request: authority.Request = .{ .admission = .{ .head = metadata.head, .nonce = nonce }, .incarnation = query.incarnation, .standalone = query.standalone, .actor = query.actor, .database = query.database, .backend = query.backend.?, .operation = .{ .data_handoff = .{ .generation = ref.admission.generation, .native = cut } } };
             const bytes = try server.source.systemCatalog(a, private, .{ .sql_lock_mutate = request });
-            const outcome = (try std.json.parseFromSliceLeaky(?authority.outcomes.Outcome, a, bytes, .{})) orelse return error.MetadataMutationOutcomeUnknown;
+            const outcome = (try record_reader.parseFromSliceLeaky(?authority.outcomes.Outcome, a, bytes, .{})) orelse return error.MetadataMutationOutcomeUnknown;
             _ = try outcome.result();
             return false;
         };
@@ -791,7 +792,7 @@ fn submitLostDirectory(server: *Server, a: A, context: operation.RequestContext,
     try server.embedding_provider_runtime.io.randomSecure(&nonce);
     const request: authority.Request = .{ .admission = .{ .head = observed.head, .nonce = nonce }, .incarnation = query.incarnation, .standalone = query.standalone, .actor = query.actor, .database = query.database, .backend = query.backend.?, .operation = .{ .native_retire = .{ .generation = generation, .source_group_id = route.route.group_id, .query = .{ .table_id = route.table_id, .physical_pin = pin }, .decision = decision, .handoff = handoff } } };
     const raw = try server.source.systemCatalog(a, context, .{ .sql_lock_mutate = request });
-    const outcome = (try std.json.parseFromSliceLeaky(?authority.outcomes.Outcome, a, raw, .{})) orelse return error.MetadataMutationOutcomeUnknown;
+    const outcome = (try record_reader.parseFromSliceLeaky(?authority.outcomes.Outcome, a, raw, .{})) orelse return error.MetadataMutationOutcomeUnknown;
     _ = try outcome.result();
 }
 
@@ -912,7 +913,7 @@ fn savepointQuantumChecked(server: *Server, a: A, context: operation.RequestCont
             request.operation = .{ .data_enroll = .{ .command = command, .transaction = part.admission.transaction, .spec = spec } };
             phase.* = .enroll;
             const bytes = try server.source.systemCatalog(a, private, .{ .sql_lock_mutate = request });
-            const outcome = (try std.json.parseFromSliceLeaky(?authority.outcomes.Outcome, a, bytes, .{})) orelse return error.MetadataMutationOutcomeUnknown;
+            const outcome = (try record_reader.parseFromSliceLeaky(?authority.outcomes.Outcome, a, bytes, .{})) orelse return error.MetadataMutationOutcomeUnknown;
             _ = try outcome.result();
             return false;
         }
@@ -992,7 +993,7 @@ pub fn abandonedPrivateQuantum(server: *Server, a: A, context: operation.Request
     try server.embedding_provider_runtime.io.randomSecure(&nonce);
     const request: authority.Request = .{ .abandoned_private = selected, .admission = .{ .head = cut.head, .nonce = nonce }, .incarnation = first_query.incarnation, .standalone = first_query.standalone, .database = first_query.database, .actor = first_query.actor, .backend = part.admission.source.lease.backend, .operation = .{ .data_retire = .{ .generation = part.admission.generation, .native = observed } } };
     const raw = try server.source.systemCatalog(a, controlContext(context), .{ .sql_lock_mutate = request });
-    const outcome = try std.json.parseFromSliceLeaky(?authority.outcomes.Outcome, a, raw, .{});
+    const outcome = try record_reader.parseFromSliceLeaky(?authority.outcomes.Outcome, a, raw, .{});
     _ = try (outcome orelse return error.MetadataMutationOutcomeUnknown).result();
     return false;
 }

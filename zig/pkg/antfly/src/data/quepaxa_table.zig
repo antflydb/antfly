@@ -18,6 +18,7 @@
 //! Receiver for routed shard mutations produced by ProvisionedTableWriteSource.
 //! The durable group application ID pins the baseline row codec.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const WindowedKey = @import("quepaxa").WindowedKey;
 const request_identity = @import("../replication/request_identity.zig");
 const writes = @import("antfly_source_root").antfly_sources.table_writes;
@@ -1916,13 +1917,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const bytes = try lease.readRelationalTopologyJson(a, mode);
             defer a.free(bytes);
             const fence = if (is_source) fence: {
-                var progress = try std.json.parseFromSlice(?Handoff.PruneProgress, a, bytes, .{});
+                var progress = try record_reader.parseFromSlice(?Handoff.PruneProgress, a, bytes, .{});
                 defer progress.deinit();
                 const value = progress.value orelse return error.SplitSourceProjectionNotReady;
                 if (!value.complete) return error.SplitSourceProjectionNotReady;
                 break :fence value.fence;
             } else fence: {
-                var completed = try std.json.parseFromSlice(?Topology.Fence, a, bytes, .{});
+                var completed = try record_reader.parseFromSlice(?Topology.Fence, a, bytes, .{});
                 defer completed.deinit();
                 break :fence completed.value orelse return error.SplitBootstrapIncomplete;
             };
@@ -3972,7 +3973,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 self.peer.log.config.application != try self.binding.applicationId() or
                 !owner.identity.eql(.{ .table_id = binding.target.table_id, .shard_id = binding.target.shard_id, .range_id = binding.target.range_id }) or owner.sql_persistence != null or
                 owner.restore_bootstrap_json.len == 0) return error.RestoreStagingScopeChanged;
-            const bootstrap = try std.json.parseFromSlice(restore.OwnerBootstrap, a, owner.restore_bootstrap_json, .{});
+            const bootstrap = try record_reader.parseFromSlice(restore.OwnerBootstrap, a, owner.restore_bootstrap_json, .{});
             defer bootstrap.deinit();
             try bootstrap.value.validate();
             if (!std.mem.eql(u8, bootstrap.value.table_name, table)) return error.RestoreStagingScopeChanged;
@@ -6073,7 +6074,7 @@ fn hasOnlyPlainFullText(a: std.mem.Allocator, indexes_json: []const u8) bool {
         type: []const u8,
         _index_incarnation: ?u64 = null,
     };
-    const parsed = std.json.parseFromSlice(std.json.ArrayHashMap(Index), a, indexes_json, .{}) catch return false;
+    const parsed = record_reader.parseFromSlice(std.json.ArrayHashMap(Index), a, indexes_json, .{}) catch return false;
     defer parsed.deinit();
     for (parsed.value.map.keys(), parsed.value.map.values()) |name, index| {
         if (!std.mem.eql(u8, name, index.name) or !std.mem.eql(u8, index.type, "full_text") or index._index_incarnation == 0)

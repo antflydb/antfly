@@ -16,6 +16,8 @@
 //! Server-written native cursor capabilities; physical owners retain immutable
 //! generations. Store location, incarnation and recipes are checked each page.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const stores = @import("../serverless/artifacts/store.zig");
 const A = std.mem.Allocator;
@@ -172,7 +174,7 @@ pub fn load(a: A, store: *stores.ArtifactStore, identity: Digest, token: []const
         else => return err,
     };
     defer store.allocator.free(bytes);
-    const descriptor = std.json.parseFromSliceLeaky(Descriptor, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    const descriptor = record_reader.parseFromSliceLeaky(Descriptor, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.CatalogGenerationChanged,
     };
@@ -250,7 +252,7 @@ pub fn captureCover(a: A, snapshot: @import("../metadata/api.zig").AdminSnapshot
         } else return error.CatalogGenerationChanged;
         range.* = .{ .group_id = group.group_id, .namespace = .{ .table_id = group.identity_namespace.table_id, .shard_id = group.identity_namespace.shard_id, .range_id = group.identity_namespace.range_id }, .start_key = try a.dupe(u8, record.start_key), .end_key = if (record.end_key) |end| try a.dupe(u8, end) else null };
     }
-    std.mem.sort(Range, cover, {}, struct {
+    stable_sort.sort(Range, cover, {}, struct {
         fn less(_: void, left: Range, right: Range) bool {
             return std.mem.lessThan(u8, left.start_key, right.start_key);
         }

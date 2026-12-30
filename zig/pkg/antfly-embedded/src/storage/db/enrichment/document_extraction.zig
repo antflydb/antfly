@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const Crc32 = @import("antfly_hash").Crc32;
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -1629,7 +1631,7 @@ fn hasStampReceipt(u: Unit, comptime key: []const u8) bool {
     if (raw.len > 8192 or std.mem.indexOf(u8, raw, "\"" ++ key ++ "\"") == null) return false;
     var storage: [2048]u8 = undefined;
     var bounded = std.heap.FixedBufferAllocator.init(&storage);
-    const flags = std.json.parseFromSliceLeaky(struct { panel_footer_match: bool = false, sparse_footer_match: bool = false, grounded_sheet_gap: bool = false, conflicting_label_boxes: bool = false }, bounded.allocator(), raw, .{ .ignore_unknown_fields = true }) catch return false;
+    const flags = record_reader.parseFromSliceLeaky(struct { panel_footer_match: bool = false, sparse_footer_match: bool = false, grounded_sheet_gap: bool = false, conflicting_label_boxes: bool = false }, bounded.allocator(), raw, .{ .ignore_unknown_fields = true }) catch return false;
     return @field(flags, key);
 }
 
@@ -2737,7 +2739,7 @@ fn rotateOcrModel(alloc: Allocator, config: *Config, model: []const u8, recovery
     const visual = !recovery and config.ocr_mode == .visual_descriptions;
     var wire_model = model;
     const next = if (visual and !config.pinned_ocr_reader and raw.len != 0) blk: {
-        const current = try std.json.parseFromSlice(struct { provider: []const u8 }, alloc, raw.*, .{ .ignore_unknown_fields = true });
+        const current = try record_reader.parseFromSlice(struct { provider: []const u8 }, alloc, raw.*, .{ .ignore_unknown_fields = true });
         defer current.deinit();
         if (std.mem.eql(u8, current.value.provider, "antfly")) break :blk try alloc.dupe(u8, model);
         const pin = std.mem.lastIndexOfScalar(u8, model, '@') orelse return error.InvalidEnrichmentExecutionConfig;
@@ -4125,7 +4127,7 @@ fn boolField(object: std.json.ObjectMap, field: []const u8) !?bool {
 }
 
 fn validateReaderConfigJson(alloc: Allocator, raw: []const u8, prompt: []const u8) !void {
-    var parsed = std.json.parseFromSlice(reader_config.Config, alloc, raw, .{
+    var parsed = record_reader.parseFromSlice(reader_config.Config, alloc, raw, .{
         .allocate = .alloc_always,
         // Provider-owned options remain forward-compatible; the fields known
         // to the active reader contract, especially its provider enum and
@@ -5507,7 +5509,7 @@ fn extractPdfTextRegionsFromAnalysisAlloc(
         });
     }
     try cancellation.check();
-    std.mem.sort(TextRegion, regions.items, {}, struct {
+    stable_sort.sort(TextRegion, regions.items, {}, struct {
         fn less(_: void, left: TextRegion, right: TextRegion) bool {
             return left.span[0] < right.span[0];
         }
@@ -5916,7 +5918,7 @@ fn extractPptxAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u
         }
         try parts.append(alloc, .{ .index = slide_index, .text = text });
     }
-    std.mem.sort(OoxmlPart, parts.items, {}, OoxmlPart.lessThan);
+    stable_sort.sort(OoxmlPart, parts.items, {}, OoxmlPart.lessThan);
 
     var units = std.ArrayListUnmanaged(Unit).empty;
     errdefer {
@@ -6031,7 +6033,7 @@ fn extractXlsxAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u
 fn extractZipArchiveAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8) !Result {
     const entries = try zipEntriesAlloc(alloc, bytes);
     defer alloc.free(entries);
-    std.mem.sort(ZipEntry, entries, {}, zipEntryLessThanName);
+    stable_sort.sort(ZipEntry, entries, {}, zipEntryLessThanName);
 
     var units = std.ArrayListUnmanaged(Unit).empty;
     errdefer {

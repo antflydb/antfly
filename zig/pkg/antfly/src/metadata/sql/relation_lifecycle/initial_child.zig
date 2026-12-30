@@ -17,6 +17,7 @@
 //! scope binds the sealed plan, while the lifecycle rows prove it still owns
 //! the names and range at the metadata cut used by the caller.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const fk = @import("../../fk_generation_publication.zig");
 const tables = @import("../../table_manager.zig");
 const records = @import("antfly_local_sources").common_topology_records;
@@ -101,7 +102,7 @@ pub fn load(a: std.mem.Allocator, reader: anytype, group: u64, table: u64, scope
     var key: [512]u8 = undefined;
     const raw = try required(reader, try fk.initialKey(&key, group, table));
     if (raw.len > fk.max_bytes) return error.InvalidGenerationPublication;
-    const job = try std.json.parseFromSliceLeaky(fk.InitialPublication, a, raw, .{ .allocate = .alloc_always });
+    const job = try record_reader.parseFromSliceLeaky(fk.InitialPublication, a, raw, .{ .allocate = .alloc_always });
     return validateJob(a, reader, group, table, scope, use, job);
 }
 

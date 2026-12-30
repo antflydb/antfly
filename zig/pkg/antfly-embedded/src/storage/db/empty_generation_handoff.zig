@@ -17,6 +17,7 @@
 //! fence closes admission before a read-indexed summary is taken. No scan of
 //! historical tombstones occurs in the deterministic Raft apply path.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const topology = @import("relational/integrity/topology_contract.zig");
 const admission = @import("relational/integrity/generation_admission.zig");
 const retirement = @import("relational/integrity/generation_retirement.zig");
@@ -399,7 +400,7 @@ pub fn summaryAllocControlled(alloc: std.mem.Allocator, txn: anytype, namespace:
             return err;
         };
     }
-    std.mem.sort(portable.SourceGenerationAdmissionSummaryEntry, entries.items, {}, struct {
+    stable_sort.sort(portable.SourceGenerationAdmissionSummaryEntry, entries.items, {}, struct {
         fn less(_: void, a: portable.SourceGenerationAdmissionSummaryEntry, b: portable.SourceGenerationAdmissionSummaryEntry) bool {
             const order = std.mem.order(u8, a.child_table_name, b.child_table_name);
             return order == .lt or (order == .eq and std.mem.order(u8, a.constraint_name, b.constraint_name) == .lt);

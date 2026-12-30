@@ -16,6 +16,7 @@
 //! Connection-bound notification control. Polling and acknowledgements never
 //! enter the SQL executor or borrow a command occurrence for replay.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const http = @import("../../http_server.zig");
 const producer = @import("../session/command_producer.zig");
@@ -118,7 +119,7 @@ pub const Owner = struct {
         const bytes = try port.call(port.ptr, a, .{ .sql_lock_read = .{ .incarnation = source.registration.lease.backend.incarnation, .standalone = source.registration.standalone, .actor = actor, .database = source.registration.lease.database, .backend = source.registration.lease.backend, .notifications = if (maximum) |limit| .{ .generation = generation, .maximum = limit } else null } });
         defer a.free(bytes);
         if (bytes.len > 1024 * 1024) return error.InvalidSqlBackendResponse;
-        const result = try std.json.parseFromSliceLeaky(authority.Snapshot, a, bytes, .{ .allocate = .alloc_always });
+        const result = try record_reader.parseFromSliceLeaky(authority.Snapshot, a, bytes, .{ .allocate = .alloc_always });
         if (result.group != source.registration.group or result.standalone != source.registration.standalone or !std.mem.eql(u8, &result.incarnation, &source.registration.lease.backend.incarnation) or !result.notification_capable) return error.CatalogGenerationChanged;
         return result;
     }

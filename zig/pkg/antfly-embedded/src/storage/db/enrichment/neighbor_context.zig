@@ -22,6 +22,7 @@
 //! empty neighbors when the graph index holds no state for a document (open).
 
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 
 pub const default_limit: u32 = 8;
@@ -124,7 +125,7 @@ pub fn renderNeighborsBlockAlloc(alloc: Allocator, edges: []const NeighborEdge, 
     const order = try alloc.alloc(usize, edges.len);
     defer alloc.free(order);
     for (order, 0..) |*index, i| index.* = i;
-    std.mem.sort(usize, order, edges, struct {
+    stable_sort.sort(usize, order, edges, struct {
         fn lessThan(items: []const NeighborEdge, a: usize, b: usize) bool {
             const lhs = items[a];
             const rhs = items[b];

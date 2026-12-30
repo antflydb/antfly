@@ -15,6 +15,7 @@
 
 //! Compile an authorization matrix once and submit one atomic catalog decision.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const auth = @import("../../../system_catalog/authorization.zig");
 const graph = auth.records;
@@ -32,7 +33,7 @@ fn read(root: *execution.Adapter, a: A, lookup: auth.Read) !auth.Snapshot {
     var private = root.context;
     private.setting_admin = true;
     const bytes = try root.server.source.systemCatalog(a, private, .{ .sql_authorization_read = lookup });
-    const cut = try std.json.parseFromSliceLeaky(auth.Snapshot, a, bytes, .{ .allocate = .alloc_always });
+    const cut = try record_reader.parseFromSliceLeaky(auth.Snapshot, a, bytes, .{ .allocate = .alloc_always });
     try cut.validate(a, lookup);
     return cut;
 }
@@ -91,7 +92,7 @@ fn resolveTables(root: *execution.Adapter, a: A, names: []const ast.Name, revisi
     starts[names.len] = targets.items.len;
     const lookup: domain.ResolveMany = .{ .targets = targets.items, .expected_revision = revision };
     const bytes = try root.server.source.systemCatalog(a, root.context, .{ .resolve_many = lookup });
-    const cut = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
+    const cut = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
     try cut.validateRelations(lookup);
     if (cut.revision != revision or cut.tables.len != targets.items.len) return error.InvalidSqlBackendResponse;
     const result = try a.alloc(BoundTable, names.len);
@@ -193,13 +194,13 @@ pub fn execute(root: *execution.Adapter, allocators: catalog.DdlAllocators, ddl:
                     while (true) {
                         try root.context.ensureActive();
                         const bytes = try root.server.source.systemCatalog(a, root.context, .{ .list_tables = listing_request });
-                        const listing = try std.json.parseFromSliceLeaky(@import("../../../system_catalog/projection.zig").TableListing, a, bytes, .{ .allocate = .alloc_always });
+                        const listing = try record_reader.parseFromSliceLeaky(@import("../../../system_catalog/projection.zig").TableListing, a, bytes, .{ .allocate = .alloc_always });
                         if (listing.revision != first.revision) return error.CatalogGenerationChanged;
                         const page_targets = try a.alloc(domain.Target, listing.entries.len);
                         for (listing.entries, page_targets) |entry, *out| out.* = .{ .database = namespace.database, .namespace = namespace.name, .table = entry.name };
                         const page_lookup: domain.ResolveMany = .{ .targets = page_targets, .expected_revision = first.revision };
                         const page_bytes = try root.server.source.systemCatalog(a, root.context, .{ .resolve_many = page_lookup });
-                        const page = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, page_bytes, .{ .allocate = .alloc_always });
+                        const page = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, page_bytes, .{ .allocate = .alloc_always });
                         if (page.revision != first.revision or page.tables.len != page_targets.len) return error.CatalogGenerationChanged;
                         for (listing.entries, page.tables) |entry, resolved| {
                             const table = resolved orelse return error.CatalogGenerationChanged;

@@ -16,6 +16,7 @@
 //! Typed persisted extraction units. Ordered consumers parse once, bind the
 //! envelope identity, and verify the logical fingerprint before provider work.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const extraction = @import("document_extraction.zig");
 const fingerprints = @import("document_unit_fingerprint.zig");
 const repair_transition_field = @import("../../hierarchy_navigation.zig").repair_transition_field;
@@ -117,7 +118,7 @@ fn string(object: std.json.ObjectMap, name: []const u8) ![]const u8 {
     return value.string;
 }
 fn decodeField(comptime T: type, alloc: Allocator, value: std.json.Value) !T {
-    return std.json.parseFromValueLeaky(T, alloc, value, .{ .ignore_unknown_fields = false }) catch |err| switch (err) {
+    return record_reader.parseFromValueLeaky(T, alloc, value, .{ .ignore_unknown_fields = false }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidDocumentExtractionManifest,
     };

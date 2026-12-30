@@ -19,6 +19,8 @@
 
 const server_coordinated_ttl = @import("../storage/server_coordinated_ttl.zig");
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
+const record_json = @import("antfly-json").internal;
 const request_operation = @import("antfly_local_sources").api_operation;
 const CaptureConflict = @import("antfly_local_sources").api_query_contract.operation_trace.CaptureConflict;
 const platform_sync = @import("antfly_platform").sync;
@@ -1142,7 +1144,7 @@ fn exerciseRecoveringPointReader(comptime publish_restore: bool, comptime handof
                 primary_readable_recovering_groups: usize,
                 milestones: struct { queryable: struct { reached: bool } },
             };
-            var parsed = try std.json.parseFromSlice(struct { status: Counts }, alloc, raw, .{ .ignore_unknown_fields = true });
+            var parsed = try record_reader.parseFromSlice(struct { status: Counts }, alloc, raw, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
             try std.testing.expectEqual(@as(usize, 1), parsed.value.status.expected_groups);
             const reported = parsed.value.status.reported_groups;
@@ -3996,7 +3998,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             descriptor.schema_json.len != 0 or descriptor.indexes_json.len != 0 or
             (replacement == null and !std.mem.eql(u8, &native.generation_instance, &boot.instance)))
             return error.InvalidInitialChildPublication;
-        var parsed = try std.json.parseFromSlice(local.storage_db_relational_initial_child_publication.Bootstrap, alloc, descriptor.initial_child_bootstrap_json, .{});
+        var parsed = try record_json.parseFromSlice(local.storage_db_relational_initial_child_publication.Bootstrap, alloc, descriptor.initial_child_bootstrap_json, .{});
         defer parsed.deinit();
         const bootstrap = parsed.value;
         try bootstrap.validate();
@@ -4100,7 +4102,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             const support = @import("relational_index/status.zig");
             for (names) |name| {
                 const comparison = try support.expectedComparison(alloc, schema, name);
-                const status_json = try std.json.Stringify.valueAlloc(alloc, index_status.Request{ .name = name, .schema_version = bootstrap.schema_version }, .{});
+                const status_json = try record_json.valueAlloc(alloc, index_status.Request{ .name = name, .schema_version = bootstrap.schema_version }, .{});
                 defer alloc.free(status_json);
                 const query = try table_reads.encodeStorageKernelLookupRequest(alloc, "", .{
                     .relational_index_status_json = status_json,
@@ -4114,7 +4116,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 };
                 defer status.deinit();
                 if (status.bytes().len > index_status.max_response_bytes) return error.GenerationAdmissionPending;
-                var parsed = try std.json.parseFromSlice(index_status.Status, alloc, status.bytes(), .{});
+                var parsed = try record_json.parseFromSlice(index_status.Status, alloc, status.bytes(), .{});
                 defer parsed.deinit();
                 try support.requireInitialFkSupportReady(parsed.value, table.table_id, bootstrap.schema_version, range.start, range.end, comparison);
             }
@@ -4298,7 +4300,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             const scope: attestation.CreationScope = if (origin == .recover_hidden_fk)
                 try initialChildCreationScope(alloc, descriptor)
             else direct: {
-                const bootstrap = try std.json.parseFromSlice(@import("antfly_local_sources").storage_db_relational_initial_child_publication.Bootstrap, alloc, descriptor.initial_child_bootstrap_json, .{});
+                const bootstrap = try record_json.parseFromSlice(@import("antfly_local_sources").storage_db_relational_initial_child_publication.Bootstrap, alloc, descriptor.initial_child_bootstrap_json, .{});
                 defer bootstrap.deinit();
                 break :direct .{ .plan_id = bootstrap.value.plan_id, .plan_digest = bootstrap.value.plan_digest };
             };
@@ -4440,7 +4442,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer lease.requestTransientRetirement();
         var response = (try lease.owner().restoreStateJson(table_name)) orelse return null;
         defer response.deinit();
-        var parsed = try std.json.parseFromSlice(
+        var parsed = try record_json.parseFromSlice(
             restore_state_contract.State,
             alloc,
             response.bytes(),
@@ -4548,7 +4550,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             // Handoff pages/manifests borrow the caller's bounded request
             // arena, exactly like their native counterparts. Never retain ABI
             // response bytes after the owner releases its output buffer.
-            return std.json.parseFromSliceLeaky(T, alloc, response.slice(), .{ .allocate = .alloc_always });
+            return record_json.parseFromSliceLeaky(T, alloc, response.slice(), .{ .allocate = .alloc_always });
         }
 
         /// Read bounded lifecycle metadata from this exact transition owner.
@@ -5093,7 +5095,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         const recipient = if (self.raft_directory_keys) context: {
             break :context (try self.storageContextHandle()) orelse return error.StorageKernelOwnerUnavailable;
         } else null;
-        const manifest_json = try std.json.Stringify.valueAlloc(self.alloc, request.manifest.*, .{
+        const manifest_json = try record_json.valueAlloc(self.alloc, request.manifest.*, .{
             .emit_null_optional_fields = false,
         });
         return .{
@@ -5305,7 +5307,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         worker: bool,
     ) !void {
         if (position.term == 0 or position.index == 0 or group_id != target.fence.route.group_id) return error.InvalidTimelinePosition;
-        const fence = try std.json.Stringify.valueAlloc(alloc, target.fence.*, .{});
+        const fence = try record_json.valueAlloc(alloc, target.fence.*, .{});
         defer alloc.free(fence);
         const rows = if (decoded.rows) |r| try @import("antfly_local_sources").api_internal_batch.encodeBatchRequest(alloc, r.req) else null;
         defer if (rows) |body| alloc.free(body);
@@ -5498,13 +5500,13 @@ pub const ProvisionedKernelOwnerSource = struct {
     ) !@import("antfly_local_sources").api_local_table_writes.table_write_source.history_ordered.Outcome {
         var lease = try self.acquireOrderedApplyLease(alloc, group_id, table_name, descriptor, false, .{ .term = raft_term, .index = raft_index });
         defer lease.deinit();
-        const json = try std.json.Stringify.valueAlloc(alloc, command, .{});
+        const json = try record_json.valueAlloc(alloc, command, .{});
         defer alloc.free(json);
         var response = try lease.owner().orderedHistoryControlJson(table_name, json, raft_term, raft_index);
         lease.entry.apply_handoff_until_ns.store(0, .release);
         defer response.deinit();
         if (response.bytes().len > 4096) return error.InvalidArgument;
-        var parsed = try std.json.parseFromSlice(@import("antfly_local_sources").api_local_table_writes.table_write_source.history_ordered.Outcome, alloc, response.bytes(), .{});
+        var parsed = try record_json.parseFromSlice(@import("antfly_local_sources").api_local_table_writes.table_write_source.history_ordered.Outcome, alloc, response.bytes(), .{});
         defer parsed.deinit();
         return parsed.value;
     }
@@ -5601,13 +5603,13 @@ pub const ProvisionedKernelOwnerSource = struct {
     ) !@import("antfly_local_sources").storage_source_plan_control.Outcome {
         var lease = try self.acquireOrderedApplyLease(alloc, group_id, table_name, descriptor, false, .{ .term = raft_term, .index = raft_index });
         defer lease.deinit();
-        const json = try std.json.Stringify.valueAlloc(alloc, command, .{});
+        const json = try record_json.valueAlloc(alloc, command, .{});
         defer alloc.free(json);
         var response = try lease.owner().orderedSourcePlanControlJson(table_name, json, raft_term, raft_index);
         lease.entry.apply_handoff_until_ns.store(0, .release);
         defer response.deinit();
         if (response.bytes().len > 4096) return error.InvalidArgument;
-        var parsed = try std.json.parseFromSlice(@import("antfly_local_sources").storage_source_plan_control.Outcome, alloc, response.bytes(), .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
+        var parsed = try record_json.parseFromSlice(@import("antfly_local_sources").storage_source_plan_control.Outcome, alloc, response.bytes(), .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
         defer parsed.deinit();
         return parsed.value;
     }
@@ -6269,12 +6271,12 @@ pub const ProvisionedKernelOwnerSource = struct {
         try self.ensureContextConfigured();
         const path = try std.fmt.allocPrint(a, "{s}/group-{d}/table-db", .{ self.replica_root_dir, group });
         defer a.free(path);
-        const encoded = try std.json.Stringify.valueAlloc(a, expected, .{});
+        const encoded = try record_json.valueAlloc(a, expected, .{});
         defer a.free(encoded);
         var output: abi.OwnedBytes = .{};
         try kernel_error_identity.statusToError(abi.antfly_storage_owner_hidden_restore_json(null, &.{ .operation = .inspect_native_root, .context = self.context.handle, .path = .fromSlice(path), .native_inspection_json = .fromSlice(encoded) }, &output));
         defer abi.antfly_storage_owner_buffer_destroy(&output);
-        var result = try std.json.parseFromSlice(@import("antfly_local_sources").common_topology_records.RelationPersistence.UnpublishedImageInspection, a, output.slice(), .{});
+        var result = try record_json.parseFromSlice(@import("antfly_local_sources").common_topology_records.RelationPersistence.UnpublishedImageInspection, a, output.slice(), .{});
         defer result.deinit();
         return result.value;
     }
@@ -6304,7 +6306,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             !std.mem.eql(u8, &actual, &boot.instance) or attempt.boot.generation != boot.generation or !std.mem.eql(u8, &attempt.boot.instance, &actual) or
             attempt.initialized != null or !std.meta.eql(attempt.scope, creation_scope) or !attempt.previous_initialized.binding.descriptor.eql(lifetime)) return error.SqlRelationOwnerChanged;
         try attempt.validate();
-        var bootstrap = try std.json.parseFromSlice(restore.OwnerBootstrap, a, descriptor.restore_bootstrap_json, .{});
+        var bootstrap = try record_json.parseFromSlice(restore.OwnerBootstrap, a, descriptor.restore_bootstrap_json, .{});
         defer bootstrap.deinit();
         try admission.require(bootstrap.value.scope, lifetime, .{ .table_id = descriptor.identity.table_id, .shard_id = descriptor.identity.shard_id, .range_id = descriptor.identity.range_id }, observed.attempt);
         const permit: P.UninitializedAdmission = .{ .metadata_group_id = metadata_group, .boot_generation = boot.generation, .table_id = descriptor.identity.table_id, .shard_id = descriptor.identity.shard_id, .range_id = descriptor.identity.range_id, .descriptor_fingerprint = try lifetime.fingerprint(), .schema_digest = bootstrap.value.scope.target_schema_digest };
@@ -6313,7 +6315,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         var output: abi.OwnedBytes = .{};
         try kernel_error_identity.statusToError(abi.antfly_storage_owner_hidden_restore_json(null, &.{ .operation = .replace_native_empty, .context = self.context.handle, .path = .fromSlice(path), .native_image_json = .fromSlice(encoded) }, &output));
         defer abi.antfly_storage_owner_buffer_destroy(&output);
-        var captured = try std.json.parseFromSlice(P.NativeBinding, a, output.slice(), .{});
+        var captured = try record_json.parseFromSlice(P.NativeBinding, a, output.slice(), .{});
         defer captured.deinit();
         const signed = try @import("../metadata/sql/relation_lifecycle/attestation.zig").SignedBinding.sign(.{ .kind = .initialized, .metadata_group_id = metadata_group, .boot_generation = boot.generation, .identity = boot.identity, .reporter_incarnation = boot.reporter_incarnation, .binding = captured.value, .creation_scope = creation_scope }, root);
         try attempt.requireInitialized(signed);
@@ -6341,7 +6343,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer abi.antfly_storage_owner_buffer_destroy(&output);
         if (generation != self.visibleRootGeneration(group_id)) return error.StorageKernelOwnerTransitionRequired;
         if (output.len == 0) return null;
-        return try std.json.parseFromSlice(@import("antfly_local_sources").storage_db_restore_staging_contract.OwnerBootstrap, alloc, output.slice(), .{ .allocate = .alloc_always });
+        return try record_json.parseFromSlice(@import("antfly_local_sources").storage_db_restore_staging_contract.OwnerBootstrap, alloc, output.slice(), .{ .allocate = .alloc_always });
     }
 
     pub fn readHiddenInitialChildRecord(
@@ -6370,7 +6372,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer abi.antfly_storage_owner_buffer_destroy(&output);
         if (output.len == 0) return null;
         if (generation != self.visibleRootGeneration(group_id)) return error.InitialChildPublicationChanged;
-        var parsed = try std.json.parseFromSlice(@import("antfly_local_sources").storage_db_relational_initial_child_publication.Record, alloc, output.slice(), .{ .ignore_unknown_fields = false });
+        var parsed = try record_json.parseFromSlice(@import("antfly_local_sources").storage_db_relational_initial_child_publication.Record, alloc, output.slice(), .{ .ignore_unknown_fields = false });
         defer parsed.deinit();
         try parsed.value.validate();
         return parsed.value;
@@ -6418,7 +6420,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         }, &output));
         defer abi.antfly_storage_owner_buffer_destroy(&output);
         if (output.len == 0) return null;
-        var parsed = try std.json.parseFromSlice(@import("antfly_local_sources").storage_db_relational_initial_child_publication.Record, alloc, output.slice(), .{ .ignore_unknown_fields = false });
+        var parsed = try record_json.parseFromSlice(@import("antfly_local_sources").storage_db_relational_initial_child_publication.Record, alloc, output.slice(), .{ .ignore_unknown_fields = false });
         defer parsed.deinit();
         try parsed.value.validate();
         return parsed.value;
@@ -6446,7 +6448,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer abi.antfly_storage_owner_buffer_destroy(&output);
         // The cold ABI returns no payload only when the table root is absent.
         if (output.len == 0) return .unprovisioned;
-        var parsed = try std.json.parseFromSlice(publication.ColdRetirementState, alloc, output.slice(), .{});
+        var parsed = try record_json.parseFromSlice(publication.ColdRetirementState, alloc, output.slice(), .{});
         defer parsed.deinit();
         return parsed.value;
     }
@@ -6555,10 +6557,10 @@ pub const ProvisionedKernelOwnerSource = struct {
         try plan.ensureActive();
         var lease = try self.acquire(group_id, table_name);
         defer lease.deinit();
-        const cohort_json = if (plan.relational_cohort_fence) |fence| try std.json.Stringify.valueAlloc(alloc, fence, .{}) else null;
+        const cohort_json = if (plan.relational_cohort_fence) |fence| try record_json.valueAlloc(alloc, fence, .{}) else null;
         defer if (cohort_json) |json| alloc.free(json);
         const handle = try backup_contract.sealedHandleForGroup(plan.sealed_handles, group_id);
-        const handle_json = if (handle) |sealed| try std.json.Stringify.valueAlloc(alloc, sealed.handle, .{}) else null;
+        const handle_json = if (handle) |sealed| try record_json.valueAlloc(alloc, sealed.handle, .{}) else null;
         defer if (handle_json) |json| alloc.free(json);
         var cancellation = plan.cancellation;
         var response = try lease.owner().backupWithControl(.{
@@ -6577,7 +6579,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .cancellation_fn = cancellationTokenRequested,
         });
         defer response.deinit();
-        var parsed = try std.json.parseFromSlice(
+        var parsed = try record_json.parseFromSlice(
             []BackupShardWire,
             alloc,
             response.bytes(),
@@ -6641,7 +6643,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     fn backupPinControl(ptr: *anyopaque, alloc: std.mem.Allocator, table_name: []const u8, group_id: u64, input: @import("antfly_local_sources").storage_db_native_backup_seal_contract.Request, control: backup_contract.BackupOperationControl) !?[]u8 {
         const self: *ProvisionedKernelOwnerSource = @ptrCast(@alignCast(ptr));
         try control.ensureActive();
-        const json = try std.json.Stringify.valueAlloc(alloc, input, .{});
+        const json = try record_json.valueAlloc(alloc, input, .{});
         defer alloc.free(json);
         var cancellation = control.cancellation;
         const native_control: abi.ControlledJsonOperationRequest = .{
@@ -6692,7 +6694,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         try context.ensureActive();
         try scope.validate();
         if (scope.fence.owner_group_id != group_id) return error.OnlineSourceScopeChanged;
-        const json = try std.json.Stringify.valueAlloc(alloc, scope, .{});
+        const json = try record_json.valueAlloc(alloc, scope, .{});
         defer alloc.free(json);
         const native_context = try platformDeadlineContext(context);
         var cancellation = context.cancellation;
@@ -6701,7 +6703,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         try context.ensureActive();
         var response = try lease.owner().prepareSourcePinPublicationJson(.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(json), .execution_deadline_ns = native_context.deadline_ns orelse 0, .has_execution_deadline = @intFromBool(native_context.deadline_ns != null), .cancellation_ctx = &cancellation, .cancellation_fn = cancellationTokenRequested });
         defer response.deinit();
-        var parsed = try std.json.parseFromSlice(@import("antfly_local_sources").storage_source_snapshot.Certificate, alloc, response.bytes(), .{});
+        var parsed = try record_json.parseFromSlice(@import("antfly_local_sources").storage_source_snapshot.Certificate, alloc, response.bytes(), .{});
         defer parsed.deinit();
         _ = try parsed.value.encode();
         if (!parsed.value.cut.namespace.eql(scope.fence.namespace)) return error.SourceSnapshotCutMismatch;
@@ -6713,7 +6715,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         try context.ensureActive();
         try request.scope().validate();
         if (request.scope().fence.owner_group_id != group_id) return error.OnlineSourceScopeChanged;
-        const json = try std.json.Stringify.valueAlloc(alloc, request, .{});
+        const json = try record_json.valueAlloc(alloc, request, .{});
         defer alloc.free(json);
         if (json.len > 2 * 1024 * 1024) return error.InvalidSourceSnapshot;
         const native_context = try platformDeadlineContext(context);
@@ -6764,7 +6766,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 else => return error.StorageReadTemporarilyUnavailable,
             };
         } else false;
-        const json = try std.json.Stringify.valueAlloc(alloc, request, .{});
+        const json = try record_json.valueAlloc(alloc, request, .{});
         defer alloc.free(json);
         if (json.len > @import("online_merge_io.zig").contract.max_request_bytes) return error.InvalidMergePage;
         const native_context = try platformDeadlineContext(context);
@@ -6783,7 +6785,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         var response = try lease.owner().onlineMergeIoJson(.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(json), .execution_deadline_ns = native_context.deadline_ns orelse 0, .has_execution_deadline = @intFromBool(native_context.deadline_ns != null), .cancellation_ctx = &cancellation, .cancellation_fn = cancellationTokenRequested });
         defer response.deinit();
         if (require_positive_admission) {
-            const facts = try std.json.parseFromSlice(@import("online_merge_io.zig").contract.AdmissionFacts, alloc, response.bytes(), .{});
+            const facts = try record_json.parseFromSlice(@import("online_merge_io.zig").contract.AdmissionFacts, alloc, response.bytes(), .{});
             defer facts.deinit();
             if (!facts.value.eligible) return error.StorageReadTemporarilyUnavailable;
         }
@@ -7566,7 +7568,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         };
         defer if (response) |*value| value.deinit();
         var observed: ?runtime_status.LocalTableRuntimeStatus = if (response) |*value| observed: {
-            var parsed = try std.json.parseFromSlice(
+            var parsed = try record_json.parseFromSlice(
                 runtime_status.LocalTableRuntimeStatus,
                 alloc,
                 value.bytes(),
@@ -8178,7 +8180,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             cache.markGroupTargetObservationPending(table_name.slice(), group_id, target_sequence);
             return;
         }
-        var identities = std.json.parseFromSlice(
+        var identities = record_json.parseFromSlice(
             []db_types.IndexTargetVisibility,
             cache.alloc,
             identities_json.slice(),
@@ -8220,7 +8222,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         const token = cache.capturePublicationToken(lease.entry.table_name) catch return;
         var response = lease.owner().runtimeStatusJson(lease.entry.table_name) catch return;
         defer response.deinit();
-        var parsed = std.json.parseFromSlice(runtime_status.LocalTableRuntimeStatus, self.alloc, response.bytes(), .{}) catch return;
+        var parsed = record_json.parseFromSlice(runtime_status.LocalTableRuntimeStatus, self.alloc, response.bytes(), .{}) catch return;
         defer parsed.deinit();
         _ = cache.publishGroups(token, lease.entry.table_name, &.{parsed.value}) catch return;
         _ = lease.finishInspection(&parsed.value, .refresh);
@@ -8387,7 +8389,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             entry.identity.shard_id != expected.namespace.shard_id or
             entry.identity.range_id != expected.namespace.range_id)
             return error.InitialChildPublicationChanged;
-        var stored = std.json.parseFromSlice(@TypeOf(expected), alloc, entry.initial_child_bootstrap_json, .{ .ignore_unknown_fields = false }) catch return error.InvalidInitialChildPublication;
+        var stored = record_json.parseFromSlice(@TypeOf(expected), alloc, entry.initial_child_bootstrap_json, .{ .ignore_unknown_fields = false }) catch return error.InvalidInitialChildPublication;
         defer stored.deinit();
         if (!stored.value.eql(expected)) return error.InitialChildPublicationChanged;
         const path = try std.fmt.allocPrint(alloc, "{s}/group-{d}/table-db", .{ self.replica_root_dir, group_id });
@@ -9513,7 +9515,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             break :blk try recovery.recover(alloc, group_id, table_name, scope, plan, use, context);
         };
         errdefer descriptor.deinit(alloc);
-        var parsed = try std.json.parseFromSlice(@import("antfly_local_sources").storage_db_restore_staging_contract.OwnerBootstrap, alloc, descriptor.descriptor.restore_bootstrap_json, .{});
+        var parsed = try record_json.parseFromSlice(@import("antfly_local_sources").storage_db_restore_staging_contract.OwnerBootstrap, alloc, descriptor.descriptor.restore_bootstrap_json, .{});
         defer parsed.deinit();
         try parsed.value.validate();
         const namespace = parsed.value.scope.target_namespace;
@@ -9544,7 +9546,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer pinned.deinit();
         const entry = pinned.entry;
         {
-            var bootstrap = try std.json.parseFromSlice(@import("antfly_local_sources").storage_db_restore_staging_contract.OwnerBootstrap, alloc, entry.restore_bootstrap_json, .{});
+            var bootstrap = try record_json.parseFromSlice(@import("antfly_local_sources").storage_db_restore_staging_contract.OwnerBootstrap, alloc, entry.restore_bootstrap_json, .{});
             defer bootstrap.deinit();
             if (!std.mem.eql(u8, &scope, &bootstrap.value.scope.digest())) return error.RestoreStagingScopeChanged;
             const schema_json = try alloc.dupe(u8, entry.schema_json);
@@ -9630,7 +9632,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 entry.identity.shard_id != expected.namespace.shard_id or
                 entry.identity.range_id != expected.namespace.range_id)
                 return error.InitialChildPublicationChanged;
-            var stored = std.json.parseFromSlice(@TypeOf(expected), self.alloc, entry.initial_child_bootstrap_json, .{ .ignore_unknown_fields = false }) catch return error.InvalidInitialChildPublication;
+            var stored = record_json.parseFromSlice(@TypeOf(expected), self.alloc, entry.initial_child_bootstrap_json, .{ .ignore_unknown_fields = false }) catch return error.InvalidInitialChildPublication;
             defer stored.deinit();
             if (!stored.value.eql(expected)) return error.InitialChildPublicationChanged;
             entry.retired = true;
@@ -9661,7 +9663,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             lease.entry.identity.shard_id != expected.namespace.shard_id or
             lease.entry.identity.range_id != expected.namespace.range_id)
             return error.InitialChildPublicationChanged;
-        var stored = std.json.parseFromSlice(@TypeOf(expected), alloc, lease.entry.initial_child_bootstrap_json, .{ .ignore_unknown_fields = false }) catch return error.InvalidInitialChildPublication;
+        var stored = record_json.parseFromSlice(@TypeOf(expected), alloc, lease.entry.initial_child_bootstrap_json, .{ .ignore_unknown_fields = false }) catch return error.InvalidInitialChildPublication;
         defer stored.deinit();
         if (!stored.value.eql(expected)) return error.InitialChildPublicationChanged;
         const native = lease.entry.sql_persistence orelse return .{ .lease = lease, .proof = null };
@@ -9935,7 +9937,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             var identity_bytes = try lease.owner().lookupJson(table_name, identity_request);
             defer identity_bytes.deinit();
             if (identity_bytes.bytes().len == 0 or identity_bytes.bytes().len > 8192) return error.InvalidBoundaryFailureIdentity;
-            var identity = try std.json.parseFromSlice(local.storage_db_relational_integrity_topology_contract.Identity, a, identity_bytes.bytes(), .{ .ignore_unknown_fields = false });
+            var identity = try record_json.parseFromSlice(local.storage_db_relational_integrity_topology_contract.Identity, a, identity_bytes.bytes(), .{ .ignore_unknown_fields = false });
             defer identity.deinit();
             if (!identity.value.namespace.eql(intent.namespace) or identity.value.next_epoch == 0) return error.IdentityNamespaceMismatch;
             const catalog_request = try table_reads.encodeStorageKernelLookupRequest(a, "", .{ .relational_integrity_catalog = true, .execution_deadline_ns = normalized.deadline_ns, .cancellation = normalized.cancellation });
@@ -9948,7 +9950,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             // this adapter; the existing catalog JSON/base64 wrapper does not cross
             // the preparation transport or enter the durable metadata command.
             const Catalog = struct { catalog: []const u8, schema_version: u32, table_id: []const u8 };
-            var catalog = try std.json.parseFromSlice(Catalog, a, catalog_bytes.bytes(), .{ .ignore_unknown_fields = false });
+            var catalog = try record_json.parseFromSlice(Catalog, a, catalog_bytes.bytes(), .{ .ignore_unknown_fields = false });
             defer catalog.deinit();
             var table_id: [20]u8 = undefined;
             if (!std.mem.eql(u8, catalog.value.table_id, try std.fmt.bufPrint(&table_id, "{d}", .{intent.namespace.table_id}))) return error.IdentityNamespaceMismatch;
@@ -10088,13 +10090,13 @@ pub const ProvisionedKernelOwnerSource = struct {
         var lease = try self.acquireWithControls(group, table, .{ .execution_deadline_ns = normalized.deadline_ns, .execution_io = normalized.deadline_io, .cancellation = normalized.cancellation, .durable_catalog = true, .allow_deferred_catalog = true });
         defer lease.deinit();
         if (lease.entry.sql_persistence != null) return error.InvalidLogicalCaptureControl;
-        const encoded = try std.json.Stringify.valueAlloc(a, request, .{});
+        const encoded = try record_json.valueAlloc(a, request, .{});
         defer a.free(encoded);
         var output: abi.OwnedBytes = .{};
         try kernel_error_identity.statusToError(abi.antfly_storage_owner_relational_transition_read(lease.owner().handle, &.{ .table_name = .fromSlice(table), .request_json = .fromSlice(encoded) }, &output));
         defer abi.antfly_storage_owner_buffer_destroy(&output);
         try context.ensureActive();
-        const value = if (T == []u8) try a.dupe(u8, output.slice()) else try std.json.parseFromSliceLeaky(T, a, output.slice(), .{ .allocate = .alloc_always });
+        const value = if (T == []u8) try a.dupe(u8, output.slice()) else try record_json.parseFromSliceLeaky(T, a, output.slice(), .{ .allocate = .alloc_always });
         return .{ .root_generation = try @import("antfly_local_sources").storage_db_root_signing_identity.attestedRootGeneration(lease.entry.generation), .value = value };
     }
 
@@ -10178,11 +10180,11 @@ pub const ProvisionedKernelOwnerSource = struct {
         var lease = try self.acquireWithControls(group, table, .{ .execution_deadline_ns = normalized.deadline_ns, .execution_io = normalized.deadline_io, .cancellation = normalized.cancellation, .durable_catalog = true, .allow_deferred_catalog = true });
         defer lease.deinit();
         if (lease.entry.sql_persistence != null) return error.UnsupportedReplicationType;
-        const body = try std.json.Stringify.valueAlloc(a, command, .{});
+        const body = try record_json.valueAlloc(a, command, .{});
         defer a.free(body);
         var response = try lease.owner().nativePublicationCaptureControl(table, body, .{ .execution_deadline_ns = normalized.deadline_ns, .cancellation_ctx = @ptrCast(@constCast(&normalized.cancellation)), .cancellation_fn = cancellationTokenRequested });
         defer response.deinit();
-        const value = try std.json.parseFromSliceLeaky(@import("antfly_local_sources").system_catalog_logical_replication_capture.NativeOutcome, a, response.bytes(), .{ .allocate = .alloc_always });
+        const value = try record_json.parseFromSliceLeaky(@import("antfly_local_sources").system_catalog_logical_replication_capture.NativeOutcome, a, response.bytes(), .{ .allocate = .alloc_always });
         if (value.replication_pending or value.error_name != null) return error.CommitDecisionUnknown;
         if (value.receipt) |receipt| {
             try receipt.require(command);
@@ -10226,7 +10228,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer self.alloc.free(request);
         var response = try lease.owner().lookupJson(table_name, request);
         defer response.deinit();
-        var parsed = try std.json.parseFromSlice(@import("antfly_local_sources").storage_db_relational_schema_owner_contract.OwnerState, self.alloc, response.bytes(), .{ .ignore_unknown_fields = false });
+        var parsed = try record_json.parseFromSlice(@import("antfly_local_sources").storage_db_relational_schema_owner_contract.OwnerState, self.alloc, response.bytes(), .{ .ignore_unknown_fields = false });
         defer parsed.deinit();
         const state = parsed.value;
         if (state.physical_root_incarnation == 0 or state.namespace.table_id != lease.entry.identity.table_id or
@@ -10458,7 +10460,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 // This parse tree is owned by the enclosing scratch arena.
                 break :verified parsed.value;
             } else legacy: {
-                const value = try std.json.parseFromSliceLeaky(wire.MaterializationWitness, arena.allocator(), retained.application_manifest, .{ .ignore_unknown_fields = false, .allocate = .alloc_always, .max_value_len = 64 * 1024 });
+                const value = try record_json.parseFromSliceLeaky(wire.MaterializationWitness, arena.allocator(), retained.application_manifest, .{ .ignore_unknown_fields = false, .allocate = .alloc_always, .max_value_len = 64 * 1024 });
                 try value.requireFor(request.group_id, request.index, request.term, retained.payload_len);
                 break :legacy value;
             };
@@ -10953,12 +10955,12 @@ pub const ProvisionedKernelOwnerSource = struct {
         const identity: native_index_control.Identity = .{ .id = binding.id, .plan_digest = binding.plan_digest, .owner_digest = binding.owner_digest, .ordinal = binding.ordinal, .namespace = binding.fence.namespace, .owner_group_id = binding.fence.owner_group_id };
         var lease = try self.acquireIndexOwner(group_id, table_name, identity, context);
         defer lease.deinit();
-        const encoded = try std.json.Stringify.valueAlloc(alloc, request, .{});
+        const encoded = try record_json.valueAlloc(alloc, request, .{});
         defer alloc.free(encoded);
         if (encoded.len > 32 * 1024) return error.TransactionTooLarge;
         const root: native_index_control.AuditRoot = .{ .root_dir = self.replica_root_dir, .root_incarnation = audit_root_incarnation };
         try root.validate();
-        const root_scope = try std.json.Stringify.valueAlloc(alloc, root, .{});
+        const root_scope = try record_json.valueAlloc(alloc, root, .{});
         defer alloc.free(root_scope);
         const native_context = try platformDeadlineContext(context);
         var cancellation = native_context.cancellation;
@@ -10966,7 +10968,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         var response = try lease.owner().nativeIndexOwnerInstallationScopedJson(table_name, encoded, root_scope, .{ .execution_deadline_ns = native_context.deadline_ns, .cancellation_ctx = &cancellation, .cancellation_fn = cancellationTokenRequested });
         defer response.deinit();
         if (response.bytes().len > native_index_control.max_response_bytes) return error.InvalidPrivateIndexNativeReceipt;
-        var result = try std.json.parseFromSlice(native_index_control.InstallationResponse, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        var result = try record_json.parseFromSlice(native_index_control.InstallationResponse, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
         errdefer result.deinit();
         try result.value.validateFor(request);
         if (result.value.physicalAudit().audit.root_incarnation != audit_root_incarnation) return error.InvalidPrivateIndexNativeReceipt;
@@ -11006,12 +11008,12 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer lease.deinit();
         try requireAcceptedNativeRootGeneration(lease.entry.generation, expected_root_generation);
         if (adopted) |expected| try requireAdoptedIndexLease(alloc, &lease, expected);
-        const encoded = try std.json.Stringify.valueAlloc(alloc, intent, .{});
+        const encoded = try record_json.valueAlloc(alloc, intent, .{});
         defer alloc.free(encoded);
         if (encoded.len > 32 * 1024) return error.TransactionTooLarge;
         const root: native_index_control.AuditRoot = .{ .root_dir = self.replica_root_dir, .root_incarnation = signing_root_incarnation };
         try root.validate();
-        const scope = try std.json.Stringify.valueAlloc(alloc, root, .{});
+        const scope = try record_json.valueAlloc(alloc, root, .{});
         defer alloc.free(scope);
         const native_context = try platformDeadlineContext(context);
         var cancellation = native_context.cancellation;
@@ -11019,7 +11021,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         var response = try lease.owner().nativeIndexOwnerReleaseScopedJson(table_name, encoded, scope, .{ .execution_deadline_ns = native_context.deadline_ns, .cancellation_ctx = &cancellation, .cancellation_fn = cancellationTokenRequested });
         defer response.deinit();
         if (response.bytes().len > native_index_control.max_response_bytes) return error.InvalidPrivateIndexNativeReceipt;
-        var result = try std.json.parseFromSlice(native_index_control.ReleaseOutcome, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        var result = try record_json.parseFromSlice(native_index_control.ReleaseOutcome, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
         errdefer result.deinit();
         try result.value.validate();
         if (!std.meta.eql(result.value.intent, intent)) return error.InvalidPrivateIndexNativeReceipt;
@@ -11057,12 +11059,12 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer lease.deinit();
         try requireAcceptedNativeRootGeneration(lease.entry.generation, expected_root_generation);
         if (adopted) |expected| try requireAdoptedIndexLease(alloc, &lease, expected);
-        const encoded = try std.json.Stringify.valueAlloc(alloc, intent, .{});
+        const encoded = try record_json.valueAlloc(alloc, intent, .{});
         defer alloc.free(encoded);
         if (encoded.len > 32 * 1024) return error.TransactionTooLarge;
         const root: native_index_control.AuditRoot = .{ .root_dir = self.replica_root_dir, .root_incarnation = signing_root_incarnation };
         try root.validate();
-        const scope = try std.json.Stringify.valueAlloc(alloc, root, .{});
+        const scope = try record_json.valueAlloc(alloc, root, .{});
         defer alloc.free(scope);
         const native_context = try platformDeadlineContext(context);
         var cancellation = native_context.cancellation;
@@ -11070,7 +11072,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         var response = try lease.owner().nativeIndexOwnerCancellationReleaseScopedJson(table_name, encoded, scope, .{ .execution_deadline_ns = native_context.deadline_ns, .cancellation_ctx = &cancellation, .cancellation_fn = cancellationTokenRequested });
         defer response.deinit();
         if (response.bytes().len == 0 or response.bytes().len > native_index_control.max_response_bytes) return error.InvalidPrivateIndexNativeReceipt;
-        var result = try std.json.parseFromSlice(native_index_control.CancellationReleaseOutcome, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        var result = try record_json.parseFromSlice(native_index_control.CancellationReleaseOutcome, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
         errdefer result.deinit();
         try result.value.validate();
         if (!std.meta.eql(result.value.intent, intent)) return error.InvalidPrivateIndexNativeReceipt;
@@ -11083,11 +11085,11 @@ pub const ProvisionedKernelOwnerSource = struct {
         try context.ensureActive();
         var lease = try self.acquireIndexOwner(group_id, table_name, identity, context);
         defer lease.deinit();
-        const encoded = try std.json.Stringify.valueAlloc(alloc, identity, .{});
+        const encoded = try record_json.valueAlloc(alloc, identity, .{});
         defer alloc.free(encoded);
         const root: native_index_control.AuditRoot = .{ .root_dir = self.replica_root_dir, .root_incarnation = signing_root_incarnation };
         try root.validate();
-        const scope = try std.json.Stringify.valueAlloc(alloc, root, .{});
+        const scope = try record_json.valueAlloc(alloc, root, .{});
         defer alloc.free(scope);
         const native_context = try platformDeadlineContext(context);
         var cancellation = native_context.cancellation;
@@ -11095,7 +11097,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         var response = try lease.owner().nativeIndexOwnerCancellationCompletionScopedJson(table_name, encoded, scope, .{ .execution_deadline_ns = native_context.deadline_ns, .cancellation_ctx = &cancellation, .cancellation_fn = cancellationTokenRequested });
         defer response.deinit();
         if (response.bytes().len == 0 or response.bytes().len > native_index_control.max_response_bytes) return error.InvalidPrivateIndexNativeReceipt;
-        var result = try std.json.parseFromSlice(native_index_control.CancellationCompletionOutcome, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        var result = try record_json.parseFromSlice(native_index_control.CancellationCompletionOutcome, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
         errdefer result.deinit();
         try result.value.validate();
         const binding = result.value.binding;
@@ -11110,7 +11112,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     pub fn readNativeIndexClaimSourceAtRoot(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, identity: native_index_control.Identity, context: request_operation.RequestContext) !RootedNativeIndexClaimSource {
         var lease = try self.acquireIndexOwner(group_id, table_name, identity, context);
         defer lease.deinit();
-        const encoded = try std.json.Stringify.valueAlloc(alloc, identity, .{});
+        const encoded = try record_json.valueAlloc(alloc, identity, .{});
         defer alloc.free(encoded);
         const native_context = try platformDeadlineContext(context);
         var cancellation = native_context.cancellation;
@@ -11118,7 +11120,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         var response = try lease.owner().nativeIndexClaimSourceJson(table_name, encoded, .{ .execution_deadline_ns = native_context.deadline_ns, .cancellation_ctx = &cancellation, .cancellation_fn = cancellationTokenRequested });
         defer response.deinit();
         if (response.bytes().len > native_index_control.SourceWire.max_wire_bytes) return error.InvalidPrivateIndexClaimInventory;
-        var parsed = try std.json.parseFromSlice(native_index_control.SourceWire, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .max_value_len = native_index_control.SourceWire.max_payload_b64 });
+        var parsed = try record_json.parseFromSlice(native_index_control.SourceWire, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .max_value_len = native_index_control.SourceWire.max_payload_b64 });
         errdefer parsed.deinit();
         var result = try parsed.value.decode(alloc, identity);
         errdefer result.deinit();
@@ -11131,7 +11133,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         try request.validate();
         var lease = try self.acquireIndexOwner(group_id, table_name, request.identity, context);
         defer lease.deinit();
-        const encoded = try std.json.Stringify.valueAlloc(alloc, request, .{});
+        const encoded = try record_json.valueAlloc(alloc, request, .{});
         defer alloc.free(encoded);
         if (encoded.len > 32 * 1024) return error.TransactionTooLarge;
         const native_context = try platformDeadlineContext(context);
@@ -11140,13 +11142,13 @@ pub const ProvisionedKernelOwnerSource = struct {
         const root_scope = if (request.target_expectation != null) scope: {
             const value: native_index_control.AuditRoot = .{ .root_dir = self.replica_root_dir, .root_incarnation = audit_root_incarnation orelse return error.NativeIndexSigningUnavailable };
             try value.validate();
-            break :scope try std.json.Stringify.valueAlloc(alloc, value, .{});
+            break :scope try record_json.valueAlloc(alloc, value, .{});
         } else null;
         defer if (root_scope) |bytes| alloc.free(bytes);
         var response = try lease.owner().nativeIndexOwnerBuildScopedJson(table_name, encoded, root_scope orelse "", .{ .execution_deadline_ns = native_context.deadline_ns, .cancellation_ctx = &cancellation, .cancellation_fn = cancellationTokenRequested });
         defer response.deinit();
         if (response.bytes().len > native_index_control.max_response_bytes) return error.InvalidPrivateIndexNativeReceipt;
-        var result = try std.json.parseFromSlice(native_index_control.BuildResponse, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        var result = try record_json.parseFromSlice(native_index_control.BuildResponse, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
         errdefer result.deinit();
         try result.value.validateFor(request);
         if (result.value == .audit and result.value.audit.audit.root_incarnation != audit_root_incarnation) return error.InvalidPrivateIndexNativeReceipt;
@@ -11174,13 +11176,13 @@ pub const ProvisionedKernelOwnerSource = struct {
             .owner_group_id = binding.fence.owner_group_id,
         }, context);
         defer lease.deinit();
-        const encoded = try std.json.Stringify.valueAlloc(alloc, command, .{});
+        const encoded = try record_json.valueAlloc(alloc, command, .{});
         defer alloc.free(encoded);
         if (encoded.len > native_index_control.max_claim_wire_bytes) return error.TransactionTooLarge;
         try context.ensureActive();
         var response = try lease.owner().nativeIndexOwnerClaimsJson(table_name, encoded);
         defer response.deinit();
-        var parsed = try std.json.parseFromSlice(native_index_control.ClaimOutcome, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        var parsed = try record_json.parseFromSlice(native_index_control.ClaimOutcome, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
         errdefer parsed.deinit();
         try parsed.value.validateFor(command);
         return .{ .root_generation = try indexRootEpoch(lease.entry.generation), .outcome = parsed };
@@ -11201,7 +11203,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .owner_group_id = binding.fence.owner_group_id,
         }, context);
         defer lease.deinit();
-        const encoded = try std.json.Stringify.valueAlloc(alloc, command, .{});
+        const encoded = try record_json.valueAlloc(alloc, command, .{});
         defer alloc.free(encoded);
         if (encoded.len > 32 * 1024) return error.TransactionTooLarge;
         const native_context = try platformDeadlineContext(context);
@@ -11210,7 +11212,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         var response = try lease.owner().nativeIndexSourceConsumptionJson(table_name, encoded, .{ .execution_deadline_ns = native_context.deadline_ns, .cancellation_ctx = &cancellation, .cancellation_fn = cancellationTokenRequested });
         defer response.deinit();
         if (response.bytes().len > 32 * 1024) return error.InvalidPrivateIndexNativeReceipt;
-        var parsed = try std.json.parseFromSlice(native_index_control.ConsumeOutcome, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        var parsed = try record_json.parseFromSlice(native_index_control.ConsumeOutcome, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
         errdefer parsed.deinit();
         try parsed.value.validateFor(command);
         // Preserve committed/pending results even if ingress was canceled.
@@ -11240,12 +11242,12 @@ pub const ProvisionedKernelOwnerSource = struct {
     ) !std.json.Parsed(?index_owner_job.Binding) {
         var lease = try self.acquireIndexOwner(group_id, table_name, identity, context);
         defer lease.deinit();
-        const encoded = try std.json.Stringify.valueAlloc(alloc, identity, .{});
+        const encoded = try record_json.valueAlloc(alloc, identity, .{});
         defer alloc.free(encoded);
         try context.ensureActive();
         var response = try lease.owner().nativeIndexOwnerStateJson(table_name, encoded);
         defer response.deinit();
-        return std.json.parseFromSlice(?index_owner_job.Binding, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        return record_json.parseFromSlice(?index_owner_job.Binding, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
     }
 
     pub fn nativeIndexOwnerCancellationState(
@@ -11258,12 +11260,12 @@ pub const ProvisionedKernelOwnerSource = struct {
     ) !std.json.Parsed(index_owner_job.CancellationState) {
         var lease = try self.acquireIndexOwner(group_id, table_name, identity, context);
         defer lease.deinit();
-        const encoded = try std.json.Stringify.valueAlloc(alloc, identity, .{});
+        const encoded = try record_json.valueAlloc(alloc, identity, .{});
         defer alloc.free(encoded);
         try context.ensureActive();
         var response = try lease.owner().nativeIndexOwnerCancellationStateJson(table_name, encoded);
         defer response.deinit();
-        return std.json.parseFromSlice(index_owner_job.CancellationState, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        return record_json.parseFromSlice(index_owner_job.CancellationState, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
     }
 
     /// The generation is observed from the same pinned physical owner that
@@ -11290,12 +11292,12 @@ pub const ProvisionedKernelOwnerSource = struct {
     ) !RootedNativeIndexOwnerReceipt {
         var lease = try self.acquireIndexOwner(group_id, table_name, request.identity, context);
         defer lease.deinit();
-        const encoded = try std.json.Stringify.valueAlloc(alloc, request, .{});
+        const encoded = try record_json.valueAlloc(alloc, request, .{});
         defer alloc.free(encoded);
         try context.ensureActive();
         var response = try lease.owner().nativeIndexOwnerReceiptJson(table_name, encoded);
         defer response.deinit();
-        var parsed = try std.json.parseFromSlice(?native_index_control.Outcome, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        var parsed = try record_json.parseFromSlice(?native_index_control.Outcome, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
         errdefer parsed.deinit();
         if (parsed.value) |value| try value.validateRecovery(request);
         return .{
@@ -11328,12 +11330,12 @@ pub const ProvisionedKernelOwnerSource = struct {
     ) !std.json.Parsed(native_index_control.CleanupOutcome) {
         var lease = try self.acquireIndexOwner(group_id, table_name, identity, context);
         defer lease.deinit();
-        const encoded = try std.json.Stringify.valueAlloc(alloc, identity, .{});
+        const encoded = try record_json.valueAlloc(alloc, identity, .{});
         defer alloc.free(encoded);
         try context.ensureActive();
         var response = try lease.owner().nativeIndexOwnerCleanupJson(table_name, encoded);
         defer response.deinit();
-        return std.json.parseFromSlice(native_index_control.CleanupOutcome, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        return record_json.parseFromSlice(native_index_control.CleanupOutcome, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
     }
 
     /// One bounded derived-artifact page at the exact leased physical owner.
@@ -11372,12 +11374,12 @@ pub const ProvisionedKernelOwnerSource = struct {
         const Outcome = if (claims) native_index_control.ClaimCleanupMaintenanceOutcome else native_index_control.CleanupMaintenanceOutcome;
         var lease = try self.acquireIndexOwner(group_id, table_name, identity, context);
         defer lease.deinit();
-        const encoded = try std.json.Stringify.valueAlloc(alloc, identity, .{});
+        const encoded = try record_json.valueAlloc(alloc, identity, .{});
         defer alloc.free(encoded);
         try context.ensureActive();
         var response = if (claims) try lease.owner().nativeIndexOwnerClaimGcJson(table_name, encoded) else try lease.owner().nativeIndexOwnerGcJson(table_name, encoded);
         defer response.deinit();
-        return std.json.parseFromSlice(Outcome, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        return record_json.parseFromSlice(Outcome, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
     }
 
     /// Persist intent at the leased physical owner; this is not a canceled ACK.
@@ -11400,13 +11402,13 @@ pub const ProvisionedKernelOwnerSource = struct {
             .owner_group_id = intent.fence.owner_group_id,
         }, context);
         defer lease.deinit();
-        const encoded = try std.json.Stringify.valueAlloc(alloc, intent, .{});
+        const encoded = try record_json.valueAlloc(alloc, intent, .{});
         defer alloc.free(encoded);
         try context.ensureActive();
         var response = try lease.owner().nativeIndexOwnerCancellationJson(table_name, encoded);
         defer response.deinit();
         // Cancellation observed after commit must not erase durable progress.
-        return std.json.parseFromSlice(native_index_control.CancellationOutcome, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        return record_json.parseFromSlice(native_index_control.CancellationOutcome, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
     }
 
     pub fn admitNativeIndexOwner(
@@ -11455,7 +11457,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .owner_group_id = admission.fence.owner_group_id,
         }, context);
         defer lease.deinit();
-        const encoded = try std.json.Stringify.valueAlloc(alloc, admission, .{});
+        const encoded = try record_json.valueAlloc(alloc, admission, .{});
         defer alloc.free(encoded);
         try context.ensureActive();
         var response = if (canceling)
@@ -11465,7 +11467,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer response.deinit();
         // A committed pending outcome must survive cancellation observed after
         // the ABI returns. Do not turn durable success into a retry-looking error.
-        return std.json.parseFromSlice(if (canceling) native_index_control.CleanupOutcome else native_index_control.Outcome, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        return record_json.parseFromSlice(if (canceling) native_index_control.CleanupOutcome else native_index_control.Outcome, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
     }
 
     /// Keep the applying lease's root with its owned committed outcome. A
@@ -11542,12 +11544,12 @@ pub const ProvisionedKernelOwnerSource = struct {
             .owner_group_id = command.binding.fence.owner_group_id,
         }, context);
         defer lease.deinit();
-        const encoded = try std.json.Stringify.valueAlloc(alloc, command, .{});
+        const encoded = try record_json.valueAlloc(alloc, command, .{});
         defer alloc.free(encoded);
         try context.ensureActive();
         var response = try lease.owner().nativeIndexOwnerControlJson(table_name, operation, encoded);
         defer response.deinit();
-        var parsed = try std.json.parseFromSlice(if (canceling) native_index_control.CleanupOutcome else native_index_control.Outcome, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        var parsed = try record_json.parseFromSlice(if (canceling) native_index_control.CleanupOutcome else native_index_control.Outcome, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
         errdefer parsed.deinit();
         if (!canceling) try parsed.value.validateFor(command);
         return .{ .root_generation = try indexRootEpoch(lease.entry.generation), .outcome = parsed };
@@ -11650,7 +11652,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (status_response) |output| {
             var response = output;
             defer response.deinit();
-            var status = try std.json.parseFromSlice(struct { state: @import("antfly_local_sources").storage_db_relational_integrity_activation_contract.State, schema_version: u32, schema_digest: [32]u8 }, a, response.bytes(), .{ .ignore_unknown_fields = true });
+            var status = try record_reader.parseFromSlice(struct { state: @import("antfly_local_sources").storage_db_relational_integrity_activation_contract.State, schema_version: u32, schema_digest: [32]u8 }, a, response.bytes(), .{ .ignore_unknown_fields = true });
             defer status.deinit();
             if (status.value.schema_version != binding.schema_version or !std.mem.eql(u8, &status.value.schema_digest, &binding.schema_digest)) return error.PreparedGenerationChanged;
             state = switch (status.value.state) {
@@ -11668,13 +11670,13 @@ pub const ProvisionedKernelOwnerSource = struct {
             defer a.free(gc_request);
             var gc_response = try lease.owner().lookupJson(table, gc_request);
             defer gc_response.deinit();
-            var gc = try std.json.parseFromSlice(?@import("antfly_local_sources").storage_db_relational_integrity_generation_retirement.GcCommand, a, gc_response.bytes(), .{ .allocate = .alloc_always });
+            var gc = try record_json.parseFromSlice(?@import("antfly_local_sources").storage_db_relational_integrity_generation_retirement.GcCommand, a, gc_response.bytes(), .{ .allocate = .alloc_always });
             defer gc.deinit();
             if (gc.value) |value| {
                 var command = value;
                 command.owner_group_id = request.owner_group_id;
                 if (!command.namespace.eql(request.namespace)) return error.IdentityNamespaceMismatch;
-                const batch = try std.json.Stringify.valueAlloc(a, db_types.BatchRequest{ .relational_generation_gc = command }, .{});
+                const batch = try record_json.valueAlloc(a, db_types.BatchRequest{ .relational_generation_gc = command }, .{});
                 defer a.free(batch);
                 try context.ensureActive();
                 var applied = try lease.owner().batchJson(table, batch);
@@ -11791,7 +11793,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         fn requireReady(self: *RetirementPage, a: std.mem.Allocator) !void {
             var response = (try lookup(self, a, self.request.table.name, "", .{ .relational_integrity_jobs_json = proof_query }, .read_index)) orelse return error.ConstraintRetirementChanged;
             defer response.deinit(a);
-            var parsed = try std.json.parseFromSlice(struct { progress: ?[]const u8, owner: [32]u8, range_start: []const u8, range_end: []const u8 }, a, response.json, .{ .ignore_unknown_fields = true });
+            var parsed = try record_reader.parseFromSlice(struct { progress: ?[]const u8, owner: [32]u8, range_start: []const u8, range_end: []const u8 }, a, response.json, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
             const progress = try native.Progress.decode(parsed.value.progress orelse return error.ConstraintRetirementChanged);
             try self.requireProgress(progress);
@@ -11982,7 +11984,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 var response = try held.owner().lookupJson(name, body);
                 defer response.deinit();
                 if (response.bytes().len == 0 or response.bytes().len > 8192) return error.InvalidIntegrityCatalog;
-                var parsed = try std.json.parseFromSlice(@import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Identity, a, response.bytes(), .{});
+                var parsed = try record_json.parseFromSlice(@import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Identity, a, response.bytes(), .{});
                 defer parsed.deinit();
                 return parsed.value;
             }
@@ -11996,7 +11998,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         const max_catalog = @import("antfly_local_sources").storage_db_relational_integrity_catalog.max_catalog_bytes;
         if (response.bytes().len == 0 or response.bytes().len > std.base64.standard.Encoder.calcSize(max_catalog) + 1024) return error.InvalidIntegrityCatalog;
         const Envelope = struct { catalog: []const u8, schema_version: u32, table_id: []const u8 };
-        var parsed = try std.json.parseFromSlice(Envelope, alloc, response.bytes(), .{});
+        var parsed = try record_json.parseFromSlice(Envelope, alloc, response.bytes(), .{});
         defer parsed.deinit();
         const length = std.base64.standard.Decoder.calcSizeForSlice(parsed.value.catalog) catch return error.InvalidIntegrityCatalog;
         if (length == 0 or length > max_catalog or (std.fmt.parseInt(u64, parsed.value.table_id, 10) catch return error.InvalidIntegrityCatalog) != expected.namespace.table_id) return error.InvalidIntegrityCatalog;
@@ -12025,7 +12027,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         var lease = try self.acquireControlWithControls(group, table, .{ .allow_deferred_catalog = true, .execution_deadline_ns = normalized.deadline_ns, .cancellation = normalized.cancellation });
         defer lease.deinit();
         if (lease.entry.sql_persistence == null) return error.InvalidSqlRelationPersistence;
-        const status_json = try std.json.Stringify.valueAlloc(alloc, request, .{});
+        const status_json = try record_json.valueAlloc(alloc, request, .{});
         defer alloc.free(status_json);
         const encoded = try table_reads.encodeStorageKernelLookupRequest(alloc, "", .{ .relational_index_status_json = status_json, .execution_deadline_ns = normalized.deadline_ns, .cancellation = normalized.cancellation });
         defer alloc.free(encoded);
@@ -12063,7 +12065,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer alloc.free(encoded);
         var response = try lease.owner().lookupJson(table, encoded);
         defer response.deinit();
-        var status = try std.json.parseFromSlice(admission.OwnerStatus, alloc, response.bytes(), .{});
+        var status = try record_json.parseFromSlice(admission.OwnerStatus, alloc, response.bytes(), .{});
         defer status.deinit();
         const actual = if (comptime @hasField(@TypeOf(input), "parent_group_id")) switch (input.action) {
             .stage => status.value.staged_receipt,
@@ -12307,7 +12309,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer alloc.free(encoded);
         var response = try owner.lease.owner().lookupJson(table_name, encoded);
         defer response.deinit();
-        var parsed = try std.json.parseFromSlice(?hidden.Record, alloc, response.bytes(), .{});
+        var parsed = try record_json.parseFromSlice(?hidden.Record, alloc, response.bytes(), .{});
         defer parsed.deinit();
         const record = parsed.value orelse return error.GenerationAdmissionPending;
         try record.validate();
@@ -12371,7 +12373,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         try input.validate(group_id);
         if (descriptor.restore_bootstrap_json.len == 0) return error.RestoreStagingScopeChanged;
         if (descriptor.lsm_root_generation != self.visibleRootGeneration(group_id)) return error.StorageKernelOwnerTransitionRequired;
-        var bootstrap = try std.json.parseFromSlice(@import("antfly_local_sources").storage_db_restore_staging_contract.OwnerBootstrap, alloc, descriptor.restore_bootstrap_json, .{});
+        var bootstrap = try record_json.parseFromSlice(@import("antfly_local_sources").storage_db_restore_staging_contract.OwnerBootstrap, alloc, descriptor.restore_bootstrap_json, .{});
         defer bootstrap.deinit();
         if (!std.mem.eql(u8, &bootstrap.value.scope.digest(), &input.scope.digest())) return error.RestoreStagingScopeChanged;
         if (input.action == .install_generation_admissions) {
@@ -12460,7 +12462,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer a.free(finalization_request);
         var finalization_response = try lease.owner().lookupJson(table, finalization_request);
         defer finalization_response.deinit();
-        var finalization = try std.json.parseFromSlice(@import("antfly_local_sources").storage_db_native_empty_generation.Finalization, a, finalization_response.bytes(), .{});
+        var finalization = try record_json.parseFromSlice(@import("antfly_local_sources").storage_db_native_empty_generation.Finalization, a, finalization_response.bytes(), .{});
         defer finalization.deinit();
         try finalization.value.require(input.scope.digest(), input.scope.plan_id, expected);
         const binding = finalization.value.binding;
@@ -12515,7 +12517,7 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     fn publishedRestoreBatchSelection(a: std.mem.Allocator, group_id: u64, descriptor: descriptor_contract.Descriptor, req: db_types.BatchRequest) !?PublishedRestoreControl {
         if (descriptor.sql_persistence == null or descriptor.restore_bootstrap_json.len == 0 or req.restore_staging == null or req.restore_staging.? != .finish or req.restore_staging.?.finish.phase != .published) return null;
-        var bootstrap = try std.json.parseFromSlice(@import("antfly_local_sources").storage_db_restore_staging_contract.OwnerBootstrap, a, descriptor.restore_bootstrap_json, .{});
+        var bootstrap = try record_json.parseFromSlice(@import("antfly_local_sources").storage_db_restore_staging_contract.OwnerBootstrap, a, descriptor.restore_bootstrap_json, .{});
         defer bootstrap.deinit();
         const scope = bootstrap.value.scope;
         if (scope.native_empty_origin == null) return null;
@@ -12588,7 +12590,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             defer alloc.free(encoded);
             var identity = try lease.owner().lookupJson(table_name, encoded);
             defer identity.deinit();
-            const parsed = try std.json.parseFromSliceLeaky(@import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Identity, alloc, identity.bytes(), .{});
+            const parsed = try record_json.parseFromSliceLeaky(@import("antfly_local_sources").storage_db_relational_integrity_topology_contract.Identity, alloc, identity.bytes(), .{});
             if (!parsed.namespace.eql(input.scope.target_namespace)) return error.RestoreStagingScopeChanged;
             try parsed.requireGenerationHandoffReceipts();
             prepared.value.response.native_empty_identity = parsed;
@@ -12597,7 +12599,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn prepareRestoreOwnerControlOnLease(alloc: std.mem.Allocator, lease: *Lease, table_name: []const u8, input: @import("restore_owner.zig").Request, options: RestoreOwnerOptions, request: request_operation.RequestContext) !std.json.Parsed(@import("restore_owner.zig").Prepared) {
-        const json = try std.json.Stringify.valueAlloc(alloc, input, .{});
+        const json = try record_json.valueAlloc(alloc, input, .{});
         defer alloc.free(json);
         var cancellation = request.cancellation;
         const native_context = try platformDeadlineContext(request);
@@ -12615,7 +12617,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             .node_config = options.node_config,
         });
         defer result.deinit();
-        return std.json.parseFromSlice(@import("restore_owner.zig").Prepared, alloc, result.bytes(), .{ .allocate = .alloc_always });
+        return record_json.parseFromSlice(@import("restore_owner.zig").Prepared, alloc, result.bytes(), .{ .allocate = .alloc_always });
     }
 
     /// Lease only an already-resident owner whose complete catalog descriptor
@@ -13145,7 +13147,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         const native = descriptor.sql_persistence orelse return error.InvalidSqlRelationPersistence;
         if (native.kind != .unlogged or descriptor.restore_bootstrap_json.len != 0 or descriptor.restore != null or descriptor.native_reset_source != null or
             descriptor.schema_json.len != 0 or descriptor.indexes_json.len != 0) return error.InvalidSqlRelationPersistence;
-        var parsed = try std.json.parseFromSlice(@import("antfly_local_sources").storage_db_relational_initial_child_publication.Bootstrap, alloc, descriptor.initial_child_bootstrap_json, .{});
+        var parsed = try record_json.parseFromSlice(@import("antfly_local_sources").storage_db_relational_initial_child_publication.Bootstrap, alloc, descriptor.initial_child_bootstrap_json, .{});
         defer parsed.deinit();
         const bootstrap = parsed.value;
         try bootstrap.validate();
@@ -13166,7 +13168,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         var restore_table: []const u8 = "";
         var restore_scope: ?@import("antfly_local_sources").storage_db_restore_staging_contract.Scope = null;
         if (descriptor.restore_bootstrap_json.len != 0) {
-            const bootstrap = try std.json.parseFromSliceLeaky(@import("antfly_local_sources").storage_db_restore_staging_contract.OwnerBootstrap, region.allocator(), descriptor.restore_bootstrap_json, .{ .allocate = .alloc_always });
+            const bootstrap = try record_json.parseFromSliceLeaky(@import("antfly_local_sources").storage_db_restore_staging_contract.OwnerBootstrap, region.allocator(), descriptor.restore_bootstrap_json, .{ .allocate = .alloc_always });
             restore_scope = bootstrap.scope;
             restore_table = bootstrap.table_name;
             creation_scope = .{ .plan_id = bootstrap.scope.plan_id, .plan_digest = bootstrap.scope.plan_digest };
@@ -13878,7 +13880,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             foreign_keys: ?[]const struct {} = null,
             sql_partition: ?struct {} = null,
         };
-        var shape = try std.json.parseFromSlice(Shape, alloc, bytes, .{ .ignore_unknown_fields = true });
+        var shape = try record_json.parseFromSlice(Shape, alloc, bytes, .{ .ignore_unknown_fields = true });
         defer shape.deinit();
         if (shape.value.version != 0 or shape.value.sql_partition != null) return true;
         return if (shape.value.foreign_keys) |keys| keys.len != 0 else false;
@@ -13901,7 +13903,7 @@ pub const ProvisionedKernelOwnerSource = struct {
 
         const RestoreScopes = struct { restore: ?[32]u8 = null, frozen: ?[32]u8 = null };
         const scopes: RestoreScopes = if (descriptor.restore_bootstrap_json.len != 0) scoped: {
-            var bootstrap = try std.json.parseFromSlice(@import("antfly_local_sources").storage_db_restore_staging_contract.OwnerBootstrap, self.alloc, descriptor.restore_bootstrap_json, .{});
+            var bootstrap = try record_json.parseFromSlice(@import("antfly_local_sources").storage_db_restore_staging_contract.OwnerBootstrap, self.alloc, descriptor.restore_bootstrap_json, .{});
             defer bootstrap.deinit();
             const scope = bootstrap.value.scope;
             const digest = scope.digest();
@@ -14221,7 +14223,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             if (controls.native_empty_host) |recovering| {
                 if (controls.native_adoption != null or controls.native_initialization or !controls.native_boot_observed or controls.native_initialized == null or
                     controls.native_empty_admission == null or descriptor.restore_bootstrap_json.len == 0) return error.InvalidSqlRelationPersistence;
-                var bootstrap = try std.json.parseFromSlice(@import("antfly_local_sources").storage_db_restore_staging_contract.OwnerBootstrap, self.alloc, descriptor.restore_bootstrap_json, .{});
+                var bootstrap = try record_json.parseFromSlice(@import("antfly_local_sources").storage_db_restore_staging_contract.OwnerBootstrap, self.alloc, descriptor.restore_bootstrap_json, .{});
                 defer bootstrap.deinit();
                 const empty = controls.native_empty_admission.?;
                 try empty.require(bootstrap.value.scope, lifetime, .{ .table_id = descriptor.identity.table_id, .shard_id = descriptor.identity.shard_id, .range_id = descriptor.identity.range_id }, @as(?@import("../metadata/sql/relation_lifecycle/empty_target.zig").Attempt, empty.attempt));
@@ -14245,9 +14247,9 @@ pub const ProvisionedKernelOwnerSource = struct {
             const actual_instance = try self.nativeExecutionInstance();
             if (!std.mem.eql(u8, &boot.instance, &host.execution_instance) or
                 !std.mem.eql(u8, &actual_instance, &host.execution_instance)) return error.SqlRelationOwnerChanged;
-            lifetime_json = try std.json.Stringify.valueAlloc(self.alloc, lifetime, .{});
-            lifetime_context_json = try std.json.Stringify.valueAlloc(self.alloc, host, .{});
-            lifetime_boot_json = try std.json.Stringify.valueAlloc(self.alloc, boot, .{});
+            lifetime_json = try record_json.valueAlloc(self.alloc, lifetime, .{});
+            lifetime_context_json = try record_json.valueAlloc(self.alloc, host, .{});
+            lifetime_boot_json = try record_json.valueAlloc(self.alloc, boot, .{});
         }
         const frozen_path = if (scopes.frozen) |scope|
             try @import("antfly_local_sources").storage_db_relational_frozen_contract.importPathAlloc(self.alloc, path, scope)
@@ -15197,7 +15199,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                     if (!capture.active) return error.CypherSnapshotNotReady;
                     try capture.cancellation.check();
                     const operation = if (typed) input.operation else operation: {
-                        var parsed = try std.json.parseFromSlice(@import("cypher").rpc.Request, alloc, input, .{});
+                        var parsed = try record_json.parseFromSlice(@import("cypher").rpc.Request, alloc, input, .{});
                         defer parsed.deinit();
                         break :operation parsed.value.operation;
                     };
@@ -16104,7 +16106,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     fn lookupNativeSqlLock(self: *ProvisionedKernelOwnerSource, alloc: std.mem.Allocator, group: u64, table: []const u8, key: []const u8, opts: db_types.LookupOptions) !?table_read_source.LookupResponse {
         if (key.len != 0) return error.InvalidLockScope;
         try validateNativeLockLookupOptions(opts);
-        var query = try std.json.parseFromSlice(@import("antfly_local_sources").storage_pessimistic_lock_control.Query, alloc, opts.sql_lock_query_json, .{});
+        var query = try record_json.parseFromSlice(@import("antfly_local_sources").storage_pessimistic_lock_control.Query, alloc, opts.sql_lock_query_json, .{});
         defer query.deinit();
         try query.value.validate();
         if (query.value.retirement_control != null) {
@@ -16151,7 +16153,7 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     fn readNativeLockOnLease(alloc: std.mem.Allocator, table: []const u8, key: []const u8, opts: db_types.LookupOptions, query: @import("antfly_local_sources").storage_pessimistic_lock_control.Query, lease: *Lease) !table_read_source.LookupResponse {
         var admitted_opts = opts;
-        const canonical_query = try std.json.Stringify.valueAlloc(alloc, query, .{});
+        const canonical_query = try record_json.valueAlloc(alloc, query, .{});
         defer alloc.free(canonical_query);
         admitted_opts.sql_lock_query_json = canonical_query;
         const body = try table_reads.encodeStorageKernelLookupRequest(alloc, key, admitted_opts);
@@ -16167,7 +16169,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         if (key.len != 0 or opts.sql_lock_query_json.len > 32768) return error.InvalidLockScope;
         try validateNativeLockLookupOptions(opts);
         const Lock = @import("antfly_local_sources").storage_pessimistic_lock_control;
-        var parsed = try std.json.parseFromSlice(Lock.Query, alloc, opts.sql_lock_query_json, .{});
+        var parsed = try record_json.parseFromSlice(Lock.Query, alloc, opts.sql_lock_query_json, .{});
         defer parsed.deinit();
         const query = parsed.value;
         try query.validate();
@@ -16290,7 +16292,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         var descriptor = try self.resolveRestoreDescriptor(alloc, group_id, table_name, scope, opts.restore_staging_plan_id, if (handoff_receipt) .resolve else .read, .{ .deadline_ns = opts.execution_deadline_ns, .deadline_io = opts.execution_io, .cancellation = opts.cancellation orelse .none });
         defer descriptor.deinit(alloc);
         if (handoff_receipt) {
-            var parsed = try std.json.parseFromSlice(@import("antfly_local_sources").storage_db_restore_staging_contract.OwnerBootstrap, alloc, descriptor.descriptor.restore_bootstrap_json, .{});
+            var parsed = try record_json.parseFromSlice(@import("antfly_local_sources").storage_db_restore_staging_contract.OwnerBootstrap, alloc, descriptor.descriptor.restore_bootstrap_json, .{});
             defer parsed.deinit();
             try parsed.value.validate();
             if (parsed.value.empty_generation_handoff == null)
@@ -16689,7 +16691,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer lease.deinit();
         var admitted = req;
         if (command.operation == .resolve) {
-            const query = try std.json.Stringify.valueAlloc(alloc, @import("antfly_local_sources").storage_pessimistic_lock_control.Query{ .admission = command.admission, .native_control = control }, .{});
+            const query = try record_json.valueAlloc(alloc, @import("antfly_local_sources").storage_pessimistic_lock_control.Query{ .admission = command.admission, .native_control = control }, .{});
             defer alloc.free(query);
             const probe = try table_reads.encodeStorageKernelLookupRequest(alloc, "", .{ .sql_lock_query_json = query });
             defer alloc.free(probe);
@@ -16790,7 +16792,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer lease.deinit();
         var reply = try lease.owner().lookupJson(table, request);
         defer reply.deinit();
-        var parsed = try std.json.parseFromSlice(?bool, alloc, reply.bytes(), .{});
+        var parsed = try record_json.parseFromSlice(?bool, alloc, reply.bytes(), .{});
         defer parsed.deinit();
         try normalized.ensureActive();
         return parsed.value;
@@ -16980,7 +16982,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     ) callconv(.c) abi.Status {
         const context: *DocumentChildRangeDispatchContext = @ptrCast(@alignCast(ptr orelse
             return .invalid_argument));
-        var parsed = std.json.parseFromSlice(
+        var parsed = record_json.parseFromSlice(
             table_writes.StorageKernelArtifactChildRangeBatchRequest,
             context.alloc,
             request_json.slice(),
@@ -17092,7 +17094,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         table_name: []const u8,
         replay: *const table_writes.StorageKernelArtifactDocumentRequest,
     ) !db_types.DocumentArtifactReprocessAcceptance {
-        const request_json = try std.json.Stringify.valueAlloc(alloc, replay.*, .{});
+        const request_json = try record_json.valueAlloc(alloc, replay.*, .{});
         defer alloc.free(request_json);
         const Result = struct {
             handled: bool,
@@ -17110,14 +17112,14 @@ pub const ProvisionedKernelOwnerSource = struct {
         while (platform_time.monotonicNs() < deadline) {
             var response = try self.executeArtifactOperation(group_id, table_name, .reprocess_document, probe orelse request_json, null, null, false);
             defer response.deinit();
-            const result = try std.json.parseFromSlice(Result, alloc, response.bytes(), .{ .ignore_unknown_fields = true });
+            const result = try record_json.parseFromSlice(Result, alloc, response.bytes(), .{ .ignore_unknown_fields = true });
             defer result.deinit();
             if (result.value.observe_invocation) |pending| {
                 if (probe != null or replay.selective()) return error.InvalidBatchRequest;
                 return .{ .handled = true, .accepted_sequence = try self.awaitInvocationReplay(alloc, group_id, table_name, replay.artifact_name, replay.owner_table_id, pending) };
             }
             if (probe == null and result.value.observe_extraction != null) {
-                probe = try std.json.Stringify.valueAlloc(alloc, replay.extractionProbe(result.value.observe_extraction.?), .{});
+                probe = try record_json.valueAlloc(alloc, replay.extractionProbe(result.value.observe_extraction.?), .{});
             } else if (result.value.handled or (probe == null and !result.value.retry_admission)) {
                 return .{ .handled = result.value.handled, .accepted_sequence = result.value.accepted_sequence };
             }
@@ -17192,7 +17194,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             model_targets: []const [32]u8 = &.{},
             page: ?db_types.DocumentArtifactTableReprocessResult = null,
         };
-        const envelope = try std.json.parseFromSlice(Envelope, alloc, response.bytes(), .{ .ignore_unknown_fields = true });
+        const envelope = try record_json.parseFromSlice(Envelope, alloc, response.bytes(), .{ .ignore_unknown_fields = true });
         defer envelope.deinit();
         if (envelope.value.retry_admission) return error.ArtifactPublicationPending;
         const page = envelope.value.page orelse return try table_writes.parseStorageKernelDocumentArtifactTableReprocessResult(alloc, response.bytes());
@@ -18071,7 +18073,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer lease.deinit();
         var response = try lease.owner().runtimeStatusJson(table);
         defer response.deinit();
-        var parsed = try std.json.parseFromSlice(runtime_status.LocalTableRuntimeStatus, alloc, response.bytes(), .{});
+        var parsed = try record_json.parseFromSlice(runtime_status.LocalTableRuntimeStatus, alloc, response.bytes(), .{});
         defer parsed.deinit();
         var observed = try parsed.value.clone(alloc);
         errdefer observed.deinit(alloc);
@@ -18095,7 +18097,7 @@ pub const ProvisionedKernelOwnerSource = struct {
         defer lease.deinit();
         var response = try lease.owner().runtimeStatusJson(table_name);
         defer response.deinit();
-        var parsed = try std.json.parseFromSlice(
+        var parsed = try record_json.parseFromSlice(
             runtime_status.LocalTableRuntimeStatus,
             alloc,
             response.bytes(),
@@ -18162,7 +18164,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 if (observation.cancellation != null) ObservationCancellationDispatch.requested else null,
             );
             defer response.deinit();
-            var parsed = try std.json.parseFromSlice(
+            var parsed = try record_json.parseFromSlice(
                 []table_reads.ObservedDynamicFieldCapabilitySet,
                 alloc,
                 response.bytes(),
@@ -18186,7 +18188,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             defer lease.deinit();
             var response = lease.owner().textMemoryJson(lease.entry.table_name) catch continue;
             defer response.deinit();
-            var parsed = std.json.parseFromSlice(
+            var parsed = record_json.parseFromSlice(
                 text_memory.TextMemoryAttributionStats,
                 self.alloc,
                 response.bytes(),
@@ -18657,7 +18659,7 @@ fn inspectShutdownNativeImage(a: std.mem.Allocator, context: *client.Context, pa
     var output: abi.OwnedBytes = .{};
     try kernel_error_identity.statusToError(abi.antfly_storage_owner_hidden_restore_json(null, &.{ .operation = .inspect_native_root, .context = context.handle, .path = .fromSlice(path), .native_inspection_json = .fromSlice(encoded) }, &output));
     defer abi.antfly_storage_owner_buffer_destroy(&output);
-    var inspected = try std.json.parseFromSlice(@import("antfly_local_sources").common_topology_records.RelationPersistence.UnpublishedImageInspection, a, output.slice(), .{});
+    var inspected = try record_reader.parseFromSlice(@import("antfly_local_sources").common_topology_records.RelationPersistence.UnpublishedImageInspection, a, output.slice(), .{});
     defer inspected.deinit();
     return inspected.value;
 }
@@ -23562,7 +23564,7 @@ fn qualifyNativeDirectoryRetirement(source: *ProvisionedKernelOwnerSource, lease
     defer a.free(lookup);
     var observed = try cold.owner().lookupJson("rows", lookup);
     defer observed.deinit();
-    var state = try std.json.parseFromSlice(local.storage_pessimistic_lock_control.Snapshot, a, observed.bytes(), .{});
+    var state = try record_reader.parseFromSlice(local.storage_pessimistic_lock_control.Snapshot, a, observed.bytes(), .{});
     defer state.deinit();
     try std.testing.expect(state.value.frozen.?.retired and state.value.scope == null and state.value.owner == null);
     var wrong_group = query;
@@ -23650,7 +23652,7 @@ fn qualifyDirectoryRetirement(physical: *client.Owner, root_path: []const u8, ro
     const lookup = try local.api_local_query_contract.encodeStorageKernelLookupRequest(a, "", .{ .sql_lock_query_json = query });
     var observed = try physical.lookupJson("rows", lookup);
     defer observed.deinit();
-    const proof = try std.json.parseFromSliceLeaky(locks.Snapshot, a, observed.bytes(), .{ .allocate = .alloc_always });
+    const proof = try record_reader.parseFromSliceLeaky(locks.Snapshot, a, observed.bytes(), .{ .allocate = .alloc_always });
     try std.testing.expect(proof.scope == null and proof.owner == null and proof.prepared_owner == null and proof.frozen.?.retired);
     var context = base_context;
     context.data_proof = proof;
@@ -24707,7 +24709,7 @@ fn exerciseNativeRetirement(comptime mode: enum { table, temporary, unlogged, un
         {
             var status = (try Fixture.admissionStatus(&source, a, "rows", "", .{ .relational_integrity_jobs_json = Page.status_query }, .read_index)).?;
             defer status.deinit(a);
-            var current = try std.json.parseFromSlice(struct { progress: ?[]const u8, catalog: []const u8 }, a, status.json, .{ .ignore_unknown_fields = true });
+            var current = try record_reader.parseFromSlice(struct { progress: ?[]const u8, catalog: []const u8 }, a, status.json, .{ .ignore_unknown_fields = true });
             defer current.deinit();
             try std.testing.expect(current.value.progress == null);
             if (mode == .unlogged_drop) {
@@ -24767,7 +24769,7 @@ fn exerciseNativeRetirement(comptime mode: enum { table, temporary, unlogged, un
             if (job.value.phase == .ready) {
                 var status = (try Fixture.admissionStatus(&source, a, "rows", "", .{ .relational_integrity_jobs_json = Page.status_query }, .read_index)).?;
                 defer status.deinit(a);
-                var current = try std.json.parseFromSlice(struct { progress: []const u8 }, a, status.json, .{ .ignore_unknown_fields = true });
+                var current = try record_reader.parseFromSlice(struct { progress: []const u8 }, a, status.json, .{ .ignore_unknown_fields = true });
                 defer current.deinit();
                 const progress = try Page.native.Progress.decode(current.value.progress);
                 try std.testing.expectEqual(Page.native.Phase.ready, progress.phase);
@@ -24946,7 +24948,7 @@ fn exerciseNativeRetirement(comptime mode: enum { table, temporary, unlogged, un
         try std.testing.expectError(error.InvalidSqlRelationPersistence, scope.lease.owner().lookupJson("rows", ordinary));
         var response = (try scope.lookup(a, .retirement_status, request_context)).?;
         defer response.deinit(a);
-        var status = try std.json.parseFromSlice(topology.Status, a, response.json, .{});
+        var status = try record_reader.parseFromSlice(topology.Status, a, response.json, .{});
         defer status.deinit();
         try std.testing.expect(status.value.fence.?.eql(fence));
         try std.testing.expect(status.value.drained);

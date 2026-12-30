@@ -22,6 +22,7 @@
 //!   - Commit resolves intents → real keys; abort deletes intents
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const backend_erased = @import("backend_erased.zig");
 const backend_scan = @import("backend_scan.zig");
@@ -5775,7 +5776,7 @@ pub const TxnManager = struct {
             lock_keys[i] = try self.makeIntentLockKey(user_key);
             initialized += 1;
         }
-        std.mem.sort([]u8, lock_keys, {}, struct {
+        stable_sort.sort([]u8, lock_keys, {}, struct {
             fn lessThan(_: void, left: []u8, right: []u8) bool {
                 return std.mem.order(u8, left, right) == .lt;
             }
@@ -6710,7 +6711,7 @@ pub const TxnManager = struct {
             full_keys[i] = try std.mem.concat(alloc, u8, &.{ scan_prefix, user_key });
             full_keys_initialized += 1;
         }
-        std.mem.sort([]u8, full_keys, {}, struct {
+        stable_sort.sort([]u8, full_keys, {}, struct {
             fn lessThan(_: void, left: []u8, right: []u8) bool {
                 return std.mem.order(u8, left, right) == .lt;
             }
@@ -7942,7 +7943,7 @@ fn resolvedParticipantsInRead(alloc: Allocator, read: anytype, txn_id: TxnId) ![
         name.* = try alloc.dupe(u8, it.next().?.*);
         initialized += 1;
     }
-    std.mem.sort([]u8, result, {}, struct {
+    stable_sort.sort([]u8, result, {}, struct {
         fn less(_: void, a: []u8, b: []u8) bool {
             return std.mem.order(u8, a, b) == .lt;
         }

@@ -16,6 +16,7 @@
 //! SQL session delivery and metadata-authoritative transaction coordination.
 //! Native postimages are never replayed from a SQL session during recovery.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const registry = @import("../../../system_catalog/prepared_transactions.zig");
 const distributed = @import("../../distributed_txn.zig");
@@ -73,7 +74,7 @@ pub const Registry = struct {
         for (batch, cohort.manifest) |*route, part| route.* = part.route;
         const bytes = try self.server.source.systemCatalog(a, self.publicationContext(), .{ .sql_publication_capture_work = .{ .demand_routes = batch } });
         defer a.free(bytes);
-        const bindings = try std.json.parseFromSliceLeaky([]const ?installation.DemandBinding, a, bytes, .{ .allocate = .alloc_always });
+        const bindings = try record_reader.parseFromSliceLeaky([]const ?installation.DemandBinding, a, bytes, .{ .allocate = .alloc_always });
         try cohort.bindPublication(a, transaction, bindings);
     }
 
@@ -179,7 +180,7 @@ pub const Registry = struct {
         try private.ensureActive();
         const bytes = try self.server.source.systemCatalog(a, private, .{ .sql_prepared_read = lookup });
         defer a.free(bytes);
-        const cut = try std.json.parseFromSliceLeaky(registry.Snapshot, a, bytes, .{ .allocate = .alloc_always });
+        const cut = try record_reader.parseFromSliceLeaky(registry.Snapshot, a, bytes, .{ .allocate = .alloc_always });
         if (std.mem.allEqual(u8, &cut.incarnation, 0) or cut.active > registry.max_active or cut.outstanding_receipts > registry.max_receipts or cut.records.len > 8 or cut.receipts.len > 8) return error.InvalidSqlBackendResponse;
         try cut.validateRequestLookup(lookup);
         for (cut.receipts) |receipt| {
@@ -225,7 +226,7 @@ pub const Registry = struct {
             break :observe self.server.source.systemCatalog(a, private, .{ .sql_prepared_outcome = request }) catch return err;
         };
         defer a.free(bytes);
-        const outcome = (try std.json.parseFromSliceLeaky(?registry.outcomes.Outcome, a, bytes, .{})) orelse return error.MetadataMutationOutcomeUnknown;
+        const outcome = (try record_reader.parseFromSliceLeaky(?registry.outcomes.Outcome, a, bytes, .{})) orelse return error.MetadataMutationOutcomeUnknown;
         return outcome.result();
     }
 
@@ -243,7 +244,7 @@ pub const Registry = struct {
             // SQL admission must match the plan committed in the local session.
             const bytes = (try self.server.txn_sessions.externalPreparationSeal(self.server.alloc, identity.txn_id)) orelse return error.InvalidTransactionSessionRecord;
             defer self.server.alloc.free(bytes);
-            break :session try std.json.parseFromSliceLeaky(transactions.ExternalPreparationSeal, a, bytes, .{ .allocate = .alloc_always });
+            break :session try record_reader.parseFromSliceLeaky(transactions.ExternalPreparationSeal, a, bytes, .{ .allocate = .alloc_always });
         };
         const owner = try identity.owner(a);
         if (!try sealed.identity.matchesOwner(a, owner) or !std.mem.eql(u8, &identity.manifest_digest, &try registry.manifestDigest(a, participants, identity.metadata_incarnation))) return error.ExternalTransactionDecisionChanged;
@@ -379,7 +380,7 @@ pub const Registry = struct {
         const context = self.publicationContext();
         const bytes = (try self.server.source.getRestoreStaging(a, participant.staging_id, context)) orelse return null;
         defer a.free(bytes);
-        var parsed = try std.json.parseFromSlice(CatalogStages.Job, a, bytes, .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice(CatalogStages.Job, a, bytes, .{ .allocate = .alloc_always });
         errdefer parsed.deinit();
         try requireCatalogJob(a, parsed.value, participant);
         return parsed;
@@ -762,7 +763,7 @@ pub const Registry = struct {
         }, .read_index)) orelse return error.CatalogPublicationProofPending;
         defer status.deinit(a);
         const Receipt = local.storage_db_restore_staging_contract.GenerationAdmissionReceipt;
-        var parsed = try std.json.parseFromSlice(?Receipt, a, status.json, .{});
+        var parsed = try record_reader.parseFromSlice(?Receipt, a, status.json, .{});
         defer parsed.deinit();
         const installed = parsed.value orelse return error.CatalogPublicationProofPending;
         try (try installed.position()).requireNamespace(fence.namespace);
@@ -845,7 +846,7 @@ pub const Registry = struct {
         var fenced = false;
         if (response) |bytes| {
             defer a.free(bytes);
-            if (try std.json.parseFromSliceLeaky(?registry.outcomes.Outcome, a, bytes, .{})) |outcome| fenced = outcome == .rejected;
+            if (try record_reader.parseFromSliceLeaky(?registry.outcomes.Outcome, a, bytes, .{})) |outcome| fenced = outcome == .rejected;
         } else |err| switch (err) {
             error.SequenceAdmissionExpired, error.MetadataMutationOutcomeUnknown => {},
             else => return err,
@@ -878,7 +879,7 @@ pub const Registry = struct {
         const types = @import("../../../system_catalog/lock_authority.zig");
         const bytes = try self.server.source.systemCatalog(a, context, .{ .sql_lock_read = query });
         defer a.free(bytes);
-        return std.json.parseFromSliceLeaky(types.Snapshot, a, bytes, .{ .allocate = .alloc_always });
+        return record_reader.parseFromSliceLeaky(types.Snapshot, a, bytes, .{ .allocate = .alloc_always });
     }
 
     fn observeRecoveryScope(self: *@This(), a: A, context: local.api_operation.RequestContext, query: @import("../../../system_catalog/lock_authority.zig").Query, proof: *ScopeProof) !@import("../../../system_catalog/lock_authority.zig").Snapshot {
@@ -926,7 +927,7 @@ pub const Registry = struct {
         const request: types.Request = .{ .admission = .{ .head = before.head, .nonce = nonce }, .incarnation = before.incarnation, .standalone = before.standalone, .actor = query.actor, .database = query.database, .backend = ref.backend, .operation = .{ .release_unadmitted = try seal.admissionRequest() } };
         if (!try @import("data_locks.zig").beforeScopeRelease(self.server, a, context, request, &before)) return false;
         const bytes = try self.server.source.systemCatalog(a, context, .{ .sql_lock_mutate = request });
-        const result = (try std.json.parseFromSliceLeaky(?types.outcomes.Outcome, a, bytes, .{})) orelse return error.MetadataMutationOutcomeUnknown;
+        const result = (try record_reader.parseFromSliceLeaky(?types.outcomes.Outcome, a, bytes, .{})) orelse return error.MetadataMutationOutcomeUnknown;
         _ = try result.result();
         self.anchor = null;
         // One bounded cleanup quantum, then yield to the existing supervisor.
@@ -986,7 +987,7 @@ pub const Registry = struct {
         phase = .native;
         if (!try @import("data_locks.zig").beforeScopeRelease(self.server, a, context, request, &before)) return false;
         phase = .submit;
-        const result = try std.json.parseFromSliceLeaky(types.outcomes.Outcome, a, try self.server.source.systemCatalog(a, context, .{ .sql_lock_mutate = request }), .{});
+        const result = try record_reader.parseFromSliceLeaky(types.outcomes.Outcome, a, try self.server.source.systemCatalog(a, context, .{ .sql_lock_mutate = request }), .{});
         phase = .outcome;
         _ = try result.result();
         self.server.sql_lock_work_pending.store(true, .release);
@@ -1174,7 +1175,7 @@ fn recoverSealedSession(server: *http.ApiHttpServer, txn_id: [16]u8, bytes: []co
     var region = std.heap.ArenaAllocator.init(server.alloc);
     defer region.deinit();
     const a = region.allocator();
-    const seal = try std.json.parseFromSliceLeaky(transactions.ExternalPreparationSeal, a, bytes, .{ .allocate = .alloc_always });
+    const seal = try record_reader.parseFromSliceLeaky(transactions.ExternalPreparationSeal, a, bytes, .{ .allocate = .alloc_always });
     if (!std.mem.eql(u8, &txn_id, &seal.identity.txn_id)) return error.InvalidTransactionSessionRecord;
     var source: Registry = .{ .server = server, .context = context, .database_id = seal.identity.database_id };
     source.actor = seal.actor;
@@ -1320,7 +1321,7 @@ pub fn advanceLockWork(server: *http.ApiHttpServer, after: *?@import("../../../s
     const now_ms = time.realtimeNs() / std.time.ns_per_ms;
     const actor: registry.Actor = .{ .session_user = .bootstrap, .credential = "" };
     const query: types.Query = .{ .incarnation = @splat(0), .standalone = server.cfg.deployment_mode == .standalone, .actor = actor, .database = 0, .work = .{ .observed_at_ms = now_ms, .after = after.*, .wrap = true } };
-    const cut = try std.json.parseFromSliceLeaky(types.Snapshot, a, try server.source.systemCatalog(a, context, .{ .sql_lock_read = query }), .{});
+    const cut = try record_reader.parseFromSliceLeaky(types.Snapshot, a, try server.source.systemCatalog(a, context, .{ .sql_lock_read = query }), .{});
     const work = cut.next_work orelse {
         after.* = null;
         return false;
@@ -1336,7 +1337,7 @@ pub fn advanceLockWork(server: *http.ApiHttpServer, after: *?@import("../../../s
     else if (scope.transaction) |transaction| .{ .release = transaction } else .close_step;
     const request: types.Request = .{ .admission = .{ .nonce = nonce, .head = cut.head }, .incarnation = cut.incarnation, .standalone = cut.standalone, .actor = actor, .database = scope.registration.lease.database, .backend = work.backend, .operation = operation };
     if (!try @import("data_locks.zig").beforeMetadataMutation(server, a, context, request)) return true;
-    const outcome = try std.json.parseFromSliceLeaky(types.outcomes.Outcome, a, try server.source.systemCatalog(a, context, .{ .sql_lock_mutate = request }), .{});
+    const outcome = try record_reader.parseFromSliceLeaky(types.outcomes.Outcome, a, try server.source.systemCatalog(a, context, .{ .sql_lock_mutate = request }), .{});
     _ = outcome.result() catch |err| switch (err) {
         error.CatalogGenerationChanged, error.CatalogPublicationProofPending => return true,
         else => return err,
@@ -1398,7 +1399,7 @@ const execution = @import("../execution/execution.zig");
 fn databaseIdentity(root: *execution.Adapter, a: A) !u64 {
     const bytes = try root.server.source.systemCatalog(a, root.context, .{ .read = .{ .kind = .database, .name = root.database } });
     defer a.free(bytes);
-    const state = try std.json.parseFromSliceLeaky(local.system_catalog_domain.State, a, bytes, .{ .allocate = .alloc_always });
+    const state = try record_reader.parseFromSliceLeaky(local.system_catalog_domain.State, a, bytes, .{ .allocate = .alloc_always });
     for (state.resources) |resource| if (resource.kind == .database and std.mem.eql(u8, resource.name, root.database)) return resource.id;
     return error.DatabaseNotFound;
 }
@@ -1903,7 +1904,7 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
         try Registry.GenerationRows.validateCurrentRows(a, &generation_session.?, context_read);
         const bytes = try server.source.systemCatalog(a, context_read, .{ .read = .{ .kind = .namespace, .database = entry.target.database, .name = entry.target.namespace } });
         defer a.free(bytes);
-        const catalog = try std.json.parseFromSliceLeaky(struct { revision: u64 }, a, bytes, .{ .ignore_unknown_fields = true });
+        const catalog = try record_reader.parseFromSliceLeaky(struct { revision: u64 }, a, bytes, .{ .ignore_unknown_fields = true });
         const staging_id = try Registry.CatalogStages.idForAttempt(@max(1, std.mem.readInt(u64, operation_id[0..8], .little)), 1);
         const binding: registry.CatalogBinding = .{ .fence = frame.*, .transaction = id, .operation = operation_id, .intent_digest = pending.digest() };
         const routed: ?@import("../../generation_handoff_preview.zig").Routed = if (server.table_reads) |reads| .{ .reads = reads, .context = context_read } else null;

@@ -17,6 +17,7 @@
 //! addresses: authority always comes from the admitted job and its irreversible
 //! checkpoint in the same metadata transaction.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const recovery = @import("recovery.zig");
 const restore = @import("../../restore_staging.zig");
 const tables = @import("../../table_manager.zig");
@@ -34,7 +35,7 @@ pub fn read(a: std.mem.Allocator, reader: anytype, group: u64, incarnation: [32]
     const result: recovery.RetiredGeneration = switch (pointer) {
         .reset => |address| result: {
             const job_bytes = (try optional(reader, try restore.jobKey(&key, group, address.plan_id))) orelse return error.InvalidCatalogRecord;
-            const job = try std.json.parseFromSliceLeaky(restore.Job, a, job_bytes, .{ .allocate = .alloc_always });
+            const job = try record_reader.parseFromSliceLeaky(restore.Job, a, job_bytes, .{ .allocate = .alloc_always });
             if (!std.mem.eql(u8, &job.plan.id, &address.plan_id) or !std.mem.eql(u8, &job.plan_digest, &address.plan_digest) or
                 !std.mem.eql(u8, &try job.plan.digest(a), &address.plan_digest)) return error.InvalidCatalogRecord;
             const target = for (job.plan.targets) |candidate| {
@@ -58,7 +59,7 @@ pub fn read(a: std.mem.Allocator, reader: anytype, group: u64, incarnation: [32]
             if (!std.mem.eql(u8, &try fence.source.digest(), &try guard.digest()) or
                 !std.mem.eql(u8, &fence.plan_id, &address.plan_id) or !std.mem.eql(u8, &fence.plan_digest, &address.plan_digest)) return error.InvalidCatalogRecord;
             const progress_bytes = (try optional(reader, try restore.progressKey(&key, group, address.plan_id))) orelse return error.InvalidCatalogRecord;
-            const progress = try std.json.parseFromSliceLeaky(restore.Progress, a, progress_bytes, .{});
+            const progress = try record_reader.parseFromSliceLeaky(restore.Progress, a, progress_bytes, .{});
             // A lost image cannot become usable again through cancellation.
             if (progress.state == .canceling or progress.state == .canceled or progress.revision < fence.revision) return error.InvalidCatalogRecord;
             break :result .{ .unlogged_loss_fenced = fence };
@@ -124,7 +125,7 @@ pub fn permitsRetainedParticipants(a: std.mem.Allocator, reader: anytype, group:
         !std.mem.eql(u8, &try fence.source.digest(), &try guard.digest())) return false;
     const progress_bytes = (try optional(reader, try restore.progressKey(&key, group, job.plan.id))) orelse return false;
     if (progress_bytes.len == 0 or progress_bytes.len > restore.max_encoded_bytes) return error.InvalidRestoreStaging;
-    var progress = try std.json.parseFromSlice(restore.Progress, a, progress_bytes, .{});
+    var progress = try record_reader.parseFromSlice(restore.Progress, a, progress_bytes, .{});
     defer progress.deinit();
     if (progress.value.state == .canceling or progress.value.state == .canceled or progress.value.revision < fence.revision) return false;
     if (progress.value.state != expected_progress.state or progress.value.revision != expected_progress.revision or progress.value.completed_owners != expected_progress.completed_owners)
@@ -299,8 +300,8 @@ pub fn testRetainedNativeLossCustody(comptime Observer: type) !void {
         var key: [320]u8 = undefined;
         const public_key = try std.fmt.bufPrint(&key, "\x00\x00__metadata__:metadata_restore_job:{d}:{s}", .{ group, logical_job });
         try std.testing.expectError(error.NotFound, txn.get(public_key));
-        const stored_job = try std.json.parseFromSliceLeaky(restore.Job, a, try txn.get(try restore.jobKey(&key, group, plan.id)), .{});
-        const stored_progress = try std.json.parseFromSliceLeaky(restore.Progress, a, try txn.get(try restore.progressKey(&key, group, plan.id)), .{});
+        const stored_job = try record_reader.parseFromSliceLeaky(restore.Job, a, try txn.get(try restore.jobKey(&key, group, plan.id)), .{});
+        const stored_progress = try record_reader.parseFromSliceLeaky(restore.Progress, a, try txn.get(try restore.progressKey(&key, group, plan.id)), .{});
         // The real writer performs this full digest once per counted phase.
         try std.testing.expectEqualSlices(u8, &stored_job.plan_digest, &try stored_job.plan.digest(a));
         try std.testing.expect(try permitsRetainedParticipants(a, &txn, group, @splat('a'), stored_job, stored_progress, stored_job.plan.targets[0]));

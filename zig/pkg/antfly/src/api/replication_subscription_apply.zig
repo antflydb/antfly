@@ -14,6 +14,8 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const registry = @import("../system_catalog/prepared_transactions.zig");
 const installation = @import("../system_catalog/replication/installation.zig");
@@ -86,7 +88,7 @@ pub fn stepInitialSnapshot(server: *Server, allocator: A, after: *?u64, context:
     }
     const bytes = try server.source.systemCatalog(a, bounded, .{ .sql_publication_capture_work = .{ .subscription = .{ .after = after.* } } });
     const Page = @import("../metadata/replication_subscription_work.zig").Page;
-    const page = try std.json.parseFromSliceLeaky(Page, a, bytes, .{});
+    const page = try record_reader.parseFromSliceLeaky(Page, a, bytes, .{});
     after.* = page.next_after;
     if (page.disable) |work| {
         const owner = work.item.owner;
@@ -239,7 +241,7 @@ fn submitAdmission(server: *Server, a: A, command: @FieldType(Command, "replicat
     const transaction = identity.operation_id;
     const io = server.embedding_provider_runtime.io;
     const snapshot_bytes = try server.source.systemCatalog(a, bounded, .{ .sql_prepared_read = .{ .operation = transaction } });
-    const snapshot = try std.json.parseFromSliceLeaky(registry.Snapshot, a, snapshot_bytes, .{});
+    const snapshot = try record_reader.parseFromSliceLeaky(registry.Snapshot, a, snapshot_bytes, .{});
     if (snapshot.standalone or !std.mem.eql(u8, &identity.metadata_incarnation, &std.fmt.bytesToHex(snapshot.incarnation, .lower)))
         return error.CatalogGenerationChanged;
     if (snapshot.records.len != 0) {
@@ -258,13 +260,13 @@ fn submitAdmission(server: *Server, a: A, command: @FieldType(Command, "replicat
         .operation = .{ .replication_admit = command },
     };
     const response = try server.source.systemCatalog(a, bounded, .{ .sql_prepared_mutate = mutation });
-    const outcome = (try std.json.parseFromSliceLeaky(?registry.outcomes.Outcome, a, response, .{})) orelse return error.MetadataMutationOutcomeUnknown;
+    const outcome = (try record_reader.parseFromSliceLeaky(?registry.outcomes.Outcome, a, response, .{})) orelse return error.MetadataMutationOutcomeUnknown;
     _ = try outcome.result();
 }
 
 fn readRecovery(server: *Server, a: A, context: Context, query: Query) !?registry.ReplicationRecovery {
     const bytes = try server.source.systemCatalog(a, context, .{ .sql_publication_capture_work = .{ .slot = .{ .subscription_apply = query } } });
-    return std.json.parseFromSliceLeaky(?registry.ReplicationRecovery, a, bytes, .{});
+    return record_reader.parseFromSliceLeaky(?registry.ReplicationRecovery, a, bytes, .{});
 }
 
 fn requireDestinationCredential(server: *Server, binding: registry.ReplicationRecovery, rights: u16, context: Context) !void {
@@ -423,7 +425,7 @@ pub fn stepPending(server: *Server, alloc: A, after: *?[16]u8, context: Context)
     while (true) {
         const bytes = try server.source.systemCatalog(alloc, context, .{ .sql_publication_capture_work = .{ .subscription = .{ .recovery = .{ .after = after.* } } } });
         defer alloc.free(bytes);
-        const parsed = try std.json.parseFromSlice(?installation.SubscriptionApplyWork, alloc, bytes, .{});
+        const parsed = try record_reader.parseFromSlice(?installation.SubscriptionApplyWork, alloc, bytes, .{});
         defer parsed.deinit();
         const item = parsed.value orelse {
             if (after.* == null) return .idle;
@@ -458,7 +460,7 @@ pub fn step(server: *Server, allocator: A, query: Query, context: Context) !Resu
     const deadline = time.monotonicNs() +| 5 * std.time.ns_per_s;
     bounded.deadline_ns = @min(bounded.deadline_ns orelse deadline, deadline);
     const bytes = try server.source.systemCatalog(a, bounded, .{ .sql_publication_capture_work = .{ .slot = .{ .subscription_apply = query } } });
-    const recovery = (try std.json.parseFromSliceLeaky(?registry.ReplicationRecovery, a, bytes, .{})) orelse return .idle;
+    const recovery = (try record_reader.parseFromSliceLeaky(?registry.ReplicationRecovery, a, bytes, .{})) orelse return .idle;
     const record = recovery.transaction orelse return .idle;
     try record.validate(a);
     const reference = record.identity.replication_source orelse return error.InvalidSqlBackendResponse;
@@ -542,7 +544,7 @@ const Work = struct {
                 .pregrant_body_digest = permit.pregrant_body_digest,
                 .request_digest = permit.request_digest,
             } } });
-            const resolved = (try std.json.parseFromSliceLeaky(?installation.ResolvedDemand, a, bytes, .{ .allocate = .alloc_always })) orelse return error.CatalogPublicationProofPending;
+            const resolved = (try record_reader.parseFromSliceLeaky(?installation.ResolvedDemand, a, bytes, .{ .allocate = .alloc_always })) orelse return error.CatalogPublicationProofPending;
             if (!resolved.reference.eql(reference)) return error.ExternalTransactionDecisionChanged;
             const wire = @import("logical_replication_capture_worker.zig");
             var demand: wire.Capture.Demand = .{
@@ -729,7 +731,7 @@ const Work = struct {
     fn submit(self: *Work, command: Command) !Result {
         const a = self.a;
         const bytes = try self.server.source.systemCatalog(a, self.context, .{ .sql_prepared_read = .{ .operation = self.record.identity.operation_id } });
-        const snapshot = try std.json.parseFromSliceLeaky(registry.Snapshot, a, bytes, .{});
+        const snapshot = try record_reader.parseFromSliceLeaky(registry.Snapshot, a, bytes, .{});
         if (snapshot.standalone or !std.mem.eql(u8, &self.owner.metadata_incarnation, &std.fmt.bytesToHex(snapshot.incarnation, .lower)))
             return error.CatalogGenerationChanged;
         if (snapshot.records.len != 1 or snapshot.records[0].revision != self.record.revision or
@@ -743,7 +745,7 @@ const Work = struct {
             .database_id = self.record.identity.database_id,
             .operation = command,
         } });
-        const outcome = (try std.json.parseFromSliceLeaky(?registry.outcomes.Outcome, a, response, .{})) orelse return error.MetadataMutationOutcomeUnknown;
+        const outcome = (try record_reader.parseFromSliceLeaky(?registry.outcomes.Outcome, a, response, .{})) orelse return error.MetadataMutationOutcomeUnknown;
         _ = try outcome.result();
         return .advanced;
     }
@@ -978,7 +980,7 @@ pub fn pollWalProvider(server: *Server, a: A, realm: @FieldType(Query, "realm"),
     } } });
     defer a.free(bytes);
     const Definition = @import("../metadata/replication_subscription_work.zig").CaptureDefinition;
-    const definition = try std.json.parseFromSliceLeaky(Definition, a, bytes, .{ .allocate = .alloc_always });
+    const definition = try record_reader.parseFromSliceLeaky(Definition, a, bytes, .{ .allocate = .alloc_always });
     const codec = @import("../system_catalog/replication/snapshot_codec.zig");
     const retained = try codec.readReplayOrigin(a, &store, custody.purpose, custody.ready, bounded.cancellation);
     defer retained.deinit();
@@ -1094,7 +1096,7 @@ pub fn stepWal(server: *Server, allocator: A, after: *?u64, context: Context) !v
     bounded.deadline_ns = @min(bounded.deadline_ns orelse deadline, deadline);
     const response = try server.source.systemCatalog(a, bounded, .{ .sql_publication_capture_work = .{ .subscription = .{ .after = after.* } } });
     const Page = @import("../metadata/replication_subscription_work.zig").Page;
-    const page = try std.json.parseFromSliceLeaky(Page, a, response, .{});
+    const page = try record_reader.parseFromSliceLeaky(Page, a, response, .{});
     after.* = page.next_after;
     const work = page.wal orelse return;
     if (work.owner != .logical_subscription) return error.InvalidSqlBackendResponse;
@@ -1224,7 +1226,7 @@ fn planWalCommand(server: *Server, a: A, query: Query, progress: registry.Replic
             .rights = rights,
         };
     }
-    std.mem.sort(registry.ReplicationWalAccess, wal_access, {}, struct {
+    stable_sort.sort(registry.ReplicationWalAccess, wal_access, {}, struct {
         fn lessThan(_: void, left: registry.ReplicationWalAccess, right: registry.ReplicationWalAccess) bool {
             return left.table_id < right.table_id;
         }

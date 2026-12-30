@@ -16,6 +16,7 @@
 //! All transfer decisions and owner records live in the same private
 //! table as the change heads. No external orchestration call holds a lock.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const docs = @import("tenant_documents.zig");
 const routing = @import("tenant_routing.zig");
 const replica = @import("tenant_replica.zig");
@@ -51,7 +52,7 @@ pub fn chargeTable(x: Access, name: S, tx: *docs.Control, key: S, data: docs.Bat
     if (!done and data.deletes.len == 0 and data.inserts.object.count() == 0) return;
     const ledger = "placement/v1/transfers";
     const row = try Stream.read(x, name, ledger);
-    const prior = if (row) |value| try std.json.parseFromSliceLeaky(control.Ledger, x.a, value.json, .{}) else control.Ledger{};
+    const prior = if (row) |value| try record_reader.parseFromSliceLeaky(control.Ledger, x.a, value.json, .{}) else control.Ledger{};
     var counter = std.Io.Writer.Discarding.init(&.{});
     if (data.deletes.len != 0 or data.inserts.object.count() != 0) try std.json.Stringify.value(data, .{}, &counter.writer);
     const budget = x.server.tenantProfile().?.placement.transfers orelse return error.InvalidConfig;
@@ -136,7 +137,7 @@ pub fn group(job: Access, plan: control.Request, owner: placement.Owner, source:
         }
         const fence = try std.fmt.allocPrint(a, "{s}handoff", .{origin.prefix});
         const row = try Stream.read(child, origin.name, fence);
-        var route = if (row) |r| try std.json.parseFromSliceLeaky(placement.Owner, a, r.json, .{}) else placement.Owner{ .epoch = 0, .target = member.root, .partition = member.target, .moved_ms = 0 };
+        var route = if (row) |r| try record_reader.parseFromSliceLeaky(placement.Owner, a, r.json, .{}) else placement.Owner{ .epoch = 0, .target = member.root, .partition = member.target, .moved_ms = 0 };
         if (row != null and route.epoch == 0) return error.Forbidden;
         const dedicated = try route.dedicated(member.root, member.target);
         if (dedicated != (owner.target == owner.partition)) return error.VersionConflict;
@@ -151,7 +152,7 @@ pub fn group(job: Access, plan: control.Request, owner: placement.Owner, source:
         has_exact = has_exact or !rule.pooled;
         const key = try std.fmt.allocPrint(a, "{s}partition/{d}", .{ dest.prefix, route.epoch });
         const checkpoint = try Stream.read(child, dest.name, key) orelse return error.ReadUnavailable;
-        const pos = try std.json.parseFromSliceLeaky(replica.Position, a, checkpoint.json, .{});
+        const pos = try record_reader.parseFromSliceLeaky(replica.Position, a, checkpoint.json, .{});
         if (!eq(u8, pos.principal, job.grant.grant_key) or !ready(cuts, root, child, origin, dest, pos)) return error.ReadUnavailable;
         try tx.observe(a, key, checkpoint);
         try tx.pin(a, origin);
@@ -194,7 +195,7 @@ pub fn record(x: Access, work: control.Work) !void {
     const stream = try Stream.open(x);
     const key = try std.fmt.allocPrint(x.a, "{s}work", .{stream.prefix});
     const row = try Stream.read(x, stream.name, key);
-    var stats = if (row) |value| try std.json.parseFromSliceLeaky(control.Work, x.a, value.json, .{}) else control.Work{};
+    var stats = if (row) |value| try record_reader.parseFromSliceLeaky(control.Work, x.a, value.json, .{}) else control.Work{};
     stats.add(delta);
     var tx = try docs.Control.init(x);
     try tx.observe(x.a, key, row);
@@ -207,7 +208,7 @@ pub fn workload(x: Access, stream: Stream, r: control.Request) !control.Work {
     var work = control.Work{};
     if (r.promote.needsReads() or r.mode == .observe) {
         const key = try std.fmt.allocPrint(x.a, "{s}work", .{stream.prefix});
-        if (try Stream.read(x, stream.name, key)) |row| work = try std.json.parseFromSliceLeaky(control.Work, x.a, row.json, .{});
+        if (try Stream.read(x, stream.name, key)) |row| work = try record_reader.parseFromSliceLeaky(control.Work, x.a, row.json, .{});
     }
     work.write_bytes = stream.state.write_bytes orelse 0;
     return work;
@@ -262,7 +263,7 @@ pub fn secondary(x: Access, adapter: *Adapter, origin: Stream, text: bool) !?Sec
         if (text and x.entry.native_text_index == null) return error.VersionConflict;
         return null;
     };
-    const pos = try std.json.parseFromSliceLeaky(replica.Position, a, checkpoint.json, .{});
+    const pos = try record_reader.parseFromSliceLeaky(replica.Position, a, checkpoint.json, .{});
     const worker = try @import("tenant_grant.zig").keyAlloc(a, x.tenant, r.worker);
     if (!eq(u8, pos.principal, worker) or !ready(cuts, x, child, origin, dest, pos)) {
         if (text and x.entry.native_text_index == null) return error.VersionConflict;

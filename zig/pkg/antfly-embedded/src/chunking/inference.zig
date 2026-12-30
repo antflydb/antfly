@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const builtin = @import("builtin");
 const httpx = @import("httpx");
 const inference_api = @import("inference_api");
@@ -142,7 +143,7 @@ pub fn probeModelPageWithProvider(a: Allocator, supplied: chunking_types.Config,
     defer arena.deinit();
     const scratch = arena.allocator();
     var cfg = supplied;
-    var consumers = if (cfg.outputs_json.len != 0) try std.json.parseFromSliceLeaky(outputs.Config, scratch, cfg.outputs_json, .{}) else outputs.Config{ .boundary_model = "embedding", .targets = &.{} };
+    var consumers = if (cfg.outputs_json.len != 0) try record_reader.parseFromSliceLeaky(outputs.Config, scratch, cfg.outputs_json, .{}) else outputs.Config{ .boundary_model = "embedding", .targets = &.{} };
     if (cfg.embedding) |legacy| consumers = try consumers.includingEmbedding(scratch, .{ .name = "embedding", .kind = .embedding, .model = legacy.model, .model_identity = legacy.model_identity, .task_type = legacy.task_type orelse "RETRIEVAL_DOCUMENT", .dimensions = if (legacy.dimensions) |n| std.math.cast(usize, n) orelse return error.InvalidChunkOutputs else null });
     const targets = try scratch.dupe(outputs.Target, consumers.targets);
     for (targets) |*target| target.execute = false;
@@ -290,7 +291,7 @@ fn chunkInputDispatch(comptime paged: bool, alloc: Allocator, cfg: chunking_type
         fallback_capability_cache = remote_capabilities.Cache.init(alloc, http.io);
         capability_cache = &fallback_capability_cache.?;
     }
-    var resolved_outputs: ?std.json.Parsed(inference_chunker.outputs.Config) = if (cfg.outputs_json.len > 0) try std.json.parseFromSlice(inference_chunker.outputs.Config, alloc, cfg.outputs_json, .{}) else null;
+    var resolved_outputs: ?std.json.Parsed(inference_chunker.outputs.Config) = if (cfg.outputs_json.len > 0) try record_reader.parseFromSlice(inference_chunker.outputs.Config, alloc, cfg.outputs_json, .{}) else null;
     defer if (resolved_outputs) |*value| value.deinit();
     if (cfg.embedding) |legacy| if (resolved_outputs) |*value| {
         value.value = try value.value.includingEmbedding(value.arena.allocator(), .{ .name = "embedding", .kind = .embedding, .model = legacy.model, .model_identity = legacy.model_identity, .task_type = legacy.task_type orelse "RETRIEVAL_DOCUMENT", .dimensions = if (legacy.dimensions) |n| std.math.cast(usize, n) orelse return error.InvalidChunkOutputs else null });
@@ -465,7 +466,7 @@ fn chunkInputDispatch(comptime paged: bool, alloc: Allocator, cfg: chunking_type
             return error.InferenceCapabilitiesStale;
         }
         if (paged and (resp.status.code == 400 or resp.status.code == 409)) {
-            if (std.json.parseFromSlice(struct { @"error": []const u8 }, alloc, resp.body orelse "", .{ .ignore_unknown_fields = true })) |failure| {
+            if (record_reader.parseFromSlice(struct { @"error": []const u8 }, alloc, resp.body orelse "", .{ .ignore_unknown_fields = true })) |failure| {
                 defer failure.deinit();
                 return remoteChunkFailure(failure.value.@"error");
             } else |_| {}
@@ -489,7 +490,7 @@ fn chunkInputDispatch(comptime paged: bool, alloc: Allocator, cfg: chunking_type
 fn validateModelChunks(alloc: Allocator, cfg: chunking_types.Config, chunks: []const RemoteChunk) !void {
     const a = @import("antfly_platform").allocator.reclaimingScratch(alloc);
     if (cfg.outputs_json.len != 0) {
-        var config = try std.json.parseFromSlice(inference_chunker.outputs.Config, a, cfg.outputs_json, .{});
+        var config = try record_reader.parseFromSlice(inference_chunker.outputs.Config, a, cfg.outputs_json, .{});
         defer config.deinit();
         if (cfg.embedding) |legacy| config.value = try config.value.includingEmbedding(config.arena.allocator(), .{ .name = "embedding", .kind = .embedding, .model = legacy.model, .model_identity = legacy.model_identity, .task_type = legacy.task_type orelse "RETRIEVAL_DOCUMENT", .dimensions = if (legacy.dimensions) |n| std.math.cast(usize, n) orelse return error.InvalidChunkOutputs else null });
         const boundary = try config.value.boundary();
@@ -510,7 +511,7 @@ fn validateModelChunks(alloc: Allocator, cfg: chunking_types.Config, chunks: []c
                 try validateModelChunks(a, legacy, &.{chunk});
                 continue;
             };
-            var results = try std.json.parseFromSlice([]inference_chunker.outputs.Result, a, results_json, .{});
+            var results = try record_reader.parseFromSlice([]inference_chunker.outputs.Result, a, results_json, .{});
             defer results.deinit();
             for (config.value.targets, masks[0..config.value.targets.len]) |target, mask| {
                 var seen: usize = 0;
@@ -649,7 +650,7 @@ fn encodeChunkRequest(
     input: RemoteInput,
     attachment_transport: inference_work.AttachmentTransport,
 ) !EncodedChunkRequest {
-    var output_config: ?std.json.Parsed(inference_api.ChunkOutputs) = if (cfg.outputs_json.len != 0) try std.json.parseFromSlice(inference_api.ChunkOutputs, alloc, cfg.outputs_json, .{}) else null;
+    var output_config: ?std.json.Parsed(inference_api.ChunkOutputs) = if (cfg.outputs_json.len != 0) try record_reader.parseFromSlice(inference_api.ChunkOutputs, alloc, cfg.outputs_json, .{}) else null;
     defer if (output_config) |*value| value.deinit();
     const requested_outputs = if (output_config) |value| value.value else null;
     const continuation = if (cfg.replay) |replay| try std.fmt.allocPrint(alloc, "{s}:{d}", .{ replay.plan_id, replay.ordinal }) else null;
@@ -745,7 +746,7 @@ fn encodeChunkRequest(
 }
 
 fn parseChunkResponse(alloc: Allocator, response_body: []const u8) ![]RemoteChunk {
-    var tag = try std.json.parseFromSlice(struct { object: ?[]const u8 = null }, alloc, response_body, .{ .ignore_unknown_fields = true });
+    var tag = try record_reader.parseFromSlice(struct { object: ?[]const u8 = null }, alloc, response_body, .{ .ignore_unknown_fields = true });
     defer tag.deinit();
     if (tag.value.object) |kind| if (std.mem.eql(u8, kind, "chunk.embedding.list")) return parseModelChunkResponse(alloc, response_body, null);
     const Response = struct {
@@ -763,7 +764,7 @@ fn parseChunkResponse(alloc: Allocator, response_body: []const u8) ![]RemoteChun
         },
     };
 
-    var parsed = try std.json.parseFromSlice(Response, alloc, response_body, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(Response, alloc, response_body, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
 
     var chunks = try alloc.alloc(RemoteChunk, parsed.value.data.len);
@@ -817,7 +818,7 @@ fn responsePolicy(raw: @TypeOf(@as(inference_api.ChunkEmbeddingResponse, undefin
 }
 
 fn parseModelChunkResponse(a: Allocator, body: []const u8, replay: ?chunking_types.Replay) ![]RemoteChunk {
-    var parsed = try std.json.parseFromSlice(inference_api.ChunkEmbeddingResponse, a, body, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(inference_api.ChunkEmbeddingResponse, a, body, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     return decodeModelChunks(a, parsed.value, replay, false);
 }
@@ -1344,7 +1345,7 @@ fn remoteChunkFailure(code: []const u8) anyerror {
 }
 
 fn parseModelChunkPage(a: Allocator, body: []const u8, cfg: chunking_types.Config) !ChunkPage {
-    var parsed = try std.json.parseFromSlice(inference_api.ChunkEmbeddingResponse, a, body, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(inference_api.ChunkEmbeddingResponse, a, body, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     return decodeModelChunkPage(a, parsed.value, cfg);
 }
@@ -1478,20 +1479,20 @@ fn parseModelChunkStream(a: Allocator, body: []const u8, cfg: chunking_types.Con
         const trimmed = std.mem.trim(u8, line, " \t\r");
         if (trimmed.len == 0) continue;
         if (terminal != null) return error.InvalidChunkerResponse;
-        const tag = try std.json.parseFromSliceLeaky(struct { object: []const u8 }, temporary, trimmed, .{ .ignore_unknown_fields = true });
+        const tag = try record_reader.parseFromSliceLeaky(struct { object: []const u8 }, temporary, trimmed, .{ .ignore_unknown_fields = true });
         if (std.mem.eql(u8, tag.object, "chunk.embedding.error")) {
-            const failure = try std.json.parseFromSliceLeaky(struct { code: []const u8 }, temporary, trimmed, .{ .ignore_unknown_fields = true });
+            const failure = try record_reader.parseFromSliceLeaky(struct { code: []const u8 }, temporary, trimmed, .{ .ignore_unknown_fields = true });
             return remoteChunkFailure(failure.code);
         } else if (std.mem.eql(u8, tag.object, "chunk.embedding.start")) {
             if (header != null or items.items.len != 0) return error.InvalidChunkerResponse;
-            header = (try std.json.parseFromSliceLeaky(struct { context: inference_api.ChunkEmbeddingContext }, temporary, trimmed, .{ .ignore_unknown_fields = true })).context;
+            header = (try record_reader.parseFromSliceLeaky(struct { context: inference_api.ChunkEmbeddingContext }, temporary, trimmed, .{ .ignore_unknown_fields = true })).context;
         } else if (std.mem.eql(u8, tag.object, "chunk.embedding")) {
             if (header == null or items.items.len >= cfg.max_chunks) return error.InvalidChunkerResponse;
-            const event = try std.json.parseFromSliceLeaky(struct { data: WireItem }, temporary, trimmed, .{ .ignore_unknown_fields = true });
+            const event = try record_reader.parseFromSliceLeaky(struct { data: WireItem }, temporary, trimmed, .{ .ignore_unknown_fields = true });
             try items.append(temporary, event.data);
         } else if (std.mem.eql(u8, tag.object, "chunk.embedding.complete")) {
             if (header == null) return error.InvalidChunkerResponse;
-            terminal = (try std.json.parseFromSliceLeaky(struct { response: Response }, temporary, trimmed, .{ .ignore_unknown_fields = true })).response;
+            terminal = (try record_reader.parseFromSliceLeaky(struct { response: Response }, temporary, trimmed, .{ .ignore_unknown_fields = true })).response;
         } else return error.InvalidChunkerResponse;
     }
     var response = terminal orelse return error.IncompleteChunkCoverage;

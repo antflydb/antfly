@@ -17,6 +17,8 @@
 //! The caller owns the accepting transaction/DB apply fence. Payload removal,
 //! exact dedup evidence and the real source clock are one atomic mutation.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const wire = @import("../../system_catalog/logical_replication_publisher.zig");
 const contract = @import("logical_replication_outbox_contract.zig");
 const outbox = @import("logical_replication_outbox.zig");
@@ -156,7 +158,7 @@ pub fn stage(a: A, namespace: Namespace, txn: anytype, permission: wire.GcPermis
             var actual: [32]u8 = undefined;
             rows_hash.final(&actual);
             if (!std.mem.eql(u8, &actual, &reference.changes_digest)) return error.InvalidLogicalOutbox;
-            std.mem.sort(SchemaIdentity, schemas.items, {}, struct {
+            stable_sort.sort(SchemaIdentity, schemas.items, {}, struct {
                 fn less(_: void, left: SchemaIdentity, right: SchemaIdentity) bool {
                     return left.version < right.version;
                 }
@@ -219,7 +221,7 @@ fn decode(a: A, raw: []const u8) !wire.GcObservation {
     var digest: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(raw[0 .. raw.len - 32], &digest, .{});
     if (!std.mem.eql(u8, &digest, raw[raw.len - 32 ..])) return error.InvalidLogicalOutbox;
-    const result = try std.json.parseFromSliceLeaky(wire.GcObservation, a, raw[0 .. raw.len - 32], .{ .allocate = .alloc_always });
+    const result = try record_reader.parseFromSliceLeaky(wire.GcObservation, a, raw[0 .. raw.len - 32], .{ .allocate = .alloc_always });
     try result.validate();
     return result;
 }

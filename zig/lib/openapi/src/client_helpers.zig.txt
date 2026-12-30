@@ -1,0 +1,40 @@
+const OpenApiPathPart = union(enum) { literal: []const u8, parameter: []const u8 };
+const OpenApiQueryPart = struct { name: []const u8, value: ?[]const u8 };
+
+// Append encoded components directly to the final URL. Path separators and
+// query names come from the schema, parameter values are always encoded.
+noinline fn openApiUrl(allocator: std.mem.Allocator, base: []const u8, path: []const OpenApiPathPart, query: []const OpenApiQueryPart) error{OutOfMemory}![]u8 {
+    var output: std.Io.Writer.Allocating = .init(allocator);
+    defer output.deinit();
+    const writer = &output.writer;
+    writer.writeAll(base) catch return error.OutOfMemory;
+    for (path) |part| switch (part) {
+        .literal => |text| writer.writeAll(text) catch return error.OutOfMemory,
+        .parameter => |text| httpx.PercentEncoding.encodeTo(writer, text) catch return error.OutOfMemory,
+    };
+    var separator: u8 = '?';
+    for (query) |part| {
+        const value = part.value orelse continue;
+        writer.writeByte(separator) catch return error.OutOfMemory;
+        writer.writeAll(part.name) catch return error.OutOfMemory;
+        writer.writeByte('=') catch return error.OutOfMemory;
+        httpx.PercentEncoding.encodeTo(writer, value) catch return error.OutOfMemory;
+        separator = '&';
+    }
+    return output.toOwnedSlice();
+}
+
+const OpenApiBody = struct { json: ?[]const u8 = null, failure: ?[]const u8 = null };
+
+// JSON borrows the response until decoding finishes. Error bodies outlive it.
+noinline fn openApiBody(allocator: std.mem.Allocator, resp: *httpx.Response) !OpenApiBody {
+    if (!resp.ok()) return .{ .failure = if (resp.body != null) try resp.takeBodyAlloc(allocator) else null };
+    if (resp.status.code == 204 or resp.status.code == 205) return .{};
+    return .{ .json = resp.body orelse return error.InvalidApiResponse };
+}
+
+noinline fn openApiNegotiatedBytes(allocator: std.mem.Allocator, resp: *httpx.Response, media: []const u8) !struct { []const u8, []const u8 } {
+    const owned_type = try allocator.dupe(u8, media);
+    errdefer allocator.free(owned_type);
+    return .{ try resp.takeBodyAlloc(allocator), owned_type };
+}

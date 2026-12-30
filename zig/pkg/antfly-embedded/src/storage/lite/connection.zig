@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 
 const backend = @import("backend.zig");
 const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
@@ -124,7 +125,7 @@ pub const Connection = struct {
         defer if (bytes) |value| a.free(value);
         try prepareDatabaseCompact(&self.db);
         if (bytes) |value| {
-            const parsed = try std.json.parseFromSlice(catalog.Catalog, a, value, .{ .ignore_unknown_fields = true });
+            const parsed = try record_reader.parseFromSlice(catalog.Catalog, a, value, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
             try catalog.validate(a, parsed.value);
             for (parsed.value.tables) |table| {

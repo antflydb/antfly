@@ -16,6 +16,7 @@
 //! Local document materialization and owned result collection. Callers retain
 //! storage/catalog fences; these functions borrow stores and managers only.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const types = @import("types.zig");
 const mapper = @import("document_mapper.zig");
@@ -230,7 +231,7 @@ pub fn collectDocumentWritesProfiled(
 
     const SortContext = struct {};
     const sort_start_ns = if (profile != null) monotonicTimeNs() else 0;
-    std.mem.sort(PendingDocumentWrite, pending.items, SortContext{}, struct {
+    stable_sort.sort(PendingDocumentWrite, pending.items, SortContext{}, struct {
         fn lessThan(_: SortContext, lhs: PendingDocumentWrite, rhs: PendingDocumentWrite) bool {
             return std.mem.order(u8, lhs.store_key, rhs.store_key) == .lt;
         }
@@ -423,7 +424,7 @@ pub fn collectTextDocumentWritesForIndex(
     units.close();
     const txn = try source.reader(store, index_manager, index_name, false);
     const SortContext = struct {};
-    std.mem.sort(PendingTextWrite, pending.items, SortContext{}, struct {
+    stable_sort.sort(PendingTextWrite, pending.items, SortContext{}, struct {
         fn lessThan(_: SortContext, lhs: PendingTextWrite, rhs: PendingTextWrite) bool {
             return std.mem.order(u8, lhs.store_key, rhs.store_key) == .lt;
         }

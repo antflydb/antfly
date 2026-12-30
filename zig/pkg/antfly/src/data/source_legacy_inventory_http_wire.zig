@@ -16,6 +16,7 @@
 //! Correlated bounded read transport for private legacy work discovery.
 //! Empty pages are not a coherent drainage or source activation certificate.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const inventory = @import("antfly_local_sources").storage_source_legacy_inventory;
 const scope = @import("antfly_local_sources").storage_source_scope;
 const A = std.mem.Allocator;
@@ -67,7 +68,7 @@ pub fn decodeRequest(a: A, bytes: []const u8) !Request {
     const query_bytes = try std.json.Stringify.valueAlloc(a, raw.value.object.get("query") orelse return error.InvalidSourceAdmission, .{});
     defer a.free(query_bytes);
     _ = try inventory.decodeQuery(a, query_bytes);
-    var parsed = std.json.parseFromValue(Request, a, raw.value, .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceAdmission;
+    var parsed = record_reader.parseFromValue(Request, a, raw.value, .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceAdmission;
     defer parsed.deinit();
     try parsed.value.validate();
     return parsed.value;
@@ -88,9 +89,9 @@ pub fn decodeReply(a: A, request: Request, bytes: []const u8) !Reply {
     const version_value = raw.value.object.get("version") orelse return error.SourceAdmissionCorrupt;
     const digest_value = raw.value.object.get("request_digest") orelse return error.SourceAdmissionCorrupt;
     const observation_value = raw.value.object.get("observation") orelse return error.SourceAdmissionCorrupt;
-    var version = std.json.parseFromValue(u8, a, version_value, .{}) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
+    var version = record_reader.parseFromValue(u8, a, version_value, .{}) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
     defer version.deinit();
-    var digest = std.json.parseFromValue(scope.Digest, a, digest_value, .{}) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
+    var digest = record_reader.parseFromValue(scope.Digest, a, digest_value, .{}) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
     defer digest.deinit();
     const expected = try request.digest(a);
     if (version.value != 1 or !std.meta.eql(digest.value, expected)) return error.SourceAdmissionCorrupt;

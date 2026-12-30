@@ -17,6 +17,7 @@
 //! the private primary document with ReadIndex. Never reuse a SQL snapshot,
 //! plan, follower cache or the data statement's read timestamp for this cut.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const domain = local.system_catalog_domain;
 const http = @import("../../http_server.zig");
@@ -136,7 +137,7 @@ fn readGrant(a: Allocator, server: *http.ApiHttpServer, identity: http.Authentic
     const id = server.tenantProfile().?.grants_table_id orelse return .{ .version = 0, .revision = 0, .audience_id = "" };
     const tenant = try authority.tenantFromMetadata(a, identity.metadata_json) orelse return error.Forbidden;
     const revision = if (identity.gateway_policy) |gateway| gateway.revision else blk: {
-        const local_claims = std.json.parseFromSliceLeaky(struct { auth_revision: u64 }, a, identity.metadata_json, .{ .ignore_unknown_fields = true }) catch return error.Forbidden;
+        const local_claims = record_reader.parseFromSliceLeaky(struct { auth_revision: u64 }, a, identity.metadata_json, .{ .ignore_unknown_fields = true }) catch return error.Forbidden;
         break :blk local_claims.auth_revision;
     };
     if (revision == 0) return error.Forbidden;
@@ -149,7 +150,7 @@ fn readGrant(a: Allocator, server: *http.ApiHttpServer, identity: http.Authentic
     // Compare against the published import boundary at both admission
     // and response release. Archived grants never authorize new requests.
     if (found.version <= control.restored_document_version or found.json.len > 2048) return error.Forbidden;
-    const grant = std.json.parseFromSliceLeaky(Grant, a, found.json, .{}) catch return error.Forbidden;
+    const grant = record_reader.parseFromSliceLeaky(Grant, a, found.json, .{}) catch return error.Forbidden;
     if (grant.grant_epoch != server.tenantProfile().?.grant_epoch or !grant.enabled or grant.revision != revision or grant.audience_id.len == 0 or grant.audience_id.len > 256 or
         std.mem.indexOfScalar(u8, grant.audience_id, 0) != null) return error.Forbidden;
     try request.ensureActive();
@@ -180,7 +181,7 @@ fn resolveControl(a: Allocator, server: *http.ApiHttpServer, request: local.api_
     const context: local.api_operation.RequestContext = .{ .deadline_io = request.deadline_io, .deadline_ns = request.deadline_ns, .cancellation = request.cancellation };
     const target: domain.Target = .{ .database = "default", .namespace = "public", .table = "tenant_grants" };
     const bytes = try server.source.systemCatalog(a, context, .{ .resolve_many = .{ .targets = &.{target} } });
-    const snapshot = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{});
+    const snapshot = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{});
     if (snapshot.tables.len != 1) return error.Forbidden;
     const table = snapshot.tables[0] orelse return error.Forbidden;
     if (table.table_id != id or table.native_service != null or table.sql_persistence != null) return error.Forbidden;

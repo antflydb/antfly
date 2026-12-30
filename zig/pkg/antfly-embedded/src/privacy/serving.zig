@@ -17,6 +17,7 @@
 //! well as successful inspection. An artifact body cannot authorize itself.
 //! Storage adapters must capture source, artifact and witness in one read cut.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const contract = @import("contract.zig");
 const A = std.mem.Allocator;
 pub const Publication = struct {
@@ -81,7 +82,7 @@ pub fn projectPrepared(a: A, prepared: contract.PreparedPolicy, generation: u64,
             if (std.mem.eql(u8, name.string, field)) break entry;
         } else return error.InvalidPrivacyReceipt;
         const receipt_value = matching.object.get("receipt") orelse return error.InvalidPrivacyReceipt;
-        const receipt = try std.json.parseFromValue(contract.Receipt, scratch, receipt_value, .{});
+        const receipt = try record_reader.parseFromValue(contract.Receipt, scratch, receipt_value, .{});
         if (!receipt.value.current(version, original_text, prepared.revision)) return error.PrivacyStale;
         const text = matching.object.get("text") orelse return error.InvalidPrivacyReceipt;
         const actual = sanitized.object.get(field) orelse .null;

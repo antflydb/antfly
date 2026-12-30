@@ -29,6 +29,7 @@
 //! enrichment can declare, so document deletion, backup and restore carry it
 //! with the document.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const internal_keys = @import("../internal_keys.zig");
 const artifact_seeds = @import("artifact_seeds.zig");
@@ -156,7 +157,7 @@ fn retireShadowedUnits(a: Allocator, cursor: anytype, head: []const u8, kind: us
     prefix.appendAssumeCapacity(internal_keys.document_unit_record_kind);
     var row = (try cursor.seekAtOrAfter(prefix.items)) orelse return;
     if (!std.mem.startsWith(u8, row.key, prefix.items)) return;
-    const inventory = try std.json.parseFromSlice(struct { unit_keys: []const []const u8 }, a, state, .{ .ignore_unknown_fields = true });
+    const inventory = try record_reader.parseFromSlice(struct { unit_keys: []const []const u8 }, a, state, .{ .ignore_unknown_fields = true });
     defer inventory.deinit();
     var current = @import("document_extraction_merge.zig").Members{ .entries = inventory.value.unit_keys };
     defer current.deinit(a);
@@ -975,7 +976,7 @@ pub const UnitIndex = struct {
 
     fn init(alloc: Allocator, record: []const u8, config: anytype) !?UnitIndex {
         const payload = unitPayload(record, config) orelse return null;
-        const parsed = std.json.parseFromSlice(Record, alloc, payload, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        const parsed = record_reader.parseFromSlice(Record, alloc, payload, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -1015,7 +1016,7 @@ pub const UnitIndex = struct {
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(unit_text, &digest, .{});
         if (!std.mem.eql(u8, row.text_sha256, &std.fmt.bytesToHex(digest, .lower))) return null;
-        const chunks = std.json.parseFromSlice([]std.json.Value, alloc, row.chunks.json, .{ .parse_numbers = false }) catch |err| switch (err) {
+        const chunks = record_reader.parseFromSlice([]std.json.Value, alloc, row.chunks.json, .{ .parse_numbers = false }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };

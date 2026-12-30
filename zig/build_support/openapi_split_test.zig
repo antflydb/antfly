@@ -85,3 +85,32 @@ test "generated package models roundtrip native SQL controls and construct typed
         return error.TestUnexpectedResult;
     } else |_| {}
 }
+
+test "generated server readers agree with standard decoding on owned request bodies" {
+    const a = std.testing.allocator;
+    inline for (.{
+        .{
+            @import("antfly_admin_openapi").server.parseBeginHABaseBackupBody,
+            \\{"slot_name":"local","manifest_id":"a\\b","extra":[null,{"ok":true}]}
+        },
+        .{
+            @import("antfly_internal_openapi").server.parseAccessInternalChangefeedStateBody,
+            \\{"version":1,"action":"read","metadata_group_id":7,"metadata_incarnation":"group","id":[2,3]}
+        },
+        .{
+            usermgr_server.server.parseCreateUserBody,
+            \\{"password":"example","metadata":null,"initial_policies":[]}
+        },
+        .{
+            metadata_server.server.parseQueryTableBody,
+            \\{"remote_snapshot":"x","unknown":{"a":1}}
+        },
+    }) |case| {
+        const actual = try case[0](a, case[1]);
+        defer actual.deinit();
+        const expected = try std.json.parseFromSlice(@TypeOf(actual.value), a, case[1], .{ .ignore_unknown_fields = true });
+        defer expected.deinit();
+        try std.testing.expectEqualDeep(expected.value, actual.value);
+    }
+    try std.testing.expectError(error.MissingField, usermgr_server.server.parseCreateUserBody(a, "{}"));
+}

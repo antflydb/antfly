@@ -247,7 +247,7 @@ pub fn For(comptime DB: type) type {
                 }
             }
             if (count == 0) return null;
-            std.mem.sort(ranges_mod.Request, requests[0..request_count], {}, struct {
+            Physical.stable_sort.sort(ranges_mod.Request, requests[0..request_count], {}, struct {
                 fn less(_: void, left: ranges_mod.Request, right: ranges_mod.Request) bool {
                     return std.mem.order(u8, left.key, right.key) == .lt;
                 }

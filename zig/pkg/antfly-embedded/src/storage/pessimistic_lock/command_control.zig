@@ -17,6 +17,7 @@
 //! assignment across response loss. One bounded record per participant command
 //! avoids guessing next_effect from a later observation after completion.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const scopes = @import("authority.zig");
 const participant = @import("participant.zig");
 const ledger = scopes.ledger;
@@ -46,7 +47,7 @@ fn read(a: A, txn: anytype, admission: participant.Admission) !?Record {
     var checksum: [32]u8 = undefined;
     std.crypto.hash.Blake3.hash(body, &checksum, .{});
     if (!std.mem.eql(u8, &checksum, bytes[body.len..])) return error.InvalidLockRecord;
-    const result = try std.json.parseFromSliceLeaky(Record, a, body, .{});
+    const result = try record_reader.parseFromSliceLeaky(Record, a, body, .{});
     try result.command.validate();
     try result.effect.validate();
     if (!result.effect.backend.eql((try admission.registration()).lease.backend) or result.effect.action != .control) return error.InvalidLockRecord;

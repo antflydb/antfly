@@ -18,6 +18,7 @@
 //! ABI descriptors, stable status, and `FailureIdentity` cross the link edge.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const managed_embedder = @import("antfly_local_sources").inference_managed_embedder;
 const inference_types = @import("antfly_inference_types");
 const template = @import("antfly_local_sources").template;
@@ -408,7 +409,7 @@ pub fn readImages(
     defer alloc.free(bytes);
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const parsed = try std.json.parseFromSliceLeaky([]readers.Result, arena.allocator(), bytes, .{});
+    const parsed = try record_reader.parseFromSliceLeaky([]readers.Result, arena.allocator(), bytes, .{});
     if (parsed.len != request.images.len) return error.InvalidReadResultCount;
     return try cloneReaderResults(alloc, parsed);
 }
@@ -453,7 +454,7 @@ pub fn transcribeAudio(
     defer alloc.free(bytes);
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const parsed = try std.json.parseFromSliceLeaky(transcribing.Response, arena.allocator(), bytes, .{});
+    const parsed = try record_reader.parseFromSliceLeaky(transcribing.Response, arena.allocator(), bytes, .{});
     return try cloneTranscriptionResponse(alloc, parsed);
 }
 

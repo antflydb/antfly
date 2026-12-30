@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const raft_engine = @import("raft_engine");
 const catalog = @import("storage/catalog.zig");
 const host_mod = @import("host.zig");
@@ -2189,8 +2190,8 @@ fn allocMembershipChangesWithLocalPolicy(
         if (!containsNodeId(desired_learners.items, node_id))
             try appendUniqueNodeId(alloc, &desired_voters, node_id);
     }
-    std.mem.sort(u64, desired_voters.items, {}, std.sort.asc(u64));
-    std.mem.sort(u64, desired_learners.items, {}, std.sort.asc(u64));
+    stable_sort.sort(u64, desired_voters.items, {}, std.sort.asc(u64));
+    stable_sort.sort(u64, desired_learners.items, {}, std.sort.asc(u64));
 
     var changes = std.ArrayListUnmanaged(raft_engine.core.ConfChangeSingle).empty;
     errdefer changes.deinit(alloc);

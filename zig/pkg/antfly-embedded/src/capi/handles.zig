@@ -16,6 +16,7 @@
 //! Shared local handles and helpers. Server lifetimes are opaque callbacks.
 pub const antfly = @import("../capi_embedded_root.zig");
 pub const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 pub const builtin = @import("builtin");
 pub const local_write = antfly.local_write;
 pub const capi = @import("types.zig");
@@ -961,7 +962,7 @@ pub fn computeTermsAggregation(
         if (request.min_doc_count > 0 and count < request.min_doc_count) continue;
         try entries.append(alloc, .{ .key = key, .count = count });
     }
-    std.mem.sort(@TypeOf(entries.items[0]), entries.items, {}, struct {
+    stable_sort.sort(@TypeOf(entries.items[0]), entries.items, {}, struct {
         pub fn lessThan(_: void, lhs: @TypeOf(entries.items[0]), rhs: @TypeOf(entries.items[0])) bool {
             if (lhs.count == rhs.count) return std.mem.order(u8, lhs.key, rhs.key) == .lt;
             return lhs.count > rhs.count;
@@ -1038,7 +1039,7 @@ pub fn computeHistogramAggregation(
         present_keys[present_count] = entry.key_ptr.*;
         present_count += 1;
     }
-    std.mem.sort(i64, present_keys[0..present_count], {}, struct {
+    stable_sort.sort(i64, present_keys[0..present_count], {}, struct {
         pub fn lessThan(_: void, lhs: i64, rhs: i64) bool {
             return lhs < rhs;
         }

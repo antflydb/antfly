@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const ant_json = @import("antfly-json");
 const metadata_test_openapi = @import("antfly_metadata_openapi");
 const db_mod = @import("../storage/db/selected_root.zig").db;
@@ -813,7 +814,7 @@ fn mergeHierarchyChildrenSearchResults(
         return error.HierarchyCursorStale;
     }
 
-    std.mem.sort(db_mod.types.SearchHit, candidates.items, {}, hierarchyNavigationHitLessThan);
+    stable_sort.sort(db_mod.types.SearchHit, candidates.items, {}, hierarchyNavigationHitLessThan);
     const cursor_position = if (req.search_after.len > 0) req.search_after[0].string else null;
     const cursor_id = if (req.search_after.len > 0) req.search_after[1].string else null;
     const skip: usize = if (req.search_after.len > 0) 0 else @intCast(offset);

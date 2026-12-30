@@ -17,13 +17,14 @@
 //! catalog. No second definition is persisted in artifact indexes_json: schema
 //! epoch publication installs the native generation and its resumable build.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const wire = @import("antfly_schema_openapi");
 const tables = @import("../tables.zig");
 const records = @import("antfly_local_sources").common_topology_records;
 const indexes = @import("../indexes.zig");
 
 pub fn isRelational(alloc: std.mem.Allocator, config_json: []const u8) !bool {
-    var parsed = try std.json.parseFromSlice(struct { type: []const u8 = "full_text" }, alloc, config_json, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(struct { type: []const u8 = "full_text" }, alloc, config_json, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     return std.mem.eql(u8, parsed.value.type, "relational");
 }
@@ -32,7 +33,7 @@ pub fn contains(alloc: std.mem.Allocator, schema_json: []const u8, name: []const
     if (schema_json.len == 0) return false;
     // Namespace admission needs names, not thousands of copied composite-key
     // configurations. Full typed validation happens once for the candidate.
-    var parsed = try std.json.parseFromSlice(struct { relational_indexes: []const struct { name: []const u8 } = &.{} }, alloc, schema_json, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(struct { relational_indexes: []const struct { name: []const u8 } = &.{} }, alloc, schema_json, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     for (parsed.value.relational_indexes) |definition| if (std.mem.eql(u8, definition.name, name)) return true;
     return false;

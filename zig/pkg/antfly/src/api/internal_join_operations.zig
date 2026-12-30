@@ -16,6 +16,7 @@
 //! Transport-neutral operations for internal distributed-join coordination.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const distributed_join = @import("distributed_join.zig");
 const operation = @import("antfly_local_sources").api_operation;
 const table_reads = @import("antfly_local_sources").api_table_read_source;
@@ -103,7 +104,7 @@ pub const Operations = struct {
         const encoded = (self.job_store.loadJoinJobStateSnapshot(alloc, job_id) catch return error.Internal) orelse
             return error.NotFound;
         defer alloc.free(encoded);
-        const parsed = std.json.parseFromSlice(
+        const parsed = record_reader.parseFromSlice(
             distributed_join.EncodedJoinJobState,
             alloc,
             encoded,

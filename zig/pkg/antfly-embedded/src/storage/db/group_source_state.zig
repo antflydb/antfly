@@ -19,6 +19,7 @@
 //! Provider work runs outside these transactions, fenced by a group lease and
 //! the selected partition's revision. Other partitions may continue to append.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const index = @import("group_source_index.zig");
 const groups = @import("group_sources.zig");
 const A = std.mem.Allocator;
@@ -76,7 +77,7 @@ fn load(comptime T: type, a: A, txn: anytype, selected: []const u8) !?T {
     checksum.update(selected);
     checksum.update(raw[4 .. raw.len - 32]);
     if (!std.mem.eql(u8, raw[raw.len - 32 ..], &checksum.finalResult())) return error.GroupedSourceCorrupt;
-    return std.json.parseFromSliceLeaky(T, a, raw[4 .. raw.len - 32], .{ .allocate = .alloc_always }) catch |err| if (err == error.OutOfMemory) err else error.GroupedSourceCorrupt;
+    return record_reader.parseFromSliceLeaky(T, a, raw[4 .. raw.len - 32], .{ .allocate = .alloc_always }) catch |err| if (err == error.OutOfMemory) err else error.GroupedSourceCorrupt;
 }
 fn store(a: A, txn: anytype, selected: []const u8, value: anytype) !void {
     const raw = try encode(a, selected, value);

@@ -16,6 +16,7 @@
 //! Streaming internal expansion decoder. Temporary parsing is retired per
 //! node/hit/status; exported data owns its bytes independently of the wire.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const graph = @import("graph.zig");
 const query = graph.graph_query_mod;
 const types = graph.db_mod.types;
@@ -284,7 +285,7 @@ const Parser = struct {
         _ = try self.scanner.next();
     }
     fn read(self: *@This(), comptime T: type) !T {
-        return std.json.innerParse(T, self.scratch.allocator(), &self.scanner, self.options);
+        return record_reader.innerParse(T, self.scratch.allocator(), &self.scanner, self.options);
     }
     fn field(self: *@This(), comptime names: []const []const u8, seen: *u16) !?usize {
         self.reset();

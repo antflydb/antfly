@@ -16,6 +16,7 @@
 //! Shared ingress command ownership. Control can resume; an execution permit
 //! is taken once and never reissued by recovery or a fresh request.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const source = @import("command_producer.zig");
 const authority = @import("../../../system_catalog/lock_authority.zig");
 const admission = @import("connection_admission.zig");
@@ -112,7 +113,7 @@ pub const Controller = struct {
             const bytes = try self.port.call(self.port.ptr, a, .{ .sql_lock_read = .{ .incarnation = @splat(0), .standalone = self.standalone, .actor = self.actor, .database = 0, .discovery = database } });
             defer a.free(bytes);
             if (bytes.len > 4096) return error.InvalidSqlBackendResponse;
-            var observed = try std.json.parseFromSlice(authority.Snapshot, a, bytes, .{});
+            var observed = try record_reader.parseFromSlice(authority.Snapshot, a, bytes, .{});
             defer observed.deinit();
             const cut = observed.value;
             if (cut.group == 0 or cut.standalone != self.standalone or std.mem.allEqual(u8, &cut.incarnation, 0) or cut.database_id == null or cut.database_id.? == 0 or

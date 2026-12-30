@@ -16,6 +16,7 @@
 //! Principal-scoped document jobs. HTTP is a subscriber; the bounded runtime
 //! owns execution. Metadata uses durable jobs and payloads use Antfly artifacts.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const httpx = @import("httpx");
 const readers = @import("antfly_readers");
 const runs = readers.document_runs;
@@ -84,7 +85,7 @@ fn validateSubmission(a: A, operation: Operation, request: V) !void {
         if (!known) return error.InvalidInferenceRequest;
     }
     if (request.object.get("audio_options")) |options| if (options != .null) {
-        const parsed = std.json.parseFromValue(@import("inference_api").AudioReadOptions, a, options, .{}) catch return error.InvalidInferenceRequest;
+        const parsed = record_reader.parseFromValue(@import("inference_api").AudioReadOptions, a, options, .{}) catch return error.InvalidInferenceRequest;
         defer parsed.deinit();
     };
 }

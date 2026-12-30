@@ -29,6 +29,7 @@
 //!   "hbc_vecs"   - vector metadata and legacy/index-local raw vectors keyed by vector ID
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const platform = @import("antfly_platform");
@@ -7471,7 +7472,7 @@ const PostingPagePlan = struct {
     // pages on the demand path. No ordering changes to actual WAL records.
     fn coalesce(plan: *@This()) []const Range {
         const ranges = plan.ranges.items;
-        std.mem.sort(Range, ranges, {}, Range.less);
+        stable_sort.sort(Range, ranges, {}, Range.less);
         var count: usize = 0;
         for (ranges) |r| {
             if (count > 0) {
@@ -13620,7 +13621,7 @@ pub const HBCIndex = struct {
         var index: usize = 0;
         var it = ids.keyIterator();
         while (it.next()) |id| : (index += 1) owned[index] = id.*;
-        std.mem.sort(u64, owned, {}, std.sort.asc(u64));
+        stable_sort.sort(u64, owned, {}, std.sort.asc(u64));
         return owned;
     }
 
@@ -13676,7 +13677,7 @@ pub const HBCIndex = struct {
             index += 1;
         }
         std.debug.assert(index == ids.len);
-        std.mem.sort(u64, ids, {}, std.sort.asc(u64));
+        stable_sort.sort(u64, ids, {}, std.sort.asc(u64));
         return ids;
     }
 
@@ -14638,7 +14639,7 @@ pub const HBCIndex = struct {
         }
         self.experimental_exact_vector_mutations.clearRetainingCapacity();
         self.experimental_exact_vector_capture_enabled = false;
-        std.mem.sort(ExperimentalExactVectorMutation, mutations, {}, ExperimentalExactVectorMutation.lessThan);
+        stable_sort.sort(ExperimentalExactVectorMutation, mutations, {}, ExperimentalExactVectorMutation.lessThan);
         return mutations;
     }
 
@@ -16776,7 +16777,7 @@ pub const HBCIndex = struct {
         var touched_index: usize = 0;
         var touched_it = self.experimental_posting_captured_values.keyIterator();
         while (touched_it.next()) |key| : (touched_index += 1) touched_keys[touched_index] = key.*;
-        std.mem.sort(u128, touched_keys, {}, std.sort.asc(u128));
+        stable_sort.sort(u128, touched_keys, {}, std.sort.asc(u128));
 
         try commit_workspace.records.ensureTotalCapacity(self.alloc, @max(touched_keys.len, 1));
         try commit_workspace.owned_patches.ensureTotalCapacity(self.alloc, touched_keys.len);
@@ -17853,7 +17854,7 @@ pub const HBCIndex = struct {
                 .value = entry.value_ptr.*,
             });
         }
-        std.mem.sort(ExperimentalVectorOverride, vector_overrides.items, {}, ExperimentalVectorOverride.lessThan);
+        stable_sort.sort(ExperimentalVectorOverride, vector_overrides.items, {}, ExperimentalVectorOverride.lessThan);
 
         try writer.alignForValue(sink, .vector_directory);
         var directory_sink = StreamingPostingWriter.DirectorySink.init(&output, foreground_manager);
@@ -28016,7 +28017,7 @@ pub const HBCIndex = struct {
             vector_count += node.members.len;
         }
         if (vector_count != active_count) return error.Corrupted;
-        std.mem.sort(u64, vector_ids, {}, struct {
+        stable_sort.sort(u64, vector_ids, {}, struct {
             fn lessThan(_: void, a: u64, b: u64) bool {
                 return a < b;
             }

@@ -17,6 +17,7 @@
 //! Only the selected table and epoch change; resources, extensions, range and
 //! listing indexes remain in the original transactionally durable store.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const lsm = @import("antfly_local_sources").storage_lsm_backend;
 const erased = @import("antfly_local_sources").storage_backend_erased;
 const files = @import("../common/migration_files.zig");
@@ -88,7 +89,7 @@ pub const Catalog = struct {
             else => return err,
         };
         if (head_bytes) |raw| {
-            var decoded = try std.json.parseFromSlice(format.Head, alloc, raw, .{});
+            var decoded = try record_reader.parseFromSlice(format.Head, alloc, raw, .{});
             defer decoded.deinit();
             if (decoded.value.version != 1 or decoded.value.epoch == 0 or decoded.value.next_id < 3) return error.InvalidCatalogRecord;
             var head = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{ .allocate = .alloc_always });
@@ -143,7 +144,7 @@ pub const Catalog = struct {
 
     pub fn findTable(self: *Catalog, name: []const u8) !*std.json.Value {
         const target = try domain.Target.literal(name);
-        var state = try std.json.parseFromValue(domain.State, self.alloc, self.document.value.object.get("system_catalog") orelse .{ .object = .{} }, .{ .ignore_unknown_fields = true });
+        var state = try record_reader.parseFromValue(domain.State, self.alloc, self.document.value.object.get("system_catalog") orelse .{ .object = .{} }, .{ .ignore_unknown_fields = true });
         defer state.deinit();
         var index = try domain.StateIndex.init(self.alloc, state.value);
         defer index.deinit(self.alloc);
@@ -151,7 +152,7 @@ pub const Catalog = struct {
         const binding = index.find(.table, namespace.id, target.table);
         const tables = self.document.value.object.getPtr("tables") orelse return error.InvalidCatalogRecord;
         for (tables.array.items) |*table| {
-            var decoded = try std.json.parseFromValue(@import("../metadata/table_manager.zig").TableRecord, self.alloc, table.*, .{ .ignore_unknown_fields = true });
+            var decoded = try record_reader.parseFromValue(@import("../metadata/table_manager.zig").TableRecord, self.alloc, table.*, .{ .ignore_unknown_fields = true });
             defer decoded.deinit();
             if (binding) |bound| {
                 if (decoded.value.table_id != bound.id) continue;
@@ -165,7 +166,7 @@ pub const Catalog = struct {
 
     pub fn publish(self: *Catalog, table: std.json.Value) !void {
         if (self.native) |*native| {
-            var row = try std.json.parseFromValue(@import("../metadata/table_manager.zig").TableRecord, self.alloc, table, .{ .ignore_unknown_fields = true });
+            var row = try record_reader.parseFromValue(@import("../metadata/table_manager.zig").TableRecord, self.alloc, table, .{ .ignore_unknown_fields = true });
             defer row.deinit();
             try native.updateStandaloneCatalog(metadata_group, self.revision, .{ .tables = &.{row.value} });
             self.revision += 1;

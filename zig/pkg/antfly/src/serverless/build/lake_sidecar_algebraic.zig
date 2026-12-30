@@ -16,6 +16,7 @@
 //! Lake-native algebraic sidecar builders over RowSource batches.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const Allocator = std.mem.Allocator;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
 const algebraic_segment = @import("antfly_local_sources").serverless_algebraic_segment_mod;
@@ -471,7 +472,7 @@ fn groupMapToSegmentAlloc(
         };
         initialized += 1;
     }
-    std.mem.sort(algebraic_segment.GroupFold, groups, {}, lessGroupFold);
+    stable_sort.sort(algebraic_segment.GroupFold, groups, {}, lessGroupFold);
 
     var segment = algebraic_segment.Segment{
         .source = .{

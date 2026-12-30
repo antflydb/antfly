@@ -16,6 +16,7 @@
 //! Private coordinator decision/admission observation from one native snapshot.
 //! Absence never authorizes replay, presume-abort, or checkpoint advancement.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 pub const completion = @import("transaction_completion.zig");
 const publication = @import("history_publication_wire.zig");
 pub const max_request_bytes = 4096;
@@ -132,7 +133,7 @@ pub const Reply = struct {
 pub const OwnedReply = std.json.Parsed(Reply);
 pub fn decodeQuery(a: std.mem.Allocator, raw: []const u8) !Query {
     if (raw.len == 0 or raw.len > max_request_bytes) return error.InvalidHistoryAdmission;
-    var parsed = std.json.parseFromSlice(Query, a, raw, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidHistoryAdmission;
+    var parsed = record_reader.parseFromSlice(Query, a, raw, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidHistoryAdmission;
     defer parsed.deinit();
     try parsed.value.validate();
     return parsed.value;
@@ -146,7 +147,7 @@ pub fn encodeReply(a: std.mem.Allocator, query: Query, reply: Reply) ![]u8 {
 }
 pub fn decodeReply(a: std.mem.Allocator, raw: []const u8, query: Query) !OwnedReply {
     if (raw.len == 0 or raw.len > max_reply_bytes) return error.HistoryCorrupt;
-    var parsed = std.json.parseFromSlice(Reply, a, raw, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.HistoryCorrupt;
+    var parsed = record_reader.parseFromSlice(Reply, a, raw, .{ .allocate = .alloc_always, .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.HistoryCorrupt;
     errdefer parsed.deinit();
     try parsed.value.validate(query);
     return parsed;

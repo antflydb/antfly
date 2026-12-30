@@ -15,6 +15,7 @@
 
 //! Compiles a graph overlay into the existing native distributed transaction.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const cypher = @import("cypher");
 const local = @import("antfly_local_sources");
 const server_mod = @import("http_server.zig");
@@ -71,7 +72,7 @@ pub const Provider = struct {
         for (self.tables, plans) |table, *entry| entry.* = .{ .table = table };
         const body = try std.json.Stringify.valueAlloc(a, cypher.rpc.Request{ .operation = .observe_ranges, .graph_incarnation = self.graph.incarnation, .graph_revision = self.graph.revision }, .{});
         const bytes = try self.channel.call(self.channel.ptr, a, body);
-        const owners = try std.json.parseFromSliceLeaky([]const local.storage_db_cypher_write_observation.Owner, a, bytes, .{});
+        const owners = try record_reader.parseFromSliceLeaky([]const local.storage_db_cypher_write_observation.Owner, a, bytes, .{});
         for (owners) |owner| {
             const entry = try plan(plans, owner.table);
             if (entry.table.table_id != owner.fence.table_id) return error.CatalogGenerationChanged;

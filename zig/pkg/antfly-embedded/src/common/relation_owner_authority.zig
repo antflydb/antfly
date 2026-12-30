@@ -16,6 +16,7 @@
 //! A user-authorized TEMP owner capability, separate from node transport auth.
 //! The receiver supplies exact prepared body/route identity and its own clock.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const persistence = @import("relation_persistence.zig");
 pub const header = "X-Antfly-SQL-Relation-Owner";
 pub const maximum_token_bytes: usize = 4096;
@@ -115,7 +116,7 @@ pub fn verify(a: std.mem.Allocator, secret: []const u8, issuer: []const u8, scop
     const bytes = try a.alloc(u8, size);
     defer a.free(bytes);
     std.base64.url_safe_no_pad.Decoder.decode(bytes, encoded) catch return error.Forbidden;
-    var parsed = std.json.parseFromSlice(Payload, a, bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else error.Forbidden;
+    var parsed = record_reader.parseFromSlice(Payload, a, bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else error.Forbidden;
     defer parsed.deinit();
     const value = parsed.value;
     if (value.version != 1 or value.issued_at > now_seconds or value.expires <= now_seconds or value.expires <= value.issued_at or value.expires - value.issued_at > ttl_seconds or

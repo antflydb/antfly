@@ -17,6 +17,7 @@
 //! independent of request scoring parameters; global DF updates use bounded
 //! sorted deltas and copy-on-write pages, reusing unchanged file contributions.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const local = @import("antfly_local_sources");
 const tree = @import("../serverless/graph_segment/page_tree.zig");
 const page_store = @import("../serverless/graph_segment/page_store.zig");
@@ -442,7 +443,7 @@ pub const Captured = struct {
             file.seal() catch |err| return guard.failed(err);
             try guard.finish();
         }
-        std.mem.sort(Field, self.fields.items, {}, struct {
+        stable_sort.sort(Field, self.fields.items, {}, struct {
             fn less(_: void, left: Field, right: Field) bool {
                 return left.name.len < right.name.len or (left.name.len == right.name.len and std.mem.order(u8, left.name, right.name) == .lt);
             }
@@ -572,7 +573,7 @@ pub fn publishReaderFiltered(a: A, store: *stores.ArtifactStore, segment: *local
     const names = try a.alloc([]const u8, segment.fields.len);
     defer a.free(names);
     for (segment.fields, names) |field, *name| name.* = field.name;
-    std.mem.sort([]const u8, names, {}, struct {
+    stable_sort.sort([]const u8, names, {}, struct {
         fn less(_: void, left: []const u8, right: []const u8) bool {
             return left.len < right.len or (left.len == right.len and std.mem.order(u8, left, right) == .lt);
         }
@@ -1097,7 +1098,7 @@ pub const Reader = struct {
             position += 1;
         }
         if (visited != result.len) return error.InvalidNativeLakeTermDirectory;
-        std.mem.sort(Candidate, result[0..position], {}, struct {
+        stable_sort.sort(Candidate, result[0..position], {}, struct {
             fn less(_: void, left: Candidate, right: Candidate) bool {
                 return left.segment_idx < right.segment_idx;
             }

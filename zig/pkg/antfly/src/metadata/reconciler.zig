@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const RestoreReadiness = @import("restore_readiness.zig");
 const group_ids = @import("antfly_local_sources").common_group_ids;
 const initial_placement = @import("initial_placement.zig");
@@ -123,7 +124,7 @@ pub const QuePaxaGuard = struct {
     const Roster = [initial_placement.max_hosted_voters]raft_reconciler.PlacementIntent;
 
     fn members(evidence: *const StoreEvidenceIndex, group: u64, storage: *Roster) ?[]const raft_reconciler.PlacementIntent {
-        const topology = evidence.placement_topology_by_group.get(group) orelse return null;
+        const topology = evidence.placement_topology_by_group.getPtr(group) orelse return null;
         if (!initial_placement.supportsHostedVoterCount(topology.member_count)) return null;
         const intents = storage[0..topology.member_count];
         for (topology.quepaxa_nodes[0..intents.len], intents) |node, *intent|
@@ -1159,7 +1160,7 @@ pub const Reconciler = struct {
 
         const sorted_ranges = try self.alloc.dupe(table_manager.RangeRecord, current.ranges);
         defer self.alloc.free(sorted_ranges);
-        std.mem.sort(table_manager.RangeRecord, sorted_ranges, {}, struct {
+        stable_sort.sort(table_manager.RangeRecord, sorted_ranges, {}, struct {
             fn lessThan(_: void, a: table_manager.RangeRecord, b: table_manager.RangeRecord) bool {
                 if (a.table_id != b.table_id) return a.table_id < b.table_id;
                 return std.mem.order(u8, a.start_key, b.start_key) == .lt;
@@ -1922,6 +1923,7 @@ fn effectivePlacementIntent(
 }
 
 const RelocationWatermark = struct {
+    has_base_status: bool = false,
     doc_count: u64 = 0,
     disk_bytes: u64 = 0,
     raft_target_index: u64 = 0,
@@ -2026,6 +2028,9 @@ pub const StoreEvidenceIndex = struct {
     };
 
     const PlacementTopology = struct {
+        // All intents contribute to the count. Retain the first source at
+        // the best serving rank, even when membership is ambiguous.
+        relocation_source: *const raft_reconciler.PlacementIntent,
         member_count: usize = 0,
         quepaxa: bool = false,
         quepaxa_nodes: [initial_placement.max_hosted_voters]u64 = @splat(0),
@@ -2042,9 +2047,7 @@ pub const StoreEvidenceIndex = struct {
     reports_by_store_group: std.AutoHashMapUnmanaged(u128, StoreGroupEvidence) = .empty,
     merged_status_by_group: std.AutoHashMapUnmanaged(u64, *const MergedGroupStatus) = .empty,
     placement_by_member: std.AutoHashMapUnmanaged(u128, ?*const raft_reconciler.PlacementIntent) = .empty,
-    placement_count_by_group: std.AutoHashMapUnmanaged(u64, usize) = .empty,
     placement_topology_by_group: std.AutoHashMapUnmanaged(u64, PlacementTopology) = .empty,
-    relocation_source_by_group: std.AutoHashMapUnmanaged(u64, *const raft_reconciler.PlacementIntent) = .empty,
     relocation_watermark_by_group: std.AutoHashMapUnmanaged(u64, RelocationWatermark) = .empty,
 
     pub fn init(alloc: std.mem.Allocator, current: CurrentMetadataState) !StoreEvidenceIndex {
@@ -2087,16 +2090,16 @@ pub const StoreEvidenceIndex = struct {
         for (current.placement_intents) |*intent| {
             const member = try self.placement_by_member.getOrPut(alloc, placementNodeKey(intent.record.group_id, intent.record.local_node_id));
             member.value_ptr.* = if (member.found_existing) null else intent;
-            const count = try self.placement_count_by_group.getOrPut(alloc, intent.record.group_id);
-            if (!count.found_existing) count.value_ptr.* = 0;
-            count.value_ptr.* += 1;
-
             const topology_entry = try self.placement_topology_by_group.getOrPut(
                 alloc,
                 intent.record.group_id,
             );
-            if (!topology_entry.found_existing) topology_entry.value_ptr.* = .{};
             const topology = topology_entry.value_ptr;
+            if (!topology_entry.found_existing) {
+                topology.* = .{ .relocation_source = intent };
+            } else if (relocationSourceRank(intent.serving_state) > relocationSourceRank(topology.relocation_source.serving_state)) {
+                topology.relocation_source = intent;
+            }
             if (intent.record.bootstrap_mode == .quepaxa_genesis) topology.quepaxa = true;
             if (topology.member_count < topology.quepaxa_nodes.len and
                 intent.record.bootstrap_mode == .quepaxa_genesis and intent.serving_state == .serving and
@@ -2128,10 +2131,6 @@ pub const StoreEvidenceIndex = struct {
                 topology.ambiguous = true;
             }
 
-            const source = try self.relocation_source_by_group.getOrPut(alloc, intent.record.group_id);
-            if (!source.found_existing or relocationSourceRank(intent.serving_state) > relocationSourceRank(source.value_ptr.*.serving_state)) {
-                source.value_ptr.* = intent;
-            }
             const watermark = try self.relocation_watermark_by_group.getOrPut(alloc, intent.record.group_id);
             if (!watermark.found_existing) watermark.value_ptr.* = .{};
             mergePlacementWatermark(watermark.value_ptr, intent.*);
@@ -2147,9 +2146,7 @@ pub const StoreEvidenceIndex = struct {
         self.reports_by_store_group.deinit(self.alloc);
         self.merged_status_by_group.deinit(self.alloc);
         self.placement_by_member.deinit(self.alloc);
-        self.placement_count_by_group.deinit(self.alloc);
         self.placement_topology_by_group.deinit(self.alloc);
-        self.relocation_source_by_group.deinit(self.alloc);
         self.relocation_watermark_by_group.deinit(self.alloc);
         self.* = undefined;
     }
@@ -2202,7 +2199,8 @@ pub const StoreEvidenceIndex = struct {
     }
 
     fn placementCount(self: *const StoreEvidenceIndex, group_id: u64) usize {
-        return self.placement_count_by_group.get(group_id) orelse 0;
+        const topology = self.placement_topology_by_group.getPtr(group_id) orelse return 0;
+        return topology.member_count;
     }
 
     fn hasFullHealthyPlacement(
@@ -2210,7 +2208,7 @@ pub const StoreEvidenceIndex = struct {
         group_id: u64,
         status: MergedGroupStatus,
     ) bool {
-        const topology = self.placement_topology_by_group.get(group_id) orelse return false;
+        const topology = self.placement_topology_by_group.getPtr(group_id) orelse return false;
         if (!topology.initialized or topology.ambiguous or topology.member_count == 0) return false;
         if (topology.voter_count != topology.member_count or
             topology.voter_count > std.math.maxInt(u16))
@@ -2232,7 +2230,7 @@ pub const StoreEvidenceIndex = struct {
     }
 
     pub fn isQuePaxaPlacement(self: *const StoreEvidenceIndex, group_id: u64) bool {
-        const topology = self.placement_topology_by_group.get(group_id) orelse return false;
+        const topology = self.placement_topology_by_group.getPtr(group_id) orelse return false;
         return topology.quepaxa;
     }
 
@@ -2255,7 +2253,7 @@ pub const StoreEvidenceIndex = struct {
         config: Reconciler.Config,
         now_ms: u64,
     ) bool {
-        const topology = self.placement_topology_by_group.get(status.group_id) orelse return false;
+        const topology = self.placement_topology_by_group.getPtr(status.group_id) orelse return false;
         if (topology.quepaxa or !topology.initialized or topology.ambiguous or topology.member_count == 0 or
             topology.voter_count != topology.member_count or !status.leader_known or status.leader_store_id == 0)
             return false;
@@ -2289,7 +2287,7 @@ pub const StoreEvidenceIndex = struct {
     }
 
     fn freshQuePaxaVoters(self: *const StoreEvidenceIndex, group_id: u64, config: Reconciler.Config, now_ms: u64, quorum_only: bool) bool {
-        const topology = self.placement_topology_by_group.get(group_id) orelse return false;
+        const topology = self.placement_topology_by_group.getPtr(group_id) orelse return false;
         if (!topology.quepaxa or topology.ambiguous or !initial_placement.supportsHostedVoterCount(topology.member_count) or
             topology.voter_count != topology.member_count) return false;
         const nodes = topology.quepaxa_nodes[0..topology.member_count];
@@ -2344,8 +2342,8 @@ pub const StoreEvidenceIndex = struct {
     }
 
     fn relocationSource(self: *const StoreEvidenceIndex, group_id: u64) ?raft_reconciler.PlacementIntent {
-        const intent = self.relocation_source_by_group.get(group_id) orelse return null;
-        return intent.*;
+        const topology = self.placement_topology_by_group.getPtr(group_id) orelse return null;
+        return topology.relocation_source.*;
     }
 
     fn relocationWatermark(self: *const StoreEvidenceIndex, group_id: u64) RelocationWatermark {
@@ -2358,15 +2356,10 @@ pub const StoreEvidenceIndex = struct {
     }
 
     fn buildRelocationWatermarks(self: *StoreEvidenceIndex, current: CurrentMetadataState) !void {
-        var base_groups = std.AutoHashMapUnmanaged(u64, void).empty;
-        defer base_groups.deinit(self.alloc);
-        var healthy_runtime = std.AutoHashMapUnmanaged(u64, RelocationWatermark).empty;
-        defer healthy_runtime.deinit(self.alloc);
-
         if (current.merged_group_statuses.len > 0) {
             for (current.merged_group_statuses) |status| {
-                try base_groups.put(self.alloc, status.group_id, {});
                 const watermark = try self.watermarkPtr(status.group_id);
+                watermark.has_base_status = true;
                 mergeObservedWatermark(watermark, status.doc_count, status.disk_bytes, status.updated_at_millis, true);
             }
         } else {
@@ -2384,8 +2377,8 @@ pub const StoreEvidenceIndex = struct {
             var latest_it = latest_by_group.iterator();
             while (latest_it.next()) |entry| {
                 const status = entry.value_ptr.*;
-                try base_groups.put(self.alloc, status.group_id, {});
                 const watermark = try self.watermarkPtr(status.group_id);
+                watermark.has_base_status = true;
                 mergeObservedWatermark(watermark, status.doc_count, status.disk_bytes, status.updated_at_millis, true);
             }
         }
@@ -2393,22 +2386,18 @@ pub const StoreEvidenceIndex = struct {
         for (current.stores) |*store| {
             if (!healthyStore(store.*)) continue;
             for (store.runtime_statuses) |status| {
-                const entry = try healthy_runtime.getOrPut(self.alloc, status.group_id);
-                if (!entry.found_existing) entry.value_ptr.* = .{};
+                // Only a merged or latest group status admits runtime evidence.
+                // The maxima commute, so fold directly into that group's entry.
+                const watermark = self.relocation_watermark_by_group.getPtr(status.group_id) orelse continue;
+                if (!watermark.has_base_status) continue;
                 mergeObservedWatermark(
-                    entry.value_ptr,
+                    watermark,
                     status.doc_count,
                     status.disk_bytes,
                     @divTrunc(status.updated_at_ns, std.time.ns_per_ms),
                     true,
                 );
             }
-        }
-        var base_it = base_groups.iterator();
-        while (base_it.next()) |entry| {
-            const runtime = healthy_runtime.get(entry.key_ptr.*) orelse continue;
-            const watermark = try self.watermarkPtr(entry.key_ptr.*);
-            mergeRelocationWatermark(watermark, runtime);
         }
 
         // Exact placement-owned reports can advance relocation. Reports from a
@@ -2478,14 +2467,6 @@ fn mergeObservedWatermark(
     if (doc_count > watermark.doc_count) watermark.doc_count = doc_count;
     if (relocationStatusHasVisibleDocuments(doc_count) and disk_bytes > watermark.disk_bytes) watermark.disk_bytes = disk_bytes;
     if (include_generation_hint and updated_at_millis >= watermark.generation_hint) watermark.generation_hint = updated_at_millis +| 1;
-}
-
-fn mergeRelocationWatermark(target: *RelocationWatermark, source: RelocationWatermark) void {
-    target.has_visible_data = target.has_visible_data or source.has_visible_data;
-    if (source.doc_count > target.doc_count) target.doc_count = source.doc_count;
-    if (source.disk_bytes > target.disk_bytes) target.disk_bytes = source.disk_bytes;
-    if (source.raft_target_index > target.raft_target_index) target.raft_target_index = source.raft_target_index;
-    if (source.generation_hint > target.generation_hint) target.generation_hint = source.generation_hint;
 }
 
 const MembershipTransitionIndex = struct {
@@ -2811,7 +2792,7 @@ fn allocUnconvergedPlacementGroups(
             try groups.append(alloc, entry.key_ptr.*);
         }
     }
-    std.mem.sort(u64, groups.items, {}, comptime std.sort.asc(u64));
+    stable_sort.sort(u64, groups.items, {}, comptime std.sort.asc(u64));
     return try groups.toOwnedSlice(alloc);
 }
 
@@ -2972,6 +2953,24 @@ test "metadata reconciler rejects duplicate exact store identities" {
     try std.testing.expect(evidence.storeForIntent(intent) == null);
 }
 
+test "metadata reconciler counts all members and keeps the first highest ranked relocation source" {
+    var placements: [4]raft_reconciler.PlacementIntent = undefined;
+    for (&placements, 0..) |*intent, i| {
+        intent.* = .{
+            .record = .{ .group_id = 42, .replica_id = i + 1, .local_node_id = i + 10 },
+            .store_id = 100 + i,
+            .peer_node_ids = &.{ 10, 11, 12, 13 },
+            .serving_state = if (i == 0) .replaying else if (i == 3) .draining else .serving,
+        };
+    }
+    var index = try StoreEvidenceIndex.init(std.testing.allocator, .{ .placement_intents = &placements });
+    defer index.deinit();
+    try std.testing.expectEqual(4, index.placementCount(42));
+    try std.testing.expectEqual(101, index.relocationSource(42).?.store_id);
+    try std.testing.expectEqual(0, index.placementCount(43));
+    try std.testing.expect(index.relocationSource(43) == null);
+}
+
 test "metadata reconciler rejects duplicate placement member evidence" {
     const intent: raft_reconciler.PlacementIntent = .{
         .record = .{ .group_id = 15013, .replica_id = 1, .local_node_id = 101 },
@@ -3001,6 +3000,7 @@ test "metadata reconciler rejects duplicate placement member evidence" {
         .stores = &stores,
     });
     defer evidence.deinit();
+    try std.testing.expectEqual(2, evidence.placementCount(15013));
     try std.testing.expect(evidence.placementForMember(15013, 101) == null);
     try std.testing.expect(!relocationTargetCutoverReady(&evidence, intent));
 }
@@ -3052,7 +3052,7 @@ fn allocExpandedTransitionPeerNodeIds(
             try peers.append(alloc, current_intent.record.local_node_id);
         }
     }
-    std.mem.sort(u64, peers.items, {}, std.sort.asc(u64));
+    stable_sort.sort(u64, peers.items, {}, std.sort.asc(u64));
     return try peers.toOwnedSlice(alloc);
 }
 
@@ -3273,6 +3273,32 @@ fn mergedGroupStatus(current: CurrentMetadataState, group_id: u64) ?MergedGroupS
         group_id,
     ) orelse return null;
     return mergeRuntimeGroupFacts(fallback, current.stores, current.placement_intents, current.ranges, group_id);
+}
+
+test "metadata reconciler admits runtime maxima only for groups with base status" {
+    var reports = [_]table_manager.RuntimeGroupStatusReport{
+        .{ .group_id = 7, .doc_count = 9, .disk_bytes = 20, .updated_at_ns = 100 * std.time.ns_per_ms },
+        .{ .group_id = 7, .doc_count = 4, .disk_bytes = 80, .updated_at_ns = 50 * std.time.ns_per_ms },
+        .{ .group_id = 8, .doc_count = 99, .disk_bytes = 100, .updated_at_ns = 500 * std.time.ns_per_ms },
+    };
+    const stores = [_]table_manager.StoreRecord{.{
+        .store_id = 1,
+        .node_id = 1,
+        .live = true,
+        .health_class = "healthy",
+        .runtime_statuses = &reports,
+    }};
+    var evidence = try StoreEvidenceIndex.init(std.testing.allocator, .{
+        .stores = &stores,
+        .merged_group_statuses = &.{.{ .group_id = 7, .doc_count = 1 }},
+        .placement_intents = &.{.{ .record = .{ .group_id = 8, .replica_id = 1, .local_node_id = 2 }, .store_id = 2, .peer_node_ids = &.{2} }},
+    });
+    defer evidence.deinit();
+    const observed = evidence.relocationWatermark(7);
+    try std.testing.expectEqual(9, observed.doc_count);
+    try std.testing.expectEqual(80, observed.disk_bytes);
+    try std.testing.expectEqual(101, observed.generation_hint);
+    try std.testing.expectEqual(0, evidence.relocationWatermark(8).doc_count);
 }
 
 test "metadata reconciler trusts captured merged group status" {

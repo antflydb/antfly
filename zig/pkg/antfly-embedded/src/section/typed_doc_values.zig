@@ -45,6 +45,7 @@
 //!   For bytes: per doc [valueLen: u32 LE][value: bytes]
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const snappy = @import("../encoding/snappy.zig");
 
@@ -837,7 +838,7 @@ pub const TypedDocValuesReader = struct {
             // the LRU order. Borrowed values expire at the next cache read.
             var order: [256]u16 = undefined;
             for (order[0..self.count], 0..) |*index, i| index.* = @intCast(i);
-            std.mem.sort(u16, order[0..self.count], self.slots, struct {
+            stable_sort.sort(u16, order[0..self.count], self.slots, struct {
                 fn less(slots: []Slot, x: u16, y: u16) bool {
                     return @intFromPtr(slots[x].buffer.ptr) < @intFromPtr(slots[y].buffer.ptr);
                 }
@@ -868,7 +869,7 @@ pub const TypedDocValuesReader = struct {
                 // rolling scan through equal-size chunks needs no compaction.
                 var order: [256]u16 = undefined;
                 for (order[0..self.count], 0..) |*index, i| index.* = @intCast(i);
-                std.mem.sort(u16, order[0..self.count], self.slots, struct {
+                stable_sort.sort(u16, order[0..self.count], self.slots, struct {
                     fn less(slots: []Slot, x: u16, y: u16) bool {
                         return @intFromPtr(slots[x].buffer.ptr) < @intFromPtr(slots[y].buffer.ptr);
                     }

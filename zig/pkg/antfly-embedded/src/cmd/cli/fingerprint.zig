@@ -15,6 +15,7 @@
 
 //! Versioned, response-local fingerprints. No digest asserts a database snapshot.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const Value = std.json.Value;
 const Hash = std.crypto.hash.Blake3;
 pub const Ordering = enum { ordered, multiset };
@@ -62,7 +63,7 @@ fn canonical(a: std.mem.Allocator, h: *Hash, value: Value) anyerror!void {
             length(h, v.count());
             const keys = try a.dupe([]const u8, v.keys());
             defer a.free(keys);
-            std.mem.sort([]const u8, keys, {}, struct {
+            stable_sort.sort([]const u8, keys, {}, struct {
                 fn less(_: void, l: []const u8, r: []const u8) bool {
                     return std.mem.lessThan(u8, l, r);
                 }
@@ -137,7 +138,7 @@ pub fn make(a: std.mem.Allocator, ordering: Ordering, scope: []const u8, complet
     return record;
 }
 fn fold(h: *Hash, hashes: [][32]u8, ordering: Ordering) void {
-    if (ordering == .multiset) std.mem.sort([32]u8, hashes, {}, struct {
+    if (ordering == .multiset) stable_sort.sort([32]u8, hashes, {}, struct {
         fn less(_: void, l: [32]u8, r: [32]u8) bool {
             return std.mem.lessThan(u8, &l, &r);
         }

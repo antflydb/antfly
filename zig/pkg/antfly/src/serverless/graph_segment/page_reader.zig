@@ -17,6 +17,7 @@
 //! type and qualified-table strings are interned. Cursors retain bounded pages,
 //! not complete adjacency, and share admitted memory and transport allowances.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const Allocator = std.mem.Allocator;
 const graph = @import("page_graph.zig");
 const keys = @import("page_keys.zig");
@@ -129,7 +130,7 @@ pub const Reader = struct {
             const id = try intern(self.alloc, &self.kinds, name);
             if (std.mem.indexOfScalar(u32, ids.items, id) == null) try ids.append(self.alloc, id);
         }
-        std.mem.sort(u32, ids.items, self.kinds.keys(), struct {
+        stable_sort.sort(u32, ids.items, self.kinds.keys(), struct {
             fn less(names: []const []const u8, a: u32, b: u32) bool {
                 return std.mem.order(u8, names[a], names[b]) == .lt;
             }
@@ -180,7 +181,7 @@ pub const Reader = struct {
         const owned = if (filter) |ids| try self.alloc.dupe(u32, ids) else null;
         var count: usize = 0;
         if (owned) |ids| {
-            std.mem.sort(u32, ids, self.kinds.keys(), struct {
+            stable_sort.sort(u32, ids, self.kinds.keys(), struct {
                 fn less(names: []const []const u8, a: u32, b: u32) bool {
                     return std.mem.order(u8, names[a], names[b]) == .lt;
                 }

@@ -16,6 +16,7 @@
 //! Provider-neutral typed decisions. All values returned by this module belong
 //! to the supplied allocator (normally a bounded request arena).
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const contract = @import("antfly_decisions");
 const generating = @import("antfly_generating");
 const constrained = @import("antfly_structured");
@@ -179,7 +180,7 @@ pub const DeciderConfig = struct {
     /// Parse and validate one inline stage. Results borrow `a`.
     pub fn parseStage(a: std.mem.Allocator, decider: Json) anyerror!DeciderConfig {
         const bytes = try std.json.Stringify.valueAlloc(a, decider, .{});
-        const parsed = std.json.parseFromSliceLeaky(DeciderConfig, a, bytes, .{ .allocate = .alloc_always }) catch |err|
+        const parsed = record_reader.parseFromSliceLeaky(DeciderConfig, a, bytes, .{ .allocate = .alloc_always }) catch |err|
             return if (err == error.OutOfMemory) err else error.InvalidDeciderConfig;
         if (parsed.decision_method == .cascade) return error.InvalidDeciderConfig;
         try parsed.validate();
@@ -353,7 +354,7 @@ pub fn wireRequest(a: std.mem.Allocator, cfg: DeciderConfig, input: []const u8, 
 pub fn parseConfig(a: std.mem.Allocator, v: Json) !DeciderConfig {
     const bytes = try std.json.Stringify.valueAlloc(a, v, .{});
     defer a.free(bytes);
-    const parsed = try std.json.parseFromSlice(DeciderConfig, a, bytes, .{});
+    const parsed = try record_reader.parseFromSlice(DeciderConfig, a, bytes, .{});
     defer parsed.deinit();
     try parsed.value.validate();
     return parsed.value.clone(a);

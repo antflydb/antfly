@@ -17,6 +17,7 @@
 //! Retain one native result lease and one bounded transport page. WITH NO DATA
 //! describes the query without opening a storage cursor or evaluating rows.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const ast = @import("ast.zig");
 const catalog = @import("catalog.zig");
 const compiler = @import("compiler.zig");
@@ -194,11 +195,7 @@ pub const Source = struct {
             const document = try std.json.Stringify.valueAlloc(a, StorageRow{ .columns = self.columns, .cells = cells }, .{});
             bytes = std.math.add(usize, bytes, document.len) catch return error.RelationPopulationPageTooLarge;
             if (bytes > delivery.max_page_bytes) return error.RelationPopulationPageTooLarge;
-            std.mem.sort([]const u8, nulls.items, {}, struct {
-                fn less(_: void, left: []const u8, right: []const u8) bool {
-                    return std.mem.order(u8, left, right) == .lt;
-                }
-            }.less);
+            @import("../storage/sort_strings.zig").sort(nulls.items);
             if (self.emitted == std.math.maxInt(u64)) return error.SqlProgramLimitExceeded;
             try rows.append(a, .{ .ordinal = self.emitted, .document = document, .json_null_fields = nulls.items });
             self.emitted += 1;
@@ -277,7 +274,7 @@ fn sourceIdentity(bound: describe.BoundStatement) ![32]u8 {
     };
     var manifest: Manifest = .{};
     try manifest.collect(bound, 0);
-    std.mem.sort(Identity, manifest.entries[0..manifest.count], {}, Manifest.less);
+    stable_sort.sort(Identity, manifest.entries[0..manifest.count], {}, Manifest.less);
     var buffer: [4096]u8 = undefined;
     var hash: std.Io.Writer.Hashing(std.crypto.hash.Blake3) = .init(&buffer);
     hash.hasher.update("antfly:relation-population:source-definitions:v1\x00");

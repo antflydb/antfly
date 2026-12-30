@@ -17,6 +17,7 @@
 //! It has no fallback to the live catalog. Normal hosted readers, durable 2PC,
 //! identity fences and caches consume this capability unchanged.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const metadata = @import("../metadata/api.zig");
 const tables = @import("../metadata/table_manager.zig");
 const routing = @import("table_catalog.zig");
@@ -356,7 +357,7 @@ pub const ValidationPort = struct {
         // Own the plan bytes; the driver's next metadata update may replace its
         // previous Job even while this slice retains the routing projection.
         const plan_bytes = try std.json.Stringify.valueAlloc(owned, job.plan, .{});
-        const pinned = try std.json.parseFromSlice(staging.Plan, owned, plan_bytes, .{ .allocate = .alloc_always });
+        const pinned = try record_reader.parseFromSlice(staging.Plan, owned, plan_bytes, .{ .allocate = .alloc_always });
         var private_tables: std.ArrayList(tables.TableRecord) = .empty;
         var private_ranges: std.ArrayList(tables.RangeRecord) = .empty;
         var owners: std.ArrayList(Owner) = .empty;
@@ -485,7 +486,7 @@ pub fn validateSlice(alloc: std.mem.Allocator, catalog: *Catalog, reader: reads.
     var status = (try reader.integrityActivation(alloc, table.name, owner.start_key, "{\"mode\":\"status\"}")) orelse return error.IntegrityCatalogUnavailable;
     defer status.deinit(alloc);
     const State = @import("antfly_local_sources").storage_db_relational_integrity_activation_contract.State;
-    var parsed = try std.json.parseFromSlice(struct { state: State, unique_covered: bool, failure: []const u8 = "" }, alloc, status.json, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(struct { state: State, unique_covered: bool, failure: []const u8 = "" }, alloc, status.json, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     // Unlike live activation, all rows of this hidden cohort have finished
     // import and cannot acquire a new MATCH PARTIAL witness from client writes.

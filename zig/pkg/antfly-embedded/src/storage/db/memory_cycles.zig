@@ -17,6 +17,8 @@
 //! requested DB bytes, manager charges, libc arenas and process residency.
 //! Never sum them. Fixture serialization does not use the DB allocator.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
+const record_reader = @import("antfly-json").records;
 const builtin = @import("builtin");
 const platform = @import("antfly_platform");
 const Manager = @import("../resource_manager.zig").ResourceManager;
@@ -757,7 +759,7 @@ const Transition = struct {
         const end_faults = if (builtin.os.tag == .linux) std.posix.getrusage(std.posix.rusage.SELF) else {};
         const end_io = platform.process_memory.processDiskBytes();
         const end = platform.process_memory.snapshot();
-        std.mem.sort(u64, times[0..n], {}, std.sort.asc(u64));
+        stable_sort.sort(u64, times[0..n], {}, std.sort.asc(u64));
         const ordered = std.fmt.bytesToHex(digest.finalResult(), .lower);
         if (self.mixed) std.debug.print("memory_filtered {f}\n", .{std.json.fmt(.{
             .phase = @tagName(phase),
@@ -1143,7 +1145,7 @@ const Fixture = struct {
             try std.testing.expectEqual(self.rows, try db.primaryDocCount(a));
             var doc = (try db.getDocument(a, key, .{})) orelse return error.MissingUpdatedDocument;
             defer doc.deinit(a);
-            const stored = try std.json.parseFromSlice(Expected, a, doc.json, opts);
+            const stored = try record_reader.parseFromSlice(Expected, a, doc.json, opts);
             defer stored.deinit();
             try std.testing.expectEqual(cycle, stored.value.revision);
         }
@@ -1213,7 +1215,7 @@ const Fixture = struct {
         var search: Search = .{ .us = us, .route = route, .work = work };
         for (result.hits, 1..) |hit, rank| {
             if (std.mem.eql(u8, hit.id, key)) search.rank = rank;
-            const projected = try std.json.parseFromSlice(Expected, a, hit.stored_data orelse return error.MissingUpdatedProjection, opts);
+            const projected = try record_reader.parseFromSlice(Expected, a, hit.stored_data orelse return error.MissingUpdatedProjection, opts);
             defer projected.deinit();
             try std.testing.expectEqual(cycle, projected.value.revision);
             try std.testing.expectEqualStrings(hit.id, projected.value.page);

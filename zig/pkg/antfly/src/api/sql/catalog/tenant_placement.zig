@@ -16,6 +16,8 @@
 //! Standalone operator SQL. A placement command changes catalog intent only.
 //! It cannot supply a worker, destination, policy, credential or owner fence.
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const http = @import("../../http_server.zig");
 const docs = @import("../execution/tenant_documents.zig");
@@ -160,9 +162,9 @@ fn activeWriter(a: A, catalog: Catalog, identity: http.AuthenticatedIdentity, ta
     ctx.row_policy_install_authority = true;
     const policies = local.system_catalog_policies;
     const serving = try catalog.server.source.systemCatalog(a, ctx, .{ .policy_snapshot = .{ .table_id = table.table_id, .principal = identity.username, .database = "default" } });
-    const snap = try std.json.parseFromSliceLeaky(policies.Snapshot, a, serving, .{});
+    const snap = try record_reader.parseFromSliceLeaky(policies.Snapshot, a, serving, .{});
     const status = try catalog.server.source.systemCatalog(a, ctx, .{ .policy_publication_status = table.table_id });
-    const stamp = try std.json.parseFromSliceLeaky(?policies.PublicationStamp, a, status, .{}) orelse return error.VersionConflict;
+    const stamp = try record_reader.parseFromSliceLeaky(?policies.PublicationStamp, a, status, .{}) orelse return error.VersionConflict;
     if (snap.table_id != table.table_id or stamp.phase != .active or stamp.generation != snap.policy_generation or stamp.catalog_epoch != snap.catalog_epoch) return error.VersionConflict;
     try entry.requireServing(snap.policy_generation, snap.catalog_epoch);
     const def = table.query_definition orelse return error.Forbidden;
@@ -224,7 +226,7 @@ fn mappingPage(a: A, catalog: Catalog, task: managed.Task, prefix: S, token: S) 
     var out = MappingPage{};
     while (lines.next()) |line| {
         if (line.len > 32768 or out.len >= limit) return error.InvalidSqlBackendResponse;
-        const row = try std.json.parseFromSliceLeaky(struct { _id: S, old: S, new: S }, a, line, .{ .ignore_unknown_fields = true });
+        const row = try record_reader.parseFromSliceLeaky(struct { _id: S, old: S, new: S }, a, line, .{ .ignore_unknown_fields = true });
         if (!std.mem.lessThan(u8, last, row._id) or !scope.Range.accepts(prefix, row.new) or
             !std.mem.eql(u8, row._id, try managed.mappingKey(a, task.root, prefix, row.old))) return error.VersionConflict;
         last = row._id;
@@ -289,7 +291,7 @@ fn migration(a: A, catalog: Catalog, identity: http.AuthenticatedIdentity, comma
     const domain = local.system_catalog_domain;
     const binding = domain.Target{ .database = "default", .namespace = "public", .table = name };
     const data = try catalog.server.source.systemCatalog(a, catalog.context, .{ .resolve_many = .{ .targets = &.{binding}, .include_query_definitions = true } });
-    const snapshot = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, data, .{});
+    const snapshot = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, data, .{});
     if (snapshot.tables.len != 1) return error.Forbidden;
     const table = snapshot.tables[0] orelse return error.Forbidden;
     // Ticket generations are local to a physical table. Check the pin on
@@ -310,7 +312,7 @@ fn migration(a: A, catalog: Catalog, identity: http.AuthenticatedIdentity, comma
         const found = try catalog.read(a, location);
         const new: ?S = if (found) |row| blk: {
             if (row.json.len > 32768) return error.InvalidConfig;
-            const pair = try std.json.parseFromSliceLeaky(managed.Mapping, a, row.json, .{});
+            const pair = try record_reader.parseFromSliceLeaky(managed.Mapping, a, row.json, .{});
             if (!std.mem.eql(u8, pair.old, key) or !scope.Range.accepts(prefix, pair.new)) return error.VersionConflict;
             break :blk pair.new;
         } else null;
@@ -410,7 +412,7 @@ fn sources(a: A, catalog: Catalog, pairs: []const Pair) ![]const S {
         } else return error.VersionConflict;
     }
     const data = try catalog.server.source.systemCatalog(a, catalog.context, .{ .resolve_many = .{ .storage_names = names, .include_storage_bindings = true } });
-    const snapshot = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, data, .{});
+    const snapshot = try record_reader.parseFromSliceLeaky(domain.ResolvedMany, a, data, .{});
     if (snapshot.logical_names.len != pairs.len or snapshot.storage_tables.len != pairs.len) return error.VersionConflict;
     for (pairs, names, snapshot.logical_names, snapshot.storage_tables) |pair, *name, logical, storage| {
         const table = storage orelse return error.VersionConflict;
@@ -513,7 +515,7 @@ pub fn execute(a: A, server: *Server, identity: http.AuthenticatedIdentity, cont
         const fence = try std.fmt.allocPrint(a, "c1/{d}/{s}handoff", .{ root, prefix });
         const sealed = try catalog.read(a, fence);
         try tx.observe(a, fence, sealed);
-        const owner = if (sealed) |doc| try std.json.parseFromSliceLeaky(placement.Owner, a, doc.json, .{}) else placement.Owner{ .partition = entry.table_id, .target = root, .epoch = 0, .moved_ms = 0 };
+        const owner = if (sealed) |doc| try record_reader.parseFromSliceLeaky(placement.Owner, a, doc.json, .{}) else placement.Owner{ .partition = entry.table_id, .target = root, .epoch = 0, .moved_ms = 0 };
         if (sealed != null and owner.epoch == 0) return error.VersionConflict;
         const dedicated = try owner.dedicated(root, entry.table_id);
         if (mode) |m| {
@@ -536,7 +538,7 @@ pub fn execute(a: A, server: *Server, identity: http.AuthenticatedIdentity, cont
     }
     if (count == 0) return error.Forbidden;
     const pairs = buffer[0..count];
-    std.mem.sort(Pair, pairs, {}, less);
+    stable_sort.sort(Pair, pairs, {}, less);
     try validateGroup(pairs);
     const first = pairs[0].current;
     if (command.expected) |expected| if (expected != first.generation) return error.VersionConflict;

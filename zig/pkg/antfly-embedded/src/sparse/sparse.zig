@@ -25,6 +25,7 @@
 //! delta path for incremental writes.
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 
 /// DAAT reuses its current document's decision. Unordered spill passes may
 /// evict and re-probe, without retaining archive-sized decision bitmaps.
@@ -101,7 +102,7 @@ fn canonicalWrites(a: Allocator, backing: Allocator, input: []const SparseWrite)
         _ = scratch.reset(.retain_capacity);
         const coordinates = try scratch.allocator().alloc(Coordinate, write.vec.indices.len);
         for (coordinates, write.vec.indices, write.vec.values, 0..) |*coordinate, dimension, value, order| coordinate.* = .{ .dimension = dimension, .value = value, .order = order };
-        std.mem.sort(Coordinate, coordinates, {}, struct {
+        stable_sort.sort(Coordinate, coordinates, {}, struct {
             fn less(_: void, x: Coordinate, y: Coordinate) bool {
                 return x.dimension < y.dimension or (x.dimension == y.dimension and x.order < y.order);
             }
@@ -1412,7 +1413,7 @@ fn sparseSearchProfileEnabled() bool {
 
 fn sortAndDedupU32(items: []u32) []u32 {
     if (items.len <= 1) return items;
-    std.mem.sort(u32, items, {}, struct {
+    stable_sort.sort(u32, items, {}, struct {
         fn lessThan(_: void, a: u32, b: u32) bool {
             return a < b;
         }
@@ -1923,7 +1924,7 @@ fn collectPostingStreams(a: Allocator, txn: anytype, query: *const SparseVector,
         }
         // Preserve canonical segment-major f32 accumulation order even though
         // discovery is term-major. Query order also preserves duplicate terms.
-        std.mem.sort(daat.Stream, streams.items, {}, struct {
+        stable_sort.sort(daat.Stream, streams.items, {}, struct {
             fn less(_: void, left: daat.Stream, right: daat.Stream) bool {
                 if (left.segment.? != right.segment.?) return left.segment.? < right.segment.?;
                 return left.query_order < right.query_order;
@@ -2382,7 +2383,7 @@ fn captureIncarnations(alloc: Allocator, txn: anytype, id: u64, data: []const u8
     const result = try alloc.alloc(CapturedIncarnation, context.entries.count());
     var it = context.entries.valueIterator();
     for (result) |*entry| entry.* = it.next().?.*;
-    std.mem.sort(CapturedIncarnation, result, {}, struct {
+    stable_sort.sort(CapturedIncarnation, result, {}, struct {
         fn less(_: void, a: CapturedIncarnation, b: CapturedIncarnation) bool {
             return a.doc_num < b.doc_num;
         }
@@ -4572,7 +4573,7 @@ pub const SparseIndex = struct {
         self.write_profile.fwd_rev_put_ns += elapsedSince(phase_start_ns);
 
         phase_start_ns = nowNs();
-        std.mem.sort(BulkPosting, postings.items, {}, struct {
+        stable_sort.sort(BulkPosting, postings.items, {}, struct {
             fn lessThan(_: void, a: BulkPosting, b: BulkPosting) bool {
                 if (a.term_id != b.term_id) return a.term_id < b.term_id;
                 return a.doc_num < b.doc_num;
@@ -6212,7 +6213,7 @@ pub const SparseIndex = struct {
             if (bounded) try entries.appendSlice(alloc, heap.items);
         }
 
-        std.mem.sort(ScoreEntry, entries.items, {}, ScoreEntry.better);
+        stable_sort.sort(ScoreEntry, entries.items, {}, ScoreEntry.better);
         if (profile_enabled) profile.sort_ns = nowNs() - sort_start_ns;
 
         const n = @min(k, @as(u32, @intCast(entries.items.len)));
@@ -6591,7 +6592,7 @@ pub const SparseIndex = struct {
 
         const sorted = try alloc.dupe(u32, ordinals);
         defer alloc.free(sorted);
-        std.mem.sort(u32, sorted, {}, std.sort.asc(u32));
+        stable_sort.sort(u32, sorted, {}, std.sort.asc(u32));
 
         var previous: ?u32 = null;
         for (sorted) |ordinal| {

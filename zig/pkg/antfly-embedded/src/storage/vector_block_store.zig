@@ -21,6 +21,7 @@
 //! reopened, preventing duplicate commits after a failed fsync.
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 
 pub const recovery = @import("vector_block_recovery.zig");
 
@@ -3126,7 +3127,7 @@ pub const Opened = struct {
                     },
                 }
             }
-            std.mem.sort(OrderedProjection, self.ordered.items, {}, OrderedProjection.lessThan);
+            stable_sort.sort(OrderedProjection, self.ordered.items, {}, OrderedProjection.lessThan);
 
             for (self.ordered.items) |ordered| {
                 const request = &requests[ordered.request_index];
@@ -4834,7 +4835,7 @@ pub const Opened = struct {
                 return left.location.vector_offset < right.location.vector_offset;
             }
         };
-        std.mem.sort(Request, requests, self, Order.lessThan);
+        stable_sort.sort(Request, requests, self, Order.lessThan);
     }
 
     fn measureServingBatch(self: *const Opened, requests: []const ExactReadRequest) void {

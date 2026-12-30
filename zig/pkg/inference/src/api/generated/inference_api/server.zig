@@ -238,31 +238,31 @@ pub fn ServerRouter(comptime Impl: type) type {
 
         /// Register all routes on the server with explicit instance context.
         pub fn register(self: *const @This(), server: anytype) !void {
-            try server.post("/chat/completions", httpx.Handler.bind(self.impl, chatCompletions));
-            try server.post("/chunk", httpx.Handler.bind(self.impl, chunkText));
-            try server.post("/decide", httpx.Handler.bind(self.impl, decideAlias));
-            try server.post("/decisions", httpx.Handler.bind(self.impl, decide));
-            try server.post("/dictate", httpx.Handler.bind(self.impl, dictate));
-            try server.post("/embed", httpx.Handler.bind(self.impl, generateEmbeddings));
-            try server.post("/embeddings", httpx.Handler.bind(self.impl, createEmbedding));
-            try server.post("/extract", httpx.Handler.bind(self.impl, extract));
-            try server.post("/extract/execute", httpx.Handler.bind(self.impl, executeExtractDocumentRemote));
-            try server.post("/generate", httpx.Handler.bind(self.impl, generateContent));
-            try server.post("/generate/batch", httpx.Handler.bind(self.impl, generateBatchContent));
-            try server.post("/generate/context/checkpoint", httpx.Handler.bind(self.impl, prepareNativeKvCheckpoint));
-            try server.post("/generate/context/prepare", httpx.Handler.bind(self.impl, prepareChatContext));
-            try server.post("/generate/context/resume", httpx.Handler.bind(self.impl, resumeNativeKvCheckpoint));
-            try server.get("/models", httpx.Handler.bind(self.impl, listModels));
-            try server.get("/models/instances", httpx.Handler.bind(self.impl, listModelInstances));
-            try server.post("/models/instances", httpx.Handler.bind(self.impl, loadModelInstance));
+            try server.post("/chat/completions", httpx.Handler.bind(self.impl, Impl.chatCompletions));
+            try server.post("/chunk", httpx.Handler.bind(self.impl, Impl.chunkText));
+            try server.post("/decide", httpx.Handler.bind(self.impl, Impl.decideAlias));
+            try server.post("/decisions", httpx.Handler.bind(self.impl, Impl.decide));
+            try server.post("/dictate", httpx.Handler.bind(self.impl, Impl.dictate));
+            try server.post("/embed", httpx.Handler.bind(self.impl, Impl.generateEmbeddings));
+            try server.post("/embeddings", httpx.Handler.bind(self.impl, Impl.createEmbedding));
+            try server.post("/extract", httpx.Handler.bind(self.impl, Impl.extract));
+            try server.post("/extract/execute", httpx.Handler.bind(self.impl, Impl.executeExtractDocumentRemote));
+            try server.post("/generate", httpx.Handler.bind(self.impl, Impl.generateContent));
+            try server.post("/generate/batch", httpx.Handler.bind(self.impl, Impl.generateBatchContent));
+            try server.post("/generate/context/checkpoint", httpx.Handler.bind(self.impl, Impl.prepareNativeKvCheckpoint));
+            try server.post("/generate/context/prepare", httpx.Handler.bind(self.impl, Impl.prepareChatContext));
+            try server.post("/generate/context/resume", httpx.Handler.bind(self.impl, Impl.resumeNativeKvCheckpoint));
+            try server.get("/models", httpx.Handler.bind(self.impl, Impl.listModels));
+            try server.get("/models/instances", httpx.Handler.bind(self.impl, Impl.listModelInstances));
+            try server.post("/models/instances", httpx.Handler.bind(self.impl, Impl.loadModelInstance));
             try server.delete("/models/instances/:instance_id", httpx.Handler.bind(self.impl, unloadModelInstance));
-            try server.post("/predict", httpx.Handler.bind(self.impl, predict));
-            try server.get("/predictors", httpx.Handler.bind(self.impl, listPredictors));
-            try server.post("/read", httpx.Handler.bind(self.impl, readImages));
-            try server.post("/read/execute", httpx.Handler.bind(self.impl, executeReadDocumentRemote));
-            try server.post("/rerank", httpx.Handler.bind(self.impl, rerankDocuments));
-            try server.post("/rewrite", httpx.Handler.bind(self.impl, rewriteText));
-            try server.post("/transcription/sessions", httpx.Handler.bind(self.impl, createTranscriptionSession));
+            try server.post("/predict", httpx.Handler.bind(self.impl, Impl.predict));
+            try server.get("/predictors", httpx.Handler.bind(self.impl, Impl.listPredictors));
+            try server.post("/read", httpx.Handler.bind(self.impl, Impl.readImages));
+            try server.post("/read/execute", httpx.Handler.bind(self.impl, Impl.executeReadDocumentRemote));
+            try server.post("/rerank", httpx.Handler.bind(self.impl, Impl.rerankDocuments));
+            try server.post("/rewrite", httpx.Handler.bind(self.impl, Impl.rewriteText));
+            try server.post("/transcription/sessions", httpx.Handler.bind(self.impl, Impl.createTranscriptionSession));
             try server.get("/transcription/sessions/:session_id", httpx.Handler.bind(self.impl, getTranscriptionSession));
             try server.delete("/transcription/sessions/:session_id", httpx.Handler.bind(self.impl, deleteTranscriptionSession));
             try server.post("/transcription/sessions/:session_id/audio", httpx.Handler.bind(self.impl, appendTranscriptionAudio));
@@ -270,189 +270,49 @@ pub fn ServerRouter(comptime Impl: type) type {
             try server.post("/transcription/sessions/:session_id/stream", httpx.Handler.bind(self.impl, streamTranscriptionAudio));
         }
 
-        /// OpenAI Chat Completions endpoint
-        /// POST /chat/completions
-        fn chatCompletions(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.chatCompletions(ctx);
-        }
-
-        /// Chunk content with optional model-aware embeddings
-        /// POST /chunk
-        fn chunkText(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.chunkText(ctx);
-        }
-
-        /// Answer named decision questions (imperative alias)
-        /// POST /decide
-        fn decideAlias(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.decideAlias(ctx);
-        }
-
-        /// Answer named decision questions
-        /// POST /decisions
-        fn decide(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.decide(ctx);
-        }
-
-        /// Dictate speech into clean written text
-        /// POST /dictate
-        fn dictate(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.dictate(ctx);
-        }
-
-        /// Create embeddings (alias of `/embeddings`)
-        /// POST /embed
-        fn generateEmbeddings(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.generateEmbeddings(ctx);
-        }
-
-        /// Create embeddings (OpenAI-compatible)
-        /// POST /embeddings
-        fn createEmbedding(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.createEmbedding(ctx);
-        }
-
-        /// Extract entities, relations, classifications, and structures
-        /// POST /extract
-        fn extract(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.extract(ctx);
-        }
-
-        /// Execute a durable document task over a duplex persistence channel
-        /// POST /extract/execute
-        fn executeExtractDocumentRemote(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.executeExtractDocumentRemote(ctx);
-        }
-
-        /// Generate text using LLM (OpenAI-compatible)
-        /// POST /generate
-        fn generateContent(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.generateContent(ctx);
-        }
-
-        /// Generate text for a synchronous batch of requests
-        /// POST /generate/batch
-        fn generateBatchContent(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.generateBatchContent(ctx);
-        }
-
-        /// Prepare a portable native KV checkpoint
-        /// POST /generate/context/checkpoint
-        fn prepareNativeKvCheckpoint(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.prepareNativeKvCheckpoint(ctx);
-        }
-
-        /// Inspect or prepare bounded chat context
-        /// POST /generate/context/prepare
-        fn prepareChatContext(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.prepareChatContext(ctx);
-        }
-
-        /// Generate from a portable native KV checkpoint
-        /// POST /generate/context/resume
-        fn resumeNativeKvCheckpoint(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.resumeNativeKvCheckpoint(ctx);
-        }
-
-        /// List available models
-        /// GET /models
-        fn listModels(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.listModels(ctx);
-        }
-
-        /// List model instances
-        /// GET /models/instances
-        fn listModelInstances(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.listModelInstances(ctx);
-        }
-
-        /// Load a model instance
-        /// POST /models/instances
-        fn loadModelInstance(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.loadModelInstance(ctx);
+        fn openApiMissingParameter(ctx: *httpx.Context, code: []const u8, message: []const u8) !httpx.Response {
+            return ctx.status(400).json(.{ .@"error" = code, .message = message });
         }
 
         /// Unload a model instance
         /// DELETE /models/instances/{instance_id}
         fn unloadModelInstance(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const instance_id = ctx.param("instance_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: instance_id" });
+            const instance_id = ctx.param("instance_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: instance_id");
             return impl.unloadModelInstance(ctx, instance_id);
-        }
-
-        /// Run a traditional ML predictor
-        /// POST /predict
-        fn predict(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.predict(ctx);
-        }
-
-        /// List Traditional ML predictors
-        /// GET /predictors
-        fn listPredictors(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.listPredictors(ctx);
-        }
-
-        /// Read text from images, documents, or audio
-        /// POST /read
-        fn readImages(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.readImages(ctx);
-        }
-
-        /// Execute a durable document task over a duplex persistence channel
-        /// POST /read/execute
-        fn executeReadDocumentRemote(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.executeReadDocumentRemote(ctx);
-        }
-
-        /// Rerank documents by relevance
-        /// POST /rerank
-        fn rerankDocuments(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.rerankDocuments(ctx);
-        }
-
-        /// Rewrite text using Seq2Seq models
-        /// POST /rewrite
-        fn rewriteText(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.rewriteText(ctx);
-        }
-
-        /// Open a streaming transcription session
-        /// POST /transcription/sessions
-        fn createTranscriptionSession(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            return impl.createTranscriptionSession(ctx);
         }
 
         /// Inspect a streaming transcription session
         /// GET /transcription/sessions/{session_id}
         fn getTranscriptionSession(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const session_id = ctx.param("session_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: session_id" });
+            const session_id = ctx.param("session_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: session_id");
             return impl.getTranscriptionSession(ctx, session_id);
         }
 
         /// Close a streaming transcription session
         /// DELETE /transcription/sessions/{session_id}
         fn deleteTranscriptionSession(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const session_id = ctx.param("session_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: session_id" });
+            const session_id = ctx.param("session_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: session_id");
             return impl.deleteTranscriptionSession(ctx, session_id);
         }
 
         /// Append audio to a streaming transcription session
         /// POST /transcription/sessions/{session_id}/audio
         fn appendTranscriptionAudio(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const session_id = ctx.param("session_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: session_id" });
+            const session_id = ctx.param("session_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: session_id");
             return impl.appendTranscriptionAudio(ctx, session_id);
         }
 
         /// Subscribe to a session's transcript events
         /// GET /transcription/sessions/{session_id}/events
         fn streamTranscriptionSessionEvents(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const session_id = ctx.param("session_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: session_id" });
+            const session_id = ctx.param("session_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: session_id");
             return impl.streamTranscriptionSessionEvents(ctx, session_id);
         }
 
         /// Stream raw audio into a session and receive events as they occur
         /// POST /transcription/sessions/{session_id}/stream
         fn streamTranscriptionAudio(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
-            const session_id = ctx.param("session_id") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: session_id" });
+            const session_id = ctx.param("session_id") orelse return openApiMissingParameter(ctx, "missing_path_param", "Missing path parameter: session_id");
             const query_params = StreamTranscriptionAudioParams{
                 .format = try ctx.queryDecoded("format"),
                 .sample_rate = try ctx.queryDecoded("sample_rate"),

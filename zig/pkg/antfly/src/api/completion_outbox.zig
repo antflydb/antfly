@@ -16,6 +16,7 @@
 //! Durable registration intents are owned by the node that issues a receipt.
 //! Sequence allocation and retirement share the session namespace write lock.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const wire = @import("../pgwire/completion.zig");
 const state_key = "\x00\x00__sql_completion_producer__";
 const prefix = "\x00\x00__sql_completion_outbox__:";
@@ -183,7 +184,7 @@ pub const Namespace = struct {
             error.NotFound => return .{ .id = seed },
             else => return err,
         };
-        var parsed = try std.json.parseFromSlice(Producer, alloc, value, .{});
+        var parsed = try record_reader.parseFromSlice(Producer, alloc, value, .{});
         defer parsed.deinit();
         return parsed.value;
     }
@@ -233,7 +234,7 @@ pub const Namespace = struct {
             error.NotFound => return null,
             else => return err,
         };
-        const parsed = std.json.parseFromSlice(Record, alloc, value, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+        const parsed = record_reader.parseFromSlice(Record, alloc, value, .{ .allocate = .alloc_always }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidTransactionSessionRecord,
         };

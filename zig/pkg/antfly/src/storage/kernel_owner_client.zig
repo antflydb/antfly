@@ -17,6 +17,7 @@
 //! only the ABI contract, never DB, LSM, indexes, or storage implementation.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const abi = @import("kernel_owner_abi");
 const admission_policy = @import("antfly_local_sources").storage_db_types.mutation_admission;
 const error_identity = @import("kernel_error_identity");
@@ -693,7 +694,7 @@ pub const Owner = struct {
         var response: Response = .{};
         try statusToError(abi.antfly_storage_owner_relational_transition_read(self.handle, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice("{\"sql_relation_binding\":{}}") }, &response.buffer));
         defer response.deinit();
-        var parsed = try std.json.parseFromSlice(@import("antfly_local_sources").common_topology_records.RelationPersistence.NativeBinding, alloc, response.bytes(), .{});
+        var parsed = try record_reader.parseFromSlice(@import("antfly_local_sources").common_topology_records.RelationPersistence.NativeBinding, alloc, response.bytes(), .{});
         defer parsed.deinit();
         try parsed.value.validate();
         return parsed.value;
@@ -1188,7 +1189,7 @@ pub const Owner = struct {
         if (status != .ok and (failure.boundary != .storage_owner or failure.operation != abi.RaftIndexOwnerObservationRequest.operation)) return error.InvalidBoundaryFailureIdentity;
         try acceptStorageOwnerFailure(status, failure, "Raft index owner observation");
         if (response.bytes().len == 0 or response.bytes().len > contract.Observation.max_json_bytes) return error.InvalidPrivateIndexOwnerJob;
-        var parsed = try std.json.parseFromSlice(contract.Observation, alloc, response.bytes(), .{ .ignore_unknown_fields = false });
+        var parsed = try record_reader.parseFromSlice(contract.Observation, alloc, response.bytes(), .{ .ignore_unknown_fields = false });
         defer parsed.deinit();
         try parsed.value.validate(identity);
         return parsed.value;
@@ -1209,7 +1210,7 @@ pub const Owner = struct {
         if (status != .ok and (failure.boundary != .storage_owner or failure.operation != abi.RaftIndexOwnerClaimsRequest.operation)) return error.InvalidBoundaryFailureIdentity;
         try acceptStorageOwnerFailure(status, failure, "Raft index claims observation");
         if (response.bytes().len == 0 or response.bytes().len > native.max_response_bytes) return error.InvalidPrivateIndexClaimReceipt;
-        var parsed = try std.json.parseFromSlice(?native.DeliveredClaims, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        var parsed = try record_reader.parseFromSlice(?native.DeliveredClaims, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
         errdefer parsed.deinit();
         if (parsed.value) |outcome| try outcome.validateFor(command);
         return parsed;
@@ -1232,7 +1233,7 @@ pub const Owner = struct {
         if (status != .ok and (failure.boundary != .storage_owner or failure.operation != abi.RaftIndexOwnerSourceRequest.operation)) return error.InvalidBoundaryFailureIdentity;
         try acceptStorageOwnerFailure(status, failure, "Raft index claim source");
         if (response.bytes().len == 0 or response.bytes().len > (if (consumed_only) @as(usize, 32 * 1024) else native.SourceWire.max_wire_bytes)) return error.InvalidPrivateIndexClaimInventory;
-        var parsed = try std.json.parseFromSlice(native.SourceWire, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        var parsed = try record_reader.parseFromSlice(native.SourceWire, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
         errdefer parsed.deinit();
         try parsed.value.requireRaftIdentity(identity);
         if (consumed_only and (parsed.value.header != null or parsed.value.payload_b64 != null)) return error.InvalidPrivateIndexClaimInventory;
@@ -1255,7 +1256,7 @@ pub const Owner = struct {
         if (status != .ok and (failure.boundary != .storage_owner or failure.operation != abi.RaftIndexOwnerLifecycleRequest.operation)) return error.InvalidBoundaryFailureIdentity;
         try acceptStorageOwnerFailure(status, failure, "Raft index owner lifecycle preparation");
         if (response.bytes().len == 0 or response.bytes().len > contract.LifecyclePreparation.max_response_bytes) return error.InvalidRelationalIndexProgress;
-        var parsed = try std.json.parseFromSlice(contract.LifecyclePreparation, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        var parsed = try record_reader.parseFromSlice(contract.LifecyclePreparation, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
         errdefer parsed.deinit();
         try parsed.value.validateFor(request);
         if (!prepare and (parsed.value.gc != null or (parsed.value.progress == .install and (parsed.value.progress.install.command != null or parsed.value.progress.install.physical != null)))) return error.InvalidRelationalIndexProgress;
@@ -1275,7 +1276,7 @@ pub const Owner = struct {
         if (status != .ok and (failure.boundary != .storage_owner or failure.operation != abi.RaftIndexOwnerCancellationRequest.operation)) return error.InvalidBoundaryFailureIdentity;
         try acceptStorageOwnerFailure(status, failure, "Raft index owner cancellation preparation");
         if (response.bytes().len == 0 or response.bytes().len > contract.CancellationPreparation.max_response_bytes) return error.InvalidPrivateIndexCancellation;
-        var parsed = try std.json.parseFromSlice(contract.CancellationPreparation, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        var parsed = try record_reader.parseFromSlice(contract.CancellationPreparation, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
         errdefer parsed.deinit();
         try parsed.value.validateFor(request);
         if (!prepare and parsed.value.command != null) return error.InvalidPrivateIndexCancellation;
@@ -1302,7 +1303,7 @@ pub const Owner = struct {
         if (status != .ok and (failure.boundary != .storage_owner or failure.operation != abi.RaftIndexOwnerBuildRequest.operation)) return error.InvalidBoundaryFailureIdentity;
         try acceptStorageOwnerFailure(status, failure, "Raft index owner build preparation");
         if (response.bytes().len == 0 or response.bytes().len > contract.BuildPreparation.max_response_bytes) return error.InvalidRelationalIndexProgress;
-        var parsed = try std.json.parseFromSlice(contract.BuildPreparation, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        var parsed = try record_reader.parseFromSlice(contract.BuildPreparation, alloc, response.bytes(), .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
         errdefer parsed.deinit();
         try parsed.value.validateFor(request);
         const observed_tag: std.meta.Tag(contract.BuildPreparation) = if (request.target_expectation == null) .progress else .validation;
@@ -1331,7 +1332,7 @@ pub const Owner = struct {
         if (status != .ok and (failure.boundary != .storage_owner or failure.operation != abi.RaftIndexOwnerPreparationRequest.operation)) return error.InvalidBoundaryFailureIdentity;
         try acceptStorageOwnerFailure(status, failure, "Raft index owner preparation");
         if (response.bytes().len == 0 or response.bytes().len > limits.max_json_bytes) return error.InvalidPrivateIndexOwnerJob;
-        var parsed = try std.json.parseFromSlice(contract.AdmissionPreparation, alloc, response.bytes(), .{ .ignore_unknown_fields = false });
+        var parsed = try record_reader.parseFromSlice(contract.AdmissionPreparation, alloc, response.bytes(), .{ .ignore_unknown_fields = false });
         defer parsed.deinit();
         try parsed.value.validate(admission, @import("antfly_local_sources").storage_db_relational_index_inputs.digest(manifest));
         return parsed.value;
@@ -1360,7 +1361,7 @@ pub const Owner = struct {
         if (response.bytes().len == 0 or response.bytes().len > contract.Preparation.max_wire_bytes) return error.SchemaValidationJobChanged;
         var scratch: [128 * 1024]u8 = undefined;
         var fixed = std.heap.FixedBufferAllocator.init(&scratch);
-        const result = try std.json.parseFromSliceLeaky(contract.Preparation, fixed.allocator(), response.bytes(), .{ .ignore_unknown_fields = false });
+        const result = try record_reader.parseFromSliceLeaky(contract.Preparation, fixed.allocator(), response.bytes(), .{ .ignore_unknown_fields = false });
         try result.validate();
         if (!std.mem.eql(u8, &result.binding.id, &descriptor.id) or
             !std.mem.eql(u8, &result.binding.plan_digest, &descriptor.provisional_plan) or
@@ -1420,7 +1421,7 @@ pub const Owner = struct {
         if (response.bytes().len == 0 or response.bytes().len > wire.AuditResult.max_wire_bytes) return error.SchemaValidationJobChanged;
         var scratch: [wire.AuditResult.max_wire_bytes * 8]u8 = undefined;
         var fixed = std.heap.FixedBufferAllocator.init(&scratch);
-        const result = try std.json.parseFromSliceLeaky(wire.AuditResult, fixed.allocator(), response.bytes(), .{ .ignore_unknown_fields = false });
+        const result = try record_reader.parseFromSliceLeaky(wire.AuditResult, fixed.allocator(), response.bytes(), .{ .ignore_unknown_fields = false });
         const pq_public = if (result == .complete) try root.pqPublic() else null;
         try result.requireFor(binding, root.incarnation, root.public_key, if (pq_public) |*key| key else null);
         return result;
@@ -1442,7 +1443,7 @@ pub const Owner = struct {
         if (response.bytes().len == 0 or response.bytes().len > Observation.max_wire_bytes) return error.SchemaValidationJobChanged;
         var scratch: [128 * 1024]u8 = undefined;
         var fixed = std.heap.FixedBufferAllocator.init(&scratch);
-        const result = try std.json.parseFromSliceLeaky(Observation, fixed.allocator(), response.bytes(), .{ .ignore_unknown_fields = false });
+        const result = try record_reader.parseFromSliceLeaky(Observation, fixed.allocator(), response.bytes(), .{ .ignore_unknown_fields = false });
         try result.validateFor(binding);
         return result;
     }
@@ -1466,7 +1467,7 @@ pub const Owner = struct {
         if (response.bytes().len == 0 or response.bytes().len > Observation.max_wire_bytes) return error.SchemaValidationJobChanged;
         var scratch: [128 * 1024]u8 = undefined;
         var fixed = std.heap.FixedBufferAllocator.init(&scratch);
-        const result = try std.json.parseFromSliceLeaky(Observation, fixed.allocator(), response.bytes(), .{ .ignore_unknown_fields = false });
+        const result = try record_reader.parseFromSliceLeaky(Observation, fixed.allocator(), response.bytes(), .{ .ignore_unknown_fields = false });
         try result.validateFor(binding);
         return result;
     }
@@ -1555,7 +1556,7 @@ pub const Owner = struct {
         if (response.bytes().len == 0 or response.bytes().len > contract.NativeObservation.max_wire_bytes) return error.SchemaValidationJobChanged;
         var scratch: [128 * 1024]u8 = undefined;
         var fixed = std.heap.FixedBufferAllocator.init(&scratch);
-        const result = try std.json.parseFromSliceLeaky(contract.NativeOutcome, fixed.allocator(), response.bytes(), .{ .ignore_unknown_fields = false });
+        const result = try record_reader.parseFromSliceLeaky(contract.NativeOutcome, fixed.allocator(), response.bytes(), .{ .ignore_unknown_fields = false });
         try result.validateFor(command.binding);
         var owned: NativeSchemaOwnerOutcome = .{ .header = result.header, .position = result.position, .duplicate = result.duplicate, .replication_pending = result.replication_pending };
         if (result.error_name) |name| {
@@ -1716,7 +1717,7 @@ pub const Owner = struct {
         var response = try self.sourcePlanJson(.outcome, table_name, json);
         defer response.deinit();
         if (response.bytes().len > 4096) return error.InvalidSourcePlanWire;
-        var parsed = try std.json.parseFromSlice(@import("antfly_local_sources").storage_source_plan_control.Outcome, a, response.bytes(), .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
+        var parsed = try record_reader.parseFromSlice(@import("antfly_local_sources").storage_source_plan_control.Outcome, a, response.bytes(), .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
         defer parsed.deinit();
         return parsed.value;
     }
@@ -1766,7 +1767,7 @@ pub const Owner = struct {
         try statusToError(abi.antfly_storage_owner_ordered_source_producer_closure(self.handle, &.{ .table_name = .fromSlice(table), .request_json = .fromSlice(bytes), .raft_term = term, .raft_index = index }, &response.buffer));
         defer response.deinit();
         if (response.bytes().len == 0 or response.bytes().len > policy.max_bytes) return error.SourceOutcomeUnresolved;
-        var parsed = std.json.parseFromSlice(policy.Closure, a, response.bytes(), .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceOutcomeUnresolved;
+        var parsed = record_reader.parseFromSlice(policy.Closure, a, response.bytes(), .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.SourceOutcomeUnresolved;
         defer parsed.deinit();
         const result = parsed.value;
         try result.validate();
@@ -1972,7 +1973,7 @@ pub const Owner = struct {
         defer response.deinit();
         try statusToError(abi.antfly_storage_owner_ordered_history_outcome(self.handle, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(json) }, &response.buffer));
         if (response.bytes().len > 4096) return error.HistoryCorrupt;
-        var parsed = try std.json.parseFromSlice(ordered.Outcome, alloc, response.bytes(), .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
+        var parsed = try record_reader.parseFromSlice(ordered.Outcome, alloc, response.bytes(), .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" });
         defer parsed.deinit();
         return parsed.value;
     }
@@ -1987,7 +1988,7 @@ pub const Owner = struct {
         defer response.deinit();
         try statusToError(abi.antfly_storage_owner_artifact_publication_history(self.handle, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(json) }, &response.buffer));
         if (response.bytes().len > artifact_history.max_history_read_bytes) return error.HistoryCorrupt;
-        var parsed = try std.json.parseFromSlice(artifact_history.HistoryObservation, alloc, response.bytes(), .{});
+        var parsed = try record_reader.parseFromSlice(artifact_history.HistoryObservation, alloc, response.bytes(), .{});
         defer parsed.deinit();
         try request.validateObservation(parsed.value, minimum_applied_index);
         return parsed.value;
@@ -2003,7 +2004,7 @@ pub const Owner = struct {
         defer response.deinit();
         try statusToError(abi.antfly_storage_owner_split_history_cut(self.handle, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(json) }, &response.buffer));
         if (response.bytes().len > split_cut.max_read_bytes) return error.HistoryCorrupt;
-        var parsed = try std.json.parseFromSlice(?split_cut, alloc, response.bytes(), .{});
+        var parsed = try record_reader.parseFromSlice(?split_cut, alloc, response.bytes(), .{});
         defer parsed.deinit();
         if (parsed.value) |cut| if (!request.matches(cut)) return error.HistoryCorrupt;
         return parsed.value;
@@ -2019,7 +2020,7 @@ pub const Owner = struct {
         defer response.deinit();
         try statusToError(abi.antfly_storage_owner_merge_history_cut(self.handle, &.{ .table_name = .fromSlice(table_name), .request_json = .fromSlice(json) }, &response.buffer));
         if (response.bytes().len > merge_cut.max_read_bytes) return error.HistoryCorrupt;
-        var parsed = try std.json.parseFromSlice(?merge_cut, alloc, response.bytes(), .{});
+        var parsed = try record_reader.parseFromSlice(?merge_cut, alloc, response.bytes(), .{});
         defer parsed.deinit();
         if (parsed.value) |cut| if (!request.matches(cut)) return error.HistoryCorrupt;
         return parsed.value;
@@ -2122,7 +2123,7 @@ pub const Owner = struct {
 
     fn decodeExternalRetention(a: std.mem.Allocator, result: *const abi.TransactionStatusResult) !ExternalRetention {
         if (result.version != abi.abi_version or result.retention_included != 1 or result.coordinator > 1 or result.prepared > 1 or result.intents_resolved > 1 or result.participant_count > 64 or result.participants_json.len > abi.max_retention_participants_bytes) return error.InvalidResponse;
-        var parsed = try std.json.parseFromSlice([]const []const u8, a, result.participants_json.slice(), .{ .allocate = .alloc_always });
+        var parsed = try record_reader.parseFromSlice([]const []const u8, a, result.participants_json.slice(), .{ .allocate = .alloc_always });
         errdefer parsed.deinit();
         if (parsed.value.len != result.participant_count) return error.InvalidResponse;
         for (parsed.value, 0..) |member, index| {

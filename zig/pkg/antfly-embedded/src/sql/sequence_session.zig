@@ -16,6 +16,7 @@
 //! Execution-owned sequence caches. Durable snapshots contain issued values,
 //! never unconsumed leases: reopening a backend burns its remaining cache.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const sequence = @import("../system_catalog/sequences.zig");
 const A = std.mem.Allocator;
 pub const max_sequences = 256;
@@ -142,7 +143,7 @@ pub const State = struct {
         var it = self.entries.iterator();
         while (it.next()) |entry| if (entry.value_ptr.current) |value|
             try output.append(a, .{ .identity = entry.key_ptr.*, .value = value });
-        std.mem.sort(Current, output.items, {}, struct {
+        stable_sort.sort(Current, output.items, {}, struct {
             fn less(_: void, left: Current, right: Current) bool {
                 const order = std.mem.order(u8, &left.identity.incarnation, &right.identity.incarnation);
                 return if (order == .eq) left.identity.id < right.identity.id else order == .lt;

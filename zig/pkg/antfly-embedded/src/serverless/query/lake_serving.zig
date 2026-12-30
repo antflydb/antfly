@@ -16,6 +16,7 @@
 //! Serving adapters over the maintained lake engine. Each owner pins inventory,
 //! object versions and Iceberg deletes before any row is published.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const storage_schema = @import("../../storage/schema.zig");
 const external_binding_api = @import("../external_source/catalog_binding.zig");
 const external_source_api = @import("../external_source/mod.zig");
@@ -1096,7 +1097,7 @@ pub const ServingSource = struct {
             };
             initialized += 1;
         }
-        std.mem.sort(external_source_api.FileEntry, files, {}, struct {
+        stable_sort.sort(external_source_api.FileEntry, files, {}, struct {
             fn less(_: void, l: external_source_api.FileEntry, r: external_source_api.FileEntry) bool {
                 return std.mem.lessThan(u8, l.file_id, r.file_id);
             }
@@ -1231,7 +1232,7 @@ pub const ServingSource = struct {
             digest.* = identities.navigationDigest(inventory.row_identity_version, inventory.source_id, inventory.snapshot_id, file.file_id);
             index.* = i;
         }
-        std.mem.sort(usize, order, digests, struct {
+        stable_sort.sort(usize, order, digests, struct {
             fn less(keys: []const [32]u8, left: usize, right: usize) bool {
                 return std.mem.order(u8, &keys[left], &keys[right]) == .lt;
             }

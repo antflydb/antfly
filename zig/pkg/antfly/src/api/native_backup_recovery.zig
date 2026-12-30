@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const transfer = @import("native_backup_transfer.zig");
 const native = @import("native_backup_repository.zig");
 const replay = @import("native_restore_replay.zig");
@@ -330,7 +331,7 @@ fn openCatalog(a: Allocator, alloc: Allocator, io: std.Io, path: []const u8, key
     var metadata = try afe.open(alloc, keyring.provider(), &file_reader.interface, &plaintext.writer, max_catalog_bytes);
     defer metadata.deinit(alloc);
     if (metadata.bytes.len != 0) return error.BackupIntegrityFailure;
-    return std.json.parseFromSliceLeaky(native.Catalog, a, plaintext.written(), .{ .allocate = .alloc_always });
+    return record_reader.parseFromSliceLeaky(native.Catalog, a, plaintext.written(), .{ .allocate = .alloc_always });
 }
 
 fn materialize(alloc: Allocator, io: std.Io, backend: repository.Backend, object: repository.ObjectRef, path: []const u8, context: Context) !void {

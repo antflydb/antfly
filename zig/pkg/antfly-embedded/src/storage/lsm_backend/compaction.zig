@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const run_reads = @import("run_reads.zig");
 const byte_copy = @import("../../common/byte_copy.zig");
 const work_budget = @import("work_budget.zig");
@@ -1325,7 +1326,7 @@ pub const DomainIndex = struct {
                 return if (domain == .eq) a < b else domain == .lt;
             }
         };
-        if (maintained == null) std.mem.sort(usize, order, Context{ .runs = source, .partition = partition }, Context.less);
+        if (maintained == null) stable_sort.sort(usize, order, Context{ .runs = source, .partition = partition }, Context.less);
         const projected = try allocator.alloc(Run, source.len);
         errdefer allocator.free(projected);
         var ends: std.ArrayListUnmanaged(usize) = .empty;
@@ -1368,7 +1369,7 @@ pub const DomainIndex = struct {
         errdefer allocator.free(owned_ends);
         const gc_order = if (maintained) |orders| orders.bounds else try allocator.dupe(usize, order);
         errdefer if (maintained == null) allocator.free(gc_order);
-        if (maintained == null) std.mem.sort(usize, gc_order, source, struct {
+        if (maintained == null) stable_sort.sort(usize, gc_order, source, struct {
             fn less(runs: []const Run, a: usize, b: usize) bool {
                 return compareRunBound(runs[a].smallest_namespace_name, runs[a].smallest_key, runs[b].smallest_namespace_name, runs[b].smallest_key) == .lt;
             }
@@ -2457,7 +2458,7 @@ fn directoryClosure(allocator: std.mem.Allocator, directory: *const Directory, s
     if (max_bytes != 0 and bytes > max_bytes) return null;
     // Read precedence is a metadata comparator, not a rank lookup. Looking up
     // two tree ranks per comparison turns a broad sort into O(K log K log N).
-    std.mem.sort(Directory.Handle, handles.items, {}, Directory.readLess);
+    stable_sort.sort(Directory.Handle, handles.items, {}, Directory.readLess);
     var source_len: usize = 0;
     while (source_len < handles.items.len and handles.items[source_len].run.level == anchor.run.level) : (source_len += 1) {}
     const indices = try allocator.alloc(usize, handles.items.len);

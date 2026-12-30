@@ -17,6 +17,7 @@
 //! native generation is irreversibly lost. This is metadata delivery evidence,
 //! never a fabricated native Progress.published marker or row/transaction ACK.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const stages = @import("../../restore_staging.zig");
 const images = @import("target_images.zig");
@@ -68,7 +69,7 @@ pub fn read(a: A, reader: anytype, group: u64, incarnation: [32]u8, query: Query
     var buffer: [384]u8 = undefined;
     const raw = (try optional(reader, try stages.jobKey(&buffer, group, query.creation_scope.plan_id))) orelse return null;
     if (raw.len > stages.max_encoded_bytes) return error.InvalidRestoreStaging;
-    const job = try std.json.parseFromSliceLeaky(stages.Job, a, raw, .{});
+    const job = try record_reader.parseFromSliceLeaky(stages.Job, a, raw, .{});
     if (!std.mem.eql(u8, &job.plan.id, &query.creation_scope.plan_id) or !std.mem.eql(u8, &job.plan_digest, &query.creation_scope.plan_digest) or
         !std.mem.eql(u8, &try job.plan.digest(a), &job.plan_digest)) return error.RestoreStagingScopeChanged;
     const target = for (job.plan.targets) |value| {
@@ -81,7 +82,7 @@ pub fn read(a: A, reader: anytype, group: u64, incarnation: [32]u8, query: Query
     const scope = try stages.ownerScope(a, job.plan, job.plan_digest, target, range);
     if (!std.mem.eql(u8, &scope.digest(), &query.scope_digest)) return error.RestoreStagingScopeChanged;
     const progress_raw = (try optional(reader, try stages.progressKey(&buffer, group, job.plan.id))) orelse return error.InvalidRestoreStaging;
-    const progress = try std.json.parseFromSliceLeaky(stages.Progress, a, progress_raw, .{});
+    const progress = try record_reader.parseFromSliceLeaky(stages.Progress, a, progress_raw, .{});
     if (progress.state != .published) return null;
     const initialized = (try images.effectiveInitialized(a, reader, group, query.creation_scope, query.table_id)) orelse return error.InvalidSqlRelationPersistence;
     const pin = try local.common_topology_records.RelationPersistence.PhysicalPin.fromBinding(initialized.binding);

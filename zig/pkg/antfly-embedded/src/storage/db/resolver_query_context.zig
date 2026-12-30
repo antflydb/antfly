@@ -17,6 +17,7 @@
 //! exact profile identity and native head lineage, never by mutable revision
 //! alone. Transactions and authorization grants do not escape into this cache.
 const std = @import("std");
+const stable_sort = @import("../../common/stable_sort.zig");
 const builtin = @import("builtin");
 const resolver = @import("antfly_resolver");
 const A = std.mem.Allocator;
@@ -39,7 +40,7 @@ pub const NodeIndex = struct {
         const nodes = try a.alloc(QueryNode, keys.count());
         var iterator = keys.valueIterator();
         for (nodes) |*node| node.* = iterator.next().?.*;
-        std.mem.sort(QueryNode, nodes, {}, struct {
+        stable_sort.sort(QueryNode, nodes, {}, struct {
             fn less(_: void, left: QueryNode, right: QueryNode) bool {
                 return std.mem.lessThan(u8, &left.digest, &right.digest);
             }

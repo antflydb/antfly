@@ -21,6 +21,7 @@
 //! Participant membership and diagnostic counts must never cross the public
 //! authorized-projection boundary.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 pub const Digest = [32]u8;
 pub const Namespace = [24]u8;
@@ -374,7 +375,7 @@ fn encodeAdmissionEnvelope(a: A, admission: Admission, local_owner_fence: ?Diges
 }
 pub fn parseAdmission(a: A, bytes: []const u8) !std.json.Parsed(AdmissionEnvelope) {
     if (bytes.len == 0 or bytes.len > max_bytes) return error.InvalidTxnRecord;
-    var parsed = std.json.parseFromSlice(AdmissionEnvelope, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(AdmissionEnvelope, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidTxnRecord,
     };
@@ -528,7 +529,7 @@ pub fn parseResolution(a: A, manifest: Manifest, raw: []const u8) !std.json.Pars
 /// reader must additionally bind the expected namespace/owner/manifest/version.
 pub fn parseStoredResolution(a: A, raw: []const u8) !std.json.Parsed(ResolutionEnvelope) {
     if (raw.len == 0 or raw.len > max_resolution_bytes) return error.InvalidTxnRecord;
-    var parsed = std.json.parseFromSlice(ResolutionEnvelope, a, raw, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(ResolutionEnvelope, a, raw, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidTxnRecord,
     };
@@ -621,7 +622,7 @@ pub fn encode(a: A, certificate: Certificate) ![]u8 {
 }
 pub fn parse(a: A, bytes: []const u8) !std.json.Parsed(Envelope) {
     if (bytes.len == 0 or bytes.len > max_bytes) return error.InvalidTxnRecord;
-    var parsed = std.json.parseFromSlice(Envelope, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    var parsed = record_reader.parseFromSlice(Envelope, a, bytes, .{ .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidTxnRecord,
     };

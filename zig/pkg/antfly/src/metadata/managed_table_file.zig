@@ -17,6 +17,7 @@
 //! has authenticated both envelopes. Metadata compares the acknowledgment with
 //! its committed expectation and current enrolled placement.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const keys = local.common_config.primary_key_policy;
 const storage = local.storage_lite_protected_documents;
@@ -937,11 +938,11 @@ pub const RotationState = struct {
     };
 
     pub fn jsonParse(a: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !RotationState {
-        return (try std.json.innerParse(Wire, a, source, options)).decode();
+        return (try record_reader.innerParse(Wire, a, source, options)).decode();
     }
 
     pub fn jsonParseFromValue(a: std.mem.Allocator, value: std.json.Value, options: std.json.ParseOptions) !RotationState {
-        return (try std.json.innerParseFromValue(Wire, a, value, options)).decode();
+        return (try record_reader.innerParseFromValue(Wire, a, value, options)).decode();
     }
 
     pub fn jsonStringify(self: RotationState, stream: anytype) @TypeOf(stream.*).Error!void {
@@ -1020,7 +1021,7 @@ const max_record_bytes = 56 * 1024;
 
 pub fn validateCommand(a: std.mem.Allocator, bytes: []const u8) !void {
     if (bytes.len == 0 or bytes.len > max_command_bytes) return error.CatalogCommandTooLarge;
-    const parsed = try std.json.parseFromSlice(Command, a, bytes, .{});
+    const parsed = try record_reader.parseFromSlice(Command, a, bytes, .{});
     defer parsed.deinit();
     const plan = parsed.value.plan();
     try plan.validate();
@@ -1324,7 +1325,7 @@ pub const Entry = struct {
 /// installed signature without relying on a live store or its key providers.
 pub fn validateStored(a: std.mem.Allocator, group: u64, address: []const u8, bytes: []const u8) !Entry {
     if (bytes.len == 0 or bytes.len > max_record_bytes) return error.InvalidMetadataSnapshot;
-    const parsed = try std.json.parseFromSlice(Entry, a, bytes, .{});
+    const parsed = try record_reader.parseFromSlice(Entry, a, bytes, .{});
     defer parsed.deinit();
     const entry = parsed.value;
     try entry.plan.validate();
@@ -1349,7 +1350,7 @@ pub fn read(a: std.mem.Allocator, txn: anytype, plan: Plan) !?std.json.Parsed(En
         error.NotFound => return null,
         else => return err,
     };
-    const entry = try std.json.parseFromSlice(Entry, a, bytes, .{ .allocate = .alloc_always });
+    const entry = try record_reader.parseFromSlice(Entry, a, bytes, .{ .allocate = .alloc_always });
     errdefer entry.deinit();
     if (!std.meta.eql(entry.value.plan, plan)) return error.StoreRootEnrollmentChanged;
     return entry;

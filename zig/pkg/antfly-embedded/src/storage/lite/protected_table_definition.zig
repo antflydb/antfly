@@ -15,6 +15,7 @@
 
 //! Catalog and native storage share a single definition for managed values.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const A = std.mem.Allocator;
 const roles = @import("../../usermgr/row_policy_authority.zig");
 const contract = @import("../../common/secret_contract.zig");
@@ -240,7 +241,7 @@ pub const Input = struct {
     pub fn declaration(self: *Input, a: A) !Declaration {
         const raw = self.value.object.fetchOrderedRemove("managed_encryption") orelse return error.InvalidProtectedFieldPolicy;
         if (!self.relational and self.value.object.count() != 1) return error.InvalidProtectedFieldPolicy;
-        const grants = try std.json.parseFromValueLeaky(Grants, a, raw.value, .{ .allocate = .alloc_always });
+        const grants = try record_reader.parseFromValueLeaky(Grants, a, raw.value, .{ .allocate = .alloc_always });
         try validateFields(grants.field, grants.fields, self.relational);
         try validateDecryptRoles(grants.read_role, grants.decrypt_role, grants.decrypt_roles, grants.fields.len);
         try validateIndexReadRoles(grants.index_read_roles, self.relational);

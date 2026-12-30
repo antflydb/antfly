@@ -16,6 +16,7 @@
 //! Durable immutable topology ownership. Numerical jobs hold explicit pins;
 //! neither their page attempt numbers nor their cleanup namespaces own tiles.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 pub const epoch: u64 = 1;
 pub const catalog_prefix = "meta:metric_topology:owners/";
@@ -88,7 +89,7 @@ pub const Binding = struct {
 pub fn filterDigest(alloc: Allocator, filter: anytype) !Digest {
     const types = try alloc.dupe([]const u8, filter.types);
     defer alloc.free(types);
-    std.mem.sort([]const u8, types, {}, struct {
+    stable_sort.sort([]const u8, types, {}, struct {
         fn less(_: void, a: []const u8, b: []const u8) bool {
             return std.mem.order(u8, a, b) == .lt;
         }

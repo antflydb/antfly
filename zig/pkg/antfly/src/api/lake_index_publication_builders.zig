@@ -454,11 +454,7 @@ fn buildFileMajor(args: Args, units: []const Unit) !?Result {
             key.* = local.storage_rowsource_identity.navigationDigest(public.identity_version, public.source, public.snapshot, input.file_id);
             mutation.* = .{ .key = key, .value = input.file_id };
         }
-        std.mem.sort(tree.Mutation, mutations, {}, struct {
-            fn less(_: void, left: tree.Mutation, right: tree.Mutation) bool {
-                return std.mem.lessThan(u8, left.key, right.key);
-            }
-        }.less);
+        tree.Mutation.sortByKey(mutations);
         public.root = try tree.apply(nav_arena.allocator(), navigation_pages.store(), public.root, mutations);
         public.count += @intCast(mutations.len);
         var view = try parent.parallelView(a);

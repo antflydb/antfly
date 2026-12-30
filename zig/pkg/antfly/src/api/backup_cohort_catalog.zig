@@ -18,6 +18,7 @@
 //! Preserve the caller's assignment, principal, cancellation and remaining
 //! deadline without granting the surrounding request general catalog access.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Doc = @import("antfly_local_sources").storage_docstore;
 const Context = @import("antfly_local_sources").api_operation.RequestContext;
 const Call = @import("../system_catalog/server_call.zig").Call;
@@ -56,7 +57,7 @@ pub fn Callbacks(comptime dispatch: anytype) type {
             while (rows.items.len < limit) {
                 const bytes = try send(ptr, alloc, request, .{ .backup_cohort_first = .{ .after = cursor } });
                 defer alloc.free(bytes);
-                var parsed = try std.json.parseFromSlice(?Doc.OwnedKVPair, alloc, bytes, .{});
+                var parsed = try record_reader.parseFromSlice(?Doc.OwnedKVPair, alloc, bytes, .{});
                 defer parsed.deinit();
                 const row = parsed.value orelse break;
                 if (cursor) |last| if (std.mem.order(u8, last, row.key) != .lt) return error.InvalidBackupCohort;

@@ -16,6 +16,7 @@
 //! Root-authenticated native process lifecycle, not table/Raft ownership.
 //! The receiver independently rejoins enrollment and the current reporter.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const boots = @import("boots.zig");
 const enrollment = @import("../../store_root_enrollment.zig");
 const signing = @import("antfly_local_sources").storage_db_root_signing_identity;
@@ -285,7 +286,7 @@ pub const Request = struct {
 
     pub fn parse(a: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(Request) {
         if (bytes.len == 0 or bytes.len > max_command_bytes) return error.InvalidSqlRelationPersistence;
-        var parsed = try std.json.parseFromSlice(Request, a, bytes, .{});
+        var parsed = try record_reader.parseFromSlice(Request, a, bytes, .{});
         errdefer parsed.deinit();
         try parsed.value.verify();
         return parsed;

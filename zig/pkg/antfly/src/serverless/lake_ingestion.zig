@@ -17,6 +17,7 @@
 //! Queue ownership is independent of a caller's lifetime. Source checkpoints
 //! advance with the catalog commit, never with uploads or an in-memory wakeup.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const catalog = local.serverless_external_source_mod.lake_catalog;
 const configured = @import("configured_object_store_support.zig");
@@ -100,7 +101,7 @@ fn matchesPrevious(previous: Batch, batch: Batch) bool {
 pub fn accept(a: A, binding: Binding, unresolved_options: Options, context: Context, body: []const u8) !u64 {
     const options = try unresolved_options.resolveOwner(a, context);
     if (body.len == 0 or body.len > catalog.types.max_commit_bytes) return error.LakeWriteTooLarge;
-    var parsed = try std.json.parseFromSlice(Batch, a, body, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromSlice(Batch, a, body, .{ .allocate = .alloc_always });
     defer parsed.deinit();
     if (parsed.value.bootstrap) return error.InvalidSourceTransaction;
     return acceptResolvedBatch(a, binding, options, context, parsed.value);
@@ -449,7 +450,7 @@ fn sweepRetiredBootstrap(a: A, opened: *local.serverless_object_store_support.Op
         else => return err,
     };
     defer object.deinit(client.allocator);
-    const scope = std.json.parseFromSliceLeaky(BootstrapRetirement, a, object.body, .{}) catch |err| switch (err) {
+    const scope = record_reader.parseFromSliceLeaky(BootstrapRetirement, a, object.body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidReplicationCutoverIntent,
     };
@@ -592,7 +593,7 @@ fn sealBootstrapPages(a: A, binding: Binding, options: Options, context: Context
         defer page.deinit(client.allocator);
         if (page.body.len > catalog.types.max_commit_bytes - total_bytes) return error.LakeWriteTooLarge;
         total_bytes += page.body.len;
-        const rows = try std.json.parseFromSliceLeaky([]const V, scratch.allocator(), page.body, .{});
+        const rows = try record_reader.parseFromSliceLeaky([]const V, scratch.allocator(), page.body, .{});
         if (rows.len == 0 or rows.len > max_group_changes or rows.len > catalog.row_commit.max_bootstrap_rows - total_rows)
             return error.InvalidReplicationCheckpoint;
         total_rows += rows.len;
@@ -627,7 +628,7 @@ fn readBootstrapPages(a: A, opened: *local.serverless_object_store_support.Opene
         else => return err,
     };
     defer root.deinit(client.allocator);
-    const pages = try std.json.parseFromSliceLeaky([]const [32]u8, a, root.body, .{});
+    const pages = try record_reader.parseFromSliceLeaky([]const [32]u8, a, root.body, .{});
     if (pages.len > max_bootstrap_pages) return error.LakeWriteTooLarge;
     var changes: std.ArrayList(Batch.Change) = .empty;
     var total_bytes: usize = 0;
@@ -636,7 +637,7 @@ fn readBootstrapPages(a: A, opened: *local.serverless_object_store_support.Opene
         defer page.deinit(client.allocator);
         if (page.body.len > catalog.types.max_commit_bytes - total_bytes) return error.LakeWriteTooLarge;
         total_bytes += page.body.len;
-        const rows = try std.json.parseFromSliceLeaky([]const V, a, page.body, .{ .allocate = .alloc_always });
+        const rows = try record_reader.parseFromSliceLeaky([]const V, a, page.body, .{ .allocate = .alloc_always });
         if (rows.len > catalog.row_commit.max_bootstrap_rows - changes.items.len) return error.LakeWriteTooLarge;
         for (rows) |row| try changes.append(a, .{ .op = .upsert, .row = row });
     }
@@ -685,7 +686,7 @@ fn recoverPendingBootstrap(a: A, binding: Binding, unresolved: Options, context:
     const store: wal.Store = .{ .client = opened.client, .bucket = opened.bucket, .prefix = base, .context = context, .native_owner = if (options.native_owner) |owner| owner.token else null };
     const expected = try bootstrapIdentity(a, source, epoch, checkpoint, keys);
     const record = try store.next(a, 0);
-    const batch = if (record) |accepted| try std.json.parseFromSliceLeaky(Batch, a, accepted.payload, .{}) else blk: {
+    const batch = if (record) |accepted| try record_reader.parseFromSliceLeaky(Batch, a, accepted.payload, .{}) else blk: {
         var client = opened.client;
         const key = try bootstrapStageKey(a, base, expected);
         if (try readBootstrapPages(a, &opened, context, key, expected)) |assembled| break :blk assembled;
@@ -694,7 +695,7 @@ fn recoverPendingBootstrap(a: A, binding: Binding, unresolved: Options, context:
             else => return err,
         };
         defer staged.deinit(client.allocator);
-        break :blk try std.json.parseFromSliceLeaky(Batch, a, staged.body, .{ .allocate = .alloc_always });
+        break :blk try record_reader.parseFromSliceLeaky(Batch, a, staged.body, .{ .allocate = .alloc_always });
     };
     if (!batch.bootstrap or batch.expected_checkpoint != null or
         !std.mem.eql(u8, batch.batch_id, expected.batch_id) or !std.mem.eql(u8, batch.source, source) or
@@ -808,7 +809,7 @@ fn acceptResolvedPayload(a: A, binding: Binding, options: Options, context: Cont
     // when this catalog cut proves the complete accepted high watermark.
     if (last == null and latest != covered) return error.LakeCheckpointConflict;
     if (last) |record| {
-        var previous = try std.json.parseFromSlice(Batch, a, record.payload, .{});
+        var previous = try record_reader.parseFromSlice(Batch, a, record.payload, .{});
         defer previous.deinit();
         if (!matchesPrevious(previous.value, batch) or !keyFieldsEqual(previous.value.key_fields, batch.key_fields)) return error.LakeCheckpointConflict;
     } else {
@@ -847,7 +848,7 @@ const GroupBuilder = struct {
     tail: Batch,
 
     fn init(a: A, record: wal.Record) !GroupBuilder {
-        const first = try std.json.parseFromSliceLeaky(Batch, a, record.payload, .{ .allocate = .alloc_always });
+        const first = try record_reader.parseFromSliceLeaky(Batch, a, record.payload, .{ .allocate = .alloc_always });
         return .{ .result = .{ .batch = first, .first_lsn = record.lsn, .last_lsn = record.lsn, .records = 1 }, .bytes = record.payload.len, .tail = first };
     }
     fn full(self: GroupBuilder, max_changes: usize, max_bytes: usize) bool {
@@ -857,7 +858,7 @@ const GroupBuilder = struct {
     fn add(self: *GroupBuilder, a: A, record: wal.Record, max_changes: usize, max_bytes: usize) !bool {
         if (self.result.batch.bootstrap or self.full(max_changes, max_bytes) or record.lsn != self.result.last_lsn + 1) return false;
         if (record.payload.len > max_bytes - self.bytes) return false;
-        const next = try std.json.parseFromSliceLeaky(Batch, a, record.payload, .{ .allocate = .alloc_always });
+        const next = try record_reader.parseFromSliceLeaky(Batch, a, record.payload, .{ .allocate = .alloc_always });
         const count = if (self.result.records == 1) self.result.batch.changes.len else self.changes.items.len;
         if (next.changes.len > max_changes - count) return false;
         if (!matchesPrevious(self.tail, next) or !keyFieldsEqual(self.tail.key_fields, next.key_fields)) return false;
@@ -1244,7 +1245,7 @@ pub fn drainBounded(a: A, binding: Binding, options: Options, context: Context, 
     };
     defer if (saved) |*value| value.deinit(client.allocator);
     var attempt: Attempt = undefined;
-    if (saved) |value| attempt = try std.json.parseFromSliceLeaky(Attempt, scratch, value.body, .{}) else {
+    if (saved) |value| attempt = try record_reader.parseFromSliceLeaky(Attempt, scratch, value.body, .{}) else {
         var reader = try store.reader(scratch, cut);
         defer reader.deinit();
         const planned = (try readGroup(scratch, &reader, max_changes, max_bytes)) orelse return false;
@@ -1275,7 +1276,7 @@ pub fn drainBounded(a: A, binding: Binding, options: Options, context: Context, 
                 else => return read_error,
             };
             defer active.deinit(client.allocator);
-            const candidate = try std.json.parseFromSliceLeaky(Attempt, scratch, active.body, .{});
+            const candidate = try record_reader.parseFromSliceLeaky(Attempt, scratch, active.body, .{});
             if (std.mem.eql(u8, candidate.id, attempt.id) and std.mem.eql(u8, candidate.expected, attempt.expected) and std.mem.eql(u8, candidate.body, attempt.body)) {
                 try client.compareAndDelete(opened.bucket, intent_key, active.metadata.writeRevision() orelse return error.MissingObjectRevision, .{ .cancellation = catalog.types.contextCancellation(&context) });
             }
@@ -1372,7 +1373,7 @@ pub fn normalizePendingWithBase(a: A, cut: u64, lsn: u64, base: ?Pending, record
         try changes.append(a, change);
     };
     for (records) |record| {
-        const batch = try std.json.parseFromSliceLeaky(Batch, a, record.payload, .{ .allocate = .alloc_always });
+        const batch = try record_reader.parseFromSliceLeaky(Batch, a, record.payload, .{ .allocate = .alloc_always });
         if (keys.len == 0) keys = batch.key_fields else if (!keyFieldsEqual(keys, batch.key_fields)) return error.LakeSourceConflict;
         for (batch.changes) |change| {
             const identity = try local.serverless_external_source_mod.lake_catalog.row_commit.stable_key.identity(a, keys, change.row, &.{});

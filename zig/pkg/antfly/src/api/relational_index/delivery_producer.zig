@@ -19,6 +19,7 @@
 //! Losing this local preparation is safe: a new producer first resolves the
 //! durable metadata head, then obtains independently signed native consumption.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const execution = @import("owner_execution.zig");
 const journal = @import("../../metadata/relational_index/delivery_journal.zig");
@@ -116,7 +117,7 @@ pub const Producer = struct {
         const bytes = try metadata.systemCatalog(self.alloc, authority, call);
         defer self.alloc.free(bytes);
         if (bytes.len == 0 or bytes.len > 16 * 1024) return error.InvalidPrivateIndexClaimReceipt;
-        var parsed = try std.json.parseFromSlice(journal.Status, self.alloc, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+        var parsed = try record_reader.parseFromSlice(journal.Status, self.alloc, bytes, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
         defer parsed.deinit();
         if (!std.meta.eql(parsed.value.query, self.query())) return error.InvalidPrivateIndexClaimReceipt;
         if (parsed.value.head) |head| _ = try head.encode();

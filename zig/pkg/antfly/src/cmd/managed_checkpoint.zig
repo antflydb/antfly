@@ -17,6 +17,7 @@
 //! the canonical pending command, never API credentials or voter secrets.
 //! Only the data owners install files and sign the membership decision.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const Context = local.api_operation.RequestContext;
 const plan = @import("../metadata/managed_checkpoint_plan.zig");
@@ -248,7 +249,7 @@ fn execute(init: std.process.Init, name: []const u8, args: *std.process.Args.Ite
     const a = init.gpa;
     const raw = try local.cmd_cli_io.readFileAlloc(init.io, a, options.input, input_limit);
     defer a.free(raw);
-    const parsed = try std.json.parseFromSlice(Input, a, raw, .{ .duplicate_field_behavior = .@"error" });
+    const parsed = try record_reader.parseFromSlice(Input, a, raw, .{ .duplicate_field_behavior = .@"error" });
     defer parsed.deinit();
     const input = &parsed.value;
     try input.validate(options.action);
@@ -396,7 +397,7 @@ pub const testing = if (@import("builtin").is_test) struct {
         const json = try std.json.Stringify.valueAlloc(a, input, .{});
         defer a.free(json);
         try t.expect(json.len <= input_limit);
-        const parsed = try std.json.parseFromSlice(Input, a, json, .{ .duplicate_field_behavior = .@"error" });
+        const parsed = try record_reader.parseFromSlice(Input, a, json, .{ .duplicate_field_behavior = .@"error" });
         defer parsed.deinit();
         try parsed.value.validate(action);
         try drive(a, .{ .setting_admin = true }, source, .{ .action = action, .journal_path = path }, &parsed.value, keys, report);

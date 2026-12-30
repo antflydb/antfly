@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../../../common/stable_sort.zig");
 const Allocator = std.mem.Allocator;
 const algebra = @import("algebra.zig");
 const token = @import("token.zig");
@@ -192,7 +193,7 @@ fn tupleUnionAlloc(alloc: Allocator, left: ?[]const u8, right: ?[]const u8) !?[]
     defer parts.deinit(alloc);
     var it = values.iterator();
     while (it.next()) |entry| try parts.append(alloc, entry.key_ptr.*);
-    std.mem.sort([]const u8, parts.items, {}, lessString);
+    stable_sort.sort([]const u8, parts.items, {}, lessString);
     return try token.canonicalTupleAlloc(alloc, parts.items);
 }
 

@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const metadata_openapi = @import("antfly_metadata_openapi");
 const request = @import("request.zig");
@@ -140,7 +141,7 @@ fn parseOwnedPublicQueryRequestAlloc(
     alloc: Allocator,
     body: []const u8,
 ) !std.json.Parsed(metadata_openapi.QueryRequest) {
-    return std.json.parseFromSlice(metadata_openapi.QueryRequest, alloc, body, .{
+    return record_reader.parseFromSlice(metadata_openapi.QueryRequest, alloc, body, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
     });
@@ -297,7 +298,7 @@ fn parseLegacySearchPlanAlloc(
         sparse_weight: ?f32 = null,
     };
 
-    var parsed = try std.json.parseFromSlice(ParsedLegacyRequest, alloc, body, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(ParsedLegacyRequest, alloc, body, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
 
     var requested_fields = if (parsed.value.fields) |fields|
@@ -402,7 +403,7 @@ pub fn parseGraphNeighborsPlanAlloc(alloc: Allocator, body: []const u8) !request
         edge_types: ?[]const []const u8 = null,
         limit: ?usize = null,
     };
-    var parsed = try std.json.parseFromSlice(Parsed, alloc, body, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(Parsed, alloc, body, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     if (std.mem.trim(u8, parsed.value.doc_id, &std.ascii.whitespace).len == 0) return error.InvalidQueryRequest;
     return .{
@@ -426,7 +427,7 @@ pub fn parseGraphTraversePlanAlloc(alloc: Allocator, body: []const u8) !request.
         limit: ?usize = null,
         include_start: ?bool = null,
     };
-    var parsed = try std.json.parseFromSlice(Parsed, alloc, body, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(Parsed, alloc, body, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     if (std.mem.trim(u8, parsed.value.start_doc_id, &std.ascii.whitespace).len == 0) return error.InvalidQueryRequest;
     return .{
@@ -451,7 +452,7 @@ pub fn parseGraphShortestPathPlanAlloc(alloc: Allocator, body: []const u8) !requ
         edge_types: ?[]const []const u8 = null,
         max_depth: ?u32 = null,
     };
-    var parsed = try std.json.parseFromSlice(Parsed, alloc, body, .{ .ignore_unknown_fields = true });
+    var parsed = try record_reader.parseFromSlice(Parsed, alloc, body, .{ .ignore_unknown_fields = true });
     defer parsed.deinit();
     if (std.mem.trim(u8, parsed.value.start_doc_id, &std.ascii.whitespace).len == 0) return error.InvalidQueryRequest;
     if (std.mem.trim(u8, parsed.value.end_doc_id, &std.ascii.whitespace).len == 0) return error.InvalidQueryRequest;

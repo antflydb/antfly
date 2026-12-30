@@ -18,6 +18,7 @@
 //! owner. Enrollment and live authority must be resolved independently by the
 //! accepting metadata transaction; a valid signature grants neither.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const contract = @import("schema_owner_contract.zig");
 const origin = @import("../../native_backup_origin.zig");
 const debt = @import("../../../transaction_debt.zig");
@@ -280,7 +281,7 @@ pub const Evidence = struct {
         } else {
             verifySignature(public_key, &digest, signature) catch return error.InvalidSchemaValidationJob;
         }
-        var parsed = std.json.parseFromSlice(Facts, a, json, .{ .ignore_unknown_fields = false, .max_value_len = 128 }) catch |err| switch (err) {
+        var parsed = record_reader.parseFromSlice(Facts, a, json, .{ .ignore_unknown_fields = false, .max_value_len = 128 }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidSchemaValidationJob,
         };

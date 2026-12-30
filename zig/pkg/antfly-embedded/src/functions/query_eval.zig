@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const httpx = @import("httpx");
 const types = @import("../storage/db/types.zig");
 const expr = @import("expressions.zig");
@@ -168,7 +169,7 @@ fn applyBounded(a: std.mem.Allocator, req: types.SearchRequest, result: *types.S
                 return left < right;
             }
         };
-        std.mem.sort(usize, indexes.items, Sort{ .keys = keys, .orders = compiled.order_by }, Sort.less);
+        stable_sort.sort(usize, indexes.items, Sort{ .keys = keys, .orders = compiled.order_by }, Sort.less);
     }
     const accepted = indexes.items.len;
     const start = @min(req.offset, accepted);
