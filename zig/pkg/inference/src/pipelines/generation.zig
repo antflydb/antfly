@@ -9260,13 +9260,16 @@ pub const NativeGenerationPipeline = struct {
         const gemma_requested = plannedStepsRequested(self.cb.kind(), &self.gpt_config);
         // Qwen 3.5's step (LightOnOCR-3) is the default on Metal, where it
         // decodes 155 tok/s against the eager decode's 144 with the same
-        // tokens (M4 Max, 0.8B, text and image prompts). Elsewhere it is
-        // opt-in until measured. ANTFLY_GPT_PLAIN_KV_QWEN35=0/1 overrides.
+        // tokens (M4 Max, 0.8B, text and image prompts), and on CUDA for the
+        // vision models, where it decodes 107 tok/s against 83 at 4,000 to
+        // 7,000 tokens with the same text (GB10, 0.8B, dense page). The
+        // Decider's text Qwen 3.5 on CUDA is opt-in until measured.
+        // ANTFLY_GPT_PLAIN_KV_QWEN35=0/1 overrides.
         // Qwen3-VL's planned steps are qualified on Metal only.
         if (self.gpt_config.family == .qwen3_vl and self.cb.kind() != .metal) return false;
         if (gpt_arch.qwen35PlainStepServes(&self.gpt_config)) {
             const choice = platform.env.getenv("ANTFLY_GPT_PLAIN_KV_QWEN35") orelse
-                return self.cb.kind() == .metal;
+                return self.cb.kind() == .metal or self.gpt_config.hasQwen35VisionArchitectureContract();
             return std.mem.eql(u8, choice, "1");
         }
         return gpt_arch.plainKvServes(&self.gpt_config) and gemma_requested;
