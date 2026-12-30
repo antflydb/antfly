@@ -18,6 +18,7 @@
 import json
 import os
 import secrets
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,7 +28,7 @@ import pytest
 import encryption_operation as cli
 import test_operation_restore as restore_cases
 from recovery import lifecycle, managed, operation_restore as restore, operations
-from recovery.operation_fleet import MAX_MEMBERS
+from recovery.operation_fleet import MAX_MEMBERS, FleetAdapter
 from recovery.operation_managed import Migration
 from recovery.operations import Step
 from test_managed_lifecycle import managed_operation_fixture, rewrap_plan, rotation
@@ -199,7 +200,16 @@ def test_one_signed_slot_bounded_turns_and_lost_cutover(fleet, monkeypatch):
     advance_to(fleet, "execute")
     with pytest.raises(ValueError, match="changed"):
         fleet("advance", "--if-match", preview["checkpoint_sha256"])
-    assert [fleet()["progress"]["rows"] for _ in range(4)] == [2, 3, 5, 6]
+    counters = [fleet()["progress"] for _ in range(4)]
+    assert [p["rows"] for p in counters] == [2, 4, 5, 6]
+    assert [p["members"] for p in counters] == [0, 0, 1, 2]
+    assert [p["batches"] for p in counters] == [1, 2, 3, 4]
+    assert [k for k, phase, _ in fleet.calls if phase == "execute"] == [
+        first,
+        second,
+        first,
+        second,
+    ]
     assert fleet()["phase"] == "publish"
     assert not fleet.active
     fleet.lose(monkeypatch, "published")
@@ -219,6 +229,240 @@ def test_one_signed_slot_bounded_turns_and_lost_cutover(fleet, monkeypatch):
         fleet.state / (fleet.plan["operation_id"] + ".json")
     ]
     assert fleet() == done
+
+
+def test_turns_rotate_across_uneven_members_and_retry_the_lost_window(
+    fleet, monkeypatch
+):
+    first, second = fleet.keys
+    advance_to(fleet, "execute")
+    windows = []
+
+    def execute(self, ctx, state):
+        before = state.get("rows", 0)
+        windows.append((ctx.operation_id, before, ctx.retry))
+        total = 5 if ctx.operation_id == first else 1
+        rows = min(total, before + ctx.max_rows)
+        return Step(dict(rows=rows), done=rows == total)
+
+    monkeypatch.setattr(Migration, "execute", execute)
+    assert fleet()["progress"]["rows"] == 2
+    fleet.lose(monkeypatch, "batches")
+    assert fleet("status")["progress"] == dict(rows=2, batches=1, members=0)
+    fleet("pause")
+    fleet("resume")
+    assert fleet()["progress"] == dict(rows=3, batches=2, members=1)
+    assert fleet()["progress"]["rows"] == 5
+    assert fleet()["phase"] == "verify"
+    assert windows == [
+        (first, 0, False),
+        (second, 0, False),
+        (second, 0, True),
+        (first, 2, False),
+        (first, 4, False),
+    ]
+
+
+def test_existing_completed_prefix_keeps_the_same_retry_owner(fleet, monkeypatch):
+    _, second = fleet.keys
+    advance_to(fleet, "execute")
+    save = operations.Cursor.save
+
+    def prefix(cursor, **fields):
+        data = fields.get("data")
+        if data and data.get("members") == 1:
+            data.pop("execute_pending", None)
+        return save(cursor, **fields)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(operations.Cursor, "save", prefix)
+        patch.setattr(Migration, "execute", lambda *args: Step(dict(rows=2)))
+        assert fleet()["progress"]["members"] == 1
+    fleet.lose(monkeypatch, "batches")
+    assert fleet()["progress"]["rows"] == 4
+    assert [c for c in fleet.calls if c[1] == "execute"] == [
+        (second, "execute", False),
+        (second, "execute", True),
+    ]
+
+
+@pytest.mark.parametrize(
+    "fault", ["no_progress", "count_only", "too_many", "early_receipt"]
+)
+def test_child_cannot_advance_by_rotating_the_queue(fleet, monkeypatch, fault):
+    before = advance_to(fleet, "execute")
+
+    def execute(self, ctx, state):
+        if fault == "no_progress":
+            return Step(state, done=False)
+        if fault == "count_only":
+            return Step(dict(batches=1, rows=0), done=False)
+        if fault == "too_many":
+            return Step(dict(rows=ctx.max_rows + 1))
+        return Step(dict(rows=1), done=False, evidence={"unverified": True})
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Migration, "execute", execute)
+        with pytest.raises(operations.OperationFailed) as failed:
+            fleet()
+    assert failed.value.report["progress"] == before["progress"]
+    assert fleet()["progress"]["rows"] == 2
+    assert fleet.calls[-1] == (fleet.keys[0], "execute", True)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_adopting_a_sealed_member_counts_rows_without_recopying(
+    fleet, monkeypatch, changed
+):
+    receipt = dict(
+        rows=99,
+        table_id=2,
+        file_id=secrets.token_hex(16),
+        stage_id=secrets.token_hex(16),
+        staged_file_sha256=secrets.token_hex(32),
+    )
+    fleet.members[0]["spec"]["retained_stage"] = receipt
+    old = Migration.validate
+
+    def validate(self, ctx, state):
+        if ctx.operation_id == fleet.keys[0]:
+            return Step(dict(adopted=receipt["file_id"]))
+        return old(self, ctx, state)
+
+    def execute(self, ctx, state):
+        assert ctx.max_rows == 2 and ctx.operation_id == fleet.keys[0]
+        return Step(dict(state, **dict(receipt, rows=99 + int(changed))))
+
+    monkeypatch.setattr(Migration, "validate", validate)
+    monkeypatch.setattr(Migration, "execute", execute)
+    advance_to(fleet, "execute")
+    if changed:
+        with pytest.raises(operations.OperationFailed):
+            fleet()
+        assert fleet("status")["progress"]["members"] == 0
+    else:
+        assert fleet()["progress"] == dict(members=1, rows=99, batches=1)
+
+
+def test_one_invocation_deadline_covers_every_member_and_turn(fleet, monkeypatch):
+    clock = [time.monotonic()]
+    deadlines = []
+    first, second = fleet.keys
+    validate, prepare = Migration.validate, Migration.prepare
+
+    def count(fn):
+        def step(self, ctx, state):
+            deadlines.append((ctx.phase, ctx.operation_id, ctx.deadline))
+            result = fn(self, ctx, state)
+            clock[0] += 1
+            return result
+
+        return step
+
+    fleet.timeout = 3
+    deadline = clock[0] + fleet.timeout
+    with monkeypatch.context() as patch:
+        patch.setattr(time, "monotonic", lambda: clock[0])
+        patch.setattr(Migration, "validate", count(validate))
+        patch.setattr(Migration, "prepare", count(prepare))
+        with pytest.raises(operations.OperationFailed) as failed:
+            fleet("advance", "--max-turns", "8")
+    assert failed.value.report["phase"] == "prepare"
+    assert failed.value.report["error"] == "deadline"
+    assert deadlines == [
+        ("validate", first, deadline),
+        ("validate", second, deadline),
+        ("prepare", first, deadline),
+    ]
+    assert fleet()["phase"] == "execute"
+
+
+def test_mixed_cancellation_keeps_unfinished_members_across_lost_replies(
+    fleet, monkeypatch
+):
+    advance_to(fleet, "execute")
+    assert fleet()["progress"]["rows"] == 2
+    fleet.lose(monkeypatch, "batches")
+    first, second = fleet.keys
+    calls = []
+    save = operations.Cursor.save
+
+    def cancel(self, ctx, state):
+        calls.append((ctx.operation_id, ctx.retry, state.get("rows", 0)))
+        if ctx.operation_id == first and not state.get("releasing"):
+            return Step(dict(state, releasing=True), done=False)
+        return Step(state, evidence=dict(unpublished=True))
+
+    def lost(cursor, **fields):
+        if fields.get("data", {}).get("cancelled"):
+            raise LostReply()
+        return save(cursor, **fields)
+
+    monkeypatch.setattr(Migration, "cancel", cancel)
+    assert fleet("cancel")["phase"] == "cancel"
+    with monkeypatch.context() as patch:
+        patch.setattr(operations.Cursor, "save", lost)
+        with pytest.raises(LostReply):
+            fleet("cancel")
+    assert fleet("status")["claimed"]
+    assert fleet("cancel")["phase"] == "cancel"
+    finished = fleet()
+    assert finished["phase"] == "cancelled"
+    assert set(finished["evidence"]["cancel"]["receipts"]) == {first, second}
+    assert calls == [
+        (first, False, 2),
+        (second, False, 0),
+        (second, True, 0),
+        (first, False, 2),
+    ]
+    assert not fleet.active
+
+
+@pytest.mark.parametrize("limit", ["max_rows", "memory_bytes", "max_bytes"])
+def test_member_limits_cannot_override_invocation_budget(fleet, limit):
+    checkpoint = fleet.state / (fleet.plan["operation_id"] + ".json")
+    adapter = FleetAdapter(fleet.plan, checkpoint)
+    fleet.plan["limits"][limit] -= 1
+    with pytest.raises(operations.OperationFailed) as caught:
+        operations.run(
+            fleet.plan,
+            checkpoint,
+            operator_secret=fleet.key.read_bytes(),
+            adapter=adapter,
+        )
+    assert "active fleet limit" in str(caught.value.__cause__)
+    assert not fleet.calls
+
+
+@pytest.mark.parametrize("phase", ["validate", "execute", "verify"])
+def test_managed_aggregate_footprint_is_rechecked_across_restarts(
+    fleet, monkeypatch, phase
+):
+    fleet.plan["limits"]["max_bytes"] = 10
+    for store, member in zip(fleet.stores, fleet.members, strict=True):
+        member["limits"]["max_bytes"] = 10
+        (store.root / "embedded/tables/2.aflite").write_bytes(b"sealed")
+    old = getattr(Migration, phase)
+
+    def measure(self, ctx, state):
+        result = old(self, ctx, state)
+        pin = managed.StorePin(self.spec["directory"], "node", migration=True)
+        pin.pin_cold_active(2, None)
+        self.retain_pins(pin, ())
+        return result
+
+    monkeypatch.setattr(Migration, phase, measure)
+    if phase != "validate":
+        advance_to(fleet, phase)
+    if phase == "execute":
+        assert fleet()["progress"]["members"] == 0
+    with pytest.raises(operations.OperationFailed) as caught:
+        fleet()
+    assert "fleet byte budget" in str(caught.value.__cause__)
+    assert caught.value.report["phase"] == phase
+    assert not fleet.active
+    assert fleet("cancel")["phase"] == "cancel"
+    assert fleet("cancel")["phase"] == "cancelled"
 
 
 def test_full_recovery_barrier_rechecks_pending_and_published(fleet):
@@ -548,12 +792,23 @@ def test_retirement_reconciles_each_missing_generation(tmp_path, monkeypatch):
         check_current()
 
     monkeypatch.setattr(lifecycle, "open_offline", opened)
-    recovery = Fleet(
-        tmp_path,
-        stores,
-        [dict(p, operation="recover", table="reports") for p in sources],
-    )
-    assert advance_to(recovery, "complete")["finished"]
+    plans = [dict(p, operation="recover", table="reports") for p in sources]
+    # Two 6-byte primaries and two 8-byte predecessors coexist at the
+    # recovery barrier. A single file fits easily in the smaller budget.
+    for budget in (27, 28):
+        recovery = Fleet(tmp_path, stores, plans)
+        recovery.plan["limits"]["max_bytes"] = budget
+        for member in recovery.members:
+            member["limits"]["max_bytes"] = budget
+        if budget == 27:
+            advance_to(recovery, "execute")
+            assert recovery()["progress"]["members"] == 1
+            with pytest.raises(operations.OperationFailed) as caught:
+                recovery()
+            assert "fleet byte budget" in str(caught.value.__cause__)
+            assert all(p.is_file() for p in paths)
+        else:
+            assert advance_to(recovery, "complete")["finished"]
     _retire(tmp_path, monkeypatch, stores, sources, paths)
 
 
@@ -645,6 +900,125 @@ def test_restore_fleet_rejects_aliases_and_bad_authority(restoring, change):
         return
     with pytest.raises(ValueError):
         turn("plan")
+
+
+@pytest.mark.parametrize("limit,budget", [("max_rows", 1), ("max_bytes", 13)])
+def test_restore_reserves_the_whole_cold_barrier_before_import(
+    restoring, monkeypatch, limit, budget
+):
+    turn = restoring
+    turn.plan["limits"][limit] = budget
+    for member in turn.members:
+        member["limits"][limit] = budget
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("insufficient whole-cohort budget before archive scan")
+
+    monkeypatch.setattr(restore.drills, "recovery_cli", unexpected)
+    with pytest.raises(operations.OperationFailed) as caught:
+        turn("advance", "--max-turns", "4")
+    assert caught.value.report["phase"] == "validate"
+    assert "fleet" in str(caught.value.__cause__)
+    assert not turn.worker.attempts
+    assert all(not list(p.parent.glob(".antfly-restore-*")) for p in turn.targets)
+    assert turn("cancel")["phase"] == "cancel"
+    assert turn("cancel")["phase"] == "cancelled"
+
+
+@pytest.mark.parametrize("fault", ["expansion", "growth", "none"])
+def test_restore_aggregate_cap_follows_expansion_and_closed_files(
+    restoring, monkeypatch, fault
+):
+    turn = restoring
+    budget = 47 if fault == "expansion" else 48
+    turn.plan["limits"].update(max_rows=2, max_bytes=budget)
+    for member in turn.members:
+        member["limits"].update(max_rows=2, max_bytes=budget)
+    caps = []
+
+    def verify(*args):
+        caps.append(args[args.index("--max-expanded-bytes") + 1])
+        return SimpleNamespace(stdout=json.dumps(turn.worker.header), returncode=0)
+
+    monkeypatch.setattr(restore.drills, "recovery_cli", lambda *_: verify)
+    if fault == "expansion":
+        with pytest.raises(operations.OperationFailed) as caught:
+            turn()
+        assert caught.value.report["phase"] == "validate"
+        assert caps == [40, 23] and not turn.worker.attempts
+        return
+    advance_to(turn, "execute")
+    assert caps == [41, 24]
+    if fault == "growth":
+        worker = restore.native_report
+
+        def larger(command, *args, **kwargs):
+            report = worker(command, *args, **kwargs)
+            (turn.worker.attempts[-1] / "database/wal").write_bytes(b"x" * 19)
+            return report
+
+        monkeypatch.setattr(restore, "native_report", larger)
+        with pytest.raises(operations.OperationFailed):
+            turn()
+        assert len(turn.worker.attempts) == 1
+        assert not any(p.exists() for p in turn.targets)
+        assert turn("cancel")["phase"] == "cancel"
+        receipts = turn("cancel")["evidence"]["cancel"]["receipts"]
+        assert receipts[turn.keys[0]]["private_staging_retained"]
+        assert not receipts[turn.keys[1]]["private_staging_retained"]
+    else:
+        done = advance_to(turn, "complete")
+        assert done["progress"]["bytes"] == 24
+        proofs = done["evidence"]["verify"]["receipts"]
+        assert sum(p["verified_probes"] for p in proofs.values()) == 2
+
+
+def test_restore_preflights_probe_counts_from_each_pinned_document(
+    restoring, monkeypatch
+):
+    turn = restoring
+    turn.plan["limits"]["max_rows"] = 2
+    for member in turn.members:
+        member["limits"]["max_rows"] = 2
+    spec = turn.members[1]["spec"]
+    checks = Path(spec["checks"])
+    doc = json.loads(checks.read_bytes())
+    doc["probes"].append(dict(doc["probes"][0], key="second"))
+    checks.write_text(json.dumps(doc))
+    spec["checks_sha256"] = restore_cases._sha(checks)
+    monkeypatch.setattr(
+        restore.drills, "recovery_cli", lambda *_: pytest.fail("late probe check")
+    )
+    with pytest.raises(operations.OperationFailed) as caught:
+        turn()
+    assert "fleet row budget" in str(caught.value.__cause__)
+    assert not turn.worker.attempts
+
+
+def test_restore_cold_workers_spend_the_same_deadline(restoring, monkeypatch):
+    turn = restoring
+    advance_to(turn, "verify")
+    worker = restore.native_report
+    clock = [time.monotonic()]
+    timeouts = []
+
+    def read(command, timeout, **kwargs):
+        timeouts.append(timeout)
+        proof = worker(command, timeout, **kwargs)
+        clock[0] += 6
+        return proof
+
+    turn.timeout = 10
+    with monkeypatch.context() as patch:
+        patch.setattr(time, "monotonic", lambda: clock[0])
+        patch.setattr(restore, "native_report", read)
+        with pytest.raises(operations.OperationFailed) as caught:
+            turn("advance", "--max-turns", "3")
+    assert timeouts == pytest.approx([10, 4])
+    assert caught.value.report["phase"] == "verify"
+    assert caught.value.report["error"] == "deadline"
+    assert not any(path.exists() for path in turn.targets)
+    assert turn()["phase"] == "publish"
 
 
 def test_restore_prepare_pause_retry_and_cancel_without_sources(restoring, monkeypatch):
@@ -775,6 +1149,9 @@ def test_real_restore_cohort_lost_publication_and_grant_renewal(tmp_path, monkey
     from test_protected_tables import _proof
 
     run = Fleet(tmp_path, None, members)
+    # Each member uses one document and one relational probe. The cold
+    # barrier authenticates all four in one turn under the parent deadline.
+    run.plan["limits"]["max_rows"] = 4
     first, second = [Path(m["spec"]["destination"]) for m in members]
     verified = advance_to(run, "publish")
     for receipt in verified["evidence"]["verify"]["receipts"].values():

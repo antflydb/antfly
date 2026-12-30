@@ -19,9 +19,13 @@ Use encryption_operation.py with backend local and spec.members, an ordered
 list of full local operation plans. Members operate on the same named table
 or restore independent archives to unused offline destinations. Use distinct
 operation IDs. One signed slot covers the entire cohort, including
-the per-store retry cursors. A turn may write at most one member. Cold barriers
+the per-store retry cursors. Execution and cancellation rotate through unfinished
+members one writer per turn. Lost replies retry the same member. Cold barriers
 check every member sequentially, keeping physical and authority pins until the
-last check. Publication advances one store at a time and can be resumed.
+last check. One deadline covers every member. Reserve the aggregate cold
+footprint and restore probes against the parent before changing a directory.
+Memory buffers and row-copy windows are reused by one child at a time.
+Publication advances one store at a time and can be resumed.
 Retirement only removes explicitly selected local predecessors. Restore
 cleanup only releases empty private staging, preserving source archives.
 """
@@ -37,8 +41,8 @@ from unicodedata import normalize
 from managed_lifecycle import read_secret
 
 from . import lifecycle, managed, operation_restore as restore, operations
-from .authority import managed_inputs, pin_file
-from .evidence import canonical_json_sha256 as digest
+from .authority import managed_inputs, pin_file, read_bytes
+from .evidence import canonical_json_sha256 as digest, unique_fields
 from .generations import current_generations
 from .operation_managed import ADAPTERS
 from .operations import Step, require
@@ -285,8 +289,7 @@ class FleetAdapter:
 
     def execute(self, ctx, data):
         turn = _Turn(self, ctx, data)
-        key = self.order[data["members"]]
-        result = turn.call(key, "execute", advance=True)
+        _, result = turn.batch()
         data["members"] += int(result.done)
         for field in ("bytes", "files") if self.restoring else ("rows",):
             data[field] = sum(state.get(field, 0) for state in data["states"].values())
@@ -295,7 +298,10 @@ class FleetAdapter:
 
     def verify(self, ctx, data):
         turn = _Turn(self, ctx, data)
-        require(data["members"] == len(self.order), "incomplete execution")
+        require(
+            data["members"] == len(self.order) and "execute_pending" not in data,
+            "incomplete execution",
+        )
         if self.restoring:
             return turn.restore_barrier()
         proofs = {key: turn.call(key, "verify").evidence for key in self.order}
@@ -357,14 +363,144 @@ class FleetAdapter:
             data["states"] = {k: {} for k in self.order}
         turn = _Turn(self, ctx, data)
         cancelled = data.setdefault("cancelled", {})
-        key = turn.next(cancelled)
+        # Even an unacknowledged first page may own a private reservation.
+        # Visit the whole cohort independently of the execution cursor.
+        data.pop("execute_pending", None)
         for peer, proof in cancelled.items():
             if "retained_stage" in proof:
                 turn.confirm_retained_stage(peer, proof["retained_stage"])
-        result = turn.call(key, "cancel", advance=True)
+        key, result = turn.batch()
         if result.done:
             cancelled[key] = result.evidence
         return turn.finish("cancelled")
+
+
+class _BarrierBudget:
+    """Bound the data needed by a single all-member recovery check.
+
+    Charge each restored member's largest representation and its exact
+    probe count. Charge managed generations by their physical size.
+    Reopening a member while the same generation is pinned does not reserve
+    its bytes twice. Native worker RSS and transient output are separate.
+    """
+
+    def __init__(self, fleet, ctx, data):
+        self.fleet, self.ctx, self.data = fleet, ctx, data
+        self.sizes, self.probes = {}, {}
+        for key, member in fleet.adapters.items():
+            limits = fleet.plans[key]["limits"]
+            require(
+                limits["max_rows"] <= ctx.max_rows
+                and limits["max_bytes"] <= ctx.max_bytes
+                and limits["memory_bytes"] <= ctx.memory_bytes,
+                "member exceeds active fleet limit",
+            )
+            if ctx.phase == "cancel":
+                # Cancellation must still be able to inventory or release
+                # oversize candidates and does not run a cold barrier.
+                continue
+            lifecycle.check_deadline(ctx.deadline)
+            if fleet.restoring:
+                state = data["states"][key]
+                self.sizes[key] = max(
+                    member.spec["archive_size"],
+                    state.get("expanded_bytes", 0),
+                    state.get("bytes", 0),
+                )
+                self.probes[key] = self._probe_count(member, state, limits)
+            else:
+                # Every managed member needs a nonempty generation. The
+                # exact protected size is learned from the native pins.
+                self.sizes[key] = data.get("cold_bytes", {}).get(key, 1)
+        self.check()
+
+    @staticmethod
+    def _probe_count(member, state, limits):
+        if "proof" in state:
+            count = state["proof"]["verified_probes"]
+        elif "planned_probes" in state:
+            count = state["planned_probes"]
+        else:
+            # Preflight the pinned document before starting any archive
+            # scan. This also handles a resumed slot without a stored count.
+            spec = member.spec
+            raw = read_bytes(
+                pin_file(spec["checks"]), limit=limits["memory_bytes"] // 16
+            )
+            require(
+                hashlib.sha256(raw).hexdigest() == spec["checks_sha256"],
+                "changed restore checks",
+            )
+            document = json.loads(raw, object_pairs_hook=unique_fields)
+            require(
+                type(document) is dict and type(document.get("probes")) is list,
+                "missing restore probes",
+            )
+            count = len(document["probes"])
+        require(
+            type(count) is int and 0 < count <= limits["max_rows"],
+            "invalid member probe budget",
+        )
+        return count
+
+    def check(self):
+        require(
+            sum(self.probes.values()) <= self.ctx.max_rows,
+            "restore probes exceed fleet row budget",
+        )
+        require(
+            sum(self.sizes.values()) <= self.ctx.max_bytes,
+            "cold barrier exceeds fleet byte budget",
+        )
+        lifecycle.check_deadline(self.ctx.deadline)
+
+    def limits(self, key):
+        limits = dict(self.fleet.plans[key]["limits"])
+        del limits["concurrency"]
+        if self.sizes and (self.fleet.restoring or self.ctx.phase != "execute"):
+            # Bound native expansion before dispatch. Leave enough room for
+            # every sibling, including ones yet to produce their first page.
+            remaining = self.ctx.max_bytes - sum(self.sizes.values()) + self.sizes[key]
+            limits["max_bytes"] = min(limits["max_bytes"], remaining)
+        return limits
+
+    def restore(self, key, phase, state):
+        if phase == "validate":
+            state["planned_probes"] = self.probes[key]
+            self.sizes[key] = max(self.sizes[key], state["expanded_bytes"])
+        elif phase == "execute":
+            require(
+                state["proof"]["verified_probes"] == self.probes[key]
+                and state["tree"]["bytes"] == state["bytes"],
+                "restore proof changed",
+            )
+            self.sizes[key] = max(self.sizes[key], state["bytes"])
+        self.check()
+
+    def managed(self, key, pin):
+        if self.ctx.phase == "cancel":
+            return
+        files = []
+        if pin.stage is not None:
+            files.extend(pin.stage[2][1:])
+        if pin.active is not None:
+            files.append(pin.active[1])
+        # Historical reads authenticate the predecessor as well as the
+        # current table. Other operations only inspect predecessor metadata.
+        if (
+            self.fleet.operation in ("recover", "retire")
+            and pin.predecessor is not None
+        ):
+            files.append(pin.predecessor[1])
+        sizes = [generation[2] for generation in files if generation is not None]
+        if sizes:
+            require(
+                max(sizes) <= self.fleet.plans[key]["limits"]["max_bytes"],
+                "managed member exceeds byte limit",
+            )
+            self.sizes[key] = sum(sizes)
+            self.check()
+            self.data.setdefault("cold_bytes", {})[key] = self.sizes[key]
 
 
 class _Turn:
@@ -383,6 +519,8 @@ class _Turn:
                 "fleet receipt changed",
             )
         self.check()
+        self.budget = _BarrierBudget(fleet, ctx, data)
+        self.check()
 
     def next(self, receipts):
         count = len(receipts)
@@ -393,10 +531,46 @@ class _Turn:
         )
         return self.fleet.order[count]
 
+    def batch(self):
+        # Use plan ordinals so the queue stays small. A slot without a queue
+        # has the original completed prefix, including any outstanding claim.
+        phase = self.ctx.phase
+        order = self.fleet.order
+        cancelled = self.data.get("cancelled", {})
+        count = len(cancelled) if phase == "cancel" else self.data["members"]
+        field = phase + "_pending"
+        queue = self.data.get(field, list(range(count, len(order))))
+        require(
+            phase in ("execute", "cancel")
+            and type(count) is int
+            and 0 <= count < len(order)
+            and type(queue) is list
+            and len(queue) == len(order) - count
+            and all(type(i) is int and 0 <= i < len(order) for i in queue)
+            and len(set(queue)) == len(queue)
+            and cancelled.keys() <= self.fleet.adapters.keys()
+            and cancelled.keys().isdisjoint(order[i] for i in queue),
+            "invalid pending fleet members",
+        )
+        index = queue[0]
+        key = order[index]
+        result = self.call(key, phase, advance=True)
+        # The controller commits cursor and member state together. A failed
+        # or lost turn cannot redirect retry authority to the next member.
+        remaining = queue[1:]
+        if not result.done:
+            remaining.append(index)
+        if remaining:
+            self.data[field] = remaining
+        else:
+            self.data.pop(field, None)
+        return key, result
+
     def check(self):
         self.ctx.check()
         occupied = set()
         for key, mount in self.fleet.mounts.items():
+            lifecycle.check_deadline(self.ctx.deadline)
             self.held.get(key, mount).check(occupied)
         require(
             current_generations(self.fleet.authorities)
@@ -416,11 +590,7 @@ class _Turn:
             check_current=self.check,
             retry=advance and self.ctx.retry,
             evidence={stage: self.receipt(key, stage) for stage in self.ctx.evidence},
-            **{
-                k: v
-                for k, v in self.fleet.plans[key]["limits"].items()
-                if k != "concurrency"
-            },
+            **self.budget.limits(key),
         )
 
     def call(self, key, phase, *, advance=False):
@@ -438,23 +608,53 @@ class _Turn:
                     "member reopened on a different store",
                 )
                 self.held[key] = pin
+                self.budget.managed(key, pin)
             else:
                 for path, _ in authority:
                     self.fleet.check_restore_input(path)
             self.observed.update(authority)
 
-        member.retain_pins = retain
         state = self.data["states"][key]
+        ctx = self.context(key, phase, advance=advance)
+        member.retain_pins = retain
         try:
-            result = getattr(member, phase)(
-                self.context(key, phase, advance=advance), deepcopy(state)
-            )
+            result = getattr(member, phase)(ctx, deepcopy(state))
         finally:
             del member.retain_pins
         self.check()
         require(
-            result.done or phase in ("execute", "cancel"), "incomplete fleet barrier"
+            isinstance(result, Step)
+            and type(result.done) is bool
+            and type(result.data) is dict,
+            "invalid fleet member step",
         )
+        if not result.done:
+            require(
+                phase in ("execute", "cancel") and result.data != state,
+                "stalled fleet member",
+            )
+        if self.fleet.restoring:
+            self.budget.restore(key, phase, result.data)
+        if phase == "execute" and self.fleet.operation in ("migrate", "rotate"):
+            before, after = state.get("rows", 0), result.data.get("rows")
+            if "adopted" in state:
+                # An already sealed stage accounts for existing rows without
+                # copying them in this turn. Bind that exception to its receipt.
+                saved = member.spec["retained_stage"]
+                require(
+                    result.done
+                    and type(after) is int
+                    and state["adopted"] == saved["file_id"]
+                    and all(result.data.get(k) == v for k, v in saved.items()),
+                    "changed adopted fleet stage",
+                )
+            else:
+                require(
+                    type(after) is int
+                    and 0 <= after - before <= ctx.max_rows
+                    and (result.done or after > before),
+                    "member exceeded fleet row budget",
+                )
         if advance:
             self.data["states"][key] = result.data
         else:
@@ -464,6 +664,8 @@ class _Turn:
                 type(result.evidence) is dict and result.evidence,
                 "missing member evidence",
             )
+        else:
+            require(result.evidence is None, "premature member evidence")
         return result
 
     def confirm(self, key, phase):
