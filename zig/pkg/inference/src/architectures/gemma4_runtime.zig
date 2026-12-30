@@ -70,20 +70,6 @@ pub fn supportsPreparedDenseRuntimeConfig(config: gpt_mod.Config) bool {
     return config.family == .gemma and !config.usesMoe();
 }
 
-/// The prepared A4B decoder intentionally sits behind the resident/high-memory
-/// lane. This keeps the compact 2 GiB contract unchanged while allowing larger
-/// Apple Silicon systems to retain all packed experts and backend descriptors.
-pub fn supportsPreparedA4bRuntimeConfig(config: gpt_mod.Config) bool {
-    if (!isQualifiedA4bArchitecture(config)) return false;
-    if (@import("../util/resident_experts.zig").scheduleOff("prepared_decode")) return false;
-    // Keep the backend-owned A4B frame independent from the qualified
-    // high-memory bundle until its token-level parity gate passes.  This also
-    // gives us a stable, same-binary rollback/control lane while iterating on
-    // the frame implementation.
-    const flags = @import("../util/resident_experts.zig");
-    return flags.resident_decode_request or config.resident_experts or getenvBool("ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE");
-}
-
 pub fn wholeFramePrefillExplicitlyDisabled() bool {
     return getenvBool("ANTFLY_METAL_DISABLE_GATED_FAMILY_RUNTIME_PREFILL_BLOCK");
 }

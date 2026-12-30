@@ -1404,12 +1404,10 @@ pub fn supportsConfig(gpt_config: gpt_mod.Config) bool {
     };
 }
 
-/// A4B deliberately extends only the backend-owned qLen=1 decode lane. Keep
-/// the older family-wide predicate dense-only so prefill and any fallback
-/// block path cannot accidentally interpret routed experts as a dense FFN.
+/// The prepared decoder serves the dense families only; routed-expert
+/// models decode through planned steps.
 fn supportsPreparedDecodeConfig(gpt_config: gpt_mod.Config) bool {
-    return supportsConfig(gpt_config) or
-        gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config);
+    return supportsConfig(gpt_config);
 }
 
 fn supportsDirectGatedRuntime(gpt_config: gpt_mod.Config, configured_layer_count: usize, decode_context: *const gpt_arch.DecodeContext) bool {
@@ -1580,11 +1578,10 @@ fn tryBackendOwnedTokenResultPhaseHidden(
     }
     if (!supportsDirectGemmaRuntime(gpt_config, configured_layer_count, decode_context)) {
         if (trace) std.debug.print(
-            "decoder-runtime-admission: miss reason=unsupported-direct family={s} moe={} prepared_a4b={} qlen={d} mode={s} layers={d}/{d}\n",
+            "decoder-runtime-admission: miss reason=unsupported-direct family={s} moe={} qlen={d} mode={s} layers={d}/{d}\n",
             .{
                 @tagName(gpt_config.family),
                 gpt_config.usesMoe(),
-                gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config),
                 decode_context.query_sequence_len,
                 @tagName(decode_context.attention_mode),
                 preparedLayers(@min(configured_layer_count, gpt_config.num_hidden_layers)),
@@ -5193,118 +5190,6 @@ fn getGemmaWeightWithFallback(
     };
 }
 
-fn prepareA4bMoeRuntimeLayer(
-    cb: *const ops.ComputeBackend,
-    allocator: std.mem.Allocator,
-    gpt_config: gpt_mod.Config,
-    configured_layer_count: usize,
-    layer: usize,
-) !bool {
-    if (comptime !build_options.enable_metal) return false;
-    if (!gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config)) return false;
-
-    const hidden_size: usize = @intCast(gpt_config.hidden_size);
-    const shared_intermediate_size: usize = @intCast(if (gpt_config.shared_expert_intermediate_size > 0)
-        gpt_config.shared_expert_intermediate_size
-    else
-        gpt_config.intermediateSize(layer));
-    const expert_intermediate_size: usize = @intCast(gpt_config.expertIntermediateSize());
-    const num_experts: usize = @intCast(gpt_config.num_local_experts);
-    const top_k: usize = @intCast(gpt_config.num_experts_per_tok);
-    var name_buf: [256]u8 = undefined;
-
-    const router_name = try std.fmt.bufPrint(&name_buf, "model.layers.{d}.block_sparse_moe.gate.weight", .{layer});
-    const router = try gpt_arch.getModelWeight(cb, gpt_config, router_name);
-    defer cb.free(router);
-    // The router is stored as dense F32.  The generic prepared-slot default
-    // retains a fallback by converting small dense matrices to Q8_0, while
-    // the qualified graph lane executes this matrix in F32.  Router logits
-    // are routing decisions, so that implicit requantization is not a safe
-    // approximation here.
-    if (!(try decoder_rms_runtime.prepareLinearNoBiasSlotWithOptions(
-        cb,
-        allocator,
-        gemma4_runtime.moeRouterSlot(configured_layer_count, layer),
-        router,
-        hidden_size,
-        num_experts,
-        .{ .retain_dense_fallback = false },
-    ))) return false;
-
-    // Gemma 4 GGUF exposes the always-on shared branch through the ordinary
-    // MLP aliases; the packed block_sparse_moe tensors are routed experts.
-    const shared_gate = try gpt_arch.getFFNWeight(cb, gpt_config, layer, "gate", &name_buf);
-    defer cb.free(shared_gate);
-    if (!(try prepareLinearNoBiasSlotForConfig(cb, allocator, gpt_config, linearSlot(layer, .mlp_gate), shared_gate, hidden_size, shared_intermediate_size, false))) return false;
-
-    const shared_up = try gpt_arch.getFFNWeight(cb, gpt_config, layer, "up", &name_buf);
-    defer cb.free(shared_up);
-    if (!(try prepareLinearNoBiasSlotForConfig(cb, allocator, gpt_config, linearSlot(layer, .mlp_up), shared_up, hidden_size, shared_intermediate_size, false))) return false;
-
-    const shared_down = try gpt_arch.getFFNWeight(cb, gpt_config, layer, "down", &name_buf);
-    defer cb.free(shared_down);
-    if (!(try prepareLinearNoBiasSlotForConfig(cb, allocator, gpt_config, linearSlot(layer, .mlp_down), shared_down, shared_intermediate_size, hidden_size, false))) return false;
-
-    const packed_gate_name = try std.fmt.bufPrint(&name_buf, "model.layers.{d}.block_sparse_moe.packed.w1.weight", .{layer});
-    const packed_gate = try gpt_arch.getModelWeight(cb, gpt_config, packed_gate_name);
-    defer cb.free(packed_gate);
-    const packed_up_name = try std.fmt.bufPrint(&name_buf, "model.layers.{d}.block_sparse_moe.packed.w3.weight", .{layer});
-    const packed_up = try gpt_arch.getModelWeight(cb, gpt_config, packed_up_name);
-    defer cb.free(packed_up);
-    const packed_down_name = try std.fmt.bufPrint(&name_buf, "model.layers.{d}.block_sparse_moe.packed.w2.weight", .{layer});
-    const packed_down = try gpt_arch.getModelWeight(cb, gpt_config, packed_down_name);
-    defer cb.free(packed_down);
-
-    const expert_scale_name = try std.fmt.bufPrint(&name_buf, "model.layers.{d}.block_sparse_moe.expert_output_scale", .{layer});
-    const expert_scale = try gpt_arch.getModelWeight(cb, gpt_config, expert_scale_name);
-    defer cb.free(expert_scale);
-
-    var primary_buf: [256]u8 = undefined;
-    var fallback_buf: [256]u8 = undefined;
-    const shared_pre_primary = try std.fmt.bufPrint(&primary_buf, "model.layers.{d}.pre_feedforward_layernorm.weight", .{layer});
-    const shared_pre_fallback = try std.fmt.bufPrint(&fallback_buf, "model.layers.{d}.post_attention_layernorm.weight", .{layer});
-    const shared_pre = try getGemmaWeightWithFallback(cb, gpt_config, shared_pre_primary, shared_pre_fallback);
-    defer cb.free(shared_pre);
-
-    const routed_pre_name = try std.fmt.bufPrint(&name_buf, "model.layers.{d}.pre_feedforward_layernorm_2.weight", .{layer});
-    const routed_pre = try gpt_arch.getModelWeight(cb, gpt_config, routed_pre_name);
-    defer cb.free(routed_pre);
-    const router_pre_name = try std.fmt.bufPrint(&name_buf, "model.layers.{d}.block_sparse_moe.gate.input_scale", .{layer});
-    const router_pre = try gpt_arch.getModelWeight(cb, gpt_config, router_pre_name);
-    defer cb.free(router_pre);
-
-    const shared_post_primary = try std.fmt.bufPrint(&primary_buf, "model.layers.{d}.post_feedforward_layernorm_1.weight", .{layer});
-    const shared_post_fallback = try std.fmt.bufPrint(&fallback_buf, "model.layers.{d}.post_feedforward_layernorm.weight", .{layer});
-    const shared_post = try getGemmaWeightWithFallback(cb, gpt_config, shared_post_primary, shared_post_fallback);
-    defer cb.free(shared_post);
-    const routed_post_name = try std.fmt.bufPrint(&name_buf, "model.layers.{d}.post_feedforward_layernorm_2.weight", .{layer});
-    const routed_post = try gpt_arch.getModelWeight(cb, gpt_config, routed_post_name);
-    defer cb.free(routed_post);
-    const combined_post_name = try std.fmt.bufPrint(&name_buf, "model.layers.{d}.post_feedforward_layernorm.weight", .{layer});
-    const combined_post = try gpt_arch.getModelWeight(cb, gpt_config, combined_post_name);
-    defer cb.free(combined_post);
-
-    return metal_compute_mod.MetalCompute.prepareA4bMoeLayer(cb, &.{
-        .layer_index = layer,
-        .hidden_size = hidden_size,
-        .shared_intermediate_size = shared_intermediate_size,
-        .expert_intermediate_size = expert_intermediate_size,
-        .num_experts = num_experts,
-        .top_k = top_k,
-        .packed_gate = packed_gate,
-        .packed_up = packed_up,
-        .packed_down = packed_down,
-        .expert_scale = expert_scale,
-        .shared_pre_norm = shared_pre,
-        .routed_pre_norm = routed_pre,
-        .router_pre_norm = router_pre,
-        .shared_post_norm = shared_post,
-        .routed_post_norm = routed_post,
-        .combined_post_norm = combined_post,
-        .norm_weight_offset = gpt_config.norm_weight_offset,
-    });
-}
-
 fn gemma4E4bDenseFallbackMaxBytes(gpt_config: gpt_mod.Config) ?usize {
     if (disableGemma4E4bFastResidencyRequested()) return null;
     if (gpt_config.family != .gemma) return null;
@@ -5587,58 +5472,47 @@ fn prepareRuntime(
         finished_at = monotonicNowNs();
         if (finished_at > started_at) timing_stats.linear_prep_nanos += finished_at - started_at;
 
-        if (gemma4_runtime.isQualifiedA4bArchitecture(gpt_config)) {
-            started_at = monotonicNowNs();
-            if (!(try prepareA4bMoeRuntimeLayer(cb, allocator, gpt_config, configured_layer_count, layer))) {
-                timing_stats.prepare_mlp_gate_failures += 1;
-                tracePrepareLayerFailure(layer, "a4b_moe", linearSlot(layer, .mlp_gate), gpt_config.hidden_size, gpt_config.expertIntermediateSize());
-                return false;
-            }
-            finished_at = monotonicNowNs();
-            if (finished_at > started_at) timing_stats.linear_prep_nanos += finished_at - started_at;
-        } else {
-            started_at = monotonicNowNs();
-            const gate_w = try gpt_arch.getFFNWeight(cb, gpt_config, layer, "gate", &name_buf);
-            defer cb.free(gate_w);
-            finished_at = monotonicNowNs();
-            if (finished_at > started_at) timing_stats.lookup_nanos += finished_at - started_at;
-            started_at = monotonicNowNs();
-            if (!(try prepareLinearNoBiasSlotForConfig(cb, allocator, gpt_config, linearSlot(layer, .mlp_gate), gate_w, gpt_config.hidden_size, gpt_config.intermediateSize(layer), false))) {
-                timing_stats.prepare_mlp_gate_failures += 1;
-                tracePrepareLayerFailure(layer, "mlp_gate", linearSlot(layer, .mlp_gate), gpt_config.hidden_size, gpt_config.intermediateSize(layer));
-                return false;
-            }
-            finished_at = monotonicNowNs();
-            if (finished_at > started_at) timing_stats.linear_prep_nanos += finished_at - started_at;
-
-            started_at = monotonicNowNs();
-            const up_w = try gpt_arch.getFFNWeight(cb, gpt_config, layer, "up", &name_buf);
-            defer cb.free(up_w);
-            finished_at = monotonicNowNs();
-            if (finished_at > started_at) timing_stats.lookup_nanos += finished_at - started_at;
-            started_at = monotonicNowNs();
-            if (!(try prepareLinearNoBiasSlotForConfig(cb, allocator, gpt_config, linearSlot(layer, .mlp_up), up_w, gpt_config.hidden_size, gpt_config.intermediateSize(layer), false))) {
-                timing_stats.prepare_mlp_up_failures += 1;
-                tracePrepareLayerFailure(layer, "mlp_up", linearSlot(layer, .mlp_up), gpt_config.hidden_size, gpt_config.intermediateSize(layer));
-                return false;
-            }
-            finished_at = monotonicNowNs();
-            if (finished_at > started_at) timing_stats.linear_prep_nanos += finished_at - started_at;
-
-            started_at = monotonicNowNs();
-            const down_w = try gpt_arch.getFFNWeight(cb, gpt_config, layer, "down", &name_buf);
-            defer cb.free(down_w);
-            finished_at = monotonicNowNs();
-            if (finished_at > started_at) timing_stats.lookup_nanos += finished_at - started_at;
-            started_at = monotonicNowNs();
-            if (!(try prepareLinearNoBiasSlotForConfig(cb, allocator, gpt_config, linearSlot(layer, .mlp_down), down_w, gpt_config.intermediateSize(layer), gpt_config.hidden_size, false))) {
-                timing_stats.prepare_mlp_down_failures += 1;
-                tracePrepareLayerFailure(layer, "mlp_down", linearSlot(layer, .mlp_down), gpt_config.intermediateSize(layer), gpt_config.hidden_size);
-                return false;
-            }
-            finished_at = monotonicNowNs();
-            if (finished_at > started_at) timing_stats.linear_prep_nanos += finished_at - started_at;
+        started_at = monotonicNowNs();
+        const gate_w = try gpt_arch.getFFNWeight(cb, gpt_config, layer, "gate", &name_buf);
+        defer cb.free(gate_w);
+        finished_at = monotonicNowNs();
+        if (finished_at > started_at) timing_stats.lookup_nanos += finished_at - started_at;
+        started_at = monotonicNowNs();
+        if (!(try prepareLinearNoBiasSlotForConfig(cb, allocator, gpt_config, linearSlot(layer, .mlp_gate), gate_w, gpt_config.hidden_size, gpt_config.intermediateSize(layer), false))) {
+            timing_stats.prepare_mlp_gate_failures += 1;
+            tracePrepareLayerFailure(layer, "mlp_gate", linearSlot(layer, .mlp_gate), gpt_config.hidden_size, gpt_config.intermediateSize(layer));
+            return false;
         }
+        finished_at = monotonicNowNs();
+        if (finished_at > started_at) timing_stats.linear_prep_nanos += finished_at - started_at;
+
+        started_at = monotonicNowNs();
+        const up_w = try gpt_arch.getFFNWeight(cb, gpt_config, layer, "up", &name_buf);
+        defer cb.free(up_w);
+        finished_at = monotonicNowNs();
+        if (finished_at > started_at) timing_stats.lookup_nanos += finished_at - started_at;
+        started_at = monotonicNowNs();
+        if (!(try prepareLinearNoBiasSlotForConfig(cb, allocator, gpt_config, linearSlot(layer, .mlp_up), up_w, gpt_config.hidden_size, gpt_config.intermediateSize(layer), false))) {
+            timing_stats.prepare_mlp_up_failures += 1;
+            tracePrepareLayerFailure(layer, "mlp_up", linearSlot(layer, .mlp_up), gpt_config.hidden_size, gpt_config.intermediateSize(layer));
+            return false;
+        }
+        finished_at = monotonicNowNs();
+        if (finished_at > started_at) timing_stats.linear_prep_nanos += finished_at - started_at;
+
+        started_at = monotonicNowNs();
+        const down_w = try gpt_arch.getFFNWeight(cb, gpt_config, layer, "down", &name_buf);
+        defer cb.free(down_w);
+        finished_at = monotonicNowNs();
+        if (finished_at > started_at) timing_stats.lookup_nanos += finished_at - started_at;
+        started_at = monotonicNowNs();
+        if (!(try prepareLinearNoBiasSlotForConfig(cb, allocator, gpt_config, linearSlot(layer, .mlp_down), down_w, gpt_config.intermediateSize(layer), gpt_config.hidden_size, false))) {
+            timing_stats.prepare_mlp_down_failures += 1;
+            tracePrepareLayerFailure(layer, "mlp_down", linearSlot(layer, .mlp_down), gpt_config.intermediateSize(layer), gpt_config.hidden_size);
+            return false;
+        }
+        finished_at = monotonicNowNs();
+        if (finished_at > started_at) timing_stats.linear_prep_nanos += finished_at - started_at;
 
         if (gpt_config.family == .gemma and gpt_config.hasPle()) {
             started_at = monotonicNowNs();
