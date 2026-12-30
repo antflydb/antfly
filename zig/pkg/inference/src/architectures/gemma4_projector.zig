@@ -14862,6 +14862,7 @@ fn encodeSandwichTower(cb: *const ComputeBackend, allocator: std.mem.Allocator, 
     const forward = Forward{ .store = store, .weights = &weights, .allocator = allocator, .cfg = cfg, .input = input };
     var options = plan_mod.optionsFor(cb);
     options.adopt_foreign = true;
+    if (platform.env.getenvBool("ANTFLY_G4V_DIAG_NO_REWRITES")) options.rewrites = &.{};
     var hasher = std.hash.Wyhash.init(0x67347674);
     hasher.update(std.mem.asBytes(&[_]usize{ cfg.vision_hidden, cfg.intermediate_size, cfg.block_count, cfg.head_count, cfg.text_hidden, geometry.grid_x, geometry.grid_y, geometry.pooled_x, geometry.pooled_y, batch, @intFromBool(cfg.video_batch_after_first), @backingInt(cb.kind()) }));
     const projected = if (planned)
