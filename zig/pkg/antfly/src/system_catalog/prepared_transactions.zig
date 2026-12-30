@@ -322,8 +322,8 @@ pub const Identity = struct {
     }
     /// A reused operation ID does not prove ownership of its current
     /// decision. Compare the complete sealed owners before any recovery CAS.
-    pub fn sameOwner(self: Identity, a: A, other: Identity) !bool {
-        return (try self.owner(a)).eql(try other.owner(a));
+    pub fn matchesOwner(self: Identity, a: A, expected: Owner) !bool {
+        return (try self.owner(a)).eql(expected);
     }
 
     pub fn stateless(self: Identity) bool {
@@ -1055,6 +1055,11 @@ pub const Record = struct {
         return false;
     }
 
+    pub fn validateOwned(self: Record, a: A, expected: Owner) !void {
+        try self.validate(a);
+        if (!try self.identity.matchesOwner(a, expected)) return error.ExternalTransactionDecisionChanged;
+    }
+
     pub fn validate(self: Record, a: A) !void {
         if (self.participants.len > max_participants) return error.InvalidCatalogRecord;
         try self.identity.validate();
@@ -1330,8 +1335,7 @@ pub const Action = union(enum) {
 };
 
 pub fn advance(a: A, record: Record, expected_revision: u64, owner: Owner, action: Action) !Record {
-    try record.validate(a);
-    if (!(try record.identity.owner(a)).eql(owner)) return error.ExternalTransactionDecisionChanged;
+    try record.validateOwned(a, owner);
     if (record.revision != expected_revision) return error.CatalogGenerationChanged;
     var next = record;
     next.revision = if (action == .lock_handoff or action == .lock_release) record.revision else std.math.add(u64, record.revision, 1) catch return error.CatalogRevisionExhausted;
@@ -1533,7 +1537,7 @@ pub fn completeCatalog(a: A, group: u64, record: Record, expected_revision: u64,
 fn completeCatalogWithRetirement(a: A, group: u64, record: Record, expected_revision: u64, owner: Owner, binding: CatalogBinding, participant: CatalogParticipant, outcome: CatalogOutcome, retired: u64) !Record {
     try record.validate(a);
     try binding.requireIdentity(a, group, record.identity, participant);
-    if (!(try record.identity.owner(a)).eql(owner)) return error.ExternalTransactionDecisionChanged;
+    if (!try record.identity.matchesOwner(a, owner)) return error.ExternalTransactionDecisionChanged;
     if (record.revision != expected_revision) return error.CatalogGenerationChanged;
     if (record.catalog_outcome == outcome and outcome != .pending) return record;
     if (record.catalog_outcome != .pending) return error.InvalidPreparedTransactionPhase;
@@ -2158,6 +2162,11 @@ pub const Snapshot = struct {
     next_after: ?[16]u8 = null,
 
     pub fn validateRequestLookup(cut: Snapshot, lookup: Read) !void {
+        if (lookup == .operation) {
+            if (cut.records.len > 1 or cut.receipts.len > 1) return error.InvalidSqlBackendResponse;
+            if (cut.records.len == 1 and !std.mem.eql(u8, &cut.records[0].identity.operation_id, &lookup.operation)) return error.InvalidSqlBackendResponse;
+            if (cut.receipts.len == 1 and !std.mem.eql(u8, &cut.receipts[0].owner.operation_id, &lookup.operation)) return error.InvalidSqlBackendResponse;
+        }
         if (cut.graph_receipt) |receipt| {
             if (lookup != .graph_request or cut.records.len != 0 or cut.receipts.len != 0 or
                 !std.mem.eql(u8, &receipt.owner.operation_id, &lookup.graph_request)) return error.InvalidSqlBackendResponse;
@@ -3019,7 +3028,23 @@ test "SQL prepared transaction session realms preserve clustered bytes and fence
     try std.testing.expectError(error.CatalogGenerationChanged, wrong.validate());
     wrong.standalone = false;
     try wrong.validate();
-    try std.testing.expect(!(try identity.owner(owned)).eql(try wrong.operation.admit.identity.owner(owned)));
+    const owner = try identity.owner(owned);
+    try std.testing.expect(!try wrong.operation.admit.identity.matchesOwner(owned, owner));
+
+    const pending: Record = .{ .identity = identity, .participants = &.{} };
+    const receipt: Receipt = .{ .kind = identity.kind, .owner = owner, .txn_id = identity.txn_id, .session = standalone_ref, .gid = "", .status = .pending };
+    var cut: Snapshot = .{ .standalone = true, .incarnation = request.incarnation, .head = 1, .active = 1, .records = &.{pending}, .receipts = &.{receipt} };
+    const lookup: Read = .{ .operation = identity.operation_id };
+    try cut.validateRequestLookup(lookup);
+    const another: Read = .{ .operation = @splat(8) };
+    try std.testing.expectError(error.InvalidSqlBackendResponse, cut.validateRequestLookup(another));
+    cut.records = &.{};
+    try std.testing.expectError(error.InvalidSqlBackendResponse, cut.validateRequestLookup(another));
+    cut.receipts = &.{ receipt, receipt };
+    try std.testing.expectError(error.InvalidSqlBackendResponse, cut.validateRequestLookup(lookup));
+    cut.receipts = &.{};
+    cut.records = &.{ pending, pending };
+    try std.testing.expectError(error.InvalidSqlBackendResponse, cut.validateRequestLookup(lookup));
     const encoded = try std.json.Stringify.valueAlloc(owned, request, .{});
     const decoded = try std.json.parseFromSliceLeaky(Mutation, owned, encoded, .{});
     try decoded.validate();

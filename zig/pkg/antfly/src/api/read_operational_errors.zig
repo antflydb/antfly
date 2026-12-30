@@ -15,11 +15,10 @@
 
 //! Shared read availability classification without importing execution owners.
 const std = @import("std");
-/// Normalize known read-transport failures before they cross a compiled
-/// boundary. Reads have no ambiguous mutation outcome; unavailable peers must
-/// not become an unknown runtime defect or a successful empty/partial result.
-/// Transport failures attributable to an endpoint. A request deadline,
-/// cancellation, local admission failure, or an HTTP reply is not such proof.
+
+/// A disconnect can move an observation to another replica. It says
+/// nothing about whether a mutation was delivered. Local admission,
+/// cancellation and application responses do not implicate the endpoint.
 pub fn isReadEndpointFailure(err: anyerror) bool {
     return switch (err) {
         error.ConnectionRefused,
@@ -28,6 +27,9 @@ pub fn isReadEndpointFailure(err: anyerror) bool {
         error.ConnectionResetByPeer,
         error.ConnectionAborted,
         error.ConnectionClosed,
+        error.HttpConnectionClosing,
+        error.EndOfStream,
+        error.UpstreamResponseTruncated,
         error.BrokenPipe,
         error.HostUnreachable,
         error.NetworkUnreachable,
@@ -36,7 +38,10 @@ pub fn isReadEndpointFailure(err: anyerror) bool {
     };
 }
 
+/// Classify failed reads before crossing a compiled boundary. Preserve
+/// protocol errors and avoid presenting unavailable data as an empty read.
 pub fn normalizeDistributedReadTransportError(err: anyerror) anyerror {
+    if (isReadEndpointFailure(err)) return error.StorageReadTemporarilyUnavailable;
     return switch (err) {
         // Local request/watchdog admission is also an availability outcome.
         // No read result exists; never turn saturation into a missing row or
@@ -44,21 +49,11 @@ pub fn normalizeDistributedReadTransportError(err: anyerror) anyerror {
         error.ConcurrencyUnavailable,
         error.ResourceTemporarilyUnavailable,
         error.RemoteUnavailable,
-        error.ConnectionFailed,
         error.AddressUnavailable,
-        error.ConnectionReset,
-        error.ConnectionRefused,
-        error.ConnectionResetByPeer,
-        error.ConnectionClosed,
-        error.UpstreamResponseTruncated,
-        error.ConnectionAborted,
         error.ConnectionTimeout,
         error.ConnectionTimedOut,
-        error.BrokenPipe,
         error.NotConnected,
-        error.NetworkUnreachable,
         error.NetworkDown,
-        error.HostUnreachable,
         error.DnsResolutionFailed,
         error.TemporaryNameServerFailure,
         error.NameServerFailure,
@@ -89,8 +84,11 @@ pub fn normalizeDistributedQueryOperationalError(err: anyerror) anyerror {
 }
 
 test "truncated upstream reads are unavailable while invalid responses remain errors" {
-    try std.testing.expectEqual(error.StorageReadTemporarilyUnavailable, normalizeDistributedReadTransportError(error.UpstreamResponseTruncated));
-    try std.testing.expectEqual(error.DistributedQueryUnavailable, normalizeDistributedQueryOperationalError(error.UpstreamResponseTruncated));
+    for ([_]anyerror{ error.HttpConnectionClosing, error.EndOfStream, error.UpstreamResponseTruncated }) |err| {
+        try std.testing.expect(isReadEndpointFailure(err));
+        try std.testing.expectEqual(error.StorageReadTemporarilyUnavailable, normalizeDistributedReadTransportError(err));
+        try std.testing.expectEqual(error.DistributedQueryUnavailable, normalizeDistributedQueryOperationalError(err));
+    }
     try std.testing.expectEqual(error.InvalidResponse, normalizeDistributedReadTransportError(error.InvalidResponse));
 }
 

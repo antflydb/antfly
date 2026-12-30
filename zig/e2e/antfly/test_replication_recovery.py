@@ -869,6 +869,17 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
             session, cluster.data_api_urls[0], table, table_id, confirm_commit
         )
 
+        # Ordinary ranked reads can serve a completed local prefix. Exercise
+        # the distributed admission barrier using a real minimum floor and
+        # prove this same query works on the survivor before removing quorum.
+        survivor = cluster.data_api_urls[2]
+        expected = {"updated": ["doc:first"]}
+        floor = assert_recovery_index(session, survivor, table, expected=expected)
+        assert floor
+        assert_recovery_index(
+            session, survivor, table, expected=expected, minimum_revision_token=floor
+        )
+
         # Keep the metadata quorum running while removing the data quorum.
         # A reachable data voter must reject strong reads on the retained rows.
         for process in cluster.data_procs[:2]:
@@ -876,7 +887,7 @@ def test_document_mutations_survive_cold_catalog_and_data_quorums(
         for process in cluster.data_procs[:2]:
             process.wait(timeout=10)
         assert_strong_document_reads_unavailable(
-            session, cluster.data_api_urls[2], table, "doc:first"
+            session, survivor, table, "doc:first", minimum_revision_token=floor
         )
 
         sql_unavailable = read_recovery_sql(session, cluster.data_api_urls[2], table)
