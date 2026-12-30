@@ -11408,46 +11408,99 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(usize, 1), receiver.submissions);
         }
 
-        test "hosted participant bulk acknowledgements preserve delivery errors without renegotiation" {
-            const FakeRouter = struct {
-                fn iface() table_router.HostedGroupRouter {
-                    return .{
-                        .ptr = undefined,
-                        .vtable = &.{
-                            .local_node_id = localNodeId,
-                            .local_status = localStatus,
-                            .group_leader_node_id = groupLeaderNodeId,
-                            .group_node_ids = groupNodeIds,
-                            .node_status = nodeStatus,
-                            .node_base_uri = nodeBaseUri,
-                        },
-                    };
+        const ThreeRemoteVoters = struct {
+            fn iface() table_router.HostedGroupRouter {
+                return .{
+                    .ptr = undefined,
+                    .vtable = &.{
+                        .local_node_id = localNodeId,
+                        .local_status = localStatus,
+                        .group_leader_node_id = groupLeaderNodeId,
+                        .group_node_ids = groupNodeIds,
+                        .node_status = nodeStatus,
+                        .node_base_uri = nodeBaseUri,
+                    },
+                };
+            }
+
+            fn localNodeId(_: *anyopaque) u64 {
+                return 99;
+            }
+
+            fn localStatus(_: *anyopaque, _: u64) raft_host.HostedReplicaStatus {
+                return .absent;
+            }
+
+            fn groupLeaderNodeId(_: *anyopaque, _: u64, _: table_router.RouteBudget) ?u64 {
+                return 1;
+            }
+
+            fn groupNodeIds(_: *anyopaque, alloc: std.mem.Allocator, _: u64, _: table_router.RouteBudget) ![]u64 {
+                return try alloc.dupe(u64, &.{ 1, 2, 3 });
+            }
+
+            fn nodeStatus(_: *anyopaque, node_id: u64, _: u64, _: table_router.RouteBudget) raft_host.HostedReplicaStatus {
+                return if (node_id >= 1 and node_id <= 3) .active else .absent;
+            }
+
+            fn nodeBaseUri(_: *anyopaque, alloc: std.mem.Allocator, node_id: u64, _: table_router.RouteBudget) !?[]u8 {
+                return try std.fmt.allocPrint(alloc, "http://node-{d}", .{node_id});
+            }
+        };
+
+        test "hosted participant reads the same sealed vote from another voter after a closed connection" {
+            const a = std.testing.allocator;
+            var req = try statementReadbackFixture(1);
+            req.external_owner = .{ .metadata_incarnation = req.fence.metadata_incarnation.?, .operation_id = @splat(2), .admission_digest = @splat(3), .expires_at_unix_ns = 1000 };
+            const body = try std.json.Stringify.valueAlloc(a, req, .{});
+            defer a.free(body);
+            const Peer = struct {
+                body: []const u8,
+                failure: anyerror,
+                unavailable: usize = 1,
+                calls: usize = 0,
+
+                fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, request: http_common.HttpRequest) !http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    const voters = [_][]const u8{ "http://node-1", "http://node-2", "http://node-3" };
+                    try std.testing.expect(self.calls < voters.len);
+                    try std.testing.expect(std.mem.startsWith(u8, request.uri, voters[self.calls]));
+                    try std.testing.expect(std.mem.endsWith(u8, request.uri, "/internal/v1/groups/6/tables/docs/txn-status"));
+                    try std.testing.expectEqualStrings("1", request.header(http_client_mod.ApiHttpClient.statement_participant_header).?);
+                    try std.testing.expectEqualStrings(self.body, request.body);
+                    self.calls += 1;
+                    if (self.calls <= self.unavailable) return self.failure;
+                    const receipt: ExternalVoteReceipt = .{ .request_digest = participantRequestDigest(request.body), .external_vote_hex = @splat('1') };
+                    return .{ .status = 200, .body = try std.json.Stringify.valueAlloc(alloc, receipt, .{}) };
                 }
 
-                fn localNodeId(_: *anyopaque) u64 {
-                    return 99;
-                }
-
-                fn localStatus(_: *anyopaque, _: u64) raft_host.HostedReplicaStatus {
-                    return .absent;
-                }
-
-                fn groupLeaderNodeId(_: *anyopaque, _: u64, _: table_router.RouteBudget) ?u64 {
-                    return 1;
-                }
-
-                fn groupNodeIds(_: *anyopaque, alloc: std.mem.Allocator, _: u64, _: table_router.RouteBudget) ![]u64 {
-                    return try alloc.dupe(u64, &.{ 1, 2, 3 });
-                }
-
-                fn nodeStatus(_: *anyopaque, node_id: u64, _: u64, _: table_router.RouteBudget) raft_host.HostedReplicaStatus {
-                    return if (node_id >= 1 and node_id <= 3) .active else .absent;
-                }
-
-                fn nodeBaseUri(_: *anyopaque, alloc: std.mem.Allocator, node_id: u64, _: table_router.RouteBudget) !?[]u8 {
-                    return try std.fmt.allocPrint(alloc, "http://node-{d}", .{node_id});
+                fn vote(self: *@This(), request: StatementParticipantRequest) ![16]u8 {
+                    var hosted = HostedParticipantWorker.init(unsupportedTestCatalog(), ThreeRemoteVoters.iface(), undefined, .{ .ptr = self, .vtable = &.{ .execute = execute } });
+                    _ = hosted.withInternalServiceAuth("0123456789abcdef0123456789abcdef", "test");
+                    return externalReservation(hosted.worker(), std.testing.allocator, null, request, platform_time.monotonicNs() + 5 * std.time.ns_per_s, .none);
                 }
             };
+            for ([_]anyerror{ error.HttpConnectionClosing, error.EndOfStream, error.ConnectionAborted, error.BrokenPipe, error.UpstreamResponseTruncated }) |failure| {
+                var peer: Peer = .{ .body = body, .failure = failure };
+                try std.testing.expectEqual(@as([16]u8, @splat(17)), try peer.vote(req));
+                try std.testing.expectEqual(2, peer.calls);
+                // Retrying a probe says nothing about a mutation's delivery.
+                try std.testing.expect(!write_outcome.transportFailure(.may_have_been_sent, failure).mayResubmit());
+                try std.testing.expect(!write_outcome.batchFailure(failure).mayResubmit());
+                try std.testing.expectEqual(error.TransactionPrepareAbortedUnavailable, prepareFailureAfterAbort(failure));
+            }
+            var lost: Peer = .{ .body = body, .failure = error.HttpConnectionClosing, .unavailable = 3 };
+            try std.testing.expectError(error.GroupLeaderUnavailable, lost.vote(req));
+            try std.testing.expectEqual(3, lost.calls);
+            for ([_]anyerror{ error.TlsCertificateError, error.Canceled, error.InvalidParticipantResponse, error.UnexpectedHttpStatus }) |failure| {
+                var peer: Peer = .{ .body = body, .failure = failure };
+                try std.testing.expectError(failure, peer.vote(req));
+                try std.testing.expectEqual(1, peer.calls);
+                try std.testing.expectEqual(failure, prepareFailureAfterAbort(failure));
+            }
+        }
+
+        test "hosted participant bulk acknowledgements preserve delivery errors without renegotiation" {
             const Executor = struct {
                 status: u16 = 200,
                 unknown: bool = false,
@@ -11499,7 +11552,7 @@ fn consumerTests() type {
             const req: TxnAcknowledgeManyRequest = .{ .admission_deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s, .txn_id = @splat(1), .participants = &.{ "table2:00000004:docs:8", "table2:00000004:docs:9" } };
             {
                 var bounded: Executor = .{ .remaining_ms = 2000 };
-                var hosted = HostedParticipantWorker.init(unsupportedTestCatalog(), FakeRouter.iface(), undefined, bounded.iface());
+                var hosted = HostedParticipantWorker.init(unsupportedTestCatalog(), ThreeRemoteVoters.iface(), undefined, bounded.iface());
                 const original = platform_time.monotonicNs() +| 60 * std.time.ns_per_s;
                 hosted.recovery_deadline_ns = original;
                 try hosted.worker().acknowledgeWindow(std.testing.allocator, 7, "docs", req, .{ .deadline_ns = platform_time.monotonicNs() +| 2 * std.time.ns_per_s });
@@ -11512,7 +11565,7 @@ fn consumerTests() type {
             }
             for ([_]u16{ 200, 404, 405, 400 }) |status| {
                 var executor: Executor = .{ .status = status };
-                var hosted = HostedParticipantWorker.init(unsupportedTestCatalog(), FakeRouter.iface(), undefined, executor.iface());
+                var hosted = HostedParticipantWorker.init(unsupportedTestCatalog(), ThreeRemoteVoters.iface(), undefined, executor.iface());
                 const result = hosted.worker().acknowledgeManyGroup(std.testing.allocator, 7, "docs", req);
                 switch (status) {
                     400 => try std.testing.expectError(error.UnexpectedHttpStatus, result),
@@ -11525,7 +11578,7 @@ fn consumerTests() type {
             {
                 var stop = std.atomic.Value(bool).init(false);
                 var probe: Executor = .{ .cancel_during_rpc = &stop };
-                var owner = HostedParticipantWorker.init(unsupportedTestCatalog(), FakeRouter.iface(), undefined, probe.iface());
+                var owner = HostedParticipantWorker.init(unsupportedTestCatalog(), ThreeRemoteVoters.iface(), undefined, probe.iface());
                 owner.recovery_cancellation = .fromAtomic(&stop);
                 try std.testing.expectError(error.Canceled, owner.worker().acknowledgeManyGroup(std.testing.allocator, 7, "docs", req));
                 try std.testing.expect(stop.load(.acquire));
@@ -11534,13 +11587,13 @@ fn consumerTests() type {
             }
             for ([_]u16{ 404, 405, 409 }) |status| {
                 var executor: Executor = .{ .status = status, .unknown = true };
-                var hosted = HostedParticipantWorker.init(unsupportedTestCatalog(), FakeRouter.iface(), undefined, executor.iface());
+                var hosted = HostedParticipantWorker.init(unsupportedTestCatalog(), ThreeRemoteVoters.iface(), undefined, executor.iface());
                 try std.testing.expectError(error.RaftBatchWriteOutcomeUnknown, hosted.worker().acknowledgeManyGroup(std.testing.allocator, 7, "docs", req));
                 try std.testing.expectEqual(@as(usize, 1), executor.many);
                 try std.testing.expectEqual(@as(usize, 0), executor.singles);
             }
             var executor: Executor = .{ .transport_failure = true };
-            var hosted = HostedParticipantWorker.init(unsupportedTestCatalog(), FakeRouter.iface(), undefined, executor.iface());
+            var hosted = HostedParticipantWorker.init(unsupportedTestCatalog(), ThreeRemoteVoters.iface(), undefined, executor.iface());
             try std.testing.expectError(error.ConnectionResetByPeer, hosted.worker().acknowledgeManyGroup(std.testing.allocator, 7, "docs", req));
             try std.testing.expectEqual(@as(usize, 0), executor.singles);
         }
