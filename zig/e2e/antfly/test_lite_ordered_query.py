@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Ordered first pages work on every engine; only Lite serves them live."""
+"""Standalone ordered pages and explicit snapshot retention on local and Lite."""
 
 import json
 import os

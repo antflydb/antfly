@@ -2632,13 +2632,27 @@ def test_default_text_rechecks_generated_chunk_source_grants(
             counted = total.json()["responses"][0]["hits"]
             assert counted["hits"] == [] and counted["total"]["value"] == 1
         filtered = filter_count(step, "coast", allowed)
+        ordered = read(
+            {
+                "filter_query": {"term": {"path": "/text", "value": "coast"}},
+                "order_by": [{"field": "_id"}],
+                "limit": 2,
+                "fields": [],
+            }
+        )
         if allowed:
             # One primary and its opted-in passage share the visible parent.
             # The independently indexed public chunk must not be counted.
             counted = filtered.json()["responses"][0]["hits"]
             assert counted["hits"] == [] and counted["total"]["value"] == 2
+            assert ordered.status_code == 200, ordered.status_code
+            visible = ordered.json()["responses"][0]["hits"]
+            assert visible["total"] == counted["total"]
+            passage = "af1:chunk:" + _artifact_identity("owner", "passages") + ":0"
+            assert [hit["_id"] for hit in visible["hits"]] == [passage, "owner"]
         else:
             _assert_query_withheld(filtered, (private, "celadon", "public owner"))
+            _assert_query_withheld(ordered, (private, "celadon", "public owner"))
         _record_revocation(request, step, *responses, filtered)
 
     assert _wait_until(lambda: all(published(query) for query in (public, *pages)))

@@ -304,6 +304,8 @@ pub const ApiKeyRecord = struct {
 };
 
 pub const ValidatedApiKey = struct {
+    /// Captured under the same lock as the instance and effective policy.
+    authorization_revision: u64,
     username: []u8,
     user_instance_id: [16]u8,
     permissions: []Permission,
@@ -1238,6 +1240,24 @@ pub const UserManager = struct {
         return user;
     }
 
+    /// Verify the expensive password hash outside the policy lock, then
+    /// bind the result to the same account and password under that lock.
+    pub fn authenticatePasswordSnapshot(self: *UserManager, username: []const u8, password: []const u8) !ValidatedApiKey {
+        var verified = try self.authenticateUser(username, password);
+        defer verified.deinit(self.alloc);
+        return self.snapshotVerifiedPassword(verified);
+    }
+
+    fn snapshotVerifiedPassword(self: *UserManager, verified: User) !ValidatedApiKey {
+        var lease = try self.acquireSnapshotLease();
+        defer lease.release();
+        const instance = self.user_instances.get(verified.username) orelse return error.UserNotFound;
+        const current_hash = self.users.get(verified.username) orelse return error.UserNotFound;
+        if (!std.mem.eql(u8, &instance, &verified.instance_id) or
+            !std.mem.eql(u8, current_hash, verified.password_hash)) return error.InvalidPassword;
+        return self.credentialSnapshotUnlocked(verified.username, null);
+    }
+
     pub fn updatePassword(self: *UserManager, username: []const u8, new_password: []const u8) !void {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
@@ -1462,6 +1482,23 @@ pub const UserManager = struct {
     /// Intersect an admitted identity with current permissions atomically. A
     /// recreated username cannot inherit a prior identity's retained readers.
     pub fn permissionsCurrentlyAllowedWithUserInstance(self: *UserManager, username: []const u8, credential: []const u8, checks: []const PermissionCheck, expected_instance: ?[16]u8) !bool {
+        return self.checkAuthority(username, credential, checks, expected_instance, null);
+    }
+
+    pub const ReadPolicy = struct {
+        table: []const u8,
+        filters: []const RowFilterEntry,
+        metadata: []const u8,
+        roles: []const []const u8,
+    };
+
+    /// Validate the table grant and inputs to the admitted row predicate
+    /// together. A new restriction can leave the table grant intact.
+    pub fn readPolicyCurrent(self: *UserManager, username: []const u8, credential: []const u8, instance: ?[16]u8, policy: ReadPolicy) !bool {
+        return self.checkAuthority(username, credential, &.{.{ .resource_type = .table, .resource = policy.table, .permission_type = .read }}, instance, policy);
+    }
+
+    fn checkAuthority(self: *UserManager, username: []const u8, credential: []const u8, checks: []const PermissionCheck, expected_instance: ?[16]u8, read: ?ReadPolicy) !bool {
         var receiver = self.io_borrow.receive() catch @panic("invalid UserManager executor");
         const io = receiver.io();
         self.mutation_mutex.lockUncancelable(io);
@@ -1492,6 +1529,35 @@ pub const UserManager = struct {
             } else false;
             if (!allowed) return false;
         }
+        const policy = read orelse return true;
+        const owner = try self.getRowFilters(username);
+        defer {
+            for (owner) |*entry| entry.deinit(self.alloc);
+            self.alloc.free(owner);
+        }
+        const combined = if (std.mem.startsWith(u8, credential, "api-key:")) blk: {
+            const key = self.api_keys.get(credential["api-key:".len..]) orelse return false;
+            break :blk try combineLayeredRowFilters(self.alloc, owner, key.key.row_filter);
+        } else null;
+        defer if (combined) |filters| {
+            for (filters) |*entry| entry.deinit(self.alloc);
+            self.alloc.free(filters);
+        };
+        var admitted = matchingRowFilters(policy.filters, policy.table);
+        var current_filters = matchingRowFilters(combined orelse owner, policy.table);
+        var filtered = false;
+        while (admitted.next()) |filter| {
+            if (!std.mem.eql(u8, filter, current_filters.next() orelse return false)) return false;
+            filtered = true;
+        }
+        if (current_filters.next() != null) return false;
+        if (!filtered) return true;
+        const metadata = if (policy.metadata.len == 0) "{}" else policy.metadata;
+        if (!std.mem.eql(u8, metadata, self.user_metadata.get(username) orelse "{}")) return false;
+        const roles = try self.getRolesForUser(username);
+        defer freeOwnedStrings(self.alloc, roles);
+        if (roles.len != policy.roles.len) return false;
+        for (roles, policy.roles) |role, expected| if (!std.mem.eql(u8, role, expected)) return false;
         return true;
     }
     pub fn permissionCurrentlyAllowed(
@@ -2296,6 +2362,7 @@ pub const UserManager = struct {
     fn credentialSnapshotUnlocked(self: *const UserManager, username: []const u8, key_id: ?[]const u8) !ValidatedApiKey {
         const instance = self.user_instances.get(username) orelse return error.UserNotFound;
         var result = ValidatedApiKey{
+            .authorization_revision = self.authorization_revision.load(.acquire),
             .username = try self.alloc.dupe(u8, username),
             .user_instance_id = instance,
             .permissions = &.{},
@@ -3200,6 +3267,34 @@ fn encodeBasicCredential(alloc: Allocator, key_id: []const u8, key_secret: []con
 
 fn nowNs(io: std.Io) u64 {
     return @intCast(@max(std.Io.Timestamp.now(io, .real).toNanoseconds(), 0));
+}
+
+pub fn checkPasswordSnapshotRevalidation() !void {
+    const alloc = std.testing.allocator;
+    var store = MemoryStore.init(alloc);
+    defer store.deinit();
+    var adapter = casbin.MemoryAdapter.init(alloc);
+    defer adapter.deinit();
+    var users = try UserManager.init(alloc, store.iface(), try initDefaultEnforcer(alloc, adapter.iface()));
+    defer users.deinit();
+    var first = try users.createUser("reader", "original", &.{});
+    defer first.deinit(alloc);
+
+    var verified = try users.authenticateUser("reader", "original");
+    defer verified.deinit(alloc);
+    var snapshot = try users.snapshotVerifiedPassword(verified);
+    defer snapshot.deinit(alloc);
+    try users.confirmReadRevision(snapshot.authorization_revision, "reader", first.instance_id, "basic:reader");
+    try users.updatePassword("reader", "replacement");
+    try std.testing.expectError(error.InvalidPassword, users.snapshotVerifiedPassword(verified));
+    try std.testing.expectError(error.Forbidden, users.confirmReadRevision(snapshot.authorization_revision, "reader", first.instance_id, "basic:reader"));
+
+    try users.deleteUser("reader");
+    var recreated = try users.createUser("reader", "original", &.{});
+    defer recreated.deinit(alloc);
+    var same_hash = recreated;
+    same_hash.instance_id = first.instance_id;
+    try std.testing.expectError(error.InvalidPassword, users.snapshotVerifiedPassword(same_hash));
 }
 
 test "usermgr create authenticate and persist users through store" {

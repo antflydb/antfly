@@ -126,6 +126,16 @@ pub const Reader = struct {
     /// Ranked retrieval (full-text relevance or vector k-NN), rank order.
     search_fn: ?*const fn (ptr: *anyopaque, alloc: Allocator, table_id: []const u8, query: SearchQuery) anyerror!Page = null,
 
+    /// A busy publication owner cannot attest this audience. Retry the
+    /// bounded pipeline with a fresh owner check before rendering or commit.
+    pub fn statementAudienceReady(self: Reader, alloc: Allocator) !bool {
+        const ready = self.statement_audience_ready_fn orelse return false;
+        return ready(self.ptr, alloc) catch |err| switch (err) {
+            error.ReadUnavailable, error.StorageReadTemporarilyUnavailable => return error.ContextDependencyNotOwner,
+            else => return err,
+        };
+    }
+
     pub fn isOwn(self: Reader, table_id: []const u8) bool {
         return table_id.len == 0 or std.mem.eql(u8, table_id, self.own_table_id);
     }
@@ -705,7 +715,7 @@ const InputAudience = struct {
             if (server) break;
             server = store.parseServerTableIdentity(bound.source.table_id) != null;
         }
-        const active = if (reader.statement_audience_ready_fn) |ready| server and try ready(reader.ptr, a) else false;
+        const active = server and try reader.statementAudienceReady(a);
         if (!active) {
             if (server and self.statement_inputs != null) return error.TableTopologyProtocolUpgradeRequired;
             for (self.identities.keys()) |id| if (store.StatementAudience.matches(id)) return error.TableTopologyProtocolUpgradeRequired;
@@ -1502,6 +1512,13 @@ test "statement audience propagates through inherited captures without row autho
 test "statement coverage changes the generation of identical ordinary server inputs only after activation" {
     const a = testing.allocator;
     const Ready = struct {
+        fn failing(comptime cause: anyerror) *const fn (*anyopaque, Allocator) anyerror!bool {
+            return struct {
+                fn check(_: *anyopaque, _: Allocator) anyerror!bool {
+                    return cause;
+                }
+            }.check;
+        }
         fn enabled(_: *anyopaque, _: Allocator) !bool {
             return true;
         }
@@ -1523,6 +1540,10 @@ test "statement coverage changes the generation of identical ordinary server inp
     var original = try resolveAlloc(a, reader, &bindings, .{});
     defer original.deinit(a);
     try testing.expect(!original.statement_coverage);
+    inline for (.{ error.ReadUnavailable, error.StorageReadTemporarilyUnavailable }) |err| {
+        reader.statement_audience_ready_fn = Ready.failing(err);
+        try testing.expectError(error.ContextDependencyNotOwner, resolveAlloc(a, reader, &bindings, .{}));
+    }
     reader.statement_audience_ready_fn = Ready.enabled;
     var covered = try resolveAlloc(a, reader, &bindings, .{});
     defer covered.deinit(a);
@@ -1530,6 +1551,10 @@ test "statement coverage changes the generation of identical ordinary server inp
     try testing.expectEqual(@as(usize, 1), covered.inputs.len);
     try testing.expectEqualStrings(original.rendered.json, covered.rendered.json);
     try testing.expect(!std.meta.eql(original.rendered.fingerprint, covered.rendered.fingerprint));
+    inline for (.{ error.RowPolicyDenied, error.StoredDestinationAuthorizationRevoked, error.Canceled, error.DeadlineExceeded }) |err| {
+        reader.statement_audience_ready_fn = Ready.failing(err);
+        try testing.expectError(err, reader.statementAudienceReady(a));
+    }
     reader.own_table_id = "local";
     var isolated = try resolveAlloc(a, reader, &bindings, .{});
     defer isolated.deinit(a);

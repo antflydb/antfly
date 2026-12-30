@@ -194,6 +194,31 @@ pub const StdHttpExecutor = struct {
         };
     }
 
+    /// The caller owns a live pool of interchangeable clients sharing one IO
+    /// runtime. A handle can be used later or never used, so prefer an idle
+    /// client without reserving it. Dispatch still owns admission and shutdown.
+    pub fn executorForPool(pool: []StdHttpExecutor, sequence: usize) common.RequestExecutor {
+        const first = sequence % pool.len;
+        const preferred = &pool[first];
+        if (pool.len == 1 or !preferred.cfg.keep_alive or concurrentPool(preferred.cfg) or
+            (preferred.idleHint() orelse true)) return preferred.executor();
+
+        for (1..pool.len) |offset| {
+            const candidate = &pool[(first + offset) % pool.len];
+            if (candidate.idleHint() orelse false) return candidate.executor();
+        }
+        return preferred.executor();
+    }
+
+    // Only divert an observed busy client. Preserve the preferred client's
+    // shutdown result and never queue behind another lifecycle operation.
+    fn idleHint(self: *StdHttpExecutor) ?bool {
+        if (!self.lifecycle_mutex.tryLock()) return null;
+        defer self.lifecycle_mutex.unlock(self.io_impl.io());
+        if (self.closing) return null;
+        return self.in_flight == 0;
+    }
+
     fn concurrentPool(cfg: StdHttpExecutorConfig) bool {
         return cfg.resolve_before_connect and cfg.keep_alive and cfg.reuse_resolved_connections and cfg.concurrent_resolved_pool;
     }
@@ -218,6 +243,10 @@ pub const StdHttpExecutor = struct {
         }
         if (effective_req.timeout_ms != null or effective_req.cancellation != null)
             return try self.executeWithControl(alloc, effective_req);
+        const io = self.io_impl.io();
+        const mutex = self.pooledClient(effective_req.uri);
+        if (mutex) |m| try m.lock(io);
+        defer if (mutex) |m| m.unlock(io);
         return try self.executeTransport(alloc, effective_req);
     }
 
@@ -395,6 +424,15 @@ pub const StdHttpExecutor = struct {
         self.recordCompletedRequest(request_keep_alive, connection_closing);
     }
 
+    fn pooledClient(self: *StdHttpExecutor, uri: []const u8) ?*std.Io.Mutex {
+        // HTTPX owns the slots in a concurrent pool. Reserve a serialized
+        // client only once, before dispatch, on the actual transport path.
+        if (!self.cfg.keep_alive or concurrentPool(self.cfg)) return null;
+        return if (self.cfg.usesHttpx(uri)) &self.resolved_client_mutex else &self.client_mutex;
+    }
+
+    // The caller owns the persistent client through completion or drain.
+    // Never spend a transport worker waiting behind another socket user.
     fn executeTransport(self: *StdHttpExecutor, alloc: std.mem.Allocator, req: common.HttpRequest) !common.HttpResponse {
         if (self.cfg.usesHttpx(req.uri)) return try self.executeResolved(alloc, req);
         return try self.executeDirect(alloc, req);
@@ -402,12 +440,6 @@ pub const StdHttpExecutor = struct {
 
     fn executeResolved(self: *StdHttpExecutor, alloc: std.mem.Allocator, req: common.HttpRequest) !common.HttpResponse {
         const io = self.io_impl.io();
-        // HTTPX owns connection slots and closes an interrupted lease. Do
-        // not hold the executor mutex across a slow quorum participant.
-        const serialize = self.cfg.keep_alive and !concurrentPool(self.cfg);
-        if (serialize) try self.resolved_client_mutex.lock(io);
-        defer if (serialize) self.resolved_client_mutex.unlock(io);
-
         var config = resolvedClientConfig(self.cfg);
         // Peer RPCs allocate frames from the executor's long-lived allocator.
         // Collect those bodies directly there. Keep scratch buffers out of
@@ -485,15 +517,30 @@ pub const StdHttpExecutor = struct {
             })
         else
             null;
+        const mutex = self.pooledClient(req.uri);
+        if (mutex) |m| {
+            while (!m.tryLock()) {
+                if (req.cancellation) |cancel| if (cancel.isCancelled()) return error.Cancelled;
+                if (deadline) |end| if (std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, end)) return error.Timeout;
+                try io.sleep(.fromMilliseconds(1), .awake);
+            }
+        }
+        defer if (mutex) |m| m.unlock(io);
         var state = ControlledRequestState{};
         var group: std.Io.Group = .init;
-        try group.concurrent(io, Task.requestTask, .{
-            &state,
-            io,
-            self,
-            alloc,
-            req,
-        });
+        // Group.concurrent only fails before enqueue. Allow a short burst
+        // of worker contention without ever retrying a dispatched mutation.
+        // Bound admission even for callers with cancellation but no deadline.
+        for (0..17) |attempt| {
+            if (req.cancellation) |cancel| if (cancel.isCancelled()) return error.Cancelled;
+            if (deadline) |end| if (std.Io.Clock.Timestamp.now(io, .awake).compare(.gte, end)) return error.Timeout;
+            group.concurrent(io, Task.requestTask, .{ &state, io, self, alloc, req }) catch |err| {
+                if (attempt == 16) return err;
+                try io.sleep(.fromMilliseconds(1), .awake);
+                continue;
+            };
+            break;
+        }
         var group_active = true;
         defer if (group_active) group.cancel(io);
 
@@ -606,11 +653,6 @@ pub const StdHttpExecutor = struct {
 
     fn executeDirect(self: *StdHttpExecutor, alloc: std.mem.Allocator, req: common.HttpRequest) !common.HttpResponse {
         const io = threaded_connect_io.ioWithOwnedVTable(self.io_impl, self.io_vtable);
-        // A controlled request queued behind the serialized keep-alive client
-        // must remain interruptible before it acquires a socket of its own.
-        if (self.cfg.keep_alive) try self.client_mutex.lock(io);
-        defer if (self.cfg.keep_alive) self.client_mutex.unlock(io);
-
         // std.http.Client owns mutable connection and resolver state. A pooled
         // client must be serialized; non-persistent requests use request-local
         // state so callers can execute concurrently without sacrificing reuse.
@@ -1031,6 +1073,82 @@ test "executor connect deadline is independent of whole request deadline" {
     const resolved = StdHttpExecutor.resolvedClientConfig(cfg);
     try std.testing.expectEqual(@as(u64, 7_500), resolved.timeouts.connect_ms);
     try std.testing.expectEqual(@as(u64, 0), resolved.timeouts.request_ms);
+}
+
+test "std http executor prefers an idle pool member without reserving it or bypassing shutdown" {
+    var io = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer io.deinit();
+    var pool: [3]StdHttpExecutor = undefined;
+    var initialized: usize = 0;
+    defer for (pool[0..initialized]) |*slot| slot.deinit();
+    for (&pool) |*slot| {
+        try slot.initSharedInPlaceFallible(std.testing.allocator, .{ .keep_alive = true }, &io);
+        initialized += 1;
+    }
+    const select = StdHttpExecutor.executorForPool;
+    try std.testing.expect(select(&pool, 5).ptr == pool[2].executor().ptr);
+    try pool[2].beginRequest();
+    defer pool[2].endRequest();
+    const alternate = select(&pool, 5);
+    try std.testing.expect(alternate.ptr == pool[0].executor().ptr);
+    try std.testing.expect(alternate.clock_io != null);
+    try std.testing.expectEqual(@as(usize, 0), pool[0].in_flight);
+    {
+        try std.testing.expect(pool[0].lifecycle_mutex.tryLock());
+        defer pool[0].lifecycle_mutex.unlock(io.io());
+        try std.testing.expect(select(&pool, 5).ptr == pool[1].executor().ptr);
+    }
+    pool[0].closing = true;
+    try std.testing.expect(select(&pool, 5).ptr == pool[1].executor().ptr);
+    try std.testing.expect(select(&pool, 0).ptr == pool[0].executor().ptr);
+    try std.testing.expectError(error.ExecutorShuttingDown, alternate.execute(std.testing.allocator, .{
+        .method = .GET,
+        .uri = "http://metadata.invalid",
+    }));
+    try pool[1].beginRequest();
+    defer pool[1].endRequest();
+    try std.testing.expect(select(&pool, 5).ptr == pool[2].executor().ptr);
+}
+
+test "std http executor queues pooled requests before consuming transport workers" {
+    for ([_]bool{ false, true }) |resolved| {
+        var executor = StdHttpExecutor.init(std.testing.allocator, .{
+            .keep_alive = true,
+            .resolve_before_connect = resolved,
+            .io_concurrent_limit = 0,
+        });
+        defer executor.deinit();
+        const mutex = if (resolved) &executor.resolved_client_mutex else &executor.client_mutex;
+        try std.testing.expect(mutex.tryLock());
+        defer mutex.unlock(executor.io_impl.io());
+        // No task can start. Waiting for the shared client must still
+        // honor the original deadline without handing the request to IO.
+        try std.testing.expectError(error.Timeout, executor.executor().execute(std.testing.allocator, .{
+            .method = .GET,
+            .uri = "http://127.0.0.1:1/never-reached",
+            // Longer than the dispatch retry budget. Dispatching before
+            // acquiring this mutex would yield ConcurrencyUnavailable.
+            .timeout_ms = 200,
+        }));
+    }
+}
+
+test "std http executor bounds predispatch backpressure without sending a mutation" {
+    var executor = StdHttpExecutor.init(std.testing.allocator, .{ .io_concurrent_limit = 0, .request_timeout_ms = 0 });
+    defer executor.deinit();
+    var cancellation: common.RequestCancellation = .{};
+    var delivery: common.RequestDeliveryTracker = .{};
+    var request = common.HttpRequest{
+        .method = .POST,
+        .uri = "http://127.0.0.1:1/never-reached",
+        .cancellation = &cancellation,
+        .delivery_tracker = &delivery,
+    };
+    try std.testing.expectError(error.ConcurrencyUnavailable, executor.executor().execute(std.testing.allocator, request));
+    try std.testing.expectEqual(.not_sent, delivery.load());
+    request.timeout_ms = 3;
+    try std.testing.expectError(error.Timeout, executor.executor().execute(std.testing.allocator, request));
+    try std.testing.expectEqual(.not_sent, delivery.load());
 }
 
 test "std http executor owns a finite controlled request worker budget" {

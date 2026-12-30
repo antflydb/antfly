@@ -36,6 +36,10 @@ pub const Runtime = struct {
     }
 
     pub fn startShared(alloc: std.mem.Allocator, io: std.Io, admin: *metadata_http_server.MetadataHttpServer) !Runtime {
+        return startSharedWithAdmission(alloc, io, admin, null);
+    }
+
+    pub fn startSharedWithAdmission(alloc: std.mem.Allocator, io: std.Io, admin: *metadata_http_server.MetadataHttpServer, admission: ?httpx.Middleware) !Runtime {
         const server = try alloc.create(httpx.Server);
         errdefer alloc.destroy(server);
         server.* = httpx.Server.initWithConfig(alloc, io, .{
@@ -52,6 +56,7 @@ pub const Runtime = struct {
             .h1_disconnect_cancellation = .disabled,
         });
         errdefer server.deinit();
+        if (admission) |middleware| try server.use(middleware);
         try admin.registerRoutes(server);
 
         const listener_task = try alloc.create(httpx.ListenerTask);

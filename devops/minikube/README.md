@@ -28,6 +28,15 @@ make minikube-status   # Antfly pods, services, and StatefulSets
 
 Shared configuration lives in the `antfly-config` ConfigMap.
 
+## Before creating tables
+
+For the current distributed runtime, configure administrator access and
+[enroll the three worker roots](../../docs/operations/store-root-enrollment.md).
+Each worker uses its pod ordinal plus one for both the node ID and the store
+ID. Generate each proof on the matching worker using its own replica
+directory. A worker can pass its pod readiness probe while table activation
+is still waiting for root enrollment.
+
 ## Access
 
 ```bash

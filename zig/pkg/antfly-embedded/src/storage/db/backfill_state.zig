@@ -391,6 +391,29 @@ pub const RebuildState = struct {
     }
 };
 
+pub const max_sealed_bytes = rebuild_state_max_encoded_bytes + frame.overhead;
+
+/// Verify a retained physical cursor without opening a live database or
+/// applying migration/restart policy. The path identifies name and owner,
+/// while the writer also binds the index kind. Only that finite set of
+/// native domains is valid. Never return document keys to the audit caller.
+pub fn verifyRetainedCursor(alloc: Allocator, parent: *const Protection, name: []const u8, generation: u64, wire: []const u8) !void {
+    try parent.requireIndexMetadata();
+    if (name.len == 0 or wire.len > max_sealed_bytes or wire.len < frame.overhead or
+        !frame.isAesVersion(frame.version(wire))) return error.InvalidRebuildState;
+    const raw = if (generation == 0) RebuildState.init("") else RebuildState.initOwned("", null, generation);
+    for (std.enums.values(@import("types.zig").IndexKind)) |kind| {
+        var cursor = try raw.withProtection(parent, name, @tagName(kind)).decode(alloc, wire);
+        defer cursor.deinit(alloc);
+        if (cursor == .valid) {
+            defer std.crypto.secureZero(u8, cursor.valid.key);
+            if (cursor.valid.owner_generation != raw.owner_generation) return error.InvalidRebuildState;
+            return;
+        }
+    }
+    return error.InvalidRebuildState;
+}
+
 pub fn ownerGenerationFromPath(path: []const u8) ?u64 {
     const prefix = rebuild_state_name ++ rebuild_state_generation_separator;
     const basename = std.fs.path.basename(path);
@@ -633,6 +656,10 @@ test "protected rebuild state binds index kind name generation and mounted owner
         const wire = try storage.readFileAlloc(a, path, rebuild_state_max_read_bytes);
         defer a.free(wire);
         try std.testing.expect(std.mem.indexOf(u8, wire, marker) == null);
+        try verifyRetainedCursor(a, &parent, "people", 41, wire);
+        try std.testing.expectError(error.InvalidRebuildState, verifyRetainedCursor(a, &parent, "other", 41, wire));
+        try std.testing.expectError(error.InvalidRebuildState, verifyRetainedCursor(a, &parent, "people", 42, wire));
+        try std.testing.expectError(error.InvalidRebuildState, verifyRetainedCursor(a, &foreign, "people", 41, wire));
         try std.testing.expectEqual(suite == .aes256_gcm, frame.isAesVersion(frame.version(wire)));
         const loaded = (try state.checkWithIo(a, io)).?;
         defer a.free(loaded);
@@ -646,6 +673,7 @@ test "protected rebuild state binds index kind name generation and mounted owner
         try storage.writeFileAbsolute(other_path, wire);
         try std.testing.expectError(error.InvalidRebuildState, other.checkWithIo(a, io));
         wire[wire.len - 1] ^= 1;
+        try std.testing.expectError(error.InvalidRebuildState, verifyRetainedCursor(a, &parent, "people", 41, wire));
         try storage.writeFileAbsolute(path, wire);
         try std.testing.expectError(error.InvalidRebuildState, state.checkWithIo(a, io));
         try raw.updateWithIo(io, marker);

@@ -1258,12 +1258,23 @@ pub const Cursor = struct {
         }
         return .{ .snapshot = binding.snapshot(), .external_span = .{ .first = first.external, .count = count }, .columns = vectors.items };
     }
+    fn ensureActive(self: *Cursor) !void {
+        if (self.shared_reader) |reader| try reader.context.ensureActive();
+    }
+
     pub fn next(self: *Cursor) !?types.ColumnBatch {
-        self.prefetchNavigation() catch {
-            if (self.shared_reader) |reader| try reader.context.ensureActive();
-        };
+        // Cached pages and row-identity projections may perform no I/O at
+        // all. Validate both the pull and its delivery, including end-of-scan.
+        try self.ensureActive();
+        const result = try self.pull();
+        try self.ensureActive();
+        return result;
+    }
+
+    fn pull(self: *Cursor) !?types.ColumnBatch {
+        self.prefetchNavigation() catch try self.ensureActive();
         const end = @min(self.group.row_count, self.row_end orelse self.group.row_count);
-        while (self.position < end) {
+        while (self.position < end) : (try self.ensureActive()) {
             _ = self.output.reset(.free_all);
             self.selected = &.{};
             if (self.columns.len == 0) {
@@ -1315,3 +1326,38 @@ pub const Cursor = struct {
         return null;
     }
 };
+
+test "external lake native Parquet cursor observes expiry during row-only projection without I/O" {
+    const a = std.testing.allocator;
+    const shared = @import("lake_serving_cache.zig");
+    var memory = @import("../../storage/object_storage.zig").MemoryObjectStorage.init(a);
+    defer memory.deinit();
+    var cache = shared.Cache.init(a);
+    defer cache.deinit();
+    var reader: shared.Reader = .{ .cache = &cache, .base = @import("lake_object_reader.zig").ObjectStorageRangeReader.init(memory.client()), .scope = @splat(0), .context = .{} };
+    defer reader.drain(true);
+    var groups = [_]external.RowGroup{.{ .ordinal = 0, .row_count = 8192 }};
+    var files = [_]external.FileEntry{.{ .file_id = @constCast("data"), .object_uri = @constCast("s3://bucket/data"), .etag = @constCast("v1"), .byte_len = 128, .row_count = 8192, .row_groups = &groups }};
+    const inventory: external.Inventory = .{ .format = .parquet, .source_id = @constCast("events"), .source_uri = @constCast("s3://bucket"), .snapshot_id = @constCast("v1"), .schema_fingerprint = @constCast("v1"), .files = &files };
+    const Filter = struct {
+        owner: *shared.Reader,
+        keep: bool,
+        calls: usize = 0,
+        fn match(raw: *anyopaque, _: types.ColumnBatch) !bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            self.owner.context.deadline_ns = 0;
+            return self.keep;
+        }
+    };
+    for ([_]bool{ true, false }) |keep| {
+        reader.context = .{};
+        var cursor = try Cursor.init(a, reader.reader(), inventory, "data", 0, &.{}, .{});
+        defer cursor.deinit();
+        cursor.shared_reader = &reader;
+        var filter: Filter = .{ .owner = &reader, .keep = keep };
+        cursor.filter = .{ .ptr = &filter, .any_match = Filter.match };
+        try std.testing.expectError(error.DeadlineExceeded, cursor.next());
+        try std.testing.expectEqual(@as(usize, 1), filter.calls);
+    }
+}

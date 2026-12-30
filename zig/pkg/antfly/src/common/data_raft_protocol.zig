@@ -83,6 +83,26 @@ pub const batch_split_finalize_ack_protocol_version: u16 = 80;
 pub const batch_split_cancel_protocol_version: u16 = 81;
 /// Version 82 qualifies the private split destination's typed apply results.
 pub const batch_split_destination_protocol_version: u16 = 82;
+
+/// Only classify here. Strict decoding and authorization belong to the
+/// data owner. A route change cannot be projected ahead of prior rows.
+pub fn isStatementInstall(bytes: []const u8) bool {
+    return @import("std").mem.startsWith(u8, bytes, "{\"statement_v1\":\"install\",");
+}
+
+pub fn changesStatementRoute(bytes: []const u8) bool {
+    return isStatementInstall(bytes) or @import("std").mem.startsWith(u8, bytes, "{\"statement_v1\":\"successor\",");
+}
+
+// One exact discriminator for ordered installation, handoff and mounted
+// work. Both engines advertise this independently of generic batch support.
+// This marker covers the complete ordered language including schema and
+// index changes, owner retirement, predecessor and DAG fences. Earlier drafts
+// from 127 onward are not valid barriers.
+// It grants no permission to transfer a protected checkpoint.
+// A registry-owned transaction carries its reservation on prepare and
+// the immutable registry time on commit. Do not drop either on replay.
+pub const statement_version: u16 = 137;
 /// Every replica must decode recovery-bearing document units before
 /// installing the corresponding ordered catalog.
 pub const batch_ocr_recovery_protocol_version: u16 = 83;
@@ -193,7 +213,48 @@ pub const quepaxa_portable_native_snapshot_protocol_version: u16 = 124;
 /// Raft native checkpoints rewrap the primary and frozen base under
 /// recipient-independent transfer keys. Only configured peers advertise it.
 pub const raft_portable_native_snapshot_protocol_version: u16 = 125;
-pub const maximum_decodable_batch_protocol_version: u16 = raft_portable_native_snapshot_protocol_version;
+// Probe-only generation capability. Keep these assignments independent
+// of ordinary batch and protected snapshot negotiation.
+pub const quepaxa_generation_successor_decoder_version: u16 = 126;
+pub const maximum_decodable_batch_protocol_version: u16 = statement_version;
+
+pub fn isMountedStatementFloor(version: u16) bool {
+    return version == statement_version;
+}
+
+pub fn validBatchBarrier(version: u16) bool {
+    return (version != 0 and version <= raft_portable_native_snapshot_protocol_version) or isMountedStatementFloor(version);
+}
+
+/// A durable statement group can produce a directory checkpoint under
+/// separate live transfer admission. This never certifies a peer decoder.
+pub fn isRaftDirectoryMarker(version: u16) bool {
+    return supportsRaftPortableSnapshotFloor(version) or isMountedStatementFloor(version);
+}
+
+/// A mounted table retains its statement marker after transfer admission.
+/// The peer still has to establish portable checkpoint support separately.
+pub fn isQuePaxaDirectoryMarker(version: u16) bool {
+    return supportsPortableSnapshotFloor(version) or isMountedStatementFloor(version);
+}
+
+pub fn supportsPortableSnapshotFloor(version: u16) bool {
+    return version == quepaxa_portable_native_snapshot_protocol_version or supportsRaftPortableSnapshotFloor(version);
+}
+
+pub fn supportsRaftPortableSnapshotFloor(version: u16) bool {
+    return version == raft_portable_native_snapshot_protocol_version;
+}
+
+// Only the named statement probe can advertise these higher floors.
+// A protected checkpoint or generation probe never grants that authority.
+pub fn mountedStatementDecoder(decoder: u16, version: u16) u16 {
+    if (version != statement_version) return 0;
+    return switch (decoder) {
+        batch_protocol_version, quepaxa_generation_successor_decoder_version, statement_version => statement_version,
+        else => 0,
+    };
+}
 
 pub fn dagHistoryCompletion(req: @import("antfly_local_sources").storage_db_types.BatchRequest) bool {
     return switch (req.transaction orelse return false) {
@@ -216,21 +277,6 @@ pub const batch_history_retained_enrollment_protocol_version: u16 = 52;
 pub const batch_exact_prepare_protocol_version: u16 = 51;
 /// Version 50 atomically captures and releases bootstrap images in data Raft.
 pub const batch_history_bootstrap_protocol_version: u16 = 50;
-/// The v0.3.x line used barriers 31 through 34 for scalar-window retirement,
-/// OCR recovery, visual descriptions and caption selection. A persisted
-/// barrier from those releases proves no completion or history support.
-pub const released_scalar_window_decoder: u16 = 31;
-pub const released_caption_selection_decoder: u16 = 34;
-
-/// Only these released builds can receive an unlabelled ordinary row.
-/// A missing probe or an intermediate value cannot authorize a downgrade.
-pub fn releasedRowDecoder(version: u16) bool {
-    return switch (version) {
-        released_scalar_window_decoder, released_caption_selection_decoder => true,
-        else => false,
-    };
-}
-
 /// Completion admission, publication, participant recovery and root policy
 /// ship together. Require a fresh all-member barrier before using any of them.
 pub const batch_completion_admission_protocol_version = batch_history_control_protocol_version;
@@ -421,6 +467,26 @@ test "upstream split finalization and draft artifact gates use distinct protocol
     try testing.expectEqual(@as(u16, 104), batch_retained_literal_protocol_version);
     try testing.expect(batch_context_artifact_output_binding_protocol_version > batch_retained_literal_protocol_version);
     try testing.expectEqual(batch_restore_query_lineage_protocol_version, batch_protocol_version);
+    try testing.expect(raft_portable_native_snapshot_protocol_version < quepaxa_generation_successor_decoder_version);
+    try testing.expect(quepaxa_generation_successor_decoder_version < statement_version);
+    try testing.expect(!validBatchBarrier(0));
+    try testing.expect(validBatchBarrier(raft_portable_native_snapshot_protocol_version));
+    try testing.expect(!validBatchBarrier(quepaxa_generation_successor_decoder_version));
+    try testing.expect(!validBatchBarrier(maximum_decodable_batch_protocol_version + 1));
+    try testing.expect(validBatchBarrier(statement_version));
+    try testing.expect(!supportsPortableSnapshotFloor(statement_version));
+    try testing.expect(isQuePaxaDirectoryMarker(statement_version));
+    try testing.expect(isQuePaxaDirectoryMarker(quepaxa_portable_native_snapshot_protocol_version));
+    try testing.expect(!isQuePaxaDirectoryMarker(quepaxa_generation_successor_decoder_version));
+    for (127..statement_version) |draft| {
+        const obsolete: u16 = @intCast(draft);
+        try testing.expect(!validBatchBarrier(obsolete));
+        try testing.expectEqual(@as(u16, 0), mountedStatementDecoder(obsolete, statement_version));
+    }
+    try testing.expectEqual(@as(u16, 0), mountedStatementDecoder(batch_protocol_version, statement_version - 1));
+    try testing.expectEqual(@as(u16, 0), mountedStatementDecoder(batch_protocol_version, statement_version + 1));
+    try testing.expectEqual(statement_version, mountedStatementDecoder(batch_protocol_version, statement_version));
+    try testing.expectEqual(statement_version, mountedStatementDecoder(statement_version, statement_version));
 }
 /// Version 25 carries leader-planned LEANN records (`_leann_record`), which
 /// replicas persist and apply verbatim in log order. Older peers cannot
@@ -508,11 +574,10 @@ test "raft batch scoped source attempts require protocol 39 before every phase" 
 // root. Keep the protocol and coordinator tests with the consumer.
 const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementation_tests_only") and
     @import("antfly_source_root").implementation_tests_only) struct {} else struct {
-    test "data raft protocol distinguishes released row decoders from history activation" {
+    test "data raft protocol requires labelled rows before history activation" {
         const expect = @import("std").testing.expect;
-        for ([_]u16{ 0, 30, 32, 33, 35, batch_row_producer_protocol_version, batch_protocol_version }) |version| try expect(!releasedRowDecoder(version));
         for ([_]u16{ 31, 34 }) |version| {
-            try expect(releasedRowDecoder(version));
+            try expect(version < batch_row_producer_protocol_version);
             try expect(version < batch_history_control_protocol_version);
             try expect(version < batch_history_policy_protocol_version);
             try expect(version < batch_completion_admission_protocol_version);

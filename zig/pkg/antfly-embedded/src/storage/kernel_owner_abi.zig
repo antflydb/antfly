@@ -99,9 +99,22 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 156 carries model selection and ordered replay observations through the artifact owner.
 // Version 157 prevents older snapshot receivers from silently ignoring the
 // recipient's choice of replicated LEANN storage.
-// Version 158 binds cold FK inspection to the terminal ticket. A provider
+// Version 158 includes timeline recovery and both split endpoints with their original bounds.
+// Version 159 optionally reports the owner-local journal position for an applied participant.
+// Version 160 returns the applied row timestamp to the local close scheduler.
+// Version 161 returns pending parent work for either kind of range change.
+// Version 162 carries both enrolled predecessor keys for merge receivers.
+// Version 163 binds retained capture results to their sealed visibility windows.
+// Version 164 binds cold FK inspection to the terminal ticket. A provider
 // expecting just a namespace must fail before reporting an absent table.
-pub const abi_version: u32 = 158;
+// Version 165 requires the receiving owner to verify vector adoption before a copy is proposed.
+// Version 166 returns the durable per-member lineage for cross-table statements.
+// Version 167 binds external statement votes to the prepared-registry owner.
+// Version 168 binds optional client receipt lookup and publication to the
+// exact probed progress or ordered command.
+// Version 169 binds local document receipts to the provider commit.
+// Publication uses the pinned replication contract and the storage outbox.
+pub const abi_version: u32 = 171;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -897,6 +910,7 @@ pub const MetadataProjectionKind = enum(u32) {
     resolver_namespace_replacement_matches = 69,
     resolver_catalog_read = 70,
     resolver_projection_valid = 71,
+    // 88 and 89 are retired. Never reuse projection request numbers.
     /// Opaque binary AFSC bytes (empty = absent), unlike JSON projections.
     secret_collection = 42,
     job_state = 72,
@@ -916,7 +930,7 @@ pub const MetadataProjectionKind = enum(u32) {
     schema_validation_preflight = 82,
     verify_query_catalog_indexes = 83,
     catalog_table_definition = 84,
-    next_active_split_transition = 85,
+    next_active_range_transition = 85,
     shard_placement_intents = 86,
     raft_snapshot_policy = 87,
 };
@@ -1148,6 +1162,14 @@ pub const DataApplyProjectionKind = enum(u32) {
     /// after_sequence=cut, after_key=approved import origin.
     verify_native_raft_import = 15,
     observe_batch_admission = 16,
+    /// after_sequence=index, through_sequence=term, after_key=exact projected entry.
+    statement_route = 17,
+    /// Read the installed cut after log compaction. Never authorizes apply.
+    statement_baseline = 18,
+    /// Validate prospective handoff at next position without changing state.
+    check_statement_successor = 19,
+    /// Recheck the exact retained entry and return its validated split lineage.
+    statement_predecessor = 20,
 };
 
 /// One bounded projection read. Fields unused by `kind` must remain zero.
@@ -1341,6 +1363,10 @@ pub const TransactionRecoveryConfig = extern struct {
     completion_ctx: ?*anyopaque = null,
     open_scope_fn: ?TransactionRecoveryOpenScopeFn = null,
     close_scope_fn: ?TransactionRecoveryCloseScopeFn = null,
+    // Separate context survives replacement of callback_ctx by a scoped
+    // recovery owner. Both arguments are borrowed only during submission.
+    timeline_ctx: ?*anyopaque = null,
+    enqueue_timeline_fn: ?*const fn (?*anyopaque, *const StatementParticipantRequest, *const StatementParticipantResult, u64) callconv(.c) Status = null,
 };
 
 /// One candidate entity borrowed for a synchronous resolution callback.
@@ -1626,6 +1652,12 @@ pub const OpeningLookupObserver = extern struct {
 };
 
 pub const OpenRequest = extern struct {
+    pub const GraphReplay = extern struct {
+        term: u64,
+        index: u64,
+        covered: u8 = 0,
+    };
+
     version: u32 = abi_version,
     _reserved0: u32 = 0,
     context: ?*anyopaque = null,
@@ -1659,6 +1691,9 @@ pub const OpenRequest = extern struct {
     /// may predate the configuration already persisted by this replica.
     /// 2 additionally prepares missing graph indexes for exact mutation replay.
     historical_raft_apply: u8 = 0,
+    /// Exact ordered graph replay, borrowed through open. A covered entry
+    /// still goes through ordered apply for its original outcome.
+    graph_replay: ?*GraphReplay = null,
     /// Optional result: the physical owner opened for exact topology control
     /// while current-catalog index reconciliation remains fence-deferred.
     owner_catalog_deferred_out: ?*u8 = null,
@@ -1693,6 +1728,181 @@ pub const JsonOperationRequest = extern struct {
     table_name: BorrowedBytes = .{},
     request_json: BorrowedBytes = .{},
 };
+
+pub const StatementParticipantRequest = extern struct {
+    version: u32 = abi_version,
+    table_name: BorrowedBytes = .{},
+    group_id: u64,
+    lineage: [16]u8,
+    domain: [16]u8,
+    id: [16]u8,
+    /// Borrowed output for local visibility waits only. Participant results
+    /// also cross peers, where an owner-local journal offset is meaningless.
+    local_replay_sequence: ?*u64 = null,
+    /// Separate from peer-roster proofs. Only logical is returned for
+    /// this branch. Borrowed for the duration of the synchronous call.
+    external_authority: ?*const [88]u8 = null,
+};
+
+pub const StatementParticipantResult = extern struct {
+    /// Identical validation for local ABI and authenticated peer replies.
+    pub fn validate(self: *const @This(), group_id: u64) !void {
+        const std = @import("std");
+        if (self.phase == .absent) {
+            if (!std.meta.eql(self.*, @This(){})) return error.InvalidTimelineDecision;
+            return;
+        }
+        if (self.count > self.groups.len or self.ordinal >= self.count or self.groups[self.ordinal] != group_id or self.timestamp == 0 or self.certified > 1) return error.InvalidTimelineDecision;
+        if (self.created_at != 0 and self.phase != .begun and self.phase != .prepared) return error.InvalidTimelineDecision;
+        if (self.certified != 0 and (self.ordinal != 0 or (self.phase != .committed and self.phase != .aborted))) return error.InvalidTimelineDecision;
+        if (self.retired > 1 or (self.retired != 0 and
+            ((self.ordinal == 0 and self.certified == 0) or (self.phase != .committed and self.phase != .aborted)))) return error.InvalidTimelineDecision;
+        for (self.groups[0..self.count], 0..) |member, i| {
+            if (member == 0 or std.mem.indexOfScalar(u64, self.groups[0..i], member) != null) return error.InvalidTimelineDecision;
+        }
+        for (self.groups[self.count..]) |member| if (member != 0) return error.InvalidTimelineDecision;
+        const explicit = self.crossTable();
+        var distinct = false;
+        for (&self.lineages, 0..) |*lineage, i| {
+            const present = !std.mem.allEqual(u8, lineage, 0);
+            if (present != (explicit and i < self.count)) return error.InvalidTimelineDecision;
+            if (present and !std.meta.eql(lineage.*, self.lineages[0])) distinct = true;
+        }
+        if (explicit and !distinct) return error.InvalidTimelineDecision;
+        const instant = std.mem.readInt(u128, &self.logical, .big);
+        switch (self.phase) {
+            .prepared, .committed => if (instant == 0 or instant == std.math.maxInt(u128)) return error.InvalidTimelineDecision,
+            .begun, .aborted => if (instant != 0) return error.InvalidTimelineDecision,
+            else => return error.InvalidTimelineDecision,
+        }
+    }
+
+    pub fn crossTable(self: *const @This()) bool {
+        return !@import("std").mem.allEqual(u8, &self.lineages[0], 0);
+    }
+
+    pub fn requireLineage(self: *const @This(), group: u64, local: [16]u8) !void {
+        try self.validate(group);
+        if (self.crossTable() and !@import("std").meta.eql(self.lineages[self.ordinal], local))
+            return error.InvalidTimelineOwner;
+    }
+
+    pub fn sameRoster(self: *const @This(), other: anytype) bool {
+        const std = @import("std");
+        return self.count == other.count and std.mem.eql(u64, &self.groups, &other.groups) and
+            std.mem.eql(u8, std.mem.asBytes(&self.lineages), std.mem.asBytes(&other.lineages));
+    }
+
+    pub const Phase = enum(u32) { absent, begun, prepared, committed, aborted, _ };
+
+    phase: Phase = .absent,
+    ordinal: u32 = 0,
+    count: u32 = 0,
+    certified: u32 = 0,
+    retired: u32 = 0,
+    groups: [64]u64 = @splat(0),
+    /// All zero for a roster in the receiving table's own timeline.
+    lineages: [64][16]u8 = @splat(@splat(0)),
+    timestamp: u64 = 0,
+    logical: [16]u8 = @splat(0),
+    created_at: u64 = 0,
+};
+
+pub extern fn antfly_storage_owner_statement_participant(owner: ?*anyopaque, request: *const StatementParticipantRequest, result: *StatementParticipantResult) callconv(.c) Status;
+
+pub const StatementProgressRequest = extern struct {
+    version: u32 = abi_version,
+    operation: enum(u32) { binding, probe, install, verify_install, predecessor, replay_probe, check_successor, row_clock, _ } = .binding,
+    table_name: BorrowedBytes = .{},
+    group_id: u64 = 0,
+    lineage: [16]u8 = @splat(0),
+    domain: [16]u8 = @splat(0),
+    term: u64 = 0,
+    index: u64 = 0,
+    predecessor: u64 = 0,
+    baseline: [16]u8 = @splat(0),
+    bounds: [32]u8 = @splat(0),
+    client_key: ?*const [32]u8 = null,
+};
+
+/// row_clock returns the last committed row time in last. All receipt and
+/// close fields stay zero so it cannot pass ordinary progress validation.
+pub const StatementProgressResult = extern struct {
+    root: [16]u8 = @splat(0),
+    table_id: u64 = 0,
+    shard_id: u64 = 0,
+    range_id: u64 = 0,
+    term: u64 = 0,
+    index: u64 = 0,
+    last: [16]u8 = @splat(0),
+    closed: [16]u8 = @splat(0),
+    client_history: [33]u8 = @splat(0),
+};
+
+/// A transition probe may return a sealed head. Keep the ordinary
+/// progress ABI unchanged so a writer cannot mistake it for admission.
+pub const StatementParentResult = extern struct {
+    progress: StatementProgressResult = .{},
+    plan: [32]u8 = @splat(0),
+    bounds: [32]u8 = @splat(0),
+    copy: [32]u8 = @splat(0),
+};
+
+/// Internal Raft apply boundary. The host authenticates the complete
+/// transition cover. The mounted owner validates its own evidence again.
+pub const StatementSuccessorRequest = extern struct {
+    header: StatementProgressRequest = .{},
+    count: u32 = 0,
+    // One-based retained parent slot. Zero denotes a split endpoint.
+    retained: u32 = 0,
+    parents: [2]Parent = @splat(.{}),
+    copy: Copy = .{},
+    // Present only for the source. An empty end means an unbounded parent.
+    split_key: BorrowedBytes = .{},
+    original_end: BorrowedBytes = .{},
+
+    pub const Parent = extern struct {
+        domain: [16]u8 = @splat(0),
+        term: u64 = 0,
+        index: u64 = 0,
+        last: [16]u8 = @splat(0),
+        closed: [16]u8 = @splat(0),
+        plan: [32]u8 = @splat(0),
+        bounds: [32]u8 = @splat(0),
+        copy: [32]u8 = @splat(0),
+    };
+    pub const Copy = extern struct {
+        transition: u64 = 0,
+        attempt: u64 = 0,
+        source: u64 = 0,
+        destination: u64 = 0,
+        sequence: u64 = 0,
+    };
+};
+
+pub extern fn antfly_storage_owner_statement_successor(owner: ?*anyopaque, request: *const StatementSuccessorRequest, result: *StatementProgressResult) callconv(.c) Status;
+
+pub extern fn antfly_storage_owner_statement_parent(owner: ?*anyopaque, request: *const StatementProgressRequest, result: *StatementParentResult) callconv(.c) Status;
+
+pub extern fn antfly_storage_owner_statement_progress(owner: ?*anyopaque, request: *const StatementProgressRequest, result: *StatementProgressResult) callconv(.c) Status;
+
+/// Internal ordered apply only. The fence comes from the descriptor
+/// lease at this position, independently of the replicated stamp.
+pub const StatementAtRaftEntryRequest = extern struct {
+    /// Only the isolated storage executor may request bounded writer
+    /// admission. All other entry request types still require zero.
+    pub const worker_flag: u32 = 1;
+    entry: ReplicatedBatchAtRaftEntryRequest = .{},
+    fence_json: BorrowedBytes = .{},
+    stamp: [128]u8 = @splat(0),
+    /// Optional borrowed output. Zero for metadata and duplicate delivery.
+    local_row_commit: ?*[16]u8 = null,
+    client: ?*const ClientReceipt = null,
+
+    pub const ClientReceipt = extern struct { key: [32]u8, digest: [32]u8 };
+};
+
+pub extern fn antfly_storage_owner_statement_at_raft_entry(owner: ?*anyopaque, request: *const StatementAtRaftEntryRequest) callconv(.c) Status;
 
 /// One committed data-Raft mutation. The log identity is persisted atomically
 /// with the document mutation so replay after a crash is idempotent even for
@@ -2118,23 +2328,16 @@ pub const DocumentChildRangeDispatchFn = *const fn (
     BorrowedBytes,
 ) callconv(.c) Status;
 
-/// Invoked synchronously after the provider has durably committed a batch.
-/// The borrowed payload is the exact binary derived-change record committed
-/// with that batch, or empty when derived replay was intentionally elided.
-pub const CommittedBatchEffectsFn = *const fn (
-    ?*anyopaque,
-    BorrowedBytes,
-) callconv(.c) Status;
-
 pub const BatchJsonOperationRequest = extern struct {
     version: u32 = abi_version,
-    _reserved0: u32 = 0,
+    receipt_only: u32 = 0,
     table_name: BorrowedBytes = .{},
     request_json: BorrowedBytes = .{},
     document_child_range_dispatch_ctx: ?*anyopaque = null,
     document_child_range_dispatch_fn: ?DocumentChildRangeDispatchFn = null,
-    committed_batch_effects_ctx: ?*anyopaque = null,
-    committed_batch_effects_fn: ?CommittedBatchEffectsFn = null,
+    client: ?*const StatementAtRaftEntryRequest.ClientReceipt = null,
+    cancellation_ctx: ?*anyopaque = null,
+    cancellation_fn: ?CancellationCheckFn = null,
 };
 
 /// Synchronous ordinary-document transport. Payload bytes stay with the
@@ -2247,7 +2450,9 @@ pub const plan_admission_version = abi_version ^ 0x1000_0000;
 
 pub const WriteAdmissionRequest = extern struct {
     version: u32 = abi_version,
-    _reserved0: u32 = 0,
+    /// Ordinary document inputs must enter after producer authority is
+    /// active. Pressure-only probes, catalog work and replay leave this zero.
+    document_input: u32 = 0,
     table_name: BorrowedBytes = .{},
     /// Empty probes return the compiled owner's grouping capability without
     /// serializing or parsing ordinary writes on tables that have no groups.
@@ -2390,6 +2595,21 @@ pub const SyncTarget = extern struct {
     sequence: u64 = 0,
     deadline_ns: u64 = 0,
     captured: u8 = 0,
+
+    /// An applied owner may have supplied its exact source sequence. Never
+    /// reset the deadline or the publication cut when a lease yields.
+    pub fn capture(self: *@This(), root: u128, head: u64, deadline: u64) !void {
+        const mem = @import("std").mem;
+        const expected = mem.readInt(u128, &self.root_incarnation_le, .little);
+        if (self.captured > 2 or ((self.captured != 0 or self.sequence != 0 or expected != 0) and expected != root))
+            return error.StorageKernelOwnerStaleDescriptor;
+        if (self.captured != 0) return;
+        if (self.sequence != 0 and (root == 0 or self.sequence > head)) return error.StorageKernelOwnerStaleDescriptor;
+        mem.writeInt(u128, &self.root_incarnation_le, root, .little);
+        if (self.sequence == 0) self.sequence = head;
+        self.deadline_ns = deadline;
+        self.captured = 1;
+    }
 };
 
 pub const SyncRequest = extern struct {
@@ -3084,6 +3304,15 @@ pub extern fn antfly_data_apply_store_raft_batch_protocol_version(
     store: ?*anyopaque,
     request: *const DataApplyGroupRequest,
     out_version: *u16,
+) callconv(.c) Status;
+
+/// Read the batch floor and legacy admission in one storage transaction.
+/// A zero admission byte forbids an ordinary proposal at this prefix.
+pub extern fn antfly_data_apply_store_legacy_batch_admission(
+    store: ?*anyopaque,
+    request: *const DataApplyGroupRequest,
+    out_version: *u16,
+    out_admitted: *u8,
 ) callconv(.c) Status;
 
 pub extern fn antfly_data_apply_store_projection(

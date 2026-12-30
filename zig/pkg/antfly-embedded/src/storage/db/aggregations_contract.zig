@@ -26,7 +26,21 @@ const distributed_stats_mod = @import("../../search/distributed_stats.zig");
 const introducer_mod = @import("../../introducer.zig");
 
 pub const max_aggregation_source_hits: usize = 100_000;
-const max_significant_terms_candidates: usize = 4096;
+pub const max_significant_terms_candidates: usize = 4096;
+
+pub fn extractValueAtPath(root: std.json.Value, field_path: []const u8) ?std.json.Value {
+    if (root != .object and std.mem.eql(u8, field_path, "body")) return root;
+    var current = root;
+    var parts = std.mem.splitScalar(u8, field_path, '.');
+    while (parts.next()) |part| {
+        switch (current) {
+            .object => |obj| current = obj.get(part) orelse return null,
+            else => return null,
+        }
+    }
+    return current;
+}
+
 const min_significant_terms_candidates: usize = 256;
 const significant_terms_candidate_multiplier: usize = 8;
 
@@ -51,6 +65,8 @@ pub const DistanceRangeRequest = struct {
 pub const CardinalityMode = enum { auto, exact, approximate };
 
 pub const SearchAggregationRequest = struct {
+    /// Assigned by the reducer after parsing. Never derived from a display name.
+    statement_background_slot: ?usize = null,
     name: []const u8,
     type: []const u8,
     field: []const u8,
@@ -99,6 +115,21 @@ pub const BackgroundQuery = union(enum) {
         term: []const u8,
     },
 };
+
+/// Terms are analyzed with the pinned schema. Results are positional.
+pub const BackgroundCandidates = struct {
+    field: []const u8,
+    query: BackgroundQuery,
+    terms: []const []const u8,
+    pub fn validate(self: @This()) !void {
+        if (self.field.len == 0) return error.InvalidAggregation;
+        if (self.terms.len > max_significant_terms_candidates) return error.QueryCandidateBudgetExceeded;
+        for (self.terms, 0..) |term, i| {
+            if (term.len == 0 or (i > 0 and std.mem.order(u8, self.terms[i - 1], term) != .lt)) return error.InvalidAggregation;
+        }
+    }
+};
+pub const BackgroundCounts = struct { documents: u32, frequencies: []const u32 };
 
 pub const SearchAggregationBucket = struct {
     key_json: []const u8,
@@ -168,10 +199,26 @@ pub fn cloneSearchAggregationResultLabelsDeep(alloc: Allocator, result: *SearchA
 
 /// Control-side aggregation context. Physical consumers extend this contract
 /// with live index-manager and document-store handles in `aggregations.zig`.
+/// A row-only reduction can be completed entirely from the statement
+/// domain. Joins and background statistics need additional pinned readers.
+pub fn supportsStatementRows(requests: []const SearchAggregationRequest) bool {
+    return supportsStatementDomain(requests, false);
+}
+
+pub fn supportsStatementDomain(requests: []const SearchAggregationRequest, text: bool) bool {
+    for (requests) |item| {
+        const significant = std.mem.eql(u8, item.type, "significant_terms");
+        if (item.algebraic_join != null or (significant and !text) or (item.background_query != null and !significant) or
+            !supportsStatementDomain(item.aggregations, text)) return false;
+    }
+    return true;
+}
+
 pub const Context = struct {
     control: @import("../../search/execution_control.zig").ExecutionControl = .{},
     text_analysis: ?*const introducer_mod.TextAnalysisConfig = null,
     distributed_text_stats: []const distributed_stats_mod.TextFieldStats = &.{},
+    statement_background: bool = false,
     distributed_background_text_stats: []const DistributedBackgroundTextStats = &.{},
 };
 
@@ -183,6 +230,7 @@ pub const FixedConstraint = algebraic_ir.Constraint;
 pub const ComputeContextWire = struct {
     text_analysis: ?introducer_mod.TextAnalysisConfig = null,
     distributed_text_stats: []const distributed_stats_mod.TextFieldStats = &.{},
+    statement_background: bool = false,
     distributed_background_text_stats: []const DistributedBackgroundTextStats = &.{},
 };
 
@@ -249,6 +297,25 @@ pub const HistogramOutputBudget = struct {
         self.remaining_cells -= cells;
     }
 };
+
+/// Extract the one histogram that can be proved by a temporal plan.
+/// The exact implementation uses field for scalars and fields for tuples.
+pub fn temporalHistogram(request: SearchAggregationRequest) ?SearchAggregationRequest {
+    if (std.mem.eql(u8, request.type, "date_histogram")) return request;
+    if (!std.mem.eql(u8, request.type, "terms") or !request.exclude_null or request.aggregations.len != 1 or
+        request.background_query != null or request.term_prefix.len != 0 or request.term_pattern.len != 0 or
+        request.algebraic_join != null or (request.fields.len == 0 and request.field.len == 0) or
+        (request.fields.len == 1 and !std.mem.eql(u8, request.fields[0], request.field))) return null;
+    const child = request.aggregations[0];
+    return if (std.mem.eql(u8, child.type, "date_histogram")) child else null;
+}
+
+/// Only an unclipped root histogram partitions all rows of a bounded time
+/// predicate. Terms can omit missing groups, be paginated or use a top K.
+pub fn needsTemporalMatchCount(requests: []const SearchAggregationRequest) bool {
+    for (requests) |request| if (std.mem.eql(u8, request.type, "date_histogram")) return false;
+    return requests.len != 0;
+}
 
 pub fn validateTemporalRequests(requests: []const SearchAggregationRequest) anyerror!void {
     for (requests) |request| {

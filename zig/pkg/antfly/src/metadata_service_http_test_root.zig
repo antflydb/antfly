@@ -89,3 +89,8 @@ test "index alias metadata HTTP discovery" {
     _ = http_server;
     _ = http_client;
 }
+
+// Activation coverage must be explicit in the focused worker target.
+test "statement recovery discovery" {
+    _ = service;
+}

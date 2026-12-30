@@ -216,7 +216,8 @@ pub const MemoryStorage = struct {
 
         var owned_snapshot = try snapshot.cloneDetached(self.alloc);
         errdefer owned_snapshot.deinit(self.alloc);
-        try self.setConfState(snapshot.metadata.conf_state);
+        // Local compaction can finish after a membership change. Only a
+        // remote snapshot installation replaces the live configuration.
 
         var remove_count: usize = 0;
         while (remove_count < self.entries_state.items.len and
@@ -395,8 +396,9 @@ test "memory storage keeps a replication suffix behind a newer state snapshot" {
         .{ .index = 5, .term = 2 },
     });
 
+    try storage.setConfState(.{ .voters = @constCast(&[_]u64{ 1, 3, 4 }) });
     try storage.compactToSnapshot(.{
-        .metadata = .{ .index = 5, .term = 2 },
+        .metadata = .{ .index = 5, .term = 2, .conf_state = .{ .voters = @constCast(&[_]u64{ 1, 2, 3 }) } },
         .data = @constCast("state-at-five"),
     }, 3);
 
@@ -412,5 +414,7 @@ test "memory storage keeps a replication suffix behind a newer state snapshot" {
     var snapshot = try storage.storage().snapshot(std.testing.allocator);
     defer snapshot.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(types.Index, 5), snapshot.metadata.index);
+    try std.testing.expectEqualSlices(u64, &.{ 1, 3, 4 }, storage.conf_state.voters);
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2, 3 }, snapshot.metadata.conf_state.voters);
     try std.testing.expectEqualStrings("state-at-five", snapshot.data);
 }

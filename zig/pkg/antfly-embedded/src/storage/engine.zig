@@ -218,6 +218,7 @@ pub const VTable = struct {
     importCohortPortableFileIntoUnpublishedEmpty: *const fn (self: *DB, alloc: std.mem.Allocator, io: native.IoBorrow, file: std.Io.File, file_size: u64, proof: @import("portable_backup.zig").CohortProof, cancellation: types.CancellationToken) Outcome(void),
     openRelationalReadSession: *const fn (self: *DB, alloc: std.mem.Allocator, from_key: []const u8, to_key: []const u8, opts: types.ScanOptions) Outcome(session_contract.Handle),
     search: *const fn (self: *DB, alloc: std.mem.Allocator, req: types.SearchRequest) Outcome(types.SearchResult),
+    tryStatementAggregation: *const fn (self: *DB, alloc: std.mem.Allocator, req: types.SearchRequest) Outcome(?db.SearchWithCapturedRequestResult),
     searchWithCapturedRequest: *const fn (self: *DB, alloc: std.mem.Allocator, req: types.SearchRequest) Outcome(db.SearchWithCapturedRequestResult),
     preflightSearchRequest: *const fn (self: *DB, alloc: std.mem.Allocator, req: types.SearchRequest, max_work: u32) Outcome(@import("db/query/search_exec.zig").RuntimePreflightSummary),
     sourceVectorStats: *const fn (*DB) Outcome(?@import("vector_payload_store.zig").Stats),
@@ -313,7 +314,7 @@ pub const VTable = struct {
     applyOrderedTimestampedMutation: *const fn (*DB, types.BatchRequest, db.OrderedApplyReceipt, i64, bool) Outcome(void),
     applyOrderedCommittedMutationWithProducer: *const fn (*DB, types.BatchRequest, @import("source_producer_policy.zig").Producer, db.OrderedApplyReceipt, bool) Outcome(void),
     resolveOrderedClosedLegacyTerminal: *const fn (*DB, @import("transaction_completion.zig").RoutedOwner, @import("transactions.zig").LegacyTerminalResolution, db.OrderedApplyReceipt) Outcome(@import("source_legacy_terminal_ordered.zig").Outcome),
-    applyOrderedSourceProducerClosure: *const fn (*DB, @import("transaction_completion.zig").RoutedOwner, db.OrderedApplyReceipt, bool) Outcome(@import("source_producer_policy.zig").Closure),
+    applyOrderedSourceProducerClosure: *const fn (*DB, @import("transaction_completion.zig").RoutedOwner, db.OrderedApplyReceipt, bool, ?[16]u8) Outcome(@import("source_producer_policy.zig").Closure),
     recoverOrderedSourceAdmission: *const fn (self: *DB, request: types.BatchRequest, identity: db.OrderedApplyReceipt, bypass_write_gate: bool) Outcome(void),
     batchNativeFkGenerationApply: *const fn (self: *DB, req: types.BatchRequest) Outcome(void),
     pinTransferablePrimarySnapshot: *const fn (self: *DB) Outcome(DB.TransferablePrimarySnapshot),
@@ -348,6 +349,10 @@ pub const VTable = struct {
     sealBackupCohort: *const fn (self: *DB, id: []const u8, expected: @import("db/relational/integrity/topology.zig").Fence, cancellation: types.CancellationToken) Outcome(@import("db/native_backup_seal_contract.zig").Handle),
     exportBackupCohort: *const fn (self: *DB, handle: @import("db/native_backup_seal_contract.zig").Handle, id: []const u8, cancellation: types.CancellationToken) Outcome(u64),
     exportBackupCohortPortable: *const fn (self: *DB, handle: @import("db/native_backup_seal_contract.zig").Handle, writer: WriterBorrow, options: PortableExportOptions, cancellation: types.CancellationToken) Outcome(void),
+    checkTimelineMergeVectors: *const fn (*DB, Allocator, u64, []const @import("db/merge_contract.zig").TimelineDocument) Outcome(void),
+    timelineMergeDigest: *const fn (*DB, Allocator, u64, types.ByteRange, ?u64, @import("db/merge_contract.zig").VectorPublication, u64) Outcome([32]u8),
+    timelineMergeDocumentsPage: *const fn (*DB, Allocator, u64, types.ByteRange, ?[]const u8) Outcome(@import("db/merge_contract.zig").TimelinePage),
+    timelineMergeProgress: *const fn (*DB, Allocator, u64) Outcome(?@import("db/merge_contract.zig").TimelineCopy),
     mergeDocumentsPage: *const fn (self: *DB, alloc: std.mem.Allocator, byte_range: types.ByteRange, after_key: ?[]const u8) Outcome([]types.BatchWrite),
     mergeCleanupKeysPage: *const fn (self: *DB, alloc: std.mem.Allocator, byte_range: types.ByteRange, after_key: ?[]const u8) Outcome([]types.BatchWrite),
     repairVerifiedPrimarySnapshot: *const fn (alloc: std.mem.Allocator, staged: *const @import("db/generation_lifecycle.zig").StagedGeneration, namespace: [24]u8, receipt: ?db.OrderedApplyReceipt, root_generation: u64) Outcome(void),
@@ -375,7 +380,7 @@ pub const VTable = struct {
 
     beginReplicatedLegacyCompletionTransaction: *const fn (self: *DB, encoded_plan: []const u8, owner: @import("transaction_completion.zig").RoutedOwner, timestamp_ns: u64, created_at_ns: u64, retain_terminal: bool, identity: db.OrderedApplyReceipt) Outcome(@import("transactions.zig").TxnId),
     beginReplicatedTransactionScoped: *const fn (self: *DB, txn_id: @import("transactions.zig").TxnId, timestamp_ns: u64, created_at_ns: u64, participants: []const []const u8, coordinator: bool, retain_terminal: bool, identity: db.OrderedApplyReceipt, scope: ?[32]u8) Outcome(@import("transactions.zig").TxnId),
-    beginReplicatedProducerTransactionScoped: *const fn (self: *DB, txn_id: @import("transactions.zig").TxnId, timestamp_ns: u64, created_at_ns: u64, participants: []const []const u8, coordinator: bool, retain_terminal: bool, identity: db.OrderedApplyReceipt, scope: ?[32]u8, producer: @import("source_producer_policy.zig").Producer) Outcome(@import("transactions.zig").TxnId),
+    beginReplicatedProducerTransactionScoped: *const fn (self: *DB, txn_id: @import("transactions.zig").TxnId, timestamp_ns: u64, created_at_ns: u64, participants: []const []const u8, coordinator: bool, retain_terminal: bool, identity: db.OrderedApplyReceipt, scope: ?[32]u8, producer: @import("source_producer_policy.zig").Producer, worker: bool) Outcome(@import("transactions.zig").TxnId),
     writeIntents: *const fn (self: *DB, txn_id: @import("transactions.zig").TxnId, intents: []const @import("transactions.zig").WriteIntent, predicates: []const @import("transactions.zig").VersionPredicate) Outcome(void),
     writeTransaction: *const fn (self: *DB, txn_id: types.TxnId, req: types.TransactionIntentRequest) Outcome(void),
     resolveSourceTransaction: *const fn (self: *DB, command: @import("source_admission.zig").Command, status: @import("transactions.zig").TxnStatus, sync_level: types.SyncLevel, cancellation: types.CancellationToken) Outcome(void),
@@ -446,11 +451,13 @@ pub const VTable = struct {
     openDocumentReadSession: *const fn (self: *DB, alloc: std.mem.Allocator, from_key: []const u8, to_key: []const u8, opts: types.ScanOptions) Outcome(session_contract.Handle),
     openRelationalReadSessionAtSnapshot: *const fn (self: *DB, alloc: std.mem.Allocator, from_key: []const u8, to_key: []const u8, opts: types.ScanOptions, statement: ?session_contract.Handle) Outcome(session_contract.Handle),
     tryStatementReadFence: *const fn (self: *DB) Outcome(?@import("read_session_contract.zig").Handle),
+    tryRankedStatementReadFence: *const fn (self: *DB) Outcome(?@import("read_session_contract.zig").Handle),
     tryEmbeddedBackupReadFence: *const fn (self: *DB) Outcome(?@import("read_session_contract.zig").Handle),
     captureRelationalStatementSnapshotWithGraphs: *const fn (self: *DB, names: []const []const u8) Outcome(session_contract.Statement),
     relationalGraphSnapshotPage: *const fn (self: *DB, snapshot: session_contract.Handle, alloc: Allocator, request: @import("graph_read_snapshot.zig").Request) Outcome(@import("graph_read_snapshot.zig").Page),
     openDocumentReadSessionAtSnapshot: *const fn (self: *DB, alloc: Allocator, from_key: []const u8, to_key: []const u8, opts: types.ScanOptions, statement: ?session_contract.Handle) Outcome(session_contract.Handle),
     statementFenceSequence: *const fn (self: *DB, fence: session_contract.Handle) Outcome(u64),
+    captureRankedReadAtFence: *const fn (*DB, std.mem.Allocator, session_contract.Handle, @import("statement_read_fence.zig").RankedInput) Outcome(@import("statement_read_fence.zig").RankedRead),
     catchUpPendingDerivedReplay: *const fn (self: *DB) Outcome(void),
     derivedAsyncAppendDerivedBatchRecord: *const fn (self: *DB, derived_batch: @import("db/derived/derived_types.zig").DerivedBatch) Outcome(u64),
     runDerivedUntil: *const fn (self: *DB, sequence: u64) Outcome(void),
@@ -620,10 +627,10 @@ pub const VTable = struct {
     applyPublicationCaptureControl: *const fn (*DB, PublicationCapture.Control, db.OrderedApplyReceipt, @import("../api/operation.zig").RequestContext) Outcome(?PublicationCapture.Receipt),
     executeNativePublicationCaptureControl: *const fn (*DB, PublicationCapture.Control, @import("../api/operation.zig").RequestContext) Outcome(PublicationCapture.NativeOutcome),
     nativeSourcePlanControl: *const fn (*DB, @import("source_plan_control.zig").Request) Outcome(@import("source_plan_storage.zig").Status),
-    applyOrderedSourcePlanControl: *const fn (*DB, @import("source_plan_control.zig").Request, types.OrderedApplyReceipt, bool) Outcome(@import("source_plan_control.zig").Outcome),
-    applyOrderedSourceScopeControl: *const fn (*DB, @import("source_scope_control.zig").Command, types.OrderedApplyReceipt, bool) Outcome(@import("source_scope_ordered.zig").Outcome),
+    applyOrderedSourcePlanControl: *const fn (*DB, @import("source_plan_control.zig").Request, types.OrderedApplyReceipt, bool, ?[16]u8) Outcome(@import("source_plan_control.zig").Outcome),
+    applyOrderedSourceScopeControl: *const fn (*DB, @import("source_scope_control.zig").Command, types.OrderedApplyReceipt, bool, ?[16]u8) Outcome(@import("source_scope_ordered.zig").Outcome),
     orderedSourceScopeOutcome: *const fn (*DB, @import("source_scope_ordered.zig").Recovery) Outcome(@import("source_scope_ordered.zig").Outcome),
-    applyOrderedSourceRetirement: *const fn (*DB, @import("source_scope_retirement.zig").Command, types.OrderedApplyReceipt, bool) Outcome(@import("source_scope_retirement_ordered.zig").Recovery),
+    applyOrderedSourceRetirement: *const fn (*DB, @import("source_scope_retirement.zig").Command, types.OrderedApplyReceipt, bool, ?[16]u8) Outcome(@import("source_scope_retirement_ordered.zig").Recovery),
     orderedSourceRetirementOutcome: *const fn (*DB, @import("source_scope_retirement_ordered.zig").Query) Outcome(@import("source_scope_retirement_ordered.zig").Recovery),
     legacyRecoveryInventory: *const fn (*DB, Allocator, @import("source_legacy_inventory.zig").Query) Outcome(@import("source_legacy_inventory.zig").Observation),
     legacyTerminalOutcome: *const fn (*DB, @import("source_legacy_terminal_ordered.zig").Query) Outcome(@import("source_legacy_terminal_ordered.zig").Observation),
@@ -637,7 +644,7 @@ pub const VTable = struct {
     artifactPublicationHistory: *const fn (*DB, std.mem.Allocator, @import("db/artifact_publication.zig").HistoryRead, ?u64) Outcome(@import("db/artifact_publication.zig").HistoryObservation),
     nativeHistoryPage: *const fn (self: *DB, allocator: std.mem.Allocator, request: @import("history_page.zig").Request) Outcome(@import("history_page.zig").Page),
     provisionNativeHistoryAuthority: *const fn (self: *DB, expected_namespace: [24]u8) Outcome(void),
-    applyOrderedHistoryConsumerControl: *const fn (*DB, @import("history_consumer.zig").Command, types.OrderedApplyReceipt, bool) Outcome(@import("history_ordered.zig").Outcome),
+    applyOrderedHistoryConsumerControl: *const fn (*DB, @import("history_consumer.zig").Command, types.OrderedApplyReceipt, bool, ?[16]u8) Outcome(@import("history_ordered.zig").Outcome),
     historyBootstrapPage: *const fn (*DB, std.mem.Allocator, @import("history_page.zig").BootstrapRequest, ?u64) Outcome(@import("history_page.zig").BootstrapPage),
     orderedSplitHistoryCut: *const fn (*DB, @import("committed_history.zig").SplitCut.Request, u64) Outcome(?@import("committed_history.zig").SplitCut),
     orderedMergeHistoryCut: *const fn (*DB, @import("committed_history.zig").MergeCut.Request, u64) Outcome(?@import("committed_history.zig").MergeCut),
@@ -707,10 +714,18 @@ pub fn fieldsFor(comptime T: type) []const FieldLayout {
 /// Version 96 carries a recorded producer audience on graph edge reads.
 /// Version 97 carries placement and limits for private portable export scratch.
 /// Version 98 publishes a slice of enrichment definitions in one catalog operation.
-/// Version 99 keeps model replay selection and ordered admission in the storage owner.
-/// Version 100 passes the recipient LEANN mode to native snapshot repair.
-/// Version 101 adds bounded split vector capture on the leased donor.
-pub const descriptor_version: u32 = 101;
+/// Version 99 adds range-bound ranked readers and temporal reduction on pinned statements.
+/// Version 100 reports the committed row time through the caller's batch options.
+/// Version 101 keeps model replay selection and ordered admission in the storage owner.
+/// Version 102 adds the synchronous failed-prefix cursor to RankedInput.
+/// Version 103 carries per-request catalog timing in the native SearchRequest.
+/// Version 104 distinguishes missing enrollment during owner proof validation.
+/// Version 105 passes the recipient LEANN mode to native snapshot repair
+/// and adds bounded split vector capture on the leased donor.
+/// Version 106 resolves grouped unit evidence on the captured ranked reader.
+/// Version 107 adds bounded timeline merge pages and receiver progress.
+/// Version 108 preserves the ordered merge write versions and TTL sources.
+pub const descriptor_version: u32 = 110;
 pub const Descriptor = extern struct {
     version: u32 = descriptor_version,
     table_layout: native.TypeContract,
@@ -722,6 +737,7 @@ pub const Descriptor = extern struct {
     resource_manager_layout: native.TypeContract,
     prepared_owner_layout: native.TypeContract,
     prepared_allocator_layout: native.TypeContract,
+    batch_execution_options_layout: native.TypeContract,
     checked_native_atomic_layout: native.TypeContract,
     lookup_options_layout: native.TypeContract,
     row_policy_installed_layout: native.TypeContract,
@@ -943,6 +959,7 @@ pub fn validateDescriptor(descriptor: *const Descriptor) !void {
         !descriptor.resource_manager_layout.matches(resource_manager_layout) or
         !descriptor.prepared_owner_layout.matches(prepared_owner_layout) or
         !descriptor.prepared_allocator_layout.matches(prepared_allocator_layout) or
+        !descriptor.batch_execution_options_layout.matches(batch_execution_options_layout) or
         !descriptor.prepared_commit_disposition_layout.matches(prepared_commit_disposition_layout) or
         !descriptor.prepared_commit_disposition_state_layout.matches(prepared_commit_disposition_state_layout) or
         !descriptor.embedding_memo_layout.matches(embedding_memo_layout) or
@@ -1008,6 +1025,12 @@ pub const prepared_owner_layout = blk: {
     break :blk native.TypeContract.of(DB.PreparedBatchOwner);
 };
 pub const prepared_allocator_layout = native.TypeContract.of(@import("db/execution_resources.zig").PreparedRowAllocator);
+// Batch options cross the storage boundary by value in batchInternal
+// and batchPrepared. Validate field layout even if tuple size is unchanged.
+pub const batch_execution_options_layout = blk: {
+    @setEvalBranchQuota(100_000);
+    break :blk native.TypeContract.of(BatchExecutionOptions);
+};
 pub const checked_native_atomic_layout = native.TypeContract.of(@import("db/execution_resources.zig").CheckedNativeAtomic);
 pub const lookup_options_layout = blk: {
     @setEvalBranchQuota(100_000);

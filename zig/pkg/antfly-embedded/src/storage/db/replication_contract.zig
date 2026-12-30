@@ -63,6 +63,7 @@ pub const BorrowedCapture = struct {
 pub const CommitRequirements = struct {
     synchronous: bool = false,
     durable_outbox: bool = false,
+    acknowledgement: ?outbox.Acknowledgement = null,
     preflight: bool = false,
 };
 
@@ -81,6 +82,10 @@ pub const AsyncEffectMirror = struct {
             std.meta.eql(self.requirements, other.requirements) and self.publisher.vtable.equal_capture(self, other);
     }
 
+    pub fn pending(self: AsyncEffectMirror, alloc: std.mem.Allocator, from_lsn: u64, payload: []const u8) !outbox.Encoded {
+        return outbox.encodePending(alloc, from_lsn, payload, self.requirements.acknowledgement);
+    }
+
     pub fn notePublished(self: AsyncEffectMirror, lsn: u64) void {
         self.publisher.vtable.note_published(self, lsn);
     }
@@ -89,8 +94,8 @@ pub const AsyncEffectMirror = struct {
     }
 };
 
-/// Standalone compiled owners publish ordinary batches via the host. Only
-/// generated context assets need a local transactional publisher and outbox.
+/// Compiled owners use the same role gate and publisher for locally
+/// committed batches and generated assets. The database owns the outbox.
 /// Validate the native layouts before copying either borrowed callback view.
 pub const ContextAssetReplication = struct {
     mirror: ?AsyncEffectMirror = null,

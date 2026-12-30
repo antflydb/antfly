@@ -32,6 +32,15 @@ pub const RoutingBudget = struct {
         return .{ .deadline_ns = deadline_ns };
     }
 
+    /// Preserve both the deadline clock and the cancellation signal when
+    /// crossing from a request to the catalog.
+    pub fn fromRequest(request: anytype) RoutingBudget {
+        const route = RouteBudget.fromRequest(request);
+        var result = route.clock;
+        result.cancellation = route.cancellation orelse .none;
+        return result;
+    }
+
     pub fn initIo(deadline_ns: ?u64, io: ?std.Io) RoutingBudget {
         return .{ .deadline_ns = deadline_ns, .io = if (io) |value| runtime_io_abi.Borrow.init(&value) else null };
     }
@@ -83,25 +92,32 @@ pub const RoutingBudget = struct {
 /// that pinned its catalog view. The returned token borrows this pair until
 /// the synchronous dispatch and all of its attempts have finished.
 pub const AdmissionCancellation = struct {
-    const Token = @import("antfly_cancellation").CancellationToken;
+    const Token = @FieldType(RoutingBudget, "cancellation");
     request: Token,
     admission: Token,
 
-    pub fn token(self: *const AdmissionCancellation) Token {
+    pub fn token(self: *const @This()) Token {
         if (self.admission.ptr == null or std.meta.eql(self.request, self.admission)) return self.request;
         if (self.request.ptr == null) return self.admission;
-        return .{ .ptr = self, .check_fn = check, .is_cancelled_fn = cancelled };
+        return .{
+            .ptr = self,
+            .check_fn = check,
+            .is_cancelled_fn = if (self.request.is_cancelled_fn != null or self.admission.is_cancelled_fn != null) cancelled else null,
+        };
     }
 
     fn check(ptr: *const anyopaque) !void {
-        const pair: *const AdmissionCancellation = @ptrCast(@alignCast(ptr));
+        const pair: *const @This() = @ptrCast(@alignCast(ptr));
         try pair.request.check();
         try pair.admission.check();
     }
 
     fn cancelled(ptr: *const anyopaque) bool {
-        const pair: *const AdmissionCancellation = @ptrCast(@alignCast(ptr));
-        return pair.request.isCancelled() or pair.admission.isCancelled();
+        const pair: *const @This() = @ptrCast(@alignCast(ptr));
+        // Another task may poll this while a renewable admission lease is
+        // in use. Only check() can perform the fallible lease checkpoint.
+        return (pair.request.is_cancelled_fn != null and pair.request.isCancelled()) or
+            (pair.admission.is_cancelled_fn != null and pair.admission.isCancelled());
     }
 };
 

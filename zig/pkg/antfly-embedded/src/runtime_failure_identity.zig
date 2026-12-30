@@ -423,6 +423,31 @@ const mappings = [_]Mapping{
     .{ .status = .busy, .err = error.StorageBusy },
     .{ .status = .invalid_manifest, .err = error.InvalidManifest },
     .{ .status = .lite_retirement_backlog_exceeded, .err = error.LiteRetirementBacklogExceeded },
+    .{ .status = .missing_timeline_baseline, .err = error.MissingTimelineBaseline },
+    .{ .status = .incompatible_timeline, .err = error.IncompatibleTimeline },
+    .{ .status = .invalid_timeline_owner, .err = error.InvalidTimelineOwner },
+    .{ .status = .invalid_timeline_position, .err = error.InvalidTimelinePosition },
+    .{ .status = .invalid_doc_identity, .err = error.InvalidDocIdentity },
+    .{ .status = .invalid_doc_identity_namespace, .err = error.InvalidDocIdentityNamespace },
+    .{ .status = .invalid_visibility_chunk, .err = error.InvalidVisibilityChunk },
+    .{ .status = .invalid_visibility_deleted_chunk, .err = error.InvalidVisibilityDeletedChunk },
+    .{ .status = .invalid_visibility_manifest, .err = error.InvalidVisibilityManifest },
+    .{ .status = .corrupt_replay_metadata, .err = error.CorruptReplayMetadata },
+    .{ .status = .invalid_timeline_record, .err = error.InvalidTimelineRecord },
+    .{ .status = .invalid_timeline_baseline, .err = error.InvalidTimelineBaseline },
+    .{ .status = .capacity_unavailable, .err = error.CapacityUnavailable },
+    .{ .status = .timeline_version_conflict, .err = error.TimelineVersionConflict },
+    .{ .status = .timeline_artifact_epoch_changed, .err = error.TimelineArtifactEpochChanged },
+    .{ .status = .timeline_artifact_scope_changed, .err = error.TimelineArtifactScopeChanged },
+    .{ .status = .timeline_artifact_invalid_command, .err = error.TimelineArtifactInvalidCommand },
+    .{ .status = .timeline_dag_cycle, .err = error.TimelineDagCycle },
+    .{ .status = .timeline_dag_capacity, .err = error.TimelineDagCapacity },
+    .{ .status = .timeline_dag_not_ready, .err = error.TimelineDagNotReady },
+    .{ .status = .timeline_dag_owner_changed, .err = error.TimelineDagOwnerChanged },
+    .{ .status = .timeline_dag_revision_changed, .err = error.TimelineDagRevisionChanged },
+    .{ .status = .timeline_dag_busy, .err = error.TimelineDagBusy },
+    .{ .status = .timeline_dag_attempt_conflict, .err = error.TimelineDagAttemptConflict },
+    .{ .status = .timeline_dag_invalid_mutation, .err = error.TimelineDagInvalidMutation },
     .{ .status = .file_busy, .err = error.FileBusy },
     .{ .status = .version_conflict, .err = error.VersionConflict },
     .{ .status = .intent_conflict, .err = error.IntentConflict },
@@ -1202,6 +1227,9 @@ const mappings = [_]Mapping{
     .{ .status = .merge_transition_not_ready, .err = error.MergeTransitionNotReady },
     .{ .status = .private_index_target_validation_required, .err = error.PrivateIndexTargetValidationRequired },
     .{ .status = .request_conflict, .err = error.RequestConflict },
+    .{ .status = .identified_receipt_absent, .err = error.IdentifiedReceiptAbsent },
+    .{ .status = .sync_policy_unsatisfied, .err = error.SyncPolicyUnsatisfied },
+    .{ .status = .identified_batch_unsupported, .err = error.IdentifiedBatchUnsupported },
     .{ .status = .schema_in_use, .err = error.SchemaInUse },
     .{ .status = .sql_array_subscript_error, .err = error.SqlArraySubscriptError },
     .{ .status = .sql_invalid_text_representation, .err = error.SqlInvalidTextRepresentation },
@@ -1503,6 +1531,15 @@ test "seed replica policy mismatch survives compiled runtime boundaries" {
 }
 
 test "registered storage-kernel errors are unique and round trip without losing identity" {
+    const capacity = failureFromError(error.CapacityUnavailable, .storage_owner, abi.abi_version, 23);
+    try validateFailureEnvelope(capacity.status, &capacity, abi.abi_version);
+    try std.testing.expectEqual(@as(u32, 1179), @backingInt(abi.Status.checkpoint_policy_already_activated));
+    try std.testing.expectEqual(@as(u32, 1221), @backingInt(capacity.status));
+    const inference = failureFromError(error.InferenceCapacityUnavailable, .storage_owner, abi.abi_version, 23);
+    try validateFailureEnvelope(inference.status, &inference, abi.abi_version);
+    try std.testing.expectEqual(@as(u32, 1161), @backingInt(inference.status));
+    try std.testing.expectError(error.InferenceCapacityUnavailable, statusToError(inference.status));
+    try std.testing.expectError(error.CapacityUnavailable, statusToError(capacity.status));
     for ([_]anyerror{ error.InvalidDocumentCheckpoint, error.TooManyActiveJobs, error.SqlDatabaseInUse, error.ScopeRetirementChanged, error.InvalidScopeRetirement, error.SequenceAdmissionConflict, error.InvalidTableRetirementManifest, error.ExtensionOwnedObject, error.UnsupportedSqlShape }) |err| {
         const failure = failureFromError(err, .storage_owner, abi.abi_version, 23);
         try validateFailureEnvelope(failure.status, &failure, abi.abi_version);
@@ -1739,8 +1776,39 @@ test "SQL extension lifecycle boundary identities retain exact rejections" {
     }
 }
 
+test "ordered merge identity failures survive owner callbacks without a generic retry" {
+    const errors = [_]anyerror{ error.InvalidDocIdentity, error.InvalidDocIdentityNamespace, error.InvalidVisibilityChunk, error.InvalidVisibilityDeletedChunk, error.InvalidVisibilityManifest, error.CorruptReplayMetadata };
+    for (errors, 1226..) |err, number| {
+        const wire = statusFromError(err);
+        try std.testing.expectEqual(@as(u32, @intCast(number)), @backingInt(wire));
+        try std.testing.expectError(err, statusToError(wire));
+        const failure = failureFromError(err, .storage_owner, abi.abi_version, 17);
+        try validateFailureEnvelope(wire, &failure, abi.abi_version);
+    }
+}
+
+test "ordered DAG rejections retain distinct identities across the storage owner boundary" {
+    const errors = [_]anyerror{
+        error.TimelineDagCycle,
+        error.TimelineDagCapacity,
+        error.TimelineDagNotReady,
+        error.TimelineDagOwnerChanged,
+        error.TimelineDagRevisionChanged,
+        error.TimelineDagBusy,
+        error.TimelineDagAttemptConflict,
+        error.TimelineDagInvalidMutation,
+    };
+    for (errors, 1232..) |err, number| {
+        const wire = statusFromError(err);
+        try std.testing.expectEqual(@as(u32, @intCast(number)), @backingInt(wire));
+        try std.testing.expectError(err, statusToError(wire));
+        const failure = failureFromError(err, .storage_owner, abi.abi_version, 17);
+        try validateFailureEnvelope(wire, &failure, abi.abi_version);
+    }
+}
+
 test "document job failures retain distinct semantic identities at the compiled boundary" {
-    try std.testing.expectEqual(@as(u32, 97), abi.abi_version);
+    try std.testing.expectEqual(@as(u32, 101), abi.abi_version);
     try std.testing.expectEqual(@as(u32, 839), @backingInt(statusFromError(error.InvalidDocumentCheckpoint)));
     try std.testing.expectEqual(@as(u32, 840), @backingInt(statusFromError(error.TooManyActiveJobs)));
     try std.testing.expectEqual(@as(u32, 842), @backingInt(statusFromError(error.ReadTransientFailure)));

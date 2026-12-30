@@ -56,7 +56,11 @@ pub const PersistenceWake = struct {
 /// A rejected maintenance admission reports pressure without starting I/O.
 /// The host can defer competing groups or quarantine a single oversized task.
 pub const PersistenceAdmission = struct {
+    /// Available now, accounting for other groups' in-flight operations.
     max_bytes: usize,
+    /// Ceiling when the queue drains, including any active recovery permit.
+    /// A caller with only a fixed limit leaves this unset.
+    max_single_bytes: ?usize = null,
     observed_bytes: usize = 0,
     pub fn admits(self: *@This(), bytes: usize) bool {
         self.observed_bytes = bytes;
@@ -236,6 +240,8 @@ pub const DiskBatcher = struct {
     }
 };
 
+pub const ApplyProgress = enum { idle, running, ready };
+
 // StateMachine owns apply-side effects for one hosted group.
 // Implementations must consume the slices synchronously and must not retain them.
 pub const StateMachine = struct {
@@ -260,6 +266,10 @@ pub const StateMachine = struct {
             committed_entries: []const core.Entry,
             read_states: []const core.ReadState,
         ) anyerror!void,
+        /// An ordered delegate may stage the durable projection before
+        /// native application. False selects the ordinary builder. A deferred
+        /// task retains the same Ready until collection or retirement.
+        stage_projection: ?*const fn (*anyopaque, *anyopaque, core.types.GroupId, []const core.Entry) anyerror!bool = null,
         /// Optional entry-ordered apply when the delegate also owns a
         /// projection that needs the primary command's result.
         apply_ready_with_projection: ?*const fn (
@@ -272,6 +282,9 @@ pub const StateMachine = struct {
         /// True only for failures whose retained task can be safely replayed.
         /// Deferral must not publish apply/read completion. Other groups and
         /// persisted transport may continue while this group's task is held.
+        /// Pending work fences physical retirement until the same ordered
+        /// head has collected its completion on the driver.
+        apply_progress: ?*const fn (*anyopaque, core.types.GroupId) ApplyProgress = null,
         is_apply_retryable: ?*const fn (ptr: *anyopaque, group_id: core.types.GroupId, err: anyerror) bool = null,
         retire_group: ?*const fn (
             ptr: *anyopaque,
@@ -301,6 +314,11 @@ pub const StateMachine = struct {
         read_states: []const core.ReadState,
     ) !void {
         return try self.vtable.apply_ready(self.ptr, group_id, snapshot, committed_entries, read_states);
+    }
+
+    pub fn applyProgress(self: StateMachine, group_id: core.types.GroupId) ApplyProgress {
+        const progress = self.vtable.apply_progress orelse return .idle;
+        return progress(self.ptr, group_id);
     }
 
     pub fn isApplyRetryable(self: StateMachine, group_id: core.types.GroupId, err: anyerror) bool {

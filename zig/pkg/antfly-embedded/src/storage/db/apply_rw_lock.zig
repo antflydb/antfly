@@ -62,6 +62,7 @@ pub const ApplyRwLock = struct {
     // not generate events. Holder fields belong to the exclusive owner.
     trace_id: u64 = 0,
     trace_holder: u64 = 0,
+    trace_reader_debt_ns: AtomicU64 = .init(0),
     trace_batch: ?u64 = null,
 
     fn traceQueued(self: *@This(), caller: usize) u64 {
@@ -75,6 +76,7 @@ pub const ApplyRwLock = struct {
 
     fn traceAcquired(self: *@This(), id: u64) void {
         if (self.trace_id == 0) return;
+        self.trace_reader_debt_ns.store(0, .monotonic);
         self.trace_holder = id;
         self.trace_batch = stall.currentBatch();
         std.log.info("antfly_stall_apply event=acquired lock={d} op={d} batch={?d} operation={s} at_ns={d}", .{
@@ -169,7 +171,7 @@ pub const ApplyRwLock = struct {
 
     pub fn lockShared(self: *@This()) void {
         if (self.io) |io| {
-            self.lockSharedWithIo(io, null, true) catch unreachable;
+            self.lockSharedWithIo(io, null, null, true) catch unreachable;
             return;
         }
         const started_ns = monotonicNs();
@@ -192,6 +194,11 @@ pub const ApplyRwLock = struct {
         return self.state.load(.acquire) & writer_bit != 0;
     }
 
+    /// Diagnostic sample only. Callers still have to acquire the lock.
+    pub fn sharedHoldersPresent(self: *const ApplyRwLock) bool {
+        return self.state.load(.acquire) & ~writer_bit != 0;
+    }
+
     pub fn tryLockShared(self: *@This()) bool {
         return self.tryLockSharedQueued(false);
     }
@@ -212,10 +219,28 @@ pub const ApplyRwLock = struct {
     /// unbound locks. Callback-only cancellation retains bounded checks;
     /// backend task cancellation wakes the futex itself.
     pub fn lockSharedIo(self: *@This(), io: std.Io, cancellation: anytype) (std.Io.Cancelable || error{Cancelled})!void {
-        return self.lockSharedWithIo(self.io orelse io, cancellation, false);
+        return self.lockSharedWithIo(self.io orelse io, cancellation, null, false);
     }
 
-    fn lockSharedWithIo(self: *@This(), io: std.Io, cancellation: anytype, comptime uncancelable: bool) !void {
+    /// Search deadlines use platform monotonic time. Convert the remaining
+    /// duration to the owner's clock only if the reader actually has to park.
+    pub fn lockSharedControlled(self: *@This(), cancellation: anytype, deadline_ns: ?u64) !void {
+        if (cancellation == null and deadline_ns == null) return self.lockShared();
+        if (comptime builtin.os.tag == .freestanding or builtin.single_threaded) {
+            const priority = self.registerReader();
+            defer self.unregisterReader(priority);
+            while (true) {
+                if (cancellation) |token| if (token.isCancelled()) return error.Cancelled;
+                if (deadline_ns) |end| if (monotonicNs() >= end) return error.Timeout;
+                if (self.tryLockSharedQueued(priority)) return;
+                std.atomic.spinLoopHint();
+            }
+        }
+        const io = self.io orelse std.Io.Threaded.global_single_threaded.io();
+        return self.lockSharedWithIo(io, cancellation, deadline_ns, false);
+    }
+
+    fn lockSharedWithIo(self: *@This(), io: std.Io, cancellation: anytype, deadline_ns: anytype, comptime uncancelable: bool) !void {
         const started_ns = ioMonotonicNs(io);
         const priority = self.registerReader();
         defer self.unregisterReader(priority);
@@ -226,9 +251,19 @@ pub const ApplyRwLock = struct {
             // changes the expected value and prevents parking on a lost wake.
             const epoch = self.wake_epoch.load(.acquire);
             if (cancellation) |token| if (token.isCancelled()) return error.Cancelled;
+            const remaining: ?u64 = if (deadline_ns) |end| end -| monotonicNs() else null;
+            if (comptime @TypeOf(deadline_ns) != @TypeOf(null)) {
+                if (remaining) |ns| if (ns == 0) return error.Timeout;
+            }
             if (self.tryLockSharedQueued(priority)) break;
             contended = true;
-            try self.waitForLock(io, epoch, cancellation != null, null, uncancelable);
+            // A callback has no wake registration. Continue polling even if
+            // the caller supplied a much later deadline.
+            const until: ?std.Io.Clock.Timestamp = if (remaining) |ns| .fromNow(io, .{
+                .raw = .fromNanoseconds(if (cancellation != null) @min(ns, std.time.ns_per_ms) else ns),
+                .clock = .awake,
+            }) else null;
+            try self.waitForLock(io, epoch, cancellation != null, until, uncancelable);
         }
         if (contended) {
             _ = self.shared_contended_calls.fetchAdd(1, .monotonic);
@@ -329,14 +364,46 @@ pub const ApplyRwLock = struct {
     // thread-local acquisition stack or holding up the wake for logging.
     pub fn unlockSharedFrom(self: *@This(), caller: usize) void {
         const id = self.trace_id;
+        // Sample before release. A concurrent arrival can invalidate the
+        // sample, so only emit if this really was the last reader.
+        const queued = if (id != 0 and self.state.load(.monotonic) & ~writer_bit == 1)
+            self.trace_reader_debt_ns.swap(0, .monotonic)
+        else
+            0;
         const previous = self.state.fetchSub(1, .release);
         std.debug.assert(previous & ~writer_bit != 0);
-        if (previous != writer_bit + 1) return;
+        if (previous & ~writer_bit != 1) return;
+        const wake = previous == writer_bit + 1;
+        if (!wake and queued == 0) return;
         const end = if (id == 0) 0 else platform_time.monotonicNs();
-        self.signal();
-        if (id != 0) std.log.info("antfly_stall_last_reader lock={d} activity={s} caller=0x{x} at_ns={d}", .{
-            id, stall.currentActivity(), caller, end,
+        if (wake) self.signal();
+        if (id != 0 and (wake or end -| queued >= std.time.ns_per_ms)) std.log.info("antfly_stall_last_reader lock={d} activity={s} caller=0x{x} at_ns={d} deferred_ns={d}", .{
+            id, stall.currentActivity(), caller, end, if (queued == 0) 0 else end -| queued,
         });
+    }
+
+    // Diagnostic sample only. No admission decision uses these observations.
+    pub fn traceDeferral(self: *ApplyRwLock, comptime stage: []const u8, index: u64) void {
+        if (self.trace_id == 0) return;
+        const state = self.state.load(.acquire);
+        if (state & ~writer_bit != 0 and self.trace_reader_debt_ns.load(.monotonic) == 0)
+            _ = self.trace_reader_debt_ns.cmpxchgStrong(0, platform_time.monotonicNs(), .monotonic, .monotonic);
+        stall.deferredWithState(stage, self.trace_id, index, state & ~writer_bit, state & writer_bit != 0, self.exclusive_waiters.load(.acquire), self.priority_shared_waiters.load(.acquire));
+    }
+
+    /// Every phase of ordered apply competes with reader acquisition. Only
+    /// isolated workers may register bounded writer intent to drain readers.
+    pub fn admitOrdered(self: *@This(), worker: bool, fallback: ?std.Io) !void {
+        if (self.tryLockExclusive()) return;
+        if (!worker) return error.WriterLocked;
+        const io = self.io orelse fallback orelse return error.WriterLocked;
+        self.lockExclusiveDeadlineIo(io, .fromNow(io, .{
+            .raw = .fromMilliseconds(10),
+            .clock = .awake,
+        })) catch |err| switch (err) {
+            error.Timeout => return error.WriterLocked,
+            else => return err,
+        };
     }
 
     pub fn tryLockExclusive(self: *@This()) bool {
@@ -458,6 +525,23 @@ test "apply rw lock exclusive blocks while shared held" {
     defer lock.unlockShared();
 
     try std.testing.expect(!lock.tryLockExclusive());
+}
+
+test "apply rw lock VOPR deferred observation never registers a writer or wakes an absent waiter" {
+    var runtime = try LockVoprHarness.vopr.vopr_io.VoprIo.init(.{});
+    defer runtime.deinit();
+    var lock: ApplyRwLock = .{ .trace_id = 1, .io = runtime.io() };
+    lock.lockShared();
+    const epoch = lock.wake_epoch.load(.seq_cst);
+    lock.traceDeferral("close_apply", 7);
+    try std.testing.expect(lock.tryLockShared());
+    lock.unlockShared();
+    try std.testing.expect(lock.trace_reader_debt_ns.load(.monotonic) != 0);
+    lock.unlockShared();
+    try std.testing.expectEqual(@as(u64, 0), lock.trace_reader_debt_ns.load(.monotonic));
+    try std.testing.expectEqual(epoch, lock.wake_epoch.load(.seq_cst));
+    try std.testing.expect(lock.tryLockExclusive());
+    lock.unlockExclusive();
 }
 
 test "apply rw lock failed exclusive try does not poison future shared or exclusive lock" {
@@ -1011,5 +1095,59 @@ test "apply rw lock VOPR unlock before parking does not lose its wake" {
     try harness.drain();
     try future.await(io);
     try std.testing.expectEqual(start, std.Io.Clock.awake.now(io).nanoseconds);
+    try runtime.ensureNoCapabilityViolation();
+}
+
+test "apply rw lock VOPR ordered worker drains overlapping readers without blocking driver" {
+    var runtime = try LockVoprHarness.vopr.vopr_io.VoprIo.init(.{});
+    defer runtime.deinit();
+    const io = runtime.io();
+    var harness: LockVoprHarness = .{ .runtime = &runtime };
+    defer harness.deinit();
+    for ([_]bool{ false, true }) |expire| {
+        var lock: ApplyRwLock = .{ .io = io };
+        lock.lockShared();
+        try std.testing.expectError(error.WriterLocked, lock.admitOrdered(false, io));
+        try std.testing.expectEqual(0, lock.exclusive_waiters.load(.acquire));
+        var held = true;
+        var future = io.async(struct {
+            fn run(gate: *ApplyRwLock) anyerror!void {
+                try gate.admitOrdered(true, null);
+                gate.unlockExclusive();
+            }
+        }.run, .{&lock});
+        defer {
+            if (held) lock.unlockShared();
+            _ = runtime.cancelAndDrainTasksForTeardown(std.testing.allocator, 64) catch @panic("lock cleanup failed");
+            _ = future.cancel(io) catch {};
+        }
+        _ = try harness.park(future);
+        try std.testing.expect(!lock.tryLockExclusive());
+        try std.testing.expect(!lock.tryLockShared());
+        try std.testing.expectEqual(1, lock.exclusive_waiters.load(.acquire));
+        // Both transitions are legal. Canonical order depends on stable
+        // task IDs, so deliberately exercise both schedules.
+        harness.enabled.items.clearRetainingCapacity();
+        if (!expire) {
+            lock.unlockShared();
+            held = false;
+        }
+        try runtime.scheduler().enumerateReady(&harness.enabled, std.testing.allocator);
+        const action = if (expire) "vopr-io.time_advance" else "vopr-io.futex_wake";
+        for (harness.enabled.items.items) |transition| {
+            if (!std.mem.eql(u8, transition.name, action)) continue;
+            try runtime.scheduler().executeReady(transition.id, &harness.events, std.testing.allocator);
+            break;
+        } else return error.MissingAdmissionTransition;
+        try harness.drain();
+        if (expire) {
+            try std.testing.expectError(error.WriterLocked, future.await(io));
+            lock.unlockShared();
+            held = false;
+        } else try future.await(io);
+        try std.testing.expectEqual(0, lock.exclusive_waiters.load(.acquire));
+        try std.testing.expect(lock.tryLockShared());
+        lock.unlockShared();
+    }
     try runtime.ensureNoCapabilityViolation();
 }

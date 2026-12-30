@@ -668,6 +668,11 @@ fn encodeHeader(payload: *std.ArrayListUnmanaged(u8), alloc: Allocator, record: 
     try payload.append(alloc, @bitCast(fields));
 }
 
+/// Exact encoded length for one nonempty list of changed documents.
+pub fn changedDocumentsSize(count: usize, key_bytes: usize) usize {
+    return binary_header_size + @sizeOf(u32) * (count + 1) + key_bytes;
+}
+
 pub fn encodeRecord(alloc: Allocator, record: Record) ![]u8 {
     var payload = std.ArrayListUnmanaged(u8).empty;
     errdefer payload.deinit(alloc);

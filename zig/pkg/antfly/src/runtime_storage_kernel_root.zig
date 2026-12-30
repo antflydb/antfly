@@ -17,6 +17,11 @@
 
 pub const antfly_sources = @import("source_owner_storage.zig");
 
+// This archive owns durable projection. Trace it independently of the pause fixture.
+const build_options = @import("build_options");
+pub const trace_ordered_projection = @hasDecl(build_options, "statement_terminal_trace") and build_options.statement_terminal_trace;
+pub const statement_test_faults = @hasDecl(build_options, "statement_test_faults") and build_options.statement_test_faults;
+
 const std = @import("std");
 
 const bridge = @import("runtime_bridge.zig");
@@ -217,6 +222,7 @@ comptime {
     exportInternal(&storage_kernel_exports.dataApplyPreparedSnapshotDestroy, "antfly_data_apply_prepared_snapshot_destroy");
     exportInternal(&storage_kernel_exports.dataApplyStoreLatest, "antfly_data_apply_store_latest");
     exportInternal(&storage_kernel_exports.dataApplyStoreLatestForTransition, "antfly_data_apply_store_latest_for_transition");
+    exportInternal(&storage_kernel_exports.dataApplyStoreLegacyBatchAdmission, "antfly_data_apply_store_legacy_batch_admission");
     exportInternal(&storage_kernel_exports.dataApplyStoreRaftBatchProtocolVersion, "antfly_data_apply_store_raft_batch_protocol_version");
     exportInternal(&storage_kernel_exports.dataApplyStoreProjection, "antfly_data_apply_store_projection");
     exportInternal(&storage_kernel_exports.dataApplyStoreReconcileOwner, "antfly_data_apply_store_reconcile_owner");
@@ -244,6 +250,11 @@ comptime {
     exportInternal(&storage_kernel_exports.storageOwnerBatchBorrowedDocuments, "antfly_storage_owner_batch_borrowed_documents");
     exportInternal(&storage_kernel_exports.storageOwnerReplicatedBatchJson, "antfly_storage_owner_replicated_batch_json");
     exportInternal(&storage_kernel_exports.storageOwnerTimestampedBatchAtRaftEntry, "antfly_storage_owner_timestamped_batch_at_raft_entry");
+    exportInternal(&storage_kernel_exports.storageOwnerStatementSuccessor, "antfly_storage_owner_statement_successor");
+    exportInternal(&storage_kernel_exports.storageOwnerStatementParent, "antfly_storage_owner_statement_parent");
+    exportInternal(&storage_kernel_exports.storageOwnerStatementProgress, "antfly_storage_owner_statement_progress");
+    exportInternal(&storage_kernel_exports.storageOwnerStatementParticipant, "antfly_storage_owner_statement_participant");
+    exportInternal(&storage_kernel_exports.storageOwnerStatementAtRaftEntry, "antfly_storage_owner_statement_at_raft_entry");
     exportInternal(&storage_kernel_exports.storageOwnerReplicatedBatchAtRaftEntryJson, "antfly_storage_owner_replicated_batch_at_raft_entry_json");
     exportInternal(&storage_kernel_exports.storageOwnerNativeSourcePlanControl, "antfly_storage_owner_native_source_plan_control");
     exportInternal(&storage_kernel_exports.storageOwnerOrderedSourcePlanControl, "antfly_storage_owner_ordered_source_plan_control");

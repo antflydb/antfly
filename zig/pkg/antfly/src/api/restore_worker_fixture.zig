@@ -666,7 +666,7 @@ fn runRewriteWithFailure(comptime Driver: type, invalid_tail: bool, non_raft: bo
         // v1 rows remain physically present but no active/read definition
         // names their epoch. Admission must include the native history map.
         if (i == 0) try original.setSchemaJson(alloc, active_schema);
-        records[i] = .{ .table_id = 10 + i, .name = name, .schema_json = if (i == 0) active_schema else schema };
+        records[i] = .{ .table_id = 10 + i, .requires_statement_timeline = i == 2, .name = name, .schema_json = if (i == 0) active_schema else schema };
         ranges[i] = .{ .table_id = 10 + i, .group_id = 20 + i, .range_id = 20 + i, .doc_identity_shard_id = 120 + i, .doc_identity_range_id = 220 + i, .start_key = "" };
         try svc.upsertTable(records[i]);
         try svc.upsertRange(ranges[i]);
@@ -676,7 +676,7 @@ fn runRewriteWithFailure(comptime Driver: type, invalid_tail: bool, non_raft: bo
         fixture.cache_paths[i] = try std.fmt.allocPrint(a, "{s}/decoder-{d}", .{ root, i });
     }
     try svc.runRound();
-    var plan = try @import("relational_rewrite_admission.zig").build(a, plan_id, &records, &ranges, "parent", proposed, &fixture);
+    var plan = try @import("relational_rewrite_admission.zig").build(a, plan_id, &records, &ranges, "parent", proposed, &fixture, server.cfg.deployment_mode);
     if (empty_generation) {
         const targets = try a.dupe(stages.Target, plan.targets);
         for (targets) |*target| {
@@ -1130,7 +1130,7 @@ pub fn runWithPolicy(comptime Driver: type, invalid_child: bool, override: ?http
     const aggregate_bytes = try std.json.Stringify.valueAlloc(a, aggregate, .{});
     var aggregate_digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(aggregate_bytes, &aggregate_digest, .{});
-    var plan = (try driver.buildPlan(a, plan_id, aggregate_digest, sources[0..fixture.owner_count], &.{}, &.{}, "fail_if_exists")).plan.?;
+    var plan = (try driver.buildPlan(a, plan_id, aggregate_digest, sources[0..fixture.owner_count], &.{}, &.{}, "fail_if_exists", .standalone)).plan.?;
     plan.source_location = location;
     plan.source_connection = "test-backups";
     const command = try std.json.Stringify.valueAlloc(a, stages.Command{ .id = plan.id, .action = .reserve, .plan = plan }, .{});
@@ -1607,7 +1607,7 @@ fn runPopulationPublicMode(comptime Driver: type, case_id: []const u8, document:
     const source_writes = try a.alloc(db.types.BatchWrite, profile.rows.len);
     for (profile.rows, source_writes) |row, *write| write.* = .{ .key = row.key, .value = try std.json.Stringify.valueAlloc(a, row.value, .{}) };
     try original.batch(.{ .timestamp_ns = 42, .writes = source_writes });
-    inputs.records[0] = .{ .table_id = 7, .name = "usage_records", .schema_json = schema, .indexes_json = "{}" };
+    inputs.records[0] = .{ .table_id = 7, .requires_statement_timeline = document, .name = "usage_records", .schema_json = schema, .indexes_json = "{}" };
     inputs.reads[0] = @import("antfly_source_root").antfly_sources.table_reads.BoundTableReadSource.init("usage_records", 7, &original, read_gate.alreadyReadSafeBarrier());
     inputs.records[1] = .{ .table_id = 0, .name = "" };
     inputs.reads[1] = @import("antfly_source_root").antfly_sources.table_reads.BoundTableReadSource.init("", 0, &original, read_gate.alreadyReadSafeBarrier());

@@ -20,6 +20,7 @@ import os
 import re
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
@@ -34,6 +35,7 @@ from conftest import (
     StatefulAntflyServer,
     internal_service_headers,
     lookup_key_path,
+    observe_committed_create,
     raise_request_error_with_logs,
     resolve_binary_path,
     wait_for_server,
@@ -41,6 +43,7 @@ from conftest import (
 )
 from helpers import wait_until
 from port_reservations import find_free_port
+from test_hourly_statement import exact_hourly_total, fresh_roster, hourly_query_result
 
 pytestmark = pytest.mark.postgres_integration
 
@@ -3234,6 +3237,96 @@ def test_postgres_bootstraps_and_streams_to_writable_iceberg(
         server.stop()
 
 
+@pytest.mark.skipif(
+    os.environ.get("ANTFLY_TEST_PARK_ORDERED_CONTROL") != "1",
+    reason="requires the isolated owner-control worker fault",
+)
+def test_changefeed_control_apply_allows_other_groups():
+    binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
+    server = StatefulAntflyServer(binary, "127.0.0.1", 0, auth_enabled=True)
+    try:
+        base = server.api_url
+        auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        with requests.Session() as client, requests.Session() as feeder:
+            client.auth = feeder.auth = auth
+            groups = {}
+            for table in ("captured", "sibling"):
+                _create_feed_table(client, base, table)
+                groups[table] = _published_feed_roster(client, base, table)
+            assert groups["captured"].isdisjoint(groups["sibling"])
+            feeds = f"{base}/changefeeds"
+            with server.data_log_path.open("rb") as log, ThreadPoolExecutor(1) as pool:
+                log.seek(0, 2)
+                attempts = []
+                pending = pool.submit(
+                    _changefeed_call,
+                    feeder,
+                    "POST",
+                    feeds,
+                    attempts=attempts,
+                    headers={"Idempotency-Key": "captured"},
+                    json={
+                        "tables": ["captured"],
+                        "start": "snapshot_then_changes",
+                        "include": "rows",
+                    },
+                )
+                evidence = b""
+                deadline = time.monotonic() + 20
+                while not (
+                    parked := re.search(
+                        rb"ordered control parked group=(\d+) index=(\d+)\b", evidence
+                    )
+                ):
+                    if pending.done():
+                        pytest.fail(
+                            f"control was never parked, HTTP {pending.result().status_code}"
+                        )
+                    assert time.monotonic() < deadline, "control was never parked"
+                    evidence += log.read()
+                    time.sleep(0.01)
+                assert int(parked[1]) in groups["captured"]
+                sibling = f"{base}/tables/sibling"
+                committed = client.post(
+                    f"{sibling}/batch",
+                    json={
+                        "inserts": {"s": {"phase": "live"}},
+                        "sync_level": "full_index",
+                    },
+                    timeout=10,
+                )
+                assert committed.status_code == 201, committed.text
+                assert committed.json()["status"] == "committed"
+                row = client.get(
+                    f"{sibling}/documents/s",
+                    params={"consistency": "read_index"},
+                    timeout=10,
+                )
+                assert row.status_code == 200 and row.json()["phase"] == "live", (
+                    row.text
+                )
+                resumed = (
+                    b"ordered control resumed group="
+                    + parked[1]
+                    + b" index="
+                    + parked[2]
+                )
+                evidence += log.read()
+                assert resumed not in evidence
+                try:
+                    admitted = pending.result(timeout=35)
+                except Exception as exc:
+                    exc.add_note(
+                        f"control resumed={resumed in log.read()} "
+                        f"last POST attempts (result, ms)={attempts[-12:]}"
+                    )
+                    raise
+                assert resumed in log.read()
+                _changefeed_call(client, "DELETE", f"{feeds}/{admitted.json()['id']}")
+    finally:
+        server.stop()
+
+
 def test_public_changefeed_bootstraps_multiple_partitions_and_replays():
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     table = f"multi_partition_feed_{time.time_ns()}"
@@ -3242,13 +3335,70 @@ def test_public_changefeed_bootstraps_multiple_partitions_and_replays():
         with requests.Session() as client:
             client.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
             table_url = f"{server.api_url}/tables/{table}"
-            created_table = client.post(table_url, json={"num_shards": 3}, timeout=30)
-            assert created_table.status_code in (200, 201), created_table.text
+            _create_feed_table(client, server.api_url, table)
+
+            def restart():
+                # The first page remains unacknowledged. Reopen the same store
+                # and require the exact page and cursor on the recovered cut.
+                server.restart()
+                return server.api_url
+
             _exercise_partitioned_changefeed(
-                client, server.api_url, table, server.debug_logs
+                client, server.api_url, table, server.debug_logs, restart=restart
             )
+
+            table_url = f"{server.api_url}/tables/{table}"
+            # The feed is gone. Overwrite the same key on its original shard.
+            # A missing ordered receipt must not strand the next row entry.
+            write = client.post(
+                f"{table_url}/batch",
+                json={
+                    "inserts": {"post-cut": {"phase": "resumed"}},
+                    "sync_level": "full_index",
+                },
+                timeout=15,
+            )
+            assert write.status_code == 201, write.text
+            assert write.json()["status"] == "committed", write.text
+            row = client.get(
+                f"{table_url}/documents/post-cut",
+                params={"consistency": "read_index", "fields": "phase"},
+                timeout=10,
+            )
+            assert row.status_code == 200, row.text
+            assert row.json()["phase"] == "resumed"
     finally:
         server.stop()
+
+
+def _create_feed_table(client, base, table):
+    url = f"{base}/tables/{table}"
+    reply = client.post(url, json={"num_shards": 3}, timeout=30)
+    if reply.status_code == 202:
+
+        def check(observed):
+            assert observed.status_code == 200, observed.text
+            return observed.json()
+
+        observe_committed_create(
+            table, reply.json(), lambda: client.get(url, timeout=5), check
+        )
+    else:
+        assert reply.status_code in (200, 201), reply.text
+
+
+def _published_feed_roster(client, base, table, shards=3):
+    reply = client.post(
+        f"{base}/tables/{table}/query",
+        json={
+            "limit": 0,
+            "count": True,
+            "profile": True,
+            "aggregations": {"phases": {"type": "terms", "field": "phase"}},
+        },
+        timeout=15,
+    )
+    return fresh_roster(reply, shards)
 
 
 def _exercise_partitioned_changefeed(
@@ -3265,14 +3415,39 @@ def _exercise_partitioned_changefeed(
     seeds = {f"{letter}-seed": {"phase": "snapshot"} for letter in "amz"}
     table_url = f"{base}/tables/{table}"
 
-    def write(rows):
+    def write(rows, *, sync_level="write"):
         return client.post(
             f"{table_url}/batch",
-            json={"inserts": rows, "sync_level": "write"},
+            json={"inserts": rows, "sync_level": sync_level},
             timeout=15,
         )
 
-    write(seeds).raise_for_status()
+    groups = _published_feed_roster(client, base, table)
+    # The cold DAG case exercises cycle rejection after a write-level seed.
+    sync_level = "full_index" if rejected_cycle is None else "write"
+    seeded = write(seeds, sync_level=sync_level)
+    seeded.raise_for_status()
+    if sync_level == "full_index":
+        assert seeded.status_code == 201, seeded.text
+        assert seeded.json()["status"] == "committed", seeded.text
+        # Ask the same authenticated owners for a primary count and page.
+        # All three forms must carry a complete cut even without a ranked index.
+        for options, ids in (
+            ({"count": True}, []),
+            ({"limit": 0}, []),
+            (
+                {"offset": 1, "limit": 2, "order_by": [{"field": "_id"}]},
+                ["m-seed", "z-seed"],
+            ),
+        ):
+            reply = client.post(
+                f"{table_url}/query", json={"profile": True, **options}, timeout=15
+            )
+            assert fresh_roster(reply, 3) == groups
+            result, issue = hourly_query_result(reply.json())
+            assert issue is None and exact_hourly_total(result, len(seeds)), result
+            hits = result["hits"].get("hits") or []
+            assert [hit["_id"] for hit in hits] == ids
     table_state = client.get(table_url, timeout=10)
     table_state.raise_for_status()
     assert len(table_state.json()["shards"]) == 3
@@ -3307,7 +3482,8 @@ def _exercise_partitioned_changefeed(
         next_cursor = reply.headers["Antfly-Changefeed-Cursor"]
         if page_number == 0:
             if restart is not None:
-                feed = f"{restart()}/changefeeds/{enrollment['id']}"
+                base = restart()
+                feed = f"{base}/changefeeds/{enrollment['id']}"
             replay = call("GET", f"{feed}/events", params={"after": cursor, "limit": 1})
             assert replay.content == reply.content
             assert replay.headers["Antfly-Changefeed-Cursor"] == next_cursor
@@ -3337,6 +3513,9 @@ def _exercise_partitioned_changefeed(
     else:
         pytest.fail(debug_logs())
     call("DELETE", feed)
+    # A restarted voter must still publish each original group through
+    # the native timeline after enrollment, acknowledgment and removal.
+    assert _published_feed_roster(client, base, table) == groups
 
 
 def test_public_changefeed_multiple_tables_use_independent_row_filters():
@@ -3460,7 +3639,7 @@ def test_public_changefeed_multiple_tables_use_independent_row_filters():
         server.stop()
 
 
-def _changefeed_call(client, method, url, *, timeout=15, **options):
+def _changefeed_call(client, method, url, *, timeout=15, attempts=None, **options):
     deadline = time.monotonic() + max(30, timeout)
     replay_safe = method == "GET" or (
         method == "POST" and options.get("headers", {}).get("Idempotency-Key")
@@ -3473,16 +3652,23 @@ def _changefeed_call(client, method, url, *, timeout=15, **options):
                 f"{method} {url} exceeded the changefeed retry deadline "
                 f"(last response: {last_unavailable})"
             )
+        started = time.monotonic()
         try:
             reply = client.request(
                 method, url, timeout=min(timeout, remaining), **options
             )
         except requests.ReadTimeout:
+            if attempts is not None:
+                attempts.append(("timeout", round((time.monotonic() - started) * 1000)))
             # Enrollment may already have committed. Reuse the exact key and
             # definition so the server returns its original receipt.
             if not replay_safe or time.monotonic() >= deadline:
                 raise
             continue
+        if attempts is not None:
+            attempts.append(
+                (reply.status_code, round((time.monotonic() - started) * 1000))
+            )
         retryable = reply.status_code == 503 or (
             reply.status_code == 409 and "changefeed_retry_required" in reply.text
         )

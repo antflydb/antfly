@@ -33,6 +33,94 @@ pub fn participantIdForGroup(alloc: std.mem.Allocator, table_name: []const u8, g
     return try std.fmt.allocPrint(alloc, "{s}{x:0>8}:{s}:{d}", .{ table_participant_v2_prefix, table_name.len, table_name, group_id });
 }
 
+/// The ordinary one-table roster uses the owner table name. A transaction
+/// spanning tables instead binds each group to its own catalog lineage.
+/// WAL apply must reconstruct this exact name without consulting live routes.
+/// These are control records only, never general-purpose routing locators.
+pub const StatementMember = struct {
+    lineage: [16]u8,
+    group_id: u64,
+
+    const prefix = "statement:";
+    const suffix_len = 32 + 1 + 16;
+
+    pub fn allocId(self: @This(), a: std.mem.Allocator) ![]u8 {
+        if (self.group_id == 0 or std.mem.allEqual(u8, &self.lineage, 0)) return error.InvalidTimelineOwner;
+        return std.fmt.allocPrint(a, prefix ++ "{s}:{x:0>16}", .{ std.fmt.bytesToHex(self.lineage, .lower), self.group_id });
+    }
+
+    pub fn parse(raw: []const u8) ?@This() {
+        if (raw.len != prefix.len + suffix_len or !std.mem.startsWith(u8, raw, prefix)) return null;
+        const body = raw[prefix.len..];
+        if (body[32] != ':') return null;
+        for (body, 0..) |c, i| {
+            if (i != 32 and !std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return null;
+        }
+        var member: @This() = undefined;
+        _ = std.fmt.hexToBytes(&member.lineage, body[0..32]) catch return null;
+        member.group_id = std.fmt.parseUnsigned(u64, body[33..], 16) catch return null;
+        if (member.group_id == 0 or std.mem.allEqual(u8, &member.lineage, 0)) return null;
+        return member;
+    }
+};
+
+pub fn validAcknowledgement(id: []const u8) bool {
+    return parseParticipantRef(id) != null or StatementMember.parse(id) != null;
+}
+
+/// Classify the whole list before dispatch. A qualified ID and an
+/// ordinary participant can never belong to the same transaction.
+pub fn decodeExplicitRoster(
+    names: []const []const u8,
+    allow_seal: bool,
+    groups: *[64]u64,
+    lineages: ?*[64][16]u8,
+) error{InvalidTxnRequest}!bool {
+    if (names.len == 0) return false;
+    if (!std.mem.startsWith(u8, names[0], StatementMember.prefix)) {
+        for (names[1..]) |id| if (std.mem.startsWith(u8, id, StatementMember.prefix)) return error.InvalidTxnRequest;
+        return false;
+    }
+    if (names.len > groups.len) return error.InvalidTxnRequest;
+    var first: [16]u8 = undefined;
+    var distinct = false;
+    for (names, 0..) |id, i| {
+        const member = StatementMember.parse(id) orelse return error.InvalidTxnRequest;
+        if (std.mem.indexOfScalar(u64, groups[0..i], member.group_id) != null) return error.InvalidTxnRequest;
+        groups[i] = member.group_id;
+        if (lineages) |all| all[i] = member.lineage;
+        if (i == 0) first = member.lineage else if (!std.meta.eql(first, member.lineage)) {
+            distinct = true;
+        }
+    }
+    if (!distinct and !(allow_seal and names.len == 1)) return error.InvalidTxnRequest;
+    return true;
+}
+
+/// Called both on the original BEGIN/ACK and on durable participant readback.
+/// A one-member ACK is the coordinator seal, even for a mixed roster.
+pub fn resolveStatementRoster(
+    a: std.mem.Allocator,
+    table: []const u8,
+    names: []const []const u8,
+    groups: *[64]u64,
+    lineages: *[64][16]u8,
+) !void {
+    if (names.len == 0 or names.len > groups.len) return error.InvalidTimelineDecision;
+    groups.* = @splat(0);
+    lineages.* = @splat(@splat(0));
+    if (decodeExplicitRoster(names, true, groups, lineages) catch return error.InvalidTimelineDecision) return;
+    for (names, 0..) |name, i| {
+        const ref = parseParticipantRef(name) orelse return error.InvalidTimelineDecision;
+        const canonical = try participantIdForGroup(a, table, ref.group_id);
+        defer a.free(canonical);
+        if (!std.mem.eql(u8, name, canonical)) return error.InvalidTimelineDecision;
+        groups[i] = ref.group_id;
+        if (groups[i] == 0 or std.mem.indexOfScalar(u64, groups[0..i], groups[i]) != null)
+            return error.InvalidTimelineDecision;
+    }
+}
+
 pub const table_participant_prefix = "table:";
 pub const table_participant_v3_prefix = "table3:";
 pub const group_participant_marker = ":group:";

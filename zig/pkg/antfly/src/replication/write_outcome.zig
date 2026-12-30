@@ -79,6 +79,7 @@ pub fn classifyBatchFailure(err: anyerror) ?Outcome {
         // reported a prior commit. Neither case permits stateless replay.
         error.AbortDecisionNotDurable,
         error.CommitDecisionUnknown,
+        error.DurabilityOutcomeUnknown,
         error.ReadUnavailable,
         error.RaftBatchWriteOutcomeUnknown,
         error.RaftBatchWritePartialOutcome,
@@ -124,7 +125,7 @@ test "stateless retry requires evidence of rejection" {
     }
     try std.testing.expectEqual(Outcome.committed, batchFailure(error.CommitVisibilityNotSatisfied));
     try std.testing.expectEqual(Outcome.applied, batchFailure(error.HASyncCommitWaitLimitExceeded));
-    for ([_]anyerror{ error.RaftBatchWriteOutcomeUnknown, error.AbortDecisionNotDurable, error.CommitDecisionUnknown }) |err|
+    for ([_]anyerror{ error.RaftBatchWriteOutcomeUnknown, error.AbortDecisionNotDurable, error.CommitDecisionUnknown, error.DurabilityOutcomeUnknown }) |err|
         try std.testing.expectEqual(Outcome.unknown, classifyBatchFailure(err).?);
     for ([_]Outcome{ .committed, .applied, .unknown }) |stage| try std.testing.expect(!stage.mayResubmit());
 }

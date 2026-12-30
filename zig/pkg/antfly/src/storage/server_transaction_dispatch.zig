@@ -65,6 +65,16 @@ pub fn applyReplicatedTransactionMutationAtRaftEntry(
         return adapter.normalizeOrderedApplyError(err);
 }
 
+const RegistryApply = @import("antfly_local_sources").storage_db_apply_receipts.visibility.RegistryApply;
+
+pub fn applyRegistryTransaction(alloc: std.mem.Allocator, db: *db_mod.DB, table_name: []const u8, group_id: u64, req: db_mod.types.BatchRequest, entry: db_mod.OrderedApplyReceipt, stamp: RegistryApply) !void {
+    const mutation = req.transaction orelse return error.InvalidBatchRequest;
+    if (mutation.externalOwner() == null or stamp.entry.term != entry.term or stamp.entry.index != entry.index or
+        !std.meta.eql(stamp.entry.owner.incarnation, db.statementBinding().domain() orelse return error.InvalidTimelineOwner))
+        return error.InvalidTimelineOwner;
+    try applyTransaction(alloc, db, table_name, group_id, req, .none, entry, stamp);
+}
+
 pub fn applyReplicatedTransactionMutationInternal(
     alloc: std.mem.Allocator,
     db: *db_mod.DB,
@@ -74,11 +84,24 @@ pub fn applyReplicatedTransactionMutationInternal(
     visibility_cancellation: db_mod.types.CancellationToken,
     raft_entry: ?db_mod.OrderedApplyReceipt,
 ) !void {
+    return applyTransaction(alloc, db, table_name, group_id, req, visibility_cancellation, raft_entry, null);
+}
+
+fn applyTransaction(
+    alloc: std.mem.Allocator,
+    db: *db_mod.DB,
+    table_name: []const u8,
+    group_id: u64,
+    req: db_mod.types.BatchRequest,
+    visibility_cancellation: db_mod.types.CancellationToken,
+    raft_entry: ?db_mod.OrderedApplyReceipt,
+    registry: ?RegistryApply,
+) !void {
     try @import("antfly_local_sources").sql_catalog.trigger_native_admission.requireOwnerGroup(req, group_id);
     const mutation = req.transaction orelse return error.InvalidBatchRequest;
     // These new private controls belong to native-local owners. Never drop
     // a real Raft receipt by routing them through a replica-local helper.
-    if (raft_entry != null) switch (mutation) {
+    if (raft_entry != null and registry == null) switch (mutation) {
         .acknowledge => |ack| if (ack.external_decision_owner != null) return error.InvalidBatchRequest,
         .acknowledge_many => |ack| if (ack.external_decision_owner != null and ack.replication_source_ack == null) return error.InvalidBatchRequest,
         else => {},
@@ -126,6 +149,7 @@ pub fn applyReplicatedTransactionMutationInternal(
                         .coordinator = plan.value.admission.isCoordinator(member),
                         .ordered_receipt = entry,
                         .admission_timestamp_ns = req.timestamp_ns,
+                        .statement_lineage = if (registry) |trusted| trusted.entry.owner.lineage else null,
                     });
                     return;
                 }
@@ -172,6 +196,7 @@ pub fn applyReplicatedTransactionMutationInternal(
                     .coordinator = coordinator,
                     .restore_staging_scope = req.restore_staging_scope,
                     .ordered_receipt = raft_entry,
+                    .statement_lineage = if (registry) |trusted| trusted.entry.owner.lineage else null,
                     .admission_timestamp_ns = req.timestamp_ns,
                 });
             } else if (raft_entry) |entry|
@@ -205,6 +230,8 @@ pub fn applyReplicatedTransactionMutationInternal(
                     req.writes.len != 0 or req.deletes.len != 0 or req.transforms.len != 0 or req.graph_writes.len != 0 or req.graph_deletes.len != 0 or
                     req.range_guards.len != 0 or req.prepared_enrichments_json != null or req.restore_staging_scope != null)
                     return error.InvalidBatchRequest;
+                if (registry) |trusted|
+                    return db.sealRegistryDagSource(prepare.txn_id, owner, version, entry, prepare.dag_publication_upload, trusted.entry.owner.lineage);
                 if (prepare.dag_publication_upload) |upload|
                     return db.sealReplicatedDagPublicationSource(prepare.txn_id, owner, version, entry, upload);
                 return db.sealReplicatedDagSource(prepare.txn_id, owner, version, entry);
@@ -221,12 +248,22 @@ pub fn applyReplicatedTransactionMutationInternal(
                 intents.completion_input_digest = completion.preparedInputDigest(namespace, encoded);
                 if (prepare.external_decision_owner != null) intents.completion_ordinary_producer = true;
             }
+            if (registry) |trusted|
+                return db.writeRegistryTransaction(prepare.txn_id, intents, trusted);
             if (raft_entry) |entry|
                 try db.writeReplicatedTransactionAtOrderedReceipt(prepare.txn_id, intents, entry)
             else
                 try db.writeTransaction(prepare.txn_id, intents);
         },
         .resolve => |resolve| {
+            if (resolve.statement_time != null and registry == null) return error.InvalidTimelineDecision;
+            const decision: ?transactions_mod.TimelineDecision = if (registry) |trusted| .{
+                .external_binding = db.statementBinding(),
+                .external_owner = resolve.external_decision_owner orelse return error.InvalidTimelineOwner,
+                .independent_worker = trusted.independent_worker,
+                .entry = trusted.entry,
+                .commit = if (resolve.statement_time) |instant| @fromBackingInt(std.mem.readInt(u128, &instant, .big)) else null,
+            } else null;
             if (resolve.dag_publication_cycle and (raft_entry == null or resolve.external_decision_owner == null or
                 resolve.status != .aborted or resolve.completion_owner != null or resolve.replication_source_permit != null or req.restore_staging_scope != null))
                 return error.InvalidBatchRequest;
@@ -260,6 +297,7 @@ pub fn applyReplicatedTransactionMutationInternal(
                     if (resolve.external_decision_owner) |owner| {
                         if (resolve.source_purpose != null or resolve.source_scope != null) return error.InvalidBatchRequest;
                         return db.resolveExternalTransaction(.{
+                            .statement_decision = decision,
                             .completion_owner = binding,
                             .dag_source_acceptances = resolve.dag_source_acceptances,
                             .txn_id = resolve.txn_id,
@@ -281,7 +319,7 @@ pub fn applyReplicatedTransactionMutationInternal(
                     return;
                 }
                 if (resolve.external_decision_owner) |owner| {
-                    try db.resolveExternalTransaction(.{ .dag_publication_cycle = resolve.dag_publication_cycle, .dag_abort_upload = resolve.dag_abort_upload, .dag_authority_terminal_journal = resolve.dag_authority_terminal_journal, .dag_source_acceptances = resolve.dag_source_acceptances, .replication_source_permit = resolve.replication_source_permit, .txn_id = resolve.txn_id, .owner = owner, .status = resolve.status, .commit_version = resolve.commit_version, .sync_level = req.sync_level, .visibility_cancellation = visibility_cancellation, .ordered_receipt = entry, .resolved_participant = if (defer_coordinator_ack) null else local_participant });
+                    try db.resolveExternalTransaction(.{ .statement_decision = decision, .dag_publication_cycle = resolve.dag_publication_cycle, .dag_abort_upload = resolve.dag_abort_upload, .dag_authority_terminal_journal = resolve.dag_authority_terminal_journal, .dag_source_acceptances = resolve.dag_source_acceptances, .replication_source_permit = resolve.replication_source_permit, .txn_id = resolve.txn_id, .owner = owner, .status = resolve.status, .commit_version = resolve.commit_version, .sync_level = req.sync_level, .visibility_cancellation = visibility_cancellation, .ordered_receipt = entry, .resolved_participant = if (defer_coordinator_ack) null else local_participant });
                 } else try db.resolveReplicatedTransactionAtOrderedReceipt(
                     resolve.txn_id,
                     resolve.status,
@@ -338,7 +376,9 @@ pub fn applyReplicatedTransactionMutationInternal(
                 _ = try db.publishReplicatedCompletionCertificate(publication.certificate, publication.completion_owner, entry);
             }
         },
-        .acknowledge => |ack| (if (ack.external_decision_owner) |owner|
+        .acknowledge => |ack| (if (registry) |trusted|
+            db.acknowledgeRegistryTransaction(ack.txn_id, &.{ack.participant}, ack.external_decision_owner.?, trusted)
+        else if (ack.external_decision_owner) |owner|
             db.markExternalTransactionParticipantsResolved(ack.txn_id, &.{ack.participant}, owner)
         else if (raft_entry) |entry|
             db.markReplicatedTransactionParticipantResolvedAtOrderedReceipt(ack.txn_id, ack.participant, entry)
@@ -355,6 +395,8 @@ pub fn applyReplicatedTransactionMutationInternal(
             const owner = ack.external_decision_owner orelse return error.InvalidBatchRequest;
             if (ack.replication_source_ack != null) return error.InvalidBatchRequest;
             try release.validate(ack.txn_id);
+            if (registry) |trusted|
+                break :dag db.releaseRegistryDagReceipts(ack.txn_id, owner, release.commit_version, release.upload, ack.participants, entry, trusted.entry.owner.lineage);
             break :dag db.releaseReplicatedDagReceipts(ack.txn_id, owner, release.commit_version, release.upload, ack.participants, entry);
         } else if (ack.replication_source_ack) |completion| source: {
             const entry = raft_entry orelse return error.OrderedApplyRequired;
@@ -362,7 +404,9 @@ pub fn applyReplicatedTransactionMutationInternal(
             if (!owner.eql(completion.permit.decision_owner) or group_id != completion.permit.owner_group_id)
                 return error.ReplicationCutoverAuthorityLost;
             break :source db.markReplicatedTransactionParticipantsResolvedAtOrderedReceipt(ack.txn_id, ack.participants, entry, completion);
-        } else if (ack.external_decision_owner) |owner|
+        } else if (registry) |trusted|
+            db.acknowledgeRegistryTransaction(ack.txn_id, ack.participants, ack.external_decision_owner.?, trusted)
+        else if (ack.external_decision_owner) |owner|
             db.markExternalTransactionParticipantsResolved(ack.txn_id, ack.participants, owner)
         else if (raft_entry) |entry|
             db.markReplicatedTransactionParticipantsResolvedAtOrderedReceipt(ack.txn_id, ack.participants, entry, null)

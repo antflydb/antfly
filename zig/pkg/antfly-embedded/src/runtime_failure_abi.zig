@@ -16,8 +16,8 @@
 //! Canonical failure contract shared by every internal compiled runtime ABI.
 //! Keep this module free of storage, inference, and control-runtime imports.
 
-// Managed checkpoint rejection identities require matching provider and consumer decoders.
-pub const abi_version: u32 = 97;
+// Includes identity and replay journal failures from ordered copy and cleanup.
+pub const abi_version: u32 = 101;
 
 /// Stable semantic identities used for control flow across compiled runtime
 /// boundaries. Values are append-only. Distinct expected domain failures must
@@ -1167,6 +1167,35 @@ pub const Status = enum(u32) {
     invalid_protected_field_policy = 1212,
     invalid_replica_state = 1213,
     invalid_encrypted_backup = 1214,
+    missing_timeline_baseline = 1215,
+    incompatible_timeline = 1216,
+    invalid_timeline_owner = 1217,
+    invalid_timeline_position = 1218,
+    invalid_timeline_record = 1219,
+    invalid_timeline_baseline = 1220,
+    capacity_unavailable = 1221,
+    timeline_version_conflict = 1222,
+    timeline_artifact_epoch_changed = 1223,
+    timeline_artifact_scope_changed = 1224,
+    timeline_artifact_invalid_command = 1225,
+    invalid_doc_identity = 1226,
+    invalid_doc_identity_namespace = 1227,
+    invalid_visibility_chunk = 1228,
+    invalid_visibility_deleted_chunk = 1229,
+    invalid_visibility_manifest = 1230,
+    corrupt_replay_metadata = 1231,
+    timeline_dag_cycle = 1232,
+    timeline_dag_capacity = 1233,
+    timeline_dag_not_ready = 1234,
+    timeline_dag_owner_changed = 1235,
+    timeline_dag_revision_changed = 1236,
+    timeline_dag_busy = 1237,
+    timeline_dag_attempt_conflict = 1238,
+    timeline_dag_invalid_mutation = 1239,
+    // 1240 retired. An applied reservation is a successful typed receipt.
+    identified_receipt_absent = 1241,
+    sync_policy_unsatisfied = 1242,
+    identified_batch_unsupported = 1243,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.
@@ -1282,4 +1311,12 @@ test "published main Status inventory remains stable after SQL integration" {
     }
     try @import("std").testing.expectEqual(@as(usize, 843), count);
     try @import("std").testing.expectEqual(@as(u64, 2838776682800552354), hash);
+}
+
+test "reader and timeline failure identifiers remain disjoint" {
+    try @import("std").testing.expectEqual(@as(u32, 1158), @backingInt(Status.read_request_timeout));
+    try @import("std").testing.expectEqual(@as(u32, 1161), @backingInt(Status.inference_capacity_unavailable));
+    const testing = @import("std").testing;
+    try testing.expectEqual(@as(u32, 1215), @backingInt(Status.missing_timeline_baseline));
+    try testing.expectEqual(@as(u32, 1220), @backingInt(Status.invalid_timeline_baseline));
 }

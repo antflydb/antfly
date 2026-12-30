@@ -63,6 +63,7 @@ pub const AntflyRootImports = struct {
     boundary_profile: @import("../embedded/storage_boundary.zig").Profile = .all,
     build_info: @import("../../lib/build_info/build_support.zig").BuildInfo,
     build_options: *std.Build.Step.Options,
+    statement_terminal_trace: bool = false,
     shared_pdf_templates: bool = false,
     shared_lake_execution: bool = false,
     lake_execution_options: *std.Build.Module,

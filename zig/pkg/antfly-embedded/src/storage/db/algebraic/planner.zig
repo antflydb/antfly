@@ -2312,6 +2312,25 @@ fn materializationMatchesMetricQuery(index: *const index_mod.Index, mat: index_m
 fn materializationMatchesBucketCountQuery(index: *const index_mod.Index, mat: index_mod.MaterializationConfig, query: ir.Query) bool {
     if (!materializationMatchesMetric(index, mat, .count, "", query.time_field, query.time_bucket)) return false;
     if (!materializationGroupCoversConstraints(index, mat, query.constraints, query.bucket_field, query.bucket_fields)) return false;
+    // Apply the reverse coverage proof before resolving named or ambiguous
+    // candidates. An unrelated grouping cannot shadow a complete row count.
+    if (query.require_group_coverage) {
+        groups: for (mat.group_by) |name| {
+            for (query.constraints) |constraint| {
+                const fixed = index.fieldConfig(constraint.field, .group) orelse return false;
+                if (std.mem.eql(u8, fixed.name, name)) continue :groups;
+            }
+            if (query.bucket_fields.len > 0) {
+                for (query.bucket_fields) |field| {
+                    const group = index.fieldConfig(field, .group) orelse return false;
+                    if (std.mem.eql(u8, group.name, name)) continue :groups;
+                }
+            } else if (query.bucket_field) |field| {
+                if (std.mem.eql(u8, field, name)) continue :groups;
+            }
+            return false;
+        }
+    }
     if (!materializationJoinMatchesNamed(index, mat, query.join, query.aggregation_name)) return false;
     return true;
 }
