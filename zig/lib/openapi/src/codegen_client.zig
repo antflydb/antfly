@@ -153,6 +153,13 @@ pub const ClientGenerator = struct {
         try self.w.line("pub fn fromResponse(allocator: std.mem.Allocator, resp: *httpx.Response) !@This() {{", .{});
         self.w.indent();
         if (!std.mem.eql(u8, self.response_json, "std.json")) {
+            try self.w.line("if (resp.status.code == 204 or resp.status.code == 205) {{", .{});
+            self.w.indent();
+            try self.w.line("const code = resp.status.code;", .{});
+            try self.w.line("resp.deinit();", .{});
+            try self.w.line("return .{{ .status_code = code, .allocator = allocator }};", .{});
+            self.w.dedent();
+            try self.w.line("}}", .{});
             try self.w.line("if (comptime @hasDecl(response_json, \"recordLayout\") and response_json.supportsRecord(T)) {{", .{});
             self.w.indent();
             try self.w.line("const code = resp.status.code;", .{});

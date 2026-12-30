@@ -23,7 +23,13 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from attribute_json_wire import attribute
-from measure_json_wire import check_budget, paired_change, paired_samples, timings
+from measure_json_wire import (
+    check_budget,
+    confirm_regressions,
+    paired_change,
+    paired_samples,
+    timings,
+)
 
 
 def result(size=100, peak=100, calls=10, ns=100):
@@ -117,6 +123,35 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(1, len(failures))
         self.assertIn("allocations", failures[0])
         self.assertEqual("", output.getvalue())
+
+    def test_require_two_paired_intervals_above_tolerance(self):
+        for first, repeat, expected in [
+            (101, 110, False),
+            (106, 100, False),
+            (106, 105, True),
+        ]:
+            before, after = result(), result(ns=first)
+            old, new = [100] * 31, [first] * 31
+            before.update(timings({"Query": old}))
+            after.update(timings({"Query": new}))
+            after["paired"] = {"Query": paired_change(old, new)}
+            with (
+                patch(
+                    "measure_json_wire.paired_samples",
+                    return_value=({"Query": [repeat] * 31}, {"Query": old}),
+                ) as run_again,
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                confirm_regressions("fast", ("old", "new"), before, after, 31)
+                if first > 101:
+                    run_again.assert_called_once_with(("new", "old"), 31)
+                else:
+                    run_again.assert_not_called()
+                failures = check_budget(
+                    "fast", "client", {"previous": before, "handler": after}
+                )
+                self.assertEqual(bool(failures), expected)
+                self.assertEqual(after["samples_ns"]["Query"], new)
 
     def test_largest_generic_families(self):
         labels = [

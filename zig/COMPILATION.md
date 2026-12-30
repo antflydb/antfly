@@ -82,6 +82,14 @@ boolean values. The record cases include small, sparse, populated and nested
 requests. Omit `--quick` for separate local build caches. The reference for
 this operation is always the current toolchain's `std.json`.
 
+For generated client and server records and owning HTTP handlers, use
+`--previous <compatible-revision> --budgets --rounds 31`. If the paired 95%
+interval clears the latency allowance (1% ReleaseFast or 2% Debug), the
+tool repeats the comparison with the opposite binary first. Both intervals
+must exceed the allowance to fail the timing check. The summary retains the
+first measurement and reports the repeat separately. Size changes against
+the previous revision remain advisory.
+
 Standalone index/tensor and Q8 screening experiments were removed after the
 investigation. Accepted decisions, measured limits and pinned detailed evidence
 are in the [qualification summary](../docs/design/compilation/history/production-owners-2026-11-02.md).

@@ -166,6 +166,13 @@ pub noinline fn decodeOwnedRecord(layout: *const record.Layout, dest: [*]u8, all
 }
 
 fn decodeRecord(layout: *const record.Layout, dest: [*]u8, allocator: Allocator, input: []const u8, options: json.ParseOptions) json.ParseError(json.Scanner)!void {
+    // Empty objects are common for requests with only optional settings.
+    // Exact matching also proves that there is no trailing input to validate.
+    if (input.len == 2 and input[0] == '{' and input[1] == '}') {
+        if (layout.required != 0) return error.MissingField;
+        if (layout.initial) |initial| @memcpy(dest[0..layout.size], initial[0..layout.size]);
+        return;
+    }
     var parser = try recordParser(allocator, input, options);
     defer parser.releaseScanner();
     try parser.readRecord(layout, dest);
@@ -227,6 +234,30 @@ pub const Parser = struct {
         if (self.atEnd() or self.input[self.pos] != byte) return false;
         self.pos += 1;
         return true;
+    }
+
+    // The record parser has already validated UTF-8. Locate a short, plain
+    // key and its colon together without building an owned string token.
+    inline fn fieldIndex(self: *Parser, layout: *const record.Layout) json.ParseError(json.Scanner)!?u6 {
+        if (builtin.mode == .fast and builtin.target.cpu.arch.endian() == .little and self.input.len - self.pos >= 18 and self.input[self.pos] == '"') {
+            const start = self.pos + 1;
+            const V = @Vector(16, u8);
+            const bytes: V = self.input[start..][0..16].*;
+            const quotes: u16 = @bitCast(bytes == @as(V, @splat('"')));
+            const escapes: u16 = @bitCast(bytes == @as(V, @splat('\\')));
+            const controls: u16 = @bitCast(bytes < @as(V, @splat(0x20)));
+            const len = @ctz(quotes | escapes | controls);
+            const end = start + len;
+            if (len < 16 and self.input[end] == '"' and self.input[end + 1] == ':') {
+                if (len > self.max_value_len) return error.ValueTooLong;
+                self.pos = end + 2;
+                self.skipWhitespace();
+                return layout.find(self.input[start..end]);
+            }
+        }
+        const name = try self.key();
+        defer name.deinit(self.allocator);
+        return layout.find(name.slice());
     }
 
     fn key(self: *Parser) json.ParseError(json.Scanner)!ParsedString {
@@ -354,10 +385,7 @@ pub const Parser = struct {
         var seen: u64 = 0;
         if (!self.consume('}')) {
             while (true) {
-                const name = try self.key();
-                const match = layout.find(name.slice());
-                name.deinit(self.allocator);
-                if (match) |i| {
+                if (try self.fieldIndex(layout)) |i| {
                     const field = &layout.fields[i];
                     if (field.reject_null and self.startsWith("null")) return error.UnexpectedToken;
                     const bit = @as(u64, 1) << i;
@@ -476,6 +504,9 @@ pub const Parser = struct {
                 return self.dynamicContainer();
             },
             else => {
+                if (self.options.parse_numbers) {
+                    if (try self.shortNumber(json.Value)) |value| return value;
+                }
                 const number = try self.parseNumberLikeSlice();
                 if (!self.options.parse_numbers) return .{ .number_string = try self.allocator.dupe(u8, number) };
                 var value = json.Value.parseFromNumberSlice(number);
@@ -921,16 +952,21 @@ pub const Parser = struct {
     // digits fit exactly in both f32 and f64, including the power of ten.
     // Leave the cursor untouched for quoted, long or exponential numbers.
     fn vectorNumber(self: *Parser, comptime T: type) json.ParseError(json.Scanner)!T {
+        return try self.shortNumber(T) orelse self.parseFloat(T);
+    }
+
+    // Dynamic JSON retains integer vs float tags, including the sign of -0.
+    inline fn shortNumber(self: *Parser, comptime T: type) json.ParseError(json.Scanner)!?T {
         const src = self.input[self.pos..];
         if (src.len == 0) return error.UnexpectedEndOfInput;
         const negative = src[0] == '-';
         const first: usize = @intFromBool(negative);
-        if (first >= src.len or !std.ascii.isDigit(src[first])) return self.parseFloat(T);
+        if (first >= src.len or !std.ascii.isDigit(src[first])) return null;
         var i = first + 1;
         var numerator: u32 = src[first] - '0';
         if (numerator != 0) {
             while (i < src.len and std.ascii.isDigit(src[i])) : (i += 1) {
-                if (i - first == 7) return self.parseFloat(T);
+                if (i - first == 7) return null;
                 numerator = numerator * 10 + (src[i] - '0');
             }
         }
@@ -939,19 +975,25 @@ pub const Parser = struct {
             i += 1;
             const fraction = i;
             while (i < src.len and std.ascii.isDigit(src[i])) : (i += 1) {
-                if (i - first == 8) return self.parseFloat(T);
+                if (i - first == 8) return null;
                 numerator = numerator * 10 + (src[i] - '0');
                 denominator *= 10;
             }
             if (i == fraction) return error.UnexpectedToken;
         }
         if (i < src.len) switch (src[i]) {
-            ',', ']', ' ', '\n', '\r', '\t' => {},
-            else => return self.parseFloat(T),
+            ',', ']', '}', ' ', '\n', '\r', '\t' => {},
+            else => return null,
         };
         if (i > self.max_value_len) return error.ValueTooLong;
         self.pos += i;
-        const value = @as(T, @floatFromInt(numerator)) / @as(T, @floatFromInt(denominator));
+        if (T == json.Value and denominator == 1 and !(negative and numerator == 0)) {
+            const integer_value: i64 = numerator;
+            return json.Value{ .integer = if (negative) -integer_value else integer_value };
+        }
+        const Float = if (T == json.Value) f64 else T;
+        const value = @as(Float, @floatFromInt(numerator)) / @as(Float, @floatFromInt(denominator));
+        if (T == json.Value) return json.Value{ .float = if (negative) -value else value };
         return if (negative) -value else value;
     }
 

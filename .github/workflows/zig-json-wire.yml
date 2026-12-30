@@ -23,6 +23,7 @@ on:
       - 'zig/lib/openapi/src/object_writer.zig.txt'
       - 'zig/lib/openapi/src/object_value_reader.zig.txt'
       - 'zig/tools/measure_json_wire.py'
+      - 'zig/tools/test_measure_json_wire.py'
   workflow_dispatch:
     inputs:
       baseline:
@@ -57,6 +58,8 @@ jobs:
           zig_path="$(nix-build '<nixpkgs>' -A "$ZIG_NIX_ATTRIBUTE" --no-out-link)"
           test "$("$zig_path/bin/zig" version)" = "$ZIG_VERSION"
           echo "$zig_path/bin" >> "$GITHUB_PATH"
+      - name: Test measurement budgets
+        run: python3 zig/tools/test_measure_json_wire.py
       - name: Measure isolated JSON units
         env:
           PREVIOUS: ${{ inputs.previous }}
@@ -85,12 +88,15 @@ jobs:
             fi
           fi
           if [[ -n "$PREVIOUS" ]]; then flags+=(--previous "$PREVIOUS"); fi
-          python3 zig/tools/measure_json_wire.py "$BASE" "${flags[@]}" --rounds 31 --budgets --summary "$GITHUB_STEP_SUMMARY"
+          failed=0
+          python3 zig/tools/measure_json_wire.py "$BASE" "${flags[@]}" --rounds 31 --budgets --summary "$GITHUB_STEP_SUMMARY" || failed=1
           if [[ -n "$PREVIOUS" ]]; then
             for side in client server populated; do
-              python3 zig/tools/measure_json_wire.py "$BASE" "${flags[@]}" --operation "$side" --handlers --rounds 31 --budgets --summary "$GITHUB_STEP_SUMMARY"
+              python3 zig/tools/measure_json_wire.py "$BASE" "${flags[@]}" --operation "$side" --handlers --rounds 31 --budgets --summary "$GITHUB_STEP_SUMMARY" || failed=1
             done
           fi
+          exit "$failed"
         shell: bash
       - name: Compare internal request codecs
+        if: ${{ !cancelled() }}
         run: python3 zig/tools/measure_json_wire.py HEAD --operation internal --quick --rounds 31 --summary "$GITHUB_STEP_SUMMARY"

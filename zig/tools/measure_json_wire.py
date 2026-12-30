@@ -269,6 +269,12 @@ def summary(path, mode, op, before, after):
                     f"| {label} paired median Δ ns (95% CI) | {diff['median_ns']} {ci} |",
                     file=report,
                 )
+                if repeat := diff.get("repeat"):
+                    print(
+                        f"| {label} repeat ns/op | {repeat['reference_ns']} → {repeat['candidate_ns']} "
+                        f"(95% Δ {repeat['ci95_ns']} ns) |",
+                        file=report,
+                    )
             if label in before.get("memory", {}):
                 for metric in ("allocations", "peak_bytes"):
                     print(
@@ -276,6 +282,38 @@ def summary(path, mode, op, before, after):
                         file=report,
                     )
         print(file=report)
+
+
+def timing_margin(mode):
+    return 1 if mode == "fast" else 2
+
+
+def over_budget(mode, old, new):
+    # Require the paired interval to clear the tolerance, not just zero.
+    margin = timing_margin(mode)
+    limits = paired_change([(100 + margin) * v for v in old], [100 * v for v in new])[
+        "ci95_ns"
+    ]
+    return bool(limits and limits[0] > 0)
+
+
+def confirm_regressions(mode, paths, before, after, rounds):
+    suspect = [
+        k
+        for k, v in before["samples_ns"].items()
+        if over_budget(mode, v, after["samples_ns"][k])
+    ]
+    if not suspect:
+        return
+    # Repeat with the other binary first, keeping the initial results intact.
+    new, old = paired_samples(paths[::-1], rounds)
+    for k in suspect:
+        after["paired"][k]["repeat"] = {
+            **paired_change(old[k], new[k]),
+            "reference_ns": statistics.median(old[k]),
+            "candidate_ns": statistics.median(new[k]),
+            "confirmed": over_budget(mode, old[k], new[k]),
+        }
 
 
 def check_budget(mode, op, variants):
@@ -326,6 +364,15 @@ def check_budget(mode, op, variants):
         )
         for name, elapsed in previous["ns_per_op"].items():
             diff = candidate.get("paired", {}).get(name, {})
+            repeat = diff.get("repeat", {})
+            if repeat.get("confirmed"):
+                hard.append(
+                    f"{mode} {op} previous {name} ns/op {elapsed} → "
+                    f"{candidate['ns_per_op'][name]}, repeated "
+                    f"{repeat['reference_ns']} → {repeat['candidate_ns']} "
+                    f"(paired 95% intervals exceed {timing_margin(mode)}% in both runs)"
+                )
+                continue
             interval = diff.get("ci95_ns")
             if interval and interval[0] <= 0:
                 continue
@@ -333,7 +380,7 @@ def check_budget(mode, op, variants):
                 f"previous {name} ns/op",
                 elapsed,
                 candidate["ns_per_op"][name],
-                1.01 if mode == "fast" else 1.02,
+                1 + timing_margin(mode) / 100,
                 advisory=True,
             )
     a, b = reference["builds"][0], candidate["builds"][0]
@@ -380,7 +427,7 @@ def main():
     parser.add_argument(
         "--budgets",
         action="store_true",
-        help="Check endpoint size and memory budgets and warn on timing and compiler RSS",
+        help="Check size, memory and repeated paired timing regressions. Compiler RSS is advisory.",
     )
     parser.add_argument(
         "--previous",
@@ -543,6 +590,16 @@ def main():
                         variants[candidate]["paired"] = {
                             k: paired_change(old[k], new[k]) for k in old
                         }
+                        if args.budgets and (
+                            args.handlers or op in ("client", "server")
+                        ):
+                            confirm_regressions(
+                                mode,
+                                (prior_exe, current_exe),
+                                prior,
+                                variants[candidate],
+                                args.rounds,
+                            )
                 if args.budgets and op in ENDPOINTS:
                     failures.extend(check_budget(mode, op, variants))
                 if args.summary:

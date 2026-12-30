@@ -77,6 +77,11 @@ pub fn ApiResponse(comptime T: type) type {
         }
 
         pub fn fromResponse(allocator: std.mem.Allocator, resp: *httpx.Response) !@This() {
+            if (resp.status.code == 204 or resp.status.code == 205) {
+                const code = resp.status.code;
+                resp.deinit();
+                return .{ .status_code = code, .allocator = allocator };
+            }
             if (comptime @hasDecl(response_json, "recordLayout") and response_json.supportsRecord(T)) {
                 const code = resp.status.code;
                 var parsed: std.json.Parsed(T) = undefined;

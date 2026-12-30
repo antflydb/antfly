@@ -1232,3 +1232,49 @@ test "value-based OpenAPI unions consume exactly one subtree and preserve parse 
     try std.testing.expect(parsed.value.after);
     try std.testing.expectError(error.UnexpectedToken, openApi.parseFromSlice(Row, std.testing.allocator, raw, .{}));
 }
+
+test "record key scan handles vector boundaries, escapes, whitespace and malformed inputs" {
+    const T = struct { abcdefghijklmno: u32 = 7, abcdefghijklmnop: u32 = 9, end: bool = false };
+    const a = std.testing.allocator;
+    for ([_][]const u8{
+        \\{}
+        ,
+        \\{"abcdefghijklmno":1,"abcdefghijklmnop":2,"end":true}
+        ,
+        \\{"\u0061bcdefghijklmno":3,"end" : true}
+        ,
+        \\{ "end" : false, "abcdefghijklmno" : 42 }
+        ,
+    }) |input| {
+        const expected = try std.json.parseFromSlice(T, a, input, .{});
+        defer expected.deinit();
+        const got = try openApi.parseFromSlice(T, a, input, .{});
+        defer got.deinit();
+        try std.testing.expectEqualDeep(expected.value, got.value);
+    }
+    try std.testing.expectError(error.MissingField, openApi.parseFromSlice(struct { id: u64 }, a, "{}", .{}));
+    try std.testing.expectError(error.SyntaxError, openApi.parseFromSlice(T, a, "{}x", .{}));
+    try std.testing.expectError(error.SyntaxError, openApi.parseFromSlice(T, a, "{\"en\td\":true,\"end\":false}", .{}));
+    try std.testing.expectError(error.ValueTooLong, openApi.parseFromSlice(T, a, "{\"abcdefghijklmno\":1,\"end\":true}", .{ .max_value_len = 14 }));
+}
+
+test "dynamic numbers preserve integer, decimal and negative zero semantics" {
+    const T = struct { data: std.json.Value };
+    const a = std.testing.allocator;
+    const raw =
+        \\{"data":[0,-0,-0.0,0.0000001,1.25,-42,9999999,10000000,0.12345678,2.5e5,9223372036854775808,{"x":-1.25}]}
+    ;
+    for ([_]bool{ true, false }) |numbers| {
+        const expected = try std.json.parseFromSlice(T, a, raw, .{ .parse_numbers = numbers });
+        defer expected.deinit();
+        const got = try openApi.parseFromSlice(T, a, raw, .{ .parse_numbers = numbers });
+        defer got.deinit();
+        for (expected.value.data.array.items, got.value.data.array.items) |x, y| {
+            if (x == .object) {
+                try std.testing.expectEqualDeep(x.object.get("x"), y.object.get("x"));
+            } else try std.testing.expectEqualDeep(x, y);
+        }
+        if (numbers) try std.testing.expect(std.math.signbit(got.value.data.array.items[1].float));
+    }
+    try std.testing.expectError(error.ValueTooLong, openApi.parseFromSlice(T, a, "{\"data\":1234567}", .{ .max_value_len = 6 }));
+}
