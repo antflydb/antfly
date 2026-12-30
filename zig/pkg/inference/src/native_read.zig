@@ -99,7 +99,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     var model_manager = model_manager_mod.ModelManager.init(allocator, session_manager);
     defer model_manager.deinit();
 
-    const debug_cuda_session = platform.env.getenvBool("ANTFLY_INFERENCE_DEBUG_CUDA_SESSION");
+    const debug_cuda_session = false;
     if (debug_cuda_session) std.log.info("read: load reader start model={s}", .{opts.model_dir});
     var reader = try readers_mod.LoadedReader.loadFromDir(
         allocator,

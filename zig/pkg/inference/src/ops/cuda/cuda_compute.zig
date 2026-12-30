@@ -7021,7 +7021,7 @@ pub const CudaCompute = struct {
             .ctx = ctx,
             .kernels = kernels,
             .cublaslt = cublaslt,
-            .q4_route_census_enabled = cudaQ4RouteCensusEnabled(),
+            .q4_route_census_enabled = false,
             .bf16_mirror_row_selector = Bf16MirrorRowSelector.resolve(),
             .q4_0_k16_tiles = true,
             .q4_0_i8_tiles = true,
@@ -7029,11 +7029,11 @@ pub const CudaCompute = struct {
             .ple_gate_tensor_core_min_rows = 128,
             .cublaslt_bf16_tuning_profile = cublaslt_bf16_tuning_profile,
             .tuned_route_gates = tuned_route_gates,
-            .row_selection_stats_enabled = platform.env.getenvBoolDefault("ANTFLY_CUDA_ROW_SELECTION_STATS", true),
+            .row_selection_stats_enabled = true,
             .capture_gates = capture_gates,
             .temp_slot_config = CudaTempSlotConfig.resolve(capture_gates),
             .runtime_policy = @import("runtime_policy.zig").Policy.resolve(),
-            .dispatch_stats = .{ .enabled = cudaDispatchStatsEnabled() },
+            .dispatch_stats = .{ .enabled = false },
         };
         if (profile == .embedding_gemma2 or self.lighton.norm_weight_cache_enabled)
             try self.embedding_gemma2.constants.ensureTotalCapacity(allocator, @import("../../models/embedding_gemma2_weight_cache.zig").prepared_max_entries);
@@ -7140,7 +7140,6 @@ pub const CudaCompute = struct {
             self.gemma4.projector_weight_hits,  self.gemma4.projector_weight_misses,
         });
         logGemma4GemmPlans(self);
-        logGemma4Memory(self);
         if ((self.capability_profile == .lightonocr3 or self.capability_profile == .florence2) and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) {
             const stats = self.snapshotStats();
             const physical = self.ctx.device_allocations.snapshot();
@@ -7409,22 +7408,7 @@ pub const CudaCompute = struct {
         if (self.embedding_gemma2.module) |*module| module.deinit(&self.ctx);
         self.embedding_gemma2.module = null;
         if (self.embedding_gemma2.cudnn) |*module| {
-            if (platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_STATS", false)) {
-                const stats = module.stats();
-                std.log.info("embedding_gemma2_cudnn_stats executes={} vision_executes={} vision_batched_executes={} text_executes={} plan_hits={} plan_misses={} plan_declines={} workspace_high_water={}", .{
-                    stats.executes,
-                    stats.vision_executes,
-                    stats.vision_batched_executes,
-                    stats.text_executes,
-                    stats.plan_hits,
-                    stats.plan_misses,
-                    stats.plan_declines,
-                    stats.workspace_high_water,
-                });
-            }
             module.deinit();
-        } else if (self.embedding_gemma2.cudnn_unavailable and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_STATS", false)) {
-            std.log.info("embedding_gemma2_cudnn_stats unavailable=true", .{});
         }
         self.embedding_gemma2.cudnn = null;
         self.embedding_gemma2.weights_validated = false;
@@ -9784,36 +9768,6 @@ test "compressed CUDA KV growth rounds arbitrary page sizes" {
     try std.testing.expectError(error.InvalidShape, cudaKvGrowthCapacity(1, std.math.maxInt(usize), 3));
 }
 
-fn traceCudaDeviceKvGatherFailure(
-    reason: []const u8,
-    gather: kv_storage_runtime.DeviceKvLayerGather,
-    requested_row_width: usize,
-    layer: ?*const CudaKvLayer,
-) void {
-    if (!platform.env.getenvBool("ANTFLY_CUDA_TRACE_DEVICE_KV")) return;
-    if (layer) |existing| {
-        std.debug.print(
-            "cuda_device_kv_trace: gather_failed reason={s} sequence={d} layer={d} requested_tokens={d} requested_row_width={d} existing_tokens={d} existing_row_width={d} existing_capacity={d} existing_position_offset={d}\n",
-            .{
-                reason,
-                gather.sequence_id,
-                gather.layer_index,
-                gather.token_count,
-                requested_row_width,
-                existing.token_count,
-                existing.row_width,
-                existing.capacity_tokens,
-                existing.position_offset,
-            },
-        );
-    } else {
-        std.debug.print(
-            "cuda_device_kv_trace: gather_failed reason={s} sequence={d} layer={d} requested_tokens={d} requested_row_width={d} existing_tokens=0 existing_row_width=0 existing_capacity=0 existing_position_offset=0\n",
-            .{ reason, gather.sequence_id, gather.layer_index, gather.token_count, requested_row_width },
-        );
-    }
-}
-
 const AttentionMatchBinding = struct {
     diagnostic_only: bool = false,
     sequence: kv_storage_runtime.SequenceId,
@@ -10636,15 +10590,12 @@ pub const CudaKvDeviceStorage = struct {
         const layer_key = try self.layerKey(gather.sequence_id, gather.layer_index);
         const row_width = try checkedMul(@as(usize, gather.num_kv_heads), @as(usize, gather.head_dim));
         const layer = self.layers.getPtr(layer_key) orelse {
-            traceCudaDeviceKvGatherFailure("missing_layer", gather, row_width, null);
             return error.DeviceReadFallback;
         };
         if (layer.compressed_format != null) {
-            traceCudaDeviceKvGatherFailure("compressed_layer", gather, row_width, layer);
             return error.DeviceReadFallback;
         }
         if (layer.row_width != row_width or layer.token_count < gather.token_count) {
-            traceCudaDeviceKvGatherFailure("shape_or_tokens", gather, row_width, layer);
             return error.DeviceReadFallback;
         }
         const bytes = try checkedMul(try checkedMul(gather.token_count, row_width), @sizeOf(f32));
@@ -10668,15 +10619,12 @@ pub const CudaKvDeviceStorage = struct {
         const layer_key = try self.layerKey(gather.sequence_id, gather.layer_index);
         const row_width = try checkedMul(@as(usize, gather.num_kv_heads), @as(usize, gather.head_dim));
         const layer = self.layers.getPtr(layer_key) orelse {
-            traceCudaDeviceKvGatherFailure("missing_paged_layer", gather, row_width, null);
             return error.DeviceReadFallback;
         };
         const format = layer.compressed_format orelse {
-            traceCudaDeviceKvGatherFailure("not_compressed", gather, row_width, layer);
             return error.DeviceReadFallback;
         };
         if (layer.row_width != row_width or layer.token_count < gather.token_count) {
-            traceCudaDeviceKvGatherFailure("paged_shape_or_tokens", gather, row_width, layer);
             return error.DeviceReadFallback;
         }
         if (layer_key > std.math.maxInt(usize)) return error.InvalidPagedKvState;
@@ -11223,10 +11171,6 @@ fn cudaKvValueFormatCompressed(value_format: u32) bool {
         value_format == cuda_kv_value_format_int4_group;
 }
 
-fn cudaFfnStreamProfileEnabled() bool {
-    return platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_FFN_STREAM_PROFILE");
-}
-
 fn cudaAutoDenseStreamEnabled(self: *const CudaCompute) bool {
     const store = self.lazy_host_store orelse return false;
     const tensor_store = store.tensor_store orelse return false;
@@ -11235,10 +11179,6 @@ fn cudaAutoDenseStreamEnabled(self: *const CudaCompute) bool {
 
 fn cudaDenseStreamEnabled(self: *const CudaCompute) bool {
     return cudaAutoDenseStreamEnabled(self);
-}
-
-fn cudaDenseStreamProfileEnabled() bool {
-    return platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_DENSE_STREAM_PROFILE") or cudaFfnStreamProfileEnabled();
 }
 
 fn cudaDenseStreamBudgetBytes(self: *const CudaCompute) usize {
@@ -11261,7 +11201,7 @@ fn cudaDensePrefetchEnabled(self: *const CudaCompute) bool {
 }
 
 fn cudaDensePrefetchProfileEnabled() bool {
-    return platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_DENSE_PREFETCH_PROFILE") or cudaDenseStreamProfileEnabled();
+    return false;
 }
 
 fn cudaDenseHostPrefetchBudgetBytes() usize {
@@ -11507,15 +11447,6 @@ pub fn f32ToBf16BitsRoundNearestEven(value: f32) u16 {
     const lsb = (bits >> 16) & 1;
     const rounded = bits +% (0x7fff + lsb);
     return @intCast(rounded >> 16);
-}
-
-fn cudaDispatchStatsEnabled() bool {
-    return platform.env.getenvBool("ANTFLY_CUDA_DISPATCH_STATS");
-}
-
-fn cudaQ4RouteCensusEnabled() bool {
-    return cudaDispatchStatsEnabled() or
-        platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_DECODE_Q4_ROUTE_CENSUS");
 }
 
 /// Quantized matmuls of the approved shapes take the tensor-core kernel.
@@ -11918,18 +11849,6 @@ fn logGemma4GemmPlans(self: *const CudaCompute) void {
     });
 }
 
-fn logGemma4Memory(self: *CudaCompute) void {
-    if (self.capability_profile != .gemma4 or !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_GEMMA4_MEMORY_STATS")) return;
-    const physical = self.ctx.device_allocations.snapshot();
-    const pinned = self.periodic_workspace_buffer.allocation_bytes;
-    std.log.info("cuda_gemma4_memory device_live={d} device_peak={d} device_weights={d} host_ple={d} projector={d} idle_temp={d} pinned_temp={d} deferred={d}", .{
-        physical.live,                           physical.peak,                      self.stats.resident_weight_bytes,
-        self.stats.gemma4_ple_host_weight_bytes, self.gemma4.projector_weight_bytes, self.temp_buffers.bytes,
-        pinned,                                  self.deferred_device_free_bytes,
-    });
-    logResidentWeightInventory(self, physical);
-}
-
 /// Device bytes of the resident weights by role, for the same switch as the
 /// line above: primary storage, BF16 mirror, tensor-core pack, Q8_1 mirror.
 fn logResidentWeightInventory(self: *CudaCompute, physical: @import("allocation_budget.zig").Budget.Snapshot) void {
@@ -11984,11 +11903,9 @@ fn beginRequestUsing(ctx: *anyopaque, current: CacheCleanup) anyerror!void {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (self.cacheRetirementPending()) return error.QueueFull;
     self.cooperative_owner.reset();
-    logGemma4Memory(self);
     // Opt-in request-boundary observations also work for supervisors that
     // terminate a worker without running model destructors. Counters describe
     // completed previous requests and never alter descriptor ownership.
-    if (platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_GEMMA4_PLAN_CACHE_STATS")) logGemma4GemmPlans(self);
     // A graph launch may still reference its captured temporary addresses.
     // Establish stream completion before destroying execs or recycling any
     // pinned slot at a request boundary. This is normally already satisfied
@@ -12451,16 +12368,6 @@ fn uploadDenseWeightFromHost(
         self.stats.dense_stream_attention_loads += 1;
     } else {
         self.stats.dense_stream_mlp_loads += 1;
-    }
-    if (cudaDenseStreamProfileEnabled()) {
-        std.log.info("cuda_dense_stream: loaded name={s} mb={d} read_ms={d} h2d_ms={d} entries={d} resident_mb={d}", .{
-            name,
-            host.len / (1024 * 1024),
-            read_ns / 1_000_000,
-            h2d_ns / 1_000_000,
-            self.dense_stream_entries.items.len,
-            self.stats.dense_stream_resident_bytes / (1024 * 1024),
-        });
     }
     return tensor;
 }
@@ -15220,16 +15127,8 @@ fn cudaDebugGraphCaptureAllowUnpinned(self: *const CudaCompute) bool {
     return ((cudaRequestDecodeGraphReplayMode(self) != .off) and cudaTempStableReuseEnabled());
 }
 
-fn cudaDebugGraphCaptureTensorTraceEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_CAPTURE_TENSOR_TRACE", false);
-}
-
-fn cudaDebugGraphCaptureProbeTraceEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GRAPH_CAPTURE_PROBE_TRACE", false);
-}
-
 fn cudaDebugGraphCaptureTensorTraceLimit() usize {
-    return platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_CAPTURE_TENSOR_TRACE_LIMIT") orelse 64;
+    return 64;
 }
 
 fn scalarKvProgress(self: *const CudaCompute) buffer_mod.DeviceBuffer {
@@ -15513,12 +15412,6 @@ fn noteLearnedTempArenaBoundary(self: *CudaCompute) !void {
         .invalidated => {
             // Retire dependent graph execs before recycling their addresses.
             try discardLearnedTempArenaSlots(self);
-            if (cudaDebugGraphCaptureProbeTraceEnabled()) {
-                std.log.warn("cuda_temp_arena_plan: invalidated observations={d} invalidations={d}", .{
-                    self.temp_arena_planner.observations,
-                    self.temp_arena_planner.invalidations,
-                });
-            }
         },
         .observing, .unchanged => {},
     }
@@ -16585,14 +16478,8 @@ pub fn endHighWaterRequest(self: *CudaCompute) void {
     while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
     defer self.temp_buffer_mutex.unlock();
     if (!self.request_high_water.active) {
-        if (platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_TRACE_HIGH_WATER"))
-            std.debug.print("request_high_water: inactive enabled={} decider={}\n", .{ self.request_high_water.enabled, self.decider.cuda });
         return;
     }
-    if (platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_TRACE_HIGH_WATER")) std.debug.print(
-        "request_high_water: peak_mib={d} held_mib={d} cached_mib={d} buffers={d} retained={d} evictions={d} hits={d} misses={d} active_reuse={}\n",
-        .{ self.request_high_water.peak >> 20, heldBytesUnlocked(self) >> 20, self.temp_buffers.bytes >> 20, self.temp_buffers.buffers.items.len, self.request_high_water.retained, self.request_high_water.evictions, self.stats.temp_buffer_hits - self.request_high_water.hits_at_begin, self.stats.temp_buffer_misses - self.request_high_water.misses_at_begin, highWaterActive(self) },
-    );
     self.request_high_water.end();
     const budget = cudaTempCacheBudgetBytes(self);
     while (self.temp_buffers.buffers.items.len != 0 and self.temp_buffers.bytes > budget) {
@@ -16964,7 +16851,7 @@ fn noteLazyDeviceAccess(self: *CudaCompute, name: []const u8, bytes: usize) !voi
 
 fn evictLazyDeviceWeightsToBudget(self: *CudaCompute, protected_name: []const u8) !void {
     if (self.lazy_device_budget_bytes == 0) return;
-    const trace = cudaLazyTraceEnabled();
+    const trace = false;
     var synchronized = false;
     while (self.lazy_device_bytes > self.lazy_device_budget_bytes) {
         var oldest_name: ?[]const u8 = null;
@@ -17033,7 +16920,7 @@ fn cancelPendingLazyHostPrefetchLocked(store: *native_compute_mod.WeightStore, e
 
 fn materializeLazyWeight(self: *CudaCompute, name: []const u8) !*CudaTensor {
     const store = self.lazy_host_store orelse return error.MissingWeight;
-    const trace = cudaLazyTraceEnabled();
+    const trace = false;
     const demand_start = platform.time.monotonicNs();
     if (trace) {
         std.log.info("cuda_lazy_trace: demand_start name={s} resident_mb={d} lazy_device_mb={d} budget_mb={d}", .{
@@ -17171,9 +17058,6 @@ pub fn getWeight(ctx: *anyopaque, name: []const u8) anyerror!CT {
         if (err == error.ResourceTemporarilyUnavailable) return err;
         if (isDenseFfnStreamWeightName(name)) self.stats.ffn_stream_fallbacks += 1;
         self.stats.dense_stream_fallbacks += 1;
-        if (cudaDenseStreamProfileEnabled()) {
-            std.log.warn("cuda_dense_stream: fallback name={s} err={s}", .{ name, @errorName(err) });
-        }
     }
     const loaded = materializeLazyWeight(self, name) catch |err| return switch (err) {
         error.MissingWeight => error.WeightNotFound,
@@ -17398,6 +17282,7 @@ fn debugCudaGraphReplayRequested(ctx: *anyopaque) bool {
 }
 
 fn debugCudaGraphCaptureBegin(ctx: *anyopaque, label: []const u8) !bool {
+    _ = label;
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (self.gemma4.request_replay_disabled) return false;
     if (self.debug_cuda_graph_capture_active) return error.InvalidCudaState;
@@ -17524,15 +17409,6 @@ fn debugCudaGraphCaptureBegin(ctx: *anyopaque, label: []const u8) !bool {
         self.debug_cuda_graph_slots[active_slot_idx].decode_scalars_auto_advance = true;
     }
     self.stats.cuda_graph_capture_begins += 1;
-    if (cudaDebugGraphCaptureProbeTraceEnabled()) {
-        std.log.info("cuda_graph_capture_probe: begin label={s} slot={d} alloc_seq={d} min_alloc_seq={d} auto_decode_scalars={d}", .{
-            label,
-            self.debug_cuda_graph_active_slot.?,
-            self.temp_trace_seq,
-            min_alloc_seq,
-            @intFromBool(use_auto_decode_scalars),
-        });
-    }
     capture_started = false;
     return true;
 }
@@ -17562,7 +17438,6 @@ fn debugCudaGraphPrepareDecodeScalars(
     self.debug_cuda_decode_scalars_host = scalars;
     self.debug_cuda_decode_scalars_host_valid = true;
     if (decodeScalarsAutoAdvanceReplaySlot(self)) |slot_idx| {
-        const expected_before_reset = decodeScalarsAutoAdvanceExpected(self, slot_idx) orelse [_]u32{ 0, 0, 0, 0, 0 };
         if (decodeScalarsAutoAdvanceExpected(self, slot_idx)) |expected| {
             if (decodeScalarsEqual(expected, scalars)) {
                 self.debug_cuda_decode_scalars_upload_deferred = true;
@@ -17581,13 +17456,6 @@ fn debugCudaGraphPrepareDecodeScalars(
             self.debug_cuda_decode_scalars_host = scalars;
             self.debug_cuda_decode_scalars_host_valid = true;
             self.debug_cuda_decode_scalars_upload_deferred = true;
-            if (cudaDebugGraphCaptureProbeTraceEnabled()) {
-                std.log.info("cuda_graph_capture_probe: auto_decode_scalars_resync slot={d} expected={any} actual={any}", .{
-                    slot_idx,
-                    expected_before_reset,
-                    scalars,
-                });
-            }
             return true;
         }
         const mode_transition_supported = if (self.debug_cuda_decode_scalars_device_valid)
@@ -17603,54 +17471,9 @@ fn debugCudaGraphPrepareDecodeScalars(
         } else {
             resetCudaGraphReplaySlotMetadataKeepExec(self, slot);
         }
-        if (cudaDebugGraphCaptureProbeTraceEnabled()) {
-            std.log.info("cuda_graph_capture_probe: auto_decode_scalars_mismatch slot={d} expected={any} actual={any} mode_transition_supported={d} fallback=scalar_upload", .{
-                slot_idx,
-                expected_before_reset,
-                scalars,
-                @intFromBool(mode_transition_supported),
-            });
-        }
     }
     try uploadDecodeScalars(self, scalars);
-    if (cudaDebugGraphCaptureProbeTraceEnabled()) {
-        std.log.info("cuda_graph_capture_probe: decode_scalars position_offset={d} query_position_offset={d} kv_seq_len={d} total_sequence_len={d} kv_position_offset={d} ptr=0x{x}", .{
-            scalars[0],
-            scalars[1],
-            scalars[2],
-            scalars[3],
-            scalars[4],
-            self.debug_cuda_decode_scalars.ptr,
-        });
-    }
     return true;
-}
-
-fn debugCudaTraceTensor(ctx: *anyopaque, label: []const u8, tensor: CT) !void {
-    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    if (!self.ctx.debug_graph_capture_active) return;
-    if (!cudaDebugGraphCaptureTensorTraceEnabled()) return;
-    const limit = cudaDebugGraphCaptureTensorTraceLimit();
-    if (self.ctx.debug_graph_capture_tensor_trace_count >= limit) return;
-    const index = self.ctx.debug_graph_capture_tensor_trace_count;
-    self.ctx.debug_graph_capture_tensor_trace_count += 1;
-
-    const cuda_tensor = tensorFromCt(tensor);
-    std.log.info("cuda_capture_tensor_trace: capture={d} index={d} label={s} tensor=0x{x} buffer=0x{x} buffer_len={d} logical_bytes={d} dtype={s} elem_count={d} shape={any} owns_buffer={d} owns_shape={d} owned_by_tensor={d}", .{
-        self.ctx.debug_graph_capture_id,
-        index,
-        label,
-        @intFromPtr(cuda_tensor),
-        cuda_tensor.buffer.ptr,
-        cuda_tensor.buffer.len,
-        cudaTensorDeviceBytes(cuda_tensor),
-        @tagName(cuda_tensor.dtype),
-        cuda_tensor.elem_count,
-        cuda_tensor.shape,
-        @intFromBool(cuda_tensor.owns_buffer),
-        @intFromBool(cuda_tensor.owns_shape),
-        @intFromBool(cuda_tensor.owned_by_tensor),
-    });
 }
 
 fn resetCudaGraphReplaySlotMetadata(self: *CudaCompute, slot: *CudaGraphReplaySlot) void {
@@ -18491,10 +18314,6 @@ fn registerDecodeReplayInput(ctx: *anyopaque, input: CT, comptime auxiliary: boo
     if (saved.*) |old| self.allocator.free(old);
     saved.* = shape;
     if (auxiliary) slot.aux_input_required = true else slot.input_valid = true;
-    if (cudaDebugGraphCaptureProbeTraceEnabled())
-        std.log.info("cuda_graph_capture_probe: persistent_{s}input slot={d} input=0x{x} len={d}", .{
-            if (auxiliary) "aux_" else "", slot_idx, tensor.buffer.ptr, tensor.buffer.len,
-        });
 }
 
 fn debugCudaGraphRegisterFinalHiddenReplayInput(ctx: *anyopaque, input: CT) !void {
@@ -18535,19 +18354,6 @@ fn debugCudaGraphRegisterFinalHiddenReplayBoundary(ctx: *anyopaque, input: CT, o
     slot.elem_count = output_tensor.elem_count;
     slot.dtype = output_tensor.dtype;
     slot.valid = true;
-
-    if (cudaDebugGraphCaptureProbeTraceEnabled()) {
-        std.log.info("cuda_graph_capture_probe: persistent_boundary slot={d} input=0x{x} output=0x{x} temp_output=0x{x} elem_count={d} dtype={s} kv_capacity={d} shape={any}", .{
-            slot_idx,
-            slot.inputStorage().ptr,
-            slot.outputStorage().ptr,
-            output_tensor.buffer.ptr,
-            output_tensor.elem_count,
-            @tagName(output_tensor.dtype),
-            if (slot.kv_replay_capacity_valid) slot.kv_replay_capacity_tokens else 0,
-            output_tensor.shape,
-        });
-    }
 }
 
 fn cudaGraphReplayArenaStatus(self: *CudaCompute, slot: *const CudaGraphReplaySlot) ReplayArenaStatus {
@@ -18887,15 +18693,6 @@ fn debugCudaGraphReplayFinalHidden(ctx: *anyopaque, input: CT) !?CT {
     var profile_scope = beginDecodeProfile(self, .graph_replay, 1);
     defer if (profile_scope) |*scope| scope.end();
     try launchPersistentDecodeGraph(self, slot, slot.exec);
-    if (cudaDebugGraphCaptureProbeTraceEnabled()) {
-        std.log.info("cuda_graph_capture_probe: persistent_replayed slot={d} input=0x{x} output=0x{x} kv_seq_len={d} kv_capacity={d}", .{
-            slot_idx,
-            slot.inputStorage().ptr,
-            output.ptr,
-            self.debug_cuda_graph_decode_kv_seq_len,
-            if (slot.kv_replay_capacity_valid) slot.kv_replay_capacity_tokens else 0,
-        });
-    }
 
     const bank = slot.output_bank.?;
     bank.retain();
@@ -18917,15 +18714,6 @@ fn debugCudaGraphReplayFinalHiddenDiscard(ctx: *anyopaque, input: CT) !bool {
     var profile_scope = beginDecodeProfile(self, .graph_replay, 1);
     defer if (profile_scope) |*scope| scope.end();
     try launchPersistentDecodeGraph(self, slot, slot.exec);
-    if (cudaDebugGraphCaptureProbeTraceEnabled()) {
-        std.log.info("cuda_graph_capture_probe: persistent_replayed_discard slot={d} input=0x{x} output=0x{x} kv_seq_len={d} kv_capacity={d}", .{
-            slot_idx,
-            slot.inputStorage().ptr,
-            slot.outputStorage().ptr,
-            self.debug_cuda_graph_decode_kv_seq_len,
-            if (slot.kv_replay_capacity_valid) slot.kv_replay_capacity_tokens else 0,
-        });
-    }
     return true;
 }
 
@@ -18938,9 +18726,6 @@ fn replayCapturedDebugGraphOneShot(self: *CudaCompute, graph: driver_mod.CUgraph
         return err;
     };
     self.stats.cuda_graph_capture_replays += 1;
-    if (cudaDebugGraphCaptureProbeTraceEnabled()) {
-        std.log.info("cuda_graph_capture_probe: replayed", .{});
-    }
 }
 
 fn replayCapturedDebugGraphWithUpdate(self: *CudaCompute, slot_idx: usize, graph: driver_mod.CUgraph) !void {
@@ -18962,9 +18747,6 @@ fn replayCapturedDebugGraphWithUpdate(self: *CudaCompute, slot_idx: usize, graph
                 self.stats.cuda_graph_capture_update_successes += 1;
                 try self.ctx.launchGraph(exec);
                 self.stats.cuda_graph_capture_replays += 1;
-                if (cudaDebugGraphCaptureProbeTraceEnabled()) {
-                    std.log.info("cuda_graph_capture_probe: updated_replayed", .{});
-                }
                 return;
             }
 
@@ -18983,9 +18765,6 @@ fn replayCapturedDebugGraphWithUpdate(self: *CudaCompute, slot_idx: usize, graph
     self.stats.cuda_graph_capture_instantiates += 1;
     try self.ctx.launchGraph(exec);
     self.stats.cuda_graph_capture_replays += 1;
-    if (cudaDebugGraphCaptureProbeTraceEnabled()) {
-        std.log.info("cuda_graph_capture_probe: instantiated_cached_replayed slot={d}", .{slot_idx});
-    }
 }
 
 fn debugCudaGraphCaptureEnd(ctx: *anyopaque, replay: bool) !void {
@@ -19078,9 +18857,6 @@ fn debugCudaGraphCaptureEnd(ctx: *anyopaque, replay: bool) !void {
         capture_executed = true;
     } else {
         self.stats.cuda_graph_capture_discards += 1;
-        if (cudaDebugGraphCaptureProbeTraceEnabled()) {
-            std.log.info("cuda_graph_capture_probe: discarded", .{});
-        }
     }
 }
 
@@ -19154,15 +18930,6 @@ fn fromFloat32Op(ctx: *anyopaque, data: []const f32) anyerror!CT {
     return fromFloat32ShapeOp(ctx, data, &shape);
 }
 
-/// Common typed upload for imported constants and eager tensors. Preserve the
-/// byte representation; arithmetic eligibility is checked by kernel selection.
-/// Checked inline, not cached, matching the other `ANTFLY_INFERENCE_CUDA_*`
-/// debug flags in this file: a normal run never sets this, so the cost is
-/// one env lookup per upload, with no timers started.
-fn uploadTimingEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_UPLOAD_TIMING", false);
-}
-
 fn fromConstantBytesOp(ctx: *anyopaque, data: []const u8, dtype: ops.GraphDType, shape: []const i64) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (shape.len > 8) return error.InvalidShape;
@@ -19178,7 +18945,7 @@ fn fromConstantBytesOp(ctx: *anyopaque, data: []const u8, dtype: ops.GraphDType,
     const owned_shape = try self.allocator.dupe(i64, shape);
     errdefer self.allocator.free(owned_shape);
     if (data.len == 0) return try createTensorWithDType(self, .{}, owned_shape, 0, tensor_dtype);
-    const upload_timing = uploadTimingEnabled();
+    const upload_timing = false;
     const alloc_started: u64 = if (upload_timing) platform.time.monotonicNs() else 0;
     var device = try allocDeviceBuffer(self, data.len);
     if (upload_timing) self.stats.upload_alloc_ns += platform.time.monotonicNs() - alloc_started;
@@ -19292,12 +19059,6 @@ fn noteFloat32Download(self: *CudaCompute, bytes: usize) void {
 fn toFloat32Op(ctx: *anyopaque, tensor: CT, allocator: std.mem.Allocator) anyerror![]f32 {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const cuda_tensor = tensorFromCt(tensor);
-    if (platform.env.getenvBoolDefault("ANTFLY_CUDA_TRACE_TRAINING_DOWNLOADS", false)) {
-        std.debug.print(
-            "cuda_training_download: dtype={s} shape={any} elements={} bytes={}\n",
-            .{ @tagName(cuda_tensor.dtype), cuda_tensor.shape, cuda_tensor.elem_count, cuda_tensor.elem_count * @sizeOf(f32) },
-        );
-    }
     const out = try allocator.alloc(f32, cuda_tensor.elem_count);
     errdefer allocator.free(out);
     const byte_len = try downloadTensorToFloat32(self, cuda_tensor, allocator, out);
@@ -23301,8 +23062,6 @@ fn groupedAttentionKeysF16Op(ctx: *anyopaque, rows: CT) anyerror!?CT {
 fn decoderRuntimeSetPrefillVisibleSpansOp(ctx: *anyopaque, spans: []const [2]u32) bool {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (spans.len != 0 and (self.ctx.info.compute_major < 8)) return false;
-    if (spans.len == 0 and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_TRACE_VISIBLE_SPANS"))
-        std.debug.print("prefill_visible_spans: launches={d}\n", .{self.kernels.prefill_visible_span_launches});
     const set = self.kernels.setPrefillVisibleSpans(&self.ctx, self.allocator, spans) catch false;
     if (spans.len != 0 and set) self.kernels.prefill_visible_span_launches = 0;
     return set;
@@ -24252,13 +24011,6 @@ pub fn dupeShape(allocator: std.mem.Allocator, shape: []const i64) ![]i64 {
 
 pub fn ensureF32(tensor: *const CudaTensor) !void {
     if (tensor.dtype != .f32 or tensor.quant_type != null) {
-        if (cudaTensorTypeDebugEnabled()) {
-            std.log.err("cuda_tensor_type: expected=f32 actual={s} quantized={} shape={any}", .{
-                @tagName(tensor.dtype),
-                tensor.quant_type != null,
-                tensor.shape,
-            });
-        }
         return error.UnsupportedTensorType;
     }
 }
@@ -24491,10 +24243,6 @@ fn cudaLazyProfileEnabled() bool {
     return platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_LAZY_PROFILE");
 }
 
-fn cudaTensorTypeDebugEnabled() bool {
-    return platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_DEBUG_TENSOR_TYPES");
-}
-
 fn monotonicNowNs() u64 {
     var ts: std.posix.timespec = undefined;
     switch (std.posix.errno(std.posix.system.clock_gettime(std.posix.CLOCK.MONOTONIC, &ts))) {
@@ -24509,10 +24257,6 @@ fn cudaProfileNsToMs(ns: u64) f64 {
 
 fn logCudaFlorenceProfile(phase: []const u8, start_ns: u64) void {
     std.log.info("cuda-florence-profile phase={s} elapsed_ms={d:.3}", .{ phase, cudaProfileNsToMs(monotonicNowNs() - start_ns) });
-}
-
-fn cudaLazyTraceEnabled() bool {
-    return platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_LAZY_TRACE");
 }
 
 pub fn uploadTempI64(self: *CudaCompute, data: []const i64) !buffer_mod.DeviceBuffer {
@@ -31081,7 +30825,7 @@ fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsReque
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const k = request.top_k;
     const routes = try checkedMul(request.total, k);
-    const trace = platform.env.getenvBool("ANTFLY_CUDA_TRACE_DEVICE_ROUTES");
+    const trace = false;
     if (request.total == 0 or k == 0 or k > 8 or (routes > 65535 and request.total < grouped_routed_min_tokens)) {
         if (trace) std.debug.print("cuda_device_routes: experts declined reason=shape total={d} top_k={d}\n", .{ request.total, k });
         return null;
@@ -31097,8 +30841,6 @@ fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsReque
     const down_w = tensorFromCt(request.w2);
     const formats = [3]?kernels_mod.KernelModule.RoutedRowFormat{ routedRowFormat(gate_w), routedRowFormat(up_w), routedRowFormat(down_w) };
     if (formats[0] == null or formats[1] == null or formats[2] == null) {
-        if (platform.env.getenvBool("ANTFLY_CUDA_TRACE_DEVICE_ROUTES")) for ([_]*const CudaTensor{ gate_w, up_w, down_w }, [_][]const u8{ "gate", "up", "down" }) |w, name|
-            std.debug.print("cuda_device_routes: experts declined reason=format weight={s} quant={s} dtype={s} elems={d} shape={any}\n", .{ name, cudaTensorQuantName(w), @tagName(w.dtype), w.elem_count, w.shape });
         return null;
     }
     const gate_format = formats[0].?;
@@ -36948,7 +36690,6 @@ pub const vtable: ops.ComputeBackend.VTable = .{
             .requested = &debugCudaGraphReplayRequested,
             .captureBegin = &debugCudaGraphCaptureBegin,
             .prepareDecodeScalars = &debugCudaGraphPrepareDecodeScalars,
-            .traceTensor = &debugCudaTraceTensor,
             .registerFinalHiddenReplayBoundary = &debugCudaGraphRegisterFinalHiddenReplayBoundary,
             .registerFinalHiddenReplayInput = &debugCudaGraphRegisterFinalHiddenReplayInput,
             .registerFinalHiddenReplayAuxInput = &debugCudaGraphRegisterFinalHiddenReplayAuxInput,
@@ -53508,34 +53249,6 @@ test "CUDA row selection stats host timestamp windows suppressed EOT ties and em
     }
     const none = ops.WhisperLogitsParams{ .out_dim = 8, .suppress_count = 0, .ts_begin = 4, .text_allowed = 0, .ts_min = 8, .ts_max = 8, .eot = 8, .probe_id = 8 };
     try std.testing.expect((try rowStatsForTest(cb, input, none, &.{})) == null); // caller full-logits fallback
-}
-
-test "CUDA row selection stats policy is cached at actual construction and ignored by later environment mutations" {
-    var guard = try TestEnvGuard.captureAndClear(std.testing.allocator, "ANTFLY_CUDA_ROW_SELECTION_STATS");
-    defer guard.restore(std.testing.allocator);
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_CUDA_ROW_SELECTION_STATS", "0", 1));
-    var reference = CudaCompute.init(std.testing.allocator) catch |err| switch (@as(anyerror, err)) {
-        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
-        else => return err,
-    };
-    defer reference.deinit();
-    try std.testing.expect(!reference.row_selection_stats_enabled);
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_CUDA_ROW_SELECTION_STATS", "1", 1));
-    const reference_backend = reference.computeBackend();
-    const values = try reference_backend.fromFloat32Shape(&.{ 1, 2, 3, 4 }, &.{4});
-    defer reference_backend.free(values);
-    const params = ops.WhisperLogitsParams{ .out_dim = 4, .suppress_count = 0, .ts_begin = 4, .text_allowed = 1, .ts_min = 4, .ts_max = 4, .eot = 3, .probe_id = 4 };
-    try std.testing.expect((try rowStatsForTest(reference_backend, values, params, &.{})) == null);
-    try std.testing.expect(reference.row_selection_stats.program.module == null);
-    var device = try CudaCompute.init(std.testing.allocator);
-    defer device.deinit();
-    try std.testing.expect(device.row_selection_stats_enabled);
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_CUDA_ROW_SELECTION_STATS", "0", 1));
-    const device_backend = device.computeBackend();
-    const row = try device_backend.fromFloat32Shape(&.{ 1, 2, 3, 4 }, &.{4});
-    defer device_backend.free(row);
-    const actual = (try rowStatsForTest(device_backend, row, params, &.{})) orelse return error.ExpectedRowSelectionStats;
-    try std.testing.expectEqual(@as(u32, 3), @as(u32, @bitCast(actual[1])));
 }
 
 // Exact-table backend witness. Generic callers must pass accepts before input

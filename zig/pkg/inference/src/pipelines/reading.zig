@@ -568,7 +568,7 @@ pub const ReadingPipeline = struct {
             batch,
             florence_cfg,
             &preparation,
-            platform.env.getenvBool("ANTFLY_INFERENCE_DEBUG_CUDA_SESSION"),
+            false,
         );
     }
 
@@ -640,7 +640,7 @@ pub const ReadingPipeline = struct {
         if (batch == 0) return try allocator.alloc(ReadResult, 0);
 
         resetLastReadTelemetry();
-        const debug_cuda_session = platform.env.getenvBool("ANTFLY_INFERENCE_DEBUG_CUDA_SESSION");
+        const debug_cuda_session = false;
         const img_size: u32 = @intCast(self.config.image_size);
         const ts: usize = @intCast(img_size);
         const per_image_side = std.math.mul(usize, ts, ts) catch return error.InvalidInputShape;
@@ -859,7 +859,7 @@ pub const ReadingPipeline = struct {
                 @import("../backends/metal_runtime.zig").appleSimdgroupDeviceDefault() and
                 platform.env.getenvBoolDefault("ANTFLY_FLORENCE2_SINGLE_FRAME", true) and
                 !platform.env.getenvBool("ANTFLY_FLORENCE2_METAL_DISABLE_FRAMES") and
-                !readProfileEnabled() and !florenceDebugStats()
+                !readProfileEnabled()
         else
             false;
         defer if (self.config.no_repeat_ngram_size > 0 and platform.env.getenvBool("ANTFLY_FLORENCE2_TRACE_NO_REPEAT_ARGMAX")) {
@@ -1160,7 +1160,7 @@ pub const ReadingPipeline = struct {
 
     fn readPixelValues(self: *ReadingPipeline, pixel_values: []const f32, preparation: *@import("preprocessing_memory.zig").Scope) !ReadResult {
         const allocator = self.allocator;
-        const debug_cuda_session = platform.env.getenvBool("ANTFLY_INFERENCE_DEBUG_CUDA_SESSION");
+        const debug_cuda_session = false;
         const img_size: u32 = @intCast(self.config.image_size);
 
         // 1. Preprocess image: decode/resize/normalize → [1, 3, H, W] f32
@@ -1208,7 +1208,6 @@ pub const ReadingPipeline = struct {
         if (encoder_outputs == .host) {
             if (encoder_outputs.host.len == 0) return error.NoEncoderOutput;
             if (debug_cuda_session) std.log.info("reading: vision encoder run done outputs={d}", .{encoder_outputs.host.len});
-            logTensorStatsF32("encoder_hidden(session)", encoder_outputs.host[0].asFloat32());
         }
         if (debug_cuda_session) std.log.info("reading: decode from encoder outputs start", .{});
         const decode_start = nowNs();
@@ -1370,12 +1369,6 @@ pub const ReadingPipeline = struct {
             try program.beginExecution(invocation.cleanup);
         }
 
-        if (florenceDebugStats()) {
-            const hidden_host = try cb.toFloat32(encoder.hidden, allocator);
-            defer allocator.free(hidden_host);
-            logTensorStatsF32("encoder_hidden(resident)", hidden_host);
-        }
-
         const encoder_attention_mask = try allocator.alloc(i64, encoder.seq_len);
         defer allocator.free(encoder_attention_mask);
         @memset(encoder_attention_mask, 1);
@@ -1438,15 +1431,6 @@ pub const ReadingPipeline = struct {
             if (self.execution_control) |control| try control.update(.executing, dec_len, max_len);
             var output = try decoder.stepResident(dec_ids[0..dec_len], dec_len);
             defer output.deinit();
-            const logits = output.logits;
-
-            if (florenceDebugStats() and dec_len <= 5) {
-                const logits_host = try cb.toFloat32(logits, allocator);
-                defer allocator.free(logits_host);
-                const last_row = logits_host[(dec_len - 1) * florence_cfg.vocab_size ..][0..florence_cfg.vocab_size];
-                logTopLogits("logits(resident)", dec_len, last_row);
-            }
-
             const suppress_tokens = try buildNoRepeatSuppressTokens(
                 allocator,
                 dec_ids[0..dec_len],
@@ -1678,7 +1662,7 @@ pub const ReadingPipeline = struct {
             if (self.execution_control) |control| try control.update(.executing, @intCast(dec_len), @intCast(max_len));
             const prefix = dec_ids[0..dec_len];
             const policy = GreedyPolicy{ .prefix = prefix, .no_repeat = self.config.no_repeat_ngram_size };
-            const needs_debug_logits = decoder_steps < 4 and florenceDebugStats();
+            const needs_debug_logits = false;
             var row = try numerical.stepFullPrefixSelecting(prefix, null, if (needs_debug_logits) null else .{
                 .context = &policy,
                 .accepts = GreedyPolicy.accepts,
@@ -1689,7 +1673,6 @@ pub const ReadingPipeline = struct {
             decoder_steps += 1;
             logReadProfileStep("decoder_run", decoder_steps, dec_len, decoder_run_ns);
             const last_logits = row.logits;
-            if (decoder_steps <= 4) logTopLogits("logits(session)", decoder_steps, last_logits);
 
             // Greedy: argmax
             const best_id: usize = row.token orelse selectGreedyToken(last_logits, prefix, self.config.no_repeat_ngram_size);
@@ -1777,57 +1760,6 @@ fn markFlorenceIncrementalFallback() void {
 
 fn readProfileEnabled() bool {
     return platform.env.getenvBool("ANTFLY_INFERENCE_READ_PROFILE");
-}
-
-fn florenceDebugStats() bool {
-    return platform.env.getenvBool("ANTFLY_INFERENCE_FLORENCE_DEBUG_STATS");
-}
-
-fn logTensorStatsF32(label: []const u8, values: []const f32) void {
-    if (!florenceDebugStats()) return;
-    if (values.len == 0) {
-        std.log.info("florence-debug {s}: empty", .{label});
-        return;
-    }
-    var sum: f64 = 0;
-    var absmax: f32 = 0;
-    for (values) |v| {
-        sum += v;
-        const a = @abs(v);
-        if (a > absmax) absmax = a;
-    }
-    const mean = sum / @as(f64, @floatFromInt(values.len));
-    const n_first = @min(values.len, 4);
-    std.log.info("florence-debug {s}: n={d} mean={d:.6} absmax={d:.4} first={any}", .{
-        label, values.len, mean, absmax, values[0..n_first],
-    });
-}
-
-fn logTopLogits(label: []const u8, step: usize, logits: []const f32) void {
-    if (!florenceDebugStats()) return;
-    var top_ids: [3]usize = .{ 0, 0, 0 };
-    var top_vals: [3]f32 = .{ -std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32) };
-    for (logits, 0..) |v, i| {
-        if (v > top_vals[0]) {
-            top_vals[2] = top_vals[1];
-            top_ids[2] = top_ids[1];
-            top_vals[1] = top_vals[0];
-            top_ids[1] = top_ids[0];
-            top_vals[0] = v;
-            top_ids[0] = i;
-        } else if (v > top_vals[1]) {
-            top_vals[2] = top_vals[1];
-            top_ids[2] = top_ids[1];
-            top_vals[1] = v;
-            top_ids[1] = i;
-        } else if (v > top_vals[2]) {
-            top_vals[2] = v;
-            top_ids[2] = i;
-        }
-    }
-    std.log.info("florence-debug {s} step={d}: top=[{d}:{d:.4}, {d}:{d:.4}, {d}:{d:.4}]", .{
-        label, step, top_ids[0], top_vals[0], top_ids[1], top_vals[1], top_ids[2], top_vals[2],
-    });
 }
 
 fn recordCachedDecoderHeadEvents(events: FlorenceDecoder.HeadEvents) void {

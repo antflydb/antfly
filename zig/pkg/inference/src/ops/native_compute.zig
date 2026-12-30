@@ -9045,7 +9045,7 @@ pub fn ensureLazyWeightLoadedLocked(data: *WeightStore, run_budget: ?*run_memory
 }
 
 fn ensureLazyWeightLoadedForUseLocked(data: *WeightStore, run_budget: ?*run_memory.RunBudget, entry: *LazyWeightEntry, prepare_matrix: bool) !void {
-    const trace = platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_LAZY_TRACE");
+    const trace = false;
     const trace_start = platform.time.monotonicNs();
     if (trace) {
         std.log.info("native_lazy_trace: ensure_start name={s} active_tier={s} loaded={} ref_mb={d}", .{

@@ -846,7 +846,7 @@ pub fn prepareWithOptions(
         }
     }
 
-    const debug_cuda_session = platform.env.getenvBool("ANTFLY_INFERENCE_DEBUG_CUDA_SESSION");
+    const debug_cuda_session = false;
     if (debug_cuda_session) std.log.info("cuda-session: prepare host weights start path={s}", .{model_path});
     // Every load drops the artifact from the file cache when it finishes, so
     // a start reads the weights from storage. The A4B load reads its sources

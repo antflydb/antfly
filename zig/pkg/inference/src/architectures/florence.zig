@@ -824,7 +824,7 @@ fn encoderForwardTensorWhole(
         false;
     if (eager_mirrors) cb.preferEagerQuantMirrors(true);
     defer if (eager_mirrors) cb.preferEagerQuantMirrors(false);
-    const debug_cuda_session = platform.env.getenvBool("ANTFLY_INFERENCE_DEBUG_CUDA_SESSION");
+    const debug_cuda_session = false;
     const profile = readProfileEnabled();
     if (debug_cuda_session) std.log.info("florence: encoder forward start batch={d} prompt_seq={d}", .{ batch, prompt_seq_len });
     const vision_start = nowNs();
@@ -832,14 +832,12 @@ fn encoderForwardTensorWhole(
         if (profile) logFlorenceProfile("vision_total", vision_start);
         if (debug_cuda_session) std.log.info("florence: device vision encoder done seq={d}", .{image_tensor.seq_len});
         defer cb.free(image_tensor.features);
-        if (debugStatsEnabled()) logDebugStatsTensor(cb, allocator, "vision_features(device)", image_tensor.features);
 
         const total_seq = image_tensor.seq_len + prompt_seq_len;
         const embeddings_start = nowNs();
         const hidden = try applyEncoderImagePromptEmbeddingsTensor(cb, allocator, image_tensor, config, batch, prompt_input_ids, prompt_seq_len);
         if (profile) logFlorenceProfile("encoder_embeddings", embeddings_start);
         if (debug_cuda_session) std.log.info("florence: encoder embeddings done total_seq={d}", .{total_seq});
-        if (debugStatsEnabled()) logDebugStatsTensor(cb, allocator, "post_embeddings(device)", hidden);
 
         return runTextEncoderLayersTensor(control_cb, allocator, config, hidden, batch, total_seq);
     }
@@ -848,7 +846,6 @@ fn encoderForwardTensorWhole(
     if (profile) logFlorenceProfile("vision_total", vision_start);
     if (debug_cuda_session) std.log.info("florence: vision encoder done seq={d}", .{image.seq_len});
     defer allocator.free(image.features);
-    if (debugStatsEnabled()) logDebugStatsF32("vision_features(host)", image.features);
 
     const d_model: usize = config.d_model;
     const total_seq = image.seq_len + prompt_seq_len;
@@ -880,7 +877,6 @@ fn encoderForwardTensorWhole(
     const hidden = try applyEncoderEmbeddings(cb, allocator, merged, config, batch, total_seq);
     if (profile) logFlorenceProfile("encoder_embeddings", embeddings_start);
     if (debug_cuda_session) std.log.info("florence: encoder embeddings done total_seq={d}", .{total_seq});
-    if (debugStatsEnabled()) logDebugStatsTensor(cb, allocator, "post_embeddings(host)", hidden);
     return runTextEncoderLayersTensor(control_cb, allocator, config, hidden, batch, total_seq);
 }
 
@@ -894,7 +890,7 @@ fn runTextEncoderLayersTensor(
 ) !EncoderForwardTensorResult {
     const layer_cb = layerComputeBackend(control_cb);
     const cb = &layer_cb;
-    const debug_cuda_session = platform.env.getenvBool("ANTFLY_INFERENCE_DEBUG_CUDA_SESSION");
+    const debug_cuda_session = false;
     const profile = readProfileEnabled();
     const total_tokens = batch * total_seq;
     var hidden = input_hidden;
@@ -917,11 +913,6 @@ fn runTextEncoderLayersTensor(
         if (profile) logFlorenceProfileStep("text_encoder_layer", layer, layer_start);
         cb.free(hidden);
         hidden = next;
-        if (debugStatsEnabled()) {
-            var label_buf: [64]u8 = undefined;
-            const label = std.fmt.bufPrint(&label_buf, "text_encoder_layer_{d}", .{layer}) catch "text_encoder_layer";
-            logDebugStatsTensor(cb, allocator, label, hidden);
-        }
         if (debug_cuda_session) std.log.info("florence: text encoder layer done {d}", .{layer});
     }
 
@@ -1651,7 +1642,7 @@ fn visionEncoderForward(
     try control_cb.checkExecutionControl();
     const layer_cb = layerComputeBackend(control_cb);
     const cb = &layer_cb;
-    const debug_cuda_session = platform.env.getenvBool("ANTFLY_INFERENCE_DEBUG_CUDA_SESSION");
+    const debug_cuda_session = false;
     const profile = readProfileEnabled();
     if (debug_cuda_session) std.log.info("florence: vision start backend={s}", .{@tagName(cb.kind())});
     var stage_tokens: ?[]f32 = null;
@@ -1858,7 +1849,7 @@ fn visionEncoderForwardTensorTail(
     const cb = &layer_cb;
     if (!useDeviceVisionTail(cb, config, batch)) return null;
 
-    const debug_cuda_session = platform.env.getenvBool("ANTFLY_INFERENCE_DEBUG_CUDA_SESSION");
+    const debug_cuda_session = false;
     const profile = readProfileEnabled();
     if (debug_cuda_session) std.log.info("florence: device vision tail start backend={s}", .{@tagName(cb.kind())});
     var stage_hidden: ?CT = null;
@@ -1955,7 +1946,7 @@ fn finishVisionTailTensor(
     height: usize,
     width: usize,
 ) !?VisionForwardTensorResult {
-    const debug_cuda_session = platform.env.getenvBool("ANTFLY_INFERENCE_DEBUG_CUDA_SESSION");
+    const debug_cuda_session = false;
     const profile = readProfileEnabled();
     const vision_dim: usize = config.dim_embed[Config.stage_count - 1];
     const token_count = height * width;
@@ -4273,7 +4264,7 @@ fn florenceMetalStageFramesEnabled() bool {
 const Submission = @import("../execution/submission.zig").Scope;
 
 fn beginFlorenceMetalFrame(cb: *const ComputeBackend, regime: ops.DecoderRuntimeFrameRegime) !Submission {
-    if (cb.kind() != .metal or !florenceMetalFramesEnabled() or debugStatsEnabled()) return .{ .backend = cb };
+    if (cb.kind() != .metal or !florenceMetalFramesEnabled()) return .{ .backend = cb };
     var frame = try Submission.begin(cb);
     errdefer frame.deinit();
     if (frame.owns) try cb.decoderRuntimeSetActiveFrameRegime(regime);
@@ -4343,10 +4334,6 @@ fn profileFlorenceDecoderStageFrameBoundary(
     // The surrounding stage still owns the replacement encoding.
     if (!(try beginFlorenceMetalFrame(cb, .decode)).owns) return error.UnsupportedOperation;
     return nowNs();
-}
-
-fn debugStatsEnabled() bool {
-    return platform.env.getenvBool("ANTFLY_INFERENCE_FLORENCE_DEBUG_STATS");
 }
 
 fn logDebugStatsF32(label: []const u8, values: []const f32) void {

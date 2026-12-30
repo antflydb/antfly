@@ -9194,7 +9194,7 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
     if (preentry) |marker| marker.* = false;
     if (control) |active| try active.check();
     const self: *ArchSession = @ptrCast(@alignCast(ptr));
-    const debug_cuda_session = platform.env.getenvBool("ANTFLY_INFERENCE_DEBUG_CUDA_SESSION");
+    const debug_cuda_session = false;
     if (debug_cuda_session) std.log.info("arch-run: start backend={s}", .{@tagName(self.backend_type)});
 
     if (self.backend_type == .pjrt) return runCapturedProgram(self, inputs, allocator, control);

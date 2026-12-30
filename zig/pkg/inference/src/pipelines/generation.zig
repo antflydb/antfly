@@ -1611,10 +1611,6 @@ fn pendingTokenReadbackStreamingArgsValid(
 // Explicit env values override both ways; 0 disables coalescing.
 const cudaPrefillFirstTokenCoalesceTokenLimit = decoder_prefill.firstTokenCoalesceLimit;
 
-fn enableFirstTokenTrace() bool {
-    return getenvBool("ANTFLY_INFERENCE_GENERATE_FIRST_TOKEN_TRACE");
-}
-
 fn firstTokenTopKTraceCount() usize {
     return 0;
 }
@@ -1748,11 +1744,6 @@ fn debugNativeWorkIds(pipeline: usize, comptime kind: []const u8, tokens: []cons
 fn debugNativeWorkSelected(enabled: bool, pipeline: usize, token: usize, stop: bool) void {
     if (!enabled) return;
     std.debug.print("native_work_selected: pipeline={d} token={d} eos_stop={}\n", .{ pipeline, token, stop });
-}
-
-fn debugFirstToken(comptime fmt: []const u8, args: anytype) void {
-    if (!enableFirstTokenTrace()) return;
-    std.debug.print("first_token_debug: " ++ fmt ++ "\n", args);
 }
 
 fn debugGemma4Mtp(comptime fmt: []const u8, args: anytype) void {
@@ -5225,10 +5216,6 @@ pub const NativeGenerationPipeline = struct {
                     );
                 },
             }
-            if (cursor.options.first_token_coalesced) debugFirstToken(
-                "prefill_first_token legacy_coalesced_prefill_chunk_size from={d} to={d} seq_len={d}",
-                .{ cursor.uncoalesced_chunk_size, cursor.current_chunk_size, query_len },
-            );
             prompt_runtime.prepareChunkWindow(request, cursor.current_chunk_size);
             while (try cursor.next(if (self.scheduler_lease) |lease| lease.prefill_chunk_size else cursor.current_chunk_size)) |attempt| {
                 defer cursor.cancel(attempt) catch {};
@@ -5620,16 +5607,13 @@ pub const NativeGenerationPipeline = struct {
         emitted_text: ?*StreamingTextState,
         work_trace: bool,
     ) !?DecodeResult {
+        _ = max_tokens;
         if (!shouldUsePrefillFirstTokenPath(
             self.cb.kind(),
             isPureGreedyConfig(config) and config.grammar == null,
             false,
             enableCudaPrefillFirstToken(),
         )) {
-            debugFirstToken(
-                "prefill_first_token disabled backend={s} max_tokens={d} pure_greedy={} enabled={}",
-                .{ @tagName(self.cb.kind()), max_tokens, isPureGreedyConfig(config), enableCudaPrefillFirstToken() },
-            );
             return null;
         }
 
@@ -5638,15 +5622,10 @@ pub const NativeGenerationPipeline = struct {
             if (!has_grammar) {
                 if (prefill_greedy_token.*) |token| {
                     prefill_greedy_token.* = null;
-                    debugFirstToken("prefill_first_token source=greedy token={d}", .{token});
                     break :blk .{ .token = token, .grammar_complete = false };
                 }
             }
             if (prefill_last_logits.*) |cached_logits| {
-                debugFirstToken(
-                    "prefill_first_token source=logits len={d} grammar={}",
-                    .{ cached_logits.len, has_grammar },
-                );
                 try self.debugFirstTokenTopLogits("first_token_top_logits_raw", cached_logits);
                 const suppress_token_ids = self.gpt_config.suppressTokenIds();
                 if (suppress_token_ids.len > 0 and firstTokenTopKTraceCount() > 0) {
@@ -5664,17 +5643,12 @@ pub const NativeGenerationPipeline = struct {
                     gbnf_grammar,
                 );
             }
-            debugFirstToken(
-                "prefill_first_token unavailable greedy={} logits={} grammar={}",
-                .{ prefill_greedy_token.* != null, prefill_last_logits.* != null, has_grammar },
-            );
             return null;
         };
 
         const next_token = outcome.token;
         if (self.shouldStopOnEos(config, next_token, work_trace)) {
             self.finishPrefillFirstTokenSchedulerTurn(0);
-            debugFirstToken("prefill_first_token eos token={d}", .{next_token});
             return .{ .tokens_generated = 0, .finish_reason = "stop" };
         }
 
@@ -5695,10 +5669,6 @@ pub const NativeGenerationPipeline = struct {
         if (outcome.grammar_complete) finish_reason = "stop";
 
         self.finishPrefillFirstTokenSchedulerTurn(1);
-        debugFirstToken(
-            "prefill_first_token returned token={d} seq_len={d} finish_reason={s}",
-            .{ next_token, seq_len.*, finish_reason },
-        );
         return .{ .tokens_generated = 1, .finish_reason = finish_reason };
     }
 

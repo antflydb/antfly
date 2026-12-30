@@ -169,7 +169,7 @@ pub const Plan = struct {
             .wide_f32_vendor = true,
             .flash_prefill = true,
             .capture_prefill = (platform.env.getenv("ANTFLY_INFERENCE_CUDA_GEMMA4_NATIVE_PLAN") == null and config.num_key_value_heads == 2 and qualifiedDefaultDevice()),
-            .trace_prefill = platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_TRACE_PREFILL_PROGRAM"),
+            .trace_prefill = false,
             .warp_decode = true,
             .vision_f16 = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_VISION_F16", true),
         };

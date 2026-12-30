@@ -69,12 +69,7 @@ test "CUDA register attention tiles decline portable PTX stubs and other devices
 
 fn captureParamTraceIndex(ctx: *context_mod.CudaContext) ?usize {
     if (!ctx.debug_graph_capture_active) return null;
-    if (!platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_CAPTURE_PARAM_TRACE", false)) return null;
-    const limit = platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_CAPTURE_PARAM_TRACE_LIMIT") orelse 256;
-    if (ctx.debug_graph_capture_param_trace_count >= limit) return null;
-    const index = ctx.debug_graph_capture_param_trace_count;
-    ctx.debug_graph_capture_param_trace_count += 1;
-    return index;
+    return null;
 }
 
 const BertPrefillAttentionMode = enum {

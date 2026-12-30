@@ -200,11 +200,6 @@ fn cudaPrefillProfileEnabled() bool {
     return !is_freestanding and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_PREFILL_PROFILE");
 }
 
-fn cudaPrefillStopLayer() ?usize {
-    if (is_freestanding) return null;
-    return platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_PREFILL_STOP_LAYER");
-}
-
 fn cudaPrefillProfileIntervalLayers() usize {
     if (is_freestanding) return 1;
     return @max(@as(usize, 1), platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_PREFILL_PROFILE_INTERVAL_LAYERS") orelse 1);
@@ -4677,9 +4672,7 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
         owns_hidden = false;
     }
     try cb.debugCudaTraceTensor("gpt.decoder_input", hidden);
-    if (!isDecodeStep(decode_context)) {
-        try maybeGemma4PromptSnapshotTensor(cb, allocator, config, "input", hidden, hidden_size);
-    }
+    if (!isDecodeStep(decode_context)) {}
     try maybeCaptureActivationTrace(trace_sink, cb, allocator, "input", null, hidden, hidden_size);
 
     // 3. Decoder blocks
@@ -4856,9 +4849,7 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
         }
         try maybeDebugLayerTensorLastRow(cb, allocator, layer, "out", hidden, hidden_size);
         try maybeDebugLayerTensor(cb, allocator, layer, "out", hidden);
-        if (!isDecodeStep(decode_context)) {
-            try maybeGemma4PromptSnapshotLayer(cb, allocator, config, layer, "out", hidden, hidden_size);
-        }
+        if (!isDecodeStep(decode_context)) {}
         try maybeCaptureActivationTrace(trace_sink, cb, allocator, "out", layer, hidden, hidden_size);
         if (prefillTraceEnabled() and decode_context != null and decode_context.?.attention_mode == .paged_prefill) {
             debugPrint("prefill-trace: gpt decoderBlock layer={d} done\n", .{layer});
@@ -4866,12 +4857,6 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
         if (cudaPrefillProfileEnabled() and cb.kind() == .cuda and ((layer + 1) % cudaPrefillProfileIntervalLayers() == 0 or layer + 1 == config.num_hidden_layers)) {
             debugPrint("cuda_prefill_layer: layer={d} elapsed_ms={d}\n", .{ layer, (monotonicNowNs() - layer_started_at) / std.time.ns_per_ms });
             cb.debugProfileCheckpoint("decoder_layer", layer);
-        }
-        if (cudaPrefillStopLayer()) |stop_layer| {
-            if (cb.kind() == .cuda and stop_layer > 0 and layer + 1 >= stop_layer) {
-                if (cudaPrefillProfileEnabled()) cb.debugProfileCheckpoint("stop_layer", layer);
-                return error.CudaPrefillStopLayerReached;
-            }
         }
     }
 
@@ -4883,9 +4868,7 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
         out.* = try cloneTensorMaterialized(cb, allocator, hidden);
         captured_pre_norm = true;
     }
-    if (!isDecodeStep(decode_context)) {
-        try maybeGemma4PromptSnapshotTensor(cb, allocator, config, "pre_final_norm", hidden, hidden_size);
-    }
+    if (!isDecodeStep(decode_context)) {}
     try cb.debugCudaTraceTensor("gpt.pre_final_norm", hidden);
     try maybeCaptureActivationTrace(trace_sink, cb, allocator, "pre_final_norm", null, hidden, hidden_size);
 
@@ -4911,9 +4894,7 @@ pub fn forwardFinalHiddenWithSharedKvOutputAndFinalNorm(
     }
     try maybeDebugTensorLastRow(cb, allocator, "final_norm", hidden, hidden_size);
     try maybeDebugTensor(cb, allocator, "final_norm_full", hidden);
-    if (!isDecodeStep(decode_context)) {
-        try maybeGemma4PromptSnapshotTensor(cb, allocator, config, "final_norm", hidden, hidden_size);
-    }
+    if (!isDecodeStep(decode_context)) {}
     try cb.debugCudaTraceTensor("gpt.final_hidden", hidden);
     try maybeCaptureActivationTrace(trace_sink, cb, allocator, "final_norm", null, hidden, hidden_size);
     if (a4b_frame.owns) {
@@ -5480,7 +5461,7 @@ pub fn qwen3RerankerLogits(
 
     const active_rows = try activeFinalRowIndices(i64, allocator, attention_mask, batch, seq_len);
     defer allocator.free(active_rows);
-    const profile = getenvBool("ANTFLY_INFERENCE_PROFILE_QWEN3_RERANKER");
+    const profile = false;
     const before = if (profile) cb.debugTimingSnapshot().provider else null;
     var prepared_route = false;
     defer if (before) |previous| {
@@ -6006,12 +5987,6 @@ pub fn hiddenForwardFromEmbeddingsResidentWithOverridesTapped(
         if (cudaPrefillProfileEnabled() and cb.kind() == .cuda and ((layer + 1) % cudaPrefillProfileIntervalLayers() == 0 or layer + 1 == config.num_hidden_layers)) {
             debugPrint("cuda_prefill_layer: layer={d} elapsed_ms={d}\n", .{ layer, (monotonicNowNs() - layer_started_at) / std.time.ns_per_ms });
             cb.debugProfileCheckpoint("decoder_layer", layer);
-        }
-        if (cudaPrefillStopLayer()) |stop_layer| {
-            if (cb.kind() == .cuda and stop_layer > 0 and layer + 1 >= stop_layer) {
-                if (cudaPrefillProfileEnabled()) cb.debugProfileCheckpoint("stop_layer", layer);
-                return error.CudaPrefillStopLayerReached;
-            }
         }
     }
 
@@ -10068,28 +10043,6 @@ fn debugTensorStatsEnabled() bool {
     return getenvBool("ANTFLY_DEBUG_GPT_STATS");
 }
 
-fn gemma4PromptSnapshotEnabled() bool {
-    return getenvBool("ANTFLY_INFERENCE_GEMMA4_PROMPT_SNAPSHOT");
-}
-
-fn shouldSnapshotGemma4PromptLayer(config: Config, layer: usize) bool {
-    if (!gemma4PromptSnapshotEnabled()) return false;
-    if (getenvUsize("ANTFLY_INFERENCE_GEMMA4_PROMPT_SNAPSHOT_LAYER")) |target| return layer == target;
-    if (getenvUsize("ANTFLY_INFERENCE_GEMMA4_PROMPT_SNAPSHOT_INTERVAL_LAYERS")) |interval| {
-        if (interval > 0 and (layer + 1) % interval == 0) return true;
-    }
-
-    return layer == 0 or
-        layer == 1 or
-        layer == 5 or
-        layer == 6 or
-        layer == 11 or
-        layer == 12 or
-        layer == 23 or
-        layer == 35 or
-        layer + 1 == config.num_hidden_layers;
-}
-
 fn allowGemmaRmsNormAddResidualFusion(trace_sink: ?*ActivationTraceSink) bool {
     if (trace_sink != null) return false;
     if (debugTensorStatsEnabled()) return false;
@@ -10290,90 +10243,6 @@ fn maybeDebugTensorLastRow(
         debugPrint(" {d:.6}", .{value});
     }
     debugPrint("\n", .{});
-}
-
-fn maybeGemma4PromptSnapshotTensor(
-    cb: *const ComputeBackend,
-    allocator: std.mem.Allocator,
-    config: Config,
-    label: []const u8,
-    tensor: CT,
-    row_dim: usize,
-) !void {
-    if (is_freestanding) return;
-    if (config.family != .gemma or !gemma4PromptSnapshotEnabled()) return;
-
-    const values = try cb.toFloat32(tensor, allocator);
-    defer allocator.free(values);
-    if (row_dim == 0 or values.len < row_dim) return;
-    const row_count = values.len / row_dim;
-    if (row_count == 0) return;
-    const row = values[(row_count - 1) * row_dim ..][0..row_dim];
-
-    var min_value: f32 = row[0];
-    var max_value: f32 = row[0];
-    var max_abs: f32 = 0;
-    var max_abs_idx: usize = 0;
-    var sum: f64 = 0;
-    var l2: f64 = 0;
-    var nan_count: usize = 0;
-    var inf_count: usize = 0;
-    for (row, 0..) |value, idx| {
-        if (std.math.isNan(value)) {
-            nan_count += 1;
-            continue;
-        }
-        if (!std.math.isFinite(value)) {
-            inf_count += 1;
-            continue;
-        }
-        min_value = @min(min_value, value);
-        max_value = @max(max_value, value);
-        const abs_value = @abs(value);
-        if (abs_value > max_abs) {
-            max_abs = abs_value;
-            max_abs_idx = idx;
-        }
-        sum += value;
-        l2 += @as(f64, value) * @as(f64, value);
-    }
-
-    const hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(row));
-    debugPrint(
-        "gemma4_prompt_snapshot: {s} rows={d} row_dim={d} hash=0x{x} min={d:.6} max={d:.6} mean={d:.6} l2={d:.6} max_abs={d:.6}@{d} nan={d} inf={d} first",
-        .{
-            label,
-            row_count,
-            row_dim,
-            hash,
-            min_value,
-            max_value,
-            sum / @as(f64, @floatFromInt(row.len)),
-            l2,
-            max_abs,
-            max_abs_idx,
-            nan_count,
-            inf_count,
-        },
-    );
-    const limit = @min(row.len, 8);
-    for (row[0..limit]) |value| debugPrint(" {d:.6}", .{value});
-    debugPrint("\n", .{});
-}
-
-fn maybeGemma4PromptSnapshotLayer(
-    cb: *const ComputeBackend,
-    allocator: std.mem.Allocator,
-    config: Config,
-    layer: usize,
-    suffix: []const u8,
-    tensor: CT,
-    row_dim: usize,
-) !void {
-    if (config.family != .gemma or !shouldSnapshotGemma4PromptLayer(config, layer)) return;
-    var label_buf: [64]u8 = undefined;
-    const label = std.fmt.bufPrint(&label_buf, "layer{d}_{s}", .{ layer, suffix }) catch return;
-    try maybeGemma4PromptSnapshotTensor(cb, allocator, config, label, tensor, row_dim);
 }
 
 fn maybeDebugTensorLastRowDiff(
