@@ -1224,14 +1224,18 @@ def test_packaged_managed_directory_restore_requires_destination_authority(requi
     plan_path.write_text(
         json.dumps(
             {
-                "version": 1,
+                "version": 3,
+                "fleet_retiring_keys": ["retained-field"],
                 "not_before": (now - timedelta(minutes=5)).strftime(utc),
                 "valid_until": (now + timedelta(minutes=5)).strftime(utc),
                 "scopes": [
                     {
                         "id": "retained-mixed",
                         "audit": "retained-backup-keys",
+                        "key_dependency_version": 1,
                         "scope": {"repository_roots": [], "directory_envelope_roots": []},
+                        "retained_roots": {str(archive): {"kind": "managed_afe", "refs": ["mixed"]}},
+                        "inventory": retained.name,
                         "inventory_sha256": hashlib.sha256(retained.read_bytes()).hexdigest(),
                         "report": "local-evidence.json",
                         "retiring_keys": ["retained-field"],

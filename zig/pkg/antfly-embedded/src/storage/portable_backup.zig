@@ -10202,7 +10202,8 @@ test "encrypted portable AFB2 chunks share one logical object allocation" {
     var buf: [8192]u8 = undefined;
     var writer = file.writer(io, &buf);
     var input: std.Io.Reader = .fixed(bytes);
-    try codec.seal(a, io, ring.provider(), "", &input, &writer.interface);
+    var issued = try codec.seal(a, io, ring.provider(), "", &input, &writer.interface);
+    defer issued.deinit();
     try writer.end();
     var opened = try codec.IndexedFile.init(a, io, file, ring.provider(), (try file.stat(io)).size, bytes.len);
     defer opened.deinit();
@@ -10257,7 +10258,8 @@ test "encrypted positional portable restore reads released AFB1 and AFB2 generat
         var buf: [8192]u8 = undefined;
         var writer = file.writer(io, &buf);
         var input: std.Io.Reader = .fixed(fixture.afb);
-        try codec.seal(a, io, ring.provider(), "", &input, &writer.interface);
+        var issued = try codec.seal(a, io, ring.provider(), "", &input, &writer.interface);
+        defer issued.deinit();
         try writer.end();
 
         var dst = std.testing.tmpDir(.{});
@@ -10266,6 +10268,7 @@ test "encrypted positional portable restore reads released AFB1 and AFB2 generat
         defer store.close();
         var opened = try codec.IndexedFile.init(a, io, file, ring.provider(), 64 * 1024, fixture.afb.len);
         defer opened.deinit();
+        try std.testing.expect(issued.value.eql(opened.dependency()));
         const Visitor = struct {
             fn visit(count: *usize, kind: backup_codec.BlockType, _: []const u8) !void {
                 if (kind == .document_batch) count.* += 1;
@@ -10444,7 +10447,8 @@ test "portable document cursor bounds inspection and import across many AFB2 obj
     var buffer: [8192]u8 = undefined;
     var sink = encrypted.writer(io, &buffer);
     var input: std.Io.Reader = .fixed(bytes.items);
-    try codec.seal(a, io, ring.provider(), "", &input, &sink.interface);
+    var issued = try codec.seal(a, io, ring.provider(), "", &input, &sink.interface);
+    defer issued.deinit();
     try sink.end();
 
     const Mode = enum { memory, file, encrypted_staging };

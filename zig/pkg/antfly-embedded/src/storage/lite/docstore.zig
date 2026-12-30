@@ -4026,6 +4026,11 @@ pub const Store = struct {
     /// Set when the fence refused a publication: this snapshot's catalogs
     /// are stale and its owner must reopen it.
     index_fence_refused: std.atomic.Value(bool) = .init(false),
+    /// The foreground store committed a detached catalog update. The redo
+    /// origin is this writer's, so a peer-only delta cannot bring its loaded
+    /// indexes up to this cut. Only a freshly opened serving store starts
+    /// with matching catalogs again.
+    forwarded_catalog_commit: std.atomic.Value(bool) = .init(false),
     /// How long `maybeCheckpointRedoLogOnIdleTurn`'s opportunistic fold
     /// (no byte-capacity pressure, `threshold_due` false) waits for
     /// genuine quiet before running, separate from `ride_along_idle_ns`
@@ -6714,7 +6719,10 @@ pub const Store = struct {
                 // The writer committed index content its own runtime did not
                 // build: its indexes, cached in memory, must reload before
                 // they publish again (`NativeFile.adoptionEpoch`).
-                if (index_only) _ = self.store.file.adoption_epoch.fetchAdd(1, .acq_rel);
+                if (index_only) {
+                    self.store.forwarded_catalog_commit.store(true, .release);
+                    _ = self.store.file.adoption_epoch.fetchAdd(1, .acq_rel);
+                }
             }
             return sequence;
         }

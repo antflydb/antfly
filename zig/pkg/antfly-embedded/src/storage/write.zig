@@ -2719,31 +2719,19 @@ pub fn exportPortableBackupFileWithSource(alloc: std.mem.Allocator, store: *db_m
         portable_backup.freeSourceGenerationAdmissionSummary(alloc, entries);
         output.* = null;
     };
-    if (std.fs.path.dirname(path)) |parent| try fs_paths.createDirPathPortable(io, parent);
-    const tmp_path = try std.fmt.allocPrint(alloc, "{s}.tmp-{d}", .{ path, platform_time.monotonicNs() });
-    defer alloc.free(tmp_path);
-    errdefer if (std.fs.path.isAbsolute(tmp_path))
-        std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {}
-    else
-        std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
-    var file = try fs_paths.createFilePortable(io, tmp_path, .{ .truncate = true });
-    var file_open = true;
-    defer if (file_open) file.close(io);
     var buf: [64 * 1024]u8 = undefined;
-    var writer = file.writer(io, &buf);
+    var archive: @import("../common/backup_files.zig").ArchiveOutput = undefined;
+    const writer = try archive.begin(alloc, io, path, .{ .replace_plaintext = .{
+        .inputs = &.{},
+        .make_path = true,
+    } }, &buf, .{ .cancellation = if (sealed) |source| source.cancellation else .none });
+    defer archive.deinit();
     const options: portable_backup.ExportOptions = .{ .spool = .{ .io = io, .directory = std.fs.path.dirname(path) orelse "." }, .source_generation_summary_output = if (summary_output) |output| .{ .alloc = alloc, .output = output } else null };
     if (sealed) |source|
-        try source.db.exportBackupCohortPortable(source.handle, &writer.interface, options, source.cancellation)
+        try source.db.exportBackupCohortPortable(source.handle, writer, options, source.cancellation)
     else
-        try portable_backup.exportPortableToWriterWithOptions(alloc, store, &writer.interface, options);
-    try writer.end();
-    try file.sync(io);
-    file.close(io);
-    file_open = false;
-    if (std.fs.path.isAbsolute(path))
-        try std.Io.Dir.renameAbsolute(tmp_path, path, io)
-    else
-        try std.Io.Dir.rename(std.Io.Dir.cwd(), tmp_path, std.Io.Dir.cwd(), path, io);
+        try portable_backup.exportPortableToWriterWithOptions(alloc, store, writer, options);
+    _ = try archive.commit();
 }
 
 test "owner configuration preserves the prior excluded source epoch bytes" {

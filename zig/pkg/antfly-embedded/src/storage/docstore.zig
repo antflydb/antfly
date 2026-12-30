@@ -2173,9 +2173,11 @@ pub const DocStore = struct {
         arena: std.heap.ArenaAllocator,
 
         pub fn close(self: *@This()) void {
-            self.physical.close();
+            // Closing the physical cursor may drain the final snapshot
+            // dependency. Finish using its allocator and payload source first.
             self.arena.deinit();
             if (self.session) |session| session.release();
+            self.physical.close();
         }
         fn resolve(self: *@This(), entry: ?backend_erased.Entry, reverse: bool) !?backend_erased.Entry {
             _ = self.arena.reset(.retain_capacity);
@@ -10166,6 +10168,53 @@ test "docstore row heap placement preserves pinned rows batches logical cursors 
     var raw = try store.runtime_store.beginRead();
     defer raw.abort();
     try std.testing.expectError(error.NotFound, raw.get(&ref.physicalKey()));
+}
+
+test "docstore row heap cursors keep the fork and its single storage dependency after the facade is reused" {
+    const a = std.testing.allocator;
+    var backend = mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var store = try DocStore.openRuntime(a, try backend.runtimeStore(a, .{}));
+    defer store.close();
+    const key = try internal_keys.documentKeyAlloc(a, "held");
+    defer a.free(key);
+    try store.put(key, "old");
+    {
+        var write = try store.beginWriteTxn();
+        errdefer write.abort();
+        _ = try write.relocatePhysicalRow(key, @splat(1), 0);
+        try write.commit();
+    }
+    var readers: @import("snapshot_retention.zig").Readers = .init(0);
+    var scan = blk: {
+        var root = try store.beginReadTxn();
+        defer root.abort();
+        try root.read.?.bindSnapshot(.acquire(&readers));
+        break :blk try root.forkRead();
+    };
+    var open = true;
+    defer if (open) scan.abort();
+    {
+        var logical = try scan.openCursor();
+        defer logical.close();
+        {
+            var physical = try scan.openPhysicalCursorAdapter();
+            defer physical.close();
+            scan.abort();
+            open = false;
+            try std.testing.expectEqual(1, readers.load(.acquire));
+            try store.put(key, "new");
+            try std.testing.expectEqual(1, (try store.collectRowHeap(1)).rows);
+            // Reuse the same transaction slot for a cut with no old body.
+            scan = try store.beginReadTxn();
+            open = true;
+            try std.testing.expectEqualStrings("new", try scan.get(key));
+            try std.testing.expectEqualStrings("old", (try physical.seekAtOrAfter(key)).?.value);
+        }
+        try std.testing.expectEqual(1, readers.load(.acquire));
+        try std.testing.expectEqualStrings("old", (try logical.seekAtOrAfter(key)).?.value);
+    }
+    try std.testing.expectEqual(0, readers.load(.acquire));
 }
 
 test "docstore row heap LSM restart keeps physical order atomic progress and logical revision" {

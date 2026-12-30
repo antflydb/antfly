@@ -4413,7 +4413,20 @@ pub const IndexManager = struct {
         return self.analysis_contributions;
     }
 
+    /// Standalone fixtures have no primary. Production opens must derive the
+    /// protection requirement from the mounted primary before allocating any
+    /// cache, scratch directory, or physical index backend.
     pub fn initWithOptions(alloc: Allocator, base_path: []const u8, opts: db_config.IndexBackendOptions) !IndexManager {
+        if (!builtin.is_test) @compileError("open indexes through the primary storage mount");
+        return initBound(alloc, base_path, opts, opts.protection);
+    }
+
+    pub fn initMounted(alloc: Allocator, base_path: []const u8, opts: db_config.IndexBackendOptions, mount: @import("../protection.zig").Mount) !IndexManager {
+        return initBound(alloc, base_path, opts, mount.indexes());
+    }
+
+    fn initBound(alloc: Allocator, base_path: []const u8, opts: db_config.IndexBackendOptions, inherited: db_config.IndexProtection) !IndexManager {
+        const protection = opts.resolveProtection(inherited);
         var owned_resource_manager: ?*resource_manager_mod.ResourceManager = null;
         const resource_manager = opts.resource_manager orelse blk: {
             const manager = try alloc.create(resource_manager_mod.ResourceManager);
@@ -4494,7 +4507,7 @@ pub const IndexManager = struct {
             .alloc = alloc,
             .base_path = try alloc.dupe(u8, base_path),
             .native_catalog_scratch_dir = native_catalog_scratch_dir,
-            .protection = opts.resolveProtection(opts.protection),
+            .protection = protection,
             .byte_range = .{ .start = "", .end = "" },
             .relaxed_split_durability = false,
             .leann_replication = opts.leann_replication,
@@ -18051,9 +18064,8 @@ pub const IndexManager = struct {
         protection: db_config.IndexProtection,
     ) !void {
         if (is_hostless) return error.Unsupported;
-        var manager = try IndexManager.init(alloc, db_root);
+        var manager = try initBound(alloc, db_root, .{}, protection);
         defer manager.deinit();
-        manager.protection = protection;
 
         const canonical_path = try manager.indexPath(index_name);
         defer alloc.free(canonical_path);
@@ -28960,8 +28972,7 @@ pub const IndexManager = struct {
                     .reverse_lsm_root_generation = self.lsm_root_generation,
                     .edge_type_configs = graph_cfg.edge_type_configs,
                     .metric_configs = graph_cfg.metric_configs,
-                    .rebuild_root_path = path,
-                    .rebuild_owner_generation = coverageGenerationForConfig(cfg),
+                    .rebuild_state = self.rebuildState(.graph, path, cfg),
                     .algebraic_semiring_traversal = graph_cfg.algebraic_semiring_traversal,
                     .ttl_duration_ns = graph_cfg.ttl_duration_ns,
                 });

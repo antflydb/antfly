@@ -267,6 +267,29 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return sequence != 0 and previous == sequence - 1;
         }
 
+        /// Zero can mean either a new, empty projection or a pending
+        /// admission. Only the former permits inline sequence one. Prove
+        /// that distinction while apply is held, before taking index guards.
+        fn mayPublishFirstAlgebraic(self: *S.PreparedBatchOwner, names: []const []const u8) !bool {
+            const core = S.ownerField(self, "core").*;
+            if (core.index_manager.algebraic_indexes.items.len == 0) return false;
+            var cut = try core.store.beginReadTxn();
+            defer cut.abort();
+            if (try core.store.lastReplaySequenceFromTxn(&cut, 0) != 0) return false;
+            const stats = try doc_identity.fastStatsFromTxn(&cut);
+            if (stats.next_ordinal != 1 or stats.live_ordinals != 0) return false;
+            for (names) |name| {
+                if (core.index_manager.algebraicIndex(name) == null) continue;
+                if (!core.index_manager.indexLoadComplete(name)) return false;
+                const checkpoint = @import("core.zig").DBCore.callerReplayCheckpoint(core.index_manager, core.store, name, .{ .publish_inline = &cut }) catch |err| switch (err) {
+                    error.ArtifactRepairRequired => return false,
+                    else => return err,
+                };
+                if (checkpoint.applied_sequence != 0) return false;
+            }
+            return true;
+        }
+
         /// Leave the entire batch on the journal if any synchronous consumer
         /// still owes earlier work. Probe only under apply. Never replay here.
         fn needsSynchronousReplay(self: *S.PreparedBatchOwner, names: []const []const u8, sequence: u64) !bool {
@@ -4609,6 +4632,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     sync_targets.target_identities,
                 );
             }
+            const first_inline_algebraic = inline_executor_has_workers and sequence == 1 and append_derived_replay and
+                effective_req.sync_level == .full_index and try mayPublishFirstAlgebraic(self, sync_targets.all_indexes);
             const replay_synchronous_prefix = append_derived_replay and !inline_executor_has_workers and
                 syncLevelRequiresDerivedVisibility(effective_req.sync_level) and try needsSynchronousReplay(
                 self,
@@ -5251,12 +5276,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     const index_ref: index_manager_mod.ManagedIndexRef = .{ .name = target_name, .kind = .algebraic };
                     // Inline staging contributes only this batch's facts but
                     // advances the durable checkpoint through the entire prefix.
-                    // Leave gaps and initial admission to ordered replay before
-                    // suppressing any hints or enlisting a commit participant.
-                    if (inline_executor_has_workers) {
-                        const prior = S.ownerField(self, "executor").*.appliedSequence(target_name) orelse continue;
-                        if (prior == 0 or prior != sequence -| 1) continue;
-                    }
+                    // Leave gaps and unproven initial admission to ordered
+                    // replay before suppressing hints or staging any facts.
+                    if (inline_executor_has_workers and
+                        (!workerPrecedes(self, target_name, sequence) or (sequence == 1 and !first_inline_algebraic))) continue;
                     const prepared = prepareInlineAlgebraicPublication(
                         S.ownerField(self, "alloc").*,
                         S.ownerField(self, "core").*.store,
@@ -5293,10 +5316,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 // what's left in those lists at this point is already the
                 // REMAINING, non-inline-serviced set for those four kinds
                 // -- "fully serviced" is exactly "nothing of that kind is
-                // left". Algebraic's own block does NOT strip (its targets
-                // stay in `all_indexes` whether handled or not), so its
-                // remaining count needs the handled ones subtracted back
-                // out explicitly.
+                // left". Algebraic publications still borrow these names
+                // until installation, so count their pending targets here
+                // by subtracting those staged in this transaction.
                 sync_targets.served_inline = inline_text_publication_count != 0 or inline_graph_publication != null or
                     inline_sparse_publication != null or inline_dense_publication != null or inline_algebraic_publication_count != 0;
                 const suppress_full_text = inline_text_publication_count != 0 and
@@ -5877,6 +5899,18 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         _ = S.ownerField(self, "executor").*.advanceAppliedSequenceIfContiguous(inline_algebraic_handled_names[i], sequence);
                     }
                 }
+            }
+            // Algebraic participants borrow their names through install.
+            // Once every remaining target has installed its facts and cursor
+            // with the primary, the visibility barrier owes no suffix replay.
+            // A partial set still takes the ordered, prefix-checked path.
+            if (inline_algebraic_publication_count != 0 and
+                inline_algebraic_publication_count == sync_targets.all_indexes.len)
+            {
+                const filter_alloc = S.ownerField(self, "alloc").*;
+                for (sync_targets.all_indexes) |name| filter_alloc.free(@constCast(name));
+                filter_alloc.free(sync_targets.all_indexes);
+                sync_targets.all_indexes = &.{};
             }
             snapshot_mutation.release();
             // The inline publications retain shared catalog guards until

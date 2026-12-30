@@ -237,15 +237,12 @@ pub fn validateEnrollment(a: A, io: std.Io, config: Config, schema: ?[]const u8)
 
 /// Verify the concrete destination and round-trip the exact key before
 /// publishing either a field-key or a file-scope rotation.
-fn wrapForRotation(owner: ManagedKeyEnvelope, a: A, io: std.Io, key: *const record.DataKey, target: []const u8) ![]u8 {
-    const encoded = try owner.wrap(a, io, key);
-    errdefer a.free(encoded);
-    if (!std.mem.eql(u8, (try record.decode(encoded)).key_id, target)) return error.InvalidArgument;
-    var verified: record.DataKey = undefined;
-    defer std.crypto.secureZero(u8, &verified);
-    _ = try owner.unlock(encoded, &verified);
-    if (!std.crypto.timing_safe.eql(record.DataKey, verified, key.*)) return error.CorruptInput;
-    return encoded;
+fn wrapForRotation(owner: ManagedKeyEnvelope, a: A, io: std.Io, key: *const record.DataKey, target: []const u8) !record.SealedEnvelope {
+    const issued = try owner.wrapTracked(a, io, key);
+    errdefer a.free(issued.encoded);
+    if (!std.mem.eql(u8, issued.dependency.key_id, target)) return error.InvalidArgument;
+    try owner.verifyIssued(issued, key);
+    return issued;
 }
 
 const FileKeys = struct {
@@ -281,12 +278,12 @@ const FileKeys = struct {
         const self: *FileKeys = @ptrCast(@alignCast(ptr));
         var buf: [97]u8 = undefined;
         const owner = try self.scopeEnvelope(id, &buf);
-        const encoded = if (self.rotation_key_id) |target|
+        const issued = if (self.rotation_key_id) |target|
             try wrapForRotation(owner, a, self.io, key, target)
         else
-            try owner.wrap(a, self.io, key);
-        errdefer a.free(encoded);
-        return .{ .key_id = try std.fmt.allocPrint(a, "{s}/{x}", .{ self.label(), &self.binding }), .bytes = encoded };
+            try owner.wrapTracked(a, self.io, key);
+        errdefer a.free(issued.encoded);
+        return .{ .key_id = try std.fmt.allocPrint(a, "{s}/{x}", .{ self.label(), &self.binding }), .bytes = issued.encoded };
     }
 
     fn unwrap(ptr: *anyopaque, id: record.Identity, key_id: []const u8, wrapped: []const u8, key: *record.DataKey) !void {
@@ -301,7 +298,7 @@ const FileKeys = struct {
     }
 
     fn scoped(self: *FileKeys) record.KeyProvider {
-        return .{ .ptr = self, .vtable = &.{ .wrap = wrap, .unwrap = unwrap } };
+        return .{ .ptr = self, .wrapping = .scoped, .vtable = &.{ .wrap = wrap, .unwrap = unwrap } };
     }
 };
 
@@ -338,11 +335,8 @@ const FileProtection = struct {
 
     fn fromAuthenticated(envelope: []const u8) !FileProtection {
         const outer = try record.decode(envelope);
-        const inner = try record.decode(outer.wrapped_key);
-        // The outer ID identifies the table binding. Only the inner
-        // authenticated envelope names the actual provider key.
         return .{
-            .dependency = .{ .identity = inner.identity, .key_id = inner.key_id, .cipher = inner.cipher },
+            .dependency = try record.KeyDependency.fromAuthenticated(envelope, .scoped),
             .envelope_cipher = outer.cipher,
         };
     }
@@ -434,6 +428,10 @@ const State = struct {
     field_id: [64]u8 = undefined,
     frozen: std.atomic.Value(bool) = .init(false),
     wrapped: []u8 = &.{},
+    // Borrowed from wrapped. The enclosing Lite catalog authenticates
+    // membership even on a public-only mount. Recovery still requires
+    // verifying the field key through the independent field provider.
+    field_dependency: ?record.KeyDependency = null,
     mutex: std.Io.Mutex = .init,
     rekey_mutex: std.Io.Mutex = .init,
     rekey_fence_sync_pending: bool = false,
@@ -663,6 +661,12 @@ const State = struct {
         return .{ .provider = provider, .identity = self.keyIdentity() };
     }
 
+    fn installFieldEnvelope(self: *State, owned: []u8, dependency: record.KeyDependency) void {
+        self.alloc.free(self.wrapped);
+        self.wrapped = owned;
+        self.field_dependency = dependency;
+    }
+
     fn secret(self: *State) !*const record.DataKey {
         const provider = self.config.field_keys orelse return error.ProtectedFieldKeyRequired;
         self.mutex.lockUncancelable(self.io);
@@ -670,7 +674,8 @@ const State = struct {
         if (self.field_key == null) {
             var key: record.DataKey = undefined;
             defer std.crypto.secureZero(u8, &key);
-            _ = try self.fieldEnvelope(provider).unlock(self.wrapped, &key);
+            const verified = try self.fieldEnvelope(provider).unlock(self.wrapped, &key);
+            if (!verified.eql(self.field_dependency orelse return error.ProtectedFieldKeyRequired)) return error.CorruptInput;
             self.field_key = key;
         }
         return &self.field_key.?;
@@ -695,23 +700,21 @@ const State = struct {
         const already = std.mem.eql(u8, current.key_id, target_id);
         var plain: record.DataKey = undefined;
         defer std.crypto.secureZero(u8, &plain);
-        _ = try self.fieldEnvelope(if (already) destination else source).unlock(existing, &plain);
+        const verified = try self.fieldEnvelope(if (already) destination else source).unlock(existing, &plain);
         try work.check();
         if (already) {
-            self.alloc.free(self.wrapped);
-            self.wrapped = existing;
+            self.installFieldEnvelope(existing, verified);
             retained = true;
             return false;
         }
         const next = try wrapForRotation(self.fieldEnvelope(destination), self.alloc, self.io, &plain, target_id);
-        errdefer self.alloc.free(next);
+        errdefer self.alloc.free(next.encoded);
         // Check before the durable update. The write, sync and in-memory
         // switch form one non-interruptible commit boundary.
         try work.check();
-        try store.putCatalogRecord(self.catalogKey(), next);
+        try store.putCatalogRecord(self.catalogKey(), next.encoded);
         try self.connection.db.sync(true);
-        self.alloc.free(self.wrapped);
-        self.wrapped = next;
+        self.installFieldEnvelope(next.encoded, next.dependency);
         return true;
     }
 
@@ -719,9 +722,12 @@ const State = struct {
         var generation = try s.connection.backend.native_docstore.?.file.captureGenerationKey(s.alloc) orelse return error.LiteFileKeyRequired;
         errdefer generation.deinit(s.alloc);
         const file_cipher = @import("file_cipher.zig").FileCipher;
-        var recovered = try file_cipher.unlock(s.alloc, s.file_keys.scoped(), generation.cipher.file_id, generation.envelope);
+        var verified: record.KeyDependency = undefined;
+        var recovered = try file_cipher.unlockWithDependency(s.file_keys.scoped(), generation.cipher.file_id, generation.envelope, &verified);
         defer recovered.deinit();
         if (!std.crypto.timing_safe.eql(record.DataKey, recovered.key, generation.cipher.key)) return error.CorruptInput;
+        const registered = (try s.connection.backend.native_docstore.?.file.keyDependency()) orelse return error.LiteFileKeyRequired;
+        if (!verified.eql(registered)) return error.SourceFileChanged;
         return generation;
     }
 
@@ -1222,18 +1228,23 @@ pub const Table = opaque {
                     defer dir.close(io);
                     try removePortableImport(io, dir);
                 }
-                {
-                    var staging = try db.Connection.createWithOptions(a, path, true, opts);
-                    defer staging.close();
-                    if (staging.backend.native_docstore.?.file.page_cipher == null) return error.InvalidProtectedFieldPolicy;
-                    try staging.db.importPortableFileIntoUnpublishedEmpty(a, io, input.raw, input.stat.size, db.embeddedRootIdentity(), input.work.cancellation());
-                    try staging.db.sync(true);
-                }
-                if (bounded) {
-                    try verifySource(io, input.raw, input.stat, input.expected, input.work);
-                    try fs.syncDirPortable(io, stage.dir);
-                    image_digest = try migrationDigest(io, path, input.work);
-                }
+                imported.* = try db.Connection.createWithOptions(a, path, true, opts);
+                const staging = &imported.*.?;
+                if (staging.backend.native_docstore.?.file.page_cipher == null) return error.InvalidProtectedFieldPolicy;
+                try staging.db.importPortableFileIntoUnpublishedEmpty(a, io, input.raw, input.stat.size, db.embeddedRootIdentity(), input.work.cancellation());
+                try staging.db.sync(true);
+                // A single invocation scans its own disposable import. Keep
+                // that connection through both scans instead of unwrapping a
+                // key for scratch that cannot survive this operation. The
+                // protected candidate still gets an independent cold reopen.
+                if (!bounded) return;
+                // Resumable pages must bind the exact closed image that later
+                // invocations can reopen under their own key authority.
+                staging.close();
+                imported.* = null;
+                try verifySource(io, input.raw, input.stat, input.expected, input.work);
+                try fs.syncDirPortable(io, stage.dir);
+                image_digest = try migrationDigest(io, path, input.work);
             }
             imported.* = try db.Connection.openWithOptions(a, path, .query_readonly, opts);
             const reader = &imported.*.?;
@@ -1548,18 +1559,16 @@ pub const Table = opaque {
             if (config.enrollment == .reserved) {
                 // A catalog assigns the file ID, while the native owner always
                 // generates a fresh data key locally and immediately wraps it.
-                var generation: @import("native.zig").GenerationKey = .{
-                    .cipher = .{
-                        .file_id = config.enrollment.reserved.file_id,
-                        .key = undefined,
-                        .suite = config.file_cipher orelse .aes256_gcm,
-                    },
-                    .envelope = undefined,
+                const native = @import("native.zig");
+                var cipher: native.FileKey = .{
+                    .file_id = config.enrollment.reserved.file_id,
+                    .key = undefined,
+                    .suite = config.file_cipher orelse .aes256_gcm,
                 };
-                defer generation.cipher.deinit();
-                try io.randomSecure(&generation.cipher.key);
-                generation.envelope = try generation.cipher.wrap(a, io, s.file_keys.scoped());
-                defer a.free(generation.envelope);
+                defer cipher.deinit();
+                try io.randomSecure(&cipher.key);
+                var generation = try native.GenerationKey.wrap(a, io, &cipher, s.file_keys.scoped(), native.default_page_size);
+                defer generation.deinit(a);
                 s.connection = try db.Connection.createGeneration(a, candidate, true, .{ .create_default_full_text_index = false }, &generation);
             } else s.connection = try db.Connection.createWithOptions(a, candidate, true, .{
                 .file_key_provider = s.file_keys.scoped(),
@@ -1584,12 +1593,12 @@ pub const Table = opaque {
             var key: record.DataKey = undefined;
             defer std.crypto.secureZero(u8, &key);
             try io.randomSecure(&key);
-            const encoded = try s.fieldEnvelope(field_provider).wrap(a, io, &key);
-            defer a.free(encoded);
+            const issued = try s.fieldEnvelope(field_provider).wrapTracked(a, io, &key);
+            defer a.free(issued.encoded);
             if (config.provision_field_wrapping_key_id) |expected| {
-                if (!std.mem.eql(u8, (try record.decode(encoded)).key_id, expected)) return error.InvalidProtectedFieldPolicy;
+                if (!std.mem.eql(u8, issued.dependency.key_id, expected)) return error.InvalidProtectedFieldPolicy;
             }
-            try s.connection.backend.native_docstore.?.putCatalogRecord(s.catalogKey(), encoded);
+            try s.connection.backend.native_docstore.?.putCatalogRecord(s.catalogKey(), issued.encoded);
             try s.connection.db.sync(true);
         }
         try std.Io.Dir.cwd().renamePreserve(candidate, .cwd(), path, io);
@@ -1632,8 +1641,9 @@ pub const Table = opaque {
             s.frozen.store(fence.len != 0, .release);
         }
         s.wrapped = try s.connection.backend.native_docstore.?.getCatalogRecordAlloc(s.alloc, s.catalogKey()) orelse return error.ProtectedFieldKeyRequired;
-        const encoded = try record.decode(s.wrapped);
-        if (!encoded.identity.eql(s.keyIdentity())) return error.CorruptInput;
+        const dependency = try record.KeyDependency.fromAuthenticated(s.wrapped, .direct);
+        if (!dependency.identity.eql(s.keyIdentity())) return error.CorruptInput;
+        s.field_dependency = dependency;
         return @ptrCast(s);
     }
 
@@ -2402,9 +2412,11 @@ pub const Table = opaque {
         const field = (try s.connection.backend.native_docstore.?.getCatalogRecordAlloc(s.alloc, s.catalogKey())) orelse
             return error.ProtectedFieldKeyRequired;
         defer s.alloc.free(field);
-        const envelope = try record.decode(field);
+        const envelope = try record.KeyDependency.fromAuthenticated(field, .direct);
         if (!envelope.identity.eql(s.keyIdentity())) return error.CorruptInput;
-        const file_wrapping_key_id = try a.dupe(u8, try State.fileWrappingId(generation.envelope));
+        if (!envelope.eql(s.field_dependency orelse return error.ProtectedFieldKeyRequired)) return error.SourceFileChanged;
+        const registered = (try s.connection.backend.native_docstore.?.file.keyDependency()) orelse return error.LiteFileKeyRequired;
+        const file_wrapping_key_id = try a.dupe(u8, registered.key_id);
         errdefer a.free(file_wrapping_key_id);
         var envelope_digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(generation.envelope, &envelope_digest, .{});
@@ -5207,7 +5219,9 @@ test "protected Lite documents encrypt the actual document field and enforce sco
         try std.testing.expectError(error.InvalidArgument, resumed.rewrapFieldKey(signing, "not-active"));
         const expired: CopyWork = .{ .deadline = .{ .io = io, .ns = std.math.minInt(i96) } };
         try std.testing.expectError(error.Canceled, resumed.rewrapFieldKeyTo(signing, enrolled.field_keys.?, "field2", expired));
+        try std.testing.expectEqualStrings("field", resumed.state().field_dependency.?.key_id);
         try std.testing.expect(try resumed.rewrapFieldKey(signing, "field2"));
+        try std.testing.expectEqualStrings("field2", resumed.state().field_dependency.?.key_id);
         const raw_after = (try resumed.state().connection.db.get(scratch, "one")).?;
         try std.testing.expectEqualSlices(u8, raw_before, raw_after);
     }
@@ -5217,6 +5231,7 @@ test "protected Lite documents encrypt the actual document field and enforce sco
     const rotated = try Table.open(a, io, copy, enrolled, false);
     defer rotated.close();
     try std.testing.expect(!try rotated.rewrapFieldKey(signing, "field2"));
+    try std.testing.expectEqualStrings("field2", rotated.state().field_dependency.?.key_id);
     var recovered = (try rotated.get(a, token, "one", true)).?;
     defer recovered.deinit(a);
     try std.testing.expectEqualStrings(next, recovered.bytes);

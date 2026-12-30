@@ -913,8 +913,8 @@ pub const GraphIndexOptions = struct {
     /// Optional host-owned pool; must outlive the index. Null uses the shared
     /// process pool, not a separate allowance for each graph index.
     sealed_vector_budget: ?*@import("sealed_vector_cache.zig").Budget = null,
-    rebuild_root_path: ?[]const u8 = null,
-    rebuild_owner_generation: u64 = 0,
+    /// Durable cursor authority comes from the same mounted catalog as the edges.
+    rebuild_state: ?backfill_state_mod.RebuildState = null,
     algebraic_semiring_traversal: bool = false,
     ttl_duration_ns: u64 = 0,
 };
@@ -1231,7 +1231,6 @@ pub const GraphIndex = struct {
     borrowed_owner: ?*GraphIndex = null,
     retained_stores: ?*RetainedStores = null,
     directory_scopes: ?*DirectoryScopes = null,
-    directory_parent: ?*const lsm_backend.WalProtection = null,
     /// Explicit small-page injection for recovery fixtures; production uses
     /// byte/work-bounded checkpoints with 4096-unit scheduling ranges.
     test_partition_target_units: ?usize = null,
@@ -1259,9 +1258,7 @@ pub const GraphIndex = struct {
     reverse_owner: ReverseStoreOwner,
     edge_type_configs: []const EdgeTypeConfig,
     metric_configs: []const GraphMetricConfig,
-    rebuild_root_path: ?[]u8,
-    rebuild_storage: ?lsm_backend.Storage,
-    rebuild_owner_generation: u64,
+    rebuild_state: ?backfill_state_mod.RebuildState,
     algebraic_semiring_traversal: bool,
     ttl_duration_ns: u64,
     contributor_ordering_enabled: std.atomic.Value(bool) = .init(false),
@@ -1801,7 +1798,7 @@ pub const GraphIndex = struct {
     /// Older outgoing stores have no fence; keep their complete-key reads until
     /// a normal writer batch stamps the fence. Reads never migrate storage.
     pub fn beginEdgeReadContextWithProof(self: *GraphIndex, direction: EdgeDirection) !EdgeReadContext {
-        var context: EdgeReadContext = .{ .index = self, .direction = direction, .reads = try self.beginReadEdgeTxns(.both), .owner_generation = self.rebuild_owner_generation };
+        var context: EdgeReadContext = .{ .index = self, .direction = direction, .reads = try self.beginReadEdgeTxns(.both), .owner_generation = if (self.rebuild_state) |state| state.owner_generation.? else 0 };
         errdefer context.deinit();
         const key = try outgoingReadGenerationKeyAlloc(self.alloc, self.index_name);
         defer self.alloc.free(key);
@@ -7287,6 +7284,7 @@ pub const GraphIndex = struct {
     pub fn openCatalogProjection(alloc: Allocator, outgoing_path: [*:0]const u8, reverse_path: [*:0]const u8, index_name: []const u8, opts: GraphIndexOptions) !GraphIndex {
         try validateGraphMetricEdgeFilters(opts.edge_type_configs, opts.metric_configs);
 
+        if (opts.rebuild_state) |state| try state.requireIndexOwner(opts.directory_parent, index_name, "graph");
         const scopes = try DirectoryScopes.create(alloc, index_name, opts);
         errdefer if (scopes) |keys| keys.destroy(alloc);
         var outgoing_store = try openEdgeStore(alloc, outgoing_path, opts, if (scopes) |keys| &keys.forward else null);
@@ -7311,16 +7309,17 @@ pub const GraphIndex = struct {
             .outgoing_store = outgoing_store.store,
             .outgoing_owner = outgoing_store.owner,
             .directory_scopes = scopes,
-            .directory_parent = opts.directory_parent,
             .reverse_store = reverse_store.store,
             .reverse_owner = reverse_store.owner,
             .edge_type_configs = opts.edge_type_configs,
             .metric_configs = opts.metric_configs,
             .clock = opts.clock,
             .sealed_vectors = if (opts.sealed_vector_budget) |budget| .{ .budget = budget } else .{},
-            .rebuild_root_path = if (opts.rebuild_root_path) |path| try alloc.dupe(u8, path) else null,
-            .rebuild_storage = opts.reverse_lsm_storage,
-            .rebuild_owner_generation = opts.rebuild_owner_generation,
+            .rebuild_state = if (opts.rebuild_state) |state| blk: {
+                var owned = state;
+                owned.root_path = try alloc.dupe(u8, state.root_path);
+                break :blk owned;
+            } else null,
             .algebraic_semiring_traversal = opts.algebraic_semiring_traversal,
             .ttl_duration_ns = opts.ttl_duration_ns,
             .edge_count = loaded_stats.edge_count,
@@ -7333,7 +7332,7 @@ pub const GraphIndex = struct {
             .algebraic_traversal_fallback_count = 0,
             .algebraic_traversal_result_node_count = 0,
         };
-        errdefer if (result.rebuild_root_path) |path| alloc.free(path);
+        errdefer if (result.rebuild_state) |state| alloc.free(state.root_path);
         errdefer if (result.ownership_fence) |scope| alloc.free(scope);
         {
             var read = try result.reverse_store.beginRead();
@@ -7474,7 +7473,7 @@ pub const GraphIndex = struct {
         if (self.ownership_fence) |scope| self.alloc.free(scope);
         self.sealed_vectors.deinit(self.alloc);
         self.retireBackingStores(false);
-        if (self.rebuild_root_path) |path| self.alloc.free(path);
+        if (self.rebuild_state) |state| self.alloc.free(state.root_path);
         self.* = undefined;
     }
 
@@ -7483,7 +7482,7 @@ pub const GraphIndex = struct {
         if (self.ownership_fence) |scope| self.alloc.free(scope);
         self.sealed_vectors.deinit(self.alloc);
         self.retireBackingStores(true);
-        if (self.rebuild_root_path) |path| self.alloc.free(path);
+        if (self.rebuild_state) |state| self.alloc.free(state.root_path);
         self.* = undefined;
     }
 
@@ -11172,13 +11171,6 @@ pub const GraphIndex = struct {
         var txn = try self.beginWriteReverseTxn();
         var txn_active = true;
         errdefer if (txn_active) txn.abort();
-        const rebuild_state = if (self.rebuild_root_path) |path| blk: {
-            const state = if (self.rebuild_owner_generation != 0)
-                backfill_state_mod.RebuildState.initOwned(path, self.rebuild_storage, self.rebuild_owner_generation)
-            else
-                backfill_state_mod.RebuildState.initWithStorage(path, self.rebuild_storage);
-            break :blk state.withProtection(self.directory_parent, self.index_name, "graph");
-        } else null;
 
         var entry = try cursor.seekAtOrAfter(range_lower);
         while (entry) |pair| : (entry = try cursor.next()) {
@@ -11212,7 +11204,7 @@ pub const GraphIndex = struct {
                 try bumpReverseReadGeneration(&txn);
                 try txn.commit();
                 txn_active = false;
-                if (rebuild_state) |state| try state.updateWithIo(io, pair.key);
+                if (self.rebuild_state) |state| try state.updateWithIo(io, pair.key);
                 flushed_batches += 1;
                 if (@import("builtin").is_test) {
                     if (test_abort_reverse_rebuild_after_batches) |limit| {
@@ -11231,7 +11223,7 @@ pub const GraphIndex = struct {
         txn_active = false;
         try self.rebuildCounterMetadata();
         try self.checkpointLsmWalAfterDurableBoundary();
-        if (rebuild_state) |state| try state.clearWithIo(io);
+        if (self.rebuild_state) |state| try state.clearWithIo(io);
         return rebuilt;
     }
 
@@ -18305,9 +18297,7 @@ pub const GraphIndex = struct {
             .ttl_duration_ns = self.ttl_duration_ns,
             .contributor_ordering_enabled = .init(self.contributor_ordering_enabled.load(.acquire)),
             .metric_configs = configs,
-            .rebuild_root_path = null,
-            .rebuild_storage = null,
-            .rebuild_owner_generation = 0,
+            .rebuild_state = null,
             .algebraic_semiring_traversal = false,
             .edge_count = counters.edge_count,
             .node_count = counters.node_count,

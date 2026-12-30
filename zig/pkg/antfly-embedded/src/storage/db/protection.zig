@@ -117,7 +117,10 @@ pub const IndexProtection = union(enum) {
     }
 
     pub fn bindRebuild(self: IndexProtection, state: Rebuild, name: []const u8, kind: Kind) Rebuild {
-        return state.withProtection(self.directoryParent(), name, @tagName(kind));
+        return switch (self) {
+            .directory => |mount| state.withProtection(mount, name, @tagName(kind)),
+            .plaintext, .scratch_only => state.forPlaintext(),
+        };
     }
 
     pub fn scratchDirectory(self: IndexProtection, base: []const u8, fallback: []const u8, storage: ?lsm_backend_mod.Storage) ?[]const u8 {
@@ -142,9 +145,7 @@ pub const Mount = struct {
     /// Never reuse a borrowed owner copied from another table's options.
     pub fn openIndexes(self: Mount, alloc: std.mem.Allocator, path: []const u8, input: @import("config.zig").IndexBackendOptions) !@import("catalog/index_manager.zig").IndexManager {
         const Manager = @import("catalog/index_manager.zig").IndexManager;
-        var options = input;
-        options.protection = input.resolveProtection(self.indexes());
-        return Manager.initWithOptions(alloc, path, options);
+        return Manager.initMounted(alloc, path, input, self);
     }
 
     /// Borrow one provider for the whole read, including any retained files.

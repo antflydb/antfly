@@ -27178,7 +27178,7 @@ test "metadata service caches corrupt rebuild state and publishes quarantine sta
     var io_impl = std.Io.Threaded.init(std.testing.allocator, .{});
     defer io_impl.deinit();
     try fs_paths.createDirPathPortable(io_impl.io(), index_root);
-    const rebuild_state = backfill_state_mod.RebuildState.initOwned(index_root, null, 95);
+    const rebuild_state = backfill_state_mod.RebuildState.initOwned(index_root, null, 95).forPlaintext();
     try rebuild_state.updateWithIo(io_impl.io(), "doc:m");
     const state_path = try rebuild_state.pathAlloc(std.testing.allocator);
     defer std.testing.allocator.free(state_path);

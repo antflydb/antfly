@@ -26,6 +26,7 @@ const qp = @import("quepaxa");
 const Hmac = std.crypto.auth.hmac.sha2.HmacSha256;
 const local = @import("antfly_local_sources");
 const archive = local.storage_encrypted_backup;
+pub const Registration = local.common_secret_record.KeyDependency.Registration;
 const Keyring = local.common_secret_keyring.Keyring;
 const manifest = "antfly/paired-agent-backup/v1";
 
@@ -123,7 +124,7 @@ pub const Cut = struct {
 
     /// Publish both checkpoints together. The package binds their exact cuts,
     /// source grant and payloads before the destination name becomes visible.
-    pub fn write(self: Cut, a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8, key: [32]u8, limit: u64, request: RequestContext) !void {
+    pub fn write(self: Cut, a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8, key: [32]u8, limit: u64, request: RequestContext) !Registration {
         if (name.len == 0 or std.mem.indexOfAny(u8, name, "/\\\x00") != null or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, ".."))
             return error.InvalidAgentBackupName;
         try request.ensureActive();
@@ -176,9 +177,14 @@ pub const Cut = struct {
         try file_writer.interface.flush();
         if (try destination.file.length(io) > @min(limit, max_package_bytes)) return error.SnapshotTooLarge;
         try destination.file.sync(io);
+        // Allocate the receipt before publication. Only hand it to the
+        // runtime once the file and its directory entry are durable.
+        var registration = try (try sealed.completedDependency()).register(a);
+        errdefer registration.deinit();
         try request.ensureActive();
         try destination.link(io);
         try @import("antfly_runtime_fs").fs_paths.syncDirectoryHandlePortable(io, dir);
+        return registration;
     }
 };
 
@@ -229,8 +235,13 @@ pub const Package = struct {
         bytes: OpenedBackup,
         package: Package,
 
+        pub fn dependency(self: *const FileImage) local.common_secret_record.KeyDependency {
+            return self.bytes.registration.value;
+        }
+
         pub fn deinit(self: *FileImage) void {
             self.bytes.deinit();
+            self.* = undefined;
         }
     };
 
@@ -392,6 +403,7 @@ pub const AdmissionSignature = placement_store.AdmissionSignature;
 const OpenedBackup = struct {
     storage: []u8,
     payload: []u8,
+    registration: Registration,
 
     fn open(a: std.mem.Allocator, io: std.Io, path: []const u8, limit: u64) !OpenedBackup {
         const file = try std.Io.Dir.cwd().openFile(io, path, .{ .follow_symlinks = false });
@@ -406,20 +418,28 @@ const OpenedBackup = struct {
         defer opener.deinit(a);
         if (!std.mem.eql(u8, opener.manifest.bytes, manifest)) return error.InvalidAgentBackup;
         const storage = try std.heap.page_allocator.alloc(u8, std.math.cast(usize, size) orelse return error.SnapshotTooLarge);
-        var image: OpenedBackup = .{ .storage = storage, .payload = storage[0..0] };
-        errdefer image.deinit();
+        var payload: []u8 = storage[0..0];
+        errdefer {
+            std.crypto.secureZero(u8, payload);
+            std.heap.page_allocator.free(storage);
+        }
         while (try opener.nextFrame()) |frame| {
-            const offset = image.payload.len;
+            const offset = payload.len;
             if (frame.len > storage.len - offset) return error.SnapshotTooLarge;
             @memcpy(storage[offset..][0..frame.len], frame);
-            image.payload = storage[0 .. offset + frame.len];
+            payload = storage[0 .. offset + frame.len];
         }
-        return image;
+        return .{
+            .storage = storage,
+            .payload = payload,
+            .registration = try (try opener.completedDependency()).register(a),
+        };
     }
 
     fn deinit(self: *OpenedBackup) void {
         std.crypto.secureZero(u8, self.payload);
         std.heap.page_allocator.free(self.storage);
+        self.registration.deinit();
         self.* = undefined;
     }
 };

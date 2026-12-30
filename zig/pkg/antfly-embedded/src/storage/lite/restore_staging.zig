@@ -192,16 +192,12 @@ fn inspectInput(allocator: Allocator, input_path: []const u8, options: preflight
         stores.options.staging_dir = options.staging_dir orelse ".";
         try inspectAfb(allocator, input_path, backup_codec.FileReader.initEncrypted(&opened), digest, stores.options, &stores, report);
         try opened.checkUnchanged();
-        const evidence = opened.key_evidence orelse return error.InvalidEncryptedBackup;
+        const ciphertext = opened.ciphertext_identity orelse return error.InvalidEncryptedBackup;
         report.archive_protection = .{
-            .ciphertext_sha256 = std.fmt.bytesToHex(evidence.ciphertext.sha256, .lower),
-            .ciphertext_size_bytes = evidence.ciphertext.size_bytes,
-            .dependency = try (@import("../../common/secret_record.zig").KeyDependency{
-                .identity = encryption.keyIdentity(&evidence.stream_id),
-                .key_id = evidence.wrapping_key_id,
-                .cipher = evidence.envelope_cipher,
-            }).dupe(allocator),
-            .cipher = evidence.cipher.name(),
+            .ciphertext_sha256 = std.fmt.bytesToHex(ciphertext.sha256, .lower),
+            .ciphertext_size_bytes = ciphertext.size_bytes,
+            .dependency = try opened.dependency().dupe(allocator),
+            .cipher = opened.payloadCipher().name(),
         };
         try finishInspection(io, input_path, initial, digest, report);
         return;
@@ -1262,23 +1258,24 @@ fn publishDirectPortableShard(a: Allocator, io: std.Io, location: *backups_api.B
         .file => |root| {
             const dest = try std.fs.path.join(a, &.{ root, snapshot_path });
             defer a.free(dest);
-            var staged = try @import("../../common/backup_files.zig").StagedOutput.create(a, io, dest);
-            defer staged.deinit(a, io);
+            var output: @import("../../common/backup_files.zig").ArchiveOutput = undefined;
+            const writer = try output.begin(a, io, dest, .plaintext, &.{}, .{ .digest = .{ .verify = .{
+                .bytes = shard.artifact_size_bytes,
+                .sha256 = if (archive.encrypted == null) shard.artifact_sha256 else null,
+            } } });
+            defer output.deinit();
             var buffer: [64 * 1024]u8 = undefined;
             defer std.crypto.secureZero(u8, &buffer);
             var offset: u64 = 0;
-            var hash = std.crypto.hash.sha2.Sha256.init(.{});
             while (offset < src.size) {
                 const n = try src.readAt(&buffer, offset);
                 if (n == 0) return error.SourceFileChanged;
-                if (archive.encrypted == null) hash.update(buffer[0..n]);
-                try staged.file.writePositionalAll(io, buffer[0..n], offset);
+                try writer.writeAll(buffer[0..n]);
                 offset += n;
             }
-            if (archive.encrypted == null and !std.mem.eql(u8, &std.fmt.bytesToHex(hash.finalResult(), .lower), shard.artifact_sha256)) return error.BackupArtifactIntegrityMismatch;
             try checkRestoreArchive(archive, initial_stat);
-            staged.publish(io) catch |err| switch (err) {
-                error.PathAlreadyExists => try backups_api.verifyShardArtifactIntegrity(a, io, .portable, dest, shard),
+            _ = output.commit() catch |err| switch (err) {
+                error.PathAlreadyExists => return backups_api.verifyShardArtifactIntegrity(a, io, .portable, dest, shard),
                 else => return err,
             };
         },

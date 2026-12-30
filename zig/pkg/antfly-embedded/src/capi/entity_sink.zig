@@ -1110,6 +1110,11 @@ test "capi Lite promotion resolves ANN and explicit aliases through stored entit
     handle.db.setResolutionEmbedder(fake_embedder);
     try handle.db.batch(.{ .writes = &.{.{ .key = "claim:seed", .value = "{\"kg\":{\"entities\":[{\"id\":\"e0\",\"label\":\"concept\",\"text\":\"Approval reviewer\"}]}}" }} });
     try runUntilIdle(handle);
+    // The producer appends its embedding after the promoted primary. The
+    // manual drain must publish both before the next claim requests ANN.
+    const promotion_cut = entities.core.nextDerivedSequence();
+    try std.testing.expect(promotion_cut != 0);
+    try std.testing.expectEqual(promotion_cut, try entities.core.loadAppliedSequence(a, "names"));
     var promoted = (try entities.lookup(a, "concept/approval_reviewer", .{})).?;
     defer promoted.deinit(a);
     try std.testing.expect(std.mem.indexOf(u8, promoted.json, "Approval reviewer") != null);

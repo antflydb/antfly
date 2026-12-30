@@ -1184,7 +1184,7 @@ pub const RemoteBackupStore = struct {
         return self.hashObjectVersionCancellable(key, size, etag, hasher, .none);
     }
 
-    fn hashObjectVersionCancellable(
+    pub fn hashObjectVersionCancellable(
         self: *RemoteBackupStore,
         key: []const u8,
         size: u64,
@@ -3214,6 +3214,22 @@ fn verifyCopyHash(hasher: *std.crypto.hash.sha2.Sha256, expected_sha256: []const
         return error.BackupArtifactIntegrityMismatch;
 }
 
+/// Bind a digest to the open source generation and optionally copy its
+/// bytes into a private destination in the same bounded scan. The caller
+/// publishes the destination only after verification and a final checkpoint.
+pub fn verifyOpenFileContents(
+    io: std.Io,
+    source: std.Io.File,
+    stat: std.Io.File.Stat,
+    destination: ?std.Io.File,
+    expected_sha256: []const u8,
+    cancellation: CancellationToken,
+) !void {
+    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    try hashFileContentsStreaming(io, source, stat, &hasher, .{ .destination = destination }, cancellation);
+    try verifyCopyHash(&hasher, expected_sha256);
+}
+
 pub fn copyFileFromLocationVerifiedUsingIo(
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -3241,9 +3257,7 @@ pub fn copyFileFromLocationVerifiedUsingIo(
                 return error.BackupArtifactIntegrityMismatch;
             var download = try VerifiedDownload.init(io, destination_path, cancellation);
             defer download.deinit();
-            var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-            try hashFileContentsStreaming(io, source, source_stat, &hasher, .{ .destination = download.staged.file }, cancellation);
-            try verifyCopyHash(&hasher, expected_sha256);
+            try verifyOpenFileContents(io, source, source_stat, download.staged.file, expected_sha256, cancellation);
             try download.publish();
         },
         .remote => |*store| try store.copyFileVerified(
@@ -3816,6 +3830,7 @@ pub fn writeFileToLocation(
     body: []const u8,
     content_type: []const u8,
 ) !void {
+    if (!@import("builtin").is_test) @compileError("use a backup publication context outside fixtures");
     try validateArtifactRelativePath(snapshot_path);
     switch (location.*) {
         .file => |backup_root| {
@@ -4051,7 +4066,7 @@ pub fn copyNativeDirectoryWithIntegrityUsingIo(
     };
 }
 
-pub fn copyFileAndHashCancellable(
+fn copyFileAndHashCancellable(
     io: std.Io,
     source_path: []const u8,
     destination_path: []const u8,
@@ -4152,6 +4167,7 @@ fn syncBackupDirectories(io: std.Io, directories: [][]u8, dest_path: []const u8,
 }
 
 pub fn writeFileAbsolute(path: []const u8, data: []const u8) !void {
+    if (!@import("builtin").is_test) @compileError("raw backup replacement is reserved for fixtures");
     if (std.fs.path.dirname(path)) |dir_name| try ensureDirPath(dir_name);
     var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
     defer io_impl.deinit();

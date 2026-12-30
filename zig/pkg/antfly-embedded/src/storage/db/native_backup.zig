@@ -2217,7 +2217,7 @@ test "db republish managed primary enrolls a one-pass plaintext checkpoint in na
     var enrolled = try StreamingEnrollment.init(a, key, try inventory.encodeMainlineFixture(a, cut, 10), 2);
     defer enrolled.deinit();
     try std.testing.expect(std.mem.indexOf(u8, enrolled.manifest, "private-run-key") == null);
-    var material = try directory_key.open(a, key, enrolled.envelope);
+    var material = try directory_key.open(a, key, enrolled.recipient.encoded);
     defer material.deinit();
     var scope = DirectoryProtection.initForManaged(io, &material);
     defer scope.deinit();
@@ -2234,7 +2234,7 @@ test "db republish managed primary enrolls a one-pass plaintext checkpoint in na
     // the donor controls during initialization.
     const target = directory_key.Managed{ .io = io, .provider = ring.provider(), .owner = "replacement" };
     var replacement = blk: {
-        const envelope = try a.dupe(u8, enrolled.envelope);
+        const envelope = try a.dupe(u8, enrolled.recipient.encoded);
         defer a.free(envelope);
         const ciphertext = try a.dupe(u8, enrolled.manifest);
         var control: StreamingEnrollment.EncryptedControl = .{ .bytes = ciphertext, .owned = ciphertext };
@@ -2243,8 +2243,26 @@ test "db republish managed primary enrolls a one-pass plaintext checkpoint in na
         break :blk prepared;
     };
     defer replacement.deinit();
-    var renewed = try directory_key.open(a, target, replacement.envelope);
+    var renewed = try directory_key.open(a, target, replacement.recipient.encoded);
     defer renewed.deinit();
+    try std.testing.expect(enrolled.source == null);
+    try std.testing.expect(enrolled.recipient.dependency.eql(material.registration.?.value));
+    try std.testing.expect(replacement.source.?.registration.value.eql(enrolled.recipient.dependency));
+    try std.testing.expect(replacement.recipient.dependency.eql(renewed.registration.?.value));
+    try std.testing.expect(!replacement.recipient.dependency.eql(replacement.source.?.registration.value));
+
+    // An exported primary can consume borrowed controls. Its receipt
+    // must survive release of those bytes before the first run is read.
+    {
+        var portable = blk: {
+            const envelope = try a.dupe(u8, enrolled.recipient.encoded);
+            defer a.free(envelope);
+            break :blk try PortablePrimary.init(a, key, envelope, enrolled.manifest, target);
+        };
+        defer portable.deinit();
+        try std.testing.expect(portable.source_registration.value.eql(enrolled.recipient.dependency));
+        try std.testing.expect(portable.recipient.dependency.eql(renewed.registration.?.value));
+    }
     try std.testing.expect(!std.mem.eql(u8, &renewed.store_id, &material.store_id));
     try std.testing.expect(!std.crypto.timing_safe.eql([32]u8, renewed.key, material.key));
     var renewed_scope = DirectoryProtection.initForManaged(io, &renewed);
@@ -2298,20 +2316,20 @@ test "db republish managed primary enrolls a one-pass plaintext checkpoint in na
     try replacement.finish();
     ring.path = path;
 
-    try std.testing.expectError(error.LsmSplitRequiresDistinctStore, StreamingEnrollment.initManaged(a, key, enrolled.envelope, enrolled.manifest, key, 2));
-    try std.testing.expectError(error.InvalidNativeCheckpoint, StreamingEnrollment.initManaged(a, key, enrolled.envelope, plain, target, 2));
-    try std.testing.expectError(error.InvalidNativeCheckpoint, StreamingEnrollment.initManaged(a, key, enrolled.envelope, enrolled.manifest, target, 1));
+    try std.testing.expectError(error.LsmSplitRequiresDistinctStore, StreamingEnrollment.initManaged(a, key, enrolled.recipient.encoded, enrolled.manifest, key, 2));
+    try std.testing.expectError(error.InvalidNativeCheckpoint, StreamingEnrollment.initManaged(a, key, enrolled.recipient.encoded, plain, target, 2));
+    try std.testing.expectError(error.InvalidNativeCheckpoint, StreamingEnrollment.initManaged(a, key, enrolled.recipient.encoded, enrolled.manifest, target, 1));
     const damaged = try a.dupe(u8, enrolled.manifest);
     damaged[damaged.len - 1] ^= 1;
     var invalid: StreamingEnrollment.EncryptedControl = .{ .bytes = damaged, .owned = damaged };
-    try std.testing.expectError(error.AuthenticationFailed, StreamingEnrollment.initManagedControl(a, key, enrolled.envelope, &invalid, target, 2));
+    try std.testing.expectError(error.AuthenticationFailed, StreamingEnrollment.initManagedControl(a, key, enrolled.recipient.encoded, &invalid, target, 2));
     try std.testing.expect(invalid.owned == null and invalid.bytes.len == 0);
 
     // A damaged page after a full output batch and a different footer on
     // the forward read both invalidate the entire unpublished generation.
     const WireFault = enum { late_page, footer_tag, changed_footer, short };
     for (std.enums.values(WireFault)) |fault| {
-        var failed = try StreamingEnrollment.initManaged(a, key, enrolled.envelope, enrolled.manifest, target, 2);
+        var failed = try StreamingEnrollment.initManaged(a, key, enrolled.recipient.encoded, enrolled.manifest, target, 2);
         defer failed.deinit();
         const copy = try a.dupe(u8, donor_run.?);
         defer a.free(copy);
@@ -3037,8 +3055,7 @@ test "backup preflight authenticates the native repair checkpoint" {
     defer parent.deinit();
     const path = try repair_checkpoint.checkpointPathAlloc(a, root);
     defer a.free(path);
-    var location = repair_checkpoint.Location.nativeWithIo(path, io);
-    location.parent = &parent;
+    const location = repair_checkpoint.Location.nativeWithIo(path, io, &parent);
     var initial = try repair_checkpoint.loadOrCreateAt(a, location, 1);
     defer initial.deinit(a);
     const bytes = try tmp.dir.readFileAlloc(io, repair_checkpoint_file_name, a, .limited(repair_checkpoint.max_sealed_bytes));

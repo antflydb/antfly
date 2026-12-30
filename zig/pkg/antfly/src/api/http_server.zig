@@ -4850,11 +4850,11 @@ pub const ApiHttpServer = struct {
 
     /// Internal repository coordinator for a catalog-authorized native table.
     pub fn publishNativeBackupToRepository(self: *ApiHttpServer, table: []const u8, backup_id: []const u8, location: *backups_api.BackupLocation, keyring_path: []const u8, request: api_operation.RequestContext) ![64]u8 {
-        const context = try self.boundedBackupRequest(request);
+        const native_repository = @import("native_backup_repository.zig");
+        const context = try native_repository.Coordinator.boundedContext(try self.boundedBackupRequest(request));
         const inline_signing = self.cfg.native_backup_manifest_signing;
         const signer_endpoints = self.cfg.native_backup_manifest_signer_endpoints;
         if (inline_signing != null and signer_endpoints != null) return error.InvalidBackupSignerConfiguration;
-        const native_repository = @import("native_backup_repository.zig");
         var endpoint_signers: native_repository.HostedSigners = undefined;
         const signing = if (signer_endpoints) |configured| endpoints: {
             endpoint_signers = .init(configured, self.alloc, self.sharedApiNetworkIo() orelse return error.HttpExecutorUnavailable);
@@ -4867,7 +4867,7 @@ pub const ApiHttpServer = struct {
         const required_cipher = try @import("../storage/native_backup_signers.zig").requiredWriteCipher(required);
         const io = self.sharedApiFilesystemIo() orelse return error.BackupStorageUnavailable;
         const repository_io = self.backupLocationIo(location) orelse return error.BackupStorageUnavailable;
-        var adapter: backups_api.RepositoryLocationBackend = .{ .alloc = self.alloc, .io = repository_io, .location = location };
+        var adapter: backups_api.RepositoryLocationBackend = .{ .alloc = self.alloc, .io = repository_io, .location = location, .cancellation = context.deadlineCancellation() };
         var backend = adapter.backend();
         backend.attestation = signing.authentication;
         const publisher: native_repository.Coordinator = .{
@@ -4886,7 +4886,12 @@ pub const ApiHttpServer = struct {
             .tenant_profile = self.tenantProfile(),
             .required_cipher = required_cipher,
         };
-        return publisher.publish(self.alloc, table, backup_id, context);
+        return publisher.publish(self.alloc, table, backup_id, context) catch |err| {
+            // Transport probes are boolean. Preserve an owner deadline when
+            // a provider reports it as a generic canceled request.
+            if (err == error.Canceled or err == error.Cancelled) try context.ensureActive();
+            return err;
+        };
     }
 
     /// Authenticate the complete source backup before opening destination owners.
@@ -4906,13 +4911,17 @@ pub const ApiHttpServer = struct {
         const repository_io = self.backupLocationIo(location) orelse return error.BackupStorageUnavailable;
         const staging_root = self.cfg.backup_staging_root orelse return error.BackupStagingUnavailable;
         const context = try self.boundedBackupRequest(request);
-        var adapter: backups_api.RepositoryLocationBackend = .{ .alloc = self.alloc, .io = repository_io, .location = location };
+        var adapter: backups_api.RepositoryLocationBackend = .{ .alloc = self.alloc, .io = repository_io, .location = location, .cancellation = context.deadlineCancellation() };
         var backend = adapter.backend();
         backend.attestation = try self.nativeRestoreManifestAuthentication(if (pinned) |source| source.manifest_policy else null);
-        if (pinned) |source| {
-            return recovery.preparePinned(self.alloc, io, backend, staging_root, backup_id, source, keyrings, context);
-        }
-        return recovery.prepare(self.alloc, io, backend, staging_root, backup_id, keyrings, context);
+        const prepared: anyerror!recovery.Prepared = if (pinned) |source|
+            recovery.preparePinned(self.alloc, io, backend, staging_root, backup_id, source, keyrings, context)
+        else
+            recovery.prepare(self.alloc, io, backend, staging_root, backup_id, keyrings, context);
+        return prepared catch |err| {
+            if (err == error.Canceled or err == error.Cancelled) try context.ensureActive();
+            return err;
+        };
     }
 
     /// Admit a hidden destination bound to a verified backup and an explicit
@@ -5113,6 +5122,7 @@ pub const ApiHttpServer = struct {
         if (mounted.value.plan == null or mounted.value.pending_groups.len != 0)
             return error.StorageOwnerAdmissionPending;
         for (0..prepared.shards.len) |shard_ordinal| {
+            try context.ensureActive();
             const ordinal: u32 = @intCast(shard_ordinal);
             const progress = try self.resumeNativeBackupDestinationRange(a, prepared, status.table_id, ordinal, shard_keyring, context);
             var proof = try self.collectNativeBackupRestoreCompletion(a, prepared, status.table_id, ordinal, progress, context);
@@ -19804,6 +19814,49 @@ pub const ApiHttpServer = struct {
         }
     };
 
+    /// Publication sets are cumulative. A single completed shard can rule
+    /// out a read, but only the whole, topology-checked set can admit one.
+    /// Keep grant resolution on the coordinator and resolve each new table
+    /// once, at the same catalog revision as the current declarations.
+    const AudienceAdmission = union(enum) {
+        ranked: *Ranked,
+        projection,
+
+        const Ranked = struct {
+            read: *const ArtifactRead,
+            release: ?*const ReadRelease,
+            revision: ?u64 = null,
+            logical: std.ArrayListUnmanaged([]const u8) = .empty,
+            checked_admin: bool = false,
+
+            fn admit(self: *Ranked, added: []const []const u8, needs_admin: bool) !void {
+                const require_admin = needs_admin and !self.checked_admin;
+                if (added.len == 0 and !require_admin) return;
+                var batch = self.read.*;
+                batch.physical = added;
+                batch.logical = try batch.server.logicalTableNamesAtRevision(batch.alloc, batch.request, added, &self.revision);
+                batch.statements = .{ .needs_admin = require_admin };
+                try batch.checkGrants(self.release);
+                try self.logical.appendSlice(batch.alloc, batch.logical);
+                self.checked_admin = self.checked_admin or require_admin;
+            }
+        };
+
+        fn admit(self: AudienceAdmission, server: *ApiHttpServer, a: std.mem.Allocator, request: api_operation.RequestContext, added: []const []const u8, needs_admin: bool) !void {
+            switch (self) {
+                .ranked => |ranked| try ranked.admit(added, needs_admin),
+                .projection => {
+                    // Row-image and statement evidence can span several
+                    // producers. Only rule out a missing table grant here.
+                    if (added.len == 0) return;
+                    const authority = request.table_read_authorization orelse return error.Forbidden;
+                    const logical = try server.logicalTableNamesInArena(a, request, added);
+                    for (logical) |name| if (!authority.allows(authority.ptr, name)) return error.Forbidden;
+                },
+            }
+        }
+    };
+
     fn requireContextIndexQueryRead(
         self: *ApiHttpServer,
         resolver: *CatalogQueryResolver,
@@ -19847,27 +19900,26 @@ pub const ApiHttpServer = struct {
             .alloc = a,
             .request = request,
             .caller = caller,
-            .physical = producers.source_tables,
-            .logical = try self.logicalTableNamesInArena(a, request, producers.source_tables),
+            .physical = &.{},
+            .logical = &.{},
         };
-        try read.checkGrants(resolver.read_release);
+        var ranked: AudienceAdmission.Ranked = .{ .read = &read, .release = resolver.read_release };
+        try ranked.admit(lineage.sources.keys(), false);
+        const admission: AudienceAdmission = .{ .ranked = &ranked };
         var allowed: std.StringArrayHashMapUnmanaged(void) = .empty;
         const audience_request = try artifactReadBudget(request);
         const owner_names = if (selected.all_artifacts) null else producers.owner_artifacts;
-        try self.collectRecordedContextAudience(a, audience_request, reads, owner, owner_names, &lineage, &allowed);
+        try self.collectRecordedContextAudience(a, audience_request, reads, owner, owner_names, &lineage, &allowed, admission);
         for (producers.upstream) |upstream| {
-            try self.collectRecordedContextAudience(a, audience_request, reads, upstream.table, upstream.artifacts, &lineage, &allowed);
+            try self.collectRecordedContextAudience(a, audience_request, reads, upstream.table, upstream.artifacts, &lineage, &allowed, admission);
         }
-        // Lineage only grows. A retained publication can introduce more
-        // producers, in which case resolve the full set at one catalog
-        // revision. Never retain a slice into a map across its growth.
+        // The insertion-ordered map only grows. Take the slice after the
+        // final insertion and recheck the complete grant before delivery.
+        read.physical = lineage.sources.keys();
+        read.logical = ranked.logical.items;
+        if (read.logical.len != read.physical.len) return error.InvalidDependencyState;
         read.statements = try lineage.statementReads(a);
-        if (lineage.sources.count() != read.physical.len) {
-            read.physical = lineage.sources.keys();
-            read.logical = try self.logicalTableNamesInArena(a, request, read.physical);
-            try read.checkGrants(resolver.read_release);
-        } else if (resolver.read_release == null or !read.statements.empty()) {
-            // An unchanged set of physical tables may still need a graph grant.
+        if (resolver.read_release == null or !read.statements.empty()) {
             try read.checkGrants(resolver.read_release);
         }
         if (resolver.buffered_reads) |batch| try batch.recordArtifact(read);
@@ -19904,40 +19956,66 @@ pub const ApiHttpServer = struct {
             json: ?[]const u8 = null,
             failure: ?anyerror = null,
 
-            fn run(slot: *@This(), reads: table_reads.TableReadSource, fence: metadata_api.CatalogRouteFence, name: []const u8, opts: db_mod.types.LookupOptions) void {
+            fn run(slot: *@This(), reads: table_reads.TableReadSource, fence: metadata_api.CatalogRouteFence, name: []const u8, opts: db_mod.types.LookupOptions) *const Slot {
                 const result = reads.lookupCapturedGroup(slot.arena.allocator(), fence, name, "", opts, .read_index) catch |err| {
                     slot.failure = switch (err) {
                         error.InvalidArgument, error.InvalidEnumTag, error.UnknownField, error.UnexpectedHttpStatus => error.StorageReadTemporarilyUnavailable,
                         else => err,
                     };
-                    return;
+                    return slot;
                 };
                 if (result) |row| slot.json = row.json;
+                return slot;
             }
         };
 
-        slots: [3]Slot = @splat(.{}),
+        const width = 3;
+        const Event = union(enum) { ready: *const Slot };
+        slots: [width]Slot = @splat(.{}),
+        events: [width]Event = undefined,
+        tasks: ?std.Io.Select(Event) = null,
+        pending: usize = 0,
+        failure: ?anyerror = null,
 
         fn deinit(self: *AudienceWave) void {
+            // Every outstanding lookup borrows the route, control and slot.
+            // Join even on a denial or parse error before freeing any of them.
+            if (self.tasks) |*tasks| tasks.cancelDiscard();
             for (&self.slots) |*slot| slot.arena.deinit();
         }
 
-        fn read(self: *AudienceWave, io: ?std.Io, reads: table_reads.TableReadSource, span: *const table_catalog.RoutedSpanSnapshot, offset: usize, name: []const u8, opts: db_mod.types.LookupOptions) ![]const Slot {
+        fn start(self: *AudienceWave, io: ?std.Io, reads: table_reads.TableReadSource, span: *const table_catalog.RoutedSpanSnapshot, offset: usize, name: []const u8, opts: db_mod.types.LookupOptions) usize {
             const groups = span.group_ids[offset..];
             const slots = self.slots[0..@min(groups.len, if (io != null) self.slots.len else 1)];
-            var tasks: std.Io.Group = .init;
+            self.pending = slots.len;
+            if (io) |executor| self.tasks = .init(executor, &self.events);
             for (slots, offset..) |*slot, index| {
                 const fence = span.fenceAt(index);
-                if (io) |executor| {
-                    tasks.async(executor, Slot.run, .{ slot, reads, fence, name, opts });
-                } else Slot.run(slot, reads, fence, name, opts);
+                if (self.tasks) |*tasks| {
+                    tasks.async(.ready, Slot.run, .{ slot, reads, fence, name, opts });
+                } else _ = slot.run(reads, fence, name, opts);
             }
-            if (io) |executor| tasks.await(executor) catch return error.Cancelled;
-            for (slots) |slot| {
-                if (slot.failure) |err| return err;
-                if (slot.json == null) return error.StorageReadTemporarilyUnavailable;
+            return slots.len;
+        }
+
+        /// Examine successful evidence as soon as it arrives. A temporary
+        /// failure cannot hide a denial from another shard, and partial
+        /// evidence can never be mistaken for end of a successful scan.
+        fn next(self: *AudienceWave) !?[]const u8 {
+            while (self.pending != 0) {
+                const slot = if (self.tasks) |*tasks| (tasks.await() catch return error.Cancelled).ready else &self.slots[0];
+                self.pending -= 1;
+                if (slot.json) |json| return json;
+                const failure = slot.failure orelse error.StorageReadTemporarilyUnavailable;
+                switch (failure) {
+                    error.Forbidden, error.AccessDenied, error.Unauthorized, error.RowPolicyDenied, error.RowPolicyAuthenticationRequired, error.Cancelled => return failure,
+                    else => if (self.failure == null) {
+                        self.failure = failure;
+                    },
+                }
             }
-            return slots;
+            if (self.failure) |failure| return failure;
+            return null;
         }
     };
 
@@ -19950,6 +20028,7 @@ pub const ApiHttpServer = struct {
         artifacts: ?[]const []const u8,
         lineage: *ArtifactLineage,
         allowed: *std.StringArrayHashMapUnmanaged(void),
+        admission: AudienceAdmission,
     ) !void {
         try request.ensureActive();
         const deadline = request.deadline_ns.?;
@@ -19973,11 +20052,11 @@ pub const ApiHttpServer = struct {
                 try request.ensureActive();
                 var wave: AudienceWave = .{};
                 defer wave.deinit();
-                const slots = try wave.read(if (span.group_ids.len - offset > 1) self.sharedApiIo() else null, reads, &span, offset, owner.name, artifactReadOptions(request, control));
-                try request.ensureActive();
-                offset += slots.len;
-                for (slots) |slot| {
-                    const ids = try std.json.parseFromSliceLeaky([]const []const u8, a, slot.json.?, .{ .allocate = .alloc_always });
+                offset += wave.start(if (span.group_ids.len - offset > 1) self.sharedApiIo() else null, reads, &span, offset, owner.name, artifactReadOptions(request, control));
+                while (try wave.next()) |json| {
+                    try request.ensureActive();
+                    const prior = lineage.sources.count();
+                    const ids = try std.json.parseFromSliceLeaky([]const []const u8, a, json, .{ .allocate = .alloc_always });
                     for (ids) |id| {
                         const ledger = @import("antfly_local_sources").storage_db_enrichment_context_dependency_store;
                         if (ledger.isUnqualifiedRestoredAudience(id)) return error.Forbidden;
@@ -19998,6 +20077,7 @@ pub const ApiHttpServer = struct {
                         };
                         try allowed.put(a, id, {});
                     }
+                    try admission.admit(self, a, request, lineage.sources.keys()[prior..], lineage.statements.needs_admin);
                 }
             }
             if (artifacts == null) break;
@@ -24776,9 +24856,9 @@ pub const ApiHttpServer = struct {
         // Repair totals and cursors are table-wide, including publications
         // whose declarations disappeared before the operator polled the job.
         const owner_names = if (scope == .maintenance) null else producers.owner_artifacts;
-        try self.collectRecordedContextAudience(a, request, reads, owner, owner_names, &lineage, &checked);
+        try self.collectRecordedContextAudience(a, request, reads, owner, owner_names, &lineage, &checked, .projection);
         for (producers.upstream) |upstream| {
-            try self.collectRecordedContextAudience(a, request, reads, upstream.table, upstream.artifacts, &lineage, &checked);
+            try self.collectRecordedContextAudience(a, request, reads, upstream.table, upstream.artifacts, &lineage, &checked, .projection);
         }
         try self.requireLineageSourceReads(a, request, &lineage);
     }
@@ -24900,7 +24980,7 @@ pub const ApiHttpServer = struct {
             }
             var checked: std.StringArrayHashMapUnmanaged(void) = .empty;
             for (upstream_sets.items) |upstream| {
-                try self.collectRecordedContextAudience(a, audience_request, reads, upstream.table, upstream.artifacts, lineage, &checked);
+                try self.collectRecordedContextAudience(a, audience_request, reads, upstream.table, upstream.artifacts, lineage, &checked, .projection);
             }
         }
     }
@@ -33572,7 +33652,8 @@ pub const ApiHttpServer = struct {
             .idempotency_key = idempotency_key,
             .destination_authorization_principal = storedDestinationPrincipal(identity),
         };
-        var control = self.restoreAdmissionControl(context) catch |err| return try restoreJobStartErrorResponse(self.alloc, err);
+        const bounded = self.boundedBackupRequest(context) catch |err| return try restoreJobStartErrorResponse(self.alloc, err);
+        var control = self.restoreAdmissionControl(bounded) catch |err| return try restoreJobStartErrorResponse(self.alloc, err);
         if (self.restore_job_store.existingNativeBackupAdmission(self.alloc, admission, policy.bytes, control.owner) catch |err|
             return try restoreJobStartErrorResponse(self.alloc, err)) |existing|
         {
@@ -33599,7 +33680,7 @@ pub const ApiHttpServer = struct {
         defer location.deinit(self.alloc);
         const io = self.backupLocationIo(&location) orelse return try contextualRetryableJsonErrorResponse(self.alloc, 503, "backup repository unavailable");
         self.ensureAsyncRestoreWorker() catch |err| return try restoreJobStartErrorResponse(self.alloc, err);
-        var repository: backups_api.RepositoryLocationBackend = .{ .alloc = self.alloc, .io = io, .location = &location };
+        var repository: backups_api.RepositoryLocationBackend = .{ .alloc = self.alloc, .io = io, .location = &location, .cancellation = bounded.deadlineCancellation() };
         const backup_repository = @import("../storage/backup_repository.zig");
         const recovery = @import("native_backup_recovery.zig");
         var backend = repository.backend();
@@ -33609,6 +33690,9 @@ pub const ApiHttpServer = struct {
         var may_be_admitted = false;
         defer if (!may_be_admitted) {
             if (owner) |lease_owner| if (retained_digest) |digest| {
+                // The admission deadline may have expired. Cleanup reads only
+                // this candidate's exact fenced lease, never the live ref.
+                repository.cancellation = .none;
                 lease_owner.release(self.alloc, backend, &digest) catch |err|
                     std.log.warn("unused encrypted restore lease release deferred class={s}", .{@errorName(err)});
             };
@@ -33627,6 +33711,7 @@ pub const ApiHttpServer = struct {
             retained_digest = retained.lease.manifest_sha256[0..64].*;
             break :source recovery.pinResolvedSnapshot(retained.snapshot);
         } catch |err| return switch (err) {
+            error.Canceled, error.Cancelled, error.DeadlineExceeded => try restoreJobStartErrorResponse(self.alloc, error.Canceled),
             error.FileNotFound => try contextualJsonErrorResponse(self.alloc, 404, "published backup generation not found"),
             error.UnsupportedBackupFormat => try contextualJsonErrorResponse(self.alloc, 400, "destination primary key policy requires an encrypted native document backup"),
             error.InvalidBackupRef, error.InvalidBackupManifest, error.InvalidBackupCompletionSeal, error.BackupArtifactIntegrityMismatch, error.BackupAttestationRequired, error.InvalidBackupAttestation => try contextualJsonErrorResponse(self.alloc, 400, "backup generation failed verification"),
@@ -34107,9 +34192,9 @@ pub const ApiHttpServer = struct {
         if (state.native_backup != null) self.releaseTerminalNativeRestoreRetention(failed);
     }
 
-    fn observeStoredNativeBackupRestore(self: *ApiHttpServer, table_name: []const u8, job_id: u64, pin: restore_jobs.NativeBackupBinding) !?@import("../metadata/native_primary_birth.zig").Publication {
+    fn observeStoredNativeBackupRestore(self: *ApiHttpServer, table_name: []const u8, job_id: u64, pin: restore_jobs.NativeBackupBinding, context: api_operation.RequestContext) !?@import("../metadata/native_primary_birth.zig").Publication {
         const birth = @import("../metadata/native_primary_birth.zig");
-        const context = try self.boundedBackupRequest(.{ .setting_admin = true });
+        try context.ensureActive();
         var source = pin.source;
         source.job_id = job_id;
         const bytes = try self.source.systemCatalog(self.alloc, context, .{ .observe_native_restore_publication = .{
@@ -34174,12 +34259,16 @@ pub const ApiHttpServer = struct {
 
     fn executeStoredNativeBackupRestore(self: *ApiHttpServer, state: restore_jobs.JobState, pin: restore_jobs.NativeBackupBinding, restore: RestoreCancellation) !void {
         const table_name = state.table_name orelse return error.CorruptRestoreJobStore;
-        if (try self.observeStoredNativeBackupRestore(table_name, state.job_id, pin) != null) return;
+        // Observation can resolve a publication raced by cancellation. It
+        // uses the same attempt deadline and owner as replay, even on retry.
+        const observation = try self.boundedBackupRequest(.{ .setting_admin = true, .restore_work = restore.owner });
+        if (try self.observeStoredNativeBackupRestore(table_name, state.job_id, pin, observation) != null) return;
         const cancellation: RestoreRepairCancellation = .{
             .server = self,
             .restore = restore,
         };
-        const context = try self.boundedBackupRequest(.{ .setting_admin = true, .cancellation = cancellation.token() });
+        var context = observation;
+        context.cancellation = cancellation.token();
         try context.ensureActive();
         const keyring = self.cfg.native_restore_keyring_file orelse self.cfg.native_backup_catalog_keyring_file orelse
             return error.NativeBackupRestoreKeyringUnavailable;
@@ -34187,7 +34276,7 @@ pub const ApiHttpServer = struct {
         defer location.deinit(self.alloc);
         if (pin.retention_owner) |owner| {
             const io = self.backupLocationIo(&location) orelse return error.RestoreStagingWait;
-            var repository: backups_api.RepositoryLocationBackend = .{ .alloc = self.alloc, .io = io, .location = &location };
+            var repository: backups_api.RepositoryLocationBackend = .{ .alloc = self.alloc, .io = io, .location = &location, .cancellation = context.deadlineCancellation() };
             const backend = repository.backend();
             if (backend.garbage_collector == null) return error.BackupPublicationFenced;
             const now = std.Io.Timestamp.now(io, .real).toNanoseconds();
@@ -34203,7 +34292,7 @@ pub const ApiHttpServer = struct {
         _ = self.restorePreparedNativeBackup(self.alloc, &prepared, table_name, .{ .bytes = pin.destination_policy_id }, keyring, context) catch |err| switch (err) {
             error.Canceled, error.Cancelled => {
                 if (!self.restoreExecutionPermitted()) return error.RestoreJobFenced;
-                if (try self.observeStoredNativeBackupRestore(table_name, state.job_id, pin) != null) return;
+                if (try self.observeStoredNativeBackupRestore(table_name, state.job_id, pin, observation) != null) return;
                 return err;
             },
             else => return err,
@@ -34273,7 +34362,7 @@ pub const ApiHttpServer = struct {
                         return error.RestoreJobFenced;
                 }
                 const failure = switch (err) {
-                    error.StorageOwnerAdmissionPending, error.ReadUnavailable, error.StoreRootEnrollmentChanged, error.TableTopologyProtocolUpgradeRequired, error.RaftBatchWriteOutcomeUnknown, error.DeadlineExceeded, error.CatalogGenerationChanged, error.BackupRepositoryEpochChanged, error.BackupAttestationPolicyUnavailable, error.BackupAttestationPolicyChanged, error.BackupAttestationProviderUnavailable => error.RestoreStagingWait,
+                    error.StorageOwnerAdmissionPending, error.ReadUnavailable, error.StoreRootEnrollmentChanged, error.TableTopologyProtocolUpgradeRequired, error.RaftBatchWriteOutcomeUnknown, error.DeadlineExceeded, error.Timeout, error.CatalogGenerationChanged, error.BackupRepositoryEpochChanged, error.BackupAttestationPolicyUnavailable, error.BackupAttestationPolicyChanged, error.BackupAttestationProviderUnavailable => error.RestoreStagingWait,
                     else => err,
                 };
                 try self.handleRestoreExecutionFailure(state, failure);
@@ -59601,7 +59690,7 @@ test "api http server serves local index runtime status" {
 
     const index_root = try std.fmt.allocPrint(alloc, "{s}/indexes/search_idx", .{path});
     defer alloc.free(index_root);
-    const rebuild_state = db_mod.backfill_state.RebuildState.init(index_root);
+    const rebuild_state = db_mod.backfill_state.RebuildState.init(index_root).forPlaintext();
     try rebuild_state.update("doc:a");
 
     var read_source = table_reads.BoundTableReadSource.init("docs", 7, &db, raft_mod.read_gate.alreadyReadSafeBarrier());
@@ -61063,11 +61152,11 @@ test "api http server serves provisioned index runtime backfill status across sh
 
     const left_index_root = try std.fmt.allocPrint(alloc, "{s}/indexes/search_idx", .{left_path});
     defer alloc.free(left_index_root);
-    const left_rebuild_state = db_mod.backfill_state.RebuildState.init(left_index_root);
+    const left_rebuild_state = db_mod.backfill_state.RebuildState.init(left_index_root).forPlaintext();
     try left_rebuild_state.update("doc:h");
     const right_index_root = try std.fmt.allocPrint(alloc, "{s}/indexes/search_idx", .{right_path});
     defer alloc.free(right_index_root);
-    const right_rebuild_state = db_mod.backfill_state.RebuildState.init(right_index_root);
+    const right_rebuild_state = db_mod.backfill_state.RebuildState.init(right_index_root).forPlaintext();
     try right_rebuild_state.update("doc:z");
     const FakeCatalog = struct {
         fn iface() table_catalog.CatalogSource {
@@ -79755,6 +79844,7 @@ test "native backup repository publishes only complete current encrypted capture
         wrong_restore_bounds: bool = false,
         change: bool = false,
         truncate: bool = false,
+        repeated_capture: ?*std.Io.Writer.Allocating = null,
         wrong_range: bool = false,
         keyring_path: []const u8,
         const grant_secret = "abcdef0123456789abcdef0123456789";
@@ -79909,7 +79999,10 @@ test "native backup repository publishes only complete current encrypted capture
                 .backup_id = parsed.value.backup_id,
             });
             try sealer.finish();
-            const bytes = output.written();
+            const bytes = if (self.repeated_capture) |capture| repeated: {
+                if (capture.written().len == 0) try capture.writer.writeAll(output.written());
+                break :repeated capture.written();
+            } else output.written();
             var receipt: birth.BackupReceipt = .{
                 .binding = parsed.value.route.expected,
                 .barrier_term = 2,
@@ -80024,6 +80117,11 @@ test "native backup repository publishes only complete current encrypted capture
     try tmp.dir.writeFile(io, .{ .sub_path = "archive-keys.json", .data = "{\"active\":\"backup\",\"keys\":[{\"id\":\"backup\",\"key\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}]}" });
     const keyring_path = try std.fs.path.join(a, &.{ root, "archive-keys.json" });
     defer a.free(keyring_path);
+    // The publisher owns the catalog key only. The shard keys are available
+    // to the data process and to the separately authorized recovery process.
+    try tmp.dir.writeFile(io, .{ .sub_path = "catalog-keys.json", .data = "{\"active\":\"catalog\",\"keys\":[{\"id\":\"catalog\",\"key\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}]}" });
+    const catalog_keyring_path = try std.fs.path.join(a, &.{ root, "catalog-keys.json" });
+    defer a.free(catalog_keyring_path);
     var fixture: Fixture = .{ .keyring_path = keyring_path };
     var location: backups_api.BackupLocation = .{ .file = try std.fs.path.join(a, &.{ root, "repo" }) };
     defer location.deinit(a);
@@ -80095,8 +80193,8 @@ test "native backup repository publishes only complete current encrypted capture
 
     // A missing signer must not claim a non-native table. Native requests
     // fail before opening a shard, even without a separate policy pin.
-    try std.testing.expectError(error.TableNotFound, server.publishNativeBackupToRepository("ordinary", "ordinary", &location, keyring_path, .{}));
-    try std.testing.expectError(error.NativeBackupManifestSigningRequired, server.publishNativeBackupToRepository("accounts", "unsigned", &location, keyring_path, .{}));
+    try std.testing.expectError(error.TableNotFound, server.publishNativeBackupToRepository("ordinary", "ordinary", &location, catalog_keyring_path, .{}));
+    try std.testing.expectError(error.NativeBackupManifestSigningRequired, server.publishNativeBackupToRepository("accounts", "unsigned", &location, catalog_keyring_path, .{}));
     try std.testing.expectEqual(@as(usize, 0), fixture.streams);
     try std.testing.expect(!try backend.contains(backend.context, "refs/unsigned"));
 
@@ -80112,7 +80210,7 @@ test "native backup repository publishes only complete current encrypted capture
         .backend = backend,
         .io = io,
         .staging_root = root,
-        .catalog_keyring_path = keyring_path,
+        .catalog_keyring_path = catalog_keyring_path,
         .signers = signing.signers,
     };
     try std.testing.expectError(error.NativeBackupManifestSigningRequired, unverified.publish(a, "accounts", "unverified", .{}));
@@ -80125,20 +80223,31 @@ test "native backup repository publishes only complete current encrypted capture
     {
         node_config.tenant_isolation = .{ .tables = &.{.{ .table_id = 7, .policy_generation = 1, .catalog_epoch = 1 }} };
         defer node_config.tenant_isolation = null;
-        try std.testing.expectError(error.TenantPolicyBackupConflict, server.publishNativeBackupToRepository("accounts", "unsealed", &location, keyring_path, .{}));
+        try std.testing.expectError(error.TenantPolicyBackupConflict, server.publishNativeBackupToRepository("accounts", "unsealed", &location, catalog_keyring_path, .{}));
         try std.testing.expectEqual(@as(usize, 0), fixture.streams);
         try std.testing.expect(!try backend.contains(backend.context, "refs/unsealed"));
     }
     fixture.truncate = true;
-    try std.testing.expectError(error.BackupIntegrityFailure, server.publishNativeBackupToRepository("accounts", "truncated", &location, keyring_path, .{}));
+    try std.testing.expectError(error.BackupIntegrityFailure, server.publishNativeBackupToRepository("accounts", "truncated", &location, catalog_keyring_path, .{}));
     try std.testing.expect(!try backend.contains(backend.context, "refs/truncated"));
 
+    {
+        // Both responses bind their requested ranges and pass the byte
+        // digest check, but a single ciphertext cannot cover both ranges.
+        var capture = std.Io.Writer.Allocating.init(a);
+        defer capture.deinit();
+        fixture = .{ .keyring_path = keyring_path, .repeated_capture = &capture };
+        try std.testing.expectError(error.BackupIntegrityFailure, server.publishNativeBackupToRepository("accounts", "repeated", &location, catalog_keyring_path, .{}));
+        try std.testing.expectEqual(@as(usize, 2), fixture.streams);
+        try std.testing.expect(!try backend.contains(backend.context, "refs/repeated"));
+    }
+
     fixture = .{ .keyring_path = keyring_path, .change = true };
-    try std.testing.expectError(error.CatalogGenerationChanged, server.publishNativeBackupToRepository("accounts", "changed", &location, keyring_path, .{}));
+    try std.testing.expectError(error.CatalogGenerationChanged, server.publishNativeBackupToRepository("accounts", "changed", &location, catalog_keyring_path, .{}));
     try std.testing.expect(!try backend.contains(backend.context, "refs/changed"));
 
     fixture = .{ .keyring_path = keyring_path };
-    const digest = try server.publishNativeBackupToRepository("accounts", "daily", &location, keyring_path, .{});
+    const digest = try server.publishNativeBackupToRepository("accounts", "daily", &location, catalog_keyring_path, .{});
     try std.testing.expectEqual(@as(usize, 2), fixture.plan_reads);
     try std.testing.expectEqual(@as(usize, 2), fixture.streams);
     var committed = try repository.resolveSnapshot(a, strict_backend, "daily");
@@ -80192,6 +80301,13 @@ test "native backup repository publishes only complete current encrypted capture
     try std.testing.expectEqual(@as(usize, 2), manifest.shards.len);
     try std.testing.expectEqual(@as(u64, 31), manifest.shards[0].group_id);
     try std.testing.expectEqual(@as(usize, 3), manifest.objects.len);
+    try std.testing.expectEqual(manifest.objects.len, manifest.blobs.len);
+    for (manifest.blobs) |blob| try std.testing.expect(blob.encryption_key_id == null);
+    {
+        var aliased = committed;
+        aliased.manifest.value.blobs = manifest.blobs[0..2];
+        try std.testing.expectError(error.IncompleteBackupInventory, @import("native_backup_recovery.zig").pinResolvedSnapshot(aliased));
+    }
 
     const catalog_blob_path = try repository.blobPathAlloc(a, manifest.catalog_sha256);
     defer a.free(catalog_blob_path);
@@ -80201,7 +80317,7 @@ test "native backup repository publishes only complete current encrypted capture
     var encrypted = std.Io.Reader.fixed(sealed);
     var plaintext = std.Io.Writer.Allocating.init(a);
     defer plaintext.deinit();
-    var keys: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = keyring_path };
+    var keys: local.common_secret_keyring.Keyring = .{ .alloc = a, .io = io, .path = catalog_keyring_path };
     var metadata = try local.storage_encrypted_backup.open(a, keys.provider(), &encrypted, &plaintext.writer, 1024 * 1024);
     defer metadata.deinit(a);
     const catalog = try std.json.parseFromSlice(native_repo.Catalog, a, plaintext.written(), .{});
@@ -80209,19 +80325,29 @@ test "native backup repository publishes only complete current encrypted capture
     try std.testing.expectEqualStrings("daily", catalog.value.backup_id);
     try std.testing.expectEqualStrings(Fixture.plan.table.description, catalog.value.plan.table.description);
     try catalog.value.plan.requireCoverage(a, catalog.value.attempt_id, catalog.value.receipts);
-    try std.testing.expectError(error.BackupAlreadyExists, server.publishNativeBackupToRepository("accounts", "daily", &location, keyring_path, .{}));
+    try std.testing.expectError(error.BackupAlreadyExists, server.publishNativeBackupToRepository("accounts", "daily", &location, catalog_keyring_path, .{}));
 
-    const assigned_keys = @import("native_backup_recovery.zig").Keyrings{ .catalog = keyring_path, .shards = keyring_path };
+    const assigned_keys = @import("native_backup_recovery.zig").Keyrings{ .catalog = catalog_keyring_path, .shards = keyring_path };
     try std.testing.expectError(error.NativeRestoreManifestRequired, server.prepareNativeBackupRecovery(&location, "daily", assigned_keys, .{}));
     try std.testing.expectError(error.NativeRestoreManifestRequired, @import("native_backup_recovery.zig").pinSource(a, backend, "daily"));
     const active_verifier: Attestation.RecoveryPolicy.RetainedEntry = .{ .policy = policy, .pin = policy.pin() };
     server.cfg.native_restore_manifest_verifier = .{ .active = &active_verifier, .verifier = authentication.verifier };
     {
+        try std.testing.expectError(error.Unavailable, server.prepareNativeBackupRecovery(&location, "daily", .{ .catalog = catalog_keyring_path, .shards = catalog_keyring_path }, .{}));
+        try std.testing.expectError(error.Unavailable, server.prepareNativeBackupRecovery(&location, "daily", .{ .catalog = keyring_path, .shards = keyring_path }, .{}));
         var recovered = try server.prepareNativeBackupRecovery(&location, "daily", assigned_keys, .{});
         defer recovered.deinit();
         try std.testing.expectEqual(digest, recovered.manifest_sha256);
         try std.testing.expectEqualStrings("daily", recovered.catalog.backup_id);
         try std.testing.expectEqual(@as(usize, 2), recovered.shards.len);
+        const catalog_dep = recovered.catalogDependency();
+        try std.testing.expectEqualStrings("catalog", catalog_dep.key_id);
+        for (recovered.shards, 0..) |_, ordinal| {
+            const shard_dep = try recovered.shardDependency(ordinal);
+            try std.testing.expectEqualStrings("backup", shard_dep.key_id);
+            try std.testing.expect(!catalog_dep.identity.eql(shard_dep.identity));
+        }
+        try std.testing.expectError(error.InvalidBackupRequest, recovered.shardDependency(recovered.shards.len));
         try std.testing.expectEqual(@as(u64, 132), recovered.shards[0].range.group_id);
         try std.testing.expectEqual(@as(u64, 31), recovered.shards[1].range.group_id);
         try std.testing.expectEqual(@as(u64, 2), recovered.shards[0].verified.count);
@@ -80238,6 +80364,24 @@ test "native backup repository publishes only complete current encrypted capture
         var prepared_again = try server.prepareNativeBackupSource(&location, "daily", pinned_source, assigned_keys, .{ .setting_admin = true });
         defer prepared_again.deinit();
         try std.testing.expectEqual(pinned_source.source, try prepared_again.restoreSource());
+        try std.testing.expect(catalog_dep.eql(prepared_again.catalogDependency()));
+        for (recovered.shards, 0..) |_, ordinal| {
+            try std.testing.expect((try recovered.shardDependency(ordinal)).eql(try prepared_again.shardDependency(ordinal)));
+        }
+        {
+            // Even two authenticated shards using the same key cannot
+            // substitute one another's registrations before replay.
+            const NoDelivery = struct {
+                pub fn write(_: @This(), _: []const replay.Put, _: replay.Position) !void {
+                    return error.TestUnexpectedResult;
+                }
+            };
+            const registrations = prepared_again.shard_registrations;
+            const Registration = local.common_secret_record.KeyDependency.Registration;
+            std.mem.swap(Registration, &registrations[0], &registrations[1]);
+            defer std.mem.swap(Registration, &registrations[0], &registrations[1]);
+            try std.testing.expectError(error.BackupIntegrityFailure, prepared_again.visitReplayBatches(a, 0, keyring_path, .{}, .{}, NoDelivery{}));
+        }
         var substituted_source = pinned_source;
         substituted_source.source.table_id += 1;
         try std.testing.expectError(error.BackupIntegrityFailure, server.prepareNativeBackupSource(&location, "daily", substituted_source, assigned_keys, .{ .setting_admin = true }));
@@ -80268,7 +80412,25 @@ test "native backup repository publishes only complete current encrypted capture
         try std.testing.expectEqual(progress.completion, caught_up.completion);
         const partial: replay.Position = .{ .object = progress.next.object - 1, .row = 1 };
         fixture.restore_checkpoint = .{ .next = partial, .rows = 1, .last = .{ .term = 2, .index = 15 } };
+        // Expire after the remaining row is committed but before completing
+        // the shard. The next attempt must read the durable cursor and send
+        // only the completion request, without repeating the row.
+        const AfterRow = struct {
+            fn check(raw: *const anyopaque) !void {
+                const state: *const Fixture = @ptrCast(@alignCast(raw));
+                if (state.replay_writes == 2) return error.DeadlineExceeded;
+            }
+        };
+        try std.testing.expectError(error.DeadlineExceeded, server.resumeNativeBackupDestinationRange(a, &recovered, 8, 0, keyring_path, .{
+            .setting_admin = true,
+            .cancellation = .{ .ptr = &fixture, .check_fn = AfterRow.check },
+        }));
+        try std.testing.expectEqual(@as(usize, 2), fixture.replay_writes);
+        try std.testing.expectEqual(@as(usize, 2), fixture.replay_finishes);
+        fixture.restore_checkpoint = .{ .next = progress.next, .rows = 2, .last = .{ .term = 2, .index = 15 } };
         const resumed = try server.resumeNativeBackupDestinationRange(a, &recovered, 8, 0, keyring_path, .{ .setting_admin = true });
+        try std.testing.expectEqual(@as(usize, 2), fixture.replay_writes);
+        try std.testing.expectEqual(@as(usize, 3), fixture.replay_finishes);
         try std.testing.expectEqual(@as(u64, 2), resumed.rows);
         try std.testing.expectEqual(progress.next, resumed.next);
         fixture.restore_checkpoint = .{ .next = progress.next, .rows = 2, .completion = progress.completion };
@@ -80321,7 +80483,7 @@ test "native backup repository publishes only complete current encrypted capture
         try std.testing.expectEqual(@as(usize, 3), fixture.replay_finishes);
     }
     fixture = .{ .keyring_path = keyring_path, .wrong_range = true };
-    _ = try server.publishNativeBackupToRepository("accounts", "wrong-range", &location, keyring_path, .{});
+    _ = try server.publishNativeBackupToRepository("accounts", "wrong-range", &location, catalog_keyring_path, .{});
     try std.testing.expectError(error.BackupIntegrityFailure, server.prepareNativeBackupRecovery(&location, "wrong-range", assigned_keys, .{}));
 
     fixture = .{ .keyring_path = keyring_path };
@@ -80333,7 +80495,7 @@ test "native backup repository publishes only complete current encrypted capture
     try std.testing.expectEqual(@as(u16, 503), try Fixture.publicBackup(&server, public_url, public_body));
     try std.testing.expectEqual(@as(usize, 0), fixture.streams);
     try std.testing.expect(!try backend.contains(backend.context, "refs/public"));
-    server.cfg.native_backup_catalog_keyring_file = keyring_path;
+    server.cfg.native_backup_catalog_keyring_file = catalog_keyring_path;
     const physical_body = try std.json.Stringify.valueAlloc(a, .{ .backup_id = "physical", .location = location_uri, .connection = "backup", .format = "native" }, .{});
     defer a.free(physical_body);
     try std.testing.expectEqual(@as(u16, 400), try Fixture.publicBackup(&server, public_url, physical_body));
@@ -80372,7 +80534,7 @@ test "native backup repository publishes only complete current encrypted capture
         const original_pair = signers.pair;
         defer signers.pair = original_pair;
         signers.pair = try Dsa.KeyPair.generateDeterministic(@splat(9));
-        try std.testing.expectError(error.InvalidBackupAttestation, server.publishNativeBackupToRepository("accounts", "wrong-signer", &location, keyring_path, .{}));
+        try std.testing.expectError(error.InvalidBackupAttestation, server.publishNativeBackupToRepository("accounts", "wrong-signer", &location, catalog_keyring_path, .{}));
         try std.testing.expect(!try backend.contains(backend.context, "refs/wrong-signer"));
     }
     {
@@ -80640,6 +80802,10 @@ test "artifact graph expansion joins audience shards before accepting any result
         missing: ?u64 = null,
         denied: ?u64 = null,
 
+        fn drain(wave: *ApiHttpServer.AudienceWave) !void {
+            while (try wave.next()) |_| {}
+        }
+
         fn lookup(ptr: *anyopaque, a: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, group: u64, name: []const u8, key: []const u8, opts: db_mod.types.LookupOptions, consistency: raft_mod.ReadConsistency) !?table_reads.LookupResponse {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try std.testing.expectEqual(group, fence.route.group_id);
@@ -80679,26 +80845,36 @@ test "artifact graph expansion joins audience shards before accepting any result
     const opts: db_mod.types.LookupOptions = .{ .relational_topology_json = "audience", .execution_deadline_ns = 1234 };
     var wave: ApiHttpServer.AudienceWave = .{};
     defer wave.deinit();
-    const slots = try wave.read(std.testing.io, reads, &span, 0, "targets", opts);
-    try std.testing.expectEqual(3, slots.len);
-    try std.testing.expectEqualStrings("[2]", slots[0].json.?);
-    try std.testing.expectEqualStrings("[1]", slots[1].json.?);
-    try std.testing.expectEqualStrings("[3]", slots[2].json.?);
+    const count = wave.start(std.testing.io, reads, &span, 0, "targets", opts);
+    try std.testing.expectEqual(3, count);
+    try Fixture.drain(&wave);
+    try std.testing.expectEqualStrings("[2]", wave.slots[0].json.?);
+    try std.testing.expectEqualStrings("[1]", wave.slots[1].json.?);
+    try std.testing.expectEqualStrings("[3]", wave.slots[2].json.?);
     var last: ApiHttpServer.AudienceWave = .{};
     defer last.deinit();
-    const tail = try last.read(null, reads, &span, slots.len, "targets", opts);
-    try std.testing.expectEqualStrings("[4]", tail[0].json.?);
+    try std.testing.expectEqual(1, last.start(null, reads, &span, count, "targets", opts));
+    try std.testing.expectEqualStrings("[4]", (try last.next()).?);
+    try std.testing.expect(try last.next() == null);
     try std.testing.expectEqual(30, fixture.seen.load(.monotonic));
     fixture.seen.store(0, .monotonic);
     fixture.missing = 1;
     var missing: ApiHttpServer.AudienceWave = .{};
     defer missing.deinit();
-    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, missing.read(std.testing.io, reads, &span, 0, "targets", opts));
+    _ = missing.start(std.testing.io, reads, &span, 0, "targets", opts);
+    // Both available historical sets must reach the grant check, even
+    // when the first completion was a missing owner. Neither admits a read.
+    try std.testing.expect(try missing.next() != null);
+    try std.testing.expect(try missing.next() != null);
+    try std.testing.expectError(error.StorageReadTemporarilyUnavailable, missing.next());
     try std.testing.expectEqual(14, fixture.seen.load(.monotonic));
-    fixture.denied = 2;
-    var denied: ApiHttpServer.AudienceWave = .{};
-    defer denied.deinit();
-    try std.testing.expectError(error.Forbidden, denied.read(std.testing.io, reads, &span, 0, "targets", opts));
+    for ([_]u64{ 2, 3 }) |group| {
+        fixture.denied = group;
+        var denied: ApiHttpServer.AudienceWave = .{};
+        defer denied.deinit();
+        _ = denied.start(std.testing.io, reads, &span, 0, "targets", opts);
+        try std.testing.expectError(error.Forbidden, Fixture.drain(&denied));
+    }
 }
 
 test "artifact graph expansion rechecks mapped OAuth on buffered and agent release" {

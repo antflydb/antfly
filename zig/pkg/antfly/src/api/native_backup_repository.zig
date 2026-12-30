@@ -26,6 +26,8 @@ const Source = @import("http_server.zig").StatusSource;
 pub const representation = repository.native_encrypted_portable;
 pub const catalog_path = "catalog.afe";
 pub const max_shard_bytes = 65 * 1024 * 1024 * 1024;
+pub const max_catalog_bytes = 16 * 1024 * 1024;
+pub const max_catalog_wire = max_catalog_bytes + 128 * 1024;
 
 pub const Catalog = struct {
     version: u32 = 1,
@@ -33,6 +35,21 @@ pub const Catalog = struct {
     attempt_id: []const u8,
     plan: birth.BackupPlan,
     receipts: []const birth.BackupReceipt,
+};
+
+/// An archive stream belongs to exactly one catalog or shard namespace.
+/// A duplicate claim can reject an upload early, but only recovery verifies
+/// each namespace and registers its key. The identifiers are borrowed.
+pub const StreamSet = struct {
+    members: std.StringHashMapUnmanaged(void) = .empty,
+
+    pub fn deinit(self: *StreamSet, a: Allocator) void {
+        self.members.deinit(a);
+    }
+
+    pub fn add(self: *StreamSet, a: Allocator, member: []const u8) !void {
+        if ((try self.members.getOrPut(a, member)).found_existing) return error.BackupIntegrityFailure;
+    }
 };
 
 pub const ManifestSigners = struct {
@@ -155,6 +172,19 @@ pub fn requiresTenantPolicyBackup(configured: ?local.common_config.TenantProfile
     return !entry.shared_reference;
 }
 
+// Shard keys belong to the data processes. Retain the transfer's claim
+// beside its bound receipt without granting the catalog publisher access
+// to those keys. Repository blob encryption is a separate layer.
+const TransferredShard = struct {
+    receipt: birth.BackupReceipt,
+    claim: local.storage_encrypted_backup.TransferClaim,
+};
+
+const SealedCatalog = struct {
+    object: repository.ObjectRef,
+    registration: local.common_secret_record.KeyDependency.Registration,
+};
+
 pub const Coordinator = struct {
     source: Source,
     transfer_client: transfer.Client,
@@ -167,13 +197,20 @@ pub const Coordinator = struct {
     required_signers: ?repository.manifest_attestation.PolicyPin = null,
     required_cipher: local.storage_encrypted_backup.Cipher = .aes256_gcm,
 
+    /// Apply the same absolute cutoff before borrowing a token for repository
+    /// I/O and when called directly with a custom backend.
+    pub fn boundedContext(input: Context) !Context {
+        var context = try input.platformDeadline();
+        const time = @import("antfly_platform").time;
+        context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), time.monotonicNs() +| @as(u64, transfer.max_timeout_ms) * std.time.ns_per_ms);
+        return context;
+    }
+
     /// Returns the immutable manifest digest after the create-only ref commits.
     pub fn publish(self: Coordinator, alloc: Allocator, table: []const u8, backup_id: []const u8, input: Context) ![64]u8 {
         try repository.validateBackupId(backup_id);
         try @import("tables.zig").validateInternalTableMutationName(table);
-        var context = try input.platformDeadline();
-        const time = @import("antfly_platform").time;
-        context.deadline_ns = @min(context.deadline_ns orelse std.math.maxInt(u64), time.monotonicNs() +| @as(u64, transfer.max_timeout_ms) * std.time.ns_per_ms);
+        const context = try boundedContext(input);
         try context.ensureActive();
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
@@ -201,8 +238,15 @@ pub const Coordinator = struct {
         var nonce: [16]u8 = undefined;
         try self.io.randomSecure(&nonce);
         const attempt_id = try std.fmt.allocPrint(a, "native-{s}", .{std.fmt.bytesToHex(nonce, .lower)});
+        var catalog: ?SealedCatalog = null;
+        defer if (catalog) |*sealed| sealed.registration.deinit();
+        const claims = try a.alloc(local.storage_encrypted_backup.TransferClaim, plan.ranges.len);
+        var claimed: usize = 0;
+        defer for (claims[0..claimed]) |*claim| claim.deinit(alloc);
         const directory = try transfer.createScratch(a, self.io, self.staging_root);
         defer transfer.removeScratch(self.io, directory);
+        var streams: StreamSet = .{};
+        defer streams.deinit(alloc);
         const receipts = try a.alloc(birth.BackupReceipt, plan.ranges.len);
         const shards = try a.alloc(repository.Shard, plan.ranges.len);
         const objects = try a.alloc(repository.ObjectRef, plan.ranges.len + 1);
@@ -210,7 +254,11 @@ pub const Coordinator = struct {
             try context.ensureActive();
             const name = try std.fmt.allocPrint(a, "shard-{d}.afe", .{range.group_id});
             const destination = try std.fs.path.join(a, &.{ directory, name });
-            receipt.* = try self.collectRange(alloc, plan.routeRequest(range), attempt_id, destination, self.required_cipher, context);
+            const captured = try self.collectRange(alloc, plan.routeRequest(range), attempt_id, destination, self.required_cipher, context);
+            claims[claimed] = captured.claim;
+            claimed += 1;
+            try streams.add(alloc, &claims[claimed - 1].stream_id);
+            receipt.* = captured.receipt;
             shard.* = .{
                 .group_id = range.group_id,
                 .start_key_base64 = try base64(a, range.start_key),
@@ -222,7 +270,9 @@ pub const Coordinator = struct {
             object.* = try objectRef(a, name, "encrypted_shard", receipt.artifact_size_bytes, receipt.artifact_sha256);
         }
         try plan.requireCoverage(a, attempt_id, receipts);
-        objects[0] = try self.writeCatalog(a, directory, .{ .backup_id = backup_id, .attempt_id = attempt_id, .plan = plan, .receipts = receipts }, context);
+        catalog = try self.writeCatalog(a, directory, .{ .backup_id = backup_id, .attempt_id = attempt_id, .plan = plan, .receipts = receipts }, context);
+        try streams.add(alloc, catalog.?.registration.value.identity.key);
+        objects[0] = catalog.?.object;
         const catalog_sha256 = objects[0].content_sha256;
         std.mem.sort(repository.Shard, shards, {}, struct {
             fn lessThan(_: void, lhs: repository.Shard, rhs: repository.Shard) bool {
@@ -256,7 +306,7 @@ pub const Coordinator = struct {
         defer if (!finalizing) {
             _ = repository.abortPublication(a, self.backend, session) catch {};
         };
-        const uploaded = try repository.uploadSnapshotBlobsFromDirectoryWithCancellation(a, self.io, self.backend, snapshot, session, directory, context.cancellation);
+        const uploaded = try repository.uploadSnapshotBlobsFromDirectoryWithCancellation(a, self.io, self.backend, snapshot, session, directory, context.deadlineCancellation());
         var invocation: ManifestSigners.Invocation = .{ .signers = self.signers, .context = context };
         try repository.attestPublication(
             a,
@@ -291,7 +341,7 @@ pub const Coordinator = struct {
         return bytes;
     }
 
-    fn collectRange(self: Coordinator, a: Allocator, request: birth.BackupRouteRequest, attempt_id: []const u8, destination: []const u8, required_cipher: local.storage_encrypted_backup.Cipher, context: Context) !birth.BackupReceipt {
+    fn collectRange(self: Coordinator, a: Allocator, request: birth.BackupRouteRequest, attempt_id: []const u8, destination: []const u8, required_cipher: local.storage_encrypted_backup.Cipher, context: Context) !TransferredShard {
         const bytes = try self.source.systemCatalog(a, context, .{ .native_primary_backup_route = request });
         defer a.free(bytes);
         if (bytes.len > birth.PointRoute.max_encoded_bytes) return error.CatalogCommandTooLarge;
@@ -324,18 +374,23 @@ pub const Coordinator = struct {
         return error.ReadUnavailable;
     }
 
-    fn download(self: Coordinator, a: Allocator, endpoint: []const u8, request: transfer.Request, path: []const u8, required_cipher: local.storage_encrypted_backup.Cipher, context: Context) !birth.BackupReceipt {
-        const file = try std.Io.Dir.createFileAbsolute(self.io, path, .{ .exclusive = true });
+    fn download(self: Coordinator, a: Allocator, endpoint: []const u8, request: transfer.Request, path: []const u8, required_cipher: local.storage_encrypted_backup.Cipher, context: Context) !TransferredShard {
+        const file = try std.Io.Dir.createFileAbsolute(self.io, path, .{ .exclusive = true, .read = true });
         errdefer std.Io.Dir.cwd().deleteFile(self.io, path) catch {};
         defer file.close(self.io);
         var buffer: [64 * 1024]u8 = undefined;
         var writer = file.writer(self.io, &buffer);
         const receipt = try self.transfer_client.fetch(a, endpoint, request, max_shard_bytes, &writer.interface, required_cipher, context);
         try writer.end();
-        return receipt;
+        try context.ensureActive();
+        var claim = try transfer.readShardClaim(a, self.io, file);
+        errdefer claim.deinit(a);
+        if (claim.payload_cipher != required_cipher) return error.BackupWriteCipherPolicyMismatch;
+        return .{ .receipt = receipt, .claim = claim };
     }
 
-    fn writeCatalog(self: Coordinator, a: Allocator, directory: []const u8, catalog: Catalog, context: Context) !repository.ObjectRef {
+    fn writeCatalog(self: Coordinator, a: Allocator, directory: []const u8, catalog: Catalog, context: Context) !SealedCatalog {
+        try context.ensureActive();
         const path = try std.fs.path.join(a, &.{ directory, catalog_path });
         const file = try std.Io.Dir.createFileAbsolute(self.io, path, .{ .exclusive = true });
         defer file.close(self.io);
@@ -346,11 +401,15 @@ pub const Coordinator = struct {
         var sealer = try local.storage_encrypted_backup.Sealer.initWithCipher(a, self.io, keys.provider(), self.required_cipher, "", &hashing.writer);
         defer sealer.deinit(a);
         try std.json.Stringify.value(catalog, .{}, &sealer.interface);
+        // Never advertise a catalog the recovery reader cannot admit.
+        if (sealer.plaintextSize() > max_catalog_bytes) return error.BackupInputLimitExceeded;
         try context.ensureActive();
         try sealer.finish();
         try hashing.writer.flush();
         try writer.end();
-        return objectRef(a, catalog_path, "catalog", writer.logicalPos(), hashing.hasher.finalResult());
+        if (writer.logicalPos() > max_catalog_wire) return error.BackupInputLimitExceeded;
+        const object = try objectRef(a, catalog_path, "catalog", writer.logicalPos(), hashing.hasher.finalResult());
+        return .{ .object = object, .registration = try (try sealer.completedDependency()).register(a) };
     }
 };
 
@@ -382,14 +441,11 @@ fn blobInventory(a: Allocator, objects: []const repository.ObjectRef) ![]reposit
             return std.mem.lessThan(u8, lhs.content_sha256, rhs.content_sha256);
         }
     }.lessThan);
-    var used: usize = 0;
-    for (blobs) |blob| {
-        if (used != 0 and std.mem.eql(u8, blobs[used - 1].content_sha256, blob.content_sha256)) {
-            if (blobs[used - 1].logical_size_bytes != blob.logical_size_bytes) return error.BackupIntegrityFailure;
-            continue;
-        }
-        blobs[used] = blob;
-        used += 1;
+    // Native catalogs and shards have distinct authenticated identities.
+    // Repository-level deduplication cannot alias two members of this cut.
+    for (blobs, 0..) |blob, i| {
+        if (i != 0 and std.mem.eql(u8, blobs[i - 1].content_sha256, blob.content_sha256))
+            return error.BackupIntegrityFailure;
     }
-    return blobs[0..used];
+    return blobs;
 }

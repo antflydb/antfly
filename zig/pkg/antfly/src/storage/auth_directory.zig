@@ -278,7 +278,13 @@ test "auth directory protection survives seed installation and rejects unprotect
     {
         const seed = try topology.parseAuthWithKeyring(a, "seed", artifact, working, path);
         defer seed.deinit();
-        try std.testing.expect(seed.decrypted.?.ptr == working.ptr);
+        try std.testing.expect(seed.validated.decrypted.?.ptr == working.ptr);
+        const descriptor = seed.receipt.?.envelope.descriptor();
+        try std.testing.expectEqualStrings("a", descriptor.key_reference);
+        try std.testing.expectEqualStrings("antfly/standby/auth-seed/v1", descriptor.scope);
+        try std.testing.expectEqual(.backup_stream, descriptor.role);
+        try seed.receipt.?.require("seed", &hex);
+        try std.testing.expectError(error.InvalidSeedGeneration, seed.receipt.?.require("other", &hex));
         try std.testing.expectEqualSlices(u8, padded, working[0..padded.len]);
         if (Protection.keyringPath(null) == null)
             try std.testing.expectError(error.MissingAuthDirectoryKeyring, seed.install(a, lsm.BackendHandle, db));
