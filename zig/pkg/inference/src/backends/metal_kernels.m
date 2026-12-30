@@ -44289,8 +44289,11 @@ antfly_metal_decode_runtime *antfly_metal_decode_runtime_create_for_quant_format
         const bool e2b_pair_activation_mm_requested =
             antfly_metal_apple_simdgroup_feature_enabled("ANTFLY_METAL_ENABLE_E2B_Q4_0_PAIR_ACTIVATION_MM") &&
             !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_E2B_Q4_0_PAIR_ACTIVATION_MM"));
+        // E4B's shape (2560 -> 10240) too: on planned prefill chunks it is
+        // 0.6% faster than the two projections and the activation multiply
+        // (three interleaved 18k pairs, same token ids).
         runtime->q4_0_pair_activation_mm_e4b_enabled =
-            antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_MM")) &&
+            antfly_metal_apple_simdgroup_feature_enabled("ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_MM") &&
             !antfly_metal_env_flag_enabled(getenv("ANTFLY_METAL_DISABLE_Q4_0_PAIR_ACTIVATION_MM"));
         runtime->q4_0_pair_activation_mm_enabled =
             runtime->q4_0_pair_activation_mm_e4b_enabled ||
