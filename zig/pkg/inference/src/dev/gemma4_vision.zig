@@ -21,6 +21,8 @@
 //! `--audio PATH` runs the audio encoder on one clip (`--tower planned` for
 //! its planned layers, `source` for today's).
 //! `--tower source` is the qualification arm of the tower being replaced.
+//! `--dump PATH` writes the last pass's audio rows there as little-endian
+//! F32, for comparing routes and backends row by row.
 
 const std = @import("std");
 const direct = @import("direct.zig");
@@ -33,6 +35,7 @@ pub fn vision(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
     var video_path: ?[]const u8 = null;
     var audio_path: ?[]const u8 = null;
     var mmproj: ?[]const u8 = null;
+    var dump_path: ?[]const u8 = null;
     var batch: usize = 1;
     var max_tokens: ?usize = null;
     var sandwich = true;
@@ -41,7 +44,7 @@ pub fn vision(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
     var i: usize = 0;
     while (i < args.rest.len) : (i += 1) {
         const arg = args.rest[i];
-        const valued = [_][]const u8{ "--image", "--video", "--audio", "--mmproj", "--batch", "--max-tokens", "--tower" };
+        const valued = [_][]const u8{ "--image", "--video", "--audio", "--mmproj", "--batch", "--max-tokens", "--tower", "--dump" };
         var matched = false;
         for (valued) |flag| if (std.mem.eql(u8, arg, flag)) {
             matched = true;
@@ -53,7 +56,7 @@ pub fn vision(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
         i += 1;
         if (i >= args.rest.len) return error.MissingArgument;
         const value = args.rest[i];
-        if (std.mem.eql(u8, arg, "--image")) image_path = value else if (std.mem.eql(u8, arg, "--video")) video_path = value else if (std.mem.eql(u8, arg, "--audio")) audio_path = value else if (std.mem.eql(u8, arg, "--mmproj")) mmproj = value else if (std.mem.eql(u8, arg, "--batch")) {
+        if (std.mem.eql(u8, arg, "--image")) image_path = value else if (std.mem.eql(u8, arg, "--video")) video_path = value else if (std.mem.eql(u8, arg, "--audio")) audio_path = value else if (std.mem.eql(u8, arg, "--mmproj")) mmproj = value else if (std.mem.eql(u8, arg, "--dump")) dump_path = value else if (std.mem.eql(u8, arg, "--batch")) {
             batch = try std.fmt.parseInt(usize, value, 10);
         } else if (std.mem.eql(u8, arg, "--max-tokens")) {
             max_tokens = try std.fmt.parseInt(usize, value, 10);
@@ -88,6 +91,7 @@ pub fn vision(allocator: std.mem.Allocator, io: std.Io, args: direct.Args) anyer
         const ms = direct.elapsedMs(io, started);
         const digest = qwen3vl.sha256F32LeHex(rows);
         std.debug.print("gpt gemma4-vision: pass={d} audio_ms={d:.3} tokens={d} rows_sha256={s}\n", .{ pass, ms, projected.tokens_per_audio[0], &digest });
+        if (dump_path) |path| if (pass + 1 == common.repeat) try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = std.mem.sliceAsBytes(rows) });
     };
     if (video_path != null and audio_path == null) for (0..common.repeat) |pass| {
         const started = std.Io.Clock.awake.now(io);
