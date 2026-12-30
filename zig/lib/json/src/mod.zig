@@ -1301,3 +1301,30 @@ test "number scan validates skipped fractions, exponents and delimiters" {
         }
     }
 }
+
+test "unknown containers validate separators after whitespace and stack growth" {
+    const Row = struct { id: u64 };
+    const a = std.testing.allocator;
+    const opts = std.json.ParseOptions{ .ignore_unknown_fields = true };
+    var input: std.Io.Writer.Allocating = .init(a);
+    defer input.deinit();
+    try input.writer.writeAll("{\"extra\":");
+    for (0..70) |_| try input.writer.writeAll("[ \n");
+    try input.writer.writeAll("{ \"x\" : false ,\t\"y\": [true, null, -1e2, \"\\u0041\"] }");
+    for (0..70) |_| try input.writer.writeAll(" \r]");
+    try input.writer.writeAll(", \"id\":42}");
+    const got = try openApi.parseFromSlice(Row, a, input.written(), opts);
+    defer got.deinit();
+    try std.testing.expectEqual(42, got.value.id);
+    for ([_][]const u8{ "[true false]", "[null}", "[1 \t", "{\"x\":true,}", "[1,\n]", "[falseX]", "[null\x0b]" }) |bad| {
+        const raw = try std.fmt.allocPrint(a, "{{\"id\":1,\"extra\":{s}}}", .{bad});
+        defer a.free(raw);
+        if (openApi.parseFromSlice(Row, a, raw, opts)) |unexpected| {
+            unexpected.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| switch (err) {
+            error.UnexpectedToken, error.SyntaxError, error.UnexpectedEndOfInput => {},
+            else => return err,
+        }
+    }
+}

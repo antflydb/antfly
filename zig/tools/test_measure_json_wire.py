@@ -105,7 +105,23 @@ class MeasurementTests(unittest.TestCase):
             for v in variants.values():
                 v["ns_per_op"] = {"Escapes": v["ns_per_op"]["Query"]}
             self.assertEqual([], check_budget("debug", "populated", variants))
-        self.assertEqual(2, output.getvalue().count("::warning::"))
+        self.assertEqual(3, output.getvalue().count("::warning::"))
+        self.assertIn("debug populated previous Escapes ns/op", output.getvalue())
+
+    def test_populated_scanner_requires_repeated_regression(self):
+        for case in ("Escapes", "EscapedStrings", "UnknownFields"):
+            with self.subTest(case=case):
+                before, after = result(), result()
+                old, new = {case: [100] * 31}, {case: [105] * 31}
+                before.update(timings(old))
+                after.update(timings(new))
+                after["paired"] = {case: paired_change(old[case], new[case])}
+                variants = {"previous": before, "standard": before, "descriptor": after}
+                with patch("measure_json_wire.paired_samples", return_value=(new, old)):
+                    confirm_regressions("fast", ("old", "new"), before, after, 31)
+                failures = check_budget("fast", "populated", variants)
+                self.assertEqual(1, len(failures))
+                self.assertIn(f"previous {case} ns/op", failures[0])
 
     def test_handler_budget_uses_owning_reference(self):
         variants = {"previous": result(), "handler": result(99, ns=104)}

@@ -353,7 +353,7 @@ def check_budget(mode, op, variants):
         check(
             f"{name} ns/op", elapsed, candidate["ns_per_op"][name], limit, advisory=True
         )
-    if "previous" in variants and (op in ("client", "server") or "handler" in variants):
+    if "previous" in variants:
         previous = variants["previous"]
         check(
             "previous stripped bytes",
@@ -590,9 +590,7 @@ def main():
                         variants[candidate]["paired"] = {
                             k: paired_change(old[k], new[k]) for k in old
                         }
-                        if args.budgets and (
-                            args.handlers or op in ("client", "server")
-                        ):
+                        if args.budgets:
                             confirm_regressions(
                                 mode,
                                 (prior_exe, current_exe),

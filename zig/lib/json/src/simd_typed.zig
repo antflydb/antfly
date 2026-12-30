@@ -298,7 +298,7 @@ pub const Parser = struct {
             switch (self.input[self.pos]) {
                 '{', '[' => |open| {
                     self.pos += 1;
-                    self.skipWhitespace();
+                    if (!self.atEnd() and self.input[self.pos] <= ' ') self.skipWhitespace();
                     const close: u8 = if (open == '{') '}' else ']';
                     if (!self.consume(close)) {
                         if (depth == closes.len) {
@@ -314,24 +314,34 @@ pub const Parser = struct {
                     }
                 },
                 '"' => try self.skipString(),
-                else => try self.skipScalar(),
+                't' => try self.skipLiteral("true"),
+                'f' => try self.skipLiteral("false"),
+                'n' => try self.skipLiteral("null"),
+                '-', '0'...'9' => try self.skipNumberLike(),
+                else => return error.UnexpectedToken,
             }
             while (depth != 0) {
                 const close = closes[depth - 1];
-                self.skipWhitespace();
-                if (self.consume(close)) {
+                if (self.atEnd()) return error.SyntaxError;
+                if (self.input[self.pos] <= ' ') {
+                    self.skipWhitespace();
+                    if (self.atEnd()) return error.SyntaxError;
+                }
+                const separator = self.input[self.pos];
+                self.pos += 1;
+                if (separator == close) {
                     depth -= 1;
                     continue;
                 }
-                if (!self.consume(',')) return error.SyntaxError;
-                self.skipWhitespace();
+                if (separator != ',') return error.SyntaxError;
+                if (!self.atEnd() and self.input[self.pos] <= ' ') self.skipWhitespace();
                 if (close == '}') try self.skipKey();
                 break;
             } else return;
         }
     }
 
-    fn skipKey(self: *Parser) json.ParseError(json.Scanner)!void {
+    inline fn skipKey(self: *Parser) json.ParseError(json.Scanner)!void {
         if (self.atEnd() or self.input[self.pos] != '"') return error.SyntaxError;
         try self.skipString();
         if (!self.consume(':')) {
@@ -1119,7 +1129,7 @@ pub const Parser = struct {
         }
     }
 
-    fn skipLiteral(self: *Parser, comptime literal: []const u8) json.ParseError(json.Scanner)!void {
+    inline fn skipLiteral(self: *Parser, comptime literal: []const u8) json.ParseError(json.Scanner)!void {
         if (self.input.len - self.pos < literal.len) return error.UnexpectedToken;
         inline for (literal, 0..) |c, i| {
             if (self.input[self.pos + i] != c) return error.UnexpectedToken;
