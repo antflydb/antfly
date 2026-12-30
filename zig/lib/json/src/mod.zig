@@ -32,6 +32,7 @@ const raw_mod = @import("raw.zig");
 pub const testing = @import("testing.zig");
 
 test {
+    _ = internal;
     _ = @import("lossless.zig");
     _ = testing;
     _ = raw_mod;
@@ -126,6 +127,7 @@ pub const Parsed = std.json.Parsed;
 pub const parseFromTokenSource = std.json.parseFromTokenSource;
 pub const parseFromTokenSourceLeaky = std.json.parseFromTokenSourceLeaky;
 pub const innerParse = std.json.innerParse;
+pub const internal = @import("internal_wire.zig");
 pub const parseValueLossless = @import("lossless.zig").parse;
 pub const parseValueLosslessLeaky = @import("lossless.zig").parseLeaky;
 pub const stringifyValueAlloc = @import("lossless.zig").stringify;

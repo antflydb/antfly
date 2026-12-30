@@ -3597,11 +3597,7 @@ pub const Store = struct {
             var boundaries: std.ArrayList([]const u8) = .empty;
             var it = changes.keyIterator();
             while (it.next()) |id| try boundaries.append(mutation.a, id.*);
-            std.mem.sort([]const u8, boundaries.items, {}, struct {
-                fn less(_: void, left: []const u8, right: []const u8) bool {
-                    return std.mem.lessThan(u8, left, right);
-                }
-            }.less);
+            @import("../sort_strings.zig").sort(boundaries.items);
             try mutation.appendPinEdit(h.key_template, (if (previous) |old| try mutation.queryGraph(old) else graph).fingerprint, graph.fingerprint, boundaries.items, routing.items, routing_targets.items);
         }
         try mutation.putQueryGraph(h, graph.fingerprint, graph.bytes);
@@ -3861,11 +3857,7 @@ pub fn Transaction(comptime Txn: type) type {
             var keys: std.ArrayList([]const u8) = .empty;
             var it = self.staged.keyIterator();
             while (it.next()) |key| try keys.append(a, key.*);
-            std.mem.sort([]const u8, keys.items, {}, struct {
-                fn less(_: void, l: []const u8, r: []const u8) bool {
-                    return std.mem.lessThan(u8, l, r);
-                }
-            }.less);
+            @import("../sort_strings.zig").sort(keys.items);
             for (keys.items) |key| if (self.staged.get(key).?) |raw| try self.txn.put(key, raw) else self.txn.delete(key) catch |err| switch (err) {
                 error.NotFound => {},
                 else => return err,

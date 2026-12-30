@@ -2241,11 +2241,7 @@ pub const LocalDagBinding = struct {
         }
         if (edge_types.items.len != activations.len) return error.InvalidDagMutation;
         if (edge_types.items.len == 0) return;
-        std.mem.sort([]const u8, edge_types.items, {}, struct {
-            fn lessThan(_: void, left: []const u8, right: []const u8) bool {
-                return std.mem.order(u8, left, right) == .lt;
-            }
-        }.lessThan);
+        @import("../sort_strings.zig").sort(edge_types.items);
         if (command.producer_kind != .graph or command.producer_generation == 0) return error.InvalidDagDomain;
         for (edge_types.items, activations) |edge_type, activation| {
             if (!std.mem.eql(u8, edge_type, activation.edge_type)) return error.InvalidDagMutation;

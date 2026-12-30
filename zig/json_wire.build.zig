@@ -26,9 +26,10 @@ pub fn build(b: *std.Build) void {
     const corpus = b.option(bool, "corpus", "Measure generated OpenAI object writers") orelse false;
     const write = b.option(bool, "write", "Measure serialization") orelse false;
     const strip = b.option(bool, "strip", "Strip executable") orelse true;
+    const internal = b.option(bool, "internal", "Compare internal JSON payloads with std.json") orelse false;
     const reader = b.option(Reader, "reader", "Compare generated record readers");
     const root = b.createModule(.{
-        .root_source_file = b.path(if (reader != null) "lib/json/bench/records.zig" else "lib/json/bench/wire.zig"),
+        .root_source_file = b.path(if (internal) "lib/json/bench/internal.zig" else if (reader != null) "lib/json/bench/records.zig" else "lib/json/bench/wire.zig"),
         .target = b.graph.host,
         .optimize = optimize,
         .strip = strip,
@@ -40,7 +41,9 @@ pub fn build(b: *std.Build) void {
     opts.addOption(bool, "corpus", corpus);
     opts.addOption(bool, "components", components);
     root.addOptions("options", opts);
-    if (reader) |variant| {
+    if (internal) {
+        root.addImport("json", b.createModule(.{ .root_source_file = b.path("lib/json/src/mod.zig") }));
+    } else if (reader) |variant| {
         opts.addOption(Reader, "reader", variant);
         opts.addOption(bool, "responses", b.option(bool, "responses", "Use the small client response corpus") orelse false);
         const sample = b.option(Sample, "sample", "Generated API corpus") orelse .flat;

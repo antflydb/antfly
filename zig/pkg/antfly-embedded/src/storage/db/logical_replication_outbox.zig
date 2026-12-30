@@ -174,11 +174,7 @@ fn hashLength(hash: *std.crypto.hash.Blake3, size: usize) void {
 pub fn beforeDigest(a: A, read: anytype, keys: []const []const u8) ![32]u8 {
     const sorted = try a.dupe([]const u8, keys);
     defer a.free(sorted);
-    std.mem.sort([]const u8, sorted, {}, struct {
-        fn less(_: void, left: []const u8, right: []const u8) bool {
-            return std.mem.order(u8, left, right) == .lt;
-        }
-    }.less);
+    @import("../sort_strings.zig").sort(sorted);
     var hash = std.crypto.hash.Blake3.init(.{});
     hash.update("antfly/logical-capture-before/v1\x00");
     for (sorted, 0..) |key, index| {
@@ -366,11 +362,7 @@ pub fn observeCapacity(a: A, read: anytype, request: @import("../../system_catal
     defer versions.deinit(a);
     const sorted = try a.dupe([]const u8, selected.keys());
     defer a.free(sorted);
-    std.mem.sort([]const u8, sorted, {}, struct {
-        fn less(_: void, left: []const u8, right: []const u8) bool {
-            return std.mem.order(u8, left, right) == .lt;
-        }
-    }.less);
+    @import("../sort_strings.zig").sort(sorted);
     var before_hash = std.crypto.hash.Blake3.init(.{});
     before_hash.update("antfly/logical-capture-before/v1\x00");
     for (sorted) |key| {

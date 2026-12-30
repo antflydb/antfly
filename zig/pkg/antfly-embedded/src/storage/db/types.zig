@@ -439,7 +439,7 @@ pub const BatchRequest = struct {
         const Field = std.meta.FieldEnum(BatchRequest);
         var seen: std.EnumSet(Field) = .{};
         while (true) {
-            const token = try source.nextAllocMax(alloc, .alloc_if_needed, options.max_value_len.?);
+            const token = try @import("antfly-json").internal.nextKey(source, alloc, options.max_value_len.?);
             const name = switch (token) {
                 .object_end => return result,
                 inline .string, .allocated_string => |s| s,
@@ -461,7 +461,7 @@ pub const BatchRequest = struct {
     }
 
     noinline fn parseField(comptime name: []const u8, result: *BatchRequest, alloc: std.mem.Allocator, source: anytype, options: std.json.ParseOptions, keep: bool) !void {
-        const value = try std.json.innerParse(@FieldType(BatchRequest, name), alloc, source, options);
+        const value = try @import("antfly-json").internal.innerParse(@FieldType(BatchRequest, name), alloc, source, options);
         if (keep) @field(result, name) = value;
     }
 
@@ -879,6 +879,8 @@ pub const BatchRequest = struct {
                         try jw.write(item);
                 }
                 try jw.endArray();
+            } else if (@TypeOf(jw) == *std.json.Stringify) {
+                try @import("antfly-json").internal.write(jw, &@field(self, reflected_name));
             } else try jw.write(@field(self, reflected_name));
         }
         try jw.endObject();

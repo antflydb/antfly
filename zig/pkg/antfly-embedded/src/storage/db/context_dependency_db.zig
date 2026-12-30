@@ -298,11 +298,7 @@ fn captureArtifactInputsLocked(a: Allocator, snapshot: *docstore_mod.DocStore.Tx
     var reader: store.TxnReader(docstore_mod.DocStore.Txn) = .{ .txn = snapshot };
     var audience: InputAudience = .{ .own_table_id = own_table_id, .rows_complete = include_rows };
     const values = try artifactValuesFromReaderAlloc(a, reader.reader(), doc_key, names, artifacts, .{ .manager = manager, .audience = &audience, .manifests = manifests });
-    std.mem.sort([]const u8, audience.identities.keys(), {}, struct {
-        fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
-            return std.mem.lessThan(u8, lhs, rhs);
-        }
-    }.lessThan);
+    @import("../sort_strings.zig").sort(audience.identities.keys());
     const Row = @import("context_host_wire.zig").CapturedArtifactRowEvidence.Row;
     const wire_rows = if (audience.qualifiedRows()) |rows| blk: {
         const wire = try a.alloc(Row, rows.len);

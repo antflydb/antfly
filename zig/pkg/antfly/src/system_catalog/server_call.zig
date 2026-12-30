@@ -555,6 +555,10 @@ pub const Call = union(enum) {
         return result;
     }
 
+    pub fn jsonStringify(self: *const @This(), writer: anytype) !void {
+        return @import("tagged_request.zig").write(self, writer);
+    }
+
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         return @import("tagged_request.zig").parse(@This(), allocator, source, options);
     }

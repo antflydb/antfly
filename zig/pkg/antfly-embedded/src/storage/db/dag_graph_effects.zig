@@ -104,11 +104,7 @@ fn fieldReplacement(a: A, source: []const u8, root: ?std.json.Value, field: []co
         try budget.consume(.bytes, item.string.len);
         target.* = item.string;
     }
-    std.mem.sort([]const u8, targets, {}, struct {
-        fn less(_: void, l: []const u8, r: []const u8) bool {
-            return std.mem.lessThan(u8, l, r);
-        }
-    }.less);
+    @import("../sort_strings.zig").sort(targets);
     var count: usize = 0;
     for (targets) |target| {
         if (count != 0 and std.mem.eql(u8, targets[count - 1], target)) continue;

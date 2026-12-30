@@ -10,6 +10,7 @@ on:
       - 'zig/pkg/antfly-client/src/openapi/generated/antfly_client_openapi/*.zig'
       - 'zig/pkg/antfly-server-api/src/openapi/generated/antfly_public_server_openapi/*.zig'
       - 'zig/pkg/antfly-embedded/src/openapi/generated/antfly_public_openapi/*.zig'
+      - 'zig/lib/json/src/internal_wire.zig'
       - 'zig/lib/json/src/mod.zig'
       - 'zig/lib/json/src/simd_*.zig'
       - 'zig/lib/json/src/wire_probe.zig'
@@ -91,3 +92,5 @@ jobs:
             done
           fi
         shell: bash
+      - name: Compare internal request codecs
+        run: python3 zig/tools/measure_json_wire.py HEAD --operation internal --quick --rounds 31 --summary "$GITHUB_STEP_SUMMARY"

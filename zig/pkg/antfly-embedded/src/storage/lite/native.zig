@@ -17884,11 +17884,7 @@ pub const NativeFile = struct {
         const keys = try allocator.alloc([]const u8, heads.count());
         var it = heads.keyIterator();
         for (keys) |*key| key.* = it.next().?.*;
-        std.mem.sort([]const u8, keys, {}, struct {
-            fn less(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.lessThan(u8, a, b);
-            }
-        }.less);
+        @import("../sort_strings.zig").sort(keys);
         return keys;
     }
 
@@ -20314,11 +20310,7 @@ pub const NativeFile = struct {
             defer self.allocator.free(keys);
             var iter = map.keyIterator();
             for (keys) |*key| key.* = iter.next().?.*;
-            std.mem.sort([]const u8, keys, {}, struct {
-                fn less(_: void, lhs: []const u8, rhs: []const u8) bool {
-                    return std.mem.order(u8, lhs, rhs) == .lt;
-                }
-            }.less);
+            @import("../sort_strings.zig").sort(keys);
             var reader = RecordPageReader{};
             defer reader.deinit(self.allocator);
             var position: usize = 0;
@@ -22501,11 +22493,7 @@ pub const NativeFile = struct {
             defer self.allocator.free(keys);
             var it = namespace_directory.keyIterator();
             for (keys) |*key| key.* = it.next().?.*;
-            std.mem.sort([]const u8, keys, {}, struct {
-                fn less(_: void, a: []const u8, b: []const u8) bool {
-                    return std.mem.lessThan(u8, a, b);
-                }
-            }.less);
+            @import("../sort_strings.zig").sort(keys);
             var counter = DocumentIndexBulkBuilder{ .owner = self, .file = undefined, .next_page_id = &compact_pages, .count_only = true };
             defer counter.deinit();
             var packed_used: usize = 0;

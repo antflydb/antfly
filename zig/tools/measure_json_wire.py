@@ -111,6 +111,31 @@ def timings(samples):
     }
 
 
+def measure_internal(mode, rounds, cache, quick):
+    """Compare the same payloads using std.json and the internal record hooks."""
+    with tempfile.TemporaryDirectory(dir=cache, prefix="internal-") as tmp:
+        paths = [Path(tmp) / name for name in ("earlier", "current")]
+        results = []
+        for baseline, path in zip((True, False), paths):
+            with (
+                contextlib.nullcontext()
+                if quick
+                else tempfile.TemporaryDirectory(
+                    dir=cache, prefix="json-wire-"
+                ) as local
+            ):
+                results.append(measure(mode, "internal", baseline, 1, local))
+                shutil.copy2(ROOT / "zig-out/bin/json-wire", path)
+        before, after = results
+        if before.pop("hashes") != after.pop("hashes"):
+            raise RuntimeError("internal wire checksum mismatch")
+        old, new = paired_samples(paths, rounds)
+        before.update(timings(old))
+        after.update(timings(new))
+        after["paired"] = {k: paired_change(old[k], new[k]) for k in old}
+        return before, after
+
+
 def measure(mode, op, baseline, rounds, cache, reader=None, source=None):
     cmd = [
         sys.executable,
@@ -128,6 +153,7 @@ def measure(mode, op, baseline, rounds, cache, reader=None, source=None):
         f"-Doptimize={mode}",
         f"-Dwrite={str(op == 'write').lower()}",
         f"-Dexisting={str(op == 'existing').lower()}",
+        f"-Dinternal={str(op == 'internal').lower()}",
         f"-Dcomponents={str(op == 'components').lower()}",
         f"-Dcorpus={str(op == 'corpus').lower()}",
         f"-Dbaseline={str(baseline).lower()}",
@@ -180,6 +206,7 @@ def measure(mode, op, baseline, rounds, cache, reader=None, source=None):
             "write": 4,
             "read": 6,
             "existing": 6,
+            "internal": 10,
             "corpus": 1,
             "components": 7,
             **dict.fromkeys(ENDPOINTS, 1),
@@ -336,6 +363,7 @@ def main():
         choices=[
             "read",
             "existing",
+            "internal",
             "write",
             "corpus",
             "components",
@@ -386,6 +414,27 @@ def main():
             args.previous + "^{commit}",
         ).strip()
     cache = ROOT / ".zig-cache"
+    if args.operation == "internal":
+        cache.mkdir(exist_ok=True)
+        for mode in [args.mode] if args.mode else ["debug", "fast"]:
+            before, after = measure_internal(mode, args.rounds, cache, args.quick)
+            if args.summary:
+                summary(args.summary, mode, "internal", before, after)
+            print(
+                json.dumps(
+                    {
+                        "host": platform.platform(),
+                        "zig": run("zig", "version").strip(),
+                        "mode": mode,
+                        "operation": "internal",
+                        "base": "std.json",
+                        "before": before,
+                        "after": after,
+                    }
+                ),
+                flush=True,
+            )
+        return
     (cache / "json-wire-reference").mkdir(exist_ok=True, parents=True)
     (cache / "json-wire-reference/types.zig").write_text(
         run("git", "show", f"{ref}:{TYPES}")

@@ -8586,11 +8586,7 @@ pub const IndexManager = struct {
             } else try names.value_ptr.append(alloc, name);
         }
         var page_outputs = pdf_page_outputs.valueIterator();
-        while (page_outputs.next()) |names| std.mem.sort([]const u8, names.items, {}, struct {
-            fn less(_: void, lhs: []const u8, rhs: []const u8) bool {
-                return std.mem.lessThan(u8, lhs, rhs);
-            }
-        }.less);
+        while (page_outputs.next()) |names| @import("../../sort_strings.zig").sort(names.items);
         var seed_catalog = try enrichment_catalog.SeedCatalog.init(alloc, self.enrichments.items);
         errdefer seed_catalog.deinit(alloc);
         const arena = completion_plan.arena.allocator();
@@ -30179,11 +30175,7 @@ pub const IndexManager = struct {
                 !std.mem.eql(u8, sibling.source_artifact, cfg.source_artifact)) continue;
             try labels.appendSlice(a, sibling.labels);
         }
-        std.mem.sort([]const u8, labels.items, {}, struct {
-            fn less(_: void, left: []const u8, right: []const u8) bool {
-                return std.mem.lessThan(u8, left, right);
-            }
-        }.less);
+        @import("../../sort_strings.zig").sort(labels.items);
         return try std.json.Stringify.valueAlloc(a, labels.items, .{});
     }
 
@@ -30202,11 +30194,7 @@ pub const IndexManager = struct {
         var result: std.StringHashMapUnmanaged([]const u8) = .empty;
         var it = buckets.iterator();
         while (it.next()) |entry| {
-            std.mem.sort([]const u8, entry.value_ptr.items, {}, struct {
-                fn less(_: void, l: []const u8, rhs: []const u8) bool {
-                    return std.mem.lessThan(u8, l, rhs);
-                }
-            }.less);
+            @import("../../sort_strings.zig").sort(entry.value_ptr.items);
             try result.put(a, entry.key_ptr.*, try std.json.Stringify.valueAlloc(a, entry.value_ptr.items, .{}));
         }
         return result;

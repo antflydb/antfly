@@ -71,6 +71,15 @@ const sparse_entry_len: usize = @sizeOf(u32) * 2; // ordinal + payload start
 const sparse_null_flag: u32 = 1 << 31;
 const sparse_ordinal_mask: u32 = ~sparse_null_flag;
 
+/// All sparse row hash paths must use the same stable bytewise column order.
+pub fn sortCellsByName(cells: []Cell, columns: []const runtime_schema.RelationalColumn) void {
+    std.mem.sort(Cell, cells, columns, struct {
+        fn lessThan(schema: []const runtime_schema.RelationalColumn, lhs: Cell, rhs: Cell) bool {
+            return std.mem.lessThan(u8, schema[lhs.ordinal].name, schema[rhs.ordinal].name);
+        }
+    }.lessThan);
+}
+
 /// One reconstructable column value. Owns nothing: `path` and (for `bytes_val`)
 /// the value bytes borrow either the caller's buffers (when serializing) or the
 /// decoded `Row` storage (when reading).
@@ -881,11 +890,7 @@ pub fn validateCanonicalAndMaterializeOrdinalRootWithLayoutAlloc(
             try root.object.put(root_alloc, try root_alloc.dupe(u8, column.name), logical);
         }
         std.debug.assert(count == cells.len);
-        std.mem.sort(Cell, cells, table_schema.relational_columns, struct {
-            fn lessThan(columns: []const runtime_schema.RelationalColumn, lhs: Cell, rhs: Cell) bool {
-                return std.mem.lessThan(u8, columns[lhs.ordinal].name, columns[rhs.ordinal].name);
-            }
-        }.lessThan);
+        sortCellsByName(cells, table_schema.relational_columns);
         const computed_hash = try document_content_hash.hashRelationalSparseCellsCanonicalWithLayout(alloc, cells, table_schema, layout);
         if (!std.mem.eql(u8, &stored_hash, &computed_hash)) return error.RelationalRowSemanticHashMismatch;
     } else {

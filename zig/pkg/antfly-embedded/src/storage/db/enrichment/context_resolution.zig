@@ -606,11 +606,7 @@ pub fn resolveAlloc(alloc: Allocator, host: Reader, bindings: *const ctx.Binding
     }
     try frontier.append(a, '}');
     const inherited = audience.identities.keys();
-    std.mem.sort([]const u8, inherited, {}, struct {
-        fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
-            return std.mem.lessThan(u8, lhs, rhs);
-        }
-    }.lessThan);
+    @import("../../sort_strings.zig").sort(inherited);
     if (record_audience and (inherited.len != 0 or !audience.complete)) {
         // The generation digest must change even when a new source has
         // reproduced exactly the same bytes. Otherwise reuse would keep
@@ -1065,11 +1061,7 @@ fn resolveGraph(work: *Workspace, reader: Reader, bound: *const ctx.Bound, tuple
     var depth: u8 = 0;
     while (depth < g.depth and frontier.items.len != 0) : (depth += 1) {
         var next = std.ArrayListUnmanaged([]const u8).empty;
-        std.mem.sort([]const u8, frontier.items, {}, struct {
-            fn lt(_: void, l: []const u8, r: []const u8) bool {
-                return std.mem.lessThan(u8, l, r);
-            }
-        }.lt);
+        @import("../../sort_strings.zig").sort(frontier.items);
         for (frontier.items) |node| {
             if (source.isLive()) try tuples.append(work.keep, .{ .spec = bound.spec, .tuple = ctx.graphTuple(bound.spec, node) });
             const edges = try edges_fn(reader.ptr, alloc, source.table_id, g.graph_index, node, g.edge_types, g.direction, .{ .limit = g.max_fanout + 1, .include_generated = g.include_generated });

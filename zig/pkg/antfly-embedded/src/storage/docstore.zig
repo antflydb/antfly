@@ -9501,11 +9501,7 @@ test "docstore scoped owned batches pin one generation and release external payl
     const before = backend.snapshotReadStats();
     for (0..128) |_| {
         var keys = [_][]const u8{ "a", "absent", key };
-        std.mem.sort([]const u8, &keys, {}, struct {
-            fn less(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.lessThan(u8, a, b);
-            }
-        }.less);
+        @import("sort_strings.zig").sort(&keys);
         var values: [3]?[]u8 = undefined;
         try txn.getManySortedOwnedScoped(alloc, &keys, &values);
         defer for (values) |value| if (value) |bytes| alloc.free(bytes);

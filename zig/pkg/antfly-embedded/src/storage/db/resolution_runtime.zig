@@ -2351,11 +2351,7 @@ fn enqueueReresolveBacklogWindowUntil(
             try appendUniqueBorrowedString(gpa, &asset_source_artifacts, cfg.source_artifact);
         }
     }
-    std.mem.sort([]const u8, asset_source_artifacts.items, {}, struct {
-        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-            return std.mem.order(u8, a, b) == .lt;
-        }
-    }.lessThan);
+    @import("../sort_strings.zig").sort(asset_source_artifacts.items);
 
     const Collector = struct {
         gpa: std.mem.Allocator,
@@ -3503,11 +3499,7 @@ const MapStore = struct {
             if (std.mem.order(u8, k, upper) != .lt) continue;
             try keys.append(self.alloc, k);
         }
-        std.mem.sort([]const u8, keys.items, {}, struct {
-            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.order(u8, a, b) == .lt;
-            }
-        }.lessThan);
+        @import("../sort_strings.zig").sort(keys.items);
         for (keys.items) |k| {
             const value = self.map.get(k) orelse continue;
             try consume(ctx, k, value);

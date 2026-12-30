@@ -1,0 +1,330 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Share object loops for internal request payloads. These callers are already
+//! inside a JSON token stream, so keep consuming that scanner directly.
+const std = @import("std");
+const json = std.json;
+const Allocator = std.mem.Allocator;
+const Error = json.ParseError(json.Scanner);
+const Writer = json.Stringify;
+
+fn plain(comptime T: type) bool {
+    if (@typeInfo(T) != .@"struct") return false;
+    const info = @typeInfo(T).@"struct";
+    if (info.layout != .auto or info.is_tuple or info.field_names.len < 3 or info.field_names.len > 64) return false;
+    for (info.field_names, info.field_types, info.field_attrs) |name, F, attrs| {
+        if (attrs.@"comptime" or @sizeOf(F) == 0 or @alignOf(T) < @alignOf(F) or @offsetOf(T, name) % @alignOf(F) != 0) return false;
+    }
+    return true;
+}
+
+const Field = struct {
+    name: []const u8,
+    offset: usize,
+    read: *const fn (Allocator, *json.Scanner, json.ParseOptions, ?[*]u8) Error!void,
+
+    fn reader(comptime F: type) @FieldType(Field, "read") {
+        return struct {
+            fn read(a: Allocator, scanner: *json.Scanner, opts: json.ParseOptions, target: ?[*]u8) Error!void {
+                const value = try parse(F, a, scanner, opts);
+                if (target) |dest| {
+                    const field: *F = @ptrCast(@alignCast(dest));
+                    field.* = value;
+                }
+            }
+        }.read;
+    }
+};
+const Layout = struct {
+    fields: []const Field,
+    slots: []const u8,
+    required: u64,
+
+    inline fn lookup(self: *const Layout, key: []const u8) ?u6 {
+        return Record.findField(self.fields, self.slots, key);
+    }
+};
+const Record = @import("record_layout.zig").Layout;
+
+fn parse(comptime T: type, a: Allocator, scanner: *json.Scanner, opts: json.ParseOptions) Error!T {
+    if (comptime @typeInfo(T) == .optional and plain(@typeInfo(T).optional.child)) {
+        if (try scanner.peekNextTokenType() == .null) {
+            _ = try scanner.next();
+            return null;
+        }
+        return try parse(@typeInfo(T).optional.child, a, scanner, opts);
+    }
+    if (comptime !plain(T) or std.meta.hasFn(T, "jsonParse")) return json.innerParse(T, a, scanner, opts);
+    const schema: struct { Layout, T } = comptime blk: {
+        @setEvalBranchQuota(100_000);
+        const info = @typeInfo(T).@"struct";
+        const n = info.field_names.len;
+        const capacity = std.math.ceilPowerOfTwoAssert(usize, 2 * n);
+        var fields: [n]Field = undefined;
+        var slots: [capacity]u8 = @splat(0);
+        var required: u64 = 0;
+        var initial: T = undefined;
+        for (info.field_names, info.field_types, info.field_attrs, 0..) |name, F, attrs, i| {
+            fields[i] = .{ .name = name, .offset = @offsetOf(T, name), .read = Field.reader(F) };
+            if (attrs.defaultValue(F)) |v| @field(initial, name) = v else required |= @as(u64, 1) << @intCast(i);
+            var slot = Record.bucket(name, capacity - 1);
+            while (slots[slot] != 0) slot = (slot + 1) & (capacity - 1);
+            slots[slot] = i + 1;
+        }
+        const values = fields;
+        const table = slots;
+        break :blk .{ Layout{ .fields = &values, .slots = &table, .required = required }, initial };
+    };
+    var result: T = schema[1];
+    try readObject(a, scanner, opts, &schema[0], @ptrCast(&result));
+    return result;
+}
+
+pub inline fn innerParse(comptime T: type, a: Allocator, source: anytype, opts: json.ParseOptions) json.ParseError(@TypeOf(source.*))!T {
+    if (@TypeOf(source) != *json.Scanner) return json.innerParse(T, a, source, opts);
+    return parse(T, a, source, opts);
+}
+
+/// Read an object key or object end. A complete scanner already validates
+/// UTF-8 as it emits the token. Only escaped keys need a temporary buffer.
+pub inline fn nextKey(source: anytype, a: Allocator, limit: usize) json.ParseError(@TypeOf(source.*))!json.Token {
+    if (@TypeOf(source) != *json.Scanner) return source.nextAllocMax(a, .alloc_if_needed, limit);
+    const first = try source.next();
+    return switch (first) {
+        .string, .object_end => first,
+        .partial_string => |bytes| finishKey(source, a, bytes, limit),
+        inline .partial_string_escaped_1, .partial_string_escaped_2, .partial_string_escaped_3, .partial_string_escaped_4 => |bytes| finishKey(source, a, &bytes, limit),
+        else => error.UnexpectedToken,
+    };
+}
+
+noinline fn finishKey(source: *json.Scanner, a: Allocator, first: []const u8, limit: usize) Error!json.Token {
+    if (first.len > limit) return error.ValueTooLong;
+    var bytes = std.array_list.Managed(u8).init(a);
+    defer bytes.deinit();
+    try bytes.appendSlice(first);
+    _ = try source.allocNextIntoArrayListMax(&bytes, .alloc_always, limit);
+    return .{ .allocated_string = try bytes.toOwnedSlice() };
+}
+
+noinline fn readObject(a: Allocator, scanner: *json.Scanner, opts: json.ParseOptions, layout: *const Layout, dest: [*]u8) Error!void {
+    if (try scanner.next() != .object_begin) return error.UnexpectedToken;
+    var seen: u64 = 0;
+    while (true) {
+        const token = try nextKey(scanner, a, opts.max_value_len.?);
+        const index = switch (token) {
+            .object_end => break,
+            .string => |s| layout.lookup(s),
+            .allocated_string => |s| blk: {
+                defer a.free(s);
+                break :blk layout.lookup(s);
+            },
+            else => return error.UnexpectedToken,
+        };
+        const i = index orelse {
+            if (!opts.ignore_unknown_fields) return error.UnknownField;
+            try scanner.skipValue();
+            continue;
+        };
+        const bit = @as(u64, 1) << i;
+        const duplicate = seen & bit != 0;
+        if (duplicate and opts.duplicate_field_behavior == .@"error") return error.DuplicateField;
+        const field = &layout.fields[i];
+        // Even ignored duplicates must decode successfully.
+        try field.read(a, scanner, opts, if (duplicate and opts.duplicate_field_behavior == .use_first) null else dest + field.offset);
+        seen |= bit;
+    }
+    if (seen & layout.required != layout.required) return error.MissingField;
+}
+
+const Output = struct {
+    name: []const u8,
+    offset: usize,
+    emit: *const fn (*Writer, []const u8, [*]const u8) Writer.Error!void,
+
+    fn emitter(comptime F: type) @FieldType(Output, "emit") {
+        return struct {
+            fn emit(w: *Writer, name: []const u8, ptr: [*]const u8) Writer.Error!void {
+                const value: *const F = @ptrCast(@alignCast(ptr));
+                if (@typeInfo(F) == .optional and value.* == null and !w.options.emit_null_optional_fields) return;
+                try w.objectFieldRaw(name);
+                try write(w, value);
+            }
+        }.emit;
+    }
+};
+
+fn writable(comptime T: type) bool {
+    if (!plain(T) or std.meta.hasFn(T, "jsonStringify")) return false;
+    for (@typeInfo(T).@"struct".field_names) |name| {
+        for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+    }
+    return true;
+}
+
+pub fn write(w: *Writer, ptr: anytype) Writer.Error!void {
+    @setEvalBranchQuota(100_000);
+    const T = @TypeOf(ptr.*);
+    if (comptime writable(T)) {
+        const fields = comptime blk: {
+            @setEvalBranchQuota(100_000);
+            const info = @typeInfo(T).@"struct";
+            var entries: [info.field_names.len]Output = undefined;
+            for (info.field_names, info.field_types, 0..) |name, F, i| {
+                entries[i] = .{ .name = "\"" ++ name ++ "\"", .offset = @offsetOf(T, name), .emit = Output.emitter(F) };
+            }
+            break :blk entries;
+        };
+        return writeObject(w, @ptrCast(ptr), &fields);
+    }
+    if (comptime @typeInfo(T) == .optional and writable(@typeInfo(T).optional.child)) {
+        if (ptr.*) |*value| return write(w, value);
+        return w.write(null);
+    }
+    if (comptime @typeInfo(T) == .pointer and @typeInfo(T).pointer.size == .slice and writable(@typeInfo(T).pointer.child)) {
+        try w.beginArray();
+        for (ptr.*) |*item| try write(w, item);
+        return w.endArray();
+    }
+    try w.write(ptr.*);
+}
+
+noinline fn writeObject(w: *Writer, ptr: [*]const u8, fields: []const Output) Writer.Error!void {
+    try w.beginObject();
+    for (fields) |field| try field.emit(w, field.name, ptr + field.offset);
+    try w.endObject();
+}
+
+const Example = struct {
+    // Equal first/last bytes and length exercise a hash collision.
+    abc: u64,
+    axc: []const u8,
+    enabled: bool = true,
+    limit: ?u32 = 7,
+    members: []const Member = &.{},
+    const Member = struct { id: u64, name: []const u8, note: ?[]const u8 = null };
+};
+const Wrapped = struct {
+    value: Example,
+    pub fn jsonParse(a: Allocator, source: anytype, opts: json.ParseOptions) !@This() {
+        return .{ .value = try innerParse(Example, a, source, opts) };
+    }
+    pub fn jsonStringify(self: *const @This(), w: *Writer) !void {
+        try write(w, &self.value);
+    }
+};
+
+test "internal scanner matches default, escaped key, duplicate and unknown field policies" {
+    const a = std.testing.allocator;
+    const raw =
+        \\{"a\u0062c":5,"axc":"a\nb","abc":9,"extra":{"items":[1]},"members":[{"id":7,"name":"test"}]}
+    ;
+    for ([_]json.ParseOptions{ .{ .duplicate_field_behavior = .use_first, .ignore_unknown_fields = true }, .{ .duplicate_field_behavior = .use_last, .ignore_unknown_fields = true, .allocate = .alloc_always } }) |opts| {
+        const got = try json.parseFromSlice(Wrapped, a, raw, opts);
+        defer got.deinit();
+        const expected = try json.parseFromSlice(Example, a, raw, opts);
+        defer expected.deinit();
+        try std.testing.expectEqualDeep(expected.value, got.value.value);
+        for ([_]Writer.Options{ .{}, .{ .emit_null_optional_fields = false, .whitespace = .indent_2, .escape_unicode = true } }) |options| {
+            const bytes = try Writer.valueAlloc(a, got.value, options);
+            defer a.free(bytes);
+            const reference = try Writer.valueAlloc(a, expected.value, options);
+            defer a.free(reference);
+            try std.testing.expectEqualStrings(reference, bytes);
+        }
+    }
+    try std.testing.expectError(error.DuplicateField, json.parseFromSlice(Wrapped, a, raw, .{}));
+    try std.testing.expectError(error.UnknownField, json.parseFromSlice(Wrapped, a, raw, .{ .duplicate_field_behavior = .use_last }));
+    try std.testing.expectError(error.MissingField, json.parseFromSlice(Wrapped, a, "{}", .{}));
+    try std.testing.expectError(error.UnexpectedToken, json.parseFromSlice(Wrapped, a,
+        \\{"abc":1,"abc":[],"axc":"x"}
+    , .{ .duplicate_field_behavior = .use_first }));
+}
+
+test "internal payloads retain custom field hooks and escaped field names" {
+    const Custom = struct {
+        x: u32,
+        y: u32 = 0,
+        z: u32 = 0,
+        w: u32 = 0,
+        f: bool = false,
+        pub fn jsonParse(a: Allocator, source: anytype, opts: json.ParseOptions) !@This() {
+            return .{ .x = try json.innerParse(u32, a, source, opts) };
+        }
+        pub fn jsonStringify(self: @This(), w: *Writer) !void {
+            try w.write(self.x);
+        }
+    };
+    const Test = struct {
+        const Row = struct { custom: Custom, a: u32 = 1, b: u32 = 2, c: u32 = 3, d: u32 = 4 };
+        row: Row,
+        pub fn jsonParse(a: Allocator, source: anytype, opts: json.ParseOptions) !@This() {
+            return .{ .row = try innerParse(Row, a, source, opts) };
+        }
+        pub fn jsonStringify(self: *const @This(), w: *Writer) !void {
+            try write(w, &self.row);
+        }
+    };
+    const a = std.testing.allocator;
+    const parsed = try json.parseFromSlice(Test, a, "{\"custom\":9}", .{});
+    defer parsed.deinit();
+    const bytes = try Writer.valueAlloc(a, parsed.value, .{});
+    defer a.free(bytes);
+    try std.testing.expectEqualStrings("{\"custom\":9,\"a\":1,\"b\":2,\"c\":3,\"d\":4}", bytes);
+    try std.testing.expect(!comptime writable(struct { @"a\"": u8, b: u8, c: u8 }));
+}
+
+fn checkEscapedKeys(a: Allocator) !void {
+    const raw =
+        \\{"\u0061bc":1,"\u00e9":2,"\u20ac":3,"\ud83d\ude00":4}
+    ;
+    var scanner = json.Scanner.initCompleteInput(a, raw);
+    defer scanner.deinit();
+    try std.testing.expect(try scanner.next() == .object_begin);
+    for ([_][]const u8{ "abc", "é", "€", "😀" }) |expected| {
+        const token = try nextKey(&scanner, a, expected.len);
+        defer a.free(token.allocated_string);
+        try std.testing.expectEqualStrings(expected, token.allocated_string);
+        try scanner.skipValue();
+    }
+    try std.testing.expect(try nextKey(&scanner, a, 0) == .object_end);
+}
+
+test "escaped keys decode leading one to four byte escapes and release temporary storage" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkEscapedKeys, .{});
+}
+
+test "internal key errors match standard scanner limits and syntax" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{
+        \\{"\u0061bc":1,"axc":"a"}
+        ,
+        \\{"\u20ac":1}
+        ,
+        \\{"a\u00zz":1}
+        ,
+        \\{"\ud800":1}
+        ,
+        \\{"ab
+        ,
+    }) |raw| {
+        const opts: json.ParseOptions = .{ .max_value_len = 2 };
+        if (json.parseFromSlice(Example, a, raw, opts)) |unexpected| {
+            unexpected.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expectError(err, json.parseFromSlice(Wrapped, a, raw, opts));
+    }
+}

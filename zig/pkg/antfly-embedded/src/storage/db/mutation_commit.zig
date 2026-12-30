@@ -6707,11 +6707,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     if (!std.mem.eql(u8, parsed.doc_key, doc)) return false;
                     keys[idx] = write.key;
                 }
-                std.mem.sort([]const u8, keys[0..n], {}, struct {
-                    fn less(_: void, a: []const u8, b: []const u8) bool {
-                        return std.mem.lessThan(u8, a, b);
-                    }
-                }.less);
+                @import("../sort_strings.zig").sort(keys[0..n]);
                 try probe.getManySortedPhysical(keys[0..n], values[0..n]);
                 for (values[0..n]) |value| if (value != null) return false;
                 start += n;

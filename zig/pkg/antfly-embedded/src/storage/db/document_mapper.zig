@@ -5097,11 +5097,7 @@ fn buildRelationalRowValueFromParsedInternal(
             if (isSpecialField(required_name) or root.object.get(required_name) == null)
                 return error.InvalidBatchRequest;
         }
-        std.mem.sort(relational_row_codec.Cell, cells.items, columns, struct {
-            fn lessThan(schema_columns: []const runtime_schema.RelationalColumn, lhs: relational_row_codec.Cell, rhs: relational_row_codec.Cell) bool {
-                return std.mem.lessThan(u8, schema_columns[lhs.ordinal].name, schema_columns[rhs.ordinal].name);
-            }
-        }.lessThan);
+        relational_row_codec.sortCellsByName(cells.items, columns);
         const digest = try document_content_hash.hashRelationalSparseCellsCanonicalWithLayout(scratch, cells.items, table_schema, physical_layout);
         std.mem.sort(relational_row_codec.Cell, cells.items, {}, ordinalSort);
         break :blk digest;

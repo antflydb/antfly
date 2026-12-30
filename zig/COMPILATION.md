@@ -74,6 +74,14 @@ is recorded in the [lake owner evidence](../docs/design/compilation/history/prod
 
 ## Compile-cost qualification
 
+To compare the internal JSON scanner and writer with `std.json`, run
+`python3 tools/measure_json_wire.py HEAD --operation internal --quick --rounds 31`
+from `zig/`. This builds two stripped probes per mode and checks their output
+hashes before timing alternating runs. The key cases consume four fields with
+boolean values. The record cases include small, sparse, populated and nested
+requests. Omit `--quick` for separate local build caches. The reference for
+this operation is always the current toolchain's `std.json`.
+
 Standalone index/tensor and Q8 screening experiments were removed after the
 investigation. Accepted decisions, measured limits and pinned detailed evidence
 are in the [qualification summary](../docs/design/compilation/history/production-owners-2026-11-02.md).
@@ -459,7 +467,7 @@ measurement leaves the existing reservation in place.
 | Serverless | 4.86 | 6.71 | 8.63 | — |
 | CLI | 2.73 | 3.35 | 4.00 | — |
 | Local query | 0.19 | 0.21 | 0.16 | — |
-| Enrichment | 1.19 | 2.24 | 1.63 | 0.79 |
+| Enrichment | 1.48 | 2.24 | 1.63 | 0.79 |
 | Storage ordinals | 0.16 | 0.18 | 0.14 | 0.15 |
 | PDF fonts | 0.19 | 0.20 | 0.16 | 0.18 |
 | Build info | 0.11 | 0.11 | 0.12 | 0.14 |

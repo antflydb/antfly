@@ -1266,11 +1266,7 @@ fn hashCanonicalJsonValue(
                 keys[key_count] = entry.key_ptr.*;
                 key_count += 1;
             }
-            std.mem.sort([]const u8, keys[0..key_count], {}, struct {
-                fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
-                    return std.mem.order(u8, lhs, rhs) == .lt;
-                }
-            }.lessThan);
+            @import("sort_strings.zig").sort(keys[0..key_count]);
 
             hasher.update("o");
             hashUsize(hasher, key_count);

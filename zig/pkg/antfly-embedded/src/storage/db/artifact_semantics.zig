@@ -44,11 +44,7 @@ fn canonical(hash: *Hash, alloc: std.mem.Allocator, value: std.json.Value) anyer
             const keys = try alloc.alloc([]const u8, object.count());
             defer alloc.free(keys);
             for (object.keys(), 0..) |key, i| keys[i] = key;
-            std.mem.sort([]const u8, keys, {}, struct {
-                fn less(_: void, a: []const u8, b: []const u8) bool {
-                    return std.mem.lessThan(u8, a, b);
-                }
-            }.less);
+            @import("../sort_strings.zig").sort(keys);
             for (keys) |key| {
                 frame(hash, key);
                 try canonical(hash, alloc, object.get(key).?);

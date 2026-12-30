@@ -58845,11 +58845,7 @@ pub const DB = struct {
                 for (write_plan.?.plan().generated_templates) |request| {
                     if (request.context_sources_json.len != 0) try names.append(owned, requestArtifactName(request));
                 }
-                std.mem.sort([]const u8, names.items, {}, struct {
-                    fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-                        return std.mem.order(u8, a, b) == .lt;
-                    }
-                }.lessThan);
+                @import("../sort_strings.zig").sort(names.items);
                 var last = continuation.*[audit_prefix.len..];
                 var missing: std.ArrayList(staging.Artifact) = .empty;
                 var bytes: usize = 0;
@@ -64326,11 +64322,7 @@ pub const DB = struct {
                 !(internal_keys.isChunkArtifactRecordKey(key) or internal_keys.isDocumentUnitArtifactRecordKey(key))) return null;
             try keys.append(a, key);
         }
-        std.mem.sort([]const u8, keys.items, {}, struct {
-            fn less(_: void, left: []const u8, right: []const u8) bool {
-                return std.mem.order(u8, left, right) == .lt;
-            }
-        }.less);
+        @import("../sort_strings.zig").sort(keys.items);
         for (keys.items, 0..) |key, i| {
             if (i != 0 and std.mem.eql(u8, keys.items[i - 1], key)) return null;
         }
@@ -73939,11 +73931,7 @@ pub const DB = struct {
                     try exceptional.append(alloc, id);
                 }
             }
-            std.mem.sort([]const u8, exceptional.items, {}, struct {
-                fn less(_: void, left: []const u8, right: []const u8) bool {
-                    return std.mem.lessThan(u8, left, right);
-                }
-            }.less);
+            @import("../sort_strings.zig").sort(exceptional.items);
             self.reverse = options.primary_key_reverse;
             if (self.reverse) std.mem.reverse([]const u8, exceptional.items);
             self.exceptional = exceptional.items;
@@ -166458,11 +166446,7 @@ test "passage replacement times final acknowledgement through autonomous dense c
             const corpus = try recall_alloc.alloc([]const u8, writes.len);
             defer recall_alloc.free(corpus);
             for (corpus, writes) |*key, write| key.* = write.key;
-            std.mem.sort([]const u8, corpus, {}, struct {
-                fn less(_: void, lhs: []const u8, rhs: []const u8) bool {
-                    return std.mem.lessThan(u8, lhs, rhs);
-                }
-            }.less);
+            @import("../sort_strings.zig").sort(corpus);
             const rows = try recall_alloc.alloc([dimensions]f32, writes.len);
             defer recall_alloc.free(rows);
             for (rows, 1..) |*row, id| row.* = vectorFor(id, id == rows.len);
@@ -198321,11 +198305,7 @@ test "filtered passage page projects top 100 with bounded source reads" {
             const keys = try alloc.alloc([]const u8, raw.len / 64);
             defer alloc.free(keys);
             for (keys, 0..) |*key, n| key.* = raw[n * 64 ..][0..64];
-            std.mem.sort([]const u8, keys, {}, struct {
-                fn lt(_: void, x: []const u8, y: []const u8) bool {
-                    return std.mem.order(u8, x, y) == .lt;
-                }
-            }.lt);
+            @import("../sort_strings.zig").sort(keys);
             var builder = try cold_cover.Builder.init(alloc, keys.len);
             defer builder.deinit(alloc);
             var pos: usize = 0;

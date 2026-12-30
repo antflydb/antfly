@@ -172,11 +172,7 @@ pub fn buildSourceSpecs(alloc: Allocator, own_table_id: []const u8, declared: []
             for (source.conjuncts) |c| try fields.append(alloc, c.field);
         }
     }
-    std.mem.sort([]const u8, fields.items, {}, struct {
-        fn lt(_: void, l: []const u8, r: []const u8) bool {
-            return std.mem.lessThan(u8, l, r);
-        }
-    }.lt);
+    @import("../../sort_strings.zig").sort(fields.items);
     var unique = std.ArrayListUnmanaged([]const u8).empty;
     errdefer unique.deinit(alloc);
     for (fields.items) |f| {
@@ -205,11 +201,7 @@ pub fn buildSourceSpecs(alloc: Allocator, own_table_id: []const u8, declared: []
         }
         if (binding.source.kind == .graph and binding.source.graph.include_generated) generated_edges = true;
     }
-    std.mem.sort([]const u8, artifacts.items, {}, struct {
-        fn lt(_: void, l: []const u8, r: []const u8) bool {
-            return std.mem.lessThan(u8, l, r);
-        }
-    }.lt);
+    @import("../../sort_strings.zig").sort(artifacts.items);
     const table_id = if (configs.items.len == 0) "" else try configs.items[0].arena.allocator().dupe(u8, own_table_id);
     const bindings = try items.toOwnedSlice(alloc);
     errdefer alloc.free(bindings);

@@ -286,11 +286,7 @@ pub fn prepareScoped(a: std.mem.Allocator, view: anytype, scope: Scope, keys: []
     }
     var writes = std.ArrayList(KV).empty;
     if (fresh.items.len != 0) {
-        std.mem.sort([]const u8, probes.items, {}, struct {
-            fn less(_: void, left: []const u8, right: []const u8) bool {
-                return std.mem.order(u8, left, right) == .lt;
-            }
-        }.less);
+        @import("sort_strings.zig").sort(probes.items);
         const found = try alloc.alloc(?[]const u8, probes.items.len);
         try view.getManySorted(probes.items, found);
         const assigned = try ttl.nextDocumentVersionFromMetadata(now, probes.items, found);

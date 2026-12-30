@@ -26161,11 +26161,7 @@ fn collectMatchAllCandidateStateWithOptions(
     if (req.filter_doc_ids_positive and req.filter_doc_ids.len <= 256 and collector.lookup_doc_ordinal != null) {
         const ids = try alloc.dupe([]const u8, req.filter_doc_ids);
         defer alloc.free(ids);
-        std.mem.sort([]const u8, ids, {}, struct {
-            fn less(_: void, a: []const u8, b: []const u8) bool {
-                return std.mem.lessThan(u8, a, b);
-            }
-        }.less);
+        @import("../../sort_strings.zig").sort(ids);
         if (options.primary_key_reverse) std.mem.reverse([]const u8, ids);
         for (ids) |id| {
             try checkSearchRequestDeadline(req);

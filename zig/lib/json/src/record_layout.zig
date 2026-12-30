@@ -76,17 +76,21 @@ pub const Layout = struct {
 
     // A cheap initial bucket followed by exact matching and linear probing.
     // At least half of the slots are empty, including for colliding schemas.
-    fn bucket(name: []const u8, mask: usize) usize {
+    pub fn bucket(name: []const u8, mask: usize) usize {
         if (name.len == 0) return 0;
         return (name.len *% 31 +% @as(usize, name[0]) *% 7 +% name[name.len - 1]) & mask;
     }
 
     pub fn find(self: *const Layout, name: []const u8) ?u6 {
-        const mask = self.slots.len - 1;
+        return findField(self.fields, self.slots, name);
+    }
+
+    pub inline fn findField(fields: anytype, slots: []const u8, name: []const u8) ?u6 {
+        const mask = slots.len - 1;
         var i = bucket(name, mask);
-        while (self.slots[i] != 0) : (i = (i + 1) & mask) {
-            const index: u6 = @intCast(self.slots[i] - 1);
-            if (std.mem.eql(u8, name, self.fields[index].name)) return index;
+        while (slots[i] != 0) : (i = (i + 1) & mask) {
+            const index: u6 = @intCast(slots[i] - 1);
+            if (std.mem.eql(u8, name, fields[index].name)) return index;
         }
         return null;
     }
