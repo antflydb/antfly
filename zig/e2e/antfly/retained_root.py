@@ -25,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
-def _verify_fleet_recovery(binary, inventory, audit, rings):
+def _verify_fleet_recovery(binary, inventory, audit, rings, fmt, locations):
     """Reopen independent restored copies with the correct generation's keyring."""
     base = inventory.parent
     report = base / "roots.audit.json"
@@ -99,6 +99,10 @@ def _verify_fleet_recovery(binary, inventory, audit, rings):
                         id="roots",
                         audit="retained-backup-keys",
                         scope=dict(repository_roots=[], directory_envelope_roots=[]),
+                        retained_roots={
+                            str(path.resolve()): dict(kind=fmt, refs=[ref])
+                            for ref, path in locations.items()
+                        },
                         inventory=inventory.name,
                         inventory_sha256=digest,
                         report=report.name,
@@ -265,9 +269,11 @@ def check_retained_root(
         profiles = root.parent / "profiles.json"
         copies = [historical, dict(copy, ref="current", path=root.name)]
         rings = {"current": keyring, "historical": root.parent / "historical.keys"}
+        locations = {"current": root, "historical": root.parent / "retained-first"}
         if rekeyed:
             replacement, proof, replacement_ring = rekeyed
             rings["replacement"] = replacement_ring
+            locations["replacement"] = replacement
             copies.append(
                 dict(
                     {
@@ -309,7 +315,7 @@ def check_retained_root(
         assert {
             item["ref"] for item in both["copies"] if item["status"] == "requires_key"
         } == {"historical", "current"}
-        _verify_fleet_recovery(binary, inventory, both, rings)
+        _verify_fleet_recovery(binary, inventory, both, rings, fmt, locations)
     return report
 
 
@@ -340,7 +346,9 @@ def check_auth_retirement(binary, base, root, replacement, ring):
     )
 
 
-def check_standby_metadata_retirement(binary, base, retained, stores, ring, successor):
+def check_standby_metadata_retirement(
+    binary, base, retained, stores, ring, successor, *, generation
+):
     """Pin the captured stream, stopped primary, installed store and a rewrapped copy."""
     from recovery_files import file_sha256
 
@@ -375,6 +383,7 @@ def check_standby_metadata_retirement(binary, base, retained, stores, ring, succ
         stores,
         ring,
         {rotated: ("metadata-next", successor)},
+        generation=generation,
         rotated=rotated,
     )
 
@@ -398,8 +407,30 @@ def standby_metadata_register(base, roots):
     return register, file_sha256(register).hex()
 
 
+def standby_seed_roots(retained, installed, generation):
+    """Both retirement targets must use the operator's original capture ID."""
+    assert installed.parents[3].name == "live-generations"
+    return {
+        str(retained.resolve()): dict(
+            kind="capture", refs=[f"standby/{generation}/metadata"]
+        ),
+        str(installed.parents[4].resolve()): dict(
+            kind="activation", refs=[f"standby-activation/1/{generation}/metadata"]
+        ),
+    }
+
+
 def audit_standby_metadata_retirement(
-    binary, base, retained, stores, ring, successors, *, rotated=None, envelope_pin=None
+    binary,
+    base,
+    retained,
+    stores,
+    ring,
+    successors,
+    *,
+    generation,
+    rotated=None,
+    envelope_pin=None,
 ):
     """Reconcile immutable captures with every installed and rewrapped directory."""
     from recovery_files import file_sha256
@@ -444,9 +475,9 @@ def audit_standby_metadata_retirement(
         )
     )
     copies = {Path(row["path"]): row for row in inventory["copies"]}
-    (seed,) = retained.glob("generations/*/content/standalone-metadata.afe")
+    seed = retained / "generations" / generation / "content/standalone-metadata.afe"
     assert copies[seed]["format"] == "metadata_seed"
-    activated = activation / "generations" / seed.parents[1].name / seed.name
+    activated = activation / "generations" / generation / seed.name
     assert activated != seed and file_sha256(activated) == file_sha256(seed)
     assert copies[activated]["format"] == "metadata_seed"
     assert copies[activated]["ref"] != copies[seed]["ref"]
@@ -548,6 +579,7 @@ def audit_standby_metadata_retirement(
         id="standby",
         audit="retained-backup-keys",
         scope=dict(repository_roots=[], directory_envelope_roots=list(map(str, roots))),
+        retained_roots=standby_seed_roots(retained, installed, generation),
         inventory=manifest.name,
         inventory_sha256=file_sha256(manifest).hex(),
         replica_envelopes=register.name,
@@ -682,7 +714,15 @@ def qualify_inventory_operation(scripts, path, result):
 
 
 def qualify_directory_inventory(
-    scripts, inventory, roots, report, target, *, blocked, envelope_pin=None
+    scripts,
+    inventory,
+    roots,
+    report,
+    target,
+    *,
+    blocked,
+    envelope_pin=None,
+    retained_roots=None,
 ):
     # Keep an independent copy. The stopped-voter verifier reuses its
     # output path on the next generation, even after a lost receipt.
@@ -696,6 +736,7 @@ def qualify_directory_inventory(
         id="directories",
         audit="retained-backup-keys",
         scope=dict(repository_roots=[], directory_envelope_roots=list(map(str, roots))),
+        retained_roots=retained_roots or {},
         inventory=frozen.name,
         inventory_sha256=hashlib.sha256(frozen.read_bytes()).hexdigest(),
         report=audit.name,

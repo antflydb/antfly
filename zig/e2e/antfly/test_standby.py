@@ -2643,6 +2643,7 @@ def test_standby_metadata_seed_activation_and_retirement(ha_cluster, monkeypatch
         stores,
         ring,
         _auth_ring(ring.parent, "metadata-next"),
+        generation=generation,
     )
     if volume:
         from encrypted_volumes import record_volume_evidence

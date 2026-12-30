@@ -28,6 +28,16 @@ plan to combine their recovery with backup drills.
 For local inventories with destroyed copies, include destruction_records and
 destruction_records_sha256 on the version 3 scope. Preserve each receipt at
 the location specified in the independently pinned destruction registry.
+For each version 9 local inventory and when using native key descriptors,
+Raft snapshot transfers or standby generations, declare retained_roots next
+to scope. Map each absolute path to {"kind": "...", "refs": ["..."]} using
+independently approved references. Omit copies already covered by approved
+directory envelopes, voter snapshot ownership or native repositories.
+Use the inventory format as kind for a detached file or tree. Use archives
+for a dedicated mounted backup directory, raft_transfers for snapshots/,
+and capture or activation for a standby root with its seed references.
+The archive walk checks every file and rejects unlisted versions. A
+seedless activation must still declare its root with an empty refs array.
 To reconcile individual disk images on a version 3 or later local scope, pin
 replica_envelopes and replica_envelopes_sha256. Include every surviving
 directory.key in the independent register, including historical copies.

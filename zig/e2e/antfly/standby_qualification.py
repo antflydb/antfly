@@ -37,6 +37,7 @@ from retained_root import (
     audit_standby_metadata_retirement,
     qualify_directory_inventory,
     standby_metadata_register,
+    standby_seed_roots,
 )
 
 _SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
@@ -266,7 +267,16 @@ def _confirm_rejoin(cluster, plan, turn, report, ready):
 
 
 def _audit_live_key(
-    binary, stores, ring, manifest, live, expected, *, envelope_pin, profiles=None
+    binary,
+    stores,
+    ring,
+    manifest,
+    live,
+    expected,
+    *,
+    envelope_pin,
+    profiles=None,
+    retained_roots=None,
 ):
     """Replay a real dependency first and require clearance on the recovered pair."""
     blocked = profiles is None
@@ -333,6 +343,7 @@ def _audit_live_key(
         _LIVE_PRIMARY,
         blocked=blocked,
         envelope_pin=envelope_pin,
+        retained_roots=retained_roots,
     )
     (scope,) = proof["scopes"]
     assert {
@@ -702,6 +713,7 @@ def _retained(cluster, seed, stores, ring, successors, live, evidence):
         stores,
         ring,
         successors,
+        generation=generation,
         envelope_pin=envelope_pin,
     )
     assert len(refs["metadata"]) == 2
@@ -716,6 +728,7 @@ def _retained(cluster, seed, stores, ring, successors, live, evidence):
         refs,
         envelope_pin=envelope_pin,
         profiles=ring.parent / "metadata-profiles.json",
+        retained_roots=standby_seed_roots(retained, stores[1], generation),
     )
     evidence.record(
         "archives", generation=generation, sha256=digest, copies=len(refs["metadata"])

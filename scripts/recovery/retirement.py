@@ -36,6 +36,7 @@ from recovery import (
     raft_rotation,
     raft_transfer,
     retained_return,
+    retained_roots,
     return_lineage,
     s3_transport,
     tenant_backups,
@@ -64,7 +65,6 @@ from recovery.authority import (
 from recovery.ebs import ebs_retirement_inventory, validate_default_key
 from recovery.evidence import (
     audit_interval,
-    auth_root_id,
     RecoveryReceiptIndex,
     archive_cipher_index,
     canonical_json_sha256,
@@ -101,6 +101,7 @@ from recovery.key_dependency import (
     descriptor_fields,
     evidence_rows,
     native_archive_descriptors,
+    require_no_checkpoint_pins,
     require_descriptors,
     restore_spool_descriptors,
     valid_source_pin,
@@ -119,7 +120,6 @@ from recovery.replica_envelopes import (
     retained_only,
 )
 from recovery.replica_directories import (
-    STANDALONE_METADATA_OWNER,
     live_table_root,
     managed_wal_path,
     replica_wal_path,
@@ -538,6 +538,11 @@ def read_plan(raw, base):
             ):
                 raise ValueError("invalid native key dependency version pin")
             expected = expected | {"key_dependency_version"}
+        if "retained_roots" in entry:
+            if plan["version"] < 3 or entry.get("audit") != LOCAL:
+                raise ValueError("retained roots require a pinned local inventory")
+            retained_roots.validate(entry["retained_roots"])
+            expected = expected | {"retained_roots"}
         if entry.keys() != expected:
             raise ValueError("invalid retirement scope")
         identity, mode, scope, report_path = (
@@ -563,6 +568,10 @@ def read_plan(raw, base):
                 raise ValueError("invalid independent retirement inventory path")
             entry["inventory"] = (base / name).absolute()
         if mode == LOCAL:
+            # An operator can approve an empty roster. We cannot infer one
+            # from an omitted field, even if the collector also saw no copies.
+            if plan["version"] >= 9 and "retained_roots" not in entry:
+                raise ValueError("version 9 requires explicit retained root approvals")
             for roots in scope.values():
                 if any(not Path(root).is_absolute() for root in string_set(roots)):
                     raise ValueError("local coverage roots must be absolute")
@@ -1103,6 +1112,9 @@ def inventory_walk_conflicts(bindings, conflicts):
         for key in bindings
         if isinstance(key, tuple) and key[0] == "retained_absence"
     }
+    archives = any(
+        isinstance(key, tuple) and key[0] == "archive_walk" for key in bindings
+    )
     for key, digest in bindings.items():
         if not isinstance(key, tuple):
             continue
@@ -1124,13 +1136,17 @@ def inventory_walk_conflicts(bindings, conflicts):
                 if walk in bindings and path not in bindings[walk]:
                     yield walk
                     yield key
-        elif key[0] in ("retained_path", "retained_envelope") and absent:
+        elif key[0] in ("retained_path", "retained_envelope") and (absent or archives):
             # An absent root cannot contain a live generation. A separate
             # absence binding keeps this check independent of report order.
             path = key[1]
             for parent in (path, *path.parents):
                 if parent in absent:
                     yield ("retained_absence", parent)
+                    yield key
+                walk = ("archive_walk", parent)
+                if archives and walk in bindings and path not in bindings[walk]:
+                    yield walk
                     yield key
         elif key[0] == "retained_absence":
             # Native wrappers can be known only through their repository.
@@ -1176,6 +1192,7 @@ def fleet_status(targets, reports, results, fleet_ciphers=()):
                     "quepaxa_walk",
                     "managed_walk",
                     "repository_walk",
+                    "archive_walk",
                     "raft_transfer_tree",
                 ):
                     # Independent pins must appear in every complete walk,
@@ -1273,6 +1290,7 @@ def fleet_status(targets, reports, results, fleet_ciphers=()):
 
 
 def local_status(report, scope, keys, ciphers, fleet):
+    require_no_checkpoint_pins(report, None)
     targets = RetirementTargets(keys)
     for field, expected in (
         ("repository_coverage", scope["repository_roots"]),
@@ -1285,6 +1303,8 @@ def local_status(report, scope, keys, ciphers, fleet):
             or any(row["status"] != "verified" for row in rows)
         ):
             raise ValueError("local inventory coverage differs from plan")
+        for row in rows:
+            require_no_checkpoint_pins(row, None)
     copies = report["copies"]
     if not isinstance(copies, list) or not copies:
         raise ValueError("local report has no retained copies")
@@ -1292,6 +1312,7 @@ def local_status(report, scope, keys, ciphers, fleet):
     dependency = False
     for copy in copies:
         if copy["status"] == "destruction_confirmed":
+            require_no_checkpoint_pins(copy, None)
             if (
                 not re.fullmatch("[0-9a-f]{64}", report["destruction_records_sha256"])
                 or not re.fullmatch("[0-9a-f]{64}", copy["destruction_receipt_sha256"])
@@ -1651,14 +1672,7 @@ def match_report(entry, report, start, end, now, fleet):
         if "inventory" not in entry and any(
             copy.get("format")
             in (LAKE_CACHE_FORMAT, "directory_source_artifact", *SEEDS)
-            or (
-                copy.get("format") == "directory_key"
-                and isinstance(copy.get("key_dependency"), dict)
-                and (
-                    auth_root_id(copy["key_dependency"].get("member")) is not None
-                    or copy["key_dependency"].get("member") == STANDALONE_METADATA_OWNER
-                )
-            )
+            or retained_roots.requires_approval(copy)
             or "managed_checkpoint_verification" in copy
             or "quepaxa_history" in copy
             or "quepaxa_generation" in copy
@@ -1886,6 +1900,7 @@ def match_local_inventory(
     retained_only_refs=None,
     retained_returns=None,
     require_voter_controls=False,
+    verify_roots=None,
 ):
     copies = {row["ref"]: row for row in report["copies"]}
     donor_plans = {}
@@ -2142,6 +2157,10 @@ def match_local_inventory(
     reconcile_index_control_members(controls, members, inventory_dir)
     if any(row["status"] == UNVERIFIED for row in members):
         raise ValueError("retained index control membership differs from inventory")
+    if verify_roots is not None:
+        # Reuse the reconciled replica and repository memberships. Do not
+        # open an archive before its inventory and report agree.
+        bindings.extend(verify_roots(expected, inventory_dir, report))
     if rotation_members is not None:
         rotation_members.extend(expected)
     if donor_plans:
@@ -2161,6 +2180,8 @@ def match_inventory(
     rotation_members=None,
     retained_only_refs=None,
     retained_returns=None,
+    sources=None,
+    archive_scan=None,
 ):
     """Replay each auditor's inventory parser after validating report uniqueness."""
     if hashlib.sha256(raw).hexdigest() != entry["inventory_sha256"]:
@@ -2190,6 +2211,12 @@ def match_inventory(
             retained_only_refs=retained_only_refs,
             retained_returns=retained_returns,
             require_voter_controls=entry.get("key_dependency_version") == 1,
+            verify_roots=partial(
+                retained_roots.match,
+                entry,
+                sources=sources,
+                archive_scan=archive_scan,
+            ),
         )
     if mode == EBS:
         expected = ebs_retirement_inventory(raw, scope["account_id"], scope["region"])
@@ -3681,6 +3708,7 @@ def reconcile(
     expect_plan_sha256=None,
     check_current=None,
     deadline=None,
+    max_archive_bytes=None,
 ):
     """Reconcile one cut. The operator callback raises if approval lapses.
 
@@ -3717,9 +3745,10 @@ def reconcile(
     entries, start, end, targets, fleet_ciphers, recoveries = read_plan(
         raw, plan_path.parent
     )
-    collect_mounts = "snapshot_recovery" in recoveries or any(
+    verify_mounts = any(
         recovery.get("verify_mounted_files") for recovery in recoveries.values()
     )
+    collect_mounts = "snapshot_recovery" in recoveries or verify_mounts
     if antfly is not None and "standby_recovery" not in recoveries:
         raise ValueError("--antfly requires a standby recovery inventory")
     if resume_from is not None and "rolling" not in recoveries.get(
@@ -3773,6 +3802,9 @@ def reconcile(
         remaining_seconds(approval_until)
         return approval_until
 
+    archive_scan = retained_roots.ArchiveScan(
+        admit_recovery, verify_mounts, max_archive_bytes
+    )
     # Reconcile one evidence cut. In particular, a later scope cannot first
     # select a new generation while an earlier scope is being verified.
     roster = EvidenceRoster(entries, recoveries, resume_from, antfly=antfly)
@@ -3851,6 +3883,8 @@ def reconcile(
                     fleet.directory_paths
                     if fleet is not None and entry["audit"] == LOCAL
                     else None,
+                    sources=sources,
+                    archive_scan=archive_scan,
                     rotation_members=replica_members,
                     raft_packages=fleet.raft_packages
                     if "voter_recovery" in recoveries

@@ -426,6 +426,7 @@ def test_standby_retirement_tracks_the_replayed_primary_and_seed_copies(
     def replay(scripts, manifest, stores, report, target, **options):
         assert target == key and options["blocked"] is blocked
         assert options["envelope_pin"] == pin
+        assert options["retained_roots"] == retained_roots
         assert stores == roots
         receipts.append(report["status"])
         resources = [
@@ -445,9 +446,25 @@ def test_standby_retirement_tracks_the_replayed_primary_and_seed_copies(
     monkeypatch.setattr(standby, "qualify_directory_inventory", replay)
     for blocked in (True, False):
         roots = [store]
+        retained_roots = None
         expected = {key: {"primary", "wal", "policy"}}
         if not blocked:
-            roots.append(tmp_path / "standby")
+            activation = tmp_path / "standby"
+            roots.append(
+                activation
+                / "live-generations/gen1/metadata/local-state/metadata-apply-store"
+            )
+            retained_roots = standby.standby_seed_roots(
+                tmp_path / "archive", roots[1], "gen1"
+            )
+            assert retained_roots == {
+                str(tmp_path / "archive"): dict(
+                    kind="capture", refs=["standby/gen1/metadata"]
+                ),
+                str(activation): dict(
+                    kind="activation", refs=["standby-activation/1/gen1/metadata"]
+                ),
+            }
             if fault != "stale":
                 envelope.write_bytes(b"successor")
             expected = {
@@ -468,6 +485,7 @@ def test_standby_retirement_tracks_the_replayed_primary_and_seed_copies(
                 expected,
                 envelope_pin=pin,
                 profiles=None if blocked else "profiles",
+                retained_roots=retained_roots,
             )
 
         if fault == "early_clear" or (fault and not blocked):

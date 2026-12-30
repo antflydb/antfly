@@ -140,6 +140,12 @@ def voters(request, voter_plan, rolling_plan, tmp_path):
     )
     entry = next(row for row in scope["scopes"] if row["id"] == "local")
     entry["key_dependency_version"] = 1
+    entry["retained_roots"] = {
+        str(tmp_path / "directory.key"): {
+            "kind": "directory_key",
+            "refs": ["generation"],
+        }
+    }
     inventory = json.loads((tmp_path / entry["inventory"]).read_bytes())
     local = reports["local"]
     audits = {row["ref"]: row for row in local["copies"]}
@@ -496,7 +502,7 @@ def test_scope_and_backend_must_be_independently_pinned(voters, field):
 
 
 @pytest.mark.parametrize(
-    "fault", ["quorum", "roster", "final", "retained", "oldkey", "keyring"]
+    "fault", ["quorum", "roster", "final", "retained", "detached", "oldkey", "keyring"]
 )
 def test_real_audit_failure_prevents_publication(voters, fault):
     h = voters
@@ -511,6 +517,9 @@ def test_real_audit_failure_prevents_publication(voters, fault):
         h.report.write_text(json.dumps(local))
     elif fault == "retained":
         del rolling["retained_directories"]
+    elif fault == "detached":
+        local = next(entry for entry in h.scope["scopes"] if entry["id"] == "local")
+        del local["retained_roots"]
     elif fault == "keyring":
         rolling["rolling"]["cluster-1"]["keyrings"]["1"].append("old")
     elif fault == "quorum":

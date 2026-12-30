@@ -160,6 +160,37 @@ def test_mounted_capture_inventory(captures, fault):
         )
 
 
+@pytest.mark.parametrize(
+    "change", [None, "new_generation", "pending", "credentials", "alias", "role"]
+)
+def test_fleet_rechecks_capture_root_after_collection(captures, change):
+    root, seed, copies = captures
+    paths = fleet.SnapshotPaths()
+    for row in copies:
+        paths.register(root, row, {})
+    policy = dict(directory_envelope_roots=[], repository_roots=[])
+    owners = fleet.check_mounts([("mount", policy, paths.paths)], {"mount"})
+    inventory = fleet.SnapshotPaths()
+    inventory.include(paths)
+    if change == "new_generation":
+        capture(root, "missed")
+    elif change == "pending":
+        (root / ".capturing-next").mkdir()
+    elif change == "credentials":
+        (seed.parent / "restored.tmp").touch()
+    elif change == "alias":
+        (root / "generations/alias").symlink_to(seed.parents[2])
+    elif change == "role":
+        activated_seed(root, "also-activated")
+    if change:
+        with pytest.raises((ValueError, OSError)):
+            fleet.verify_mounted_files(owners, {"mount"}, {}, inventory=inventory)
+    else:
+        assert owners[root] == "mount"
+        result = fleet.verify_mounted_files(owners, {"mount"}, {}, inventory=inventory)
+        assert result["verified_payloads"] == 4
+
+
 def test_live_directory_requires_seed_receipts(captures):
     root, _, _ = captures
     result = local.reconcile_directory_envelopes(

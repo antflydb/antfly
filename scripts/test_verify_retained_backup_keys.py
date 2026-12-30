@@ -845,6 +845,8 @@ def test_secondary_inventory_requires_covered_primary(tmp_path, capsys):
         ("new_envelope", 2, "directory_envelope_contents_changed"),
         ("late_rotation", 2, "unverified_directory_envelope"),
         ("bad_digest", 2, "unverified_directory_envelope"),
+        ("active_checkpoint", 2, "unverified_directory_envelope"),
+        ("invalid_checkpoint_inventory", 2, "unverified_directory_envelope"),
         ("symlink", 2, "invalid_directory_envelope_layout"),
         ("empty", 2, "empty_directory_envelope_root"),
         ("aliased_entry", 2, "unexpected_directory_envelope_path"),
@@ -1097,6 +1099,13 @@ def test_directory_envelope_coverage(
             "store_id": "12" * 16 if scenario == "shared_store_id" else digest[:32],
             "wrapping_key_id": "old" if requested == second else "successor",
         }
+        if requested == first:
+            if scenario == "active_checkpoint":
+                report["pinned_checkpoints"] = [
+                    {"wrapping_key_id": "retired", "pins": 1}
+                ]
+            elif scenario == "invalid_checkpoint_inventory":
+                report["pinned_checkpoints"] = False
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(report))
 
     inventory = tmp_path / "inventory.json"
@@ -6202,6 +6211,12 @@ def interrupt_staging_after_rename(patch, dest):
         "cancel_published",
         "cancel_marker_changed",
         "cancel_terminal_changed",
+        "admission_rows",
+        "admission_bytes",
+        "admission_signal",
+        "admission_deadline",
+        "admission_before_rename",
+        "admission_after_rename",
         "interrupted_transfer",
         "interrupted_sync",
         "interrupted_corrupt",
@@ -6428,6 +6443,90 @@ def test_stage_signed_generation(native_inventory, tmp_path, monkeypatch, capsys
         str(tmp_path / "shards"),
         *extra,
     ]
+    if case.startswith("admission_"):
+        import signal
+
+        size = sum(path.stat().st_size for path in reports)
+        if case == "admission_bytes":
+            for flags in ([], ["--dry-run"]):
+                assert (
+                    staging.main([*arguments, "--max-bytes", str(size - 1), *flags])
+                    == 2
+                )
+                assert not capsys.readouterr().out
+                assert not dest.exists()
+            assert staging.main([*arguments, "--max-bytes", str(size)]) == 0
+            assert json.loads(capsys.readouterr().out)["status"] == "staged"
+            return
+
+        if case in ("admission_before_rename", "admission_after_rename"):
+            # The final independent inventory check can block across the
+            # deadline. Keep the marker until a fresh invocation verifies
+            # either side of the atomic refs rename.
+            renamed = case == "admission_after_rename"
+            publish = staging.NativeStage.publish
+            now = 100.0
+
+            def late_validation(workspace, validate):
+                def delayed():
+                    nonlocal now
+                    result = validate()
+                    if (dest / "refs").exists() == renamed:
+                        now += 31
+                    return result
+
+                return publish(workspace, delayed)
+
+            with monkeypatch.context() as fault:
+                fault.setattr(staging.time, "monotonic", lambda: now)
+                fault.setattr(staging.NativeStage, "publish", late_validation)
+                assert staging.main([*arguments, "--timeout-seconds", "30"]) == 2
+                assert not capsys.readouterr().out
+            assert (dest / "refs").exists() == renamed
+            assert list(dest.glob(".antfly-stage-*"))
+            rechecking = True
+            assert staging.main([*arguments, "--resume"]) == 0
+            assert "verify-manifest" in checked and "verify" in checked
+            assert json.loads(capsys.readouterr().out)["status"] == "staged"
+            assert (dest / "refs/daily").read_bytes() == original
+            return
+
+        turn = [*arguments, "--max-rows", "1", "--timeout-seconds", "30"]
+        if case == "admission_rows":
+            assert staging.main(turn) == 3
+            assert json.loads(capsys.readouterr().out)["status"] == "pending"
+        else:
+            # A deferred signal or expiry after a synced blob preserves
+            # the exact first generation, never an unverified reference.
+            saved = signal.getsignal(signal.SIGTERM)
+            write = staging.NativeStage.blob
+            now = 100.0
+
+            def interrupt(*args, **kwargs):
+                nonlocal now
+                result = write(*args, **kwargs)
+                if case == "admission_signal":
+                    assert signal.getsignal(signal.SIGTERM) != saved
+                    signal.raise_signal(signal.SIGTERM)
+                else:
+                    now += 31
+                return result
+
+            with monkeypatch.context() as fault:
+                fault.setattr(staging.time, "monotonic", lambda: now)
+                fault.setattr(staging.NativeStage, "blob", interrupt)
+                assert staging.main(turn) == 2
+                assert not capsys.readouterr().out
+            assert signal.getsignal(signal.SIGTERM) == saved
+
+        assert not (dest / "refs").exists()
+        (blob,) = (dest / "blobs/sha256").iterdir()
+        inode = blob.stat().st_ino
+        assert staging.main([*turn, "--resume"]) == 0
+        assert json.loads(capsys.readouterr().out)["status"] == "staged"
+        assert blob.stat().st_ino == inode
+        assert (dest / "refs/daily").read_bytes() == original
+        return
     if case.startswith("stale_signature_"):
         (inventory.parent / copy["signature_set"]).write_bytes(b"stale!")
         mode = (

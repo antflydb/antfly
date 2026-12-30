@@ -269,6 +269,7 @@ class _Cut:
             and self.expected.keys() <= self.roster.files.keys(),
             "retirement scan exceeds byte budget",
         )
+        self.max_archive_bytes = limits["max_bytes"] - total
         self.binding = digest(
             [[str(path), list(generation)] for path, generation in self.pins]
         )
@@ -320,6 +321,7 @@ class _Cut:
             expect_plan_sha256=spec["plan_sha256"],
             check_current=self.check,
             deadline=self.deadline,
+            max_archive_bytes=self.max_archive_bytes,
         )
         self.check()
         require(
