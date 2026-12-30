@@ -47236,7 +47236,13 @@ pub const DB = struct {
             const promoted = promote: {
                 try self.lockApplyForPortableRuntime();
                 defer self.core.unlockApply();
-                if (self.core.graphIndex(cfg.name) == null) break :promote false;
+                const existing = self.core.graphIndex(cfg.name) orelse break :promote false;
+                if (std.mem.eql(u8, existing.config.config_json, cfg.config_json)) break :promote false;
+                // A repair may still need its original definition to certify
+                // the selected candidate or restore the previous generation.
+                if (!try self.beginIndexRepairLease(cfg.name)) return error.IndexRepairInProgress;
+                defer self.endIndexRepairLease(cfg.name);
+                if (try self.indexRepairIdForIndex(self.alloc, cfg.name) != null) return error.IndexRepairInProgress;
                 var read = try self.core.store.beginProbeTxn();
                 defer read.abort();
                 try self.requireOnlineArtifactCatalogMutableWithContextLocked(&read, context);
@@ -221522,6 +221528,27 @@ fn testDagFieldActivation(origin: enum { empty, populated, promotion, repaired }
         var progress = (try apply_state.loadProgress(alloc, db.core.store, cfg.name)).?;
         try std.testing.expectEqual(types.indexConfigHash(db.core.index_manager.get(cfg.name).?.*), progress.config_hash);
         try std.testing.expect(progress.config_hash != types.indexConfigHash(cfg));
+
+        if (adopted != null) {
+            {
+                try std.testing.expect(try db.beginIndexRepairLease(cfg.name));
+                defer db.endIndexRepairLease(cfg.name);
+                try std.testing.expectError(error.IndexRepairInProgress, db.admitManagedIndex(cfg));
+            }
+            const manager = db.core.index_manager;
+            const path = try manager.activeIndexPath(cfg.name);
+            defer alloc.free(path);
+            const context = manager.generationContext();
+            var physical = try index_generation_manifest.loadReadyWithStorage(context, alloc, path, null, cfg.name, progress.config_hash);
+            defer physical.deinit(alloc);
+            const write = index_generation_manifest.writeReadyForPhysicalFormatWithStorage;
+            // Even a valid replacement with the old definition must match
+            // the physical generation opened before promotion.
+            const other: u128 = if (physical.generation_id == 1) 2 else 1;
+            try write(context, alloc, path, other, cfg.name, progress.config_hash, physical.ready_applied_sequence, physical.physical_format);
+            try std.testing.expectError(error.IndexRootPointerChanged, db.admitManagedIndex(cfg));
+            try write(context, alloc, path, physical.generation_id, cfg.name, progress.config_hash, physical.ready_applied_sequence, physical.physical_format);
+        }
 
         // An unrelated checkpoint must roll back both the in-memory change
         // and the catalog write. A failed attempt cannot consume the fence.

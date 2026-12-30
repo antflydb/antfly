@@ -4211,6 +4211,8 @@ pub const IndexManager = struct {
         relation_drops: types.GraphRelationDrops = .{},
 
         read_owner: ?*GraphReadOwner = null,
+        /// Physical identity retained at open or successful repair adoption.
+        ready_identity: ?[32]u8 = null,
         /// Volatile source refresh frontier for enrichment adjacency. Protected
         /// by apply_mutex; never certifies consumer completion or replay retention.
         /// A recreated/reopened generation starts from its durable checkpoint.
@@ -15170,6 +15172,10 @@ pub const IndexManager = struct {
         if (coverageGenerationForConfig(entry.config) != coverageGenerationForConfig(cfg) or
             !try @import("../../../api/index_metadata.zig").isDagPromotion(self.alloc, entry.config.config_json, cfg.config_json)) return false;
         const old = entry.config;
+        const live = try self.activeIndexSelectionForConfig(old);
+        defer self.alloc.free(live.path);
+        if (!std.mem.eql(u8, live.path, entry.rebuild_root_path) or
+            !std.meta.eql(live.graph_ready, entry.ready_identity)) return error.IndexRootPointerChanged;
         const json = try self.alloc.dupe(u8, cfg.config_json);
         errdefer self.alloc.free(json);
         entry.config.config_json = json;
@@ -15179,6 +15185,7 @@ pub const IndexManager = struct {
         try self.persistCatalogWithAtomicMutation(store, null, .{ .dag_promotion = .{
             .prior_hash = types.indexConfigHash(old),
             .config = &entry.config,
+            .ready = live.graph_ready,
         } });
         self.alloc.free(old.config_json);
         return true;
@@ -17966,6 +17973,10 @@ pub const IndexManager = struct {
             .dense_vector => |*dense| {
                 if (native and !dense.index.experimentalPostingWalAuthoritative()) return error.InvalidIndexRootPointer;
                 dense.native_physical_v2 = native;
+            },
+            .graph => |*graph| {
+                if (native) return error.InvalidIndexRootPointer;
+                graph.ready_identity = manifest.identity(replacement_relative_path);
             },
             else => if (native) return error.InvalidIndexRootPointer,
         }
@@ -27658,7 +27669,64 @@ pub const IndexManager = struct {
         return (try self.activeIndexSelectionForConfig(cfg)).path;
     }
 
-    const ActiveIndexSelection = struct { path: []u8, native_v2: bool = false };
+    /// The immutable READY file describes the physical graph built by repair.
+    /// An integrity-only promotion changes its logical policy in the catalog.
+    /// Bind the two in the same primary commit as the new replay checkpoint,
+    /// without rewriting READY or including receiver-local data in the schema.
+    const PromotedGraph = struct {
+        const prefix = "\x00\x00__metadata__:dag_ready_v1:";
+        const Hash = std.crypto.hash.sha2.Sha256;
+
+        fn key(name: []const u8) [prefix.len + 32]u8 {
+            var out: [prefix.len + 32]u8 = undefined;
+            @memcpy(out[0..prefix.len], prefix);
+            Hash.hash(name, out[prefix.len..], .{});
+            return out;
+        }
+
+        fn remove(txn: anytype, name: []const u8) !void {
+            txn.delete(&key(name)) catch |err| if (err != error.NotFound) return err;
+        }
+
+        fn seal(root: u128, cfg: types.IndexConfig, generation: u64, ready: [32]u8) ![48]u8 {
+            if (root == 0 or generation == 0) return error.ArtifactRepairRequired;
+            var material: [72]u8 = undefined;
+            std.mem.writeInt(u128, material[0..16], root, .little);
+            std.mem.writeInt(u64, material[16..24], coverageGenerationForConfig(cfg), .little);
+            std.mem.writeInt(u64, material[24..32], types.indexConfigHash(cfg), .little);
+            std.mem.writeInt(u64, material[32..40], generation, .little);
+            @memcpy(material[40..], &ready);
+            var value: [48]u8 = undefined;
+            @memcpy(value[0..16], material[0..16]);
+            Hash.hash(&material, value[16..], .{});
+            return value;
+        }
+    };
+
+    fn verifyPromotedGraph(self: *const IndexManager, cfg: types.IndexConfig, ready: ?[32]u8) !void {
+        const mismatch = error.IndexGenerationManifestMismatch;
+        const store = self.primary_store orelse return if (ready == null) {} else mismatch;
+        var txn = try store.beginProbeTxn();
+        defer txn.abort();
+        const raw = txn.get(&PromotedGraph.key(cfg.name)) catch |err| {
+            if (err != error.NotFound) return err;
+            return if (ready == null) {} else mismatch;
+        };
+        if (raw.len != 48) return mismatch;
+        const value = raw[0..48].*;
+        // Native snapshots flatten graph files to the canonical path on
+        // a new root. Loss of the selected pointer on this root is an error.
+        if (ready == null) {
+            if (std.mem.readInt(u128, value[0..16], .little) == self.artifact_projection_root) return error.InvalidIndexRootPointer;
+            return;
+        }
+        const progress = (try apply_state.loadProgressTxn(&txn, cfg.name)) orelse return mismatch;
+        if (progress.config_hash != types.indexConfigHash(cfg)) return mismatch;
+        const expected = try PromotedGraph.seal(self.artifact_projection_root, cfg, progress.generation, ready.?);
+        if (!std.mem.eql(u8, &expected, &value)) return mismatch;
+    }
+
+    const ActiveIndexSelection = struct { path: []u8, native_v2: bool = false, graph_ready: ?[32]u8 = null };
 
     /// Pin path and format to one locator and one ready manifest before the
     /// backend can create files. A crash between the native manifest and v2
@@ -27669,17 +27737,18 @@ pub const IndexManager = struct {
         if (comptime builtin.os.tag == .freestanding) return .{ .path = canonical_path };
         var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
         defer io_impl.deinit();
-        const pointer = (try self.readIndexRootPointer(io_impl.io(), canonical_path, cfg.name)) orelse return .{ .path = canonical_path };
+        const pointer = (try self.readIndexRootPointer(io_impl.io(), canonical_path, cfg.name)) orelse {
+            if (cfg.kind == .graph) try self.verifyPromotedGraph(cfg, null);
+            return .{ .path = canonical_path };
+        };
         defer self.alloc.free(pointer.relative);
         const active_path = try std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ self.base_path, pointer.relative });
         errdefer self.alloc.free(active_path);
-        var manifest = index_generation_manifest.loadReadyWithStorage(
+        var manifest = index_generation_manifest.loadNamedWithStorage(
             self.generationContext(),
             self.alloc,
             active_path,
-            null,
             cfg.name,
-            types.indexConfigHash(cfg),
         ) catch |err| switch (err) {
             error.FileNotFound, error.InvalidIndexGenerationManifest => {
                 if (pointer.native_v2) return error.InvalidIndexRootPointer;
@@ -27692,8 +27761,13 @@ pub const IndexManager = struct {
         if (native != pointer.native_v2) return error.InvalidIndexRootPointer;
         if (native and (cfg.kind != .dense_vector or !try self.hasNativePostingAuthority(active_path, cfg.name)))
             return error.InvalidIndexRootPointer;
+        const ready = if (cfg.kind == .graph) manifest.identity(pointer.relative) else null;
+        if (manifest.config_hash != types.indexConfigHash(cfg)) {
+            if (ready == null) return error.IndexGenerationManifestMismatch;
+            try self.verifyPromotedGraph(cfg, ready);
+        }
         self.alloc.free(canonical_path);
-        return .{ .path = active_path, .native_v2 = native };
+        return .{ .path = active_path, .native_v2 = native, .graph_ready = ready };
     }
 
     fn relativeRepairIndexRootForActivePath(self: *const IndexManager, name: []const u8, active_path: []const u8) ![]u8 {
@@ -28894,7 +28968,8 @@ pub const IndexManager = struct {
                     graph_cfg.shorthand_asset = null;
                 }
 
-                const path = try self.activeIndexPathForConfig(cfg);
+                const selection = try self.activeIndexSelectionForConfig(cfg);
+                const path = selection.path;
                 defer self.alloc.free(path);
 
                 const forward_path = try std.fmt.allocPrint(self.alloc, "{s}/forward", .{path});
@@ -28946,6 +29021,7 @@ pub const IndexManager = struct {
                 errdefer if (apply_mutex_owned) self.destroyIndexApplyMutex(apply_mutex);
 
                 var entry = GraphIndex{
+                    .ready_identity = selection.graph_ready,
                     .apply_mutex = apply_mutex,
                     .config = cloned_cfg,
                     .edge_type_configs = graph_cfg.edge_type_configs,
@@ -29178,7 +29254,7 @@ pub const IndexManager = struct {
 
     const CatalogProjection = union(enum) {
         dense_target: struct { name: []const u8, value: u64 },
-        dag_promotion: struct { prior_hash: u64, config: *const types.IndexConfig },
+        dag_promotion: struct { prior_hash: u64, config: *const types.IndexConfig, ready: ?[32]u8 },
     };
 
     fn persistCatalogWithAtomicMutation(
@@ -29202,7 +29278,11 @@ pub const IndexManager = struct {
                 try @import("../../../graph/dag_authority.zig").SourceFence.requireWritable(&txn);
                 const namespace = (try @import("../doc_identity.zig").loadNamespaceTxn(&txn)) orelse return error.GraphConstraintNotReady;
                 try @import("../artifact_publication.zig").LocalDagBinding.requireDeclaredForProducer(self.alloc, &txn, @import("../online_source_contract.zig").namespaceBytes(namespace), cfg.name, coverageGenerationForConfig(cfg), cfg.config_json);
-                try apply_state.rebindProjectionConfigTxn(&txn, cfg.name, promotion.prior_hash, types.indexConfigHash(cfg));
+                const generation = try apply_state.rebindProjectionConfigTxn(&txn, cfg.name, promotion.prior_hash, types.indexConfigHash(cfg));
+                if (promotion.ready) |ready| {
+                    const value = try PromotedGraph.seal(self.artifact_projection_root, cfg, generation orelse return error.ArtifactRepairRequired, ready);
+                    try txn.put(&PromotedGraph.key(cfg.name), &value);
+                }
             },
         };
         if (atomic_mutation) |mutation| switch (mutation) {
@@ -29394,6 +29474,7 @@ pub const IndexManager = struct {
         }
         try @import("../relational/integrity/topology.zig").requireUnfencedOrUnchanged(&txn, index_catalog_key, data);
         try @import("../artifact_projection_certificate.zig").remove(&txn, excluded_name);
+        try PromotedGraph.remove(&txn, excluded_name);
         try txn.put(index_catalog_key, data);
         if (delete_scope) |scope| try txn.deleteIndexCatalogScope(scope);
         var retiring_names: std.ArrayList([]const u8) = .empty;
@@ -46015,6 +46096,73 @@ test "native pointer validation reads authority through configured storage" {
         defer alloc.free(selected);
         try std.testing.expectEqualStrings(relative, selected);
     }
+}
+
+test "db DAG catalog activation accepts only the promoted receiver and physical graph generation" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const cfg: types.IndexConfig = .{
+        .name = "taxonomy",
+        .kind = .graph,
+        .config_json =
+        \\{"edge_types":[{"name":"broader","field":"parents","topology":"dag"}]}
+        ,
+        .coverage_generation = 41,
+    };
+    const relative = ".repair-shadow-9/indexes/taxonomy";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(root);
+    const path_z = try alloc.dupeSentinel(u8, root, 0);
+    defer alloc.free(path_z);
+    var store = try docstore_mod.DocStore.open(alloc, path_z, .{});
+    defer store.close();
+    var manager = try IndexManager.init(alloc, root);
+    defer manager.deinit();
+    manager.primary_store = &store;
+    manager.artifact_projection_root = 19;
+    const target = try std.fs.path.join(alloc, &.{ root, relative });
+    defer alloc.free(target);
+    const canonical = try manager.indexPath(cfg.name);
+    defer alloc.free(canonical);
+    const context = manager.generationContext();
+    const write = index_generation_manifest.writeReadyForPhysicalFormatWithStorage;
+    try write(context, alloc, target, 9, cfg.name, 17, 13, .legacy_lsm);
+    try manager.writeActiveIndexRootPointer(canonical, relative);
+    const checkpoint: apply_state.ProjectionCheckpoint = .{
+        .applied_sequence = 18,
+        .generation = 2,
+        .config_hash = types.indexConfigHash(cfg),
+    };
+    try apply_state.saveProjectionCheckpoint(&store, cfg.name, checkpoint);
+    const mismatch = error.IndexGenerationManifestMismatch;
+    try std.testing.expectError(mismatch, manager.activeIndexSelectionForConfig(cfg));
+    const binding = IndexManager.PromotedGraph;
+    var manifest = try index_generation_manifest.loadReadyWithStorage(context, alloc, target, 9, cfg.name, 17);
+    defer manifest.deinit(alloc);
+    const bound = try binding.seal(manager.artifact_projection_root, cfg, checkpoint.generation, manifest.identity(relative));
+    try store.put(&binding.key(cfg.name), &bound);
+    const active = try manager.activeIndexSelectionForConfig(cfg);
+    defer alloc.free(active.path);
+    try std.testing.expectEqualStrings(target, active.path);
+    // Matching catalog and checkpoint hashes alone cannot bless a different
+    // receiver, coverage generation or same-path replacement.
+    manager.artifact_projection_root += 1;
+    try std.testing.expectError(mismatch, manager.activeIndexSelectionForConfig(cfg));
+    manager.artifact_projection_root -= 1;
+    var other = cfg;
+    other.coverage_generation += 1;
+    try std.testing.expectError(mismatch, manager.activeIndexSelectionForConfig(other));
+    try write(context, alloc, target, 10, cfg.name, 17, 13, .legacy_lsm);
+    try std.testing.expectError(mismatch, manager.activeIndexSelectionForConfig(cfg));
+    try write(context, alloc, target, 9, cfg.name, 17, 13, .legacy_lsm);
+    var successor = checkpoint;
+    successor.generation += 1;
+    try apply_state.saveProjectionCheckpoint(&store, cfg.name, successor);
+    try std.testing.expectError(mismatch, manager.activeIndexSelectionForConfig(cfg));
+    try manager.clearActiveIndexRootPointer(canonical);
+    try std.testing.expectError(error.InvalidIndexRootPointer, manager.activeIndexSelectionForConfig(cfg));
 }
 
 test "native pointer validation rejects interrupted activation and preserves legacy generations" {
