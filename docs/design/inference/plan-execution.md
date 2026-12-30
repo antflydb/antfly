@@ -1461,6 +1461,78 @@ kernels.
   (pending in the next batch): LightOnOCR-3-4B gives the same text at
   1,074 ms against 1,075.
 
+## CUDA and model environment switches, 2026-12-30
+
+Each CUDA and model-level case now has one route. The switches that picked an
+alternative kernel or route, or overrode a tuning threshold, are gone: each
+keeps its default, and thresholds are named defaults or fields that tests set
+(`k_quant_plane_min_rows`, `test_exact_f32_gliner_boundary`). Metal switches
+are counted here but belong to the Metal sweep.
+
+The inventory counts the `ANTFLY_CUDA_*`, `ANTFLY_INFERENCE_*`,
+`ANTFLY_GEMMA*`, `ANTFLY_INKLING2_*`, `ANTFLY_PARAKEET_*` and `ANTFLY_LIGHTON*`
+names under `src/` and `lib/tile`:
+
+| | Names |
+|---|---:|
+| plan-2106 2ad8251590 | 904 |
+| After kernelclean's deletions (Q16 flash prefill, generated Q6_K argmax, Memorilla fast prefill, the LightOn prefill DSO) | 879 |
+| Deleted in this sweep | 322 |
+| Left | 557 |
+
+The 322 deleted names, by kind:
+
+| Kind | Examples | Action |
+|---|---|---|
+| Route or kernel switch | Q4_0 tile8/tile4_w4/rows8_c4/tile16 variants, `QMATMUL_VARIANT`, fused BF16 gate-up, RMSNorm BF16 mirror, fast/wide/shared GQA decode, GQA prefill profile and MMA flags, gated decoder block, token-tensor decode, prepared decoder slots, Florence opt-ins, DeBERTa modes, seq2seq overrides, host-attention and planned fallbacks, broker kill switches | Default kept, alternative deleted |
+| Tuning threshold | cuBLASLt workspace and min-ops, plan-cache entries, deferred-free budget, prefill coalescing, turboquant minimum tokens, K-quant plane rows, Parakeet TDT batch and window | Named default |
+| Diagnostic | device KV and route traces, dispatch stats, capture param/tensor/probe traces, stream profiles, Gemma 4 memory and plan-cache stats, prompt snapshots, broker traces, memory breakdown, Florence debug stats | Deleted with the code it printed |
+| Documented route switch | `TURBOQUANT_SPLIT_ATTENTION` and `GQA_PREFILL_PROFILE` (in the reference since v0.3.0; CHANGELOG notes the removal), EmbeddingGemma 2 cuDNN, BF16 prefix attention, the 1 MiB source-bias workspace | Default kept; reference updated |
+
+No deleted opt-in had a doc or commit claiming it faster when set, so nothing
+was promoted. The fused BF16 gate-up pair, the RMSNorm BF16 mirror, the PLE
+F32-to-BF16 upload, Q4_0 tile8 and tile4_w4 decode, the QMATMUL r2c4/r2c8/r4c4
+variants, E4B L2 prefetch, the fused PLE RMS-embedding gather and the opt-in
+gated decoder block lose their host routes. Their kernels are still in the
+CUDA images: dropping the exports (`linear_q4_0_*_tile8`, `*_tile4_w4`,
+`linear_q4_0_q8_1_f32_tile4_w8_rows8_c4`, the pair-activation rows16/rows8
+leaves, `antfly_gemma4_e4b_{head,pair,down}_prefetch_l2`,
+`antfly_rms_norm_add_weighted_embedding_i32_q6_k_f32`, the Q4_0 tile16 argmax
+heads) is for the image owner. No image changed.
+
+The 557 left:
+
+| Group | Names | Why it stays |
+|---|---:|---|
+| Metal | 141 | The Metal sweep |
+| LightOnOCR-3 | 92 | Its shared decode is being changed |
+| Speculative decoding and MTP | 53 | The speculative-round owner |
+| Vision encoder | 44 | The vision block owner |
+| Inkling 2 | 37 | Row-of-eight and planned-step relaunch work in flight |
+| Audio front end and encoders | 26 | The audio owner |
+| CUDA plan arena, frames and temporary cache | 16 | The plan memory owner |
+| Routed experts | 12 | The MoE block owner |
+| Generated attention decode and score prework | 11 | kernelclean deletes them after measuring |
+| A4B resident and text-prefill chunks | 7 | Not decided yet: A4B resident against plan default |
+| Whole-model decode replay (`DECODE_GRAPH_REPLAY`, `CAPTURE_FORCE_KV_CAPACITY`, `CAPTURE_MIN_ALLOC_SEQ`, `GEMMA4_ADAPTIVE_REPLAY_CAPACITY`) | 4 | Configure a non-plan route; the non-plan audit decides |
+| Plan rollout (`PLAN`, `PLAN_ARCHITECTURES`, `PLAN_SAFE_ARCHITECTURES`, `PLAN_CARRY_FRAMES`, `PLAN_STREAM_NODES`, `PLAN_CACHE_*`, `PLANNED_BATCH*`, `PLANNED_STEP_RESERVE_TOKENS`, `GEMMA4_NATIVE_PLAN`) | 12 | Select plan against non-plan per architecture while models move |
+| Attention matching (`ATTENTION_MATCH_*`, `RESIDENT_ATTENTION_MATCH`) | 31 | A research feature whose knobs are its interface |
+| Qwen 3.5 recurrent core, gated-delta tile, LightOn K2560 head | 3 | LightOnOCR-3's recurrent path |
+| Real configuration | 21 | Library paths, backends, worker and supervisor, server URL, memory budget, CPU threads, BLAS, JIT mode, read batching, PJRT/XLA plugins, the native INT8 prefill option from the guides, JSON token-id output |
+| Test and bench harness | 22 | Test filters, fixture paths, bench switches |
+| C macro names, not env reads | 7 | `ANTFLY_CUDA_RMS_NORM_*_PARAMS` and the Q4/Q8 schedule macro prefix |
+| Diagnostics kept | 18 | Below |
+
+Diagnostics kept: `PLAN_STATS`, `PLAN_TRACE_SEGMENTS`, `PLAN_STEP_MATCH` and
+`PLAN_PROFILE_SYNC` (plan stats and planned-step diagnostics), and
+`TRACE_GATED_BLOCK_DECLINE` (decline trace). The per-op timing profiles
+(`CUDA_PREFILL_PROFILE` with its interval, `CUDA_PROFILE_DECODE`,
+`CUDA_PROFILE_PREFILL_OPS`, `CUDA_LAZY_PROFILE`, `READ_PROFILE`,
+`CUDA_PLE_GATE_PREFILL_PROFILE`, `PROFILE_TRANSCRIPTION`), `MEMORY_TRACE`,
+`PARAKEET_TDT_TRACE` and the `cuda_info` RMSE tool's two settings also stay,
+because current kernel attribution recipes read them. They should become
+dev-CLI flags.
+
 ## Development CLI
 
 Model-specific measurement tools run as `antfly-inference-dev <architecture>
