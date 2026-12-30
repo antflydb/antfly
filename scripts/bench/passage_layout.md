@@ -3091,3 +3091,67 @@ positive scan, topology and directory calls and bytes on the same
 published full checkpoint. Delta and compacted delta counts are separate.
 The counters cover the process lifetime, including close. Inspect the
 event order to establish whether a publication occurred during ingestion.
+
+At 300 read IOPS with 896 MiB, the four runs produced these results. The serving p95 covers the separate active database. The last four columns measure the newly indexed database.
+
+| Configuration | Searchable s | Rows/s | Load reads | Served / skipped | Serving p95 ms | First p95 ms | Settled p95 ms | Reopened p95 ms | Repeat p95 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Pooled | 97.49 | 672 | 25,826 | 195 / 0 | 105.1 | 2400.5 | 1796.2 | 1307.6 | 9.0 |
+| Planner requested | 87.00 | 753 | 22,459 | 175 / 0 | 104.3 | 2197.6 | 1591.8 | 1187.6 | 9.4 |
+| Planner requested with navigation | 139.13 | 471 | 38,452 | 279 / 0 | 98.5 | 2401.8 | 1704.5 | 1300.2 | 10.0 |
+| Navigation | 77.65 | 844 | 19,997 | 156 / 0 | 109.1 | 2391.2 | 1614.5 | 1208.0 | 10.0 |
+
+All 805 scheduled serving queries completed without skips or errors. The four builds returned
+identical ordered results, including after maintenance and reopen.
+Exhaustive synthetic recall was 556/800 at 20 and 2,707/4,000 at 100.
+Each run published two full checkpoints totaling 44,579,875 bytes.
+Neither planner arm recorded any page, scan or directory advice. This schedule builds initial
+bases and does not require a rewrite over populated predecessors. The driver rejected both
+planner results as unverified. No arm evicted a table index, with roughly
+11 MiB retained. This fixture tests concurrent serving and recovery,
+but cannot establish the benefit of retaining hundreds of MiB of indexes
+or planning a rewrite over existing segments.
+
+The combined arm issued 12,626 more load reads than the control.
+At the device cap this costs about 42 seconds, close to the 41.6-second
+convergence difference. One run per arm cannot attribute that difference
+to the flags. A sustained test needs a populated base and incremental
+updates, with evidence of both cache churn and a planned full rewrite.
+
+### Locating the residual device reads
+
+The Linux test worker partitions the existing single-request
+`ANTFLY_BENCH_RETAINED_STAGE_IO=1` measurements at synchronous boundaries.
+Nested payload reads leave the rerank bucket while they run. Exiting a
+nested scope restores its parent. The observer checks that stage reads
+and bytes sum to the device totals. Older three-bucket receipts remain
+readable on their own. The comparator rejects mixed layouts.
+
+The following additional cold process repeated the 68-query pooled
+control. Its 136 ordered results matched the reference. These are cgroup
+device charges during each interval, including concurrent helper I/O.
+They do not identify individual files.
+
+| Stage | First reads | Repeat reads | First MiB | Repeat MiB |
+|---|---:|---:|---:|---:|
+| Document filter | 1 | 0 | 0.0 | 0.0 |
+| Map constraints to vector IDs | 1,403 | 0 | 196.8 | 0.0 |
+| Traversal and route selection | 109,347 | 92,772 | 2194.6 | 1500.5 |
+| Rerank outside payload reads | 46,345 | 4 | 181.1 | 0.0 |
+| Vector payloads | 10,842 | 10,495 | 67.7 | 66.0 |
+| Hit identity and ordinal resolution | 5,609 | 5,010 | 233.7 | 157.3 |
+| Projected document loads | 6,481 | 6,214 | 173.5 | 101.0 |
+| Remaining request work | 11,857 | 11,631 | 79.3 | 45.4 |
+
+Traversal and route selection accounted for 57.0% of 191,885 first-pass
+reads and 73.6% of 126,126 repeat reads. The profile averaged 2,048
+leaves explored and 154 rerank candidates per query in both passes.
+Rerank reads outside payload fetching fell from 46,345 to four. The
+traversal interval still incurred 92,772 reads on repeat. Drill into
+routing, posting validation and reading selected leaves separately
+before changing quantization or effort.
+
+The instrumented process measured 993 / 604 ms p95. Additional device
+sampling changes timing, so compare the cache policies using the
+matched runs above. All results here are diagnostics. Qualification
+immediately after ingestion with shipping defaults remains open.
