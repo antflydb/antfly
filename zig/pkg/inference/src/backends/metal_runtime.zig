@@ -44556,7 +44556,7 @@ test "metal native planned q8_0 attention ffn ple block matches decomposed" {
     }
 }
 
-test "metal native flash prefill direct KV is bounded, counted, and disable-wins" {
+test "metal native flash prefill direct KV is bounded and counted when the model enables it" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
@@ -44566,6 +44566,9 @@ test "metal native flash prefill direct KV is bounded, counted, and disable-wins
             defer antfly_metal_decode_runtime_destroy(runtime);
             defer _ = antfly_metal_decode_runtime_reset_state(runtime);
             if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
+            // Direct contiguous K/V is a model-scoped choice (the prefill SG
+            // route a model turns on); without it the page lookup serves.
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_configure_prefill_sg(runtime, @intFromBool(expect_direct)));
 
             const q_len: usize = 8;
             const kv_tokens: usize = 16;
@@ -51144,6 +51147,8 @@ test "metal native decoder runtime MPS linear transitions from planned encoder" 
     var provider = try metal_native_provider.MetalNativeProvider.create();
     defer provider.deinitOwned();
     const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
+    const previous_mps = antfly_metal_swap_dense_mps_linear_preference(runtime, true);
+    defer _ = antfly_metal_swap_dense_mps_linear_preference(runtime, previous_mps);
 
     const allocator = std.testing.allocator;
     const Mode = enum { f16_weights, f32_global, f32_slot };
