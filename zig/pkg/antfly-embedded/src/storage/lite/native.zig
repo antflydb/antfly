@@ -46284,6 +46284,82 @@ test "lite encrypted redo fold preserves the durable allocator recovery frontier
     try expectRedoDocument(&reopened, "row", "new redo value");
 }
 
+test "lite redo deferred reclamation publishes the synced slot to regionless readers before the next write" {
+    try expectReclaimedVisibility(false, false);
+}
+
+test "lite redo deferred reclamation publishes the synced slot to mapped readers before the next write" {
+    try expectReclaimedVisibility(true, false);
+}
+
+test "lite redo deferred reclamation reconciles a failed regionless hint before serving the synced slot" {
+    try expectReclaimedVisibility(false, true);
+}
+
+fn expectReclaimedVisibility(mapped: bool, fail_hint: bool) !void {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "redo-reclaim-visibility.aflite");
+    defer a.free(path);
+    var writer = try NativeFile.createWithRedoLog(a, io, path, .{ .indexed_reclamation = true }, 256 * 1024);
+    defer writer.close();
+    writer.test_region_unusable = !mapped;
+    var round: usize = 0;
+    while (round < 8) : (round += 1) {
+        var value_buf: [32]u8 = undefined;
+        const value = try std.fmt.bufPrint(&value_buf, "value-{d}", .{round});
+        try writer.beginTransaction();
+        try writer.putDocument("alpha", value);
+        try writer.commitTransaction();
+    }
+    try writer.checkpointRedoLog();
+    const before = writer.activeCheckpoint().commit_sequence;
+    _ = try writer.reclaimPagesForMaintenanceWithCancel(4096, null, false);
+    const reclaimed = writer.activeCheckpoint().commit_sequence;
+    try std.testing.expect(reclaimed > before);
+    // The tip follows the commit (the next commit's base, the connection's
+    // change detector); the durability watermark and its publication don't.
+    try std.testing.expectEqual(reclaimed, writer.committedSequence());
+    try std.testing.expect(writer.durableSequence() < reclaimed);
+    const slots = NativeFile.redoFrontierSlots(writer.page_cipher, writer.header);
+    if (mapped) {
+        try std.testing.expect((try writer.regionForInode()).?.readLogStateChecked().?.durable_sequence < reclaimed);
+    } else {
+        try std.testing.expect((try slots.readSyncedWithoutRegion(writer.file, io)).?.sequence < reclaimed);
+    }
+
+    // Hold writer ownership throughout. Reopening after writer close or
+    // another mutation would mask a stale shared or regionless watermark.
+    if (fail_hint) {
+        writer.test_fail_redo_visibility = error.InputOutput;
+        try std.testing.expectError(error.OutcomeUnknown, writer.sync());
+        try writer.reconcilePublicationUncertainty();
+    } else try writer.sync();
+    try std.testing.expectEqual(reclaimed, writer.durableSequence());
+    {
+        var reader = try NativeFile.openWithIo(a, io, path, .{ .read_only = true, .pin_read_checkpoint = true });
+        defer reader.close();
+        try std.testing.expectEqual(reclaimed, reader.committedSequence());
+        try expectRedoDocument(&reader, "alpha", "value-7");
+    }
+    if (mapped) {
+        const state = (try writer.regionForInode()).?.readLogStateChecked().?;
+        try std.testing.expectEqual(reclaimed, state.checkpoint_sequence);
+        try std.testing.expectEqual(reclaimed, state.durable_sequence);
+    } else {
+        const proof = (try slots.readSyncedWithoutRegion(writer.file, io)).?;
+        try std.testing.expectEqual(redo_log.Frontier{ .generation = 0, .sequence = reclaimed, .end_offset = 0 }, proof);
+    }
+    try writer.beginTransaction();
+    try writer.putDocument("beta", "two");
+    try writer.commitTransaction();
+    try std.testing.expect(writer.durableSequence() > reclaimed);
+    try expectRedoDocument(&writer, "alpha", "value-7");
+    try expectRedoDocument(&writer, "beta", "two");
+}
+
 // Ordinary maintenance reclaims without a durability barrier of its own; its
 // commit becomes durable only at the next barrier, so the durable watermark
 // must not claim it yet.
