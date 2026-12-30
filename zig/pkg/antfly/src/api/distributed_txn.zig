@@ -3289,7 +3289,6 @@ pub const ExternalAuthority = struct {
             if (current.revision <= before.revision or current.decision == null) return err;
             if (before.decision != null and !std.meta.eql(before.decision, current.decision))
                 return error.ExternalTransactionDecisionChanged;
-            if (action == .handoff and current.phase != .retired) return err;
             return current;
         };
     }
@@ -4064,7 +4063,7 @@ fn runExternalFanout(a: std.mem.Allocator, worker: ParticipantWorker, authority:
             }
             break :mask mask;
         },
-        .visibility => record.visibility,
+        .visibility => record.visibility | ~record.visibilityMask(),
         else => 0,
     };
     const session_vote = record.identity.kind == .session_commit and switch (operation) {
@@ -4383,8 +4382,9 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
                     // Include the coordinator only after every primary ACK.
                     try releaseParticipantReceipts(a, worker, authority, options, record, coordinator, owner, ids);
                 }
-                record = try authority.advanceDelivery(a, owner, record, .handoff);
-                return record;
+                // Handoff deletes the operation. Only its accepting writer
+                // can reconstruct the retired postimage from this command.
+                return authority.advance(authority.ptr, a, record, .handoff);
             },
         }
     }
@@ -15600,7 +15600,14 @@ test "distributed txn external coordinator freezes authority and resumes every l
             self.record.identity.plan_digest[0] ^= 1;
             return error.CatalogGenerationChanged;
         }
+        fn loseHandoff(raw: *anyopaque, a: std.mem.Allocator, prior: ExternalRecord, action: ExternalAction) anyerror!ExternalRecord {
+            const advanced = try advance(raw, a, prior, action);
+            // The other worker committed the handoff and removed the row.
+            if (action == .handoff) return error.SqlPreparedTransactionNotFound;
+            return advanced;
+        }
         fn raceAdvance(raw: *anyopaque, a: std.mem.Allocator, prior: ExternalRecord, action: ExternalAction) anyerror!ExternalRecord {
+            if (action == .handoff) return advance(raw, a, prior, action);
             // Another recovery worker wins the registry CAS just before us.
             // Use the real transition and a distinct commit version.
             var winner = action;
@@ -15678,7 +15685,7 @@ test "distributed txn external coordinator freezes authority and resumes every l
             if (request.route_fence != null and group == 2 and request.participants.len == 1) {
                 return acknowledgeOne(raw, allocator, group, table, .{ .txn_id = request.txn_id, .participant = request.participants[0], .route_fence = request.route_fence, .external_decision_owner = request.external_decision_owner });
             }
-            const retired = self.record.nativeRetirementMask();
+            const retired = self.record.nativeRetirementMask() | self.record.catalog_retired;
             try std.testing.expectEqual(@as(u64, 0), self.resolved & retired);
             try std.testing.expectEqual(self.record.mask(), self.resolved | retired);
             try std.testing.expect(self.record.phase == .resolved);
@@ -15793,6 +15800,49 @@ test "distributed txn external coordinator freezes authority and resumes every l
         const resumed = try recoverExternalTransaction(a, harness.worker(), harness.authority(), owner, 1000, .{});
         try std.testing.expectEqual(external_registry.Phase.retired, resumed.phase);
         try std.testing.expectEqual(@as(usize, 2), harness.catalog_attempts);
+
+        // Resume the published catalog with a drained lock-only predecessor.
+        // Only the other participant still owes row and full-index delivery.
+        var roster = manifest;
+        const locks = @import("antfly_local_sources").storage_pessimistic_lock_authority;
+        const spec: locks.Data.Spec = .{ .table_name = roster[1].table_name, .route = roster[1].route };
+        const scope = scoped.lock_scope.?;
+        roster[1].sql_locks = .{
+            .purpose = .resolution,
+            .binding = try spec.binding(.{ .home = .metadata, .group = 1, .incarnation = scope.backend.incarnation }),
+            .source = .{ .group = 1, .connection = @splat('a'), .nonce = @splat(4), .standalone = false, .lease = .{ .backend = scope.backend, .database = 1, .node = 9, .principal = binding.fence.principal, .expires_at_ms = 1000 } },
+            .transaction = scoped.txn_id,
+            .generation = 1,
+            .parent_command = scope.command,
+            .serial = 1,
+        };
+        scoped.commit_sync_level = .full_index;
+        scoped.manifest_digest = try external_registry.manifestDigest(a, &roster, scoped.metadata_incarnation);
+        const active: ExternalRecord = .{
+            .identity = scoped,
+            .participants = &roster,
+            .decision = .{ .status = .committed, .version = 20, .sync_level = .full_index },
+            .catalog_outcome = .published,
+            .phase = .active,
+            .was_prepared = true,
+            .votes = 3,
+            .activations = 3,
+            .catalog_retired = 2,
+            .native_lock_releases = 2,
+            .resolutions = 2,
+        };
+        var drained: Harness = .{ .record = active, .activated = 3, .visibility_retry = 1 };
+        const drain_owner = try scoped.owner(a);
+        try std.testing.expectError(error.EnrichmentWaitTimeout, recoverExternalTransaction(a, drained.worker(), drained.authority(), drain_owner, 1000, .{}));
+        try std.testing.expectEqual(1, drained.row_resolution_calls);
+        try std.testing.expectEqual(1, drained.visibility_calls);
+        try std.testing.expectEqual(0, drained.acknowledgements);
+        drained.visibility_retry = 0;
+        const finished = try recoverExternalTransaction(a, drained.worker(), drained.authority(), drain_owner, 1000, .{});
+        try std.testing.expectEqual(.retired, finished.phase);
+        try std.testing.expectEqual(1, finished.visibility);
+        try std.testing.expectEqual(1, drained.row_resolution_calls);
+        try std.testing.expectEqual(2, drained.visibility_calls);
     }
     {
         var expired: Harness = .{ .record = .{ .identity = identity, .participants = &manifest } };
@@ -15862,8 +15912,8 @@ test "distributed txn external coordinator freezes authority and resumes every l
         try std.testing.expectEqualDeep(before, successor.record);
         try std.testing.expectEqual(0, successor.activated | successor.resolved);
     }
-    // Concurrent recovery can overtake the initiating worker at every
-    // barrier. Join the winning decision without reapplying an acknowledged
+    // Concurrent recovery can overtake the initiating worker through
+    // visibility. Join the winning decision without reapplying an acknowledged
     // row or replacing the committed timestamp with our proposal.
     {
         var race: Harness = .{ .record = .{ .identity = session_identity, .participants = &manifest } };
@@ -15878,6 +15928,15 @@ test "distributed txn external coordinator freezes authority and resumes every l
         try std.testing.expectEqual(manifest.len, race.row_resolution_calls);
         try std.testing.expectEqual(manifest.len, race.visibility_calls);
         try std.testing.expectEqualDeep(race.record, done);
+
+        race = .{ .record = prepared };
+        authority.advance = Harness.loseHandoff;
+        try std.testing.expectError(error.SqlPreparedTransactionNotFound, recoverExternalTransaction(a, race.worker(), authority, session_owner, 1000, .{}));
+        try std.testing.expectEqual(.retired, race.record.phase);
+        authority.read = Harness.missing;
+        try std.testing.expectError(error.SqlPreparedTransactionNotFound, recoverExternalTransaction(a, race.worker(), authority, session_owner, 1000, .{}));
+        try std.testing.expectEqual(manifest.len, race.row_resolution_calls);
+        authority.read = Harness.read;
 
         // A domain conflict without durable progress remains a conflict.
         // A newer admission under the same key is never ours to deliver.
