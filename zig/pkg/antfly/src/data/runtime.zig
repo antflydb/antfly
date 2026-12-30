@@ -6871,12 +6871,7 @@ pub const ManagedCohortMount = struct {
             .classical_key = identity.public_key,
             .pq_key_id = pin.key_id,
         };
-        const message = try voter.message(cut);
-        const signer: CheckpointSigner.Owner = .{ .incarnation = identity.root_incarnation, .classical_public_key = identity.public_key };
-        const approval: CheckpointActivation.Approval = .{
-            .classical = try ed.sign(&message),
-            .pq = try signer.sign(self.alloc, io, server.write_source.replica_root_dir, pin.key_id, &message, .raft_checkpoint_policy_activation),
-        };
+        const approval = try CheckpointActivation.Approval.issue(self.alloc, io, server.write_source.replica_root_dir, voter, cut, &ed);
         if (try self.checkpointActivationEpoch(cut) != epoch) return error.CheckpointActivationChanged;
         return approval;
     }

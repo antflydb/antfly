@@ -4069,21 +4069,14 @@ pub const Replica = struct {
         try decision.validate(a, request.current);
         const installation = try self.installSuccessor(a, io, node, status, request, null);
         const slot = self.membership_slot orelse return error.PlacementNotReady;
-        const message = try decision.mountedMessage(a, request.current, &self.wal, status, slot.owner, recipients, .{
+        _ = try decision.mountedMessage(a, request.current, &self.wal, status, slot.owner, recipients, .{
             .selected = request.selection(),
             .recipient = installation.recipient(),
         });
         var root = try node.matchingRoot(a, io, request.ticket);
         defer std.crypto.secureZero(u8, &root.seed);
-        const signer: @import("../raft/transport/managed_checkpoint_signer.zig").Owner = .{
-            .incarnation = root.root_incarnation,
-            .classical_public_key = root.public_key,
-        };
         const voter = request.current.voters[@intCast(slot.owner.replica - 1)];
-        const result: checkpoint_activation.Approval = .{
-            .classical = try root.sign(&message),
-            .pq = try signer.sign(a, io, node.replica_root_dir, voter.pq_key_id, &message, .raft_checkpoint_policy_activation),
-        };
+        const result = try checkpoint_activation.Approval.issue(a, io, node.replica_root_dir, voter, decision.cut, &root);
         _ = try decision.verifyApproval(request.current, voter.node, &result);
         try request.floor.require(request.current.replacement());
         return result;
