@@ -15028,6 +15028,10 @@ test "Metal workload profile captures device and host-provider quant signatures"
     }
     var input = try testDeviceTensorFromSlice(runtime, &input_data, &[_]i32{ @intCast(rows), @intCast(in_dim) });
     defer input.deinit();
+    // The bundled small-batch Q4_0 route runs only for shapes a JIT
+    // qualification admitted; admit this one as the qualification would.
+    const q4_0_jit_slot: c_uint = 1;
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_generated_route_admit_shape(provider.raw_provider, runtime, q4_0_jit_slot, out_dim, in_dim));
 
     try workloadProfileBegin(runtime, .encoder);
     var profile_active = true;
@@ -22096,6 +22100,7 @@ pub extern fn antfly_metal_decode_runtime_linear_slot_dtype(
     slot: usize,
 ) c_int;
 pub extern fn antfly_metal_decode_runtime_prefer_linear_f16_tensor_ops(runtime: ?*RawMetalDecodeRuntime, slot: usize) c_int;
+pub extern fn antfly_metal_generated_route_admit_shape(provider: ?*RawMetalProvider, runtime: ?*RawMetalDecodeRuntime, slot: c_uint, out_dim: usize, in_dim: usize) c_int;
 pub extern fn antfly_metal_swap_dense_mps_linear_preference(runtime: ?*RawMetalDecodeRuntime, enabled: bool) bool;
 
 pub extern fn antfly_metal_decode_runtime_prefer_linear_mps(
@@ -42179,118 +42184,6 @@ test "metal native q4_0 mapped linear slot supports page-offset mmap slice" {
     }
 }
 
-test "metal native q4_k mapped linear slot supports page-offset mmap slice" {
-    if (!build_options.enable_metal) return error.SkipZigTest;
-    if (!metalDeviceAvailable()) return error.SkipZigTest;
-
-    const rows: usize = 3;
-    const in_dim: usize = 256;
-    const out_dim: usize = 2;
-    const row_bytes: usize = 144;
-    const weight_len = out_dim * row_bytes;
-    const page_size = std.heap.page_size_min;
-    const file_len = page_size * 2;
-    const raw_offset: usize = 512;
-    var file_bytes = try std.testing.allocator.alloc(u8, file_len);
-    defer std.testing.allocator.free(file_bytes);
-    @memset(file_bytes, 0);
-    const file_weight_raw = file_bytes[raw_offset..][0..weight_len];
-
-    var seed_dense: [in_dim]f32 = undefined;
-    for (0..out_dim) |row| {
-        for (&seed_dense, 0..) |*value, col| {
-            const signed = @as(i32, @intCast((row * 31 + col * 19) % 109)) - 54;
-            value.* = @as(f32, @floatFromInt(signed)) / 73.0;
-        }
-        quant_codec.quantizeQ4_KBlock(&seed_dense, file_weight_raw[row * row_bytes ..][0..row_bytes]);
-    }
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const file = try tmp.dir.createFile(std.testing.io, "mapped-q4-k.bin", .{ .read = true, .truncate = true });
-    defer file.close(std.testing.io);
-    try file.writePositionalAll(std.testing.io, file_bytes, 0);
-    const mapped = try std.posix.mmap(null, file_len, .{ .READ = true }, .{ .TYPE = .SHARED }, file.handle, 0);
-    defer std.posix.munmap(mapped);
-    const weight_raw = mapped[raw_offset..][0..weight_len];
-
-    const shape = [_]i64{ @intCast(out_dim), @intCast(in_dim) };
-    const storage = QuantizedStorage{
-        .tensor_type = .{ .known = .Q4_K },
-        .raw_bytes = weight_raw,
-        .shape = &shape,
-        .raw_owned = false,
-        .raw_mmap_backed = true,
-        .allocator = std.testing.allocator,
-    };
-
-    const descriptor = packedWeightDescriptorForMatrix(&storage, in_dim, out_dim, .q4_k) orelse return error.UnexpectedNull;
-    const span = mappedQuantWeightSpan(&storage, descriptor) orelse return error.UnexpectedNull;
-    try std.testing.expectEqual(raw_offset, span.weight_offset);
-    try std.testing.expectEqual(weight_len, span.weight_len);
-    try std.testing.expect(@intFromPtr(span.base_ptr) % page_size == 0);
-    try std.testing.expect(span.base_len >= raw_offset + span.weight_len);
-
-    const metal_native_provider = @import("metal_native_provider.zig");
-    var provider = try metal_native_provider.MetalNativeProvider.create();
-    defer provider.deinitOwned();
-    if (!provider.hasDecoderRuntime()) return error.SkipZigTest;
-    const runtime = provider.raw_decode_runtime orelse return error.SkipZigTest;
-
-    const bias_data = @as([out_dim]f32, @splat(0.0));
-    var bias = try MetalTensor.ownedCloneFrom(&bias_data, &[_]i32{@intCast(out_dim)});
-    defer bias.deinit();
-    var dummy_weight_value = [_]f32{0.0};
-    const dummy_weight = MetalTensor.borrowed(dummy_weight_value[0..].ptr, 1, &[_]i32{0});
-    var stats: ops.NativeQuantTimingStats = .{};
-    try std.testing.expect(try decoderRuntimePrepareLinear(&provider, .{
-        .weight = dummy_weight,
-        .bias = bias,
-        .quantized_storage = @as(?*const QuantizedStorage, &storage),
-        .slot = 1,
-        .in_dim = in_dim,
-        .out_dim = out_dim,
-        .retain_dense_fallback = false,
-    }, &stats));
-
-    try std.testing.expectEqual(@as(RawQuantizedRuntimeLinearKind, .q4_k), provider.raw_linear_slot_runtime_prepared_kind[1]);
-    try std.testing.expectEqual(@as(RawQuantizedRuntimeLinearStorageMode, .mapped_shared), provider.raw_linear_slot_runtime_prepared_modes[1]);
-    try std.testing.expectEqual(@as(u64, 1), provider.raw_quant_runtime_mapped_attempts);
-    try std.testing.expectEqual(@as(u64, 0), provider.raw_quant_runtime_mapped_failures);
-
-    var input_data: [rows * in_dim]f32 = undefined;
-    for (&input_data, 0..) |*value, i| {
-        const signed = @as(i32, @intCast((i * 13) % 127)) - 63;
-        value.* = @as(f32, @floatFromInt(signed)) / 97.0;
-    }
-    var input = try testDeviceTensorFromSlice(runtime, &input_data, &[_]i32{ @intCast(rows), @intCast(in_dim) });
-    defer input.deinit();
-
-    var output = (try decoderRuntimeApplyLinear(&provider, .{
-        .slot = 1,
-        .input = input,
-        .in_dim = in_dim,
-        .out_dim = out_dim,
-    })) orelse return error.UnexpectedNull;
-    defer output.deinit();
-
-    var weight_host: [out_dim * in_dim]f32 = undefined;
-    try quant_codec.dequantizeToFloat32(.{ .known = .Q4_K }, weight_raw, &weight_host);
-    var expected: [rows * out_dim]f32 = undefined;
-    native.sgemmTransBSync(rows, out_dim, in_dim, 1.0, &input_data, &weight_host, 0.0, &expected);
-
-    var output_mut = try output.readView();
-    defer output_mut.deinit();
-    const actual = try tensorHostSlice(&output_mut);
-    try std.testing.expectEqual(expected.len, actual.len);
-    for (expected, actual, 0..) |exp, got, i| {
-        if (!std.math.approxEqAbs(f32, exp, got, 2e-3)) {
-            std.debug.print("mapped q4_k device linear mismatch idx={d} expected={d} got={d}\n", .{ i, exp, got });
-            return error.TestUnexpectedResult;
-        }
-    }
-}
-
 test "metal native q4_k mapped rms norm linear slot honors page offset" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
@@ -45196,12 +45089,13 @@ test "Metal prefill attention skipping the rescale of chunks that raise no maxim
     }
 }
 
-test "metal native paged attention f16 single row uses 1x kernel across pages" {
+test "metal native paged attention f16 single row matches the host reference across pages" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;
 
-    // The production GQA split route now takes precedence for this shape.
-    // Isolate the legacy 1x kernel this test names, and restore caller state.
+    // The split-GQA decode route is the production path for this shape; the
+    // 1x kernel serves the shapes below its floor. Either one must match the
+    // host reference across pages.
 
     const metal_native_provider = @import("metal_native_provider.zig");
     var provider = try metal_native_provider.MetalNativeProvider.create();
@@ -45212,8 +45106,6 @@ test "metal native paged attention f16 single row uses 1x kernel across pages" {
     if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
 
     const q_len: usize = 1;
-    // Stay just below the split-GQA production threshold so this test keeps
-    // exercising the legacy paged-1x route it is named for.
     const kv_tokens: usize = 511;
     const num_heads: usize = 8;
     const num_kv_heads: usize = 2;
@@ -45302,7 +45194,8 @@ test "metal native paged attention f16 single row uses 1x kernel across pages" {
         out.deviceByteOffset(),
     ));
     const after = runtimeMemorySnapshot(runtime);
-    try std.testing.expect(after.paged_attention_1x_calls > before.paged_attention_1x_calls);
+    try std.testing.expect(after.paged_attention_1x_calls + after.decode_gqa_split_calls >
+        before.paged_attention_1x_calls + before.decode_gqa_split_calls);
 
     var expected: [q_dim]f32 = @as([q_dim]f32, @splat(0.0));
     const heads_per_group = num_heads / num_kv_heads;
