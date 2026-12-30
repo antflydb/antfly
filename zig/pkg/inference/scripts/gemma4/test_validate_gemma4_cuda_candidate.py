@@ -70,7 +70,7 @@ from validate_gemma4_cuda_candidate import (
     paired_throughput,
     paired_latency,
     pair_attestation,
-    parse_args,
+    parse_args as validator_parse_args,
     parse_candidate_environment,
     parse_candidate_environment_list,
     parse_common_environment,
@@ -318,8 +318,32 @@ def timing(
     }
 
 
+CANDIDATE_SELECTION_FLAGS = (
+    "--candidate",
+    "--kernel-id",
+    "--catalog-id",
+    "--catalog-kernel-id",
+)
+
+
+def parse_args():
+    """The validator requires a candidate; tests about other options pick the
+    Q4_0 LM-head candidate unless they select one themselves."""
+    if any(flag in sys.argv for flag in CANDIDATE_SELECTION_FLAGS):
+        return validator_parse_args()
+    with mock.patch.object(
+        sys, "argv", [*sys.argv, "--candidate", "q4-0-q8-1-lm-head-argmax"]
+    ):
+        return validator_parse_args()
+
+
 class CandidateParityTest(unittest.TestCase):
-    def test_default_candidate_is_q4_0_q8_1_lm_head_argmax(self):
+    def test_candidate_selection_is_required(self):
+        with mock.patch.object(sys, "argv", ["validate_gemma4_cuda_candidate.py"]):
+            with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+                validator_parse_args()
+
+    def test_cli_defaults_with_q4_0_q8_1_lm_head_argmax(self):
         with mock.patch.object(sys, "argv", ["validate_gemma4_cuda_candidate.py"]):
             args = parse_args()
             self.assertEqual(CandidateKind.Q4_0_Q8_1_LM_HEAD_ARGMAX, args.candidate)

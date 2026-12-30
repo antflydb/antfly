@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import os
@@ -336,6 +337,68 @@ class DivergenceTests(unittest.TestCase):
 
 
 class RouteAndEnvironmentTests(unittest.TestCase):
+    def exact_replay_spec(self) -> candidate_validator.CandidateSpec:
+        # Synthetic contract: locked per-route counts plus persistent replay,
+        # the checks that catalog candidates with qualification_route_counts
+        # (and custom candidates by default) rely on.
+        return dataclasses.replace(
+            custom_spec(),
+            qualification_route_counts=(
+                candidate_validator.RouteCountExpectation("candidate_hd256", 112),
+                candidate_validator.RouteCountExpectation("candidate_hd512", 28),
+            ),
+            require_persistent_replay=True,
+        )
+
+    def exact_replay_timing(self, *, persistent_replays: int = 295) -> dict:
+        metadata = candidate_validator.DEFAULT_TIMING_METADATA
+        return {
+            "cuda": {
+                "candidate_hd256": 112,
+                "candidate_hd512": 28,
+                "candidate_fallbacks": 0,
+                "baseline_route": 0,
+                metadata.persistent_replay_counter: persistent_replays,
+                metadata.graph_discard_counter: 0,
+                metadata.graph_capacity_skip_counter: 0,
+            }
+        }
+
+    def test_exact_counts_and_persistent_replay_are_attested(self) -> None:
+        spec = self.exact_replay_spec()
+        evidence, errors = quality.route_evidence(
+            self.exact_replay_timing(),
+            spec,
+            True,
+            enforce_exact_qualification_counts=True,
+            generated_token_count=300,
+        )
+        self.assertEqual([], errors)
+        self.assertTrue(evidence["persistent_graph_replay"]["required"])
+        self.assertEqual(292, evidence["persistent_graph_replay"]["minimum_replays"])
+
+    def test_exact_counts_fallbacks_and_graph_replay_fail_closed(self) -> None:
+        spec = self.exact_replay_spec()
+        timing = self.exact_replay_timing(persistent_replays=291)
+        timing["cuda"]["candidate_hd256"] = 111
+        timing["cuda"]["candidate_fallbacks"] = 1
+        timing["cuda"][
+            candidate_validator.DEFAULT_TIMING_METADATA.graph_discard_counter
+        ] = 1
+        _, errors = quality.route_evidence(
+            timing,
+            spec,
+            True,
+            enforce_exact_qualification_counts=True,
+            generated_token_count=300,
+        )
+        self.assertTrue(any("locked count 112" in error for error in errors))
+        self.assertTrue(any("forbidden route/fallback" in error for error in errors))
+        self.assertTrue(
+            any("persistent replays 291 below 292" in error for error in errors)
+        )
+        self.assertTrue(any("graph capture discards" in error for error in errors))
+
     def test_candidate_route_evidence_is_fail_closed(self) -> None:
         timing = {
             "cuda": {

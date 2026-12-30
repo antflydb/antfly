@@ -711,15 +711,15 @@ def parse_args() -> argparse.Namespace:
     repo = pathlib.Path(__file__).resolve().parents[5]
     inference = repo / "zig/pkg/inference"
     parser = argparse.ArgumentParser(description=__doc__)
-    candidate_group = parser.add_mutually_exclusive_group()
+    candidate_group = parser.add_mutually_exclusive_group(required=True)
     candidate_group.add_argument(
         "--candidate",
         type=CandidateKind,
         choices=tuple(CandidateKind),
         default=None,
         help=(
-            "legacy candidate alias; q4-0-q8-1-lm-head-argmax (the default) tests "
-            "the generated E2B LM-head route"
+            "legacy candidate alias (one of --candidate or --kernel-id is required); "
+            "q4-0-q8-1-lm-head-argmax tests the generated E2B LM-head route"
         ),
     )
     candidate_group.add_argument(
@@ -963,8 +963,6 @@ def parse_args() -> argparse.Namespace:
     args.qualification_fixed_samples = profile["samples"]
     args.qualification_focus = profile["focus"]
     args.require_locked_prompt_fixture = profile["require_locked_prompt_fixture"]
-    if args.candidate is None and args.kernel_id is None:
-        args.candidate = CandidateKind.Q4_0_Q8_1_LM_HEAD_ARGMAX
     if args.model is None:
         args.model = (
             repo
