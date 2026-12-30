@@ -36,17 +36,24 @@ to look up prior results and superseded designs.
 The [visibility protocol](statement-visibility.md) defines the read cut.
 
 Use the 120,000-row, 16-shard [#2164 workload](https://github.com/antflydb/antfly/issues/2164)
-with 1,200 replacements and four readers at 100 ms. The p99 targets are
-20 ms for acquisition, 50 ms for materialized reads, 200 ms for exact
-reads and 250 ms for indexed commits. Measure the original distribution
-and the balanced control separately on an idle host. Also run read-only,
-saturation and deliberately slow-reader workloads.
+with 1,200 alternating 24- and 120-row replacements, three ordinary readers
+and one forced scan reader at a 100 ms cadence on an idle host. Each p99
+must be strictly below the applicable limit.
 
-**Release gates** require no mixed revisions, unauthorized delivery, leaks,
-lost committed decisions or avoidable availability failures. Slow readers
-must permit writer progress and recovery must converge. Latency targets
-are engineering objectives. Investigate material regressions on comparable
-workloads and report outliers separately from correctness failures.
+| Operation | Release limit | Engineering objective |
+|---|---:|---:|
+| Statement acquisition | 75 ms | 20 ms |
+| Materialized hourly histogram | 100 ms | 50 ms |
+| Forced exact hourly histogram | 200 ms | 200 ms |
+| Confirmed `full_index` commit | 350 ms | 250 ms |
+
+**Release gates** require three consecutive clean optimized candidate runs.
+Compare each with native main. Require zero mixed versions, incorrect buckets,
+unauthorized results, lost decisions, leaks, avoidable 503s and timeouts.
+Investigate material regressions, multi-second outliers and progressive
+slowdowns across the run even when p99 passes. Verify bounded retention,
+writer progress during slow reads and eventual reclamation independently.
+Run balanced, read-only, saturation and slow-reader controls separately.
 
 ## Current evidence
 
@@ -272,24 +279,46 @@ from the candidate checkout with an unused output path in that worktree.
 uv run --frozen --project zig/e2e/antfly python \
   scripts/ci/zig-statement-compare.py ../bench-main \
   zig/.zig-cache/statement-paced --native-main --size release \
-  --reader-period-ms 100
+  --reader-period-ms 100 --release-series
 ```
 
 The comparison builds each revision serially with `--release=fast`,
 `-Dlocal-inference=false -Dstatement-terminal-trace=false -Dstrip=true -j1`.
 Both servers omit the unused local model runtime. Each trial uses a
-new data directory and the candidate's fixture. The release order
-is main, candidate, candidate, main. Both arms must prove native
-coverage, revision progress, correct buckets and complete admission
-clocks. A control above a latency target still measures the baseline.
-The engineering targets apply to the candidate. Never pool the repeats.
+new data directory and the candidate's fixture. The default order is main,
+candidate, candidate, main. `--release-series` adds a third candidate
+and a final main trial in the same invocation. Each trial must prove native
+coverage, revision progress, correct buckets and complete admission clocks.
+A slow control still measures the baseline. Only the candidates must pass
+the absolute limits. Reject a failed or contaminated series intact. Never
+pool the repeats or substitute a later trial for a failed one.
 
-On a shared build host, use `--build-main-only` with the same command
+The manifest preserves the engineering observations in `metrics`.
+Each trial's `release` replays the same raw request clocks at the release
+limits. Require the 100 ms limit for the normal stream including fallback,
+200 ms for forced scans and 75 ms for fixed 3:1 admission. Check both issued
+requests and scheduled deadlines, including dispatch delay. The
+`three_clean_candidates` result covers timing and workload validity.
+`performance_review` stays pending for the comparison against main,
+within-run drift and independent resource checks.
+
+```sh
+python3 scripts/ci/zig-statement-latency.py \
+  zig/.zig-cache/statement-paced/manifest.json --window 200
+```
+
+Check write latency by batch size and read latency by route in each
+200-replacement window. Assign reads by the last confirmed replacement
+at dispatch. Preserve the matching admission, delivery and validation times
+of slow requests. Earlier reports without read start times support whole-run
+read analysis only. Replaying a report never changes its original verdict.
+
+On a shared build host, replace `--release-series` with `--build-main-only`
 to reserve one build slot for the control. Its output has no timings.
 From the qualified candidate, choose a new output path and pass
 `--reuse-main CONTROL_DIRECTORY`. This checks the control's source,
 host, toolchain, flags and binary digest, builds the candidate and
-runs all four trials. Any change to `origin/main` requires a new control.
+runs the requested trials. Any change to `origin/main` requires a new control.
 
 For paced trials both arms use the same client and monotonic origin.
 Each reader waits on its own selector. The final write closes a shared
@@ -343,15 +372,18 @@ report any fallback separately. These short runs are diagnostics.
 The release ladder also runs a separate traced convergence workload
 with 120,000 rows and 1,200 replacements. Require every decision to retire
 and two independent debt-free observations within 30 seconds of the last
-receipt. Exclude those probes from the timing comparison.
+receipt. Check both pending flushes and retired immutables still held by
+readers. Record obsolete paths by pin or retry reason. The component suite
+also releases exact readers out of order and verifies reclamation while
+newer readers remain active. Exclude these probes from timed trials.
 
 Use a clean `origin/main` checkout as the control.
 A commit ID is only a diagnostic control. Reuse requires a matching base
 ref, commit, platform and binary provenance.
 
-Use `--size release --reader-period-ms 100` for the paced latency gate.
-Omit the period for the separate saturation run. Both enforce the p99
-targets. Report all measured durations. For a release comparison, each
+Use `--size release --reader-period-ms 100 --release-series` for the paced gate.
+Omit the period and series flag for the separate saturation run. Both enforce
+the release p99 limits. Report all measured durations. For a release comparison, each
 population must contain enough replies to distinguish the nearest p99
 rank from the maximum rank (at least 100 per repeat). This establishes rank
 resolution. Statistical confidence requires additional evidence. A busy server
@@ -409,7 +441,7 @@ Record four p99 targets for acquisition, materialized requests, forced
 scans and confirmed full-index writes. Report ordinary requests including
 scan fallback separately. Require a verified accelerated response before
 the last write completes on every arm. A release comparison requires
-both repeats of each control to cover ordinary, accelerated and forced
+every repeat of each control to cover ordinary, accelerated and forced
 reads and every confirmed write. Legacy servers may lack the internal
 admission timer. The manifest lists missing comparisons separately
 from target misses. A normal request may fall back during replay

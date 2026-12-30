@@ -346,6 +346,128 @@ class ComparisonTests(unittest.TestCase):
             ):
                 self.assertIn(flag, command)
 
+    def test_engineering_misses_are_visible_below_strict_release_limits(self):
+        metrics = release_report("fresh", paced=True)
+        normal = metrics["read_samples_ns"]["normal/materialized_temporal"]
+        exact = metrics["read_samples_ns"]["forced/scan"]
+        for clocks, wall in ((normal, 100_000_000), (exact, 200_000_000)):
+            n = len(clocks["client"])
+            clocks.update(client=[wall - 1] * n, admission=[74_999_999] * n)
+        for receipt in metrics["receipts"]:
+            receipt["confirmed_ns"] = 349_999_999
+        metrics["p99_observations"] = compare.p99_observations(metrics)
+        self.assertEqual(
+            compare.unmet_targets(metrics),
+            ["acquisition", "materialized", "confirmed_commit"],
+        )
+        before = json.dumps(metrics)
+        result = compare.release_assessment(metrics)
+        self.assertEqual(result["unmet_targets"], [])
+        self.assertTrue(all(result["workload_checks"].values()))
+        self.assertEqual(before, json.dumps(metrics))
+
+        normal.update(client=[100_000_000] * 300, admission=[75_000_000] * 300)
+        exact.update(client=[200_000_000] * 100)
+        for receipt in metrics["receipts"]:
+            receipt["confirmed_ns"] += 1
+        result = compare.release_assessment(metrics)
+        self.assertEqual(result["unmet_targets"], list(compare.RELEASE_MS))
+        self.assertFalse(result["workload_checks"]["offered_deadlines"])
+        self.assertFalse(result["workload_checks"]["paced_mix_acquisition"])
+        self.assertFalse(result["workload_checks"]["normal_including_fallbacks"])
+
+    def test_release_deadlines_replay_original_start_and_completion_pairs(self):
+        metrics = release_report("fresh", paced=True)
+        normal = metrics["read_samples_ns"]["normal/materialized_temporal"]
+        normal["client"][:4] = [61_000_000] * 4
+        normal["dispatch_delay"][4:8] = [39_000_000] * 4
+        # Each request meets 100 ms, although four miss the 50 ms objective.
+        metrics["pacing_by_intent"]["normal"].update(
+            on_time=296, offered_target_met=False
+        )
+        self.assertTrue(compare.release_window_ok(metrics, 100_000_000))
+        self.assertTrue(
+            compare.release_assessment(metrics)["workload_checks"]["offered_deadlines"]
+        )
+        normal["dispatch_delay"][:4] = [39_000_000] * 4
+        result = compare.release_assessment(metrics)
+        self.assertFalse(result["workload_checks"]["offered_deadlines"])
+        self.assertEqual(result["pacing_by_intent"]["normal"]["on_time"], 296)
+        self.assertEqual(result["unmet_targets"], [])
+        normal["dispatch_delay"].pop()
+        self.assertFalse(
+            compare.release_assessment(metrics)["workload_checks"]["offered_deadlines"]
+        )
+
+    def test_release_series_never_pools_repeats_or_skips_a_contaminated_candidate(self):
+        def report(profile):
+            result = release_report(profile, paced=True)
+            normal = result["read_samples_ns"]["normal/materialized_temporal"]
+            normal.update(client=[80_000_000] * 300, admission=[60_000_000] * 300)
+            result["admission_by_intent"]["fixed_3_to_1_p99_ms"] = 60
+            result["pacing_by_intent"]["normal"].update(
+                on_time=0, offered_target_met=False
+            )
+            if len(self.launches) == 3:
+                if failure == "overlap":
+                    result["competing_zig_by_batch"] = {"522": 1}
+                if failure == "tail":
+                    normal["client"][:4] = [101_000_000] * 4
+                if failure == "timeout":
+                    result["admission"]["counts"]["read_index_timeout"] = 1
+            result["p99_observations"] = compare.p99_observations(result)
+            return result
+
+        self.report = report
+        with patch.dict(compare.SIZES, release=(120000, 16, 100)):
+            for failure in ("clean", "overlap", "tail", "timeout"):
+                self.launches.clear()
+                result = self.invoke(
+                    failure,
+                    "--native-main",
+                    "--size",
+                    "release",
+                    "--release-series",
+                    "--reader-period-ms",
+                    "100",
+                    disabled=None,
+                    expected=int(failure != "clean"),
+                )
+                self.assertEqual(
+                    result["order"], ["main", "fresh", "fresh", "main", "fresh", "main"]
+                )
+                self.assertEqual(result["three_clean_candidates"], failure == "clean")
+                self.assertEqual(result["performance_review"], "pending")
+                self.assertEqual(
+                    result["runs"][1]["unmet_targets"], ["acquisition", "materialized"]
+                )
+                self.assertFalse(result["runs"][1]["release"]["unmet_targets"])
+                self.assertEqual(
+                    result["runs"][1]["release"]["pacing_by_intent"]["normal"][
+                        "on_time"
+                    ],
+                    300,
+                )
+
+    def test_release_series_rejects_an_incompatible_control(self):
+        args = ("--release-series", "--size", "release", "--reader-period-ms", "100")
+        for options in (
+            (),
+            ("--layout", "balanced"),
+            ("--data-control-tick-ms", "100"),
+            ("--unique-documents",),
+            ("--reader-period-ms", "0"),
+        ):
+            with self.subTest(options=options), self.assertRaises(SystemExit):
+                self.invoke(
+                    "invalid",
+                    *args,
+                    *options,
+                    *(["--native-main"] if options else []),
+                    disabled=None if options else "disabled",
+                )
+        self.assertEqual(self.launches, [])
+
     def test_main_can_build_in_its_own_slot_before_the_candidate_is_ready(self):
         args = ("--native-main", "--size", "release")
         out = str(self.root / "stage")

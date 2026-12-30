@@ -374,6 +374,8 @@ flags=(--prefix "$prefix" -Dstatement-terminal-trace=true
     2>&1 | tee "$reports/component.log"
 "${build[@]}" lsm-backend-test "${flags[@]}" \
     -Dtest-filter="lsm ordered count threshold" \
+    -Dtest-filter="lsm backend reclaims a retired immutable when its exact reader exits" \
+    -Dtest-filter="lsm immutable pin indexes survive out of order reader release and flush" \
     -Dtest-filter="lsm ordered admission sends a full mutable" \
     -Dtest-filter="lsm ordered pressure cycles" \
     2>&1 | tee -a "$reports/component.log"
@@ -474,6 +476,8 @@ for required in \
     "remote routing point reads retain restore identity and share a virtual deadline clock" \
     "system catalog read peer routing retains healthy relocation views across publication and invalidation" \
     "lsm ordered count threshold delegates rotation without a deferred window" \
+    "lsm backend reclaims a retired immutable when its exact reader exits" \
+    "lsm immutable pin indexes survive out of order reader release and flush" \
     "raft DAG registry vote reports every durable rejection without stopping the apply prefix" \
     "Raft logical publication rejects a marked or displaced owner before proposal" \
     "lsm monotone adjacent seeks preserve tombstones, skipped suffixes and namespace bounds" \

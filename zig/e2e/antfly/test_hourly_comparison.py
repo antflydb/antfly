@@ -2080,6 +2080,9 @@ def test_comparison_preserves_only_known_categories(body, expected):
 DEBT_GAUGES = frozenset(
     """
 antfly_lsm_immutable_bytes antfly_lsm_immutable_memtables
+antfly_lsm_retired_immutable_bytes antfly_lsm_retired_immutable_memtables
+antfly_lsm_obsolete_paths_pinned_by_readers antfly_lsm_obsolete_paths_pinned_by_versions
+antfly_lsm_obsolete_paths_waiting_for_retry antfly_lsm_obsolete_paths_reclaimable
 antfly_data_runtime_status_groups antfly_lsm_observed_groups
 antfly_lsm_oldest_sample_ns antfly_lsm_newest_sample_ns antfly_lsm_summary_collected_ns
 antfly_lsm_backend_lock_wait_ns_total antfly_lsm_wal_sync_records_total
@@ -2356,6 +2359,9 @@ DRAIN_GAUGES = (
     "antfly_async_index_workers_with_replay_debt",
     "antfly_lsm_immutable_memtables",
     "antfly_lsm_immutable_bytes",
+    # A completed flush can leave an immutable pinned by an earlier reader.
+    "antfly_lsm_retired_immutable_bytes",
+    "antfly_lsm_retired_immutable_memtables",
     "antfly_lsm_active_immutable_logical_bytes",
     "antfly_lsm_write_stall_l0_run_debt",
     "antfly_lsm_write_stall_l0_byte_debt",
@@ -2508,6 +2514,28 @@ def test_drain_deadline_includes_slow_reader_shutdown(monkeypatch):
     monkeypatch.setattr(time, "monotonic_ns", lambda: next(clock))
     result = observe_drain(None, sample(1), 100, 1e-7, followup=1)
     assert result["state"] == "timeout" and result["confirmed_ns"] == 110
+
+
+@pytest.mark.parametrize(
+    "gauge",
+    ["antfly_lsm_retired_immutable_bytes", "antfly_lsm_retired_immutable_memtables"],
+)
+def test_drain_requires_independent_reclamation_after_flush(monkeypatch, gauge):
+    assert gauge in DEBT_GAUGES
+    queue = iter(
+        [
+            drain_sample(2),
+            {**drain_sample(3), gauge: 1},
+            drain_sample(4),
+            drain_sample(5),
+        ]
+    )
+    monkeypatch.setitem(observe_drain.__globals__, "debt_sample", lambda _: next(queue))
+    monkeypatch.setattr(time, "sleep", lambda _: None)
+    monkeypatch.setattr(time, "monotonic_ns", lambda: 100)
+    result = observe_drain(None, drain_sample(1), 100)
+    assert result["state"] == "drained"
+    assert [row["gauges"][gauge] for row in result["observations"]] == [0, 1, 0, 0]
 
 
 def test_drain_rejects_stale_samples_gaps_and_restart(monkeypatch):
@@ -6875,7 +6903,9 @@ def test_hourly_comparison(stateful_api):
     admission_samples = dict(normal=Counter(), forced=Counter())
     # Preserve anonymous raw clocks after the timed work. A failed POST and
     # a missing server profile retain their positions beside client latency.
-    read_samples_ns = defaultdict(lambda: dict(client=[], admission=[], delivery=[]))
+    read_samples_ns = defaultdict(
+        lambda: dict(start=[], client=[], admission=[], delivery=[])
+    )
     logged_queries = LoggedQueries()
     for i, future in enumerate(futures):
         times, counts, routes, completions, phases, admissions = future.result()
@@ -6911,6 +6941,9 @@ def test_hourly_comparison(stateful_api):
         ):
             bucket = kind + "/" + (key or "failed")
             samples = read_samples_ns[bucket]
+            # Retain dispatch chronology after timing ends. Grouping by route
+            # alone loses the position of a slow read within sustained writes.
+            samples["start"].append(started - clock[0])
             samples["client"].append(finished - started)
             if period:
                 samples.setdefault("dispatch_delay", []).append(

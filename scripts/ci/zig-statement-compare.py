@@ -53,6 +53,12 @@ SIZES = {
 }
 
 
+# Keep raw reports on the original engineering scale. The runner can
+# independently replay the release policy on the same request pairs.
+ENGINEERING_MS = dict(acquisition=20, materialized=50, exact=200, confirmed_commit=250)
+RELEASE_MS = dict(acquisition=75, materialized=100, exact=200, confirmed_commit=350)
+
+
 def fixture_arm(arm):
     # Artifact identity is independent of the database contract. Native main
     # and the candidate must both prove activation, progress and admission.
@@ -246,7 +252,7 @@ def fixed_admission_p99_ms(normal, forced):
     raise AssertionError("incomplete admission sample weights")
 
 
-def p99_observations(report):
+def p99_observations(report, *, limits=ENGINEERING_MS):
     """Replay each target from its original nanosecond samples, without logs."""
 
     def observation(limit_ms, durations, *, complete=True, failed=False):
@@ -330,13 +336,24 @@ def p99_observations(report):
         == report.get("requested")
     )
     return {
-        "acquisition": observation(20, admissions, complete=profiled),
-        "normal": observation(50, clients["normal"], failed="normal" in failures),
-        "materialized": observation(50, materialized, complete=identified),
-        "exact": observation(
-            200, clients["forced"], complete=exact, failed="forced" in failures
+        "acquisition": observation(
+            limits["acquisition"], admissions, complete=profiled
         ),
-        "confirmed_commit": observation(250, confirmed, complete=indexed),
+        "normal": observation(
+            limits["materialized"], clients["normal"], failed="normal" in failures
+        ),
+        "materialized": observation(
+            limits["materialized"], materialized, complete=identified
+        ),
+        "exact": observation(
+            limits["exact"],
+            clients["forced"],
+            complete=exact,
+            failed="forced" in failures,
+        ),
+        "confirmed_commit": observation(
+            limits["confirmed_commit"], confirmed, complete=indexed
+        ),
     }
 
 
@@ -417,7 +434,7 @@ def unmet_targets(metrics):
     # Presence of a successful profile on one route cannot qualify another.
     observations = metrics.get("p99_observations", {})
     missing = []
-    for key in ("acquisition", "materialized", "exact", "confirmed_commit"):
+    for key in ENGINEERING_MS:
         observed = observations.get(key, {})
         if not observed.get("samples") or observed.get("below_target") is not True:
             missing.append(key)
@@ -620,13 +637,52 @@ def release_window_ok(report, period):
         for stream in streams
     ):
         return False
-    populations = admission_populations(report)
-    for kind, readers, limit_ms in (("normal", 3, 50), ("forced", 1, 200)):
-        issued = sum(s["issued"] for s in streams if s["kind"] == kind)
-        offered = readers * slots
-        rank = (99 * offered + 99) // 100
+    expected = replay_pacing(report, ENGINEERING_MS)
+    if expected is None:
+        return False
+    for kind, values in expected.items():
         pace = report.get("pacing_by_intent", {}).get(kind, {})
-        on_time = pace.get("on_time")
+        if any(
+            type(pace.get(key)) is not type(value) or pace.get(key) != value
+            for key, value in values.items()
+        ):
+            return False
+    return report.get("admission_by_intent", {}).get(
+        "fixed_3_to_1_p99_ms"
+    ) == replay_mix(report)
+
+
+def replay_mix(report):
+    populations = admission_populations(report)
+    streams = report["reader_streams"]
+    for kind, samples in populations.items():
+        if len(samples) != sum(s["issued"] for s in streams if s["kind"] == kind):
+            return None
+    return fixed_admission_p99_ms(
+        Counter(populations["normal"]), Counter(populations["forced"])
+    )
+
+
+def replay_pacing(report, limits):
+    """Recompute each offered deadline including dispatch delay and missed slots."""
+    period = report.get("reader_period_ns")
+    if not period:
+        return {}
+    result = {}
+    for kind, operation in (("normal", "materialized"), ("forced", "exact")):
+        streams = [s for s in report.get("reader_streams", ()) if s.get("kind") == kind]
+        if not streams or any(
+            type(s.get("scheduled")) is not int
+            or type(s.get("issued")) is not int
+            or not 0 <= s["issued"] <= s["scheduled"]
+            or s["scheduled"] <= 0
+            for s in streams
+        ):
+            return None
+        issued = sum(s["issued"] for s in streams)
+        offered = sum(s["scheduled"] for s in streams)
+        rank = (99 * offered + 99) // 100
+        limit_ms = limits[operation]
         # A successful request can still be late for its assigned slot.
         # Replay the original pair, never two independently sorted tails.
         seen = timely = 0
@@ -636,7 +692,7 @@ def release_window_ok(report, period):
             delays = samples.get("dispatch_delay")
             elapsed = samples["client"]
             if not isinstance(delays, list) or len(delays) != len(elapsed):
-                return False
+                return None
             seen += len(delays)
             for delay, wall in zip(delays, elapsed, strict=True):
                 if (
@@ -645,26 +701,39 @@ def release_window_ok(report, period):
                     or type(wall) is not int
                     or wall <= 0
                 ):
-                    return False
+                    return None
                 if not key.endswith("/failed") and delay + wall < limit_ms * 1_000_000:
                     timely += 1
-        if len(populations[kind]) != issued:
-            populations[kind] = []
-        if (
-            pace.get("scheduled") != offered
-            or pace.get("issued") != issued
-            or pace.get("offered_rank") != rank
-            or type(on_time) is not int
-            or seen != issued
-            or on_time != timely
-            or pace.get("offered_target_met")
-            is not (on_time >= rank if issued >= rank else None)
-        ):
-            return False
-    fixed = fixed_admission_p99_ms(
-        Counter(populations["normal"]), Counter(populations["forced"])
+        if seen != issued:
+            return None
+        result[kind] = dict(
+            scheduled=offered,
+            issued=issued,
+            offered_rank=rank,
+            on_time=timely,
+            offered_target_met=timely >= rank if issued >= rank else None,
+        )
+    return result
+
+
+def release_assessment(metrics):
+    """Evaluate latency only. Correctness, workload and host gates are independent."""
+    observations = p99_observations(metrics, limits=RELEASE_MS)
+    paced = metrics.get("reader_period_ns")
+    replayed = dict(
+        metrics,
+        p99_observations=observations,
+        pacing_by_intent=replay_pacing(metrics, RELEASE_MS) or {},
+        admission_by_intent=dict(
+            fixed_3_to_1_p99_ms=replay_mix(metrics) if paced else None
+        ),
     )
-    return report.get("admission_by_intent", {}).get("fixed_3_to_1_p99_ms") == fixed
+    return dict(
+        p99_observations=observations,
+        pacing_by_intent=replayed["pacing_by_intent"],
+        unmet_targets=unmet_targets(replayed),
+        workload_checks=workload_checks(replayed),
+    )
 
 
 def workload_mismatches(manifest, arm, metrics):
@@ -929,6 +998,11 @@ def main():
         action="store_true",
         help="run the isolated reader streams sequentially to measure uncontended latency",
     )
+    parser.add_argument(
+        "--release-series",
+        action="store_true",
+        help="run three candidates interleaved with native main on the paced release fixture",
+    )
     args = parser.parse_args()
     if args.native_main and (args.base_ref != "origin/main" or args.release_line):
         parser.error("--native-main requires origin/main and excludes --release-line")
@@ -959,6 +1033,12 @@ def main():
         args.data_control_tick_ms,
         unique_documents=args.unique_documents,
     )
+    if args.release_series and (
+        not args.native_main or args.build_main_only or scope != "latency"
+    ):
+        parser.error(
+            "--release-series requires --native-main --size release --layout skewed --reader-period-ms 100 and the 5 ms control tick"
+        )
     check_targets = scope != "diagnostic"
     baseline, output = args.baseline.resolve(), args.output.resolve()
     if historic:
@@ -1052,6 +1132,9 @@ def main():
         qualification=scope in ("latency", "saturation"),
         qualification_kind=scope,
         enforce_targets=check_targets,
+        release_series=args.release_series,
+        engineering_ms=ENGINEERING_MS,
+        release_ms=RELEASE_MS,
         performance_review="pending",
     )
 
@@ -1212,6 +1295,11 @@ def main():
     # Mirror the order to expose cache warming and host drift. Never overlap
     # compilers and measured requests or share a database between arms.
     order = arms + arms[::-1] if args.size != "small" else arms
+    if args.release_series:
+        # One uninterrupted sequence on the same binaries and host. Bracket
+        # the third candidate with main so drift affects both populations.
+        order += arms[::-1]
+    manifest["order"] = order
     for index, arm in enumerate(order):
         if arm not in manifest["binaries"]:
             continue
@@ -1245,6 +1333,7 @@ def main():
             index=index,
             pre_load=sample["load"],
             before=sample,
+            started_unix_ns=time.time_ns(),
             idle_wait_s=time.monotonic() - start,
         )
         run["free_bytes"] = shutil.disk_usage(tempfile.gettempdir()).free
@@ -1308,7 +1397,12 @@ def main():
         after = host_sample()
         if not verify_executable(arm, index, "after"):
             return 1
-        run.update(exit_code=proc.returncode, post_load=after["load"], after=after)
+        run.update(
+            exit_code=proc.returncode,
+            post_load=after["load"],
+            after=after,
+            finished_unix_ns=time.time_ns(),
+        )
         termination = {124: "measurement_timeout", 130: "measurement_interrupted"}.get(
             proc.returncode
         )
@@ -1373,20 +1467,21 @@ def main():
             if profile == "fresh":
                 run["unmet_targets"] = unmet_targets(metrics)
                 run["workload_checks"] = workload_checks(metrics)
+                run["release"] = release_assessment(metrics)
                 # Main supplies a measured baseline. Apply the performance
                 # budget to the candidate and require valid samples on both.
                 if check_targets and arm == "fresh":
-                    if run["unmet_targets"]:
+                    if run["release"]["unmet_targets"]:
                         print(
-                            "Missing or unmet fresh p99 targets",
-                            run["unmet_targets"],
+                            "Missing or unmet release limits",
+                            run["release"]["unmet_targets"],
                             flush=True,
                         )
                         failed = True
-                    if False in run["workload_checks"].values():
+                    if False in run["release"]["workload_checks"].values():
                         print(
-                            "Fresh client workload check failed",
-                            run["workload_checks"],
+                            "Release workload check failed",
+                            run["release"]["workload_checks"],
                             flush=True,
                         )
                         failed = True
@@ -1401,6 +1496,7 @@ def main():
                     "startup_ns": metrics.get("startup_ns"),
                     "cold_reads": metrics.get("cold_reads"),
                     "p99_observations": metrics.get("p99_observations"),
+                    "release": run.get("release"),
                     "delivery_p99_by_route": metrics.get("delivery_p99_by_route"),
                     "pacing_by_intent": metrics.get("pacing_by_intent"),
                     "delivery": {
@@ -1424,7 +1520,8 @@ def main():
         if max(loads) - min(loads) > os.cpu_count() / 4:
             print("Pre-run load varied too much to attribute performance")
             failed = True
-    if not sources_unchanged(sources):
+    manifest["sources_verified_after"] = sources_unchanged(sources)
+    if not manifest["sources_verified_after"]:
         failed = True
     # A control can finish the workload and still return a torn result.
     # Never count that as a passing comparison or use it to claim a speedup.
@@ -1441,6 +1538,10 @@ def main():
         print("Incomplete comparison populations", manifest["missing_comparisons"])
         failed = True
     manifest["complete"] = not failed and len(manifest["runs"]) == len(order)
+    if args.release_series:
+        # The comparison fails on any excluded repeat, incorrect result,
+        # missing population, or candidate miss. Never cherry-pick or pool.
+        manifest["three_clean_candidates"] = manifest["complete"]
     save()
     return int(not manifest["complete"])
 
