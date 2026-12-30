@@ -2124,7 +2124,7 @@ fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
     const budget = opts.replay_budget.?;
     var previous_start = capture_start;
     var pace: AlignmentPace = .{};
-    var early_wake = false;
+    var unspent_ns: u64 = 0;
     var reported_disjoint = false;
     var local_indexes: [64]usize = undefined;
     const indexes = if (opts.parallel != null and participants.len > local_indexes.len)
@@ -2139,10 +2139,10 @@ fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
         var round = Alignment.inspect(readers, floor);
         // No shard has reached the requested floor. Release all pins.
         if (opts.floor_time != null and round.max_upper <= floor) return error.StatementFloorPending;
-        // Applied positions include non-row entries. If an early wake
-        // left the limiting interval unchanged, keep one normal stride
-        // before another notification can reopen all remote siblings.
-        const paced = early_wake and !round.improved(pace.best.?);
+        // A non-row apply can wake the watch without advancing visibility.
+        // Throttle repeated remote probes only until the original cadence
+        // boundary. An early probe must not push the next one further out.
+        const paced = unspent_ns != 0 and !round.improved(pace.best.?);
         const progress = if (paced) null else round.progressWait(participants, readers, opts);
         if (opts.capture_turn) |turn| {
             // The fault ladder releases delivery only once the original
@@ -2166,7 +2166,11 @@ fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
         // structural admission too, and retains the original deadline.
         if (pace.yieldCohort(round, opts.capture_turn)) return null;
         const now = budget.nowNs();
-        var wait = retryRemaining(pace.next(round), previous_start, now);
+        // Charge the unused part back once when resuming a stride. Repinning
+        // and validation since the wake count toward the time already spent.
+        const stride = if (paced) unspent_ns else pace.next(round);
+        if (paced) pace.idle_ns += stride;
+        var wait = retryRemaining(stride, previous_start, now);
         if (budget.deadline_ns) |end| wait = @min(wait, end -| now);
         if (opts.deadline_ns) |end| wait = @min(wait, end -| time.monotonicNs());
         const woke = wait != 0 and if (paced)
@@ -2177,9 +2181,8 @@ fn alignWindows(comptime Pin: type, alloc: std.mem.Allocator, participants: []co
         previous_start = budget.nowNs();
         // next() accounts for the planned cadence. Early notifications
         // must not exhaust the idle grace while this cohort is progressing.
-        const unused = if (woke) retryRemaining(wait, now, previous_start) else 0;
-        early_wake = unused != 0;
-        pace.idle_ns -|= unused;
+        unspent_ns = if (woke) retryRemaining(wait, now, previous_start) else 0;
+        pace.idle_ns -|= unspent_ns;
         var remaining: u64 = std.math.maxInt(u64);
         if (budget.deadline_ns) |end| remaining = end -| previous_start;
         if (opts.deadline_ns) |end| remaining = @min(remaining, end -| time.monotonicNs());
