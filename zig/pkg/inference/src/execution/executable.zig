@@ -4547,24 +4547,12 @@ test "prepared Metal F32 MPS projection uses the assigned graph output" {
     if (!metal.metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
     const ml = @import("ml");
-    const Env = struct {
-        extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
-        extern "c" fn unsetenv([*:0]const u8) c_int;
-    };
-    const enable_mps = "ANTFLY_METAL_ENABLE_DENSE_MPS_LINEAR";
-    const previous = if (std.c.getenv(enable_mps)) |value| try a.dupeSentinel(u8, std.mem.span(value), 0) else null;
-    defer if (previous) |value| {
-        _ = Env.setenv(enable_mps, value.ptr, 1);
-        a.free(value);
-    } else {
-        _ = Env.unsetenv(enable_mps);
-    };
-    try std.testing.expectEqual(@as(c_int, 0), Env.setenv(enable_mps, "1", 1));
-
     var context = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, std.testing.io);
     defer context.deinit(a);
     const cb = context.computeBackend();
     const runtime = context.metal_hosted.compute.provider_impl.raw_decode_runtime;
+    const previous_mps = metal.antfly_metal_swap_dense_mps_linear_preference(runtime, true);
+    defer _ = metal.antfly_metal_swap_dense_mps_linear_preference(runtime, previous_mps);
     const rows = 128;
     const width = 64;
     var data: [rows * width]f32 = undefined;

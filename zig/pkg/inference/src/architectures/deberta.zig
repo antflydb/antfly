@@ -82,43 +82,30 @@ fn profileElapsed(start_ns: u64) u64 {
 }
 
 fn uniqueRelativePositionProjectionEnabled() bool {
-    // wasm-freestanding has no libc/getenv. The toggle is a server-side
-    // debug knob, so the browser path simply takes the default.
-    if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    if (platform.env.getenvBool("ANTFLY_METAL_DISABLE_DEBERTA_COMPACT_REL_POS")) return false;
-    return true;
+    return !@import("builtin").target.cpu.arch.isWasm();
 }
 
 fn metalEncoderFrameEnabled() bool {
-    if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    if (platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_ENCODER_FRAME")) return false;
-    return true;
+    return !@import("builtin").target.cpu.arch.isWasm();
 }
 
 fn metalEncoderLayerExecutionEnabled() bool {
-    if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    if (platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_DEBERTA_LAYER_EXECUTION")) return false;
-    return true;
+    return !@import("builtin").target.cpu.arch.isWasm();
 }
 
 fn metalSlotOpsEnabled() bool {
-    if (@import("builtin").target.cpu.arch.isWasm()) return false;
-    if (platform.env.getenvBool("ANTFLY_METAL_DISABLE_DEBERTA_SLOT_OPS")) return false;
-    return true;
+    return !@import("builtin").target.cpu.arch.isWasm();
 }
-fn metalDebertaWeightMirrorMaxBytes() usize {
-    const mb = platform.env.getenvUsize("ANTFLY_METAL_DEBERTA_WEIGHT_MIRROR_MAX_MB") orelse 768;
-    return std.math.mul(usize, mb, 1024 * 1024) catch std.math.maxInt(usize);
-}
+
+const metal_deberta_weight_mirror_max_bytes: usize = 768 * 1024 * 1024;
+const metal_deberta_mps_attention_scratch_max_bytes: usize = 64 * 1024 * 1024;
 
 /// Maximum retained graph-plan capacity available to the batched MPS
 /// disentangled-attention route. The Objective-C runtime applies the same cap
 /// to the allocator's doubled first-use capacities before selecting the path.
 pub fn metalDebertaMpsAttentionScratchMaxBytes() usize {
     if (@import("builtin").target.cpu.arch.isWasm()) return 0;
-    if (platform.env.getenvBool("ANTFLY_METAL_DISABLE_DEBERTA_MPS_ATTENTION")) return 0;
-    const mb = platform.env.getenvUsize("ANTFLY_METAL_DEBERTA_MPS_ATTENTION_MAX_MB") orelse 64;
-    return std.math.mul(usize, mb, 1024 * 1024) catch std.math.maxInt(usize);
+    return metal_deberta_mps_attention_scratch_max_bytes;
 }
 
 fn debertaDenseMirrorBytes(config: Config, bytes_per_element: usize) ?usize {
@@ -137,8 +124,6 @@ fn debertaDenseMirrorBytes(config: Config, bytes_per_element: usize) ?usize {
 const DebertaMirrorPreference = struct {
     enabled: bool,
     reservation_bytes: usize,
-    prefer_q8: bool,
-    prefer_bf16: bool,
     prefer_f32_mps: bool,
     prefer_f16_mps: bool,
 };
@@ -148,24 +133,15 @@ fn debertaMirrorPreference(config: Config, prefer_weight_mirrors: bool) DebertaM
     // An exact qualified model policy is not a diagnostic preference: it must
     // neither inherit a process-wide precision experiment nor silently lose
     // its reviewed arithmetic to the ordinary mirror byte cap.
-    const requested = require_f32 or
-        (prefer_weight_mirrors and !platform.env.getenvBool("ANTFLY_METAL_DISABLE_DEBERTA_WEIGHT_MIRRORS"));
-    const prefer_q8 = requested and !require_f32 and platform.env.getenvBool("ANTFLY_METAL_DEBERTA_USE_Q8_MIRRORS");
-    const prefer_bf16_requested = requested and !prefer_q8 and
-        !require_f32 and
-        platform.env.getenvBool("ANTFLY_METAL_DEBERTA_USE_BF16_MIRRORS");
-    const prefer_f32_requested = requested and !prefer_q8 and !prefer_bf16_requested and
-        (require_f32 or platform.env.getenvBool("ANTFLY_METAL_DEBERTA_USE_F32_MIRRORS"));
-    const mirror_bytes = debertaDenseMirrorBytes(config, if (prefer_f32_requested) @sizeOf(f32) else @sizeOf(u16)) orelse
+    const requested = require_f32 or prefer_weight_mirrors;
+    const mirror_bytes = debertaDenseMirrorBytes(config, if (require_f32) @sizeOf(f32) else @sizeOf(u16)) orelse
         std.math.maxInt(usize);
-    const enabled = requested and (require_f32 or mirror_bytes <= metalDebertaWeightMirrorMaxBytes());
+    const enabled = requested and (require_f32 or mirror_bytes <= metal_deberta_weight_mirror_max_bytes);
     return .{
         .enabled = enabled,
         .reservation_bytes = if (enabled) mirror_bytes else 0,
-        .prefer_q8 = enabled and prefer_q8,
-        .prefer_bf16 = enabled and !prefer_q8 and prefer_bf16_requested,
-        .prefer_f32_mps = enabled and !prefer_q8 and !prefer_bf16_requested and prefer_f32_requested,
-        .prefer_f16_mps = enabled and !prefer_q8 and !prefer_bf16_requested and !prefer_f32_requested,
+        .prefer_f32_mps = enabled and require_f32,
+        .prefer_f16_mps = enabled and !require_f32,
     };
 }
 
@@ -176,8 +152,6 @@ test "DeBERTa PII specialty requires F32 mirrors independent of ordinary prefere
     try std.testing.expect(mirrors.enabled);
     try std.testing.expect(mirrors.prefer_f32_mps);
     try std.testing.expect(!mirrors.prefer_f16_mps);
-    try std.testing.expect(!mirrors.prefer_bf16);
-    try std.testing.expect(!mirrors.prefer_q8);
     try std.testing.expectEqual(debertaDenseMirrorBytes(config, @sizeOf(f32)).?, mirrors.reservation_bytes);
 
     const reservation = metalFastPathReservationBytes(config, false);
@@ -495,7 +469,6 @@ pub fn preplanMetalDebertaEncoderFrame(
                 .retain_dense_fallback = true,
                 .dense_fallback_max_bytes = if (mirrors.enabled) 32 * 1024 * 1024 else null,
                 .allow_direct_quant_fallback = mirrors.enabled,
-                .prefer_bf16_fallback = mirrors.prefer_bf16,
                 .prefer_f16_mps_fallback = mirrors.prefer_f16_mps,
                 .prefer_f32_mps_fallback = mirrors.prefer_f32_mps,
                 .require_preferred_dense_precision = config.metal_require_f32_weight_mirrors,

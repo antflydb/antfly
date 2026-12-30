@@ -335,8 +335,7 @@ pub fn gatedDeltaStepOp(ctx: *anyopaque, request: *const ops.GatedDeltaStepReque
     const self: *MetalCompute = @ptrCast(@alignCast(ctx));
     // The generated step (lib/tile gated_delta_step) serves every head map
     // and gate; the qualified core, grouped heads with a SiLU gate.
-    const tile = request.head_map != .grouped or request.gate != .silu or
-        @import("antfly_platform").env.getenvBool("ANTFLY_METAL_GATED_DELTA_TILE");
+    const tile = request.head_map != .grouped or request.gate != .silu;
     if (request.key_head_dim != 128 or request.value_head_dim != 128 or request.kernel != 4) return null;
     if (!tile and request.eps != 1e-6) return null;
     if (request.rows == 0 or request.rows > std.math.maxInt(i32) or request.key_heads == 0 or request.key_heads > 64 or

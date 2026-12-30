@@ -369,16 +369,17 @@ and performance gates are satisfied.
 The current checked-in state has 7 production-qualified generated Metal routes:
 `Q2_K none`, `Q3_K none`, `Q4_K none`, `Q5_K none`, `Q6_K none`, `Q8_0 none`,
 and `Q8_K none`. Qualification is distinct from rollout: all 7 keep
-`runtime_default_enabled: false` and require their positive
-`ANTFLY_METAL_ENABLE_ANTFLY_*` gate. The production-regression gate covers 14
+`runtime_default_enabled: false` and run only where the kernel JIT
+(`kernel_jit.mode` on or required) installs them for live-qualified shapes.
+The production-regression gate covers 14
 generated-vs-handwritten benchmark cases for those qualified routes.
 
 `Q4_K bias`, `Q5_K bias`, `Q6_K bias`, and `Q8_0 bias` are validated shadow
 routes. Their direct decode-runtime and provider APIs have correctness, route,
 provider-route, and speed evidence, but normal model execution uses the
 promoted no-bias quant route followed by its existing bias op. The fused APIs
-therefore remain fail-closed behind `ANTFLY_METAL_ENABLE_ANTFLY_*_BIAS` (or
-the global candidate opt-in) until a model path actually calls them.
+therefore stay fail-closed: only a JIT-installed route admits them, until a
+model path actually calls them.
 
 Several of these were re-tuned or newly qualified via the schedule-autotuning
 workflow above: the sweep found that 256-value k-quant routes want a
@@ -390,12 +391,13 @@ bias_gelu` clears the bar too but is intentionally left as a dev candidate: it
 is the `first_lazy_*` route that anchors the blocked-candidate test coverage.
 
 All generated Metal routes stay on handwritten production dispatch by default.
-The 7 production-qualified routes and 18 dev candidates remain opt-in through
-`ANTFLY_METAL_ENABLE_ANTFLY_*` gates, or all at once with
-`ANTFLY_METAL_GENERATED_QUANT=1` / `ANTFLY_METAL_ENABLE_ANTFLY_GENERATED_QUANT=1`,
-and are tracked with explicit blockers. Setting
-`ANTFLY_METAL_DISABLE_ANTFLY_GENERATED_QUANT=1` overrides every positive
-opt-in, providing one handwritten-only oracle switch.
+The 7 production-qualified routes and 18 dev candidates have no environment
+gate: each is identified by its JIT slot and runs only for shapes the kernel
+JIT installed after live qualification. They are tracked with explicit
+blockers. `zig build quant-kernel-metal-runtime-check` admits the checked shape
+to the bundled generated pipeline (`antfly_metal_generated_route_admit_shape`)
+to compare it with the handwritten kernel; a fresh runtime is the
+handwritten-only oracle.
 The route-all evidence covers 50 generated cases: all 50 must be route-ready,
 46 must have provider-route evidence, and every non-promoted candidate must
 explain itself with an explicit blocker such as `speedup_gate_missing`,

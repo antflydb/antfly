@@ -64,8 +64,7 @@ pub const GlinerCountLayer = enum { count_lstm, count_lstm_v2 };
 /// the fly (classifier logit error 3e-2 vs 8e-4). Every route over one
 /// session uses this same policy so its prepared encoder slots agree.
 pub fn glinerPrefersWeightMirrors(config: Config) bool {
-    if (config.hidden_size < 1024 or !config.gliner_quantized_weights) return true;
-    return @import("antfly_platform").env.getenvBool("ANTFLY_METAL_GLINER_LARGE_WEIGHT_MIRRORS");
+    return config.hidden_size < 1024 or !config.gliner_quantized_weights;
 }
 
 pub fn parseConfig(allocator: std.mem.Allocator, json_bytes: []const u8) !Config {

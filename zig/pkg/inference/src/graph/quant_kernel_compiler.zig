@@ -4861,46 +4861,7 @@ fn artifactCandidateOptInGateEnv(artifact: GeneratedMatmulArtifact) ?[*:0]const 
             else => null,
         };
     }
-    return switch (artifact.format) {
-        .q8_0 => switch (artifact.epilogue) {
-            .bias => "ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH_BIAS",
-            .bias_gelu => "ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH_BIAS_GELU",
-            .relu => "ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH_RELU",
-            else => "ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH",
-        },
-        .q2_k => switch (artifact.epilogue) {
-            .bias => "ANTFLY_METAL_ENABLE_ANTFLY_Q2_K_SMALL_BATCH_BIAS",
-            .bias_gelu => "ANTFLY_METAL_ENABLE_ANTFLY_Q2_K_SMALL_BATCH_BIAS_GELU",
-            else => "ANTFLY_METAL_ENABLE_ANTFLY_Q2_K_SMALL_BATCH",
-        },
-        .q3_k => switch (artifact.epilogue) {
-            .bias => "ANTFLY_METAL_ENABLE_ANTFLY_Q3_K_SMALL_BATCH_BIAS",
-            .bias_gelu => "ANTFLY_METAL_ENABLE_ANTFLY_Q3_K_SMALL_BATCH_BIAS_GELU",
-            else => "ANTFLY_METAL_ENABLE_ANTFLY_Q3_K_SMALL_BATCH",
-        },
-        .q4_0 => "ANTFLY_METAL_ENABLE_ANTFLY_Q4_0_SMALL_BATCH",
-        .q4_1 => "ANTFLY_METAL_ENABLE_ANTFLY_Q4_1_SMALL_BATCH",
-        .q5_0 => "ANTFLY_METAL_ENABLE_ANTFLY_Q5_0_SMALL_BATCH",
-        .q5_1 => "ANTFLY_METAL_ENABLE_ANTFLY_Q5_1_SMALL_BATCH",
-        .q8_1 => "ANTFLY_METAL_ENABLE_ANTFLY_Q8_1_SMALL_BATCH",
-        .q8_k => "ANTFLY_METAL_ENABLE_ANTFLY_Q8_K_SMALL_BATCH",
-        .q4_k => switch (artifact.epilogue) {
-            .bias => "ANTFLY_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH_BIAS",
-            .bias_gelu => "ANTFLY_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH_BIAS_GELU",
-            else => "ANTFLY_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH",
-        },
-        .q5_k => switch (artifact.epilogue) {
-            .bias => "ANTFLY_METAL_ENABLE_ANTFLY_Q5_K_SMALL_BATCH_BIAS",
-            .bias_gelu => "ANTFLY_METAL_ENABLE_ANTFLY_Q5_K_SMALL_BATCH_BIAS_GELU",
-            else => "ANTFLY_METAL_ENABLE_ANTFLY_Q5_K_SMALL_BATCH",
-        },
-        .q6_k => switch (artifact.epilogue) {
-            .bias => "ANTFLY_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH_BIAS",
-            .bias_gelu => "ANTFLY_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH_BIAS_GELU",
-            else => "ANTFLY_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH",
-        },
-        else => null,
-    };
+    return null;
 }
 
 fn artifactProductionRegressionChecked(artifact: GeneratedMatmulArtifact) bool {
@@ -4925,38 +4886,52 @@ pub fn artifactRuntimeGateEnv(artifact: GeneratedMatmulArtifact) ?[*:0]const u8 
         }
         return artifactCandidateOptInGateEnv(artifact);
     }
-    const runtime_default_enabled = artifact.runtime_default_enabled;
+    // Metal generated routes have no environment gate: the kernel JIT
+    // admits them per qualified shape (metal_kernels.m candidate gates).
+    return null;
+}
+
+/// The metal_kernels.m JIT slot constant (antfly_metal_jit_pipeline_slot)
+/// that identifies a runtime-wired Metal artifact's generated route.
+fn metalJitSlotConstantForArtifact(artifact: GeneratedMatmulArtifact) ?[]const u8 {
+    if (artifact.backend != .metal or !artifactRuntimeWired(artifact)) return null;
     return switch (artifact.format) {
         .q8_0 => switch (artifact.epilogue) {
-            .bias, .bias_gelu => if (runtime_default_enabled) null else artifactCandidateOptInGateEnv(artifact),
-            .relu => artifactCandidateOptInGateEnv(artifact),
-            else => if (runtime_default_enabled) "ANTFLY_METAL_DISABLE_ANTFLY_Q8_0_SMALL_BATCH" else artifactCandidateOptInGateEnv(artifact),
+            .bias => "ANTFLY_METAL_JIT_SLOT_Q8_0_BIAS",
+            .bias_gelu => "ANTFLY_METAL_JIT_SLOT_Q8_0_BIAS_GELU",
+            .relu => "ANTFLY_METAL_JIT_SLOT_Q8_0_RELU",
+            else => "ANTFLY_METAL_JIT_SLOT_Q8_0",
         },
         .q2_k => switch (artifact.epilogue) {
-            .bias, .bias_gelu => artifactCandidateOptInGateEnv(artifact),
-            else => if (runtime_default_enabled) "ANTFLY_METAL_DISABLE_ANTFLY_Q2_K_SMALL_BATCH" else artifactCandidateOptInGateEnv(artifact),
+            .bias => "ANTFLY_METAL_JIT_SLOT_Q2_K_BIAS",
+            .bias_gelu => "ANTFLY_METAL_JIT_SLOT_Q2_K_BIAS_GELU",
+            else => "ANTFLY_METAL_JIT_SLOT_Q2_K",
         },
         .q3_k => switch (artifact.epilogue) {
-            .bias, .bias_gelu => artifactCandidateOptInGateEnv(artifact),
-            else => if (runtime_default_enabled) "ANTFLY_METAL_DISABLE_ANTFLY_Q3_K_SMALL_BATCH" else artifactCandidateOptInGateEnv(artifact),
+            .bias => "ANTFLY_METAL_JIT_SLOT_Q3_K_BIAS",
+            .bias_gelu => "ANTFLY_METAL_JIT_SLOT_Q3_K_BIAS_GELU",
+            else => "ANTFLY_METAL_JIT_SLOT_Q3_K",
         },
-        .q4_0 => artifactCandidateOptInGateEnv(artifact),
-        .q4_1 => if (runtime_default_enabled) "ANTFLY_METAL_DISABLE_ANTFLY_Q4_1_SMALL_BATCH" else artifactCandidateOptInGateEnv(artifact),
-        .q5_0 => if (runtime_default_enabled) "ANTFLY_METAL_DISABLE_ANTFLY_Q5_0_SMALL_BATCH" else artifactCandidateOptInGateEnv(artifact),
-        .q8_1 => if (runtime_default_enabled) "ANTFLY_METAL_DISABLE_ANTFLY_Q8_1_SMALL_BATCH" else artifactCandidateOptInGateEnv(artifact),
-        .q8_k => if (runtime_default_enabled) "ANTFLY_METAL_DISABLE_ANTFLY_Q8_K_SMALL_BATCH" else artifactCandidateOptInGateEnv(artifact),
-        .q5_1 => if (runtime_default_enabled) "ANTFLY_METAL_DISABLE_ANTFLY_Q5_1_SMALL_BATCH" else artifactCandidateOptInGateEnv(artifact),
+        .q4_0 => "ANTFLY_METAL_JIT_SLOT_Q4_0",
+        .q4_1 => "ANTFLY_METAL_JIT_SLOT_Q4_1",
+        .q5_0 => "ANTFLY_METAL_JIT_SLOT_Q5_0",
+        .q5_1 => "ANTFLY_METAL_JIT_SLOT_Q5_1",
+        .q8_1 => "ANTFLY_METAL_JIT_SLOT_Q8_1",
+        .q8_k => "ANTFLY_METAL_JIT_SLOT_Q8_K",
         .q4_k => switch (artifact.epilogue) {
-            .bias, .bias_gelu => if (runtime_default_enabled) null else artifactCandidateOptInGateEnv(artifact),
-            else => if (runtime_default_enabled) "ANTFLY_METAL_DISABLE_ANTFLY_Q4_K_SMALL_BATCH" else artifactCandidateOptInGateEnv(artifact),
+            .bias => "ANTFLY_METAL_JIT_SLOT_Q4_K_BIAS",
+            .bias_gelu => "ANTFLY_METAL_JIT_SLOT_Q4_K_BIAS_GELU",
+            else => "ANTFLY_METAL_JIT_SLOT_Q4_K",
         },
         .q5_k => switch (artifact.epilogue) {
-            .bias, .bias_gelu => if (runtime_default_enabled) null else artifactCandidateOptInGateEnv(artifact),
-            else => if (runtime_default_enabled) "ANTFLY_METAL_DISABLE_ANTFLY_Q5_K_SMALL_BATCH" else artifactCandidateOptInGateEnv(artifact),
+            .bias => "ANTFLY_METAL_JIT_SLOT_Q5_K_BIAS",
+            .bias_gelu => "ANTFLY_METAL_JIT_SLOT_Q5_K_BIAS_GELU",
+            else => "ANTFLY_METAL_JIT_SLOT_Q5_K",
         },
         .q6_k => switch (artifact.epilogue) {
-            .bias, .bias_gelu => if (runtime_default_enabled) null else artifactCandidateOptInGateEnv(artifact),
-            else => if (runtime_default_enabled) "ANTFLY_METAL_DISABLE_ANTFLY_Q6_K_SMALL_BATCH" else artifactCandidateOptInGateEnv(artifact),
+            .bias => "ANTFLY_METAL_JIT_SLOT_Q6_K_BIAS",
+            .bias_gelu => "ANTFLY_METAL_JIT_SLOT_Q6_K_BIAS_GELU",
+            else => "ANTFLY_METAL_JIT_SLOT_Q6_K",
         },
         else => null,
     };
@@ -8308,7 +8283,7 @@ test "quant kernel compiler separates qualification from runtime rollout" {
     try std.testing.expect(metal_qualified.production_enabled);
     try std.testing.expect(artifactHasPromotionEvidence(metal_qualified));
     try std.testing.expect(!metal_qualified.runtime_default_enabled);
-    try std.testing.expectEqualStrings("ANTFLY_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH", std.mem.span(artifactRuntimeGateEnv(metal_qualified).?));
+    try std.testing.expect(artifactRuntimeGateEnv(metal_qualified) == null);
 }
 
 test "quant kernel compiler legacy Metal evidence cannot enable runtime defaults" {
@@ -8767,7 +8742,7 @@ test "quant kernel compiler first Metal lazy target stays blocked by timing drif
     try std.testing.expect(artifactHasMetalProviderRouteEvidence(artifact));
     try std.testing.expect(!artifactHasPromotionEvidence(artifact));
     try std.testing.expectEqualStrings("unstable_benchmark_timing", (metalPromotionBlockerEvidenceFor(artifact) orelse return error.MissingMetalBlockerArtifact).blocker);
-    try std.testing.expectEqualStrings("ANTFLY_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH_BIAS_GELU", std.mem.span(artifactRuntimeGateEnv(artifact).?));
+    try std.testing.expect(artifactRuntimeGateEnv(artifact) == null);
 
     const counters = countersForLowering(route);
     try std.testing.expectEqual(@as(usize, 1), counters.quant_kernel_planned_ops);
@@ -8797,7 +8772,7 @@ test "quant kernel compiler compiles promoted Metal source from descriptor route
     try std.testing.expectEqualStrings(first_general_metal_q6_check_command, compiled.check_command);
     try std.testing.expectEqualStrings(first_general_metal_q6_source, compiled.source);
     try std.testing.expect(compiled.production_enabled);
-    try std.testing.expectEqualStrings("ANTFLY_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH", std.mem.span(compiled.runtime_gate_env.?));
+    try std.testing.expect(compiled.runtime_gate_env == null);
     try std.testing.expectEqual(LoweringRoute.generated_production, compiled.lowering.production_route);
     try std.testing.expectEqual(LoweringRoute.unsupported, compiled.lowering.candidate_route);
     try std.testing.expectEqual(FallbackReason.none, compiled.lowering.fallback_reason);
@@ -8808,8 +8783,7 @@ test "quant kernel compiler compiles promoted Metal source from descriptor route
     try std.testing.expectEqualStrings(first_general_metal_q5_1_kernel_id, q5_1.artifact.kernel_id);
     try std.testing.expectEqual(LoweringRoute.handwritten_production, q5_1.lowering.production_route);
     try std.testing.expectEqual(LoweringRoute.generated_dev_candidate, q5_1.lowering.candidate_route);
-    try std.testing.expect(q5_1.runtime_gate_env != null);
-    try std.testing.expectEqualStrings("ANTFLY_METAL_ENABLE_ANTFLY_Q5_1_SMALL_BATCH", std.mem.span(q5_1.runtime_gate_env.?));
+    try std.testing.expect(q5_1.runtime_gate_env == null);
     try std.testing.expect(std.mem.containsAtLeast(u8, q5_1.source, 1, "Dev-only generated Metal candidate"));
     try std.testing.expect(try compiledSourceHeaderMatchesPlan(std.testing.allocator, q5_1));
 
@@ -9176,8 +9150,6 @@ test "metal runtime source narrowly gates the small-row split GQA route" {
     // shared stage/reduce helper. The dedicated 16-byte schedule ABI is bound
     // at stage buffer 7 and reducer buffer 3, and the helper is the sole owner
     // of the hazard transition and dispatch counters.
-    try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "ANTFLY_METAL_ENABLE_DECODE_GQA_SPLIT"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "ANTFLY_METAL_DISABLE_DECODE_GQA_SPLIT"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "(head_dim == 512u && sliding_window == 0u)"));
     try std.testing.expect(!std.mem.containsAtLeast(u8, host_source, 1, "ANTFLY_METAL_ENABLE_DECODE_GQA_FLASH"));
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, host_source, "antfly_metal_decode_gqa_split_eligible("));
@@ -9210,17 +9182,11 @@ test "metal runtime source narrowly gates the small-row split GQA route" {
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "if (needs_explicit_split_barrier) [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "runtime->decode_gqa_split_calls += 1"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, host_source, "runtime->decode_gqa_split_schedule_calls[launch->shape][variant_index] += 1"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "ANTFLY_METAL_DECODE_GQA_SPLIT_SWA_VARIANT"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "ANTFLY_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "decode_gqa_split_explicitly_requested"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "decode_gqa_split_swa_override_value != NULL"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "decode_gqa_split_global_override_value != NULL"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, host_source, "bool decode_gqa_split_strict_failure = false;"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "if (decode_gqa_split_strict_failure) return failure_code;"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "if (decode_gqa_split_strict_failure) return -15;"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "maxTotalThreadsPerThreadgroup >= ANTFLY_METAL_DECODE_GQA_SPLIT_STAGE_THREADS"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "decode_gqa_split unavailable; using paged attention fallback"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "(runtime->decode_gqa_split_explicitly_requested &&"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "ANTFLY_METAL_DECODE_GQA_SPLIT_SCRATCH_MAX_BYTES 2105344u"));
     // The explicitly gated frame-scratch mode double-buffers split-GQA
     // scratch so an active frame never aliases the previously submitted one.
@@ -9251,7 +9217,6 @@ test "metal runtime source narrowly gates the small-row split GQA route" {
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "head_dim == 512u && sliding_window == 0u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "ANTFLY_METAL_DECODE_GQA_SPLIT_E2B_DEFAULT_MIN_KV_TOKENS 192u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "ANTFLY_METAL_DECODE_GQA_SPLIT_E4B_A4B_DEFAULT_MIN_KV_TOKENS 32u"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "ANTFLY_METAL_DECODE_GQA_SPLIT_MIN_KV"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "antfly_metal_a4b_decode_gqa_split_enabled(runtime)"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "num_kv_heads == 1u"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "kv_tokens < min_kv_tokens"));
@@ -9312,8 +9277,6 @@ test "metal runtime source gates aligned and unrolled Q4 MM to measured shapes" 
 
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "ANTFLY_MSL_ABI_QUANT_MATRIX(antfly_q4_0_linear_mm_sg_aligned)"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "ANTFLY_MSL_ABI_QUANT_MATRIX(antfly_q4_0_linear_mm_sg_aligned_tail)"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "ANTFLY_METAL_ENABLE_Q4_0_MM_SG_ALIGNED"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "ANTFLY_METAL_DISABLE_Q4_0_MM_SG_ALIGNED"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "antfly_sg_dequantize_block(x, il, temp_a);"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "antfly_dequantize_q4_0_4x4_half(x, il, value);"));
     try std.testing.expect(std.mem.containsAtLeast(u8, host_source, 1, "antfly_dequantize_q4_0_4x4_half(x, il, temp_a);"));
@@ -9443,7 +9406,7 @@ test "quant kernel compiler compile API rejects route metadata drift" {
     try std.testing.expect(!compiledSourceMatchesRoute(wrong_check_command));
 
     var wrong_gate = compileMetalKernelSource(.q5_1, .rows_2_8, .none).?;
-    wrong_gate.runtime_gate_env = null;
+    wrong_gate.runtime_gate_env = "ANTFLY_STALE_GATE";
     try std.testing.expect(!compiledSourceMatchesRoute(wrong_gate));
 
     var wrong_production_state = compileMetalKernelSource(.q6_k, .rows_2_8, .none).?;
@@ -9548,13 +9511,6 @@ test "quant kernel compiler production Metal source includes only runtime-wired 
     const contents = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
     defer std.testing.allocator.free(contents);
 
-    // Branch-added GPU fast paths stay positive opt-ins until their runtime
-    // gates are model-scoped and their model-level release evidence is current.
-    try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "ANTFLY_METAL_ENABLE_PREFILL_SG_ATTENTION"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "ANTFLY_METAL_ENABLE_Q6_K_R2_REDUCE"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "ANTFLY_METAL_ENABLE_SMALL_ROWS_NORM_REDUCE"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "ANTFLY_METAL_ENABLE_Q4_0_PAIR_ACTIVATION_SMALL_BATCH"));
     try std.testing.expect(!std.mem.containsAtLeast(u8, contents, 1, "Default-on: the flash-attention prefill kernel"));
 
     try std.testing.expect(!std.mem.containsAtLeast(u8, contents, 1, "src/ops/metal/generated"));
@@ -9608,35 +9564,13 @@ test "quant kernel compiler production Metal source includes only runtime-wired 
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, first_general_metal_q6_bias_kernel_id));
     try std.testing.expect(!std.mem.containsAtLeast(u8, contents, 1, first_general_metal_q6_bias_gelu_source_path));
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, first_general_metal_q6_bias_gelu_kernel_id));
-    try std.testing.expectEqual(@as(usize, 12), std.mem.count(u8, contents, "ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH"));
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, contents, "ANTFLY_METAL_DISABLE_ANTFLY_Q8_0_SMALL_BATCH"));
-    try std.testing.expectEqual(@as(usize, 8), std.mem.count(u8, contents, "ANTFLY_METAL_ENABLE_ANTFLY_Q2_K_SMALL_BATCH"));
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, contents, "ANTFLY_METAL_DISABLE_ANTFLY_Q2_K_SMALL_BATCH"));
-    try std.testing.expectEqual(@as(usize, 8), std.mem.count(u8, contents, "ANTFLY_METAL_ENABLE_ANTFLY_Q3_K_SMALL_BATCH"));
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, contents, "ANTFLY_METAL_DISABLE_ANTFLY_Q3_K_SMALL_BATCH"));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, contents, "ANTFLY_METAL_ENABLE_ANTFLY_Q4_0_SMALL_BATCH"));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, contents, "ANTFLY_METAL_ENABLE_ANTFLY_Q4_1_SMALL_BATCH"));
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, contents, "ANTFLY_METAL_DISABLE_ANTFLY_Q4_1_SMALL_BATCH"));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, contents, "ANTFLY_METAL_ENABLE_ANTFLY_Q5_0_SMALL_BATCH"));
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, contents, "ANTFLY_METAL_DISABLE_ANTFLY_Q5_0_SMALL_BATCH"));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, contents, "ANTFLY_METAL_ENABLE_ANTFLY_Q5_1_SMALL_BATCH"));
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, contents, "ANTFLY_METAL_DISABLE_ANTFLY_Q5_1_SMALL_BATCH"));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, contents, "ANTFLY_METAL_ENABLE_ANTFLY_Q8_1_SMALL_BATCH"));
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, contents, "ANTFLY_METAL_DISABLE_ANTFLY_Q8_1_SMALL_BATCH"));
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, contents, "ANTFLY_METAL_ENABLE_ANTFLY_Q8_K_SMALL_BATCH"));
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, contents, "ANTFLY_METAL_DISABLE_ANTFLY_Q8_K_SMALL_BATCH"));
-    // Eight generated wrapper/gate references plus the two fail-closed eager
-    // provider checks that decide whether Q4_K may use the thin default path.
-    try std.testing.expectEqual(@as(usize, 10), std.mem.count(u8, contents, "ANTFLY_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH"));
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, contents, "ANTFLY_METAL_DISABLE_ANTFLY_Q4_K_SMALL_BATCH"));
-    try std.testing.expectEqual(@as(usize, 8), std.mem.count(u8, contents, "ANTFLY_METAL_ENABLE_ANTFLY_Q5_K_SMALL_BATCH"));
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, contents, "ANTFLY_METAL_DISABLE_ANTFLY_Q5_K_SMALL_BATCH"));
-    try std.testing.expectEqual(@as(usize, 8), std.mem.count(u8, contents, "ANTFLY_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH"));
-    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, contents, "ANTFLY_METAL_DISABLE_ANTFLY_Q6_K_SMALL_BATCH"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "ANTFLY_METAL_DISABLE_ANTFLY_GENERATED_QUANT"));
+    // Generated routes carry their JIT slot, never an environment gate.
+    try std.testing.expect(!std.mem.containsAtLeast(u8, contents, 1, "ANTFLY_METAL_ENABLE_ANTFLY_"));
+    try std.testing.expect(!std.mem.containsAtLeast(u8, contents, 1, "ANTFLY_METAL_DISABLE_ANTFLY_"));
+    try std.testing.expect(!std.mem.containsAtLeast(u8, contents, 1, "ANTFLY_GENERATED_QUANT"));
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "static BOOL antfly_metal_runtime_generated_quant_disabled"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "if (antfly_metal_runtime_generated_quant_disabled(runtime)) return NO;"));
-    try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "if (!antfly_metal_runtime_candidate_gate(runtime, \"ANTFLY_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH_BIAS\", out_dim, in_dim)) return -2;"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "if (runtime == NULL || antfly_metal_runtime_generated_quant_disabled(runtime)) return NO;"));
+    try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "if (!antfly_metal_runtime_candidate_gate(runtime, ANTFLY_METAL_JIT_SLOT_Q4_K_BIAS, out_dim, in_dim)) return -2;"));
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "typedef enum antfly_metal_generated_quant_epilogue"));
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_NONE"));
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS"));
@@ -9644,42 +9578,42 @@ test "quant kernel compiler production Metal source includes only runtime-wired 
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_RELU"));
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1,
         \\ANTFLY_METAL_QUANT_FORMAT_Q8_0,
-        \\        "ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH_BIAS",
+        \\        ANTFLY_METAL_JIT_SLOT_Q8_0_BIAS,
         \\        runtime != NULL ? runtime->antfly_q8_0_small_batch_bias_pipeline : nil,
         \\        runtime != NULL ? &runtime->antfly_q8_0_small_batch_bias_dispatches : NULL,
         \\        ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS,
     ));
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1,
         \\ANTFLY_METAL_QUANT_FORMAT_Q8_0,
-        \\        "ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH_BIAS_GELU",
+        \\        ANTFLY_METAL_JIT_SLOT_Q8_0_BIAS_GELU,
         \\        runtime != NULL ? runtime->antfly_q8_0_small_batch_bias_gelu_pipeline : nil,
         \\        runtime != NULL ? &runtime->antfly_q8_0_small_batch_bias_gelu_dispatches : NULL,
         \\        ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS_GELU,
     ));
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1,
         \\ANTFLY_METAL_QUANT_FORMAT_Q5_K,
-        \\        "ANTFLY_METAL_ENABLE_ANTFLY_Q5_K_SMALL_BATCH_BIAS",
+        \\        ANTFLY_METAL_JIT_SLOT_Q5_K_BIAS,
         \\        runtime != NULL ? runtime->antfly_q5_k_small_batch_bias_pipeline : nil,
         \\        runtime != NULL ? &runtime->antfly_q5_k_small_batch_bias_dispatches : NULL,
         \\        ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS,
     ));
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1,
         \\ANTFLY_METAL_QUANT_FORMAT_Q5_K,
-        \\        "ANTFLY_METAL_ENABLE_ANTFLY_Q5_K_SMALL_BATCH_BIAS_GELU",
+        \\        ANTFLY_METAL_JIT_SLOT_Q5_K_BIAS_GELU,
         \\        runtime != NULL ? runtime->antfly_q5_k_small_batch_bias_gelu_pipeline : nil,
         \\        runtime != NULL ? &runtime->antfly_q5_k_small_batch_bias_gelu_dispatches : NULL,
         \\        ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS_GELU,
     ));
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1,
         \\ANTFLY_METAL_QUANT_FORMAT_Q6_K,
-        \\        "ANTFLY_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH_BIAS",
+        \\        ANTFLY_METAL_JIT_SLOT_Q6_K_BIAS,
         \\        runtime != NULL ? runtime->antfly_q6_k_small_batch_bias_pipeline : nil,
         \\        runtime != NULL ? &runtime->antfly_q6_k_small_batch_bias_dispatches : NULL,
         \\        ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS,
     ));
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1,
         \\ANTFLY_METAL_QUANT_FORMAT_Q6_K,
-        \\        "ANTFLY_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH_BIAS_GELU",
+        \\        ANTFLY_METAL_JIT_SLOT_Q6_K_BIAS_GELU,
         \\        runtime != NULL ? runtime->antfly_q6_k_small_batch_bias_gelu_pipeline : nil,
         \\        runtime != NULL ? &runtime->antfly_q6_k_small_batch_bias_gelu_dispatches : NULL,
         \\        ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_BIAS_GELU,
@@ -9696,18 +9630,18 @@ test "quant kernel compiler production Metal source includes only runtime-wired 
     ));
     const none_encoder = std.mem.indexOf(u8, contents, "static int antfly_metal_encode_quant_matmul_generic_none_on_encoder") orelse return error.MissingMetalNoneEncoder;
     const q8_encoder = std.mem.indexOfPos(u8, contents, none_encoder, "static int antfly_metal_encode_q8_0_linear(") orelse return error.MissingMetalQ8Encoder;
-    const q8_enable = std.mem.indexOf(u8, contents, "antfly_metal_runtime_candidate_gate(runtime, \"ANTFLY_METAL_ENABLE_ANTFLY_Q8_0_SMALL_BATCH\", descriptor->out_dim, descriptor->in_dim)") orelse return error.MissingMetalQ8Enable;
-    const q2_enable = std.mem.indexOf(u8, contents, "antfly_metal_runtime_candidate_gate(runtime, \"ANTFLY_METAL_ENABLE_ANTFLY_Q2_K_SMALL_BATCH\", descriptor->out_dim, descriptor->in_dim)") orelse return error.MissingMetalQ2Enable;
-    const q4_0_enable = std.mem.indexOf(u8, contents, "antfly_metal_runtime_candidate_gate(runtime, \"ANTFLY_METAL_ENABLE_ANTFLY_Q4_0_SMALL_BATCH\", descriptor->out_dim, descriptor->in_dim)") orelse return error.MissingMetalQ4_0Enable;
-    const q4_1_enable = std.mem.indexOf(u8, contents, "antfly_metal_runtime_candidate_gate(runtime, \"ANTFLY_METAL_ENABLE_ANTFLY_Q4_1_SMALL_BATCH\", descriptor->out_dim, descriptor->in_dim)") orelse return error.MissingMetalQ4_1Enable;
-    const q5_0_enable = std.mem.indexOf(u8, contents, "antfly_metal_runtime_candidate_gate(runtime, \"ANTFLY_METAL_ENABLE_ANTFLY_Q5_0_SMALL_BATCH\", descriptor->out_dim, descriptor->in_dim)") orelse return error.MissingMetalQ5_0Enable;
-    const q5_1_enable = std.mem.indexOf(u8, contents, "antfly_metal_runtime_candidate_gate(runtime, \"ANTFLY_METAL_ENABLE_ANTFLY_Q5_1_SMALL_BATCH\", descriptor->out_dim, descriptor->in_dim)") orelse return error.MissingMetalQ5_1Enable;
-    const q8_1_enable = std.mem.indexOf(u8, contents, "antfly_metal_runtime_candidate_gate(runtime, \"ANTFLY_METAL_ENABLE_ANTFLY_Q8_1_SMALL_BATCH\", descriptor->out_dim, descriptor->in_dim)") orelse return error.MissingMetalQ8_1Enable;
-    const q8_k_enable = std.mem.indexOf(u8, contents, "antfly_metal_runtime_candidate_gate(runtime, \"ANTFLY_METAL_ENABLE_ANTFLY_Q8_K_SMALL_BATCH\", descriptor->out_dim, descriptor->in_dim)") orelse return error.MissingMetalQ8_KEnable;
-    const q3_enable = std.mem.indexOf(u8, contents, "antfly_metal_runtime_candidate_gate(runtime, \"ANTFLY_METAL_ENABLE_ANTFLY_Q3_K_SMALL_BATCH\", descriptor->out_dim, descriptor->in_dim)") orelse return error.MissingMetalQ3Enable;
-    const q4_enable = std.mem.indexOf(u8, contents, "antfly_metal_runtime_candidate_gate(runtime, \"ANTFLY_METAL_ENABLE_ANTFLY_Q4_K_SMALL_BATCH\", descriptor->out_dim, descriptor->in_dim)") orelse return error.MissingMetalQ4Enable;
-    const q5_enable = std.mem.indexOf(u8, contents, "antfly_metal_runtime_candidate_gate(runtime, \"ANTFLY_METAL_ENABLE_ANTFLY_Q5_K_SMALL_BATCH\", descriptor->out_dim, descriptor->in_dim)") orelse return error.MissingMetalQ5Enable;
-    const q6_enable = std.mem.indexOf(u8, contents, "antfly_metal_runtime_candidate_gate(runtime, \"ANTFLY_METAL_ENABLE_ANTFLY_Q6_K_SMALL_BATCH\", descriptor->out_dim, descriptor->in_dim)") orelse return error.MissingMetalQ6Enable;
+    const q8_enable = std.mem.indexOf(u8, contents, "antfly_metal_runtime_candidate_gate(runtime, ANTFLY_METAL_JIT_SLOT_Q8_0, descriptor->out_dim, descriptor->in_dim)") orelse return error.MissingMetalQ8Enable;
+    const q2_enable = std.mem.indexOf(u8, contents, "antfly_metal_runtime_candidate_gate(runtime, ANTFLY_METAL_JIT_SLOT_Q2_K, descriptor->out_dim, descriptor->in_dim)") orelse return error.MissingMetalQ2Enable;
+    const q4_0_enable = std.mem.indexOf(u8, contents, "antfly_metal_runtime_candidate_gate(runtime, ANTFLY_METAL_JIT_SLOT_Q4_0, descriptor->out_dim, descriptor->in_dim)") orelse return error.MissingMetalQ4_0Enable;
+    const q4_1_enable = std.mem.indexOf(u8, contents, "antfly_metal_runtime_candidate_gate(runtime, ANTFLY_METAL_JIT_SLOT_Q4_1, descriptor->out_dim, descriptor->in_dim)") orelse return error.MissingMetalQ4_1Enable;
+    const q5_0_enable = std.mem.indexOf(u8, contents, "antfly_metal_runtime_candidate_gate(runtime, ANTFLY_METAL_JIT_SLOT_Q5_0, descriptor->out_dim, descriptor->in_dim)") orelse return error.MissingMetalQ5_0Enable;
+    const q5_1_enable = std.mem.indexOf(u8, contents, "antfly_metal_runtime_candidate_gate(runtime, ANTFLY_METAL_JIT_SLOT_Q5_1, descriptor->out_dim, descriptor->in_dim)") orelse return error.MissingMetalQ5_1Enable;
+    const q8_1_enable = std.mem.indexOf(u8, contents, "antfly_metal_runtime_candidate_gate(runtime, ANTFLY_METAL_JIT_SLOT_Q8_1, descriptor->out_dim, descriptor->in_dim)") orelse return error.MissingMetalQ8_1Enable;
+    const q8_k_enable = std.mem.indexOf(u8, contents, "antfly_metal_runtime_candidate_gate(runtime, ANTFLY_METAL_JIT_SLOT_Q8_K, descriptor->out_dim, descriptor->in_dim)") orelse return error.MissingMetalQ8_KEnable;
+    const q3_enable = std.mem.indexOf(u8, contents, "antfly_metal_runtime_candidate_gate(runtime, ANTFLY_METAL_JIT_SLOT_Q3_K, descriptor->out_dim, descriptor->in_dim)") orelse return error.MissingMetalQ3Enable;
+    const q4_enable = std.mem.indexOf(u8, contents, "antfly_metal_runtime_candidate_gate(runtime, ANTFLY_METAL_JIT_SLOT_Q4_K, descriptor->out_dim, descriptor->in_dim)") orelse return error.MissingMetalQ4Enable;
+    const q5_enable = std.mem.indexOf(u8, contents, "antfly_metal_runtime_candidate_gate(runtime, ANTFLY_METAL_JIT_SLOT_Q5_K, descriptor->out_dim, descriptor->in_dim)") orelse return error.MissingMetalQ5Enable;
+    const q6_enable = std.mem.indexOf(u8, contents, "antfly_metal_runtime_candidate_gate(runtime, ANTFLY_METAL_JIT_SLOT_Q6_K, descriptor->out_dim, descriptor->in_dim)") orelse return error.MissingMetalQ6Enable;
     try std.testing.expect(q8_enable > none_encoder and q8_enable < q8_encoder);
     try std.testing.expect(q2_enable > none_encoder and q2_enable < q8_encoder);
     try std.testing.expect(q3_enable > none_encoder and q3_enable < q8_encoder);
@@ -9762,11 +9696,8 @@ test "quant kernel compiler production Metal source includes only runtime-wired 
     try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, "return antfly_metal_dispatch_quant_matmul_none(provider, NULL, ANTFLY_METAL_QUANT_FORMAT_Q6_K"));
 }
 
-fn metalCEnvArgForArtifact(allocator: std.mem.Allocator, artifact: GeneratedMatmulArtifact) ![]u8 {
-    if (artifactRuntimeGateEnv(artifact)) |env| {
-        return try std.fmt.allocPrint(allocator, "\"{s}\"", .{std.mem.span(env)});
-    }
-    return try allocator.dupe(u8, "NULL");
+fn metalCJitSlotArgForArtifact(allocator: std.mem.Allocator, artifact: GeneratedMatmulArtifact) ![]u8 {
+    return try allocator.dupe(u8, metalJitSlotConstantForArtifact(artifact) orelse "NULL");
 }
 
 fn metalCBespokeRuntimeWrapperHasArtifact(
@@ -9794,14 +9725,10 @@ fn metalCBespokeRuntimeWrapperHasArtifact(
     const end = std.mem.indexOfPos(u8, contents, start + function_name.len, "\n}\n\n") orelse return false;
     const body = contents[start..end];
 
-    if (artifactRuntimeGateEnv(artifact)) |env| {
-        const gate = try std.fmt.allocPrint(allocator, "antfly_metal_runtime_candidate_gate(runtime, \"{s}\", out_dim, in_dim)", .{std.mem.span(env)});
+    if (metalJitSlotConstantForArtifact(artifact)) |slot| {
+        const gate = try std.fmt.allocPrint(allocator, "antfly_metal_runtime_candidate_gate(runtime, {s}, out_dim, in_dim)", .{slot});
         defer allocator.free(gate);
         if (!std.mem.containsAtLeast(u8, body, 1, gate)) return false;
-    } else if (artifactCandidateOptInGateEnv(artifact)) |env| {
-        const stale_gate = try std.fmt.allocPrint(allocator, "getenv(\"{s}\")", .{std.mem.span(env)});
-        defer allocator.free(stale_gate);
-        if (std.mem.containsAtLeast(u8, body, 1, stale_gate)) return false;
     }
 
     const pipeline = try std.fmt.allocPrint(allocator, "runtime->antfly_{s}_pipeline", .{counter_name});
@@ -9830,13 +9757,13 @@ test "quant kernel compiler generated Metal wrapper gates follow artifact metada
         const counter_name = metalGeneratedCounterNameForArtifact(artifact) orelse continue;
         const format_constant = metalRuntimeQuantFormatConstant(artifact.format) orelse continue;
         const epilogue_constant = metalRuntimeGeneratedEpilogueConstant(artifact.epilogue) orelse continue;
-        const env_arg = try metalCEnvArgForArtifact(std.testing.allocator, artifact);
-        defer std.testing.allocator.free(env_arg);
+        const slot_arg = try metalCJitSlotArgForArtifact(std.testing.allocator, artifact);
+        defer std.testing.allocator.free(slot_arg);
 
         const runtime_snippet = try std.fmt.allocPrint(
             std.testing.allocator,
             "{s},\n        {s},\n        runtime != NULL ? runtime->antfly_{s}_pipeline : nil,\n        runtime != NULL ? &runtime->antfly_{s}_dispatches : NULL,\n        {s},",
-            .{ format_constant, env_arg, counter_name, counter_name, epilogue_constant },
+            .{ format_constant, slot_arg, counter_name, counter_name, epilogue_constant },
         );
         defer std.testing.allocator.free(runtime_snippet);
         const runtime_found = std.mem.containsAtLeast(u8, contents, 1, runtime_snippet) or
@@ -9848,7 +9775,7 @@ test "quant kernel compiler generated Metal wrapper gates follow artifact metada
             const provider_snippet = try std.fmt.allocPrint(
                 std.testing.allocator,
                 "return {s}(provider, {s}, provider->antfly_{s}_pipeline, {s}, {s},",
-                .{ provider_helper, env_arg, counter_name, format_constant, epilogue_constant },
+                .{ provider_helper, slot_arg, counter_name, format_constant, epilogue_constant },
             );
             defer std.testing.allocator.free(provider_snippet);
             try std.testing.expect(std.mem.containsAtLeast(u8, contents, 1, provider_snippet));

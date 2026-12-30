@@ -368,7 +368,9 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const attention_validation: ?AttentionValidation = if (opts.validate_specialized_attention) blk: {
-        if (opts.backend == .native) return error.SpecializedAttentionRequiresGpu;
+        // Metal keeps one BERT prefill attention route; only CUDA has a
+        // generic arm to compare against.
+        if (opts.backend != .cuda) return error.SpecializedAttentionRequiresCuda;
         if (opts.seq_len != 256) return error.SpecializedAttentionRequiresSequence256;
         try setSpecializedAttention(opts.backend, false);
         const generic = try pipeline.embedTokenized(input_ids, attention_mask, opts.batch, opts.seq_len);
@@ -597,9 +599,8 @@ fn ensureBackendAvailable(backend: BackendChoice) !void {
 
 fn setSpecializedAttention(backend: BackendChoice, enabled: bool) !void {
     const result = switch (backend) {
-        .metal => setenv("ANTFLY_METAL_DISABLE_BERT_PREFILL_ATTENTION", if (enabled) "0" else "1", 1),
         .cuda => setenv("ANTFLY_INFERENCE_CUDA_BERT_PREFILL_ATTENTION", if (enabled) "1" else "0", 1),
-        .native => return error.SpecializedAttentionRequiresGpu,
+        .native, .metal => return error.SpecializedAttentionRequiresCuda,
     };
     if (result != 0) return error.EnvironmentMutationFailed;
 }

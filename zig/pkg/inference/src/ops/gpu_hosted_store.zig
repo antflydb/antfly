@@ -502,8 +502,6 @@ pub fn simplePrefetchProcess(ctx: *anyopaque, entry: *LazyWeightEntry) void {
 
 pub fn sharedBf16ProjectionAvailable() bool {
     if (comptime !supports_native_metal_provider) return false;
-    const env = @import("antfly_platform").env;
-    if (env.getenvBool("ANTFLY_METAL_PREFER_HOST_LOADED_WEIGHTS") or env.getenvBool("ANTFLY_METAL_DISABLE_SHARED_BF16_PROJECTIONS")) return false;
     const metal = @import("../backends/metal_runtime.zig");
     var device: metal.MetalDeviceInfo = .{};
     return metal.antfly_metal_device_info_get(&device) == 0 and device.has_unified_memory != 0;

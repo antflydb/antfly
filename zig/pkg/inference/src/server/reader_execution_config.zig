@@ -233,12 +233,10 @@ pub fn Features(comptime Hooks: type) type {
 
         pub fn resolveWithPolicy(cfg: gpt_model_mod.Config, backend: runtime.kv.pool.BackendKind, cuda_requested: bool, rows: usize, device_verifies_pairs: bool) @This() {
             const profile = selectProfile(cfg, backend, cuda_requested, metal_runtime.appleSimdgroupDeviceDefault(), metal_runtime.lightOnThroughputProfileEnabled());
-            // Profiling and concurrent planned dispatch do not share the
-            // selected frame/lifetime contract. Fall back as one complete mode.
+            // Profiling does not share the selected frame/lifetime
+            // contract. Fall back as one complete mode.
             const restricted_metal_mode = backend == .metal and
-                (platform.env.getenvBool("ANTFLY_METAL_DISABLE_PIPELINED_DECODE_FRAME") or
-                    platform.env.getenvBool("ANTFLY_METAL_ENABLE_CONCURRENT_PLANNED_DISPATCH") or
-                    platform.env.getenvBool("ANTFLY_QWEN3VL_PROFILE") or
+                (platform.env.getenvBool("ANTFLY_QWEN3VL_PROFILE") or
                     platform.env.getenv("ANTFLY_QWEN3VL_QUALIFICATION_TRACE_LAYER") != null);
             if (!platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_PREPARED_DECODE", true) or restricted_metal_mode)
                 return forProfile(.conservative, cfg, 1);

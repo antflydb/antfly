@@ -373,8 +373,7 @@ relaunched CUDA graph keeps its arguments.
 
 It replaces the hand-written single-query routes: Metal's paged F16 decode
 where the frame runs parallel row kernels
-(`ANTFLY_METAL_DISABLE_SHARED_DECODE=1` restores them; `shared_decode=` in
-`metal_attention_dispatch`), CUDA's wide route
+(`shared_decode=` in `metal_attention_dispatch`), CUDA's wide route
 (`ANTFLY_CUDA_DISABLE_SHARED_DECODE=1`; `gqa_shared=`), and WebGPU's
 single-query cache attention. CUDA sizes the chunk scratch at prefill,
 which no captured step can do. Query heads of one KV group taking one
@@ -467,10 +466,6 @@ alone:
 Q8_0 ties its serial kernel and keeps it. So does a Q6_K vocabulary head,
 where the serial kernel is faster, and Q4_0 at Gemma's shapes.
 
-`ANTFLY_METAL_PARALLEL_ROW_KERNELS=1` turns these kernels on for every
-frame. It is a measurement switch for a decoder that has not moved onto
-plan frames: its tokens may differ from the decoder's recorded history.
-
 **Wide decode attention.** The ordered single-query kernel over a paged
 cache walks a head's keys in a loop on each thread. A loop iteration costs
 about 0.45 µs on an Apple GPU, so SmolLM2-135M's 30 attention calls per
@@ -556,11 +551,135 @@ SmolLM2-135M did not finish 4300 tokens in six minutes.
 Gemma 4's two paths emit the same tokens and spend the same GPU time. On
 E2B the pipeline decoder waits on the host about 0.7 ms longer per token; on
 E4B the two are level. The family stays on the executor. Forcing parallel
-rows (`ANTFLY_METAL_PARALLEL_ROW_KERNELS=1`) moves E2B to 142.5–143.2 on the
+rows moved E2B to 142.5–143.2 on the
 executor and 133.2–133.5 through the pipeline decoder with the same tokens
-on this prompt, and leaves E4B where it was. The executor keeps the ordered
+on this prompt, and left E4B where it was. The executor keeps the ordered
 kernels: the family's qualified token histories depend on their summation
 order, and 2.5% on one checkpoint does not pay for requalifying them.
+
+### Metal environment switches, 2026-12-30
+
+Every case on Metal now takes one path. At 2ad8251590,
+`zig/pkg/inference/src` and `zig/lib/tile` held 737 distinct quoted
+`"ANTFLY_METAL_*"` literals. Not all of them were switches: some were ABI
+macro names, stats fields, name tables or test fixtures. Each literal read at
+runtime was put in one of four classes:
+
+- (a) diagnostics: traces, stats, compare and bisect harnesses;
+- (b) route or kernel switches;
+- (c) tuning thresholds;
+- (d) dead names, set nowhere and read nowhere that matters.
+
+A route switch was folded to its default: the behaviour with the variable
+unset. The other arm was then deleted along with its helpers, harness modes
+and tests. A threshold became a named constant, or the existing shape rule
+where the code already chose by shape. Read helpers that took a variable name
+reduce to the capability or preset they defaulted to:
+
+- `appleSimdgroupFeatureEnabled(X, d)` becomes `appleSimdgroupDeviceDefault()`
+  (the Apple7 family check), with no device-name gate;
+- the LightOnOCR-3 per-feature variables become the `ANTFLY_LIGHTONOCR3_THROUGHPUT`
+  preset.
+
+| Class | Literals at 2ad8251590 | Outcome |
+| --- | ---: | --- |
+| (b) route and kernel switches | 500 or more | deleted: default path kept, other arm removed |
+| (c) tuning thresholds | about 25 | baked: named constants or the existing shape rule |
+| (d) dead names | about 15 | deleted |
+| (a) diagnostics | 113 | kept (list below) |
+| Not environment variables | 21 | kept: `QUANT_FORMAT_*`, `GENERATED_QUANT_EPILOGUE_*`, JIT slot names, `DEPLOYMENT_TARGET`, test fixtures |
+| Out of scope | 77 | kept: the whole-model route and live executor (`decoder_*_runtime.zig`, `gemma4_runtime.zig`, `graph/metal_executor.zig`, `native_generate.zig`'s live-executor switches, `DISABLE_LIVE_WHOLE_MODEL_EXECUTOR`), and the A4B residency and schedule switches (`*A4B*`, `RESIDENCY_KEEP_ALIVE_S`) A4B still uses. These go when the whole-model route is deleted. |
+| Measured | 5 | see below |
+
+In total, 525 of the 737 literals are gone from the source. The split between
+(b), (c) and (d) is approximate: the per-name sheets were lost to a scratch
+wipe, and these figures were rebuilt from the four parts' reports.
+
+Notable deletions:
+
+- **Generated small-batch routes.** All 25 `ENABLE_ANTFLY_*_SMALL_BATCH*`
+  gates are gone, along with `GENERATED_QUANT`,
+  `ENABLE/DISABLE_ANTFLY_GENERATED_QUANT` and the 12
+  `DISABLE_ANTFLY_*_SMALL_BATCH` names. The generated pipelines were off by
+  default and stay reachable through the kernel JIT, keyed by JIT slot:
+  `antfly_metal_runtime_candidate_gate` takes an `ANTFLY_METAL_JIT_SLOT_*`.
+  Metal artifacts in `quant_kernel_artifacts.json` carry no
+  `runtime_gate_env`.
+- **LightOnOCR-3 frame switch table** (`antfly_metal_frame_env_names`, 50
+  entries), the Qwen3.5 core and prefill switches, and the OCR policy-round A/B
+  harness in `server.zig`.
+- **Qwen3-VL prepared prefill fast path.** Both of its variables defaulted to
+  false and nothing set them, so the served route is unchanged.
+- **Gemma 4 vision and audio towers.** Frames, stream-ahead, lead frame,
+  deferred wait and MPP are always on. `ANTFLY_GEMMA4_AUDIO_HOST_OPS` stays.
+- **Metal compute and the partition executor:** 115 route switches, the
+  experimental output pools, resident-input promotion, and the decode
+  compare and dump harnesses.
+- **No measurement needed:**
+  - `DISABLE_PLANNED_COMPUTE_BARRIERS`: barriers always encode;
+  - `PARALLEL_ROW_KERNELS`: it only forced rows on the non-plan executor,
+    and plan frames already request them.
+- **`ROUTED_EXPERT_MMA`'s prompt-row widening** in the resident Inkling 2
+  Metal session. On the laptop (Inkling 2 Mini, 16 greedy tokens,
+  interleaved, identical text) the 4,106-token time to first token had a
+  median of 34.7 s off and 113.6 s on, with "on" slower in every pair. At
+  16,121 tokens the medians were 163.5 s off and 85.4 s on. The host was
+  loaded (load 15–22), so both rows are noisy. "On" was not faster at every
+  size, so the widening is deleted. The 16K result says wider prompt
+  batches may pay at long prompts: the ops session's Metal work should
+  measure its prompt batching width at 16K on a quiet host.
+
+Diagnostics kept, all cheap when off:
+
+- stage timing: `STAGE_TIMING*`, `STAGE_DETAIL_MOE_*`;
+- traces: command-buffer and encoder timing (`TRACE_COMMAND_BUFFERS`,
+  `TRACE_ENCODER_TIMING*`), planned-step and prefill GPU busy, and the
+  partition op stats, loop profile, progress and residency stats;
+- `PLANNED_ACCESS_PROFILE`, `FORCE_DIAGNOSTIC_COMMAND_BUFFERS`, and the
+  owned-allocation peak snapshots;
+- reference and evidence hooks: the quantized-linear reference oracle
+  (`REFERENCE_RUNTIME_QUANT_LINEAR`), raw-logit and teacher-forced evidence
+  (`DUMP_GENERATE_LOGITS_F32`, `TEACHER_FORCE_TOKEN_IDS`), and the
+  per-family `TRACE_*` decline and route reasons.
+
+`ANTFLY_GEMMA4_AUDIO_HOST_OPS` (not an `ANTFLY_METAL_` name) is the audio
+encoder's bisect switch, and it stays.
+
+- **`ENABLE_LIGHTONOCR3_PREFILL_FFN`** (LightOnOCR-3 4B) is deleted, along
+  with its MPP BF16 gate/up fixed library and the `projection.direct` tile
+  entries that only it used. It also needed BF16 prefill inputs, which were
+  already folded off. Measured on stinkbug (ReleaseFast, `read` p50, text
+  identical in every arm), it was never faster than the F32 default:
+
+  | Rows | F32 default | BF16 inputs | BF16 inputs + fused FFN |
+  | ---: | ---: | ---: | ---: |
+  | 131 | 179.7 ms | +11.6% | +15.0% |
+  | 235 | 275.7 ms | +7.9% | +6.7% |
+  | 428 | 477.8 ms | +4.0% | +2.5% |
+  | 652 | 725.4 ms | +2.7% | +1.4% |
+
+- **`Q4_0_BATCH_INVARIANT` / `Q4_0_BATCH_FUSED_TAILS`** are not yet removed.
+  Several-row ops must match their one-row forms bit for bit, so the plan is
+  for the row-invariant cohort kernels to become the only 2–8-row Q4_0 path.
+  That change is on branch `plan-2106-metalenv-q4inv` (ba0241a6da), with text
+  identical everywhere it was checked. It is held because E4B prefill came out
+  slower on stinkbug, with head slower in 5 of 5 pairs at both sizes:
+  - +0.4% at 4,613 tokens (5.745 → 5.767 s);
+  - +0.57% at 18,437 tokens (23.745 → 23.880 s).
+
+  The cohort path reads the weights once per row, not once per chunk. In the
+  OCR cohort route (4 images × 256 tokens), invariant plus fused tails measured
+  −4.1% wall time on E2B and −7.2% on E4B, with batch text identical to
+  singleton text. Default serving runs no multirow Q4_0 decode.
+
+Still open: the GLiNER2 LoRA perf gate relies on two opt-ins,
+`ENABLE_DEBERTA_ENCODER_LAYER_LORA_REGION` and `FRAME_CHUNK_OPS`. They stay
+until that gate is measured without them.
+
+Text identity on Metal, base 2ad8251590 against the swept tree, greedy
+decoding with the switches unset: identical for Gemma 4 E2B (text, image,
+audio), Gemma 4 E4B (image), LightOnOCR-3 0.8B and 4B (receipt and letter
+pages), and Qwen3-0.6B text.
 
 ### Backend traits
 
@@ -954,22 +1073,18 @@ On Metal the diarizer declares `MetalPolicy.f32_tensor_attention` and
 `dense_conv1d` and runs on F32 Metal 4 TensorOps tiles:
 
 - An F32 linear of 16 rows or more whose output width is a multiple of 64
-  takes the 16x64 `matmul2d` tile inside the open compute encoder
-  (`ANTFLY_METAL_DISABLE_F32_ENCODER_MPP=1` returns it to the vendor
-  product). This applies to every Metal model with F32 linear slots, not
+  takes the 16x64 `matmul2d` tile inside the open compute encoder. This
+  applies to every Metal model with F32 linear slots, not
   only the diarizer.
 - The plan rules `linear + geluExact -> linearGeluExact` and
   `linear + add -> linearResidual` fold the consumer into the tile's store.
   The rule needs the projection as the add's first operand, so the
   architecture writes its residual adds that way. A backend without the
-  fused entry runs the two ops. `ANTFLY_METAL_DISABLE_F32_AFFINE_EPILOGUES=1`
-  keeps the tile and runs the consumer as its own kernel.
+  fused entry runs the two ops.
 - Unmasked attention at head width 64 takes
   `antfly_sdpa_f32_hd64_online_tensor_rows` at every step length
-  (`ANTFLY_METAL_DISABLE_SDPA_F32_TENSOR_ROWS=1` restores the earlier
-  split: one query row per threadgroup up to 256 rows and the F32
-  query-tile kernel above, where `ANTFLY_DIARIZATION_TILE_ATTENTION=0` still
-  selects the one-row kernel).
+  (`ANTFLY_DIARIZATION_TILE_ATTENTION=0` keeps the one-row kernel for the
+  diarizer).
 - A stride-1 `conv1d` is unfolded and runs through the same linear
   (`ANTFLY_METAL_DISABLE_DENSE_CONV1D=1` keeps the direct kernel).
 
@@ -1108,7 +1223,6 @@ remove device idle time inside a request:
   vendor product below 16 rows and past a contraction of 2048, and the F32
   linear tile has the same 2048 bound. The GLiNER fused FFN is the one
   caller that takes the tile for its 3072-wide down projection.
-  `ANTFLY_METAL_DISABLE_F32_PRODUCT_TILE=1` restores the vendor product.
 
 - **Workspace recycling.** Products live in a scope workspace sized for two
   encoder layers, and a full workspace drained the scope: a submit and a
@@ -1293,8 +1407,7 @@ image TTFT on an M4 Max, branch against main with identical outputs: E2B
 297 against 488 ms, E4B 424 against 633 ms. The vision tower's BF16
 projections then moved to the MPP tensor-op tiles LightOnOCR uses (F32
 activations and accumulation, the same text over 96 tokens): E2B 269 ms,
-E4B 395 ms (`ANTFLY_METAL_GEMMA4_VISION_MPP=0` keeps the SIMD-group
-kernels). On the GB10 every model and
+E4B 395 ms. On the GB10 every model and
 modality matches main's output hash and speed (best of six interleaved
 rounds).
 
@@ -2058,6 +2171,19 @@ the pipeline lane uses) and debug timing remain.
 
 ### Metal
 
+A NaN score among a row's visible keys, from a NaN query or key row, makes
+that row's outputs NaN in the generic prefill attention and in the
+LightOnOCR-3 prefill kernels, as in PyTorch SDPA. Masked keys contribute 0,
+and NaN-free outputs are unchanged. The two paths can differ only when V is
+non-finite. The generic kernel's matrix product multiplies a masked key's
+zero probability by its V row, so an INF or NaN there makes the masking row
+non-finite, as PyTorch's math path does. The LightOnOCR-3 kernels skip zero
+weights and keep that row finite. `check_metal_prefill_attention.m` allows
+exactly this difference. One known gap remains: the generic kernel's
+rescale is a matrix product over its eight-row tile, so a NaN row can turn
+the other rows of that tile NaN too. The fix waits for a detection that
+costs nothing on NaN-free prompts.
+
 - A scheduled step whose items are all prefill runs as one command frame
   (`decoder_step_executor.Executor.forward`), on backends whose traits
   report command frames; scopes opened inside it join the frame instead of
@@ -2125,7 +2251,7 @@ the pipeline lane uses) and debug timing remain.
   `--mode` is unset, which takes the same prompt from 5.3 to 4.3 s and a
   2,460-token prose prompt from 4.3 to 3.6 s on a quiet M4 Max, with the
   same ids and decode at 84 against 80 tok/s. Its fused split-head KV write
-  (`ANTFLY_METAL_PREFILL_SPLIT_HEADS_PAGES`) is off by default: on a prompt
+  is off: on a prompt
   of three or more 896-row chunks it gave a different continuation from the
   separate head transforms, which match llama.cpp, and it measured no
   faster. The cause is not found.
@@ -2134,7 +2260,7 @@ the pipeline lane uses) and debug timing remain.
   270-token image prompt reaches its first token in 682 ms against 777 for
   `llama-server` (291 prompt tokens on both, warm servers, M4 Max, the same
   ids as before on E2B and A4B image, audio and text prompts). Four changes,
-  each with its switch and its measured cost when turned off alone:
+  each with its measured cost when turned off alone:
   the model-owned GGUF projector binds the tower's BF16 matrices in place
   under one source identity each, so the provider keeps their prepared
   linear slots between requests instead of copying 1.2 GB and preparing 190
@@ -2142,11 +2268,11 @@ the pipeline lane uses) and debug timing remain.
   841 ms; each slot holds a device snapshot made on the first image
   request, the model's load lease is charged the projector's bytes for
   them and media requests charge no device weights); the 1152- and 4304-wide projections take the 32x64 tensor-op
-  tile (`ANTFLY_METAL_DISABLE_MPP_H1152_VISION_SHAPES=1`, 929 ms); the
+  tile (929 ms); the
   head-dimension-72 attention runs as `attention.sdpa_f32_tensor`, 16 query
   rows by 96 keys on three SIMD groups with `matmul2d` products over rows
   read in place, 3.7 ms a layer against 7.6
-  (`ANTFLY_METAL_DISABLE_SDPA_TENSOR=1`, 789 ms); and the patch embedding,
+  (789 ms); and the patch embedding,
   a convolution whose stride is its kernel, is one dense product over patch
   rows (`ANTFLY_GEMMA4_PATCH_EMBED_CONV=1`, 694 ms, and 231 against 227 ms
   on E2B). With all four off the prompt takes 1,188 ms. The request is now
@@ -2207,17 +2333,14 @@ are level with it or ahead, as is decode (E2B 135 tok/s against 128, E4B
   split-head-dim one) take their K/V row strides as function constants,
   load four tiles ahead of the multiply-accumulates and unroll the tile
   loops; the accumulation order is unchanged. A pipeline is specialized
-  per stride pair, four per runtime, and
-  `ANTFLY_METAL_DISABLE_PREFILL_SG8_STRIDE_CONSTANTS=1` keeps the kernel
-  that reads its parameters. Unrolling without constant strides gains
+  per stride pair, four per runtime. Unrolling without constant strides gains
   nothing (834 ms against 819 on Qwen3); with them the kernel reaches
   8.5–8.8 TFLOPS at head_dim 128 against 4.1, where llama.cpp's flash
   attention op measures 8.8–9.0.
 - The ordered row RMS kernels (`metalSerialRms`, `packedRowRms`) stage a
   row's values across the 32 lanes of a SIMD group and replay them in
   index order with `simd_shuffle`, which keeps the serial sum bit for bit:
-  0.286 to 0.051 ms for 2,048 rows of 1,536
-  (`ANTFLY_METAL_DISABLE_STAGED_ROW_RMS=1`). On A4B the packed kernel's
+  0.286 to 0.051 ms for 2,048 rows of 1,536. On A4B the packed kernel's
   612 calls cost 391 ms before and 56 after.
 - The F32 to F16 pack ahead of the tiled projection converts four values
   per thread.
@@ -2246,8 +2369,7 @@ equal the scalar kernel's byte for byte at 896, 341, 302, 166, 13 and 9
 rows, and a host loop of `@mulAdd` reproduces both (the unit test "Q4_0
 prefill pair keeps its two-chain block order bit for bit"). 896 rows of
 2816 into two 2048-wide outputs take 4.14 ms against 13.27 (5.0 TFLOPS
-against 1.56); the F16-activation matrix pair takes 1.7.
-`ANTFLY_METAL_DISABLE_Q4_ORDERED_PAIR=1` keeps the scalar kernel. The
+against 1.56); the F16-activation matrix pair takes 1.7. The
 identity with the scalar kernel rests on how today's compiler builds that
 loop under fast math; the ordered kernel's own result is fixed by its
 source.
@@ -19522,8 +19644,7 @@ and executable updates before the frame verifies, not confirmed).
   encode one compute encoder of 143 scopes per step; the planned step
   added a blit encoder for two small device copies (the final hidden row's
   defensive snapshot and a 4-byte scalar). Small aligned copies inside an
-  open frame now run as a compute dispatch (`antfly_buffer_copy4`,
-  `ANTFLY_METAL_DISABLE_FRAME_BUFFER_COMPUTE_COPY` restores the blit), so a
+  open frame now run as a compute dispatch (`antfly_buffer_copy4`), so a
   planned E2B step has no blit and the same GPU time per frame as the
   executor. Alternating runs of 200 tokens still leave the planned step
   0.4% to 1.9% behind (133.0 against 133.5 on one prompt, 136.8 against

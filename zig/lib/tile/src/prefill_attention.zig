@@ -198,9 +198,13 @@ pub const metal_helpers =
     \\    simdgroup_barrier(mem_flags::mem_threadgroup);
     \\    #pragma clang loop unroll(full)
     \\    for (uint d = 0u; d < DT; ++d) simdgroup_store(mo[d], ss + d * 8u, HD);
-    \\    if ((lane % 4u) == 0u) sl[row] = l;
+    \\    // The row's divisor, once per row: its sum when positive, else NaN when
+    \\    // a NaN score among its visible keys reached the sum (the row is NaN, as
+    \\    // in SDPA; the bit test survives fast math), else infinity, which
+    \\    // publishes the zero of a row with no visible key.
+    \\    if ((lane % 4u) == 0u) sl[row] = l > 0.0f || (as_type<uint>(l) & 0x7fffffffu) > 0x7f800000u ? l : INFINITY;
     \\    simdgroup_barrier(mem_flags::mem_threadgroup);
-    \\    for (uint i = lane; i < 8u * HD; i += 32u) { const uint r = i / HD; const uint d = i - r * HD; if (q0 + r < p.q_len) { const float lr = sl[r]; output[(q0 + r) * q_stride + h * HD + d] = lr > 0.0f ? ss[i] / lr : 0.0f; } }
+    \\    for (uint i = lane; i < 8u * HD; i += 32u) { const uint r = i / HD; const uint d = i - r * HD; if (q0 + r < p.q_len) { const float lr = sl[r]; output[(q0 + r) * q_stride + h * HD + d] = ss[i] / lr; } }
     \\}
 ;
 
@@ -328,9 +332,10 @@ pub const metal_dsplit_helpers =
     \\            threadgroup float *so = partial;
     \\            for (uint d = 0u; d < DT; ++d) simdgroup_store(mo[d], so + d * 8u, SLICE);
     \\            threadgroup float *sl = sd + 8u;
-    \\            if ((lane % 4u) == 0u) sl[row] = l;
+    \\            // The row's divisor, as in the row-owned schedule.
+    \\            if ((lane % 4u) == 0u) sl[row] = l > 0.0f || (as_type<uint>(l) & 0x7fffffffu) > 0x7f800000u ? l : INFINITY;
     \\            simdgroup_barrier(mem_flags::mem_threadgroup);
-    \\            for (uint i = lane; i < 8u * SLICE; i += 32u) { const uint r = i / SLICE; const uint d = i - r * SLICE; if (q0 + r < p.q_len) { const float lr = sl[r]; output[(q0 + r) * q_stride + h * HD + d0 + d] = lr > 0.0f ? so[i] / lr : 0.0f; } }
+    \\            for (uint i = lane; i < 8u * SLICE; i += 32u) { const uint r = i / SLICE; const uint d = i - r * SLICE; if (q0 + r < p.q_len) { const float lr = sl[r]; output[(q0 + r) * q_stride + h * HD + d0 + d] = so[i] / lr; } }
     \\        }
     \\    }
     \\}
@@ -1281,4 +1286,19 @@ test "causal paged prefill renders its entries" {
 test "the CUDA paged causal prefill keeps a NaN row sum as SDPA does" {
     const source = comptime renderCudaPagedCausalSource(&.{.{ .name = "antfly_paged_causal_prefill_f16_d128_m128n64", .head_dim = 128 }});
     try std.testing.expect(std.mem.indexOf(u8, source, "(__float_as_uint(denom[r]) & 0x7fffffffu) > 0x7f800000u ? denom[r] : 0.0f") != null);
+}
+
+test "both Metal prefill schedules carry a visible NaN score to the row as SDPA does" {
+    // A NaN score among a row's visible keys reaches the row's probabilities
+    // and sum. The row's divisor, chosen once per row, keeps a NaN sum by a bit
+    // test that fast math cannot fold, where `l > 0` alone would publish 0; a
+    // row with no visible key divides by infinity. Positive sums divide as
+    // before and masked keys still take probability 0.
+    const divisor = "sl[row] = l > 0.0f || (as_type<uint>(l) & 0x7fffffffu) > 0x7f800000u ? l : INFINITY;";
+    const probability = "const float pe = e[c] == -INFINITY ? 0.0f : exp(e[c] - mn);";
+    inline for (.{ metal_helpers, metal_dsplit_helpers }, .{ "ss[i] / lr;", "so[i] / lr;" }) |schedule, publish| {
+        inline for (.{ divisor, publish, probability }) |needle| {
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, schedule, needle));
+        }
+    }
 }

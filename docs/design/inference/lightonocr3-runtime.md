@@ -21,15 +21,9 @@ projection with SiLU. Their wide decode and attention-head RMS normalizations
 also use parallel F32 reductions instead of scanning each row in one lane.
 Eligible multi-token projections use Metal 4 TensorOps
 on macOS 26.1 or newer. Unsupported shapes, alignment, or shader availability
-retain the existing implementation. The master rollback is
-`ANTFLY_METAL_DISABLE_LIGHTONOCR3_PROJECTIONS=1`.
-Normalization alone can be rolled back with
-`ANTFLY_METAL_DISABLE_LIGHTONOCR3_PARALLEL_NORM=1`.
+retain the existing implementation.
 
-F32 activations, accumulation, and recurrent state remain the default.
-`ANTFLY_METAL_LIGHTONOCR3_BF16_ACTIVATIONS=1` experiments with BF16 inputs
-only for eligible multi-token TensorOps projections. It preserves F32 outputs
-and recurrent state; it does not convert the whole runtime to BF16.
+Activations, accumulation, and recurrent state are F32.
 
 The 4B model automatically sizes its GPU cache and admission envelope from the
 weight artifact to cover both mapped source weights and prepared device
@@ -84,7 +78,6 @@ memory limits. LightOn's M5 Pro qualification is model-scoped; hardware defaults
 for other models retain their existing device gates.
 
 Qualified LightOn decode also enables prepared frames and bounded frame overlap.
-`ANTFLY_METAL_DISABLE_FAST_PREPARED_FRAME=1` restores normal frame preparation;
 `ANTFLY_METAL_DISABLE_PIPELINED_DECODE_FRAME=1` disables overlap and selects
 the conservative reader profile.
 

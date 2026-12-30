@@ -66,7 +66,6 @@ pub fn setLightOnActivationPoolConfigured(cb: *const ops.ComputeBackend, enabled
     metal_runtime_mod.antfly_metal_decode_runtime_lighton_vision_pack_stats(raw, &self.lighton_vision_pack_baseline);
     metal_runtime_mod.antfly_metal_decode_runtime_lighton_mpp_encoder_stats(raw, &self.lighton_mpp_encoder_baseline);
     self.lighton_single_frame_stats = @splat(0);
-    self.lighton_prefill_ffn_calls = 0;
     self.lighton_gpu_token_bursts = 0;
     self.lighton_gpu_token_burst_extra_steps = 0;
     self.lighton_gpu_token_burst_extra_rows = 0;
@@ -98,9 +97,8 @@ pub fn lightOnPreparedLinearBlock(cb: *const ops.ComputeBackend, config: anytype
     const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
     if (states.len > self.lighton_prepared_rows) return null;
     const raw = self.provider_impl.raw_decode_runtime orelse return null;
-    if (!self.lightonocr3_projections or !self.lightonocr3_policy.packed_core or !metal_runtime.hasActiveFrame(raw) or
-        (cb.decoderRuntimeHasSubmittedFrame() and !lightOnPreparedStreamReady(cb, config, states.len)) or
-        platform.env.getenvBool("ANTFLY_METAL_DISABLE_QWEN35_RECURRENT_CORE")) return null;
+    if (!self.lightonocr3_projections or !metal_runtime.hasActiveFrame(raw) or
+        (cb.decoderRuntimeHasSubmittedFrame() and !lightOnPreparedStreamReady(cb, config, states.len))) return null;
     if (self.lighton_prepared_hidden != 0 and self.lighton_prepared_hidden != config.hidden_size) return null;
     const rows = states.len;
     const h = config.hidden_size;
@@ -216,9 +214,7 @@ pub fn lightOnPackedCore(cb: *const ops.ComputeBackend, states: []const *MetalRe
     const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
     if (states.len < 2 or states.len > lightOnRecurrentGroupRows(cb) or
         request.key_heads != 16 or (request.value_heads != 16 and request.value_heads != 32) or
-        request.dim != 128 or request.value_dim != 128 or request.conv_kernel != 4 or request.eps != 1e-6 or
-        !self.lightonocr3_policy.packed_core or
-        getenvBool("ANTFLY_METAL_DISABLE_QWEN35_RECURRENT_CORE")) return null;
+        request.dim != 128 or request.value_dim != 128 or request.conv_kernel != 4 or request.eps != 1e-6) return null;
     if (!lightOnDirectCoreOutputEnabled(cb)) return null;
     const raw = self.provider_impl.raw_decode_runtime orelse return null;
     if (!metal_runtime_mod.hasActiveFrame(raw) or metal_runtime_mod.antfly_metal_decode_runtime_qwen35_core_available(raw) == 0) return null;

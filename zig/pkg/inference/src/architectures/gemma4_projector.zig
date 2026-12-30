@@ -2752,10 +2752,9 @@ fn encodeAudioFeatureCohortResidentWithinStorage(cb: *const ComputeBackend, allo
     }
     audioProfileMark(.features);
 
-    // Its projections take the MPP tensor-op tiles, as the vision tower's do
-    // (ANTFLY_METAL_GEMMA4_AUDIO_MPP=0 keeps the SIMD-group BF16 kernels).
+    // Its projections take the MPP tensor-op tiles, as the vision tower's do.
     const audio_mpp = if (comptime @import("build_options").enable_metal)
-        audio_row_norm and !std.mem.eql(u8, platform.env.getenv("ANTFLY_METAL_GEMMA4_AUDIO_MPP") orelse "", "0") and Metal.setVisionMppProjections(cb, true)
+        audio_row_norm and Metal.setVisionMppProjections(cb, true)
     else
         false;
     defer if (comptime @import("build_options").enable_metal) if (audio_mpp) {
@@ -4610,23 +4609,19 @@ fn chainedTowerSelected(cb: *const ComputeBackend, store: *const ProjectorWeight
     // A tower that groups its own frames is not chained.
     if (cfg.embedding_gemma2_f32_attention and platform.env.getenv("ANTFLY_EMBEDDINGGEMMA2_STAGES") == null) return false;
     return try chainedLayerFits(cfg, patches, batch) and
-        !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GEMMA4_VISION_FRAMES") and
-        platform.env.getenvBoolDefault("ANTFLY_METAL_GEMMA4_VISION_STREAM_AHEAD", true) and
         !platform.env.getenvBool("ANTFLY_GEMMA4_VISION_PROFILE");
 }
 
 /// The first frame of a chained tower, opened before the patch projection
 /// and the position rows so that they are encoded into it. Each of them was
 /// a command buffer the host waited for (ten for one image), with the device
-/// idle between them. `ANTFLY_METAL_GEMMA4_VISION_LEAD_FRAME=0` leaves them
-/// outside the frame.
+/// idle between them.
 const TowerLead = struct {
     frame: Submission,
 
     fn begin(cb: *const ComputeBackend, store: *const ProjectorWeights, cfg: Config, geometry: Geometry, batch: usize) !TowerLead {
         var lead = TowerLead{ .frame = .{ .backend = cb } };
         if (!try chainedTowerSelected(cb, store, cfg, geometry.grid_x * geometry.grid_y, batch) or
-            !platform.env.getenvBoolDefault("ANTFLY_METAL_GEMMA4_VISION_LEAD_FRAME", true) or
             cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame() or
             !cb.decoderRuntimeSetPipelinedFrames(true)) return lead;
         errdefer _ = cb.decoderRuntimeSetPipelinedFrames(false);
@@ -5377,10 +5372,8 @@ fn encodePositionedBatchResidentLed(cb: *const ComputeBackend, allocator: std.me
     };
     // The tower's projections take the MPP tensor-op tiles: warm image TTFT
     // on an M4 Max E2B 300 -> 269 ms, E4B 425 -> 395 ms, the same text.
-    // ANTFLY_METAL_GEMMA4_VISION_MPP=0 keeps the SIMD-group BF16 kernels.
     const vision_mpp = if (comptime @import("build_options").enable_metal)
-        vision_row_norm and !std.mem.eql(u8, platform.env.getenv("ANTFLY_METAL_GEMMA4_VISION_MPP") orelse "", "0") and
-            Metal.setVisionMppProjections(cb, true)
+        vision_row_norm and Metal.setVisionMppProjections(cb, true)
     else
         false;
     defer if (comptime @import("build_options").enable_metal) if (vision_mpp) {
@@ -5400,7 +5393,6 @@ fn encodePositionedBatchResidentLed(cb: *const ComputeBackend, allocator: std.me
     // first frame before the patch projection.
     const led = if (lead) |open| open.frame.owns else false;
     const can_group = !led and cb.kind() == .metal and !store.metalDiffusionSource() and cfg.embedding_gemma2_f32_attention and
-        !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GEMMA4_VISION_FRAMES") and
         platform.env.getenv("ANTFLY_EMBEDDINGGEMMA2_STAGES") == null and
         !cb.decoderRuntimeHasActiveFrame() and !cb.decoderRuntimeHasSubmittedFrame();
     const policy = @import("../pipelines/media_batch_policy.zig");
@@ -5418,8 +5410,7 @@ fn encodePositionedBatchResidentLed(cb: *const ComputeBackend, allocator: std.me
     // The queued layer holds its own scratch while the one ahead still
     // holds its, so a layer whose scratch estimate is above
     // `chained_layer_scratch_limit` keeps the wait.
-    // ANTFLY_METAL_GEMMA4_VISION_STREAM_AHEAD=0 restores the wait; the
-    // profile needs it, because it flushes at every phase.
+    // The profile keeps the wait, because it flushes at every phase.
     const chained = led or (!can_group and try chainedTowerSelected(cb, store, cfg, geometry.grid_x * geometry.grid_y, batch) and
         !cb.decoderRuntimeHasActiveFrame() and !cb.decoderRuntimeHasSubmittedFrame() and
         cb.decoderRuntimeSetPipelinedFrames(true));
@@ -5427,9 +5418,8 @@ fn encodePositionedBatchResidentLed(cb: *const ComputeBackend, allocator: std.me
     // last layer's frame then stays open for the pooling and projection, so
     // one frame is left in flight; the caller's host work runs under it, and
     // the next frame's submit (or the next command buffer that reads the
-    // rows) waits for it. ANTFLY_METAL_GEMMA4_VISION_DEFER_WAIT=0 keeps the
-    // last layer and the projection as two frames and waits for both.
-    const defer_tail = chained and output == null and platform.env.getenvBoolDefault("ANTFLY_METAL_GEMMA4_VISION_DEFER_WAIT", true);
+    // rows) waits for it.
+    const defer_tail = chained and output == null;
     const started = platform.time.monotonicNs();
     var frame: Submission = if (led) lead.?.take() else .{ .backend = cb };
     var pending: PendingSubmission = .{ .backend = cb };
@@ -8739,8 +8729,7 @@ fn encoderBlockBatch(
     // keep freed producer buffers alive until completion or cancellation. The
     // frame streams at each phase, so the device starts on the layer while
     // the host encodes the rest of it.
-    var frame = try Submission.beginIfNeeded(cb, cb.kind() == .metal and !store.metalDiffusionSource() and
-        !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GEMMA4_VISION_FRAMES"));
+    var frame = try Submission.beginIfNeeded(cb, cb.kind() == .metal and !store.metalDiffusionSource());
     defer frame.deinit();
     var profile = VisionProfile.init(cb, layer);
 

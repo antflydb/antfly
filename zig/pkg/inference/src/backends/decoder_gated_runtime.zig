@@ -1396,14 +1396,9 @@ pub fn supportsConfig(gpt_config: gpt_mod.Config) bool {
         // the retained KV. The remaining unsupported cases are the extra
         // decoder-side sublayers that still branch the block structure.
         .llama, .mistral, .qwen2, .qwen3 => !gpt_config.usesMoe() and !gpt_config.hasPle(),
-        // Qwen3-VL shares the dense Qwen3 decoder block. Keep its prepared
-        // slots unavailable unless the paired per-layer frame is explicitly
-        // enabled: using the slots through the generic synchronous path has
-        // not passed the model-token gate independently.
-        .qwen3_vl => platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_QWEN3VL_PREPARED_SLOTS", false) and
-            platform.env.getenvBoolDefault("ANTFLY_METAL_ENABLE_QWEN3VL_PREFILL_FRAME", false) and
-            !platform.env.getenvBoolDefault("ANTFLY_METAL_DISABLE_QWEN3VL_PREFILL_FAST_PATH", false) and
-            !gpt_config.usesMoe() and !gpt_config.hasPle(),
+        // Qwen3-VL shares the dense Qwen3 decoder block but keeps its prepared
+        // slots unavailable: they have not passed the model-token gate.
+        .qwen3_vl => false,
         .gemma => gemma4_runtime.supportsPreparedDenseRuntimeConfig(gpt_config),
         else => false,
     };

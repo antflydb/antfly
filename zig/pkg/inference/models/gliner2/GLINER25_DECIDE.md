@@ -139,8 +139,6 @@ quantized (read from the GGUF tensor types at load):
 
 Every route over one session (classification, legacy entities, graph head)
 uses the same encoder policy; head mirrors stay on as before.
-`ANTFLY_METAL_GLINER_LARGE_WEIGHT_MIRRORS=1` forces encoder mirrors for a
-large quantized bundle.
 
 ## Parity
 

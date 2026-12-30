@@ -79,10 +79,6 @@ fn debugStage(comptime format: []const u8, args: anytype) void {
     if (platform.env.getenvBool("ANTFLY_GEN_STAGE_DEBUG")) std.debug.print("gen_debug: " ++ format ++ "\n", args);
 }
 
-pub fn singletonScheduledGemmaPrefillFrameEnabled() bool {
-    return !platform.env.getenvBool("ANTFLY_METAL_DISABLE_SINGLETON_SCHEDULED_PREFILL_FRAME");
-}
-
 pub fn shouldUseSingletonScheduledGemmaPrefillFrame(
     kind: ops.BackendKind,
     config: *const gpt_mod.Config,
@@ -310,9 +306,7 @@ pub const Executor = struct {
             self.claimed_batch_rows = 0;
         }
         if (comptime build_options.enable_metal) {
-            if (self.context.cb.kind() == .metal and self.context.gpt_config.hasQwen35VisionArchitectureContract() and
-                !platform.env.getenvBool("ANTFLY_METAL_DISABLE_QWEN35_STEP_POOL"))
-            {
+            if (self.context.cb.kind() == .metal and self.context.gpt_config.hasQwen35VisionArchitectureContract()) {
                 const Scope = struct {
                     executor: *Executor,
                     claimed: []const runtime.scheduler.native_generate.StepItem,
@@ -468,7 +462,6 @@ pub const Executor = struct {
         claimed: []const runtime.scheduler.native_generate.StepItem,
         decode_context: *const gpt_arch.DecodeContext,
     ) !bool {
-        if (!singletonScheduledGemmaPrefillFrameEnabled()) return false;
         if (claimed.len != 1 or claimed[0].phase != .prefill) return false;
         const item = claimed[0];
         const work: *PendingPrefillBatchWork = @ptrCast(@alignCast(item.work_ptr));
@@ -1693,11 +1686,7 @@ pub const Executor = struct {
                 terminal.narrow_attention = platform.env.getenvBoolDefault("ANTFLY_CUDA_PACKED_TERMINAL_QUERIES", !needs_logits);
                 if (terminal.narrow_attention or (needs_logits and platform.env.getenvBool("ANTFLY_CUDA_PACKED_TERMINAL_FFN_ROWS")))
                     owned.context.packed_terminal_rows = &terminal;
-            } else if (cb.kind() == .metal and (if (needs_logits)
-                platform.env.getenvBool("ANTFLY_METAL_PACKED_TERMINAL_FFN_ROWS")
-            else
-                platform.env.getenvBoolDefault("ANTFLY_METAL_PACKED_TERMINAL_DISCARD", true)))
-            {
+            } else if (cb.kind() == .metal and !needs_logits) {
                 owned.context.packed_terminal_rows = &terminal;
             }
         }
@@ -1873,7 +1862,6 @@ pub const Executor = struct {
         for (claimed) |item| prefill_only = prefill_only and item.phase == .prefill;
         const cb = self.context.cb;
         const framed = prefill_only and !self.packedQwenStepSelected(claimed) and cb.traits().command_frames and
-            platform.env.getenvBoolDefault("ANTFLY_METAL_PREFILL_FRAME", true) and
             (cb.decoderRuntimeBeginFrame() catch false);
         if (!framed) return self.forwardStep(claimed);
         cb.decoderRuntimeSetActiveFrameRegime(.prefill) catch {};
@@ -2240,8 +2228,7 @@ pub const Executor = struct {
         // logit matrix for one row of it (about a quarter of the prefill).
         // `ANTFLY_METAL_PREFILL_LAST_ROW_HEAD=0` restores the full projection.
         if (self.context.cb.kind() == .metal and self.graph_cache == null and self.context.compiled_partition_backend == null and
-            claimed.len == 1 and claimed[0].phase == .prefill and max_query_seq_len > 1 and
-            platform.env.getenvBoolDefault("ANTFLY_METAL_PREFILL_LAST_ROW_HEAD", true))
+            claimed.len == 1 and claimed[0].phase == .prefill and max_query_seq_len > 1)
         {
             const logits = try gpt_arch.forwardLastLogitsFromTokens(self.context.cb, self.context.allocator, self.context.gpt_config.*, input_ids, 1, max_query_seq_len, &owned_ctx.context, "gpt.metal_prefill_last_logits");
             return .{ .logits = logits, .max_query_seq_len = max_query_seq_len, .last_rows_only = true };
