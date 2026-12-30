@@ -24967,6 +24967,7 @@ pub const IndexManager = struct {
                     });
                 }
                 if (restart_trace) |*trace| trace.mark("text_merge_check");
+                @import("../open_memory.zig").mark("text");
                 return .{ .full_text = entry };
             },
             .dense_vector => {
@@ -25076,6 +25077,7 @@ pub const IndexManager = struct {
                     .retain_native_posting_startup_snapshot = dense_cfg.leann == null,
                 });
                 index_open = true;
+                @import("../open_memory.zig").mark("hbc");
                 index.setIo(self.io);
                 index.setRetainedVectorCacheEnabled(self.retainedVectorCacheEnabled());
                 if (self.hbc_cache) |cache| index.attachSharedCache(cache);
@@ -25305,6 +25307,7 @@ pub const IndexManager = struct {
                         .backfill_ns = backfill_ns,
                     });
                 }
+                @import("../open_memory.zig").mark("dense");
                 return .{ .dense_vector = entry };
             },
             .sparse_vector => {

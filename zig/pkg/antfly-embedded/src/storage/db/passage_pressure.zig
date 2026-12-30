@@ -675,8 +675,26 @@ pub fn checkAdaptiveRouting(comptime DB: type, path: []const u8) !void {
 const fixed_path = "generated-pressure/index";
 const Fixed = enum { seed, probe };
 
-fn probeTree(comptime DB: type, a: std.mem.Allocator, rows: usize, answers: []Result) !void {
+fn probeTree(comptime DB: type, backing: std.mem.Allocator, rows: usize, answers: []Result) !void {
     try std.Io.Dir.cwd().access(std.testing.io, fixed_path, .{});
+    const observer = @import("open_memory.zig");
+    const Probe = @import("../linked_allocation_probe.zig").Probe;
+    const trace_open = platform.env.getenvBool("ANTFLY_BENCH_OPEN_MEMORY");
+    const startup = platform.env.getenvBool("ANTFLY_BENCH_FIXED_STARTUP_POOL");
+    var slabs: @import("../owner_slabs.zig") = .{ .pages = std.heap.page_allocator, .fallback = backing };
+    defer slabs.deinit();
+    if (startup) try slabs.useStartupPool(64 * 1024 * 1024);
+    const owner = if (startup) slabs.allocator() else backing;
+    const probe = if (trace_open) try std.heap.page_allocator.create(Probe) else null;
+    defer if (probe) |p| {
+        observer.end();
+        std.heap.page_allocator.destroy(p);
+    };
+    const a = if (probe) |p| blk: {
+        p.* = .{ .backing = owner };
+        observer.begin(p);
+        break :blk p.allocator();
+    } else owner;
     const cache_mib = platform.env.getenvUsize("ANTFLY_BENCH_FIXED_LSM_MIB") orelse 64;
     if (cache_mib == 0 or cache_mib > 64) return error.InvalidFixture;
     var manager = Manager.init(.{});
@@ -694,16 +712,25 @@ fn probeTree(comptime DB: type, a: std.mem.Allocator, rows: usize, answers: []Re
     });
     defer db.closeOwned();
     try db.waitForCurrentSyncLevel(.full_index);
+    if (startup) slabs.finishStartup();
     emit("reopen", .{ .elapsed_us = (now() - t) / std.time.ns_per_us });
+    if (startup) emit("startup", .{
+        .peak = slabs.construction_peak.load(.acquire),
+        .retained = slabs.committed.load(.acquire),
+        .misses = slabs.construction.?.misses.load(.acquire),
+    });
+    observer.mark("synchronized");
     // primaryDocCount performs a full key sweep. Keep validation outside
     // the latency sample unless deliberately simulating scan pollution.
     const prime = platform.env.getenvBool("ANTFLY_BENCH_FIXED_PRIME");
     const initial = cache.currentBytes();
     const bypassed = bypassedBlocks(&cache);
+    observer.used_counter = false;
     const count_start = now();
     if (prime) try std.testing.expectEqual(rows, try db.primaryDocCount(a));
     const count_us = (now() - count_start) / std.time.ns_per_us;
-    emit("prime", .{ .enabled = prime, .initial = initial, .after = cache.currentBytes(), .elapsed_us = count_us, .bypassed = bypassedBlocks(&cache) - bypassed });
+    const used_counter = observer.used_counter;
+    emit("prime", .{ .enabled = prime, .used_counter = used_counter, .initial = initial, .after = cache.currentBytes(), .elapsed_us = count_us, .bypassed = bypassedBlocks(&cache) - bypassed });
     const opened = try Snapshot.sample();
     try opened.report(before, "open", 0);
     const idle = now();
@@ -712,13 +739,22 @@ fn probeTree(comptime DB: type, a: std.mem.Allocator, rows: usize, answers: []Re
     try settled.report(opened, "idle", 0);
     emit("quiet", .{ .elapsed_us = (now() - idle) / std.time.ns_per_us });
     reportCache(&cache, &manager, "idle");
+    observer.mark("idle");
     // The host checks each digest against the independently measured seed.
     // The second pass uses the same process, verification bits and page cache.
     try pass(db, &manager, rows, answers, "indexed");
     reportCache(&cache, &manager, "indexed");
+    observer.mark("indexed");
     try pass(db, &manager, rows, answers, "repeat");
     reportCache(&cache, &manager, "repeat");
+    observer.mark("repeat");
     if (!prime) try std.testing.expectEqual(rows, try db.primaryDocCount(a));
+    // Never use the optimization as its own correctness oracle.
+    if (used_counter or observer.used_counter) {
+        const physical = try @import("range_cardinality.zig").countPrimaryDocuments(a, db.core.store, db.core.byteRange());
+        try std.testing.expectEqual(rows, physical);
+        emit("audit", .{ .physical = physical });
+    }
 }
 
 fn bypassedBlocks(cache: *const Cache) u64 {

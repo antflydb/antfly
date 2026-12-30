@@ -21,13 +21,17 @@ import json
 import mmap
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
+
+IMMUTABLE = {".afps", ".afvb", ".afvmeta"}
 
 
 def inventory(root, postings_only=False):
-    suffixes = {".afps"} if postings_only else {".afps", ".afvb", ".afvmeta"}
+    suffixes = {".afps"} if postings_only else IMMUTABLE
     entries = []
     for path in sorted(
         p for p in root.rglob("*") if p.suffix in suffixes and p.is_file()
@@ -50,6 +54,47 @@ def inventory(root, postings_only=False):
         bytes=sum(row[3] for row in entries),
         digest=hashlib.sha256(json.dumps(entries).encode()).hexdigest(),
     )
+
+
+def mutable_digest(root):
+    files = []
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            raise ValueError("unexpected fixture symlink")
+        if path.is_file() and path.suffix not in IMMUTABLE:
+            with path.open("rb") as f:
+                digest = hashlib.file_digest(f, "sha256").hexdigest()
+                os.fsync(f.fileno())
+                os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            files.append((str(path.relative_to(root)), digest))
+    if not files:
+        raise ValueError("missing mutable fixture state")
+    return hashlib.sha256(json.dumps(files).encode()).hexdigest()
+
+
+def clone_storage(root, target):
+    def copy_file(source, destination):
+        if Path(source).suffix in IMMUTABLE:
+            return os.link(source, destination)
+        return shutil.copy2(source, destination)
+
+    expected = mutable_digest(root)
+    shutil.copytree(root, target, copy_function=copy_file)
+    if mutable_digest(target) != expected or inventory(root) != inventory(target):
+        raise ValueError("incorrect fixture copy")
+    return expected
+
+
+def storage_files(root):
+    # Keep counts separate from the immutable posting/vector identity.
+    # A writable reopen can rotate the journal or publish a table.
+    result = {k: [0, 0] for k in ("tbl", "journal", "log", "afvw", "afpw", "seg")}
+    for path in root.rglob("*"):
+        bucket = result.get(path.suffix[1:])
+        if bucket is not None and path.is_file() and not path.is_symlink():
+            bucket[0] += 1
+            bucket[1] += path.stat().st_size
+    return result
 
 
 def file_pages(paths):
@@ -125,6 +170,7 @@ def run(root, args):
             raise ValueError("executable changed")
     paths = sorted(root.rglob("*.afps"))
     vectors = sorted(root.rglob("*.afvb"))
+    print("passage_files", json.dumps(storage_files(root)), flush=True)
     for path in root.rglob("*"):
         if path.is_file() and not path.is_symlink():
             with path.open("rb") as f:
@@ -151,6 +197,9 @@ def run(root, args):
     ) as proc:
         for line in proc.stdout:
             sys.stdout.buffer.write(line)
+            if b"passage_ownership " in line:
+                # Keep stage evidence even if the pressure process is killed.
+                sys.stdout.buffer.flush()
             if match := re.search(rb"passage_io (\{.*\})$", line):
                 part = json.loads(match[1])
                 if returning is not None and (part["phase"], part["quarter"]) == (
@@ -186,4 +235,19 @@ def run(root, args):
 if __name__ == "__main__":
     if Path.cwd() != Path("/fixture") or sys.platform != "linux":
         sys.exit("requires the disposable Linux fixture")
-    run(Path("generated-pressure/index"), sys.argv[1:])
+    root = Path("generated-pressure/index")
+    if os.environ.get("ANTFLY_BENCH_CLONE_STORAGE") == "1":
+        # The DB is closed. Reuse only immutable inodes so every trial
+        # retains the existing per-generation identity and cold checks.
+        base = Path.cwd()
+        with tempfile.TemporaryDirectory(dir=base) as tmp:
+            digest = clone_storage(root, Path(tmp) / root)
+            print("passage_clone", json.dumps({"digest": digest}), flush=True)
+            os.link("bench", Path(tmp) / "bench")
+            os.chdir(tmp)
+            try:
+                run(root, sys.argv[1:])
+            finally:
+                os.chdir(base)
+    else:
+        run(root, sys.argv[1:])

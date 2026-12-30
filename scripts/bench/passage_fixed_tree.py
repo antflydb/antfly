@@ -29,11 +29,12 @@ from pathlib import Path
 
 import passage_pressure as pressure
 
-
 POLICIES = {
     "control": {},
+    "startup": {},
     "no-scan": {},
     "guard": {"INGEST_CACHE_GUARD": 1},
+    "counter": {"RANGE_PRIMARY_COUNT": 1},
     "relief": {},
     "return16": {},
     "return32": {},
@@ -83,6 +84,44 @@ def check_pages(pages, want, label):
         previous = resident
 
 
+def check_ownership(samples):
+    # Text and dense open order can vary. Markers on workers are optional.
+    stages = [r["stage"] for r in samples]
+    required = [
+        "before",
+        "primary",
+        "core",
+        "source_vectors",
+        "indexes",
+        "before_replay",
+        "replayed",
+        "journals",
+        "launched",
+        "optional",
+        "workers",
+        "synchronized",
+        "idle",
+        "indexed",
+        "repeat",
+        "closed",
+    ]
+    if [s for s in stages if s not in {"hbc", "text", "dense"}] != required:
+        raise ValueError("incomplete DB open memory trace")
+    for row in samples:
+        pressure.integer(row["anon"], 1)
+        pressure.integer(row["live"])
+        if pressure.integer(row["idle"]) > pressure.integer(row["sampled"]):
+            raise ValueError("invalid resident page sample")
+        if len(row["by_size"]) != 3:
+            raise ValueError("invalid allocation buckets")
+        for value in row["by_size"]:
+            pressure.integer(value)
+    # During worker execution, counters can change between atomic loads.
+    # All users of the probe must be gone before its storage is released.
+    if samples[-1]["live"] or any(samples[-1]["by_size"]):
+        raise ValueError("outstanding DB requests after close")
+
+
 def parse(lines, setup, seed):
     events = {}
     for line in lines:
@@ -91,6 +130,11 @@ def parse(lines, setup, seed):
             events.setdefault(m[1], []).append(json.loads(m[2]))
     if events.get("config") != [seed["config"]]:
         raise ValueError("query settings changed")
+    (files,) = events["files"]
+    for kind in ("tbl", "journal", "log", "afvw", "afpw", "seg"):
+        count, size = files[kind]
+        pressure.integer(count)
+        pressure.integer(size)
     phases = ("indexed", "repeat")
     passes = events["pass"]
     if tuple(p["phase"] for p in passes) != phases:
@@ -111,6 +155,17 @@ def parse(lines, setup, seed):
             ):
                 raise ValueError("invalid latency")
     io = events["io"]
+    if setup.get("trace_open"):
+        check_ownership(events.get("ownership", []))
+    elif "ownership" in events:
+        raise ValueError("unexpected DB allocator instrumentation")
+    pool = None
+    if "startup" in events:
+        (pool,) = events["startup"]
+        peak = pressure.integer(pool["peak"], 1)
+        if peak > 64 * 1024**2 or pressure.integer(pool["retained"]) > peak:
+            raise ValueError("invalid startup pool usage")
+        pressure.integer(pool["misses"])
     want = [("open", 0), ("idle", 0)] + [(p, i) for p in phases for i in range(1, 5)]
     if [(r["phase"], r["quarter"]) for r in io] != want:
         raise ValueError("incomplete intervals")
@@ -124,6 +179,17 @@ def parse(lines, setup, seed):
     (prime,) = events["prime"]
     if type(prime["enabled"]) is not bool:
         raise ValueError("invalid scan flag")
+    if type(prime["used_counter"]) is not bool:
+        raise ValueError("invalid counter flag")
+    audit = None
+    if prime["used_counter"]:
+        if not prime["enabled"] or len(events.get("audit", [])) != 1:
+            raise ValueError("physical count audit missing or incorrect")
+        audit = pressure.integer(events["audit"][0]["physical"])
+        if audit != seed["config"]["rows"]:
+            raise ValueError("physical count audit missing or incorrect")
+    elif "audit" in events:
+        raise ValueError("unexpected physical count audit")
     for k in ("initial", "after", "elapsed_us", "bypassed"):
         pressure.integer(prime[k])
     (opened,) = events["reopen"]
@@ -145,11 +211,16 @@ def parse(lines, setup, seed):
             pressure.integer(r[k])
     result = dict(
         setup=setup,
+        clone=events.get("clone", []),
+        audited_rows=audit,
         prime=prime,
         cache={r["phase"]: r for r in cache},
         posting_pages=events["pages"],
         vector_pages=events["vectors"],
         child_rss=rss,
+        ownership=events.get("ownership", []),
+        startup=pool,
+        files=files,
         config=seed["config"],
         io=io,
         ordered=passes[0]["ordered"],
@@ -193,7 +264,11 @@ def parse(lines, setup, seed):
 
 def docker(*cmd, stdin=None, log=None):
     p = subprocess.run(
-        ["docker", *cmd], stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+        ["docker", *cmd],
+        stdin=stdin,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        check=False,
     )
     output = p.stdout.decode(errors="replace")
     if log:
@@ -218,7 +293,42 @@ def save(root, name, result):
         json.dump(result, f, allow_nan=False)
 
 
+def check_clone(row, expected):
+    if not row["setup"].get("clone_storage"):
+        if row["clone"]:
+            raise ValueError("unexpected fixture clone")
+        return None
+    (clone,) = row["clone"]
+    actual = clone["digest"]
+    if not re.fullmatch("[0-9a-f]{64}", actual) or (
+        expected is not None and actual != expected
+    ):
+        raise ValueError("mutable fixture changed between probes")
+    return actual
+
+
+def failure_receipt(owner, stage, error):
+    # The disposable container is still running if only its exec child
+    # was killed. Collect cumulative evidence before removing it. A 137
+    # exit alone cannot tell us that the kernel ran out of memory.
+    result = {"stage": stage, "error": type(error).__name__}
+    try:
+        events = docker("exec", owner, "cat", "/sys/fs/cgroup/memory.events")
+        result["memory_events"] = {
+            name: int(value)
+            for name, value in (line.split() for line in events.splitlines())
+            if name in {"high", "max", "oom", "oom_kill", "oom_group_kill"}
+        }
+    except (RuntimeError, OSError, ValueError):
+        pass
+    return result
+
+
 def exercised(row, control_bypasses=0):
+    if row["prime"]["used_counter"] != (row["arm"] == "counter"):
+        return False
+    if (row.get("startup") is not None) != (row["arm"] == "startup"):
+        return False
     if row["prime"]["enabled"] != (row["setup"]["prime"] and row["arm"] != "no-scan"):
         return False
     if row["arm"] == "guard" and row["prime"]["bypassed"] <= control_bypasses:
@@ -281,8 +391,8 @@ def run(args):
         or args.arms[-1] != "control"
     ):
         raise ValueError("bracket the series with controls")
-    if not args.prime and {"guard", "no-scan"}.intersection(args.arms):
-        raise ValueError("guard and no-scan require --prime controls")
+    if not args.prime and {"counter", "guard", "no-scan"}.intersection(args.arms):
+        raise ValueError("counter, guard and no-scan require --prime controls")
     if docker("ps", "-q"):
         raise RuntimeError("benchmark requires an idle VM")
     image = docker("image", "inspect", "-f", "{{.Id}}", args.image)
@@ -297,6 +407,8 @@ def run(args):
         device=args.device_id,
         limit_mib=args.limit_mib,
         prime=args.prime,
+        trace_open=args.trace_open,
+        clone_storage=args.clone_storage,
         schedule="controlled",
         callers=args.callers,
         route="hbc",
@@ -312,6 +424,7 @@ def run(args):
         "ANTFLY_BENCH_PASSAGE_QUERIES": args.queries,
         "ANTFLY_BENCH_PASSAGE_CALLERS": args.callers,
         "ANTFLY_BENCH_DENSE_IO_DEVICE": args.device_id,
+        "ANTFLY_BENCH_OPEN_MEMORY": int(args.trace_open),
         "ANTFLY_EXPERIMENT_VECTOR_READ_PROFILE": 1,
         "EXPECTED": setup["sha256"],
     }
@@ -337,6 +450,7 @@ def run(args):
         "sleep",
         "14400",
     )
+    stage = "seed"
     try:
         with args.binary.open("rb") as binary:
             lines = execute(
@@ -362,6 +476,7 @@ def run(args):
         # Recovery may finish one last checkpoint on the first fresh
         # process. Never count that process as a control. Reject changes
         # to any posting or exact-vector files during the actual comparison.
+        stage = "setup"
         warmup = execute(
             owner,
             dict(env, ANTFLY_BENCH_FIXED_TREE="probe"),
@@ -373,8 +488,10 @@ def run(args):
         conditioning["inventory"] = frozen
         save(root, "setup", conditioning)
         results = []
+        clone_digest = None
         for i, arm in enumerate(args.arms):
             name = f"{i:02d}-{arm}"
+            stage = name
             hold = args.hold_mib - (args.release_mib if arm == "relief" else 0)
             flags = {"ANTFLY_EXPERIMENT_" + k: v for k, v in POLICIES[arm].items()}
             lines = execute(
@@ -385,12 +502,15 @@ def run(args):
                     ANTFLY_BENCH_MAINTENANCE_IO=1,
                     ANTFLY_BENCH_FIXED_LSM_MIB=cache_mib(arm),
                     ANTFLY_BENCH_FIXED_PRIME=int(args.prime and arm != "no-scan"),
+                    ANTFLY_BENCH_FIXED_STARTUP_POOL=int(arm == "startup"),
+                    ANTFLY_BENCH_CLONE_STORAGE=int(args.clone_storage),
                     **flags,
                 ),
                 [PROBE, frozen["digest"], str(hold), str(return_mib(arm))],
                 root / (name + ".log"),
             )
             row = parse(lines.splitlines(), setup, seed)
+            clone_digest = check_clone(row, clone_digest)
             row.update(
                 arm=arm,
                 hold_mib=hold,
@@ -418,6 +538,13 @@ def run(args):
             raise RuntimeError(
                 "diagnostic only, check control pressure and policy coverage"
             )
+    except Exception as exc:
+        if not (root / "status.json").exists():
+            try:
+                save(root, "failure", failure_receipt(owner, stage, exc))
+            except OSError:
+                pass  # Preserve the original failure when the disk is full.
+        raise
     finally:
         # The container auto-removes if its owner exits during a failed probe.
         if docker("ps", "--quiet", "--filter", f"id={owner}"):
@@ -433,6 +560,16 @@ def main():
     parser.add_argument("--callers", type=int, choices=(1, 8), default=1)
     parser.add_argument("--rate", type=int, default=300)
     parser.add_argument("--limit-mib", type=int, default=1280)
+    parser.add_argument(
+        "--clone-storage",
+        action="store_true",
+        help="verify and reset the mutable database state before each timed open",
+    )
+    parser.add_argument(
+        "--trace-open",
+        action="store_true",
+        help="instrument DB allocator requests from probe open to teardown",
+    )
     parser.add_argument(
         "--prime",
         action="store_true",
