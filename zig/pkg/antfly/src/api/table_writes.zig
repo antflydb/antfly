@@ -36082,6 +36082,9 @@ fn consumerTests() type {
                 defer source.deinit();
                 source.runtime_status_cache = &cache;
                 _ = source.withStructuralReconcileDispatcher(dispatcher.iface());
+                // This fixture invokes a worker quantum directly. Reserve the
+                // in-flight slot normally provisioned by queue admission.
+                try source.structural_reconcile_inflight_groups.ensureTotalCapacity(std.heap.page_allocator, 1);
                 source.reserveTargetedStructuralReconcileStatus("docs", "semantic_idx");
                 defer source.releaseTargetedStructuralReconcileStatus("docs", "semantic_idx");
                 var request = ProvisionedTableWriteSource.StructuralReconcileRequest{
