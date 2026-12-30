@@ -4446,13 +4446,13 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
                     // Include the coordinator only after every primary ACK.
                     try releaseParticipantReceipts(a, worker, authority, options, record, coordinator, owner, ids);
                 }
-                // Only the winning CAS can reconstruct a retired postimage.
-                // If another worker removed the operation after all releases,
-                // the exact resolved preimage can still prove an anonymous
-                // commit. An absent initial lookup carries no such proof.
-                return authority.advance(authority.ptr, a, record, .handoff) catch |err| {
-                    if (err == error.SqlPreparedTransactionNotFound and statelessCommitOutcome(record) != null) return record;
-                    return err;
+                // A competing handoff or a lost handoff reply (including
+                // the nonce lookup) cannot undo the proved commit and its
+                // visibility result. Preserve the exact preimage, never
+                // infer retirement or a repair bit from an absent row.
+                return authority.advance(authority.ptr, a, record, .handoff) catch |err| switch (err) {
+                    error.SqlPreparedTransactionNotFound, error.MetadataMutationOutcomeUnknown => if (statelessCommitOutcome(record) != null) record else err,
+                    else => err,
                 };
             },
         }
@@ -15613,6 +15613,7 @@ test "distributed txn external coordinator freezes authority and resumes every l
         local_acknowledgements: usize = 0,
         lose_local_ack: bool = false,
         unknown_local_ack: bool = false,
+        handoff_error: anyerror = error.SqlPreparedTransactionNotFound,
         admissions: usize = 0,
         begins: usize = 0,
         votes: usize = 0,
@@ -15726,8 +15727,10 @@ test "distributed txn external coordinator freezes authority and resumes every l
         }
         fn loseHandoff(raw: *anyopaque, a: std.mem.Allocator, prior: ExternalRecord, action: ExternalAction) anyerror!ExternalRecord {
             const advanced = try advance(raw, a, prior, action);
-            // The other worker committed the handoff and removed the row.
-            if (action == .handoff) return error.SqlPreparedTransactionNotFound;
+            // Either worker may have committed the handoff. The caller
+            // cannot observe a successful CAS in either case.
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (action == .handoff) return self.handoff_error;
             return advanced;
         }
         fn winVisibilityBeforeRead(raw: *anyopaque, a: std.mem.Allocator, id: [16]u8) anyerror!?ExternalRecord {
@@ -16070,33 +16073,35 @@ test "distributed txn external coordinator freezes authority and resumes every l
         graph.operation_id = graph.txn_id;
         graph.manifest_digest = try external_registry.manifestDigest(a, &graph_parts, graph.metadata_incarnation);
         const graph_owner = try graph.owner(a);
-        for ([_]u64{ 0, 2 }) |repair| {
-            var delivered: Harness = .{ .record = .{
-                .identity = graph,
-                .participants = &graph_parts,
-                .phase = .resolved,
-                .was_prepared = true,
-                .votes = 3,
-                .activations = 3,
-                .resolutions = 3,
-                .decision = .{ .status = .committed, .version = 20, .sync_level = .full_index },
-            } };
-            try delivered.record.validateOwned(a, graph_owner);
-            try std.testing.expect(statelessCommitOutcome(delivered.record) == null);
-            delivered.record.visibility = 3;
-            delivered.record.visibility_repairs = repair;
-            try delivered.record.validateOwned(a, graph_owner);
-            var authority = delivered.authority();
-            authority.advance = Harness.loseHandoff;
-            delivered.resolved = 3;
-            const confirmed = try recoverExternalTransaction(a, delivered.worker(), authority, graph_owner, 1000, .{});
-            try std.testing.expectEqual(1, delivered.acknowledgements);
-            try std.testing.expectEqual(.resolved, confirmed.phase);
-            try std.testing.expectEqual(.retired, delivered.record.phase);
-            const outcome = statelessCommitOutcome(confirmed).?;
-            try std.testing.expectEqual(repair != 0, outcome.committed.visibility_repair_required);
-            authority.read = Harness.missing;
-            try std.testing.expectError(error.SqlPreparedTransactionNotFound, recoverExternalTransaction(a, delivered.worker(), authority, graph_owner, 1000, .{}));
+        for ([_]anyerror{ error.SqlPreparedTransactionNotFound, error.MetadataMutationOutcomeUnknown }) |lost| {
+            for ([_]u64{ 0, 2 }) |repair| {
+                var delivered: Harness = .{ .handoff_error = lost, .record = .{
+                    .identity = graph,
+                    .participants = &graph_parts,
+                    .phase = .resolved,
+                    .was_prepared = true,
+                    .votes = 3,
+                    .activations = 3,
+                    .resolutions = 3,
+                    .decision = .{ .status = .committed, .version = 20, .sync_level = .full_index },
+                } };
+                try delivered.record.validateOwned(a, graph_owner);
+                try std.testing.expect(statelessCommitOutcome(delivered.record) == null);
+                delivered.record.visibility = 3;
+                delivered.record.visibility_repairs = repair;
+                try delivered.record.validateOwned(a, graph_owner);
+                var authority = delivered.authority();
+                authority.advance = Harness.loseHandoff;
+                delivered.resolved = 3;
+                const confirmed = try recoverExternalTransaction(a, delivered.worker(), authority, graph_owner, 1000, .{});
+                try std.testing.expectEqual(1, delivered.acknowledgements);
+                try std.testing.expectEqual(.resolved, confirmed.phase);
+                try std.testing.expectEqual(.retired, delivered.record.phase);
+                const outcome = statelessCommitOutcome(confirmed).?;
+                try std.testing.expectEqual(repair != 0, outcome.committed.visibility_repair_required);
+                authority.read = Harness.missing;
+                try std.testing.expectError(error.SqlPreparedTransactionNotFound, recoverExternalTransaction(a, delivered.worker(), authority, graph_owner, 1000, .{}));
+            }
         }
     }
     // Concurrent recovery can overtake the initiating worker through
@@ -16159,10 +16164,12 @@ test "distributed txn external coordinator freezes authority and resumes every l
         try std.testing.expectEqual(manifest.len, race.visibility_calls);
         authority.read = Harness.read;
 
-        race = .{ .record = prepared };
         authority.advance = Harness.loseHandoff;
-        try std.testing.expectError(error.SqlPreparedTransactionNotFound, recoverExternalTransaction(a, race.worker(), authority, session_owner, 1000, .{}));
-        try std.testing.expectEqual(.retired, race.record.phase);
+        for ([_]anyerror{ error.SqlPreparedTransactionNotFound, error.MetadataMutationOutcomeUnknown }) |lost| {
+            race = .{ .record = prepared, .handoff_error = lost };
+            try std.testing.expectError(lost, recoverExternalTransaction(a, race.worker(), authority, session_owner, 1000, .{}));
+            try std.testing.expectEqual(.retired, race.record.phase);
+        }
         authority.read = Harness.missing;
         try std.testing.expectError(error.SqlPreparedTransactionNotFound, recoverExternalTransaction(a, race.worker(), authority, session_owner, 1000, .{}));
         try std.testing.expectEqual(manifest.len, race.row_resolution_calls);
