@@ -136,10 +136,8 @@ pub const Recovery = struct {
         // explicitly. The native acknowledgment is idempotent.
         if (!decision.record.retain_terminal) return;
         const member = try decision.admission.admission.coordinatorMember();
-        var routed = owner;
-        routed.topology_epoch = fence.topology_epoch;
         try self.checkpoint(context);
-        try self.participants.acknowledgeRetainedCoordinator(a, routed, fence, member.locator, transaction_id, context);
+        try self.participants.acknowledgeSourceMember(a, owner, fence, member.locator, transaction_id, null, context);
     }
 
     /// The caller supplies the durable metadata COMMIT after its entire
@@ -533,7 +531,37 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
         try std.testing.expectError(error.TopologyChanged, routeRetainedOwner(session, owner, locator, .{}, request));
         const refreshed = try routeRetainedOwnerForCleanup(session, owner, locator, .{}, request);
         try std.testing.expect(catalog_api.routeMatchesFence(live, refreshed));
+
+        const Capture = struct {
+            admitted: completion.RoutedOwner,
+            live_epoch: u64,
+            writes: usize = 0,
+
+            fn write(ptr: *anyopaque, _: A, authority: @import("internal_group_operations.zig").RoutedBatchAuthority, group: u64, table: []const u8, batch: local.storage_db_selected_root.db.types.BatchRequest, _: @import("internal_batch_forwarding.zig").Context, _: Context) !?void {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                try std.testing.expectEqualStrings("docs", table);
+                try std.testing.expectEqual(self.admitted.group_id, group);
+                try std.testing.expectEqual(self.live_epoch, authority.catalog.topology_epoch);
+                const transaction = batch.transaction.?;
+                const ack = transaction.acknowledge_many;
+                try std.testing.expectEqual(@as(usize, 1), ack.participants.len);
+                try std.testing.expectEqualStrings(if (self.writes == 0) "table2:00000004:docs:10" else "table2:00000004:docs:9", ack.participants[0]);
+                try std.testing.expectEqualDeep(self.admitted, ack.completion_owner.?);
+                var current_owner = self.admitted;
+                current_owner.topology_epoch = self.live_epoch;
+                try std.testing.expectEqualDeep(current_owner, try transaction.completionRoutingOwner(self.live_epoch));
+                self.writes += 1;
+                return {};
+            }
+        };
+        var capture: Capture = .{ .admitted = owner, .live_epoch = live.topology_epoch };
+        const port: participant_ops.Port = .{ .writer = .{ .ptr = &capture, .write_fn = Capture.write } };
+        try port.acknowledgeSourceMember(a, owner, refreshed, locator, @splat(1), "table2:00000004:docs:10", request);
+        try port.acknowledgeSourceMember(a, owner, refreshed, locator, @splat(1), null, request);
+        try std.testing.expectError(error.TopologyChanged, port.acknowledgeRetainedCoordinator(a, owner, refreshed, locator, @splat(1), request));
         owner.namespace[23] ^= 1;
+        try std.testing.expectError(error.TopologyChanged, port.acknowledgeSourceMember(a, owner, refreshed, locator, @splat(1), null, request));
+        try std.testing.expectEqual(@as(usize, 2), capture.writes);
         try std.testing.expectError(error.TopologyChanged, routeRetainedOwnerForCleanup(session, owner, locator, .{}, request));
     }
 

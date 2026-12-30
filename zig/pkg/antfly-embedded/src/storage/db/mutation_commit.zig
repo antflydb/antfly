@@ -7058,7 +7058,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             source_purpose: ?[32]u8,
             completion_owner: ?@import("../transaction_completion.zig").RoutedOwner,
         ) !void {
-            return resolveTransactionIntentsInternalScoped(self, txn_id, status, commit_version, sync_level, visibility_cancellation, ordered_receipt, resolved_participant, source_purpose, completion_owner, null);
+            return resolveTransactionIntentsInternalScoped(self, txn_id, status, commit_version, sync_level, visibility_cancellation, ordered_receipt, resolved_participant, source_purpose, completion_owner, null, null);
         }
 
         pub fn resolveTransactionIntentsInternalScoped(
@@ -7073,24 +7073,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             source_purpose: ?[32]u8,
             completion_owner: ?@import("../transaction_completion.zig").RoutedOwner,
             source_scope: ?@import("../source_scope.zig").Reference,
+            decision: ?transactions_mod.TimelineDecision,
         ) !void {
             var preparation: RequestPreparationContext = undefined;
             preparation.init(self);
             defer preparation.deinit();
-            resolveTransactionIntentsPreparedScoped(
-                self,
-                txn_id,
-                status,
-                commit_version,
-                sync_level,
-                visibility_cancellation,
-                ordered_receipt,
-                resolved_participant,
-                source_purpose,
-                completion_owner,
-                &preparation.guard,
-                source_scope,
-            ) catch |err| return preparation.mapError(err);
+            resolveTransactionIntentsPreparedScopedWithLegacy(self, decision, txn_id, status, commit_version, sync_level, visibility_cancellation, ordered_receipt, resolved_participant, source_purpose, completion_owner, &preparation.guard, source_scope, null, null, null, null, &.{}, null) catch |err| return preparation.mapError(err);
         }
 
         pub fn resolveExternalTransactionIntents(

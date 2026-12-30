@@ -714,6 +714,7 @@ pub const OwnedBatchRequest = struct {
     dag_domains: ?std.json.Parsed([]const db_types.DagDomainPrepare) = null,
     transaction_completion_admission: ?[]u8 = null,
     transaction_completion_certificate: ?[]u8 = null,
+    transaction_completion_votes: ?std.json.Parsed([]const [16]u8) = null,
     transaction_source_checkpoint: ?std.json.Parsed(@import("../storage/source_checkpoint.zig").Command) = null,
     split_checkpoint_range_start: ?[]u8 = null,
     split_checkpoint_range_end: ?[]u8 = null,
@@ -749,6 +750,7 @@ pub const OwnedBatchRequest = struct {
         }
         if (self.document_revision_handoff) |*value| value.deinit();
         if (self.transaction_source_checkpoint) |*checkpoint| checkpoint.deinit();
+        if (self.transaction_completion_votes) |*votes| votes.deinit();
         if (self.prepared_enrichments_json) |json| alloc.free(json);
         @import("relational_integrity_wire.zig").free(alloc, self.integrity);
         if (self.integrity_commands) |*commands| commands.deinit();
@@ -2096,15 +2098,6 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
         if (dag_abort_upload_phase != object.contains("dag_abort_upload")) return error.InvalidBatchRequest;
         const dag_authority_terminal = std.mem.eql(u8, phase_value.string, "external_resolve_dag_authority_journal_v1");
         const external_resolve = dag_authority_terminal or dag_abort_upload_phase or dag_publication_cycle or dag_resolve or external_history_resolve or std.mem.eql(u8, phase_value.string, "external_resolve_v1");
-        const statement_time: ?[16]u8 = if (object.get("statement_time")) |item| decoded: {
-            if (!external_resolve or item != .string or item.string.len != 32 or out.req.restore_staging_scope != null)
-                return error.InvalidBatchRequest;
-            var time: [16]u8 = undefined;
-            _ = std.fmt.hexToBytes(&time, item.string) catch return error.InvalidBatchRequest;
-            if (std.mem.allEqual(u8, &time, 0) or std.mem.allEqual(u8, &time, 255) or
-                !std.mem.eql(u8, item.string, &std.fmt.bytesToHex(time, .lower))) return error.InvalidBatchRequest;
-            break :decoded time;
-        } else null;
         const external_ack = std.mem.eql(u8, phase_value.string, "external_acknowledge_v1");
         const dag_receipt_release = std.mem.eql(u8, phase_value.string, "external_release_dag_receipts_v1");
         if (dag_receipt_release != object.contains("dag_receipt_release")) return error.InvalidBatchRequest;
@@ -2191,13 +2184,31 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
         if (completion_begin != object.contains("completion_admission")) return error.InvalidBatchRequest;
         const completion_prepare = external_history_prepare or legacy_completion_prepare or ordinary_completion_prepare or source_prepare or std.mem.eql(u8, phase_value.string, "prepare_completion_v1");
         const completion_resolve = external_history_resolve or source_resolve or std.mem.eql(u8, phase_value.string, "resolve_completion_v1");
+        const statement_time: ?[16]u8 = if (object.get("statement_time")) |item| decoded: {
+            if ((!external_resolve and !completion_resolve) or item != .string or item.string.len != 32 or out.req.restore_staging_scope != null)
+                return error.InvalidBatchRequest;
+            var time: [16]u8 = undefined;
+            _ = std.fmt.hexToBytes(&time, item.string) catch return error.InvalidBatchRequest;
+            if (std.mem.allEqual(u8, &time, 0) or std.mem.allEqual(u8, &time, 255) or
+                !std.mem.eql(u8, item.string, &std.fmt.bytesToHex(time, .lower))) return error.InvalidBatchRequest;
+            break :decoded time;
+        } else null;
+        if (object.get("completion_votes")) |items| {
+            if (statement_time == null or !completion_resolve or external_resolve or items != .array or
+                items.array.items.len == 0 or items.array.items.len > @import("../storage/transaction_completion.zig").max_participants)
+                return error.InvalidBatchRequest;
+            out.transaction_completion_votes = std.json.parseFromValue([]const [16]u8, alloc, items, .{}) catch |err|
+                return if (err == error.OutOfMemory) err else error.InvalidBatchRequest;
+            try validateCompletionVotes(statement_time.?, out.transaction_completion_votes.?.value);
+        }
+        const completion_ack = std.mem.eql(u8, phase_value.string, "acknowledge_completion_v1");
         const completion_publish = std.mem.eql(u8, phase_value.string, "publish_completion_v1");
         const external_completion_release = std.mem.eql(u8, phase_value.string, "release_external_completion_v1");
         const ordinary_completion_release = std.mem.eql(u8, phase_value.string, "release_ordinary_completion_v1");
         const completion_release = external_completion_release or ordinary_completion_release;
         if (completion_publish != object.contains("completion_certificate") or
             completion_release != object.contains("completion_release")) return error.InvalidBatchRequest;
-        if (!completion_begin and !completion_prepare and !completion_resolve and !completion_publish and !completion_release and object.contains("completion_owner")) return error.InvalidBatchRequest;
+        if (!completion_begin and !completion_prepare and !completion_resolve and !completion_publish and !completion_release and !completion_ack and object.contains("completion_owner")) return error.InvalidBatchRequest;
         var completion_owner: ?@import("../storage/transaction_completion.zig").RoutedOwner = null;
         if (object.get("completion_owner")) |item| {
             var parsed_owner = std.json.parseFromValue(@import("../storage/transaction_completion.zig").RoutedOwner, alloc, item, .{ .ignore_unknown_fields = false, .duplicate_field_behavior = .@"error" }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidBatchRequest;
@@ -2360,6 +2371,7 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
             if (statement_time != null and status != .committed) return error.InvalidBatchRequest;
             break :transaction .{ .resolve = .{
                 .statement_time = statement_time,
+                .completion_votes = if (out.transaction_completion_votes) |votes| votes.value else &.{},
                 .dag_publication_cycle = dag_publication_cycle,
                 .dag_abort_upload = abort_upload,
                 .dag_authority_terminal_journal = dag_authority_terminal,
@@ -2373,7 +2385,8 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
                 .commit_version = try parseInternalU64(object.get("commit_version") orelse return error.InvalidBatchRequest),
             } };
         }
-        if (std.mem.eql(u8, phase_value.string, "acknowledge_many") or external_ack_many) {
+        if (std.mem.eql(u8, phase_value.string, "acknowledge_many") or external_ack_many or completion_ack) {
+            if (completion_ack) try (completion_owner orelse return error.InvalidBatchRequest).validate();
             const values = object.get("participants") orelse return error.InvalidBatchRequest;
             if (values != .array or values.array.items.len == 0 or values.array.items.len > 64) return error.InvalidBatchRequest;
             out.transaction_participants = try parseBatchParticipants(alloc, values.array.items);
@@ -2386,6 +2399,7 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
             } else null;
             break :transaction .{ .acknowledge_many = .{
                 .dag_receipt_release = release,
+                .completion_owner = completion_owner,
                 .external_decision_owner = external_owner,
                 .txn_id = txn_id,
                 .participants = out.transaction_participants,
@@ -3512,9 +3526,13 @@ fn encodeBatchRequestOwned(alloc: std.mem.Allocator, req: db_types.BatchRequest,
             },
             .resolve => |resolve| {
                 if (resolve.statement_time) |time| {
-                    if (resolve.status != .committed or resolve.external_decision_owner == null or
+                    if (resolve.status != .committed or (resolve.external_decision_owner == null and resolve.completion_owner == null) or
                         resolve.replication_source_permit != null or req.restore_staging_scope != null or
                         std.mem.allEqual(u8, &time, 0) or std.mem.allEqual(u8, &time, 255)) return error.InvalidBatchRequest;
+                }
+                if (resolve.completion_votes.len != 0) {
+                    if (resolve.completion_owner == null or resolve.external_decision_owner != null) return error.InvalidBatchRequest;
+                    try validateCompletionVotes(resolve.statement_time orelse return error.InvalidBatchRequest, resolve.completion_votes);
                 }
                 if (resolve.statement_abort_group != 0) {
                     if (resolve.dag_abort_upload != null or resolve.dag_authority_terminal_journal or resolve.replication_source_permit != null or resolve.status != .aborted or resolve.commit_version == 0 or req.restore_staging_scope != null or resolve.external_decision_owner != null or resolve.completion_owner != null or resolve.source_scope != null or resolve.source_purpose != null or resolve.dag_publication_cycle or resolve.dag_source_acceptances.len != 0)
@@ -3560,6 +3578,7 @@ fn encodeBatchRequestOwned(alloc: std.mem.Allocator, req: db_types.BatchRequest,
                         if (resolve.dag_authority_terminal_journal) "external_resolve_dag_authority_journal_v1" else if (resolve.dag_abort_upload != null) "external_resolve_dag_abort_upload_v1" else if (resolve.dag_publication_cycle) "external_resolve_dag_cycle_v1" else if (dag_resolve) (if (resolve.completion_owner != null) "external_resolve_dag_completion_v1" else "external_resolve_dag_v1") else if (resolve.external_decision_owner != null) (if (resolve.completion_owner != null) "external_resolve_completion_v1" else "external_resolve_v1") else if (resolve.source_scope != null) "resolve_source_scope_v1" else if (resolve.source_purpose != null) "resolve_source_completion_v1" else if (resolve.completion_owner != null) "resolve_completion_v1" else "resolve", &txn_hex, std.json.fmt(@tagName(resolve.status), .{}), resolve.commit_version,
                     });
                     if (resolve.statement_time) |time| try writer.print(",\"statement_time\":\"{s}\"", .{&std.fmt.bytesToHex(time, .lower)});
+                    if (resolve.completion_votes.len != 0) try writer.print(",\"completion_votes\":{f}", .{std.json.fmt(resolve.completion_votes, .{ .emit_strings_as_arrays = true })});
                     if (resolve.dag_abort_upload) |upload| try writer.print(",\"dag_abort_upload\":{f}", .{std.json.fmt(upload, .{})});
                     if (dag_resolve) try writer.print(",\"dag_source_acceptances\":{f}", .{std.json.fmt(resolve.dag_source_acceptances, .{ .emit_strings_as_arrays = true })});
                     if (resolve.external_decision_owner) |owner| try writer.print(",\"external_decision_owner\":{f}", .{std.json.fmt(owner, .{})});
@@ -3591,6 +3610,11 @@ fn encodeBatchRequestOwned(alloc: std.mem.Allocator, req: db_types.BatchRequest,
             },
             .acknowledge_many => |ack| {
                 if (ack.participants.len == 0 or ack.participants.len > 64) return error.InvalidBatchRequest;
+                if (ack.completion_owner) |owner| {
+                    if (ack.external_decision_owner != null or ack.dag_receipt_release != null or ack.replication_source_ack != null) return error.InvalidBatchRequest;
+                    try validateCompletionControlRequest(req);
+                    try owner.validate();
+                }
                 const txn_hex = std.fmt.bytesToHex(ack.txn_id, .lower);
                 if (ack.dag_receipt_release) |release| {
                     if (ack.external_decision_owner == null or req.restore_staging_scope != null or req.restore_staging_plan_id != null)
@@ -3598,10 +3622,11 @@ fn encodeBatchRequestOwned(alloc: std.mem.Allocator, req: db_types.BatchRequest,
                     try release.validate(ack.txn_id);
                 }
                 try writer.print("\"phase\":\"{s}\",\"txn_id\":\"{s}\",\"participants\":{f}", .{
-                    if (ack.dag_receipt_release != null) "external_release_dag_receipts_v1" else if (ack.external_decision_owner != null) "external_acknowledge_many_v1" else "acknowledge_many",
+                    if (ack.completion_owner != null) "acknowledge_completion_v1" else if (ack.dag_receipt_release != null) "external_release_dag_receipts_v1" else if (ack.external_decision_owner != null) "external_acknowledge_many_v1" else "acknowledge_many",
                     &txn_hex,
                     std.json.fmt(ack.participants, .{}),
                 });
+                if (ack.completion_owner) |owner| try writer.print(",\"completion_owner\":{f}", .{std.json.fmt(owner, .{})});
                 if (ack.dag_receipt_release) |release| try writer.print(",\"dag_receipt_release\":{f}", .{std.json.fmt(release, .{})});
                 if (ack.external_decision_owner) |owner| try writer.print(",\"external_decision_owner\":{f}", .{std.json.fmt(owner, .{})});
             },
@@ -5572,15 +5597,57 @@ test "completion begin wire carries matching v2 routed owner and rejects missing
 
 /// Completion commands require the reserved all-applying-member floor even
 /// before the feature is advertised; never treat them as legacy row batches.
+fn validateCompletionVotes(selected: [16]u8, votes: []const [16]u8) !void {
+    if (votes.len == 0 or votes.len > @import("../storage/transaction_completion.zig").max_participants) return error.InvalidBatchRequest;
+    var maximum: [16]u8 = @splat(0);
+    for (votes) |vote| {
+        if (std.mem.allEqual(u8, &vote, 0) or std.mem.allEqual(u8, &vote, 255)) return error.InvalidBatchRequest;
+        if (std.mem.order(u8, &vote, &maximum) == .gt) maximum = vote;
+    }
+    if (!std.meta.eql(maximum, selected)) return error.InvalidBatchRequest;
+}
+
 pub fn requiresCompletionProtocol(request: db_types.BatchRequest) bool {
     const mutation = request.transaction orelse return false;
-    return switch (mutation) {
-        .begin => |begin| begin.completion_admission != null or begin.completion_owner != null,
-        .prepare => |prepare| prepare.completion_owner != null,
-        .resolve => |resolve| resolve.completion_owner != null,
-        .publish_completion => true,
-        else => false,
-    };
+    return mutation.completionOwner() != null or (mutation == .begin and mutation.begin.completion_admission != null);
+}
+
+test "completion begin wire preserves ordered commit votes and acknowledgment identity" {
+    const a = std.testing.allocator;
+    const owner: @import("../storage/transaction_completion.zig").RoutedOwner = .{ .metadata_group_id = 1, .metadata_incarnation = "0123456789abcdef0123456789abcdef".*, .namespace = @splat(1), .table_binding = @splat(2), .root_generation = 0, .group_id = 7, .topology_epoch = 3 };
+    var request: db_types.BatchRequest = .{ .sync_level = .write, .transaction = .{ .resolve = .{
+        .txn_id = @splat(8),
+        .status = .committed,
+        .commit_version = 91,
+        .completion_owner = owner,
+        .statement_time = @splat(9),
+        .completion_votes = &.{ @splat(5), @splat(9) },
+    } } };
+    const ack: db_types.BatchRequest = .{ .sync_level = .write, .transaction = .{ .acknowledge_many = .{
+        .completion_owner = owner,
+        .txn_id = @splat(8),
+        .participants = &.{"follower"},
+    } } };
+    try std.testing.expectError(error.InvalidTxnRequest, ack.validateLocalParticipantAcknowledgement());
+    const refreshed = try ack.transaction.?.completionRoutingOwner(owner.topology_epoch + 1);
+    try std.testing.expectEqual(owner.topology_epoch + 1, refreshed.topology_epoch);
+    try std.testing.expectEqualDeep(owner, ack.transaction.?.completionOwner().?);
+    try std.testing.expectEqualDeep(owner, try request.transaction.?.completionRoutingOwner(owner.topology_epoch + 1));
+    for ([_]db_types.BatchRequest{ request, ack }) |input| {
+        const raw = try encodeBatchRequest(a, input);
+        defer a.free(raw);
+        var parsed = try parseInternalBatchRequest(a, raw);
+        defer parsed.deinit(a);
+        try std.testing.expectEqualDeep(input.transaction, parsed.req.transaction);
+        try std.testing.expect(requiresCompletionProtocol(parsed.req));
+        try std.testing.expectEqualDeep(owner, parsed.req.transaction.?.retainedOwner().?);
+        try std.testing.expectError(error.InvalidBatchRequest, parseBatchRequest(a, raw));
+    }
+    request.transaction.?.resolve.statement_time = @splat(5);
+    try std.testing.expectError(error.InvalidBatchRequest, encodeBatchRequest(a, request));
+    request.transaction.?.resolve.statement_time = @splat(9);
+    request.transaction.?.resolve.completion_owner = null;
+    try std.testing.expectError(error.InvalidBatchRequest, encodeBatchRequest(a, request));
 }
 
 test "completion begin wire prepare owner survives guarded replay and refuses legacy downgrade" {

@@ -56,6 +56,9 @@ pub const Record = struct {
     acknowledgments_pending: bool = true,
     /// The metadata coordinator retains exclusive decision and handoff custody.
     externally_owned: bool = false,
+    // Captured in the same read as the terminal coordinator record. A
+    // recovery worker must deliver that exact instant to every follower.
+    statement_time: ?[16]u8 = null,
     /// Retained source ownership, independent of ordinary expiry/recovery jobs.
     source_purpose: ?[32]u8 = null,
     source_scope: ?@import("source_scope.zig").Reference = null,
@@ -70,7 +73,7 @@ pub const Record = struct {
                     value
                 else
                     true,
-                ?[32]u8, ?@import("source_scope.zig").Reference => value != null,
+                ?[16]u8, ?[32]u8, ?@import("source_scope.zig").Reference => value != null,
                 else => true,
             };
             if (write_field) {
@@ -82,6 +85,9 @@ pub const Record = struct {
     }
     pub fn validate(self: Record) !void {
         if (self.begin_timestamp == 0 or self.created_at_ns == 0 or std.mem.allEqual(u8, &self.digest, 0)) return error.HistoryCorrupt;
+        if (self.statement_time) |at| {
+            if (self.status != .committed or self.externally_owned or std.mem.allEqual(u8, &at, 0) or std.mem.allEqual(u8, &at, 255)) return error.HistoryCorrupt;
+        }
         if (self.externally_owned and (!self.retain_terminal or self.source_purpose != null or self.source_scope != null)) return error.HistoryCorrupt;
         if (self.source_purpose) |purpose| if (std.mem.allEqual(u8, &purpose, 0)) return error.HistoryCorrupt;
         if (self.source_scope) |scope| {

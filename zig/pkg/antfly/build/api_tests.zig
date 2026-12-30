@@ -1256,7 +1256,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         api_transactions_docid_test_mod,
     }, .{
         &[_][]const u8{ "authoritative write routing pins keys and identity", "decision dispatch uses an epoch-bound candidate" },
-        &[_][]const u8{ "distributed txn acknowledgement windows", "routed statement abort preserves coordinator", "pre-decision group admission releases", "retained read client search cohort ordinary status keeps one deadline" },
+        &[_][]const u8{ "distributed txn acknowledgement windows", "routed statement abort preserves coordinator", "pre-decision group admission releases", "statement proposal admission distinguishes retained delivery", "retained read client search cohort ordinary status keeps one deadline" },
         &[_][]const u8{
             "participant resolution separates admission from ambiguous delivery",
             "hosted participant bulk acknowledgements preserve delivery errors without renegotiation",

@@ -12121,7 +12121,30 @@ pub const ProvisionedTableWriteSource = struct {
         return self.acquireProposalAdmission(alloc, table_name, fence, deadline_ns, cancellation, .ordinary);
     }
 
-    pub const ProposalPhase = enum { ordinary, begin, decision };
+    pub const ProposalPhase = enum {
+        ordinary,
+        begin,
+        decision,
+        delivery,
+
+        pub fn classify(req: db_mod.types.BatchRequest, ordered: bool) ProposalPhase {
+            const txn = req.transaction orelse return .ordinary;
+            return switch (txn) {
+                .begin => .begin,
+                .resolve => |resolve| blk: {
+                    // Only the first retained coordinator COMMIT carries
+                    // votes. Without them, resolveRetainedStatement requires
+                    // an existing coordinator decision or a frozen follower.
+                    // A move must drain these deliveries before it can seal.
+                    if (ordered and txn.retainedOwner() != null and resolve.status == .committed and
+                        resolve.statement_time != null and resolve.completion_votes.len == 0)
+                        break :blk .delivery;
+                    break :blk .decision;
+                },
+                else => .ordinary,
+            };
+        }
+    };
 
     pub fn acquireProposalAdmission(
         self: *ProvisionedTableWriteSource,
@@ -12147,7 +12170,7 @@ pub const ProvisionedTableWriteSource = struct {
         phase: ProposalPhase,
         routing_out: ?*table_catalog.AuthoritativeTableRoutingSnapshot,
     ) !RoutedWriteAdmission {
-        return self.admitProposal(alloc, table_name, fence, deadline_ns, cancellation, phase == .decision, routing_out) catch |err|
+        return self.admitProposal(alloc, table_name, fence, deadline_ns, cancellation, phase, routing_out) catch |err|
             return table_catalog.catalogAdmissionFailure(phase == .begin, err);
     }
 
@@ -12158,9 +12181,13 @@ pub const ProvisionedTableWriteSource = struct {
         fence: metadata_api.CatalogRouteFence,
         deadline_ns: u64,
         cancellation: db_mod.types.CancellationToken,
-        decision: bool,
+        phase: ProposalPhase,
         routing_out: ?*table_catalog.AuthoritativeTableRoutingSnapshot,
     ) !RoutedWriteAdmission {
+        // Both paths keep the local group guard. Only a new decision
+        // requires a transition-free catalog. Delivery still validates
+        // the current route, table incarnation and participant admission.
+        const decision = phase == .decision or phase == .delivery;
         try fence.validate();
         try fence.requireStatementReady();
         const admission_deadline_ns = if (self.catalog.routeFenceDeadline(fence)) |fence_deadline|
@@ -12181,7 +12208,7 @@ pub const ProvisionedTableWriteSource = struct {
         errdefer admission.deinit();
         try cancellation.check();
         try fence.admission_cancellation.check();
-        if (decision) {
+        if (phase == .decision) {
             // A transition can freeze an owner without changing its range list.
             // Validate transition state and the route on one cut while holding
             // the group and table gates through Raft index assignment.
@@ -35953,6 +35980,39 @@ test "distributed txn acknowledgement windows restrict local projection waits to
         }
         try std.testing.expect(!ReplicatedBatcher.deliveredProjectionMatches(&delivered, moved, changed));
     }
+}
+
+test "statement proposal admission distinguishes retained delivery from a first commit" {
+    const Phase = ProvisionedTableWriteSource.ProposalPhase;
+    var req: db_mod.types.BatchRequest = .{
+        .sync_level = .write,
+        .transaction = .{ .resolve = .{
+            .txn_id = @splat(2),
+            .status = .committed,
+            .commit_version = 99,
+            .statement_time = @splat(3),
+        } },
+    };
+    try std.testing.expectEqual(Phase.decision, Phase.classify(req, true));
+    const resolve = &req.transaction.?.resolve;
+    resolve.completion_owner = .{
+        .metadata_group_id = 1,
+        .metadata_incarnation = @splat('1'),
+        .namespace = @splat(1),
+        .table_binding = @splat(2),
+        .root_generation = 0,
+        .group_id = 9,
+        .topology_epoch = 5,
+    };
+    try std.testing.expectEqual(Phase.delivery, Phase.classify(req, true));
+    try std.testing.expectEqual(Phase.decision, Phase.classify(req, false));
+    resolve.completion_votes = &.{@splat(3)};
+    try std.testing.expectEqual(Phase.decision, Phase.classify(req, true));
+    resolve.completion_votes = &.{};
+    resolve.statement_time = null;
+    try std.testing.expectEqual(Phase.decision, Phase.classify(req, true));
+    resolve.status = .aborted;
+    try std.testing.expectEqual(Phase.decision, Phase.classify(req, true));
 }
 
 test "pre-decision group admission releases its waiter on cancellation and borrowed clock expiry" {

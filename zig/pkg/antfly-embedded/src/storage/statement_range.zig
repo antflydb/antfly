@@ -842,7 +842,7 @@ pub const MetadataReceipt = struct {
         return self.prepareTxn(&read, incoming, effect, binding);
     }
 
-    pub fn prepareBoundControl(self: *MetadataReceipt, txn: anytype, incoming: ReceiptPosition, binding: Binding, lineage: Id) !?[]const @import("docstore.zig").KVPair {
+    pub fn prepareBoundControl(self: *MetadataReceipt, txn: anytype, incoming: ReceiptPosition, binding: Binding, lineage: ?Id) !?[]const @import("docstore.zig").KVPair {
         return self.prepareTxn(txn, incoming, .{ .control = lineage }, binding);
     }
 
@@ -1048,19 +1048,24 @@ fn installDrained(txn: anytype, entry: Entry, instant: Time, successor: ?*const 
     try txn.put(&state_key, &initial.encode());
 }
 
+fn pendingDrain(comptime reason: []const u8) error{TimelineDrainRequired} {
+    std.log.debug("statement parent drain pending: " ++ reason, .{});
+    return error.TimelineDrainRequired;
+}
+
 /// Capture a parent only inside a fenced transition. Validate both the
 /// owner receipt and the durable vote/decision journals in this same view.
 /// Metadata must keep this parent fenced until cutover or rollback.
 pub fn drainedParent(txn: anytype, owner: Owner) !Progress {
     const progress = try Progress.load(txn, owner);
     const state = try State.decode((try raw(txn, &state_key)) orelse return error.MissingTimelineBaseline, owner);
-    if (state.debts != 0) return error.TimelineDrainRequired;
+    if (state.debts != 0) return pendingDrain("outstanding votes");
     {
         var cursor = try txn.openCursor();
         defer cursor.close();
         inline for (.{ intent_prefix, debt_prefix }) |key| {
             if (try cursor.seekAtOrAfter(&key)) |row| {
-                if (std.mem.startsWith(u8, row.key, &key)) return error.TimelineDrainRequired;
+                if (std.mem.startsWith(u8, row.key, &key)) return pendingDrain("unresolved intents");
             }
         }
         // Full terminal journals and compact retry receipts must have
@@ -1072,10 +1077,13 @@ pub fn drainedParent(txn: anytype, owner: Owner) !Progress {
             if (!std.mem.startsWith(u8, row.key, &decision_prefix)) break;
             if (row.key.len != decision_prefix.len + 16) return error.InvalidTimelineRecord;
             const id = row.key[decision_prefix.len..][0..16].*;
-            if (!try @import("transactions.zig").retiredForHandoff(alloc, txn, owner, id)) return error.TimelineDrainRequired;
+            if (!try @import("transactions.zig").retiredForHandoff(alloc, txn, owner, id)) return pendingDrain("unretired decision");
         }
     }
-    try requireDrained(txn);
+    requireDrained(txn) catch |err| switch (err) {
+        error.TimelineDrainRequired => return pendingDrain("transaction or source work"),
+        else => return err,
+    };
     return progress;
 }
 

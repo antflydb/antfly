@@ -289,6 +289,35 @@ pub const MergeReplicationCheckpoint = struct {
 pub const DagDomainPrepare = transactions_mod.DagDomainPrepare;
 
 pub const TransactionMutation = union(enum) {
+    /// Retained history coordinates these commands. An external registry
+    /// can also retain history, but remains the decision owner in that case.
+    pub fn retainedOwner(self: *const TransactionMutation) ?@import("../transaction_completion.zig").RoutedOwner {
+        if (self.externalOwner() != null) return null;
+        return self.completionOwner();
+    }
+
+    pub fn completionOwner(self: *const TransactionMutation) ?@import("../transaction_completion.zig").RoutedOwner {
+        return switch (self.*) {
+            inline .begin, .prepare, .resolve, .acknowledge_many => |op| op.completion_owner,
+            .publish_completion => |op| op.completion_owner,
+            .acknowledge, .cleanup => null,
+        };
+    }
+
+    /// Check the current route for recovery without changing the identity
+    /// in the command. Ordered apply verifies the original frozen owner.
+    pub fn completionRoutingOwner(self: *const TransactionMutation, epoch: u64) !@import("../transaction_completion.zig").RoutedOwner {
+        var owner = self.completionOwner() orelse return error.InvalidHistoryAdmission;
+        switch (self.*) {
+            .publish_completion, .acknowledge_many => owner.topology_epoch = epoch,
+            .resolve => |op| if (op.status == .aborted and op.source_scope != null) {
+                owner.topology_epoch = epoch;
+            },
+            else => {},
+        }
+        return owner;
+    }
+
     pub fn externalOwner(self: *const TransactionMutation) ?@import("../transactions.zig").ExternalDecisionOwner {
         return switch (self.*) {
             inline .begin, .prepare, .resolve, .acknowledge, .acknowledge_many => |op| op.external_decision_owner,
@@ -344,6 +373,9 @@ pub const TransactionMutation = union(enum) {
         statement_abort_group: u64 = 0,
         /// Exact registry decision on a marked participant. Independent of the external version.
         statement_time: ?[16]u8 = null,
+        // Coordinator first, then frozen admission order. Followers
+        // receive only the time from the retained terminal decision.
+        completion_votes: []const [16]u8 = &.{},
         dag_source_acceptances: []const DagSourceAcceptance = &.{},
         dag_authority_terminal_journal: bool = false,
         dag_abort_upload: ?@import("artifact_publication_transport.zig").DagCustody = null,
@@ -376,6 +408,7 @@ pub const TransactionMutation = union(enum) {
     /// A bounded coordinator acknowledgement set, replicated atomically after
     /// each member has independently proved terminal resolution.
     acknowledge_many: struct {
+        completion_owner: ?@import("../transaction_completion.zig").RoutedOwner = null,
         dag_receipt_release: ?DagReceiptReleaseControl = null,
         replication_source_ack: ?@import("../../api/replication_source_apply.zig").AckCompletion = null,
         external_decision_owner: ?@import("../transactions.zig").ExternalDecisionOwner = null,
@@ -754,7 +787,7 @@ pub const BatchRequest = struct {
         if (self.restore_staging_scope != null) return false;
         switch (self.transaction orelse return false) {
             .acknowledge => |ack| if (ack.external_decision_owner != null) return error.InvalidTxnRequest,
-            .acknowledge_many => |ack| if (ack.external_decision_owner != null or
+            .acknowledge_many => |ack| if (ack.external_decision_owner != null or ack.completion_owner != null or
                 ack.replication_source_ack != null or ack.dag_receipt_release != null or
                 ack.participants.len == 0 or ack.participants.len > 64) return error.InvalidTxnRequest,
             else => return false,

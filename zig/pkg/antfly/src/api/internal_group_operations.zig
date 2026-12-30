@@ -839,6 +839,13 @@ pub const Operations = struct {
                     (txn.resolve.statement_time != null) != (route.statement_timeline != null and txn.resolve.status == .committed))
                     return error.InvalidArgument;
             };
+            if (input.transaction) |txn| if (txn.retainedOwner() != null and txn == .resolve) {
+                const route = parsed_fence.?.value;
+                const ordered = route.statement_timeline != null;
+                if ((ordered and route.route.execution != .replicated) or
+                    (txn.resolve.statement_time != null) != (ordered and txn.resolve.status == .committed))
+                    return error.InvalidArgument;
+            };
             if (request.batch_identity != null and (parsed_fence.?.value.route.execution != .replicated or
                 parsed_fence.?.value.protocol == metadata_api.CatalogRouteFence.decision_protocol)) return error.InvalidArgument;
             parsed_fence.?.value.admission_deadline_ns = request.deadline_ns;

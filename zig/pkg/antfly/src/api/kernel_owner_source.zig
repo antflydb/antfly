@@ -6106,7 +6106,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         // separate proof and must never be relabelled as a native mutation.
         // Return only after every final owner and quorum fence passes.
         if (comptime kind == .admission) return result orelse error.ChangefeedCapabilityUnsupported;
-        if (comptime kind == .resolution) return table_write_source.history_resolution_wire.Reply.init(request, result.cut, result.resolution);
+        // Validate the complete reply. A PREPARE vote is a different
+        // observation from a terminal resolution at the same storage cut.
+        if (comptime kind == .resolution) try result.validate(request);
         if (comptime kind == .publication) return completion_history.CompletionPublicationObservation.initWithRelease(request, result.cut, result.publication, result.release);
         return result;
     }

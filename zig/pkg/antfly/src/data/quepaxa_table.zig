@@ -119,6 +119,22 @@ pub const SqlLockAuthorizer = struct {
 pub const ReplicatedTransactionAuthorizer = struct {
     ptr: *anyopaque,
     check: *const fn (*anyopaque, std.mem.Allocator, u64, []const u8, types.BatchRequest, operation.RequestContext) anyerror!void,
+
+    /// Both statement and ordinary proposals must validate the captured
+    /// publication or source grant immediately before attempting consensus.
+    fn require(
+        hook: ?ReplicatedTransactionAuthorizer,
+        alloc: std.mem.Allocator,
+        group: u64,
+        table: []const u8,
+        req: types.BatchRequest,
+        context: operation.RequestContext,
+    ) !void {
+        const txn = req.transaction orelse return;
+        if (req.replicationSourcePermit() == null and (txn != .prepare or txn.prepare.publication_capture == null)) return;
+        const authorizer = hook orelse return error.UnsupportedTableCommand;
+        try authorizer.check(authorizer.ptr, alloc, group, table, req, context);
+    }
 };
 
 const merge_write = @import("../replication/online_merge_write.zig");
@@ -3156,11 +3172,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 read.fence,
                 deadline,
                 read.cancellation,
-                if (rows.transaction) |txn| switch (txn) {
-                    .resolve => .decision,
-                    .begin => .begin,
-                    else => .ordinary,
-                } else .ordinary,
+                writes.ProvisionedTableWriteSource.ProposalPhase.classify(rows, true),
                 if (check_owner) &routing else null,
             );
             errdefer gate.deinit();
@@ -3180,6 +3192,11 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     try @import("statement_entry.zig").MutationAttempt.validateFreshClient(alloc, purpose.client, .routed(routing, rows), record.schema_json, rows);
                 const reserve = purpose == .client and purpose.client != .rows;
                 const proposal = purpose != .committed_receipt and !reserve;
+                if (proposal) try ReplicatedTransactionAuthorizer.require(self.replicated_transaction_authorizer, alloc, read.fence.route.group_id, read.table, rows, .{
+                    .setting_admin = true,
+                    .deadline_ns = read.deadline_ns,
+                    .cancellation = read.cancellation,
+                });
                 if (predecessor) |private| {
                     if (private.* != .rewrite or !proposal) return error.InvalidOnlineMergeCommand;
                     // Resample the current durable plan under the same gate
@@ -4501,7 +4518,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 },
                 .resolve, .acknowledge, .acknowledge_many => {},
                 .cleanup => if (!allow_cleanup or req.sync_level != .write) return error.ShardWorkChanged,
-                else => return error.UnsupportedTableCommand,
+                .publish_completion => if (req.sync_level != .write or fence.protocol == metadata.CatalogRouteFence.decision_protocol)
+                    return error.UnsupportedTableCommand,
             }
         }
 
@@ -5064,17 +5082,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     try validateSqlLockRoute(checked, fence);
                     req.sql_lock = checked;
                 }
-                if (req.transaction) |transaction| if (req.replicationSourcePermit() != null or
-                    (transaction == .prepare and transaction.prepare.publication_capture != null))
-                {
-                    const authorizer = self.replicated_transaction_authorizer orelse return error.UnsupportedTableCommand;
-                    try authorizer.check(authorizer.ptr, lock_arena.allocator(), group, table, req, .{
-                        .setting_admin = true,
-                        .deadline_ns = fence.admission_deadline_ns,
-                        .deadline_io = fence.admission_deadline_io,
-                        .cancellation = cancellation,
-                    });
-                };
+                try ReplicatedTransactionAuthorizer.require(self.replicated_transaction_authorizer, lock_arena.allocator(), group, table, req, .{
+                    .setting_admin = true,
+                    .deadline_ns = fence.admission_deadline_ns,
+                    .deadline_io = fence.admission_deadline_io,
+                    .cancellation = cancellation,
+                });
                 // Hold the local structural admission only through the chosen
                 // position. Local application may itself acquire storage gates.
                 var encoded: []u8 = undefined;

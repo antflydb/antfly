@@ -26,6 +26,10 @@ fn nz(value: anytype) bool {
 fn equal(left: anytype, right: @TypeOf(left)) bool {
     return std.mem.eql(u8, &left, &right);
 }
+/// A prepared vote is a different observation from a terminal receipt.
+/// Both use the retained owner, manifest and quorum cut, but a missing
+/// resolution can never be interpreted as a successful vote.
+pub const vote_version = 2;
 pub const Request = struct {
     version: u8 = 1,
     authority: enum(u8) { native = 1, raft = 2 },
@@ -37,7 +41,7 @@ pub const Request = struct {
     minimum_applied_index: u64 = 0,
     minimum_native_sequence: u64 = 0,
     pub fn validate(self: Request) !void {
-        if (self.version != 1 or !nz(self.namespace) or !nz(self.transaction_id) or !nz(self.owner_fence) or !nz(self.manifest_digest) or self.commit_version == 0) return error.InvalidHistoryAdmission;
+        if ((self.version != 1 and !(self.version == vote_version and self.authority == .raft)) or !nz(self.namespace) or !nz(self.transaction_id) or !nz(self.owner_fence) or !nz(self.manifest_digest) or self.commit_version == 0) return error.InvalidHistoryAdmission;
         if (self.authority == .native) {
             if (self.minimum_applied_index != 0) return error.InvalidHistoryAdmission;
         } else if (self.minimum_applied_index == 0 or self.minimum_native_sequence != 0) return error.InvalidHistoryAdmission;
@@ -64,6 +68,7 @@ pub const Reply = struct {
     request_digest: completion.Digest,
     cut: Cut,
     resolution: ?completion.Resolution = null,
+    statement_vote: ?[16]u8 = null,
     pub fn init(request: Request, cut: Cut, resolution: ?completion.Resolution) !Reply {
         const result: Reply = .{ .request_digest = request.digest(), .cut = cut, .resolution = resolution };
         try result.validate(request);
@@ -71,11 +76,17 @@ pub const Reply = struct {
     }
     pub fn validate(self: Reply, request: Request) !void {
         try request.validate();
-        if (self.version != 1 or !equal(self.request_digest, request.digest())) return error.HistoryCorrupt;
+        if (self.version != request.version or !equal(self.request_digest, request.digest())) return error.HistoryCorrupt;
         switch (request.authority) {
             .native => if (self.cut.term != 0 or self.cut.index != 0 or self.cut.native_sequence < request.minimum_native_sequence) return error.HistoryCorrupt,
             .raft => if (self.cut.native_sequence != 0 or self.cut.term == 0 or self.cut.index < request.minimum_applied_index) return error.HistoryCorrupt,
         }
+        if (request.version == vote_version) {
+            const vote = self.statement_vote orelse return error.HistoryCorrupt;
+            if (self.resolution != null or !nz(vote) or std.mem.allEqual(u8, &vote, 255)) return error.HistoryCorrupt;
+            return;
+        }
+        if (self.statement_vote != null) return error.HistoryCorrupt;
         if (self.resolution) |receipt| {
             try receipt.validateStructural();
             if (!equal(receipt.namespace, request.namespace) or !equal(receipt.owner_fence, request.owner_fence) or !equal(receipt.manifest_digest, request.manifest_digest) or receipt.commit_version != request.commit_version) return error.HistoryCorrupt;
@@ -171,6 +182,7 @@ pub fn decodeReply(a: A, raw: []const u8, request: Request) !Reply {
 /// primary coordinator record or a current-row lookup.
 pub fn read(a: A, txn: anytype, request: Request, cut: Cut) !Reply {
     try request.validate();
+    if (request.version != 1) return error.InvalidHistoryAdmission;
     const raw = txn.get(&completion.resolutionKey(request.transaction_id)) catch |err| switch (err) {
         error.NotFound => return Reply.init(request, cut, null),
         else => return err,
@@ -178,6 +190,33 @@ pub fn read(a: A, txn: anytype, request: Request, cut: Cut) !Reply {
     var stored = try completion.parseStoredResolution(a, raw);
     defer stored.deinit();
     return Reply.init(request, cut, stored.value.resolution);
+}
+
+/// Read the original reservation from the same immutable transaction as
+/// the frozen participant and its applied cut.
+pub fn readVote(a: A, txn: anytype, request: Request, cut: Cut, comptime reservation: anytype) !Reply {
+    try request.validate();
+    if (request.version != vote_version) return error.InvalidHistoryAdmission;
+    const key = completion.admission_prefix.* ++ request.transaction_id;
+    const raw = txn.get(&key) catch |err| return if (err == error.NotFound) error.IncompletePrepare else err;
+    var parsed = try completion.parseAdmission(a, raw);
+    defer parsed.deinit();
+    const frozen = parsed.value.admission;
+    if (!equal(frozen.transaction_id, request.transaction_id) or
+        !equal((try frozen.manifest(request.commit_version)).digest(), request.manifest_digest))
+        return error.SourceTransactionIdentityConflict;
+    if (parsed.value.local_owner_fence) |owner| {
+        if (!equal(owner, request.owner_fence)) return error.SourceTransactionIdentityConflict;
+    }
+    for (frozen.participants) |member| {
+        if (equal(member.namespace, request.namespace) and equal(member.owner_fence, request.owner_fence)) break;
+    } else return error.InvalidParticipant;
+    const at = try reservation(txn, request.transaction_id);
+    var bytes: [16]u8 = undefined;
+    std.mem.writeInt(u128, &bytes, @backingInt(at), .big);
+    const result: Reply = .{ .version = vote_version, .request_digest = request.digest(), .cut = cut, .statement_vote = bytes };
+    try result.validate(request);
+    return result;
 }
 
 test "history resolution wire binds identity authority and actual read cut without inventing absent outcomes" {
@@ -189,6 +228,21 @@ test "history resolution wire binds identity authority and actual read cut witho
     position[31] = 1;
     const receipt: completion.Resolution = .{ .namespace = request.namespace, .owner_fence = request.owner_fence, .manifest_digest = request.manifest_digest, .commit_version = request.commit_version, .source_position = position, .outcome = .{ .no_effect = @splat(6) } };
     const reply = try Reply.init(request, .{ .term = 2, .index = 8 }, receipt);
+    var incoming = request;
+    incoming.version = vote_version;
+    var vote: Reply = .{ .version = vote_version, .request_digest = incoming.digest(), .cut = reply.cut, .statement_vote = @splat(5) };
+    try vote.validate(incoming);
+    const encoded_vote = try std.json.Stringify.valueAlloc(a, vote, .{});
+    defer a.free(encoded_vote);
+    try std.testing.expectEqualDeep(vote, try decodeReply(a, encoded_vote, incoming));
+    try std.testing.expectError(error.HistoryCorrupt, decodeReply(a, encoded_vote, request));
+    try std.testing.expectError(error.HistoryCorrupt, vote.validate(request));
+    try std.testing.expectError(error.HistoryCorrupt, reply.validate(incoming));
+    vote.resolution = receipt;
+    try std.testing.expectError(error.HistoryCorrupt, vote.validate(incoming));
+    vote.resolution = null;
+    vote.statement_vote = @splat(0);
+    try std.testing.expectError(error.HistoryCorrupt, vote.validate(incoming));
     const encoded = try std.json.Stringify.valueAlloc(a, reply, .{});
     defer a.free(encoded);
     try std.testing.expectEqualDeep(reply, try decodeReply(a, encoded, request));

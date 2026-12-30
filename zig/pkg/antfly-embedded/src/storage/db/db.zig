@@ -36787,37 +36787,65 @@ pub const DB = struct {
     /// are committed in the same native transaction.
     pub fn beginReplicatedCompletionTransaction(self: *DB, encoded_plan: []const u8, owner: ?@import("../transaction_completion.zig").RoutedOwner, timestamp_ns: u64, created_at_ns: u64, retain_terminal: bool, identity: OrderedApplyReceipt) !transactions_mod.TxnId {
         if (comptime storage_engine.enabled) return storage_engine.call("beginReplicatedCompletionTransaction", .{ self, encoded_plan, owner, timestamp_ns, created_at_ns, retain_terminal, identity });
-        return self.beginReplicatedCompletionTransactionInternal(encoded_plan, owner, timestamp_ns, created_at_ns, retain_terminal, identity, null, null, false, false);
+        return self.beginReplicatedCompletionTransactionInternal(encoded_plan, owner, timestamp_ns, created_at_ns, retain_terminal, identity, null, null, false, false, null);
     }
 
     /// Private protocol-42 path. Only an explicitly classified new request may
     /// use it; ordinary completion v1 remains unclassified on replay.
     pub fn beginReplicatedOrdinaryCompletionTransaction(self: *DB, encoded_plan: []const u8, owner: @import("../transaction_completion.zig").RoutedOwner, timestamp_ns: u64, created_at_ns: u64, retain_terminal: bool, identity: OrderedApplyReceipt) !transactions_mod.TxnId {
         if (comptime storage_engine.enabled) return storage_engine.call("beginReplicatedOrdinaryCompletionTransaction", .{ self, encoded_plan, owner, timestamp_ns, created_at_ns, retain_terminal, identity });
-        return self.beginReplicatedCompletionTransactionInternal(encoded_plan, owner, timestamp_ns, created_at_ns, retain_terminal, identity, null, null, true, false);
+        return self.beginReplicatedCompletionTransactionInternal(encoded_plan, owner, timestamp_ns, created_at_ns, retain_terminal, identity, null, null, true, false, null);
     }
 
     /// Protocol 44 preserves an explicit legacy origin without upgrading old
     /// unclassified BEGIN records. Closed roots refuse new legacy admission.
     pub fn beginReplicatedLegacyCompletionTransaction(self: *DB, encoded_plan: []const u8, owner: @import("../transaction_completion.zig").RoutedOwner, timestamp_ns: u64, created_at_ns: u64, retain_terminal: bool, identity: OrderedApplyReceipt) !transactions_mod.TxnId {
         if (comptime storage_engine.enabled) return storage_engine.call("beginReplicatedLegacyCompletionTransaction", .{ self, encoded_plan, owner, timestamp_ns, created_at_ns, retain_terminal, identity });
-        return self.beginReplicatedCompletionTransactionInternal(encoded_plan, owner, timestamp_ns, created_at_ns, retain_terminal, identity, null, null, false, true);
+        return self.beginReplicatedCompletionTransactionInternal(encoded_plan, owner, timestamp_ns, created_at_ns, retain_terminal, identity, null, null, false, true, null);
     }
 
     pub fn beginReplicatedSourceCompletionTransaction(self: *DB, encoded_plan: []const u8, owner: @import("../transaction_completion.zig").RoutedOwner, timestamp_ns: u64, created_at_ns: u64, identity: OrderedApplyReceipt, purpose: [32]u8) !transactions_mod.TxnId {
         if (comptime storage_engine.enabled) return storage_engine.call("beginReplicatedSourceCompletionTransaction", .{ self, encoded_plan, owner, timestamp_ns, created_at_ns, identity, purpose });
         if (std.mem.allEqual(u8, &purpose, 0)) return error.InvalidSourceAdmission;
-        return self.beginReplicatedCompletionTransactionInternal(encoded_plan, owner, timestamp_ns, created_at_ns, true, identity, purpose, null, false, false);
+        return self.beginReplicatedCompletionTransactionInternal(encoded_plan, owner, timestamp_ns, created_at_ns, true, identity, purpose, null, false, false, null);
     }
 
     pub fn beginReplicatedScopedSourceCompletionTransaction(self: *DB, encoded_plan: []const u8, owner: @import("../transaction_completion.zig").RoutedOwner, timestamp_ns: u64, created_at_ns: u64, identity: OrderedApplyReceipt, purpose: [32]u8, scope: @import("../source_scope.zig").Reference) !transactions_mod.TxnId {
         if (comptime storage_engine.enabled) return storage_engine.call("beginReplicatedScopedSourceCompletionTransaction", .{ self, encoded_plan, owner, timestamp_ns, created_at_ns, identity, purpose, scope });
         try scope.validate();
         if (std.mem.allEqual(u8, &purpose, 0)) return error.InvalidSourceAdmission;
-        return self.beginReplicatedCompletionTransactionInternal(encoded_plan, owner, timestamp_ns, created_at_ns, true, identity, purpose, scope, false, false);
+        return self.beginReplicatedCompletionTransactionInternal(encoded_plan, owner, timestamp_ns, created_at_ns, true, identity, purpose, scope, false, false, null);
     }
 
-    fn beginReplicatedCompletionTransactionInternal(self: *DB, encoded_plan: []const u8, owner: ?@import("../transaction_completion.zig").RoutedOwner, timestamp_ns: u64, created_at_ns: u64, retain_terminal: bool, identity: OrderedApplyReceipt, purpose: ?[32]u8, scope: ?@import("../source_scope.zig").Reference, ordinary_producer: bool, legacy_producer: bool) !transactions_mod.TxnId {
+    /// A retained admission reserves history and advances the statement
+    /// predecessor in the same native commit. The log entry owns both.
+    pub fn beginRetainedStatement(
+        self: *DB,
+        begin: @FieldType(types.TransactionMutation, "begin"),
+        entry: OrderedApplyReceipt,
+        lineage: [16]u8,
+    ) !void {
+        if (begin.external_decision_owner != null) return error.InvalidTimelineOwner;
+        if (begin.source_purpose) |purpose| {
+            if (std.mem.allEqual(u8, &purpose, 0) or !begin.retain_terminal) return error.InvalidSourceAdmission;
+            if (begin.source_scope) |scope| try scope.validate();
+        } else if (begin.source_scope != null) return error.InvalidSourceAdmission;
+        _ = try self.beginReplicatedCompletionTransactionInternal(
+            begin.completion_admission orelse return error.InvalidHistoryAdmission,
+            begin.completion_owner orelse return error.InvalidHistoryAdmission,
+            begin.begin_timestamp,
+            begin.created_at_ns,
+            begin.retain_terminal,
+            entry,
+            begin.source_purpose,
+            begin.source_scope,
+            begin.ordinary_producer,
+            begin.legacy_producer,
+            lineage,
+        );
+    }
+
+    fn beginReplicatedCompletionTransactionInternal(self: *DB, encoded_plan: []const u8, owner: ?@import("../transaction_completion.zig").RoutedOwner, timestamp_ns: u64, created_at_ns: u64, retain_terminal: bool, identity: OrderedApplyReceipt, purpose: ?[32]u8, scope: ?@import("../source_scope.zig").Reference, ordinary_producer: bool, legacy_producer: bool, lineage: ?[16]u8) !transactions_mod.TxnId {
         const completion = @import("../transaction_completion.zig");
         if (self.isClosed()) return error.StorageUnavailable;
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
@@ -36867,9 +36895,17 @@ pub const DB = struct {
             },
             .apply => {},
         }
-        var value_buf: [ordered_apply_receipt_value_len]u8 = undefined;
-        const marker = orderedApplyReceiptWrite(identity, &value_buf);
-        const extra: transactions_mod.MutationExtraBatch = .{ .ordinary_producer = ordinary_producer, .legacy_producer = legacy_producer, .writes = &.{marker}, .completion_owner = owner, .source_purpose = purpose, .source_scope = scope };
+        var metadata: apply_receipts.visibility.MetadataReceipt = .{};
+        const markers = try metadata.prepareAt(self.core.store, identity, .{ .control = lineage }, self.statementBinding()) orelse return error.InvalidTimelinePosition;
+        const extra: transactions_mod.MutationExtraBatch = .{
+            .ordered_begin = lineage != null,
+            .ordinary_producer = ordinary_producer,
+            .legacy_producer = legacy_producer,
+            .writes = markers,
+            .completion_owner = owner,
+            .source_purpose = purpose,
+            .source_scope = scope,
+        };
         const is_coordinator = if (owner) |binding| std.mem.eql(u8, &binding.digest(), &plan.coordinator_fence) else std.mem.eql(u8, &namespace, &plan.coordinator_namespace);
         if (is_coordinator)
             try manager.initTransactionWithCompletionAdmission(plan, timestamp_ns, created_at_ns, retain_terminal, extra)
@@ -37575,6 +37611,10 @@ pub const DB = struct {
     /// Release metadata custody while retaining any frame still pinned by consumers.
     pub fn releaseReplicatedCompletionCertificate(self: *DB, id: types.TxnId, owner: @import("../transaction_completion.zig").RoutedOwner, release: types.CompletionCollectionAuthority, entry: OrderedApplyReceipt) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("releaseReplicatedCompletionCertificate", .{ self, id, owner, release, entry });
+        return self.releaseOrderedCompletionCertificate(id, owner, release, entry, null);
+    }
+
+    pub fn releaseOrderedCompletionCertificate(self: *DB, id: types.TxnId, owner: @import("../transaction_completion.zig").RoutedOwner, release: types.CompletionCollectionAuthority, entry: OrderedApplyReceipt, lineage: ?[16]u8) !void {
         try release.validate(owner);
         if (self.isClosed()) return error.StorageUnavailable;
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
@@ -37595,9 +37635,9 @@ pub const DB = struct {
             .external => |binding| try history.releaseCompletion(self.alloc, &txn, namespace, owner, id, binding),
             .ordinary => |binding| try history.releaseOrdinaryCompletion(self.alloc, &txn, namespace, owner, id, binding),
         }
-        var marker_bytes: [ordered_apply_receipt_value_len]u8 = undefined;
-        const marker = orderedApplyReceiptWrite(entry, &marker_bytes);
-        try txn.put(marker.key, marker.value);
+        var metadata: apply_receipts.visibility.MetadataReceipt = .{};
+        const markers = try metadata.prepareBoundControl(&txn, entry, self.statementBinding(), lineage) orelse return error.InvalidTimelinePosition;
+        for (markers) |marker| try txn.put(marker.key, marker.value);
         try txn.commit();
     }
 
@@ -37606,6 +37646,10 @@ pub const DB = struct {
     /// to the serving Raft leader; native ownership and accounting remain here.
     pub fn publishReplicatedCompletionCertificate(self: *DB, raw: []const u8, owner: @import("../transaction_completion.zig").RoutedOwner, entry: OrderedApplyReceipt) !@import("../committed_history.zig").CompletionPublication {
         if (comptime storage_engine.enabled) return storage_engine.call("publishReplicatedCompletionCertificate", .{ self, raw, owner, entry });
+        return self.publishOrderedCompletionCertificate(raw, owner, entry, null);
+    }
+
+    pub fn publishOrderedCompletionCertificate(self: *DB, raw: []const u8, owner: @import("../transaction_completion.zig").RoutedOwner, entry: OrderedApplyReceipt, lineage: ?[16]u8) !@import("../committed_history.zig").CompletionPublication {
         if (self.isClosed()) return error.StorageUnavailable;
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
         if (self.local_execution.replication_async_batch_mirror != null) return error.HistoryAuthorityRequired;
@@ -37626,9 +37670,9 @@ pub const DB = struct {
             txn_open = false;
             return result;
         }
-        var marker_bytes: [ordered_apply_receipt_value_len]u8 = undefined;
-        const marker = orderedApplyReceiptWrite(entry, &marker_bytes);
-        try txn.put(marker.key, marker.value);
+        var metadata: apply_receipts.visibility.MetadataReceipt = .{};
+        const markers = try metadata.prepareBoundControl(&txn, entry, self.statementBinding(), lineage) orelse return error.InvalidTimelinePosition;
+        for (markers) |marker| try txn.put(marker.key, marker.value);
         try txn.commit();
         txn_open = false;
         return result;
@@ -37691,6 +37735,14 @@ pub const DB = struct {
         const record_key = completion.record_prefix.* ++ query.transaction_id;
         const record_raw = txn.get(&record_key) catch |err| return if (err == error.NotFound) error.HistoryCorrupt else err;
         var record = try transactions_mod.completionCoordinatorRecord(record_raw);
+        if (record.status == .committed and !record.externally_owned) {
+            if (try apply_receipts.visibility.outcome(&txn, query.transaction_id)) |outcome| {
+                const at = outcome.commit orelse return error.InvalidTimelineDecision;
+                var bytes: [16]u8 = undefined;
+                std.mem.writeInt(u128, &bytes, @backingInt(at), .big);
+                record.statement_time = bytes;
+            }
+        }
         if (record.status != .pending) record.acknowledgments_pending = try transactions_mod.completionAcknowledgmentsPending(&txn, admission.value.admission, record.retain_terminal);
         reply.decision = .{ .record = record, .admission = admission.value };
         return wire.encodeReply(allocator, query, reply);
@@ -37966,7 +38018,10 @@ pub const DB = struct {
             if (owner.sequence < request.minimum_native_sequence) return error.StorageReadTemporarilyUnavailable;
             cut.native_sequence = owner.sequence;
         }
-        return @import("../history_resolution_wire.zig").read(allocator, &txn, request, cut);
+        const wire = @import("../history_resolution_wire.zig");
+        if (request.version == wire.vote_version)
+            return wire.readVote(allocator, &txn, request, cut, apply_receipts.visibility.reservation);
+        return wire.read(allocator, &txn, request, cut);
     }
 
     fn orderedHistoryReadCut(txn: anytype, minimum_applied_index: u64) !OrderedApplyReceipt {
@@ -38654,12 +38709,13 @@ pub const DB = struct {
             if (stamp.vote != null) return error.InvalidTimelineVote;
             return self.activateExternalTransaction(txn_id, req, identity, entry.owner.lineage);
         }
+        if (req.external_decision_owner == null and req.completion_owner == null) return error.InvalidTimelineVote;
         const ticket = try self.writeTransactionInternalMode(txn_id, req, identity, null, .{
             .entry = entry,
             .independent_worker = stamp.independent_worker,
             .assignment = stamp.vote orelse return error.InvalidTimelineVote,
-            .external_owner = req.external_decision_owner orelse return error.InvalidTimelineVote,
-            .external_binding = binding,
+            .external_owner = req.external_decision_owner,
+            .external_binding = if (req.external_decision_owner != null) binding else null,
         });
         try ticket.wait();
     }
@@ -38674,8 +38730,17 @@ pub const DB = struct {
         timeline_vote: ?transactions_mod.TimelinePrepare,
     ) !void {
         const lineage: ?[16]u8 = if (timeline_vote) |vote| block: {
-            const owner = vote.external_owner orelse return error.InvalidTimelineVote;
-            _ = try manager.readExternalTimelineVote(id, owner, vote.entry.owner) orelse return error.InvalidTimelineVote;
+            if (vote.external_owner) |owner| {
+                _ = try manager.readExternalTimelineVote(id, owner, vote.entry.owner) orelse return error.InvalidTimelineVote;
+            } else {
+                // A repeated retained PREPARE must keep the original vote.
+                // Producer, scope, owner and input digest were matched above.
+                var read = try self.core.store.beginReadTxn();
+                defer read.abort();
+                const stored = try apply_receipts.visibility.recoveryOwner(&read) orelse return error.MissingTimelineBaseline;
+                if (!std.meta.eql(stored, vote.entry.owner)) return error.InvalidTimelineOwner;
+                _ = try apply_receipts.visibility.reservation(&read, id);
+            }
             break :block vote.entry.owner.lineage;
         } else null;
         var metadata: apply_receipts.visibility.MetadataReceipt = .{};
@@ -38872,7 +38937,7 @@ pub const DB = struct {
                 }
             }
             if (completion_prepared) |prepared| {
-                if (timeline_vote != null and timeline_vote.?.external_owner == null) return error.InvalidTimelineVote;
+                if (timeline_vote != null and timeline_vote.?.external_owner == null and req.completion_owner == null) return error.InvalidTimelineVote;
                 if (ordered_receipt == null) {
                     var read = try self.core.store.beginReadTxn();
                     defer read.abort();
@@ -40890,7 +40955,60 @@ pub const DB = struct {
         if (comptime storage_engine.enabled) return storage_engine.call("resolveReplicatedScopedSourceCompletionTransactionAtOrderedReceipt", .{ self, txn_id, status, commit_version, identity, resolved_participant, owner, purpose, scope });
         try scope.validate();
         if (std.mem.allEqual(u8, &purpose, 0)) return error.InvalidSourceAdmission;
-        try local_mutation.resolveTransactionIntentsInternalScoped(self, txn_id, status, commit_version, .write, .none, identity, resolved_participant, purpose, owner, scope);
+        try local_mutation.resolveTransactionIntentsInternalScoped(self, txn_id, status, commit_version, .write, .none, identity, resolved_participant, purpose, owner, scope, null);
+    }
+
+    /// Reconstruct named votes from the immutable admission, in the same
+    /// coordinator-first order persisted by initCompletionAdmission. The
+    /// transaction manager checks the durable roster and local reservation.
+    pub fn resolveRetainedStatement(
+        self: *DB,
+        terminal: @FieldType(types.TransactionMutation, "resolve"),
+        participant: ?[]const u8,
+        stamp: apply_receipts.visibility.RegistryApply,
+    ) !void {
+        const owner = terminal.completion_owner orelse return error.InvalidHistoryAdmission;
+        if (stamp.vote != null or terminal.external_decision_owner != null or terminal.status == .pending or
+            (terminal.status == .committed) != (terminal.statement_time != null)) return error.InvalidTimelineDecision;
+        if (terminal.source_scope) |scope| try scope.validate();
+        const identity: OrderedApplyReceipt = .{ .term = stamp.entry.term, .index = stamp.entry.index };
+        const id = terminal.txn_id;
+        var manager = try self.core.initTxnManager();
+        defer manager.deinit();
+        var stored = (try manager.getCompletionAdmission(self.alloc, id)) orelse return error.InvalidHistoryAdmission;
+        defer stored.deinit();
+        const frozen = stored.value.admission;
+        try frozen.requireRoutedOwner(owner);
+        const coordinator = try frozen.coordinatorMember();
+        const times = terminal.completion_votes;
+        const is_coordinator = std.meta.eql(coordinator.owner_fence, owner.digest());
+        if (is_coordinator and terminal.status == .committed) {
+            // Visibility rechecks deliver only the pinned terminal time. A
+            // fresh decision always needs one qualified vote per member.
+            if (times.len == 0) {
+                if (try manager.getTransactionStatus(id) != .committed) return error.IncompletePrepare;
+            } else if (times.len != frozen.participants.len) return error.InvalidTimelineVote;
+        } else if (times.len != 0) return error.InvalidTimelineVote;
+        const votes = try self.alloc.alloc(transactions_mod.TimelineVote, times.len);
+        defer self.alloc.free(votes);
+        if (times.len != 0) {
+            votes[0] = .{ .id = id, .participant = coordinator.locator, .at = @fromBackingInt(std.mem.readInt(u128, &times[0], .big)) };
+            var next: usize = 1;
+            for (frozen.participants) |member| {
+                if (frozen.isCoordinator(member)) continue;
+                if (next >= votes.len) return error.InvalidTimelineVote;
+                votes[next] = .{ .id = id, .participant = member.locator, .at = @fromBackingInt(std.mem.readInt(u128, &times[next], .big)) };
+                next += 1;
+            }
+            if (next != votes.len) return error.InvalidTimelineVote;
+        }
+        const decision: transactions_mod.TimelineDecision = .{
+            .entry = stamp.entry,
+            .independent_worker = stamp.independent_worker,
+            .commit = if (terminal.statement_time) |at| @fromBackingInt(std.mem.readInt(u128, &at, .big)) else null,
+            .votes = votes,
+        };
+        try local_mutation.resolveTransactionIntentsInternalScoped(self, id, terminal.status, terminal.commit_version, .write, .none, identity, participant, terminal.source_purpose, owner, terminal.source_scope, decision);
     }
 
     pub const resolveTimelineDecision = local_mutation.resolveTimelineDecision;
@@ -45434,6 +45552,41 @@ pub const DB = struct {
         owner: transactions_mod.ExternalDecisionOwner,
         stamp: apply_receipts.visibility.RegistryApply,
     };
+
+    pub fn acknowledgeRetainedStatement(
+        self: *DB,
+        id: types.TxnId,
+        participants: []const []const u8,
+        owner: @import("../transaction_completion.zig").RoutedOwner,
+        stamp: apply_receipts.visibility.RegistryApply,
+    ) !void {
+        if (stamp.vote != null) return error.InvalidTimelineVote;
+        try validateRegistryAckMembers(participants);
+        const position: OrderedApplyReceipt = .{ .term = stamp.entry.term, .index = stamp.entry.index };
+        try self.admitOrderedMetadata(stamp.independent_worker);
+        defer self.core.unlockApply();
+        var metadata: apply_receipts.visibility.MetadataReceipt = .{};
+        const markers = try metadata.prepareAt(self.core.store, position, .{ .control = stamp.entry.owner.lineage }, self.statementBinding()) orelse return;
+        const namespace = @import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace);
+        if (owner.root_generation != self.core.root_generation or !std.meta.eql(owner.namespace, namespace)) return error.HistoryResynchronizationRequired;
+        var manager = try self.core.initTxnManager();
+        defer manager.deinit();
+        var admission = (try manager.getCompletionAdmission(self.alloc, id)) orelse return error.InvalidHistoryAdmission;
+        defer admission.deinit();
+        const frozen = admission.value.admission;
+        try frozen.requireRoutedOwner(owner);
+        if (!std.meta.eql(frozen.coordinator_fence, owner.digest()) or try manager.getTransactionStatus(id) == .pending)
+            return error.InvalidTimelineDecision;
+        for (participants) |locator| {
+            for (frozen.participants) |member| {
+                if (std.mem.eql(u8, member.locator, locator)) break;
+            } else return error.InvalidParticipant;
+        }
+        try self.core.markTransactionParticipantsResolvedExtraBatch(id, participants, .{
+            .ordered_coordinator_ack = true,
+            .writes = markers,
+        });
+    }
 
     pub fn acknowledgeRegistryTransaction(
         self: *DB,

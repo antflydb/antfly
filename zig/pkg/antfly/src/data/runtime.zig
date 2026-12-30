@@ -15099,7 +15099,7 @@ pub const DataServer = struct {
                 try antfly.public_api.table_catalog.validateRaftDecision(source.catalog, table_name, fence, budget);
         }
         if (req.transaction) |txn| {
-            if (txn.externalOwner() != null) {
+            if (txn.externalOwner() != null or txn.retainedOwner() != null) {
                 if (route.expired_coordinator != null or delivered) return error.InvalidTimelineDecision;
                 return .{ .proposal = sample };
             }
@@ -35141,6 +35141,7 @@ pub const DataServer = struct {
     const MountedAdmission = union(enum) {
         ordinary,
         forwarded_catalog,
+        completion: @import("quepaxa_table.zig").WorkToken,
         sql_predecessor,
         recovery: struct {
             driver: *TimelineRecoveryDriver,
@@ -35181,6 +35182,8 @@ pub const DataServer = struct {
         const timeline = fence.statement_timeline orelse return error.InvalidTimelineOwner;
         const owner = self.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
         const group = fence.route.group_id;
+        const completion = @import("antfly_local_sources").api_internal_batch.requiresCompletionProtocol(req);
+        if (authority == .completion and (!completion or key != null or authority.completion.group != group)) return error.ShardWorkChanged;
         const identity = if (key) |operation| try operation.bind(alloc, group, table, req) else null;
         const client = if (identity) |bound| bound.durable() else null;
         const now = owner.catalog.budget(null).nowNs();
@@ -35197,6 +35200,12 @@ pub const DataServer = struct {
         const no_mount = recovery_api.mountedAdmissionFailure(begins, error.StorageReadTemporarilyUnavailable);
         var owner_budget = owner.catalog.budget(until);
         owner_budget.cancellation = cancellation;
+        if (completion) owner_budget.deadline_ns = @min(owner_budget.deadline_ns orelse std.math.maxInt(u64), owner_budget.nowNs() +| 5 * std.time.ns_per_s);
+        const observation_context: antfly.public_api.operation.RequestContext = .{
+            .deadline_ns = owner_budget.deadline_ns,
+            .deadline_io = owner_budget.io,
+            .cancellation = owner_budget.cancellation,
+        };
         var refresh_projection = false;
         var retried_stale_vote = false;
         const visibility_target: AppliedTarget = while (true) {
@@ -35212,15 +35221,17 @@ pub const DataServer = struct {
             var desc = (if (req.transaction != null and (req.transaction.? == .resolve or req.transaction.? == .prepare))
                 owner.loadDecisionDescriptor(alloc, table, &candidate, .{ .refresh = refresh_projection, .peer_routes = if (req.transaction.? == .resolve) &peer_routes else null }, owner_budget)
             else
-                owner.loadDescriptorWithContext(alloc, group, table, .{
-                    .deadline_ns = owner_budget.deadline_ns,
-                    .deadline_io = owner_budget.io,
-                    .cancellation = owner_budget.cancellation,
-                })) catch |err| {
+                owner.loadDescriptorWithContext(alloc, group, table, observation_context)) catch |err| {
                 if (recovery_api.beforeMountedProposal(err) != error.MountedOwnerPending) return err;
                 self.waitForStatementObservation(&budget, error.MountedOwnerPending) catch |failure| return recovery_api.mountedAdmissionFailure(begins, failure);
                 continue;
             };
+            if (completion) {
+                self.requireCompletionAdmission(alloc, owner.catalog, table, candidate, desc.view(), req, observation_context) catch |err| {
+                    desc.deinit(alloc);
+                    return err;
+                };
+            }
             const admission = self.sampleStatementAdmission(alloc, group, table, candidate, desc, req, .{
                 .discovery = .catalog,
                 .decision_receipt = decision_receipt,
@@ -35268,6 +35279,10 @@ pub const DataServer = struct {
                 .participant = participant,
                 .evidence = if (client) |operation| .{ .client = operation.receipt.key } else .decision,
                 .sql_predecessor = authority == .sql_predecessor,
+                // captureMountedStatement compares this assignment under the
+                // same prefix lock used to admit the proposal. An ownership
+                // change between observation and submission fences the worker.
+                .work = if (authority == .completion) .{ .token = authority.completion, .receipt = null } else null,
                 .deadline_ns = budget.deadline,
                 .cancellation = cancellation,
             }, .{ .proof = input.before, .observed = .{ .progress = input.probe, .participant = input.participant } }, .{ .mutation = .{
@@ -36100,6 +36115,26 @@ pub const DataServer = struct {
         return error.TopologyChanged;
     }
 
+    fn requireCompletionAdmission(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        catalog: antfly.public_api.table_catalog.CatalogSource,
+        table: []const u8,
+        fence: antfly.metadata_api.CatalogRouteFence,
+        descriptor: kernel_owner_descriptor.Descriptor,
+        req: antfly.db.types.BatchRequest,
+        context: antfly.public_api.operation.RequestContext,
+    ) !void {
+        const transaction = req.transaction orelse return error.InvalidHistoryAdmission;
+        const expected = try transaction.completionRoutingOwner(fence.topology_epoch);
+        try @import("../api/completion_owner_admission.zig").require(alloc, catalog, table, fence, descriptor, expected, context);
+        if (transaction == .publish_completion) {
+            const publication = transaction.publish_completion;
+            if (publication.ordinary_release) |release|
+                try self.completionRecovery().requireOrdinaryRelease(alloc, publication.completion_owner, publication.txn_id, release, context);
+        }
+    }
+
     fn submitQuePaxaCompletion(
         self: *DataServer,
         mounted: *@import("quepaxa_table.zig").TableHost,
@@ -36117,27 +36152,14 @@ pub const DataServer = struct {
         fence.admission_deadline_ns = scope.deadline_ns;
         fence.admission_deadline_io = null;
         fence.admission_cancellation = request.cancellation;
-        const group = fence.route.group_id;
-        const transaction = req.transaction orelse return error.InvalidHistoryAdmission;
-        var expected = switch (transaction) {
-            .begin => |begin| begin.completion_owner orelse return error.InvalidHistoryAdmission,
-            .prepare => |prepare| prepare.completion_owner orelse return error.InvalidHistoryAdmission,
-            .resolve => |resolve| resolve.completion_owner orelse return error.InvalidHistoryAdmission,
-            .publish_completion => |publication| publication.completion_owner,
-            else => return error.InvalidHistoryAdmission,
-        };
-        if (transaction == .publish_completion or
-            (transaction == .resolve and transaction.resolve.status == .aborted and transaction.resolve.source_scope != null))
-            expected.topology_epoch = fence.topology_epoch;
-        const owner_source = try self.ensureKernelOwnerSource();
-        var descriptor = try owner_source.loadCompletionDescriptor(alloc, group, table, request);
-        defer descriptor.deinit(alloc);
-        try @import("../api/completion_owner_admission.zig").require(alloc, self.write_source.catalog, table, fence, descriptor.view(), expected, request);
-        if (transaction == .publish_completion) {
-            const publication = transaction.publish_completion;
-            if (publication.ordinary_release) |release|
-                try self.completionRecovery().requireOrdinaryRelease(alloc, publication.completion_owner, publication.txn_id, release, request);
+        if (fence.statement_timeline != null) {
+            const authority: MountedAdmission = if (work) |token| .{ .completion = token } else .ordinary;
+            return @import("statement_recovery.zig").mountedDelivery(self.submitMountedStatementBatch(mounted, alloc, fence, table, req, request.cancellation, null, authority));
         }
+        const owner_source = try self.ensureKernelOwnerSource();
+        var descriptor = try owner_source.loadCompletionDescriptor(alloc, fence.route.group_id, table, request);
+        defer descriptor.deinit(alloc);
+        try self.requireCompletionAdmission(alloc, self.write_source.catalog, table, fence, descriptor.view(), req, request);
         if (work) |token|
             try mounted.batchOwned(alloc, fence, table, req, request.cancellation, token)
         else
@@ -39900,11 +39922,7 @@ pub const DataServer = struct {
                     required_protocol_version = @max(required_protocol_version, minimum_protocol_version);
                 }
                 const admission_source = if (self.data_raft_apply) |apply_sm| &apply_sm.write_source else &self.write_source;
-                const phase: antfly.public_api.ProvisionedTableWriteSource.ProposalPhase = if (req.transaction) |txn| switch (txn) {
-                    .begin => .begin,
-                    .resolve => .decision,
-                    else => .ordinary,
-                } else .ordinary;
+                const phase = antfly.public_api.ProvisionedTableWriteSource.ProposalPhase.classify(req, statement_packet);
                 // BEGIN can bind its first owner observation to the very same
                 // authoritative point as PREPARE. Still check the transaction
                 // epoch after sampling the applied prefix. Never substitute a
@@ -40108,26 +40126,8 @@ pub const DataServer = struct {
             }
 
             if (completion_command and preflighted_local_leader) {
-                var owner = switch (req.transaction.?) {
-                    .begin => |begin| begin.completion_owner orelse return error.InvalidHistoryAdmission,
-                    .prepare => |prepare| prepare.completion_owner orelse return error.InvalidHistoryAdmission,
-                    .resolve => |resolve| resolve.completion_owner orelse return error.InvalidHistoryAdmission,
-                    .publish_completion => |publication| publication.completion_owner,
-                    else => return error.InvalidBatchRequest,
-                };
-                // Publication and scoped ABORT are validated against the
-                // original retained transaction at apply. Refresh only the
-                // route, preserving the transaction's immutable owner.
-                if (req.transaction.? == .publish_completion or
-                    (req.transaction.? == .resolve and req.transaction.?.resolve.status == .aborted and req.transaction.?.resolve.source_scope != null))
-                    owner.topology_epoch = route.write_route_fence.?.topology_epoch;
                 const admission_source = if (self.data_raft_apply) |apply_sm| &apply_sm.write_source else &self.write_source;
-                try @import("../api/completion_owner_admission.zig").require(alloc, admission_source.catalog, table_name, route.write_route_fence.?, storage_owner_descriptor.?.view(), owner, completion_context);
-                if (req.transaction.? == .publish_completion) {
-                    const publication = req.transaction.?.publish_completion;
-                    if (publication.ordinary_release) |release|
-                        try self.completionRecovery().requireOrdinaryRelease(alloc, publication.completion_owner, publication.txn_id, release, completion_context);
-                }
+                try self.requireCompletionAdmission(alloc, admission_source.catalog, table_name, route.write_route_fence.?, storage_owner_descriptor.?.view(), req, completion_context);
             }
 
             // A routed, activated write never falls back to the legacy
@@ -40175,7 +40175,7 @@ pub const DataServer = struct {
             const statement_commands = @import("statement_entry.zig");
             var vote: ?statement_commands.StagedPrepare = prepare: {
                 const input = stamped orelse break :prepare null;
-                if (req.transaction == null or req.transaction.? != .prepare or req.transaction.?.externalOwner() != null) break :prepare null;
+                if (req.transaction == null or req.transaction.? != .prepare or req.transaction.?.externalOwner() != null or req.transaction.?.retainedOwner() != null) break :prepare null;
                 const fence = proposal_fence.?;
                 const physical = self.dataRaftRealtimeNs();
                 // Staging transforms the request before the per-peer
@@ -80969,20 +80969,36 @@ fn consumerTests() type {
                         _ = (try writer.writer().write(fixture_alloc, .{ .catalog = fence }, 601, "docs", row, .{ .remaining_ms = 5000, .forwards_remaining = 2, .campaign_allowed = false }, .{})) orelse return error.TestUnexpectedResult;
                         const Fast = struct {
                             writer: *@import("../api/completion_participant.zig").HttpWriter,
+                            // A group-local coordinator can omit its route on
+                            // BEGIN and resolution. The HTTP test adapter has
+                            // exactly one mounted group and its pinned fence.
+                            local_fence: antfly.metadata_api.CatalogRouteFence,
+
+                            fn localSubmit(ptr: *anyopaque, allocator: std.mem.Allocator, group: u64, table: []const u8, request: antfly.db.types.BatchRequest) !void {
+                                try beforeDecision(ptr, allocator, group, table, request, .{});
+                            }
                             fn unqualified(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: antfly.db.types.BatchRequest) !void {
                                 return error.CatalogRouteFenceRequired;
+                            }
+                            fn beforeDecision(ptr: *anyopaque, allocator: std.mem.Allocator, group: u64, table: []const u8, request: antfly.db.types.BatchRequest, context: antfly.public_api.distributed_txn.PreDecisionContext) !void {
+                                const self: *@This() = @ptrCast(@alignCast(ptr));
+                                const decision_fence = context.route_fence orelse self.local_fence;
+                                try std.testing.expectEqual(self.local_fence.table_id, decision_fence.table_id);
+                                try std.testing.expectEqualStrings("docs", table);
+                                try std.testing.expectEqual(group, decision_fence.route.group_id);
+                                try routed(ptr, allocator, decision_fence, table, request, context.cancellation);
                             }
                             fn routed(ptr: *anyopaque, allocator: std.mem.Allocator, fast_fence: antfly.metadata_api.CatalogRouteFence, table: []const u8, request: antfly.db.types.BatchRequest, cancellation: antfly.db.types.CancellationToken) !void {
                                 const self: *@This() = @ptrCast(@alignCast(ptr));
                                 _ = (try self.writer.writer().write(allocator, .{ .catalog = fast_fence }, fast_fence.route.group_id, table, request, .{ .remaining_ms = 5000, .forwards_remaining = 2, .campaign_allowed = false }, .{ .cancellation = cancellation })) orelse return error.TestUnexpectedResult;
                             }
                         };
-                        var fast: Fast = .{ .writer = &writer };
+                        var fast: Fast = .{ .writer = &writer, .local_fence = fence };
                         const fast_root = try std.fmt.allocPrint(fixture_alloc, "{s}/producer-fast-client", .{fixture_root});
                         defer fixture_alloc.free(fast_root);
                         var fast_source = antfly.public_api.table_writes.ProvisionedTableWriteSource.initWithBackendRuntime(fast_root, fixture_origin.write_source.catalog, fixture_origin.backend_runtime);
                         defer fast_source.deinit();
-                        _ = fast_source.withReplicatedBatcher(.{ .ptr = &fast, .vtable = &.{ .batch_group = Fast.unqualified, .batch_group_local = Fast.unqualified, .batch_group_routed_with_cancellation = Fast.routed } });
+                        _ = fast_source.withReplicatedBatcher(.{ .ptr = &fast, .vtable = &.{ .batch_group = Fast.unqualified, .batch_group_local = Fast.localSubmit, .batch_group_routed_with_cancellation = Fast.routed, .batch_group_local_with_pre_decision_context = Fast.beforeDecision } });
                         for ([_]@FieldType(antfly.db.types.BatchRequest, "source_producer"){ .ordinary, .legacy_cdc }) |producer| {
                             const fast_tables = [_]@import("../api/distributed_txn.zig").TableCommitRequest{.{ .source_producer = producer, .table_name = "docs", .writes = &.{.{ .key = if (producer == .ordinary) "producer-fast-ordinary" else "producer-fast-legacy", .value = "{}" }} }};
                             const outcome = (try fast_source.source().commitBatch(fixture_alloc, &fast_tables, .write)) orelse return error.TestUnexpectedResult;
@@ -81599,7 +81615,15 @@ fn consumerTests() type {
             var server: DataServer = undefined;
             server.data_raft = null;
             server.quepaxa_shards = null;
-            try std.testing.expectError(error.ChangefeedCapabilityUnsupported, server.submitHistoryControlLocal(std.testing.allocator, undefined, "docs", .{ .collect = .{ .namespace = @splat(1), .authority = @splat(2) } }));
+            const fence: antfly.metadata_api.CatalogRouteFence = .{
+                .metadata_group_id = 1,
+                .metadata_incarnation = @splat('1'),
+                .catalog_revision = 9,
+                .table_id = 7,
+                .topology_epoch = 4,
+                .route = .{ .group_id = 601, .range_id = 601, .identity_namespace = .{ .table_id = 7, .shard_id = 601, .range_id = 601 } },
+            };
+            try std.testing.expectError(error.ChangefeedCapabilityUnsupported, server.submitHistoryControlLocal(std.testing.allocator, fence, "docs", .{ .collect = .{ .namespace = @splat(1), .authority = @splat(2) } }));
         }
 
         test "data raft ordered history routing requires a known eligible leader" {

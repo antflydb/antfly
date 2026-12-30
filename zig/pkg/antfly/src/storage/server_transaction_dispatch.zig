@@ -69,9 +69,12 @@ const RegistryApply = @import("antfly_local_sources").storage_db_apply_receipts.
 
 pub fn applyRegistryTransaction(alloc: std.mem.Allocator, db: *db_mod.DB, table_name: []const u8, group_id: u64, req: db_mod.types.BatchRequest, entry: db_mod.OrderedApplyReceipt, stamp: RegistryApply) !void {
     const mutation = req.transaction orelse return error.InvalidBatchRequest;
-    if (mutation.externalOwner() == null or stamp.entry.term != entry.term or stamp.entry.index != entry.index or
+    if ((mutation.externalOwner() == null and mutation.retainedOwner() == null) or stamp.entry.term != entry.term or stamp.entry.index != entry.index or
         !std.meta.eql(stamp.entry.owner.incarnation, db.statementBinding().domain() orelse return error.InvalidTimelineOwner))
         return error.InvalidTimelineOwner;
+    // Timeline rejections have already been replayed by the caller. An
+    // applied success may outlive its transaction sidecars after retirement.
+    if (mutation.retainedOwner() != null and try db.orderedMutationAlreadyApplied(entry)) return;
     try applyTransaction(alloc, db, table_name, group_id, req, .none, entry, stamp);
 }
 
@@ -153,6 +156,7 @@ fn applyTransaction(
                     });
                     return;
                 }
+                if (registry) |trusted| return db.beginRetainedStatement(begin, entry, trusted.entry.owner.lineage);
                 if (begin.source_purpose) |purpose| {
                     if (!begin.retain_terminal) return error.InvalidBatchRequest;
                     if (begin.source_scope) |scope|
@@ -257,6 +261,16 @@ fn applyTransaction(
         },
         .resolve => |resolve| {
             if (resolve.statement_time != null and registry == null) return error.InvalidTimelineDecision;
+            if (registry) |trusted| {
+                if (mutation.retainedOwner()) |owner| {
+                    if (owner.group_id != group_id) return error.TopologyChanged;
+                    try @import("antfly_local_sources").api_internal_batch.validateCompletionControlRequest(req);
+                    const locator = try local_transaction_contract.participantIdForGroup(alloc, table_name, group_id);
+                    defer alloc.free(locator);
+                    const defer_ack = try db.transactionRetainsCoordinatorAcknowledgement(resolve.txn_id);
+                    return db.resolveRetainedStatement(resolve, if (defer_ack) null else locator, trusted);
+                }
+            }
             const decision: ?transactions_mod.TimelineDecision = if (registry) |trusted| .{
                 .external_binding = db.statementBinding(),
                 .external_owner = resolve.external_decision_owner orelse return error.InvalidTimelineOwner,
@@ -366,6 +380,19 @@ fn applyTransaction(
             try @import("antfly_local_sources").api_internal_batch.validateCompletionControlRequest(req);
             const entry = raft_entry orelse return error.ChangefeedCapabilityUnsupported;
             if (publication.completion_owner.group_id != group_id) return error.TopologyChanged;
+            if (registry) |trusted| {
+                const lineage = trusted.entry.owner.lineage;
+                if (publication.ordinary_release) |release| {
+                    if (publication.certificate.len != 0 or publication.release != null) return error.InvalidBatchRequest;
+                    return db.releaseOrderedCompletionCertificate(publication.txn_id, publication.completion_owner, .{ .ordinary = release }, entry, lineage);
+                }
+                if (publication.release) |release| {
+                    if (publication.certificate.len != 0) return error.InvalidBatchRequest;
+                    return db.releaseOrderedCompletionCertificate(publication.txn_id, publication.completion_owner, .{ .external = release }, entry, lineage);
+                }
+                _ = try db.publishOrderedCompletionCertificate(publication.certificate, publication.completion_owner, entry, lineage);
+                return;
+            }
             if (publication.ordinary_release) |release| {
                 if (publication.certificate.len != 0 or publication.release != null) return error.InvalidBatchRequest;
                 try db.releaseReplicatedCompletionCertificate(publication.txn_id, publication.completion_owner, .{ .ordinary = release }, entry);
@@ -404,6 +431,10 @@ fn applyTransaction(
             if (!owner.eql(completion.permit.decision_owner) or group_id != completion.permit.owner_group_id)
                 return error.ReplicationCutoverAuthorityLost;
             break :source db.markReplicatedTransactionParticipantsResolvedAtOrderedReceipt(ack.txn_id, ack.participants, entry, completion);
+        } else if (ack.completion_owner) |owner| retained: {
+            const trusted = registry orelse return error.MissingTimelineStamp;
+            if (owner.group_id != group_id or ack.external_decision_owner != null) return error.InvalidHistoryAdmission;
+            break :retained db.acknowledgeRetainedStatement(ack.txn_id, ack.participants, owner, trusted);
         } else if (registry) |trusted|
             db.acknowledgeRegistryTransaction(ack.txn_id, ack.participants, ack.external_decision_owner.?, trusted)
         else if (ack.external_decision_owner) |owner|
@@ -412,7 +443,7 @@ fn applyTransaction(
             db.markReplicatedTransactionParticipantsResolvedAtOrderedReceipt(ack.txn_id, ack.participants, entry, null)
         else
             db.markTransactionParticipantsResolved(ack.txn_id, ack.participants)) catch |err| switch (err) {
-            transactions_mod.TxnError.TxnNotFound => if (ack.external_decision_owner != null) return error.CommitDecisionUnknown,
+            transactions_mod.TxnError.TxnNotFound => if (ack.external_decision_owner != null or ack.completion_owner != null) return error.CommitDecisionUnknown,
             else => return err,
         },
         .cleanup => |cleanup| {

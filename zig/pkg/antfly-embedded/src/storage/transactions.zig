@@ -956,13 +956,55 @@ fn deliverySetComplete(alloc: Allocator, read: anytype, id: TxnId, members: []co
 // A metadata-owned decision has no native ordinal. A legacy outcome without
 // an ordinal is indistinguishable until the retained external record proves
 // ownership, activation and terminal resolution at this exact applied cut.
-fn registryRetiredForHandoff(alloc: Allocator, read: anytype, owner: RecoveryOwner, id: TxnId) !bool {
+// A retained completion has no statement participant ordinal. Its authority
+// is the frozen admission and, for a commit, the certificate published at
+// this participant. The coordinator tracks every delivery. A follower
+// records its delivery against the coordinator alone.
+fn completionRetiredForHandoff(alloc: Allocator, read: anytype, id: TxnId, record: TxnRecord, decision: range_visibility.Outcome, members: []const []const u8) !bool {
+    if (record.native_pin != null or !record.coordinator_known or !record.prepared_known or
+        !record.intents_resolved_known or !record.intents_resolved or record.finalized_at == 0 or
+        (record.status == .committed) != (decision.commit != null) or
+        (record.status == .committed and (!record.prepared or record.commit_version != record.finalized_at)))
+        return error.InvalidTimelineDecision;
+    const raw = (try optionalTopologyValue(read, &makeSidecarKey(completion_admission_prefix, id))) orelse return false;
+    var plan = try completion.parseAdmission(alloc, raw);
+    defer plan.deinit();
+    const admission = plan.value.admission;
+    if (admission.version < 3 or !std.mem.eql(u8, &admission.transaction_id, &id)) return error.InvalidTimelineDecision;
+    const namespace = try read.get(&internal_keys.identity_namespace_key);
+    if (namespace.len != 24) return error.InvalidTimelineOwner;
+    const local = try plan.value.localMember(namespace[0..24].*);
+    const routed = local.routed_owner orelse return error.InvalidTimelineOwner;
+    const coordinator = try admission.coordinatorMember();
+    if (record.coordinator != admission.isCoordinator(local) or
+        members.len != (if (record.coordinator) admission.participants.len else @as(usize, 1)) or
+        !std.mem.eql(u8, members[0], coordinator.locator)) return error.InvalidTimelineDecision;
+    if (record.coordinator) {
+        var next: usize = 1;
+        for (admission.participants) |member| {
+            if (admission.isCoordinator(member)) continue;
+            if (!std.mem.eql(u8, members[next], member.locator)) return error.InvalidTimelineDecision;
+            next += 1;
+        }
+    }
+    if (record.status == .aborted) return true;
+    const manifest = try admission.manifest(record.commit_version);
+    const observed = try @import("committed_history.zig").readCompletionPublication(alloc, read, routed.namespace, routed.root_generation, .{
+        .owner = routed,
+        .transaction_id = id,
+        .manifest_digest = manifest.digest(),
+        .commit_version = record.commit_version,
+        .minimum_applied_index = 1,
+    });
+    return observed.publication != null;
+}
+
+fn registryRetiredForHandoff(alloc: Allocator, read: anytype, owner: RecoveryOwner, id: TxnId, decision: range_visibility.Outcome) !bool {
     const held = try range_visibility.recoveryOwner(read) orelse return error.MissingTimelineBaseline;
     if (!std.meta.eql(held, owner)) return error.InvalidTimelineOwner;
     const record = try decodeRecord((try optionalTopologyValue(read, &makeRecordKey(id))) orelse return false);
-    const registry = record.external_decision_owner orelse return false;
     if (record.status == .pending) return false;
-    _ = try externalVisibility(read, id, record, registry);
+    if (record.external_decision_owner) |registry| _ = try externalVisibility(read, id, record, registry);
 
     // A DAG source or voting authority retains the roster until its global
     // release. An abort preceding BEGIN can instead have one local member.
@@ -982,7 +1024,9 @@ fn registryRetiredForHandoff(alloc: Allocator, read: anytype, owner: RecoveryOwn
             if (!std.mem.eql(u8, enrolled, member)) return error.InvalidTimelineDecision;
         }
     }
-    return deliverySetComplete(alloc, read, id, members);
+    if (!try deliverySetComplete(alloc, read, id, members)) return false;
+    if (record.external_decision_owner != null) return true;
+    return completionRetiredForHandoff(alloc, read, id, record, decision, members);
 }
 
 /// A retained outcome alone is insufficient. Require the matching
@@ -990,7 +1034,7 @@ fn registryRetiredForHandoff(alloc: Allocator, read: anytype, owner: RecoveryOwn
 /// ParticipantState also requires coordinator certification at ordinal 0.
 pub fn retiredForHandoff(alloc: Allocator, read: anytype, owner: RecoveryOwner, id: TxnId) !bool {
     const evidence = try range_visibility.outcome(read, id) orelse return false;
-    const ordinal = evidence.ordinal orelse return registryRetiredForHandoff(alloc, read, owner, id);
+    const ordinal = evidence.ordinal orelse return registryRetiredForHandoff(alloc, read, owner, id, evidence);
     const members = try decodeParticipantList(alloc, try read.get(&makeSidecarKey(participants_prefix, id)));
     defer freeParticipantList(alloc, members);
     if (ordinal >= members.len) return error.InvalidTimelineDecision;
@@ -9062,7 +9106,31 @@ fn testCompletionCollection(comptime external_decision: bool) !void {
             try std.testing.expectError(error.SourceOutcomeUnresolved, history.releaseOrdinaryCompletion(a, &txn, namespace, owner, id, ordinary));
         }
         try manager.markParticipantResolved(id, members[0].locator);
+        {
+            // One missing delivery must still prevent topology changes.
+            var read = try store.beginReadTxn();
+            defer read.abort();
+            try std.testing.expect(try TxnManager.hasRelationLifetimeDebtInView(a, &read));
+        }
         try manager.markParticipantResolved(id, ordinary_members[1].locator);
+        {
+            // Exercise the exact admission, resolution, certificate and ACKs
+            // above under a registry (non-ordinal) statement decision.
+            var txn = try store.beginWriteTxn();
+            defer txn.abort();
+            const at = @import("statement_timeline.zig").Time.tick(20);
+            const authority: RecoveryOwner = .{ .lineage = @splat(21), .incarnation = @splat(22) };
+            try range_visibility.stage(&txn, .{ .owner = authority, .term = 2, .index = 4, .predecessor = 0 }, .{ .baseline = at }, null);
+            var bytes: [29]u8 = undefined;
+            const key = range_visibility.decisionKey(id);
+            try txn.put(&key, (range_visibility.Outcome{ .commit = at }).encode(id, &bytes));
+            _ = try range_visibility.drainedParent(&txn, authority);
+            try txn.put(&key, (range_visibility.Outcome{ .commit = null }).encode(id, &bytes));
+            try std.testing.expectError(error.InvalidTimelineDecision, range_visibility.drainedParent(&txn, authority));
+            try txn.put(&key, (range_visibility.Outcome{ .commit = at }).encode(id, &bytes));
+            try txn.delete(&history.completionCertificateKey(id));
+            try std.testing.expectError(error.HistoryCorrupt, range_visibility.drainedParent(&txn, authority));
+        }
         {
             var txn = try store.beginWriteTxn();
             errdefer txn.abort();

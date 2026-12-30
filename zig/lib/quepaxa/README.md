@@ -915,6 +915,23 @@ Each ordinary table call gets a fresh request ID, so two clients submitting iden
 
 From `zig/`, run `zig build raft-mounted-batch-writer-test quepaxa-shard-http-test shard-consensus-write-receipts-test quepaxa-process-test quepaxa-mounted-table-test`. The routed process case uses three independent WALs and native databases. It exercises concurrent increments, a competing decision during catalog replacement, a key routed to another shard, majority loss, a kill after apply, loss of the durable decision response, and refusal to reopen under a different metadata incarnation. A separate test mounts two single-voter ranges of the same table on one compiled storage owner. It pauses an admitted read, drains its group and sends a signed batch to the sibling through the internal HTTP client. It holds a signed peer RPC open after the admitted read completes and checks that the group cannot remount while that RPC drains. It also checks mount rollback, wrong-range and stale-incarnation writes, public strong lookups and scans during retirement, and stale registration handles after remount. With one decided row still awaiting application and no repair budget, strong lookups return HTTP 503. After reopening both WALs and checkpoints, the test reads both ranges and checks the original row revision.
 
+### Statement routes and retained transactions
+
+A [statement route](../../pkg/antfly/src/api/kernel_owner_source.zig)
+identifies the table, shard, range and catalog fence. It names the group's
+current storage root. Each voter resolves the root generation when opening
+its local apply lease. Installing a snapshot can change that generation on
+one voter without changing the replicated route. A sealed voter that
+refuses admission triggers a routing refresh. Once submission is possible
+the caller must reconcile an uncertain result before replaying a write.
+
+For a [retained transaction](../../pkg/antfly/src/api/completion_admission.zig),
+every participant must agree on whether statement ordering applies. When
+it does, the coordinator collects the durable prepare votes in the frozen
+roster's order, starting with its own vote. It records the largest vote
+as the commit timestamp with the decision. Recovery checks the original
+owner even when it routes an acknowledgment through a newer topology.
+
 ## Work ownership
 
 The [background publication audit](worker-fencing-audit.md) traces worker

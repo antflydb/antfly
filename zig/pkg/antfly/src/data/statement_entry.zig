@@ -234,7 +234,7 @@ const RegistryCommand = struct {
     fn metadataOnly(rows: Request) bool {
         const tx = rows.transaction orelse return false;
         switch (tx) {
-            .begin, .acknowledge => {},
+            .begin, .acknowledge, .publish_completion => {},
             .acknowledge_many => |ack| if (ack.dag_receipt_release != null or ack.replication_source_ack != null) return false,
             else => return false,
         }
@@ -245,6 +245,39 @@ const RegistryCommand = struct {
     fn validate(rows: Request, fence: *const Fence) !bool {
         try checkOwner(fence, rows);
         const operation = rows.transaction orelse return error.InvalidTimelineRecord;
+        if (operation.retainedOwner() != null) {
+            if (fence.statement_timeline == null or fence.route.execution != .replicated or
+                rows.restore_staging_scope != null or rows.restore_staging_plan_id != null)
+                return error.InvalidTimelineOwner;
+            // New votes require the exact admitted route. Recovery can
+            // finish a sealed publication under a refreshed catalog epoch,
+            // but never for a different physical participant.
+            const routed = try operation.completionRoutingOwner(fence.topology_epoch);
+            try @import("../api/source_owner_scope.zig").requireFence(routed, fence.*);
+            if (operation != .prepare) try batch.validateCompletionControlRequest(rows);
+            switch (operation) {
+                .begin => |b| {
+                    if (b.completion_admission == null or b.topology_epoch != fence.topology_epoch or
+                        b.sql_locks != null or b.document_revision_scope != null) return error.InvalidTimelineDecision;
+                },
+                .prepare => |p| {
+                    if (p.topology_epoch != fence.topology_epoch or p.replication_source_permit != null or
+                        p.external_activation or p.dag_source_seal_version != null or p.dag_domains.len != 0)
+                        return error.InvalidTimelineVote;
+                    return true;
+                },
+                .resolve => |r| {
+                    if (r.replication_source_permit != null or r.status == .pending or r.commit_version == 0 or
+                        r.statement_abort_group != 0 or (r.status == .committed) != (r.statement_time != null))
+                        return error.InvalidTimelineDecision;
+                },
+                .publish_completion => {},
+                .acknowledge_many => |ack| if (ack.dag_receipt_release != null or ack.replication_source_ack != null)
+                    return error.InvalidTimelineDecision,
+                else => return error.UnsupportedTimelineEffect,
+            }
+            return false;
+        }
         const owner = operation.externalOwner() orelse return error.InvalidTimelineOwner;
         try owner.validate();
         if (!std.meta.eql(fence.metadata_incarnation orelse return error.InvalidTimelineOwner, owner.metadata_incarnation) or
@@ -2002,8 +2035,9 @@ pub const StagedPrepare = struct {
 };
 
 pub fn transactionId(req: Request) !?[16]u8 {
-    // The metadata admission has no native coordinator roster to probe or expire.
-    if (req.transaction) |txn| if (txn.externalOwner() != null) return null;
+    // Registry and retained history each have their own recovery authority.
+    // Neither can be resolved or expired by the ordinary statement worker.
+    if (req.transaction) |txn| if (txn.externalOwner() != null or txn.retainedOwner() != null) return null;
     return if (req.transaction) |txn| switch (txn) {
         .begin => |b| b.txn_id,
         .prepare => |p| p.txn_id,
@@ -2039,7 +2073,7 @@ pub fn proposeMutation(a: std.mem.Allocator, target: Target, before: Proof, prob
         return proposeRows(a, target, before, probe, now, clock, rows);
     };
     try admitMutation(target, before, probe, now, last_index, clock);
-    if (transaction.externalOwner() != null) {
+    if (transaction.externalOwner() != null or transaction.retainedOwner() != null) {
         if (readback != null or plan != null) return error.InvalidTimelineDecision;
         return RegistryCommand.encode(a, target, probe, clock, rows);
     }
@@ -2721,6 +2755,56 @@ fn checkGraphReplayAdmission(a: std.mem.Allocator, target: Target, probe: visibi
     const member = try local.api_local_transaction_contract.participantIdForGroup(a, target.table, target.fence.route.group_id);
     defer a.free(member);
     const RegistryCase = struct { tx: @typeInfo(@FieldType(Request, "transaction")).optional.child, needs_indexes: bool };
+    const sid = target.fence.route.identity_namespace;
+    var namespace: [24]u8 = undefined;
+    std.mem.writeInt(u64, namespace[0..8], sid.table_id, .big);
+    std.mem.writeInt(u64, namespace[8..16], sid.shard_id, .big);
+    std.mem.writeInt(u64, namespace[16..24], sid.range_id, .big);
+    const retained: local.storage_transaction_completion.RoutedOwner = .{
+        .metadata_group_id = target.fence.metadata_group_id,
+        .metadata_incarnation = target.fence.metadata_incarnation.?,
+        .group_id = target.fence.route.group_id,
+        .namespace = namespace,
+        .table_binding = @splat(11),
+        .root_generation = target.descriptor.lsm_root_generation,
+        .topology_epoch = epoch,
+    };
+    for ([_]RegistryCase{
+        .{ .tx = .{ .resolve = .{
+            .txn_id = id,
+            .status = .committed,
+            .commit_version = 11,
+            .statement_time = commit,
+            .completion_votes = &.{ encodeTime(Time.tick(2)), commit },
+            .completion_owner = retained,
+        } }, .needs_indexes = true },
+        .{ .tx = .{ .acknowledge_many = .{ .txn_id = id, .participants = &.{member}, .completion_owner = retained } }, .needs_indexes = false },
+    }) |case| {
+        var req: Request = .{ .timestamp_ns = 1, .transaction = case.tx };
+        // Only retained history may finish this transaction. Never let an
+        // ordinary statement timeout synthesize a new decision.
+        try std.testing.expect(try transactionId(req) == null);
+        const bytes = try RegistryCommand.encode(a, target, probe, clock, req);
+        defer a.free(bytes);
+        var entry = try decode(a, target, bytes);
+        defer entry.deinit(a);
+        try std.testing.expect(entry.registry and entry.participant_body != null);
+        try std.testing.expectEqual(case.needs_indexes, entry.needsGraphReplayIndexes());
+        var moved = target.fence.*;
+        moved.metadata_incarnation = @splat('b');
+        try std.testing.expectError(error.InvalidCatalogRouteFence, RegistryCommand.validate(req, &moved));
+        moved = target.fence.*;
+        moved.topology_epoch += 1;
+        if (case.tx == .resolve) {
+            try std.testing.expectError(error.InvalidCatalogRouteFence, RegistryCommand.validate(req, &moved));
+            req.transaction.?.resolve.completion_votes = &.{encodeTime(Time.tick(3))};
+            try std.testing.expectError(error.InvalidBatchRequest, RegistryCommand.encode(a, target, probe, clock, req));
+        } else {
+            try std.testing.expect(!try RegistryCommand.validate(req, &moved));
+            moved.route.group_id += 1;
+            try std.testing.expectError(error.InvalidCatalogRouteFence, RegistryCommand.validate(req, &moved));
+        }
+    }
     for ([_]RegistryCase{
         .{ .tx = .{ .begin = .{
             .txn_id = id,
