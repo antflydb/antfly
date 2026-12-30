@@ -1567,18 +1567,20 @@ def test_hosted_dag_backfill_publishes_existing_edges(three_by_three_backup_clus
         assert str(conflict["current_version"]) == current[1]
         assert observed(audit, "accepted") == accepted
 
-        # A participant-level rejection does not identify which guard
-        # failed. Do not blame the first (current) document in the set.
+        # HTTP preflight observed the stale second guard directly. Only
+        # a later participant-level rejection lacks a predicate ordinal.
         target_version = observed(table, "target")[1]
         multi = guarded_write(
             3, [{"table": table, "key": "target", "version": target_version}]
         )
         assert multi.status_code == 409, multi.text
+        assert multi.json()["status"] == "aborted", multi.text
         reason = multi.json()["conflict"]
         assert reason["kind"] == "version_conflict", reason
-        assert reason["table"] == table and not reason.get("key"), reason
-        assert reason.get("expected_version") is None, reason
-        assert reason.get("current_version") is None, reason
+        assert (reason["table"], reason["key"]) == (table, "source")
+        assert str(reason["expected_version"]) == original[1]
+        assert str(reason["current_version"]) == current[1]
+        assert reason.get("participant") is None, reason
         assert observed(audit, "accepted") == accepted
 
         cluster.restart_cold_majority(metadata=True)

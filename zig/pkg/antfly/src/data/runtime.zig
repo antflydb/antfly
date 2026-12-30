@@ -1611,6 +1611,7 @@ pub const RaftTableApplyStateMachine = struct {
         applied_index_publication_failure_once: bool = false,
         document_apply_attempts: usize = 0,
         document_apply_successes: usize = 0,
+        before_mounted_client_order: ?struct { ptr: *anyopaque, run: *const fn (*anyopaque) anyerror!void } = null,
         work_reply_lost_once_at_index: ?u64 = null,
         history_reply_lost_once_at_index: ?u64 = null,
         source_plan_reply_lost_once_at_index: ?u64 = null,
@@ -40293,10 +40294,11 @@ pub const DataServer = struct {
                             proposal_req.sql_lock = checked;
                             try ensureDataRaftBatchRouteActive(route);
                         }
-                        // Replication phase-two requests carry no row effects.
-                        // Their isolated envelopes preserve the neutral mode,
-                        // while PREPARE already binds the chosen row scheme.
-                        if (source_permit == null or req.externalDecisionControlOwner() == null)
+                        // A native PREPARE already negotiated the protocol
+                        // above, exactly as when staging the vote. Re-admitting
+                        // it by row count would demote a read-only participant
+                        // (including a relayed guard) to the legacy scheme.
+                        if (vote == null and (source_permit == null or req.externalDecisionControlOwner() == null))
                             proposal_req.document_version_scheme = req.admittedDocumentVersionScheme(active_protocol_version >= @import("../common/data_raft_protocol.zig").batch_document_revisions_protocol_version);
                         const proposal_term = status.hard.current_term;
                         const descriptor = if (comptime linked_storage)

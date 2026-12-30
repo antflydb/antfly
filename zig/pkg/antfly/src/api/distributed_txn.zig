@@ -16463,7 +16463,7 @@ test "distributed txn physical table discovery sees all and only mutating aliase
         const fragment: TableCommitRequest = .{
             .table_name = "docs",
             .writes = &.{.{ .key = "a", .value = "{}" }},
-            .predicates = &.{.{ .key = "n", .expected_version = 4 }},
+            .predicates = &.{ .{ .key = "n", .expected_version = 4 }, .{ .key = "o", .expected_version = 5 } },
             .graph_writes = &.{.{ .index_name = "links", .source = "a", .target = "n", .edge_type = "links", .owner_document = "z", .owner = "b" }},
             .graph_deletes = &.{.{ .index_name = "links", .source = "a", .target = "n", .edge_type = "links", .owner = "z" }},
         };
@@ -16481,6 +16481,10 @@ test "distributed txn physical table discovery sees all and only mutating aliase
         try std.testing.expectEqualDeep(fragment.graph_deletes, edge.graph_deletes.items);
         try std.testing.expectEqual(12, guarded.group_id);
         try std.testing.expectEqualDeep(fragment.predicates, guarded.predicates.items);
+        const conflict = participantConflict(guarded, error.VersionConflict);
+        try std.testing.expectEqualStrings("", conflict.key);
+        try std.testing.expectEqual(guarded.group_id, conflict.group_id.?);
+        try std.testing.expect(conflict.phase == .prepare);
     }
     var catalog = table_catalog.emptyCatalogSource();
     var callbacks = catalog.vtable.*;

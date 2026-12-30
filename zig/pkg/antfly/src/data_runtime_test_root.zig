@@ -175,6 +175,28 @@ test "data runtime commit requirements share exact prepare admission without low
     try std.testing.expectEqual(newer.version, newer.envelopeVersion());
 }
 
+test "data runtime commit requirements keep predicate-only statement votes at the negotiated revision" {
+    const sources = @import("antfly_local_sources");
+    const Request = sources.storage_db_types.BatchRequest;
+    const protocol = @import("common/data_raft_protocol.zig");
+    const a = std.testing.allocator;
+    const guard: Request = .{
+        .timestamp_ns = 17,
+        .source_producer = .ordinary,
+        .transaction = .{ .prepare = .{ .txn_id = @splat(1), .topology_epoch = 1, .ordinary_producer = true } },
+        .predicates = &.{.{ .key = "guard", .expected_version = 9007199254740993 }},
+    };
+    const wire = try sources.api_internal_batch.encodeRoutedBatchRequest(a, guard);
+    defer a.free(wire);
+    var relayed = try sources.api_internal_batch.parseInternalBatchRequest(a, wire);
+    defer relayed.deinit(a);
+    for ([_]Request{ guard, relayed.req }) |request| {
+        const admitted = try runtime.DataServer.raftBatchRequestForActiveProtocol(request, protocol.statement_version, 20);
+        try std.testing.expectEqual(.revision_v1, admitted.document_version_scheme);
+        try std.testing.expectEqualDeep(guard.predicates, admitted.predicates);
+    }
+}
+
 test "data runtime commit requirements prepare seeds only where a packet is safe" {
     const Request = @import("antfly_local_sources").storage_db_selected_root.db.types.BatchRequest;
     const Server = runtime.DataServer;
@@ -5970,7 +5992,7 @@ const QuePaxaWorkHandoff = struct {
 
     const before_mount_id = 4549;
 
-    fn checkMountedCompletion(io: std.Io, voter: *Voter, incoming: [2]mounted.TableHost.StatementRead) !void {
+    fn checkMountedCompletion(io: std.Io, voter: *Voter, incoming: [2]mounted.TableHost.StatementRead, table: *app.metadata.table_manager.TableRecord) !void {
         const host = voter.table_host;
         // Fail scope before consulting a missing producer. A failed
         // wrong-shard preflight owns neither a slot nor a request receipt.
@@ -6080,6 +6102,55 @@ const QuePaxaWorkHandoff = struct {
         try std.testing.expect(conflict.result == null);
         try std.testing.expectEqual(written, try voter.replica.appliedIndex());
         try voter.expectRow(io, "{\"count\":2}");
+
+        // The losing attempt prepared against an absent receipt. Another
+        // copy wins that exact slot, then DAG activation changes admission
+        // before the loser reaches its conditional proposal.
+        const Race = struct {
+            mounted_host: *mounted.TableHost,
+            route: mounted.TableHost.StatementRead,
+            cut: mounted.TableHost.StatementCut,
+            rows: app.db.types.BatchRequest,
+            record: *app.metadata.table_manager.TableRecord,
+            index: u64 = 0,
+
+            fn win(ptr: *anyopaque) anyerror!void {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                var winner = app.db.types.mutation_admission.Submission{ .id = 4553, .intent = .rows };
+                const proposal = try identifiedAction(&self.route, self.rows, &winner);
+                self.index = try self.mounted_host.submitStatement(self.route, self.cut, proposal);
+                try winner.requireRows();
+                self.record.routing_has_dag = true;
+            }
+        };
+        var racing = incoming[0];
+        var contender = app.db.types.mutation_admission.Submission{ .id = 4553, .intent = .rows };
+        var row_after: [1]app.db.types.BatchWrite = undefined;
+        const prepared = try identifiedAction(&racing, batch("{\"count\":4}", &row_after), &contender);
+        const initial = try host.observeStatement(racing);
+        var race = Race{ .mounted_host = host, .route = racing, .cut = initial, .rows = prepared.mutation.rows, .record = table };
+        voter.apply.test_faults.before_mounted_client_order = .{ .ptr = &race, .run = Race.win };
+        defer voter.apply.test_faults.before_mounted_client_order = null;
+        defer table.routing_has_dag = false;
+        try std.testing.expectError(error.PrefixChanged, host.submitStatement(racing, initial, prepared));
+        try std.testing.expect(contender.result == null);
+        try std.testing.expectEqual(written + 1, race.index);
+        const latest = try host.observeStatement(racing);
+        try std.testing.expectEqual(race.index, try host.submitStatement(racing, latest, prepared));
+        try contender.requireRows();
+
+        // A changed payload stays a conflict. A genuine miss must still
+        // obey the new policy. Neither case may consume another slot.
+        var collision = app.db.types.mutation_admission.Submission{ .id = contender.id, .intent = .rows };
+        const other_body = try identifiedAction(&racing, action.mutation.rows, &collision);
+        try std.testing.expectError(error.RequestConflict, host.submitStatement(racing, latest, other_body));
+        var fresh = app.db.types.mutation_admission.Submission{ .id = 4554, .intent = .rows };
+        const unclaimed = try identifiedAction(&racing, prepared.mutation.rows, &fresh);
+        const miss = try host.observeStatement(racing);
+        try std.testing.expectError(error.TopologyChanged, host.submitStatement(racing, miss, unclaimed));
+        try std.testing.expect(fresh.result == null);
+        try std.testing.expectEqual(race.index, try voter.replica.appliedIndex());
+        try voter.expectRow(io, "{\"count\":4}");
     }
 
     fn recoverGroups(io: std.Io, dir: std.Io.Dir, root: []const u8, mode: MountedRecovery) !void {
@@ -6159,7 +6230,7 @@ const QuePaxaWorkHandoff = struct {
         fixture.revision += 1;
         if (mode == .isolation) {
             stage = "isolated checkpoint publication";
-            return checkMountedCompletion(io, &voters[0], reads);
+            return checkMountedCompletion(io, &voters[0], reads, &tables[0]);
         }
         const expire = mode == .expired;
         const now = @as(u64, @intCast(std.Io.Clock.now(.real, io).nanoseconds)) - 9 * std.time.ns_per_day;

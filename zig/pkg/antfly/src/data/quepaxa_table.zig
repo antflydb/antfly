@@ -2880,7 +2880,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 // A wrong owner must never run a producer. Drop this short
                 // lease before inference. chooseStatement must revalidate the
                 // prepared bytes under the final prefix and route guard.
-                if ((prepares or rows.writes.len != 0) and (self.id == .identified or self.id == .windowed)) {
+                if ((prepares or rows.writes.len != 0) and self.id.clientIntent() != null) {
                     var gate = try self.owner.admitStatement(self.alloc, self.read, &rows, self.target, .{ .client = intent });
                     gate.deinit();
                 }
@@ -2904,10 +2904,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 if (answer == .rejection) {
                     // A failed preparation skips chooseAtPrefix, so check the
                     // current quorum cut here before returning a local error.
-                    var current: Peer.AppliedPrefix = undefined;
-                    _ = try captureMountedStatement(self.owner, self.read, &current);
-                    if (!std.meta.eql(self.prefix, current)) return error.PrefixChanged;
-                    return;
+                    return self.owner.requireMountedPrefix(self.read, self.prefix);
                 }
                 self.replay = try self.owner.admitStatement(self.alloc, self.read, &rows, self.target, .committed_receipt);
             }
@@ -3026,6 +3023,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             } else .anonymous;
             var request = write.rows;
             const attempt = try commands.MutationAttempt.prepare(expected.proof, probe, execution_key, &request, requirements, &port);
+            if (@import("builtin").is_test) if (identity != null and attempt.action == .submit) {
+                if (self.apply.test_faults.before_mounted_client_order) |hook| {
+                    self.apply.test_faults.before_mounted_client_order = null;
+                    try hook.run(hook.ptr);
+                }
+            };
             const admitted = if (attempt.action == .submit and attempt.action.submit == .rows) try runtime.DataServer.raftBatchRequestForActiveProtocol(request, active, write.clock.physical) else request;
             return switch (try attempt.order(alloc, .{
                 .target = target,
@@ -3044,11 +3047,18 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         fn chooseStatement(self: *Self, alloc: std.mem.Allocator, read: *const TableHost.StatementRead, mutation: ?*const types.BatchRequest, target: @import("statement_entry.zig").Target, quorum: ConsensusWait, prefix: Peer.AppliedPrefix, proposal: StatementProposal, bytes: []const u8, random: std.Random) !u64 {
             try self.peer.validateProposalSize(bytes.len);
             const index = chosen: {
-                var gate = self.admitStatement(alloc, read, mutation, target, switch (proposal) {
-                    .identified => |key| .{ .client = key.intent },
-                    .windowed => .{ .client = .rows },
-                    else => .proposal,
-                }) catch |err| return @import("statement_recovery.zig").beforeMountedProposal(err);
+                const client = proposal.clientIntent();
+                var gate = self.admitStatement(alloc, read, mutation, target, if (client) |intent| .{ .client = intent } else .proposal) catch |err| {
+                    const cause = @import("statement_recovery.zig").beforeMountedProposal(err);
+                    // A policy refusal bypasses chooseAtPrefix. Another copy
+                    // may already own the receipt we sampled as absent. The
+                    // failed gate is released before checking the quorum cut.
+                    if (client != null) switch (cause) {
+                        error.MountedOwnerPending, error.Canceled, error.Cancelled, error.DeadlineExceeded, error.OutOfMemory => {},
+                        else => try self.requireMountedPrefix(read, prefix),
+                    };
+                    return cause;
+                };
                 defer gate.deinit();
                 _ = try quorum.nextWait();
                 var dispatched = false;
@@ -3066,7 +3076,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     else => {
                         // An ordinary request or a different reservation won
                         // this identity. Resolve it at a fresh applied prefix.
-                        if (err == error.RequestConflict and (proposal == .identified or proposal == .windowed)) return error.PrefixChanged;
+                        if (err == error.RequestConflict and client != null) return error.PrefixChanged;
                         if (!dispatched) return err;
                         // The caller must be able to find the attempted slot
                         // even if delivery or the response was interrupted.
@@ -3199,6 +3209,12 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             }
             try checkActive(source, read.fence, read.cancellation, deadline);
             return gate;
+        }
+
+        fn requireMountedPrefix(self: *Self, read: *const TableHost.StatementRead, expected: Peer.AppliedPrefix) !void {
+            var current: Peer.AppliedPrefix = undefined;
+            _ = try captureMountedStatement(self, read, &current);
+            if (!std.meta.eql(expected, current)) return error.PrefixChanged;
         }
 
         fn captureMountedStatement(ptr: *anyopaque, read: *const TableHost.StatementRead, captured: ?*Peer.AppliedPrefix) !TableHost.StatementCut {
@@ -7084,6 +7100,14 @@ const StatementProposal = union(enum) {
     fresh: u128,
     windowed: WindowedKey,
     identified: *const types.mutation_admission.Submission,
+
+    fn clientIntent(self: StatementProposal) ?types.mutation_admission.Intent {
+        return switch (self) {
+            .identified => |key| key.intent,
+            .windowed => .rows,
+            .slot, .fresh => null,
+        };
+    }
 
     fn phase(comptime kind: std.meta.Tag(StatementProposal)) ConsensusWait.Phase {
         return if (kind == .identified or kind == .windowed) .row else .single_attempt_row;
