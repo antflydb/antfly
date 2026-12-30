@@ -64,6 +64,52 @@ pub const Layer = struct {
     mlp_scale: ?CT = null,
 };
 
+/// A bias-free projection whose input and output may be clamped to scalar
+/// bounds (a clipped linear).
+pub const ClippedLinear = struct {
+    weight: CT,
+    input_min: ?f32 = null,
+    input_max: ?f32 = null,
+    output_min: ?f32 = null,
+    output_max: ?f32 = null,
+
+    fn clipsInput(self: ClippedLinear) bool {
+        return self.input_min != null or self.input_max != null;
+    }
+
+    fn clipsOutput(self: ClippedLinear) bool {
+        return self.output_min != null or self.output_max != null;
+    }
+};
+
+/// One RMS sandwich layer, F32 rows: `h += post1(out(attn(q, k, v)))` with
+/// `q = rotary(head_norm(q(norm1(h))))` (scaled by `sqrt(head_dim)`, the
+/// attention's own scale undoing it), `k` the same unscaled and `v` head
+/// normed with a unit weight; then `h += post2(down(gelu(gate(n) * up(n))))`
+/// with `n = norm2(h)`. Every norm is an RMS norm.
+pub const SandwichLayer = struct {
+    attention_norm: CT,
+    q: ClippedLinear,
+    k: ClippedLinear,
+    v: ClippedLinear,
+    q_norm: CT,
+    k_norm: CT,
+    /// `[head_dim]` ones.
+    v_norm: CT,
+    out: ClippedLinear,
+    attention_post_norm: CT,
+    mlp_norm: CT,
+    gate: ClippedLinear,
+    up: ClippedLinear,
+    down: ClippedLinear,
+    mlp_post_norm: CT,
+};
+
+/// The attention schedule of RMS sandwich layers, all unmasked with F32
+/// output: F32 operands, or the backend's qualified reduced-storage schedule
+/// (`video_batch`: its schedule for batches of equal video frames).
+pub const SandwichAttention = enum { f32, reduced, video_batch };
+
 pub const Precision = enum { bf16, f32 };
 
 /// The F32 MLP's GELU: tanh-approximated, or exact erf where the backend has
@@ -86,6 +132,8 @@ pub const Config = struct {
     /// positions (`Shape.positions`) at `rope_theta`.
     rotary: ops.VisionAttentionRotary = .none,
     rope_theta: f32 = 0,
+    /// RMS sandwich layers' attention schedule.
+    attention: SandwichAttention = .f32,
 
     fn scale(self: Config) f32 {
         return 1.0 / @sqrt(@as(f32, @floatFromInt(self.head_dim)));
@@ -391,6 +439,180 @@ pub const Encoder = struct {
             if (!try cb.copyRows2D(self.allocator, output, start, sum, 0, count, hidden_size)) return error.UnsupportedOperation;
         }
         return output;
+    }
+
+    // RMS sandwich layers.
+
+    /// A bias-free projection, its input and output optionally clamped to
+    /// scalar bounds (`clippedLinear` where the backend has it).
+    fn clippedProjection(self: Encoder, input: CT, p: ClippedLinear, rows: usize, in_width: usize, out_width: usize) !CT {
+        const cb = self.cb;
+        if (!p.clipsInput() and !p.clipsOutput()) return cb.linearNoBias(input, p.weight, rows, in_width, out_width);
+        if (try cb.clippedLinear(input, p.weight, .{
+            .rows = std.math.cast(u32, rows) orelse return error.InvalidShape,
+            .in_dim = std.math.cast(u32, in_width) orelse return error.InvalidShape,
+            .out_dim = std.math.cast(u32, out_width) orelse return error.InvalidShape,
+            .flags = @as(u32, @intFromBool(p.input_min != null)) | (@as(u32, @intFromBool(p.input_max != null)) << 1) | (@as(u32, @intFromBool(p.output_min != null)) << 2) | (@as(u32, @intFromBool(p.output_max != null)) << 3),
+            .input_min = p.input_min orelse 0,
+            .input_max = p.input_max orelse 0,
+            .output_min = p.output_min orelse 0,
+            .output_max = p.output_max orelse 0,
+        })) |result| return result;
+        const clamped = if (p.clipsInput()) (try cb.clampScalar(input, p.input_min, p.input_max)) orelse return error.UnsupportedOperation else input;
+        defer if (clamped != input) cb.free(clamped);
+        const output = try cb.linearNoBias(clamped, p.weight, rows, in_width, out_width);
+        if (!p.clipsOutput()) return output;
+        defer cb.free(output);
+        return (try cb.clampScalar(output, p.output_min, p.output_max)) orelse error.UnsupportedOperation;
+    }
+
+    /// Per-head RMS norm (`weight`, `[head_dim]`) and two-axis rotary
+    /// positions over the patch grid, with the rows scaled by `sqrt(head_dim)`
+    /// when `compensate` is set (the queries of an attention scaled by one).
+    fn headNormRotary(self: Encoder, input: CT, weight: CT, compensate: bool) !CT {
+        const cb = self.cb;
+        const c = self.config;
+        const rows: usize = self.shape.rows;
+        const width: usize = c.width;
+        const head_dim: usize = c.head_dim;
+        const root = @sqrt(@as(f32, @floatFromInt(head_dim)));
+        if (head_dim % 4 != 0 or width % head_dim != 0) return error.InvalidShape;
+        if (try cb.visionNormRope(input, weight, .{ .rows = self.shape.rows, .hidden = c.width, .head_dim = c.head_dim, .grid_x = self.shape.grid_x, .grid_y = self.shape.grid_y, .eps = c.epsilon, .theta = c.rope_theta, .scale = if (compensate) root else 1 })) |output| return output;
+        // Per-head norm, then each half of a head's rotary pairs in place.
+        const heads = width / head_dim;
+        const chunks = try cb.primReshape(input, &.{ @intCast(rows * heads), @intCast(head_dim) });
+        defer cb.free(chunks);
+        const normed = try cb.rmsNorm(chunks, weight, head_dim, c.epsilon);
+        defer cb.free(normed);
+        const layout = [_]i64{ @intCast(rows), @intCast(heads), 2, 2, @intCast(head_dim / 4) };
+        const shaped = try cb.primReshape(normed, &layout);
+        defer cb.free(shaped);
+        const reordered = try cb.primTranspose(shaped, &.{ 0, 1, 3, 2, 4 }, &layout);
+        defer cb.free(reordered);
+        const flat = try cb.primReshape(reordered, &.{ @intCast(rows), @intCast(width) });
+        defer cb.free(flat);
+        const positions = try self.allocator.alloc(u32, 2 * rows);
+        defer self.allocator.free(positions);
+        const grid_x: usize = self.shape.grid_x;
+        const grid_y: usize = self.shape.grid_y;
+        for (0..rows) |row| {
+            positions[row] = @intCast(row % grid_x);
+            positions[rows + row] = @intCast((row / grid_x) % grid_y);
+        }
+        const rotated = (try cb.visionRope(flat, rows, head_dim, c.rope_theta, positions)) orelse return error.UnsupportedOperation;
+        defer cb.free(rotated);
+        const rotated_shape = try cb.primReshape(rotated, &layout);
+        defer cb.free(rotated_shape);
+        const restored = try cb.primTranspose(rotated_shape, &.{ 0, 1, 3, 2, 4 }, &layout);
+        defer cb.free(restored);
+        const result = try cb.primReshape(restored, &.{ @intCast(rows), @intCast(width) });
+        if (!compensate) return result;
+        defer cb.free(result);
+        return (try cb.multiplyScalar(result, root)) orelse error.UnsupportedOperation;
+    }
+
+    /// Per-head RMS norm with a unit `weight` (`[head_dim]` ones).
+    fn headNorm(self: Encoder, input: CT, weight: CT) !CT {
+        const cb = self.cb;
+        const rows: usize = self.shape.rows;
+        const width: usize = self.config.width;
+        const head_dim: usize = self.config.head_dim;
+        const chunks = try cb.primReshape(input, &.{ @intCast(rows * (width / head_dim)), @intCast(head_dim) });
+        defer cb.free(chunks);
+        const normed = try cb.rmsNorm(chunks, weight, head_dim, self.config.epsilon);
+        defer cb.free(normed);
+        return cb.primReshape(normed, &.{ @intCast(rows), @intCast(width) });
+    }
+
+    /// Unmasked attention over each image's rows, scaled by `1/sqrt(head_dim)`.
+    fn sandwichAttention(self: Encoder, q: CT, k: CT, v: CT) !CT {
+        const cb = self.cb;
+        const c = self.config;
+        const images: usize = self.shape.images;
+        const sequence: usize = self.shape.rows / self.shape.images;
+        return switch (c.attention) {
+            .f32 => cb.scaledDotProductAttentionUnmaskedF32(q, k, v, images, sequence, c.heads, c.head_dim),
+            .reduced => cb.scaledDotProductAttentionUnmaskedReduced(q, k, v, images, sequence, c.heads, c.head_dim),
+            .video_batch => cb.scaledDotProductAttentionUnmaskedVideoBatch(q, k, v, images, sequence, c.heads, c.head_dim),
+        };
+    }
+
+    /// `h + post_norm(x)`.
+    fn normedResidual(self: Encoder, hidden: CT, update: CT, weight: CT) !CT {
+        const cb = self.cb;
+        const normed = try cb.rmsNorm(update, weight, self.config.width, self.config.epsilon);
+        defer cb.free(normed);
+        return cb.add(hidden, normed);
+    }
+
+    /// One RMS sandwich layer; the caller keeps `hidden`.
+    pub fn sandwichLayer(self: Encoder, hidden: CT, l: *const SandwichLayer) !CT {
+        const cb = self.cb;
+        const c = self.config;
+        const rows: usize = self.shape.rows;
+        const w: usize = c.width;
+        const after_attention = blk: {
+            const normalized = try cb.rmsNorm(hidden, l.attention_norm, w, c.epsilon);
+            var q: ?CT = null;
+            var k: ?CT = null;
+            var v: ?CT = null;
+            defer for ([_]?CT{ q, k, v }) |t| if (t) |x| cb.free(x);
+            {
+                defer cb.free(normalized);
+                const raw_q = try self.clippedProjection(normalized, l.q, rows, w, w);
+                defer cb.free(raw_q);
+                q = try self.headNormRotary(raw_q, l.q_norm, true);
+                const raw_k = try self.clippedProjection(normalized, l.k, rows, w, w);
+                defer cb.free(raw_k);
+                k = try self.headNormRotary(raw_k, l.k_norm, false);
+                const raw_v = try self.clippedProjection(normalized, l.v, rows, w, w);
+                defer cb.free(raw_v);
+                v = try self.headNorm(raw_v, l.v_norm);
+            }
+            self.mark(.projections);
+            const attended = try self.sandwichAttention(q.?, k.?, v.?);
+            self.mark(.attention);
+            defer cb.free(attended);
+            const update = try self.clippedProjection(attended, l.out, rows, w, w);
+            defer cb.free(update);
+            self.mark(.projections);
+            break :blk try self.normedResidual(hidden, update, l.attention_post_norm);
+        };
+        defer cb.free(after_attention);
+        const normalized = try cb.rmsNorm(after_attention, l.mlp_norm, w, c.epsilon);
+        const gated = blk: {
+            defer cb.free(normalized);
+            const gate = try self.clippedProjection(normalized, l.gate, rows, w, c.inner);
+            defer cb.free(gate);
+            const up = try self.clippedProjection(normalized, l.up, rows, w, c.inner);
+            defer cb.free(up);
+            if (try cb.activationMultiply(gate, up, .gelu)) |product| break :blk product;
+            const activated = try cb.gelu(gate);
+            defer cb.free(activated);
+            break :blk try cb.multiply(activated, up);
+        };
+        const down = blk: {
+            defer cb.free(gated);
+            break :blk try self.clippedProjection(gated, l.down, rows, c.inner, w);
+        };
+        defer cb.free(down);
+        self.mark(.projections);
+        defer self.mark(.other);
+        return self.normedResidual(after_attention, down, l.mlp_post_norm);
+    }
+
+    /// Every RMS sandwich layer in order; the caller keeps `hidden`.
+    pub fn sandwichLayers(self: Encoder, hidden: CT, all: []const SandwichLayer) !CT {
+        var h = hidden;
+        errdefer if (h != hidden) self.cb.free(h);
+        for (all, 0..) |*l, index| {
+            try self.cb.checkExecutionControl();
+            const next = try self.sandwichLayer(h, l);
+            if (h != hidden) self.cb.free(h);
+            h = next;
+            if (self.capture) |c| try c.call(c.context, index, h);
+        }
+        return h;
     }
 };
 
