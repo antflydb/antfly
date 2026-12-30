@@ -6138,23 +6138,28 @@ def _check_tenant_policy_transfer(
             destination.table_ids[name] = int(response.json()["table_id"])
 
         def assert_quarantined():
-            # Only an idle read refusal permits retry. A response containing
-            # rows must fail immediately, even if it also carries a retry hint.
-            for attempt in range(3):
+            # Catalog publication can precede a restored shard's first read
+            # quorum. Wait only for an explicit, idle precommit refusal.
+            # A leaked row or any other error fails on its first response.
+            def denied():
                 result = admin.post(
                     destination.backup_url(timeout_s=30) + "/sql",
                     json={"statement": "SELECT tenant_id, label FROM tenant_docs"},
                     timeout=15,
                 )
-                if result.status_code != 503 or attempt == 2:
-                    break
                 diagnostic = result.json()
-                if "rows" in diagnostic or not retryable_precommit_read(diagnostic):
-                    break
-                time.sleep(0.25)
-            assert result.status_code in (403, 409) and "rows" not in result.json(), (
-                result.status_code,
-                result.text[:200],
+                assert "rows" not in diagnostic, result.status_code
+                if result.status_code == 503 and retryable_precommit_read(diagnostic):
+                    return False
+                assert result.status_code in (403, 409), (
+                    result.status_code,
+                    result.text[:200],
+                )
+                return True
+
+            assert wait_until(denied, timeout_s=15, interval_s=0.25), (
+                "restored policy quarantine did not become observable",
+                destination.debug_logs(),
             )
 
         assert_quarantined()
