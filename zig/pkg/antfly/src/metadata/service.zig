@@ -5841,6 +5841,18 @@ fn resumesStatementSplit(commands: []const metadata_storage.TransitionCommand) b
     };
 }
 
+// In-process replicas and the local slot of a hosted quorum execute the
+// same decoder. Independently deployed peers must supply their own vote.
+fn localTopologyDecoderStatus(group_id: u64, node_id: u64, incarnation: ?metadata_mod.MetadataClusterIncarnation) metadata_api.TableTopologyProtocolStatus {
+    return .{
+        .statement_decoder = true,
+        .metadata_group_id = group_id,
+        .table_topology_protocol_version = metadata_topology_protocol.current_version,
+        .metadata_incarnation = incarnation,
+        .metadata_raft_local_node_id = node_id,
+    };
+}
+
 // All statement commands require the same voter capability. A split also
 // identifies its numeric floor and whether a prior activation is sufficient.
 const DecoderProbe = enum {
@@ -5894,6 +5906,27 @@ test "metadata table topology protocol requires timeline decoding before fresh C
     const direct = metadata_storage.TransitionCommand{ .upsert_table = command.apply_table_topology.create.table };
     try std.testing.expect(try DecoderProbe.inspect(a, &.{command}) == .statement);
     try std.testing.expect(try DecoderProbe.inspect(a, &.{direct}) == .statement);
+}
+
+test "metadata table topology protocol requires a named decoder vote even at the current version" {
+    // Coordinated admission discovers this hook through @hasDecl.
+    // Both service types must expose it to the generic proposal path.
+    try std.testing.expect(@hasDecl(MetadataService, "admitTopologyDecoders"));
+    try std.testing.expect(@hasDecl(MetadataHttpService, "admitTopologyDecoders"));
+    const Numeric = struct {
+        pub fn cachedCoordinatedDecoderReadiness(_: *@This(), version: u16) !TableTopologyProtocolReadiness {
+            return tableTopologyProtocolReadiness(3, version, null, &.{1});
+        }
+    };
+    var service: Numeric = .{};
+    const version = metadata_topology_protocol.current_version;
+    const numeric = try coordinatedDecoderReadiness(&service, .{}, version, .topology);
+    try std.testing.expectEqual(version, numeric.required_version);
+    const local = localTopologyDecoderStatus(7, 1, null);
+    for ([_]DecoderProbe{ .statement, .recovery }) |probe| {
+        try std.testing.expect(probe.accepts(local));
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, coordinatedDecoderReadiness(&service, .{}, version, probe));
+    }
 }
 
 test "metadata table topology protocol requires timeline decoding for system catalog reservations" {
@@ -6001,6 +6034,17 @@ test "metadata table topology protocol requires live statement votes except for 
     }
 }
 
+fn coordinatedDecoderReadiness(service: anytype, request: api_operation.RequestContext, required_version: u16, probe: DecoderProbe) !TableTopologyProtocolReadiness {
+    const Service = @TypeOf(service.*);
+    if (comptime @hasDecl(Service, "admitTopologyDecoders"))
+        return service.admitTopologyDecoders(request, required_version, probe);
+    // A cached numeric floor alone cannot establish a named capability.
+    if (probe != .topology) return error.TableTopologyProtocolUpgradeRequired;
+    if (comptime @hasDecl(Service, "cachedCoordinatedDecoderReadiness"))
+        return service.cachedCoordinatedDecoderReadiness(required_version);
+    return error.TableTopologyProtocolUpgradeRequired;
+}
+
 fn prepareCoordinatedDecoderAdmissionWithContext(service: anytype, commands: []const metadata_storage.TransitionCommand, request: api_operation.RequestContext) !CoordinatedDecoderAdmission {
     // Reject malformed requirement facts before acquiring the runtime/apply
     // lock. Keep payload scanning out of final append's cheap group-ID checks.
@@ -6032,18 +6076,7 @@ fn prepareCoordinatedDecoderAdmissionWithContext(service: anytype, commands: []c
     const probe = try DecoderProbe.inspect(service.alloc, commands);
     required_version = @max(required_version, probe.minimumVersion());
     if (probe == .topology and required_version == 0) return .{ .source_mutation = has_source };
-    if (comptime !@hasDecl(@TypeOf(service.*), "cachedCoordinatedDecoderReadiness"))
-        return error.TableTopologyProtocolUpgradeRequired;
-    // A live statement vote already proves the numeric floor, current
-    // term and the full protected roster. Only a previously admitted
-    // recovery can reuse the named vote for that exact roster.
-    const readiness = if (probe != .topology) blk: {
-        if (comptime @TypeOf(service.*) != MetadataHttpService) return error.TableTopologyProtocolUpgradeRequired;
-        break :blk try service.probeTopologyDecoders(request, required_version, false, false, probe);
-    } else if (comptime @TypeOf(service.*) == MetadataHttpService)
-        try service.ensureTableTopologyProtocolReadyMode(request, required_version, true, true)
-    else
-        try service.cachedCoordinatedDecoderReadiness(required_version);
+    const readiness = try coordinatedDecoderReadiness(service, request, required_version, probe);
     for (commands) |command| if (command == .apply_relation_reconciliation) {
         const intent = try @import("relation_reconciliation_command.zig").Command.decode(command.apply_relation_reconciliation);
         try validateRelationCapabilityProof(intent, readiness);
@@ -8791,6 +8824,15 @@ pub const MetadataService = struct {
         if (!tableTopologyReadinessEqual(expected, current)) return error.NotLeader;
     }
 
+    pub fn admitTopologyDecoders(self: *MetadataService, request: api_operation.RequestContext, required_version: u16, probe: DecoderProbe) !TableTopologyProtocolReadiness {
+        // The in-process roster shares this executable. Capture its live
+        // term, incarnation and membership for revalidation through append.
+        const proof = try self.ensureTableTopologyProtocolReadyWithContext(request, required_version);
+        const local = localTopologyDecoderStatus(self.metadata_group_id, self.raft.host.host.cfg.local_node_id, proof.metadata_incarnation);
+        if (!probe.accepts(local)) return error.TableTopologyProtocolUpgradeRequired;
+        return proof;
+    }
+
     pub fn cachedCoordinatedDecoderReadiness(self: *MetadataService, required_version: u16) !TableTopologyProtocolReadiness {
         // In-process replicas all use this binary; this check is local only.
         return self.ensureTableTopologyProtocolReadyWithContext(.{}, required_version);
@@ -11450,6 +11492,14 @@ pub const MetadataHttpService = struct {
             .local => {},
             .forward => return error.NotLeader,
         }
+    }
+
+    pub fn admitTopologyDecoders(self: *MetadataHttpService, request: api_operation.RequestContext, required_version: u16, probe: DecoderProbe) !TableTopologyProtocolReadiness {
+        // Only recovery of a previously admitted transition may reuse a
+        // named vote for the same protected roster.
+        if (probe != .topology)
+            return self.probeTopologyDecoders(request, required_version, false, false, probe);
+        return self.ensureTableTopologyProtocolReadyMode(request, required_version, true, true);
     }
 
     pub fn cachedCoordinatedDecoderReadiness(self: *MetadataHttpService, required_version: u16) !TableTopologyProtocolReadiness {
@@ -15005,13 +15055,7 @@ pub const MetadataHttpService = struct {
             });
             slot.node_id = node_id;
             if (node_id == local_node_id) {
-                slot.status = .{
-                    .statement_decoder = true,
-                    .metadata_group_id = self.metadata_group_id,
-                    .table_topology_protocol_version = metadata_topology_protocol.current_version,
-                    .metadata_incarnation = incarnation,
-                    .metadata_raft_local_node_id = local_node_id,
-                };
+                slot.status = localTopologyDecoderStatus(self.metadata_group_id, local_node_id, incarnation);
                 continue;
             }
             const peer = findReallocationProtocolPeer(self.reallocation_protocol_peers, node_id) orelse {
