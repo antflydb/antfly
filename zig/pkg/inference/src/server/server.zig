@@ -18017,16 +18017,30 @@ pub const Node = struct {
             const scores = try ctx.allocator.alloc(f32, parsed_docs.items.len);
             defer ctx.allocator.free(scores);
             var prompt_tokens: usize = 0;
+            // The text-only documents score together, in the text pipeline's
+            // bounded batches, instead of one forward each.
+            {
+                var text_docs: std.ArrayListUnmanaged([]const u8) = .empty;
+                defer text_docs.deinit(ctx.allocator);
+                for (parsed_docs.items) |doc| if (doc.images.len == 0) try text_docs.append(ctx.allocator, doc.text);
+                if (text_docs.items.len != 0) {
+                    var text_pipeline = model.rerankingPipeline(ctx.allocator);
+                    text_pipeline.execution_lock = null;
+                    boundRerankBatches(&text_pipeline);
+                    text_pipeline.execution_control = model_path_selection_control;
+                    const text_scores = text_pipeline.rerank(query, text_docs.items) catch |err|
+                        return inferenceFailureResponse(ctx, err);
+                    defer ctx.allocator.free(text_scores);
+                    var next: usize = 0;
+                    for (parsed_docs.items, 0..) |doc, idx| if (doc.images.len == 0) {
+                        scores[idx] = text_scores[next];
+                        next += 1;
+                    };
+                }
+            }
             for (parsed_docs.items, 0..) |doc, idx| {
                 model_path_selection_control.check() catch |err| return inferenceFailureResponse(ctx, err);
                 if (doc.images.len == 0) {
-                    var text_pipeline = model.rerankingPipeline(ctx.allocator);
-                    text_pipeline.execution_lock = null;
-                    text_pipeline.execution_control = model_path_selection_control;
-                    const text_scores = text_pipeline.rerank(query, &.{doc.text}) catch |err|
-                        return inferenceFailureResponse(ctx, err);
-                    defer ctx.allocator.free(text_scores);
-                    scores[idx] = text_scores[0];
                     const text_tokens =
                         (countTokenizerTokens(ctx.allocator, self.session_manager.io, model.getTokenizer(), query) catch estimateTextTokens(query)) +
                         (countTokenizerTokens(ctx.allocator, self.session_manager.io, model.getTokenizer(), doc.text) catch estimateTextTokens(doc.text));

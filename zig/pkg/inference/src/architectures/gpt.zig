@@ -5475,38 +5475,6 @@ pub fn qwen3RerankerLogits(
 
     const active_rows = try activeFinalRowIndices(i64, allocator, attention_mask, batch, seq_len);
     defer allocator.free(active_rows);
-    const profile = false;
-    const before = if (profile) cb.debugTimingSnapshot().provider else null;
-    var prepared_route = false;
-    defer if (before) |previous| {
-        const current = cb.debugTimingSnapshot().provider;
-        debugPrint("qwen3_reranker_profile: batch={d} seq={d} prepared={} plan_ok={d} plan_fail={d} execute_ok={d} execute_fail={d} hd128={d} frames={d} submits={d} wait_ns={d} gpu_ns={d} readbacks={d} download_bytes={d}\n", .{
-            batch,                                                                                   seq_len,                                                                                             prepared_route,
-            current.prefill_frame_plan_successes -| previous.prefill_frame_plan_successes,           current.prefill_frame_plan_failures -| previous.prefill_frame_plan_failures,                         current.prefill_frame_execute_successes -| previous.prefill_frame_execute_successes,
-            current.prefill_frame_execute_failures -| previous.prefill_frame_execute_failures,       current.metal_dense_causal_hd128_dispatches -| previous.metal_dense_causal_hd128_dispatches,         current.decoder_runtime_frame_begins -| previous.decoder_runtime_frame_begins,
-            current.decoder_runtime_frame_submits -| previous.decoder_runtime_frame_submits,         current.decoder_runtime_frame_wait_nanos -| previous.decoder_runtime_frame_wait_nanos,               current.decoder_runtime_frame_gpu_nanos -| previous.decoder_runtime_frame_gpu_nanos,
-            current.metal_tensor_to_host_device_calls -| previous.metal_tensor_to_host_device_calls, current.metal_tensor_host_mirror_download_bytes -| previous.metal_tensor_host_mirror_download_bytes,
-        });
-    };
-    if (config.family == .qwen3 and cb.kind() == .metal and denseQwen3PrefillEligible(config)) {
-        // Build this tiny head outside the frame: its generic fallback may
-        // read weights on the host. It is retained until all encoded uses end.
-        const difference_weight = try qwen3RerankerDifferenceWeight(cb, allocator, config);
-        defer {
-            // The synchronous helper submits or cancels before returning.
-            // Retire its temporary head slot before the buffer can be reused.
-            cb.freeProjectionInput(difference_weight, .transient);
-        }
-        if (try tryDenseQwen3Prefill(cb, allocator, config, input_ids, attention_mask, batch, seq_len, .{
-            .output_rows = active_rows,
-            .score_weight = difference_weight,
-            .profile = profile,
-        })) |scores| {
-            prepared_route = true;
-            defer cb.free(scores);
-            return readQwen3RerankerLogits(cb, allocator, scores, batch);
-        }
-    }
     const hidden = switch (config.family) {
         .qwen3 => try hiddenForwardResident(
             cb,

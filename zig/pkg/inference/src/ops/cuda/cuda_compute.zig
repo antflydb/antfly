@@ -11446,6 +11446,19 @@ fn isApprovedQuantLinearShape(in_dim: usize, out_dim: usize) bool {
     return false;
 }
 
+test "several-row Q8_0 projections of any 64-aligned width take the tiled kernel" {
+    try std.testing.expect(useMxbaiQ8TiledKernel(216, 1024, 2048));
+    try std.testing.expect(useMxbaiQ8TiledKernel(216, 3072, 1024));
+    // One row keeps the decode schedules; unaligned shapes keep the row kernel.
+    try std.testing.expect(!q8MultiRowTiledShape(1, 1024, 2048));
+    try std.testing.expect(!q8MultiRowTiledShape(216, 1024, 2));
+    try std.testing.expect(!useMxbaiQ8TiledKernel(216, 1000, 2048));
+    // A prompt-sized gate/up pair runs as two tiled projections; one row
+    // keeps the pair kernel.
+    try std.testing.expect(q8PairTakesTiledProjections(216, 1024, 3072));
+    try std.testing.expect(!q8PairTakesTiledProjections(1, 1024, 3072));
+}
+
 test "Decide Q8 projection mirrors bind exact encoder roles" {
     var loaded = weight_source_mod.LoadedWeight{
         .tensor = .{ .data = &.{}, .dtype = .f32, .shape = &.{}, .name = "", .allocator = std.testing.allocator, .owns_data = false, .owns_shape = false },
@@ -11546,7 +11559,23 @@ fn isQ4_0TcHmmaShape(in_dim: usize, out_dim: usize) bool {
 }
 
 fn useMxbaiQ8TiledKernel(rows: usize, in_dim: usize, out_dim: usize) bool {
-    return rows > 0 and in_dim % 256 == 0 and (isApprovedQuantLinearShape(in_dim, out_dim) or structured_encoder_binding.ettinProjectionShape(in_dim, out_dim));
+    return rows > 0 and in_dim % 256 == 0 and
+        (isApprovedQuantLinearShape(in_dim, out_dim) or structured_encoder_binding.ettinProjectionShape(in_dim, out_dim) or
+            q8MultiRowTiledShape(rows, in_dim, out_dim));
+}
+
+fn q8PairTakesTiledProjections(rows: usize, in_dim: usize, out_dim: usize) bool {
+    return rows >= 2 and q8NoBiasVariant(rows, in_dim, out_dim) != null;
+}
+
+/// A several-row Q8_0 projection of any 64-aligned width takes the tiled
+/// kernel (bounds-checked in rows, columns and depth) rather than the
+/// one-tile-per-row kernel, which reads the whole matrix once per row
+/// (Qwen3-Reranker-0.6B's 1024 -> 2048 and 3072 -> 1024 projections at 216
+/// prompt rows: about 200 ms a forward on a GB10). Shapes without a packed
+/// tensor-core copy run its SIMT variant.
+fn q8MultiRowTiledShape(rows: usize, in_dim: usize, out_dim: usize) bool {
+    return rows >= 2 and in_dim % 256 == 0 and out_dim >= 64 and out_dim % 64 == 0;
 }
 
 /// One row without a bias stays off the tensor-core kernel, for the same
@@ -27920,7 +27949,10 @@ fn linearNoBiasPair(ctx: *anyopaque, input: CT, weight_a: CT, weight_b: CT, rows
     const use_hybrid_bf16 = mirror_a != null and mirror_b != null;
     const weight_a_bf16 = if (use_hybrid_bf16) mirror_a.? else weight_a_tensor.buffer;
     const weight_b_bf16 = if (use_hybrid_bf16) mirror_b.? else weight_b_tensor.buffer;
-    const use_q8 = !use_hybrid_bf16 and isKnownQuant(weight_a_tensor, .Q8_0) and isKnownQuant(weight_b_tensor, .Q8_0);
+    // A prompt-sized Q8_0 pair is two tiled projections: the tile4 pair
+    // kernel reads both matrices once per row.
+    const use_q8 = !use_hybrid_bf16 and isKnownQuant(weight_a_tensor, .Q8_0) and isKnownQuant(weight_b_tensor, .Q8_0) and
+        !q8PairTakesTiledProjections(rows, in_dim, out_dim);
     const use_q4_0 = !use_hybrid_bf16 and isKnownQuant(weight_a_tensor, .Q4_0) and isKnownQuant(weight_b_tensor, .Q4_0);
     // A prompt-sized pair is two matrix-tile (or plane GEMM) projections;
     // the fused pair kernel is per-value. The branch below already prefers
@@ -47185,6 +47217,65 @@ test "CUDA encoder precision profile preserves model-facing compatibility labels
     try std.testing.expectEqual(EncoderPrecisionProfile.f32, try EncoderPrecisionProfile.resolveWithAttention("bf16_vision", false));
     try std.testing.expectEqual(EncoderPrecisionProfile.bf16_vision, try EncoderPrecisionProfile.resolveWithAttention("bf16_vision", true));
     try std.testing.expectError(error.InvalidLightOnPrecisionProfile, EncoderPrecisionProfile.resolveWithAttention("typo", false));
+}
+
+test "CUDA batched causal GQA prefill at head width 128 matches an F64 reference" {
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    // Two right-padded sequences, as a reranker batch: token-major rows.
+    const B = 2;
+    const S = 70;
+    const H = 4;
+    const KH = 2;
+    const D = 128;
+    const q = try a.alloc(f32, B * S * H * D);
+    defer a.free(q);
+    const k = try a.alloc(f32, B * S * KH * D);
+    defer a.free(k);
+    const v = try a.alloc(f32, B * S * KH * D);
+    defer a.free(v);
+    for (q, 0..) |*x, i| x.* = @as(f32, @floatFromInt(@as(i32, @intCast(i * 13 % 41)) - 20)) / 41;
+    for (k, 0..) |*x, i| x.* = @as(f32, @floatFromInt(@as(i32, @intCast(i * 19 % 43)) - 21)) / 43;
+    for (v, 0..) |*x, i| x.* = @as(f32, @floatFromInt(@as(i32, @intCast(i * 23 % 47)) - 23)) / 47;
+    const qct = try cb.fromFloat32Shape(q, &.{ B * S, H * D });
+    defer cb.free(qct);
+    const kct = try cb.fromFloat32Shape(k, &.{ B * S, KH * D });
+    defer cb.free(kct);
+    const vct = try cb.fromFloat32Shape(v, &.{ B * S, KH * D });
+    defer cb.free(vct);
+    const output = try cb.gqaCausalAttention(qct, kct, vct, null, B, S, H, KH, D);
+    defer cb.free(output);
+    const actual = try cb.toFloat32(output, a);
+    defer a.free(actual);
+    var worst: f64 = 0;
+    for (0..B) |b| for (0..S) |row| for (0..H) |h| {
+        const kv = h / (H / KH);
+        var scores: [S]f64 = undefined;
+        var max_score: f64 = -std.math.inf(f64);
+        for (0..row + 1) |col| {
+            var dot: f64 = 0;
+            for (0..D) |d| dot += @as(f64, q[((b * S + row) * H + h) * D + d]) * @as(f64, k[((b * S + col) * KH + kv) * D + d]);
+            scores[col] = dot / @sqrt(@as(f64, D));
+            max_score = @max(max_score, scores[col]);
+        }
+        var total: f64 = 0;
+        for (0..row + 1) |col| {
+            scores[col] = @exp(scores[col] - max_score);
+            total += scores[col];
+        }
+        for (0..D) |d| {
+            var value: f64 = 0;
+            for (0..row + 1) |col| value += scores[col] / total * @as(f64, v[((b * S + col) * KH + kv) * D + d]);
+            worst = @max(worst, @abs(value - actual[((b * S + row) * H + h) * D + d]));
+        }
+    };
+    // BF16 tensor-core products on SM 12.1, F32 elsewhere.
+    try std.testing.expect(worst < 2e-2);
 }
 
 test "CUDA dense attention preserves physical layouts against independent F64" {

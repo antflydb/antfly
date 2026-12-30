@@ -9752,6 +9752,20 @@ pub const KernelModule = struct {
             self.noteRequiredGqaPrefillRejected(reason, r.batch, r.q_seq_len, r.num_heads, r.num_kv_heads, r.head_dim, r.mask_len, r.bias_mode);
             return error.CudaKernelUnavailable;
         }
+        // A dense prefill no other route took (several query rows, head
+        // width 128, no mask, bias or window) runs the dense D128 tiled
+        // prefill instead of
+        // the scalar kernel, which walks every key serially per query row:
+        // Qwen3-Reranker's 8 x 1,062-token forward took 86 s there.
+        if (r.q_seq_len > 1 and r.head_dim == dense_gqa.head_dim and r.mask_len == 0 and r.bias_mode == 0 and
+            r.sliding_window == 0 and r.num_kv_heads != 0 and r.num_heads % r.num_kv_heads == 0)
+        {
+            if (self.memorillaTiledPrefill(ctx)) |function| {
+                try launchDenseGqaD128(ctx, function, &arguments);
+                self.noteGqaPrefillRouteActive(.prefill_tiled, r.batch, r.q_seq_len, r.num_heads, r.num_kv_heads, r.head_dim);
+                return .prefill_tiled;
+            }
+        }
         if (self.gqa_attention_decode_f32) |decode_function| {
             // The block-cooperative decode kernel has an exact one-token,
             // one-item ABI. Batched or multi-token shapes must reach the

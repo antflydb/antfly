@@ -7293,6 +7293,14 @@ pub fn getEmbeddingGemma2PlanCache(session: Session) !?*plan_mod.Cache {
     return try planCache(self);
 }
 
+/// Development off arm (`gpt rerank --eager`): later forwards of this
+/// session run eagerly instead of through plans. Not reachable from serving.
+pub fn disableSessionPlans(session: Session) void {
+    if (session.vtable != &arch_vtable) return;
+    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    self.plans_unsupported.store(true, .monotonic);
+}
+
 pub fn getGlinerBoundaryIdentity(session: Session) !boundary_bundle.Identity {
     if (session.vtable != &arch_vtable) return error.NotArchSession;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
@@ -9326,7 +9334,20 @@ fn architectureListed(variable: [:0]const u8, name: []const u8) bool {
 /// a trial one keeps them visible, so a forward that relies on one runs
 /// eagerly with its fast path.
 fn planRegions(self: *const ArchSession) plan_mod.RegionPolicy {
-    return if (planSafe(self)) .hidden else .fallback;
+    return if (planSafe(self) or qwen3RerankerPlanned(self)) .hidden else .fallback;
+}
+
+/// Qwen3 and Qwen3-VL generative rerankers score through a plan on Metal
+/// and CUDA by default, with regions hidden: the yes/no forward takes its
+/// fast paths through backend rewrites, not the decoder region frame
+/// (docs/design/inference/plan-execution.md, "Qwen3 rerankers on plans").
+fn qwen3RerankerPlanned(self: *const ArchSession) bool {
+    if (self.task != .classifier) return false;
+    if (self.backend_type != .metal and self.backend_type != .cuda) return false;
+    return switch (self.arch_config) {
+        .gpt => |cfg| isQwen3GenerativeRerankerFamily(cfg.family),
+        else => false,
+    };
 }
 
 /// Whether the resident encoder forward runs through a plan.
@@ -9340,7 +9361,7 @@ fn planEnabled(self: *ArchSession) bool {
 /// when an environment list names the architecture.
 fn planEnabledForDispatch(self: *ArchSession) bool {
     if (self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) return false;
-    if (planSafeListed(self)) return true;
+    if (planSafeListed(self) or qwen3RerankerPlanned(self)) return true;
     return architectureListed("ANTFLY_INFERENCE_PLAN_ARCHITECTURES", @tagName(self.arch_config));
 }
 
@@ -9393,7 +9414,15 @@ fn runPlannedDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: st
     // physical allocation fence. No CUDA recording may pin that scratch.
     if (self.memorilla_profile != null)
         return plan_mod.runOnceUncaptured(allocator, cb.*, cache, planKey(self, inputs), .hidden, Forward, forward);
-    if (try plan_mod.runOnce(allocator, cb.*, cache, planKey(self, inputs), planRegions(self), Forward, forward)) |result| return result;
+    // A reranker forward is one long prefill: its command frames carry
+    // across the borrowed attention calls (Metal) and its per-layer
+    // evalTensor hints are absorbed, so the forward streams as one frame
+    // instead of one submission and wait per layer.
+    const planned = if (qwen3RerankerPlanned(self))
+        try plan_mod.runOnceStreamed(allocator, cb.*, cache, planKey(self, inputs), planRegions(self), Forward, forward)
+    else
+        try plan_mod.runOnce(allocator, cb.*, cache, planKey(self, inputs), planRegions(self), Forward, forward);
+    if (planned) |result| return result;
     self.plans_unsupported.store(true, .monotonic);
     return null;
 }
