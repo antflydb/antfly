@@ -7047,7 +7047,7 @@ pub const CudaCompute = struct {
             .row_selection_stats_enabled = platform.env.getenvBoolDefault("ANTFLY_CUDA_ROW_SELECTION_STATS", true),
             .capture_gates = capture_gates,
             .temp_slot_config = CudaTempSlotConfig.resolve(capture_gates),
-            .runtime_policy = @import("runtime_policy.zig").Policy.resolve(),
+            .runtime_policy = profileRuntimePolicy(profile),
             .dispatch_stats = .{ .enabled = cudaDispatchStatsEnabled() },
         };
         if (profile == .embedding_gemma2 or self.lighton.norm_weight_cache_enabled)
@@ -33529,6 +33529,17 @@ pub fn tryUnmaskedTiledF32Attention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct
     }
     self.stats.f32_tiled_attention_calls += 1;
     return output.intoTensor();
+}
+
+/// The temporary-cache policy of a model profile. A Gemma 4 model bounds a
+/// cached buffer's waste at 1 MiB: its vision towers' activations (42 MiB a
+/// layer for the 1152-wide tower) otherwise miss the cache when a small
+/// request has taken their buffer, and a fresh allocation that size takes
+/// about 1.6 ms on the GB10.
+fn profileRuntimePolicy(profile: anytype) @import("runtime_policy.zig").Policy {
+    var policy = @import("runtime_policy.zig").Policy.resolve();
+    if (profile == .gemma4 and policy.temp_fit_slack_bytes == null) policy.temp_fit_slack_bytes = 1024 * 1024;
+    return policy;
 }
 
 fn sdpaUnmaskedReduced(ctx: *anyopaque, q: CT, k: CT, v: CT, batch: usize, seq: usize, heads: usize, dim: usize) anyerror!CT {
