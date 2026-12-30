@@ -15982,10 +15982,25 @@ pub const IndexManager = struct {
         }
     }
 
+    fn enrichmentsUnchanged(self: *IndexManager, configs: []const types.EnrichmentConfig) !bool {
+        self.catalog_mutex.lockShared();
+        defer self.catalog_mutex.unlockShared();
+        for (configs) |cfg| {
+            const entry = self.getEnrichmentByName(cfg.name) orelse return false;
+            var internal = try enrichmentFromPublic(self.alloc, cfg);
+            defer internal.deinit(self.alloc);
+            if (!try unchangedEnrichment(self.alloc, entry.*, internal)) return false;
+        }
+        return true;
+    }
+
     /// A hidden restore owner can already have physical consumers of several
     /// missing producers. Validate and publish the complete graph once, never
     /// an invalid prefix of the desired definitions.
     pub fn upsertEnrichments(self: *IndexManager, store: anytype, configs: []const types.EnrichmentConfig) !EnrichmentEnsureSummary {
+        // Index applies hold the catalog shared for a whole replay chunk. The
+        // caller holds the DB apply lock, so a no-op must not wait for them.
+        if (try self.enrichmentsUnchanged(configs)) return .{};
         self.catalog_mutex.lockExclusive();
         defer self.catalog_mutex.unlockExclusive();
 
@@ -42561,6 +42576,78 @@ test "vector coverage and derived replay share one index apply lock" {
     var replay_guard = try manager.lockManagedIndexApply(.{ .name = "external_v1", .kind = .dense_vector });
     try std.testing.expectEqual(expected_mutex, replay_guard.mutex);
     replay_guard.unlock();
+}
+
+test "unchanged enrichment reconcile does not wait for a running index apply" {
+    const alloc = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = indexManagerTmpPathWithSuffix(&path_buf, "enrichment-apply-lock");
+    defer cleanupIndexManagerDir(path);
+
+    var store = try docstore_mod.DocStore.open(alloc, path, .{});
+    defer store.close();
+    var manager = try IndexManager.init(alloc, std.mem.span(path));
+    defer manager.deinit();
+    manager.updateRange(.{ .start = "", .end = "" });
+    try manager.add(&store, .{
+        .name = "external_v1",
+        .kind = .dense_vector,
+        .config_json = "{\"field\":\"embedding\",\"dims\":3,\"external\":true}",
+    });
+    const current = types.EnrichmentConfig{ .name = "summary", .kind = .asset, .field = "text" };
+    const changed = types.EnrichmentConfig{ .name = "summary", .kind = .asset, .field = "description" };
+    try manager.addEnrichment(&store, current);
+
+    const Reconcile = struct {
+        manager: *IndexManager,
+        store: *docstore_mod.DocStore,
+        config: types.EnrichmentConfig,
+        result: anyerror!IndexManager.EnrichmentUpsertResult = error.TestUnexpectedResult,
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            self.result = self.manager.upsertEnrichment(self.store, self.config);
+            self.done.store(true, .release);
+        }
+
+        fn finishedWithin(self: *@This(), limit_ns: u64) bool {
+            const started = platform_time.monotonicNs();
+            while (!self.done.load(.acquire)) {
+                if (platform_time.monotonicNs() - started > limit_ns) return false;
+                std.Thread.yield() catch {};
+            }
+            return true;
+        }
+    };
+
+    var same = Reconcile{ .manager = &manager, .store = &store, .config = current };
+    var update = Reconcile{ .manager = &manager, .store = &store, .config = changed };
+    {
+        var replay = try manager.lockManagedIndexApply(.{ .name = "external_v1", .kind = .dense_vector });
+        const same_thread = std.Thread.spawn(.{}, Reconcile.run, .{&same}) catch |err| {
+            replay.unlock();
+            return err;
+        };
+        const same_finished = same.finishedWithin(2 * std.time.ns_per_s);
+        if (!same_finished) {
+            replay.unlock();
+            same_thread.join();
+            return error.UnchangedEnrichmentWaitedForIndexApply;
+        }
+        same_thread.join();
+        const update_thread = std.Thread.spawn(.{}, Reconcile.run, .{&update}) catch |err| {
+            replay.unlock();
+            return err;
+        };
+        // A real change still needs the catalog to itself.
+        const update_finished = update.finishedWithin(20 * std.time.ns_per_ms);
+        replay.unlock();
+        update_thread.join();
+        try std.testing.expect(!update_finished);
+    }
+    try std.testing.expectEqual(IndexManager.EnrichmentUpsertResult.unchanged, try same.result);
+    try std.testing.expectEqual(IndexManager.EnrichmentUpsertResult.updated, try update.result);
+    try std.testing.expectEqualStrings("description", manager.getEnrichment(.asset, "summary").?.source_field);
 }
 
 test "index catalog preserves malformed vector config for quarantine" {
