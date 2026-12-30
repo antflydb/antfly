@@ -9533,12 +9533,38 @@ def test_clustered_managed_relational_range_reads(
                 prepare=True,
             ).fetchall()
 
+        def nested_unused_join(minimum=3):
+            # Admission must bind notes. The join only consumes visits, so
+            # evaluating the private expression at visits=3 would be an error.
+            return reads.execute(
+                "SELECT sum(c.visits), count(*) FROM "
+                "(SELECT visits, octet_length(notes) / (visits - 3) AS unused "
+                "FROM range_records WHERE visits >= %s ORDER BY visits) q "
+                "JOIN range_counts c ON q.visits = c.visits",
+                (minimum,),
+                prepare=True,
+            ).fetchall()
+
+        def nested_repeated_value(visits=3):
+            # Both branches need the protected projection of the same CTE.
+            # Combining repeated rows must preserve aggregate multiplicity.
+            return reads.execute(
+                "WITH cached AS MATERIALIZED ("
+                "SELECT octet_length(notes) AS n FROM range_records WHERE visits = %s) "
+                "SELECT sum(n), count(*) FROM "
+                "(SELECT n FROM cached UNION ALL SELECT n FROM cached) d",
+                (visits,),
+                prepare=True,
+            ).fetchall()
+
         def check_nested_reads():
             assert nested_values() == [(5, len(rows[-1][2]))]
             assert nested_public() == [(5,)]
             assert nested_scalar() == [(len(rows[-1][2]),)]
             assert nested_rank() == [(5, 1)]
             assert nested_join() == [("three", len(rows[0][2]))]
+            assert nested_unused_join() == [(3, 1)]
+            assert nested_repeated_value() == [(2 * len(rows[0][2]), 2)]
 
         def check_bare_denied():
             # An empty filtered point must still check the decrypt grant.
@@ -9549,6 +9575,8 @@ def test_clustered_managed_relational_range_reads(
                 lambda: nested_scalar(100),
                 lambda: nested_public(100),
                 lambda: nested_rank(100),
+                lambda: nested_unused_join(100),
+                lambda: nested_repeated_value(100),
                 nested_join,
                 lambda: protected_cast_group(100),
                 lambda: explain_sparse(100),

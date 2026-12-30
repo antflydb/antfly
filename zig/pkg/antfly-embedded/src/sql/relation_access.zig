@@ -1080,6 +1080,12 @@ test "SQL relation access authorizes each alias before projecting live managed f
         .{ .sql = "SELECT q.visits FROM (SELECT visits,notes FROM reports) q", .grants = &.{1}, .pruned = true },
         .{ .sql = "SELECT q.visits FROM (SELECT visits,notes FROM reports ORDER BY visits LIMIT 2) q", .grants = &.{1}, .pruned = true },
         .{ .sql = "WITH q AS (SELECT visits,octet_length(notes) AS bytes FROM reports ORDER BY 1 LIMIT 2) SELECT q.visits FROM q", .grants = &.{1}, .pruned = true },
+        // Authorization follows the lexical reference even when the outer
+        // aggregate and join need only public inputs from the ordered scan.
+        .{ .sql = "SELECT sum(c.visits), count(*) FROM (SELECT visits,octet_length(notes)/(visits-3) AS unused FROM reports WHERE visits>=3 ORDER BY visits) q JOIN reports c ON q.visits=c.visits", .grants = &.{ 1, 0 }, .pruned = true },
+        // The two consumers of one materialized input retain its private
+        // requirement once. Dropping the grant still rejects the whole plan.
+        .{ .sql = "WITH cached AS MATERIALIZED (SELECT octet_length(notes) AS n FROM reports WHERE visits=3) SELECT sum(n),count(*) FROM (SELECT n FROM cached UNION ALL SELECT n FROM cached) d", .grants = &.{1} },
         .{ .sql = "SELECT r.visits,(SELECT max(balance) FROM reports) FROM reports r", .grants = &.{ 0, 2 } },
         .{ .sql = "SELECT EXISTS(SELECT 1 FROM reports WHERE balance>0) FROM reports r", .grants = &.{ 0, 2 } },
         // Scalar membership binds a distinct-value scan and a second
