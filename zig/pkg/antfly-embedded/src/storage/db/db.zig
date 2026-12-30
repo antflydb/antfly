@@ -221655,6 +221655,8 @@ fn testDagFieldActivation(origin: enum { empty, populated, promotion, canonical_
         // A successor can publish its checkpoint before the repair owner
         // certifies and retires the intent. Losing just its READY identity
         // must leave the exact promoted predecessor available for rollback.
+        var stage: enum { build, checkpoint, rewind, pinned, pointer, reload, reopen, retry } = .build;
+        errdefer std.debug.print("DAG rollback from {s} stopped at {s}\n", .{ @tagName(origin), @tagName(stage) });
         const Crash = struct {
             fn snapshot(_: *anyopaque, _: *DB, _: []const u8, _: u64) !void {}
             fn checkpoint(_: *anyopaque, _: *DB, _: []const u8) !void {
@@ -221681,6 +221683,7 @@ fn testDagFieldActivation(origin: enum { empty, populated, promotion, canonical_
             .force = true,
         }));
         db.shadow_index_repair_hook = null;
+        stage = .checkpoint;
         const id = (try db.indexRepairIdForIndex(alloc, cfg.name)) orelse return error.TestUnexpectedResult;
         {
             var interrupted = try db.loadIndexRepairEntryById(alloc, id);
@@ -221688,10 +221691,11 @@ fn testDagFieldActivation(origin: enum { empty, populated, promotion, canonical_
             try std.testing.expectEqual(.validating, interrupted.intent.phase);
             try std.testing.expect(interrupted.intent.previous_pointer_captured);
             try std.testing.expectEqualDeep(adopted, interrupted.intent.previous_active_relative_path);
-            const prior = interrupted.intent.previous_graph orelse return error.TestUnexpectedResult;
+            const prior = interrupted.intent.previous_graph orelse return error.TestMissingGraphRollbackCursor;
             try std.testing.expectEqual(predecessor.applied_sequence, prior.applied_sequence);
             try std.testing.expectEqual(predecessor.generation, prior.generation);
             try std.testing.expect((try db.core.loadProjectionCheckpoint(alloc, cfg.name)).generation > prior.generation);
+            stage = .pinned;
             const manager = db.core.index_manager;
             // A previous repair may already have queued a cleanup pass.
             // Its ownership must be checked again when it actually runs.
@@ -221719,6 +221723,7 @@ fn testDagFieldActivation(origin: enum { empty, populated, promotion, canonical_
         open = true;
         // Lose the successor between sampling the progress-v2 cursor
         // and sampling the repair pin. Neither sample alone is stale.
+        stage = .rewind;
         const Rollback = struct {
             database: *DB,
             repair_id: u128,
@@ -221741,6 +221746,7 @@ fn testDagFieldActivation(origin: enum { empty, populated, promotion, canonical_
             try std.testing.expect(retired.retired_through <= predecessor.applied_sequence);
         }
         const result = rollback.result orelse return error.TestUnexpectedResult;
+        errdefer std.debug.print("rollback result {any}\n", .{result});
         try std.testing.expect(!result.terminal);
         try std.testing.expect(result.attempted and result.deferred);
         {
@@ -221752,9 +221758,11 @@ fn testDagFieldActivation(origin: enum { empty, populated, promotion, canonical_
             }
             try std.testing.expect(remaining.len > 0 and remaining[0].sequence == target);
         }
+        stage = .pointer;
         const previous = try db.core.index_manager.captureActiveIndexRootPointer(cfg.name);
         defer if (previous) |path| alloc.free(path);
         try std.testing.expectEqualDeep(adopted, previous);
+        stage = .reload;
         const restored = try db.core.loadProjectionCheckpoint(alloc, cfg.name);
         try std.testing.expectEqual(predecessor.applied_sequence, restored.applied_sequence);
         try std.testing.expectEqual(predecessor.generation, restored.generation);
@@ -221762,11 +221770,14 @@ fn testDagFieldActivation(origin: enum { empty, populated, promotion, canonical_
         try std.testing.expect(db.core.graphIndex(cfg.name) != null);
         db.close();
         open = false;
+        stage = .reopen;
         db = try DB.open(alloc, source_path, options);
         open = true;
         try std.testing.expect(db.core.graphIndex(cfg.name) != null);
         try std.testing.expectEqual(target, (try db.core.loadProjectionCheckpoint(alloc, cfg.name)).applied_sequence);
+        stage = .retry;
         const completed = try db.advanceIndexRepairIntent(alloc, id, repair_completion_test_options);
+        errdefer std.debug.print("repair result {any}\n", .{completed});
         try std.testing.expect(completed.repaired);
         try std.testing.expect(!try db.hasPendingIndexRepairIntents(alloc));
     }
