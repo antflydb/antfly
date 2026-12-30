@@ -40,6 +40,7 @@ pub const cuda_source =
     \\#include "../kernels/routed_block_scaled_quantize.cuh"
     \\#include "../kernels/routed_block_scaled_combine.cuh"
     \\#include "../kernels/routed_block_scaled_activate.cuh"
+    \\#include "../kernels/routed_q8_0_projection.cuh"
     \\
     \\// Grouped training matrices preserve the original route index in order[].
     \\extern "C" __global__ void antfly_pack_routed_input_and_adjoint_bf16(
