@@ -34,7 +34,13 @@ pub fn sessionPhysicalRecoveryFailure(err: anyerror) anyerror {
         // A concurrent metadata publication can supersede the exact
         // prefix of the phase-two ACK. Reobserve the retained seal under
         // the same deadline before advancing the existing operation.
-        error.MetadataMutationNotApplied, error.CatalogGenerationChanged, error.CommitDecisionUnknown => error.MetadataMutationOutcomeUnknown,
+        // A concurrent handoff removes the operation. Only the next
+        // authenticated observation of the sealed receipt can prove it.
+        error.SqlPreparedTransactionNotFound,
+        error.MetadataMutationNotApplied,
+        error.CatalogGenerationChanged,
+        error.CommitDecisionUnknown,
+        => error.MetadataMutationOutcomeUnknown,
         else => err,
     };
 }

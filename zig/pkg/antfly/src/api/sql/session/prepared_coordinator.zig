@@ -1060,9 +1060,7 @@ const SessionAbort = struct {
 /// native locks still require several cancellation/release quanta. Finish only
 /// that persisted purpose; never rebuild its cohort or evaluate the SQL again.
 fn drainSealedSessionCompletion(server: *http.ApiHttpServer, txn_id: [16]u8, expected_seal: []const u8, abort: SessionAbort, context: local.api_operation.RequestContext) !session_completion.SealedObservation {
-    // Recovery may need several passes. Share one live client deadline
-    // across them, including re-observation after an uncertain response.
-    const bounded = try @import("session.zig").completionContext(context);
+    std.debug.assert(context.deadline_ns != null);
     const Driver = struct {
         server: *http.ApiHttpServer,
         txn_id: [16]u8,
@@ -1090,7 +1088,7 @@ fn drainSealedSessionCompletion(server: *http.ApiHttpServer, txn_id: [16]u8, exp
             try self.server.embedding_provider_runtime.io.sleep(.fromMilliseconds(1), .awake);
         }
     };
-    var driver: Driver = .{ .server = server, .txn_id = txn_id, .expected_seal = expected_seal, .abort = abort, .context = bounded };
+    var driver: Driver = .{ .server = server, .txn_id = txn_id, .expected_seal = expected_seal, .abort = abort, .context = context };
     try session_completion.drainSealedSession(&driver);
     return driver.observation;
 }
@@ -1952,33 +1950,36 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
     }
     // Exact native receipt adoption persists the terminal result before ACK.
     // Lost admission/reply and incomplete lock cleanup are owned by maintenance.
-    const completion = drainSealedSessionCompletion(server, id, bytes, rejection, context) catch |err| observe: {
+    // The initial recovery and any re-observation after a lost handoff
+    // share one cleanup budget and must authenticate the same sealed bytes.
+    const bounded = @import("session.zig").completionContext(context) catch return .{ .outcome = .unknown, .reconciliation_id = id };
+    const completion = drainSealedSessionCompletion(server, id, bytes, rejection, bounded) catch |err| observe: {
         // A deadline or lost authority still leaves the same sealed purpose
         // pending. Only an authenticated terminal journal below is definitive.
         diagnoseScopedFailure(.session, err, @errorReturnTrace());
-        var observed = (server.txn_sessions.durable.?.loadIntoControlled(server.alloc, id, context) catch return .{ .outcome = .unknown, .reconciliation_id = id }) orelse return .{ .outcome = .unknown, .reconciliation_id = id };
+        var observed = (server.txn_sessions.durable.?.loadIntoControlled(server.alloc, id, bounded) catch return .{ .outcome = .unknown, .reconciliation_id = id }) orelse return .{ .outcome = .unknown, .reconciliation_id = id };
         defer observed.deinit(server.alloc);
         break :observe session_completion.SealedObservation.fromSession(observed, bytes);
     };
-    const terminal = completion.outcome;
-    if (terminal == .unknown) return .{ .outcome = .unknown, .reconciliation_id = id };
-    const constraint_failure = if (terminal == .aborted) @import("session.zig").constraintFailure(rejection.reason) else null;
+    if (completion.outcome == .unknown) return .{ .outcome = .unknown, .reconciliation_id = id };
     // A terminal decision is durable before native lock retirement. Keep the
     // SQL command loan until its exact completion is acknowledged: otherwise a
     // successful ROLLBACK/COMMIT can leave locks visible to the next command.
-    if (!completion.acknowledged) drainSessionCompletion(server, id, context) catch |err| {
+    const acknowledged = if (completion.acknowledged) completion else drainSealedSessionCompletion(server, id, bytes, rejection, bounded) catch |err| {
         if (comptime @import("builtin").mode == .debug) std.log.debug("SQL terminal cleanup pending outcome={s} err={s} remaining_ms={?d}", .{
-            @tagName(terminal), @errorName(err), context.remainingTimeoutMs() catch 0,
+            @tagName(completion.outcome), @errorName(err), bounded.remainingTimeoutMs() catch 0,
         });
+        const aborted = completion.outcome == .aborted;
         return .{
             // A namespace change must be visible before SQL emits COMMIT. The
             // sealed decision remains authoritative and can be reconciled by ID.
-            .outcome = if (terminal == .aborted) .aborted else if (generation_cohort != null) .unknown else .committed_pending,
-            .pending_abort_cleanup = terminal == .aborted,
-            .constraint_failure = constraint_failure,
+            .outcome = if (aborted) .aborted else if (generation_cohort != null) .unknown else .committed_pending,
+            .pending_abort_cleanup = aborted,
+            .constraint_failure = if (aborted) @import("session.zig").constraintFailure(rejection.reason) else null,
             .reconciliation_id = id,
         };
     };
+    const terminal = acknowledged.outcome;
     if (generation_cohort != null and terminal == .committed_pending)
         return .{ .outcome = .unknown, .reconciliation_id = id };
     return .{ .outcome = switch (terminal) {
@@ -1987,7 +1988,7 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
         .committed_pending => .committed_pending,
         .committed_repair_required => .committed_repair_required,
         .unknown => unreachable,
-    }, .constraint_failure = constraint_failure, .reconciliation_id = id };
+    }, .constraint_failure = if (terminal == .aborted) @import("session.zig").constraintFailure(rejection.reason) else null, .reconciliation_id = id };
 }
 
 // Convert before sealing. Explicit PREPARE and session COMMIT must
