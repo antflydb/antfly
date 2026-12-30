@@ -3694,10 +3694,21 @@ pub const Adapter = struct {
         }
     };
 
-    fn activateRangeTracking(self: *Adapter, a: std.mem.Allocator, writes: @import("antfly_local_sources").api_table_write_source.TableWriteSource, table: []const u8) !void {
+    /// A connection owns a namespace, but only a captured TEMP relation
+    /// requires its signing authority. Bind activation and snapshot capture
+    /// to the same descriptor and never carry a previous table's minter.
+    fn activateRangeTracking(
+        self: *Adapter,
+        a: std.mem.Allocator,
+        writes: @import("antfly_local_sources").api_table_write_source.TableWriteSource,
+        table: []const u8,
+        persistence: ?@import("../catalog/relation_lifetimes.zig").Descriptor,
+    ) !?@import("antfly_local_sources").common_relation_owner_authority.Minter {
         var context = self.context;
-        context.sql_relation_owner_minter = try @import("../catalog/relation_lifetimes.zig").ownerMinter(self.server, context);
+        try context.ensureActive();
+        context.sql_relation_owner_minter = try @import("../catalog/relation_lifetimes.zig").ownerMinterForRelation(self.server, context, persistence);
         try writes.activateRangeTracking(a, table, context);
+        return context.sql_relation_owner_minter;
     }
 
     fn captureOneStatementSnapshot(self: *Adapter, a: std.mem.Allocator, reads: @import("antfly_local_sources").api_table_read_source.TableReadSource, table: catalog.Table) !@import("antfly_local_sources").api_table_read_source.RelationalStatementSnapshot {
@@ -3782,12 +3793,11 @@ pub const Adapter = struct {
         }
         const reads = self.server.table_reads orelse return error.SqlStatementSnapshotRequired;
         const writes = self.server.table_writes orelse return error.SqlRangeTrackingRequired;
-        var targets: std.ArrayList(@import("antfly_local_sources").api_table_read_source.RelationalSnapshotTarget) = .empty;
+        var targets = try std.ArrayList(@import("antfly_local_sources").api_table_read_source.RelationalSnapshotTarget).initCapacity(a, native_tables);
         for (cohort.tables) |table| {
-            try self.context.ensureActive();
             if (table.external or (exporting and table.sql_persistence != null)) continue;
-            try targets.append(a, .{ .relation_owner_minter = try @import("../catalog/relation_lifetimes.zig").ownerMinterForRelation(self.server, self.context, table.sql_persistence), .table = table.table, .schema_version = table.schema_version, .table_id = table.id });
-            try self.activateRangeTracking(a, writes, table.table);
+            const minter = try self.activateRangeTracking(a, writes, table.table, table.sql_persistence);
+            targets.appendAssumeCapacity(.{ .relation_owner_minter = minter, .table = table.table, .schema_version = table.schema_version, .table_id = table.id });
         }
         self.statistics_reads_started = true;
         const snapshot = reads.openRelationalSnapshotCohort(self.server.alloc, targets.items, .read_index, self.context.cancellation, (try self.context.platformDeadline()).deadline_ns) catch |err| return physicalReadAdmissionError(self.context, err);
@@ -3939,7 +3949,7 @@ pub const Adapter = struct {
                     // observed, then replace the stale cut. Once a view exists we
                     // must never silently mix two cuts within one SQL statement.
                     const writes = self.server.table_writes orelse return err;
-                    try self.activateRangeTracking(temporary, writes, bound_table);
+                    _ = try self.activateRangeTracking(temporary, writes, bound_table, request.table.sql_persistence);
                     const reads = self.server.table_reads orelse return error.SqlStatementSnapshotRequired;
                     const replacement = self.captureOneStatementSnapshot(alloc, reads, request.table) catch |read_err| return physicalReadAdmissionError(self.context, read_err);
                     snapshot.deinit();
@@ -4188,7 +4198,7 @@ pub const Adapter = struct {
             const writes = self.server.table_writes orelse return error.SqlRangeTrackingRequired;
             for (tables.items) |table| {
                 try self.verify(owned, table);
-                try writes.activateRangeTracking(owned, table.physical_name, self.context);
+                _ = try self.activateRangeTracking(owned, writes, table.physical_name, table.sql_persistence);
             }
         }
         // Resolve physical capture requirements before spending proof work.
@@ -4534,7 +4544,7 @@ pub const Adapter = struct {
             for (requests) |request| {
                 if ((try activated.getOrPut(temporary, request.table.physical_name)).found_existing) continue;
                 try self.verify(temporary, request.table);
-                try self.activateRangeTracking(temporary, writes, request.table.physical_name);
+                _ = try self.activateRangeTracking(temporary, writes, request.table.physical_name, request.table.sql_persistence);
             }
             break :blk read_source.openRelationalStatement(alloc, scans, .read_index) catch |read_err| return physicalReadAdmissionError(self.context, read_err);
         };
