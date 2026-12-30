@@ -17,6 +17,7 @@
 //! Transfer uses bounded authenticated chunks, then one immutable manifest.
 //! Restored filesystem trees are disposable caches of that durable authority.
 const std = @import("std");
+const record_json = @import("antfly-json").internal;
 const local = @import("antfly_local_sources");
 const cut = local.storage_db_native_query_cut;
 const port = local.storage_db_native_query_cut_repository;
@@ -279,7 +280,7 @@ pub const Repository = struct {
     fn reserveLocal(self: *Repository, a: A, io: std.Io, root: []const u8, request: cut.Request, namespace: Namespace, mode: Reservation, cancellation: Cancellation) !void {
         const path = try std.fs.path.join(a, &.{ root, "query-cut.json" });
         const bytes = try local.storage_db_native_backup.readFileAlloc(a, io, path, max_manifest_bytes);
-        const manifest = try std.json.parseFromSliceLeaky(cut.Manifest, a, bytes, .{});
+        const manifest = try record_json.parseFromSliceLeaky(cut.Manifest, a, bytes, .{});
         try self.reserveInventory(a, request, namespace, manifest.files, mode, cancellation);
     }
     /// Filesystem repositories retain sealed files by inode, without hashing or
@@ -498,7 +499,7 @@ pub const Repository = struct {
         defer a.free(manifest_path);
         const bytes = try local.storage_db_native_backup.readFileAlloc(a, io, manifest_path, max_manifest_bytes);
         defer a.free(bytes);
-        var parsed = try std.json.parseFromSlice(cut.Manifest, a, bytes, .{});
+        var parsed = try record_json.parseFromSlice(cut.Manifest, a, bytes, .{});
         defer parsed.deinit();
         const staging = try std.fmt.allocPrint(a, "{s}.staging", .{target});
         defer a.free(staging);
@@ -519,7 +520,7 @@ pub const Repository = struct {
         const to_manifest = try std.fs.path.join(a, &.{ staging, "query-cut.json" });
         defer a.free(to_manifest);
         _ = try cut.validateRetainedWithSourceProof(a, io, source, request, namespace, source_retained_until_ms, cancellation);
-        const rebound = if (request.expires_ms == replacement.expires_ms and std.mem.eql(u8, request.id, replacement.id)) bytes else try std.json.Stringify.valueAlloc(a, cut.Manifest{ .request = replacement, .namespace = namespace, .sequence = parsed.value.sequence, .files = parsed.value.files, .reuse_digest = parsed.value.reuse_digest }, .{});
+        const rebound = if (request.expires_ms == replacement.expires_ms and std.mem.eql(u8, request.id, replacement.id)) bytes else try record_json.valueAlloc(a, cut.Manifest{ .request = replacement, .namespace = namespace, .sequence = parsed.value.sequence, .files = parsed.value.files, .reuse_digest = parsed.value.reuse_digest }, .{});
         defer if (rebound.ptr != bytes.ptr) a.free(rebound);
         _ = try local.storage_db_native_backup.writeFileDurable(io, to_manifest, rebound);
         try cut.validate(a, io, staging, replacement, namespace, cancellation);
@@ -613,7 +614,7 @@ pub const Repository = struct {
         defer a.free(path);
         const bytes = try local.storage_db_native_backup.readFileAlloc(a, io, path, max_manifest_bytes);
         defer a.free(bytes);
-        var manifest = try std.json.parseFromSlice(cut.Manifest, a, bytes, .{});
+        var manifest = try record_json.parseFromSlice(cut.Manifest, a, bytes, .{});
         defer manifest.deinit();
         return .{ .sequence = manifest.value.sequence, .digest = digest, .manifest_checksum = manifestChecksum(bytes) };
     }
@@ -656,7 +657,7 @@ pub const Repository = struct {
             error.FileNotFound => return null,
             else => return err,
         };
-        const alias = std.json.parseFromSliceLeaky(LinkedAlias, a, bytes, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) err else error.CatalogGenerationChanged;
+        const alias = record_json.parseFromSliceLeaky(LinkedAlias, a, bytes, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) err else error.CatalogGenerationChanged;
         var bound = request;
         bound.indexes = alias.indexes;
         if (alias.version != 1 or !std.mem.eql(u8, alias.kind, linked_alias_kind) or !alias.namespace.eql(namespace) or !std.mem.eql(u8, alias.id, request.id) or alias.table_id != request.table_id or alias.expires_ms != request.expires_ms or !bound.indexesEqual(request)) return error.CatalogGenerationChanged;
@@ -750,7 +751,7 @@ pub const Repository = struct {
         const alias_path = try std.fmt.allocPrint(a, "{s}.alias", .{target});
         try durable.ensure(a, io, std.fs.path.dirname(alias_path).?);
         const checksum = std.fmt.bytesToHex(held.manifest_checksum, .lower);
-        const bytes = try std.json.Stringify.valueAlloc(a, LinkedAlias{ .namespace = namespace, .id = request.id, .table_id = request.table_id, .expires_ms = request.expires_ms, .indexes = request.indexes, .physical_id = source.request.id, .physical_expires_ms = source.request.expires_ms, .manifest_checksum = &checksum }, .{});
+        const bytes = try record_json.valueAlloc(a, LinkedAlias{ .namespace = namespace, .id = request.id, .table_id = request.table_id, .expires_ms = request.expires_ms, .indexes = request.indexes, .physical_id = source.request.id, .physical_expires_ms = source.request.expires_ms, .manifest_checksum = &checksum }, .{});
         linked_gc.replaceFileDurable(a, io, alias_path, bytes) catch |err| {
             // No alias existed under the publication lock. Remove a rename
             // whose directory sync failed before admitting another reader.
@@ -810,7 +811,7 @@ pub const Repository = struct {
         errdefer lease_file.close(io);
         if (!try lease_file.tryLock(io, .shared)) return error.QueryCandidateBudgetExceeded;
         const bytes = try local.storage_db_native_backup.readFileAlloc(a, io, try std.fs.path.join(a, &.{ physical, "query-cut.json" }), max_manifest_bytes);
-        const manifest = try std.json.parseFromSliceLeaky(cut.Manifest, a, bytes, .{});
+        const manifest = try record_json.parseFromSliceLeaky(cut.Manifest, a, bytes, .{});
         try control.token().check();
         const reader = try port.remote_storage.Reader.createLinkedWithExecutor(self.a, executor, root, physical, manifest.files, lease_file, control);
         return reader.lease();
@@ -863,7 +864,7 @@ pub const Repository = struct {
             else => return err,
         };
         const bytes = try local.storage_db_native_backup.readFileAlloc(a, receiver.io(), try std.fs.path.join(a, &.{ generation.root, "query-cut.json" }), max_manifest_bytes);
-        const manifest = try std.json.parseFromSliceLeaky(cut.Manifest, a, bytes, .{});
+        const manifest = try record_json.parseFromSliceLeaky(cut.Manifest, a, bytes, .{});
         return manifest.sequence == sequence;
     }
     fn collectLinked(self: *Repository, state: *CollectionState, namespace: Namespace, now: u64, budget: usize, cancellation: Cancellation) !linked_gc.Page {
@@ -945,7 +946,7 @@ pub const Repository = struct {
     }
     fn checkedManifest(a: A, bytes: []const u8, request: cut.Request, namespace: Namespace) !Manifest {
         try request.validate(cut.nowMs());
-        const manifest = std.json.parseFromSliceLeaky(Manifest, a, bytes, .{ .allocate = .alloc_always }) catch return error.CatalogGenerationChanged;
+        const manifest = record_json.parseFromSliceLeaky(Manifest, a, bytes, .{ .allocate = .alloc_always }) catch return error.CatalogGenerationChanged;
         if (manifest.version != 1 or !manifest.namespace.eql(namespace) or manifest.request.table_id != request.table_id or manifest.request.expires_ms != request.expires_ms or !std.mem.eql(u8, manifest.request.id, request.id) or manifest.files.len > local.storage_db_native_backup_seal.max_files) return error.CatalogGenerationChanged;
         if (!manifest.request.indexesEqual(request)) return error.CatalogGenerationChanged;
         var total: u64 = 0;
@@ -1418,7 +1419,7 @@ pub const Repository = struct {
         } else |err| if (err != error.CatalogGenerationChanged) return err;
         try cut.validate(a, io, root, request, namespace, cancellation);
         const bytes = try local.storage_db_native_backup.readFileAlloc(a, io, try std.fmt.allocPrint(a, "{s}/query-cut.json", .{root}), max_manifest_bytes);
-        const pinned = try std.json.parseFromSliceLeaky(cut.Manifest, a, bytes, .{});
+        const pinned = try record_json.parseFromSliceLeaky(cut.Manifest, a, bytes, .{});
         var store = self.store.artifactStore();
         const generation_domain = try self.domain(a, namespace);
         // Immutable SST/vector extents share one expiring chunk set across
@@ -1493,7 +1494,7 @@ pub const Repository = struct {
             _ = try local.storage_db_native_backup.writeFileDurable(io, cache_path, cache_bytes);
         }
         try cut.validate(a, io, root, request, namespace, cancellation);
-        const manifest = try std.json.Stringify.valueAlloc(a, Manifest{ .request = request, .namespace = namespace, .sequence = pinned.sequence, .files = files.items }, .{});
+        const manifest = try record_json.valueAlloc(a, Manifest{ .request = request, .namespace = namespace, .sequence = pinned.sequence, .files = files.items }, .{});
         if (manifest.len > max_manifest_bytes) return error.QueryCandidateBudgetExceeded;
         try cancellation.check();
         var result = self.commitChunkedManifest(a, request, namespace, manifest, cancellation) catch |err| {
@@ -1545,7 +1546,7 @@ pub const Repository = struct {
             // A committed generation or an alias of one both bind the id.
             if (try self.resolveLinked(a, io, request, namespace)) |generation| {
                 const value = try local.storage_db_native_backup.readFileAlloc(a, io, try std.fs.path.join(a, &.{ generation.root, "query-cut.json" }), max_manifest_bytes);
-                const committed = std.json.parseFromSliceLeaky(cut.Manifest, a, value, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) err else error.CatalogGenerationChanged;
+                const committed = record_json.parseFromSliceLeaky(cut.Manifest, a, value, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) err else error.CatalogGenerationChanged;
                 try cut.validateManifestBinding(committed, generation.request, namespace);
                 return true;
             }
@@ -1563,7 +1564,7 @@ pub const Repository = struct {
         const checkpoint = try std.json.parseFromSliceLeaky(port.CheckpointReference, a, bytes, .{ .allocate = .alloc_always });
         const authority = try self.domain(a, namespace);
         if (checkpoint.version != 1 or !checkpoint.namespace.eql(namespace) or !std.mem.eql(u8, &authority, &checkpoint.authority)) return error.CatalogGenerationChanged;
-        const manifest = try std.json.Stringify.valueAlloc(a, Manifest{ .request = request, .namespace = namespace, .sequence = checkpoint.sequence, .files = checkpoint.files }, .{});
+        const manifest = try record_json.valueAlloc(a, Manifest{ .request = request, .namespace = namespace, .sequence = checkpoint.sequence, .files = checkpoint.files }, .{});
         if (manifest.len > max_manifest_bytes) return error.QueryCandidateBudgetExceeded;
         _ = try checkedManifest(a, manifest, request, namespace);
         for (checkpoint.files) |file| for (file.chunks) |chunk| {
@@ -1671,7 +1672,7 @@ pub const Repository = struct {
             if (scope.fencingToken() <= request.expires_ms or scope.fencingToken() > request.expires_ms +| 3 * cache_window_ms) return null;
         };
         try self.reserveInventory(a, request, namespace, manifest.files, .chunked, cancellation);
-        const replacement = try std.json.Stringify.valueAlloc(a, Manifest{ .request = request, .namespace = namespace, .sequence = proof.sequence, .files = manifest.files }, .{});
+        const replacement = try record_json.valueAlloc(a, Manifest{ .request = request, .namespace = namespace, .sequence = proof.sequence, .files = manifest.files }, .{});
         if (replacement.len > max_manifest_bytes) return error.QueryCandidateBudgetExceeded;
         _ = try checkedManifest(a, replacement, request, namespace);
         try cancellation.check();
@@ -1768,7 +1769,7 @@ pub const Repository = struct {
         // remote references to those sealed local files before publication so
         // the replacement owner's first capture does not re-upload them.
         const restored_bytes = try local.storage_db_native_backup.readFileAlloc(a, io, try std.fmt.allocPrint(a, "{s}/query-cut.json", .{staging}), max_manifest_bytes);
-        const restored = try std.json.parseFromSliceLeaky(cut.Manifest, a, restored_bytes, .{});
+        const restored = try record_json.parseFromSliceLeaky(cut.Manifest, a, restored_bytes, .{});
         for (restored.files) |file| {
             try cancellation.check();
             const remote = for (manifest.files) |candidate| {
@@ -1790,6 +1791,34 @@ pub const Repository = struct {
         if (std.fs.path.dirname(root)) |parent| try fs.syncDirPortable(io, parent);
     }
 };
+
+test "external lake native manifests and aliases retain their persisted JSON encoding" {
+    const a = std.testing.allocator;
+    const ns: Namespace = .{ .table_id = 7, .shard_id = 2, .range_id = 3 };
+    const request: cut.Request = .{ .id = "query-12345678", .table_id = 7, .expires_ms = 1234567 };
+    inline for (.{
+        cut.Manifest{ .request = request, .namespace = ns, .sequence = 12, .files = &.{.{ .path = "docs", .size = 42, .inode = 1, .mtime_ns = 100 }} },
+        Manifest{ .request = request, .namespace = ns, .sequence = 12, .files = &.{} },
+        Repository.LinkedAlias{
+            .namespace = ns,
+            .id = request.id,
+            .table_id = 7,
+            .expires_ms = request.expires_ms,
+            .physical_id = "physical",
+            .physical_expires_ms = 1240000,
+            .manifest_checksum = "abc",
+            .indexes = &.{ "text", "vectors" },
+        },
+    }) |value| {
+        const original = try std.json.Stringify.valueAlloc(a, value, .{});
+        defer a.free(original);
+        const restored = try record_json.parseFromSlice(@TypeOf(value), a, original, .{ .allocate = .alloc_always });
+        defer restored.deinit();
+        const encoded = try record_json.valueAlloc(a, restored.value, .{});
+        defer a.free(encoded);
+        try std.testing.expectEqualStrings(original, encoded);
+    }
+}
 
 test "external lake native oversized optional chunks do not allocate an uncachable copy" {
     const a = std.testing.allocator;
