@@ -53,13 +53,8 @@ pub fn metalProjectorProviderSlotsAllowed() bool {
     return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PROJECTOR_PROVIDER_SLOTS", true);
 }
 
-/// Explicit values, including off/invalid values, override automatic policy.
 /// Probe only the same default device used by CudaContext; no context or model
 /// allocation is created. Unknown devices retain the compatibility route.
-pub fn explicitSelection() ?Projection {
-    const value = platform.env.getenv("ANTFLY_INFERENCE_CUDA_GEMMA4_NATIVE_PLAN") orelse return null;
-    return std.meta.stringToEnum(Projection, value);
-}
 var default_device: std.atomic.Value(u8) = .init(0);
 fn qualifiedDefaultDevice() bool {
     if (comptime !@import("build_options").enable_cuda) return false;
@@ -81,7 +76,6 @@ fn automaticProjection(major: i32, minor: i32) ?Projection {
     return if (major == 12 and minor == 1) .bf16_donors else null;
 }
 pub fn selected() ?Projection {
-    if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_GEMMA4_NATIVE_PLAN") != null) return explicitSelection();
     return if (qualifiedDefaultDevice()) .bf16_donors else null;
 }
 
@@ -161,14 +155,14 @@ pub const Plan = struct {
 
     pub fn resolve(config: Config) ?Plan {
         const projection = selected() orelse return null;
-        if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_GEMMA4_NATIVE_PLAN") == null and !automaticGeometry(config)) return null;
+        if (!automaticGeometry(config)) return null;
         return .{
             .projection = projection,
-            .automatic = platform.env.getenv("ANTFLY_INFERENCE_CUDA_GEMMA4_NATIVE_PLAN") == null,
+            .automatic = true,
             .geometry = Geometry.resolve(config) orelse return null,
             .wide_f32_vendor = true,
             .flash_prefill = true,
-            .capture_prefill = (platform.env.getenv("ANTFLY_INFERENCE_CUDA_GEMMA4_NATIVE_PLAN") == null and config.num_key_value_heads == 2 and qualifiedDefaultDevice()),
+            .capture_prefill = (config.num_key_value_heads == 2 and qualifiedDefaultDevice()),
             .trace_prefill = false,
             .warp_decode = true,
             .vision_f16 = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_VISION_F16", true),

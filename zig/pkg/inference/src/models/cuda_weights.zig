@@ -716,9 +716,8 @@ pub const LoadOptions = struct {
 pub fn nativeExecutionPlan(prepared: *const host_weights.PreparedWeights, options: LoadOptions) ?@import("../execution/gemma4_native_plan.zig").Plan {
     if (std.meta.activeTag(prepared.architecture) != .gpt) return null;
     const policy = @import("../execution/gemma4_native_plan.zig");
-    const explicit = platform.env.getenv("ANTFLY_INFERENCE_CUDA_GEMMA4_NATIVE_PLAN") != null;
     const automatic = options.allow_automatic_plan and policy.automaticArtifact(prepared.architecture.gpt, if (prepared.weights.tensor_store) |store| store.ggufFile() else null);
-    return if (explicit or automatic) policy.Plan.resolve(prepared.architecture.gpt) else null;
+    return if (automatic) policy.Plan.resolve(prepared.architecture.gpt) else null;
 }
 
 pub fn prepare(

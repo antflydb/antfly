@@ -19726,8 +19726,7 @@ pub const Node = struct {
             effective_compiled_partition_backend == null and !backend_selection.graph_mode_requested and !graphModeEnabled() and
             effective_draft_model_name == null and auto_draft_sibling == null and !config.speculation_requested and
             !config.prompt_cache_enabled and !generateMessagesHaveMedia(effective_messages) and
-            @import("../architectures/gpt.zig").plainKvServes(&gpt_config) and
-            platform.env.getenvBoolDefault("ANTFLY_INFERENCE_PLANNED_BATCH", true);
+            @import("../architectures/gpt.zig").plainKvServes(&gpt_config);
         const cooperative = cooperative_cuda or planned_cooperative;
         if (cooperative_cuda and self.config.generation_batching.mode == .on and self.config.generation_batching.max_step_items > model.session.executionCapabilities().max_batch_rows)
             return ctx.status(400).json(.{ .@"error" = "UNQUALIFIED_COOPERATIVE_BATCH", .message = "Requested row count exceeds the backend cooperative decode-batching capability" });

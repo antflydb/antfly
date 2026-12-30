@@ -803,7 +803,6 @@ pub fn withNativeAuxiliaryAdmissionForPolicy(man: manifest_mod.ModelManifest, ba
     // fall back under pressure. A requested BF16 plan must fund its storage.
     const native_plan = @import("../execution/gemma4_native_plan.zig");
     if (backend == .cuda and man.gguf_path != null and native_plan.selected() == .bf16_donors) {
-        const explicit = native_plan.explicitSelection() == .bf16_donors;
         // A standalone GGUF has no directory manifest. Use its selected
         // file path just as the native loader does for architecture lookup.
         const root = man.source_root orelse man.gguf_path.?;
@@ -813,20 +812,10 @@ pub fn withNativeAuxiliaryAdmissionForPolicy(man: manifest_mod.ModelManifest, ba
             store.deinit();
         }
         const arch = try @import("../architectures/model_definition.zig").detectArchitectureWithGgufFile(man.allocator, root, man, store.ggufFile());
-        if (arch == .gpt and (explicit or native_plan.automaticArtifact(arch.gpt, store.ggufFile()))) admitted: {
-            const selected = native_plan.Geometry.resolve(arch.gpt) orelse break :admitted;
-            {
-                result.automatic_cuda_plan_unfunded = !explicit;
-                break :admitted;
-            }
-            const mirrors = try selected.mirroredBf16Bytes(store.ggufFile() orelse break :admitted);
-            if (!explicit) {
-                result.optional_cuda_peak_weight_bytes = mirrors;
-                result.optional_cuda_resident_weight_bytes = mirrors;
-            }
-            result.peak.backend_weight_bytes = try std.math.add(usize, result.peak.backend_weight_bytes, mirrors);
-            result.resident.backend_weight_bytes = try std.math.add(usize, result.resident.backend_weight_bytes, mirrors);
-        }
+        // Projections read the quantized weights through int8 tiles, so the
+        // automatic plan funds no BF16 mirror.
+        if (arch == .gpt and native_plan.automaticArtifact(arch.gpt, store.ggufFile()) and native_plan.Geometry.resolve(arch.gpt) != null)
+            result.automatic_cuda_plan_unfunded = true;
     }
     if (backend == .cuda and host_ple and man.gguf_path != null) {
         const host_bytes = try session_factory.cudaPleHostBytesForPolicy(man.allocator, man.source_root orelse std.fs.path.dirname(man.gguf_path.?) orelse ".", man, host_ple);
@@ -1409,7 +1398,7 @@ test "automatic native load admission uses parsed inventory independent of gener
     const platform = @import("antfly_platform");
     const path = platform.env.getenv("ANTFLY_CUDA_NATIVE_MODEL") orelse return error.SkipZigTest;
     const native_plan = @import("../execution/gemma4_native_plan.zig");
-    if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_GEMMA4_NATIVE_PLAN") != null or native_plan.selected() != .bf16_donors) return error.SkipZigTest;
+    if (native_plan.selected() != .bf16_donors) return error.SkipZigTest;
     var manifest = try manifest_mod.loadFromDir(std.testing.allocator, path);
     defer manifest.deinit();
     // The discovery hint must not grant or withhold eligibility. Keep the

@@ -2001,17 +2001,12 @@ pub const PlanCompute = struct {
     }
 
     /// How many calls a command frame encodes before the device is handed
-    /// them. `ANTFLY_INFERENCE_PLAN_STREAM_NODES` overrides it; 0 keeps each
-    /// frame whole until it is submitted.
+    /// them; 0 keeps each frame whole until it is submitted.
     fn streamInterval(self: *PlanCompute) usize {
         if (self.stream_interval) |interval| return interval;
         const default_interval: usize = 32;
-        const interval = if (platform.env.getenv("ANTFLY_INFERENCE_PLAN_STREAM_NODES")) |value|
-            std.fmt.parseInt(usize, value, 10) catch default_interval
-        else
-            default_interval;
-        self.stream_interval = interval;
-        return interval;
+        self.stream_interval = default_interval;
+        return default_interval;
     }
 
     /// `ANTFLY_INFERENCE_PLAN_TRACE_SEGMENTS=<n>` logs each segment of the

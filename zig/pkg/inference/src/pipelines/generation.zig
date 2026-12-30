@@ -3757,7 +3757,7 @@ pub const NativeGenerationPipeline = struct {
         // too, so scheduled requests reserve ahead like a lone planned step.
         const scheduled_step = self.plannedStepServes() and self.execution_lock != null and self.scheduler_lease != null;
         decode_state.kv_reserve_ahead_tokens = if (!use_lookup and (self.plainKvEnabled() or scheduled_step))
-            platform.env.getenvUsize("ANTFLY_INFERENCE_PLANNED_STEP_RESERVE_TOKENS") orelse self.cb.traits().planned_step_reserve_tokens
+            self.cb.traits().planned_step_reserve_tokens
         else
             0;
         try decoder_storage.validateSelectedTokenBudget(config.kv_cache_mode == .select_v1, max_seq, config.kv_protected_spans);
