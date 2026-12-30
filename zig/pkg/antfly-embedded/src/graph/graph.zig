@@ -7067,6 +7067,33 @@ pub const GraphIndex = struct {
         }
     }
 
+    // Only these derived node counts, typed postings and metric plans
+    // can be discarded when rebuilding from reverse adjacency. All other
+    // metadata stays authoritative, including paired read epochs, producer
+    // membership, contributions, deadlines, intents and topology pins.
+    // Sorted ranges let a bounded page seek past entire durable namespaces.
+    const counter_rebuild_targets = [_]struct { key: []const u8, prefix: bool = false }{
+        .{ .key = graph_metric_filter_plan_prefix, .prefix = true },
+        .{ .key = graph_metric_partition_census_key },
+        .{ .key = graph_metric_partition_plan_key },
+        .{ .key = graph_metric_partition_plan_key ++ "/", .prefix = true },
+        .{ .key = typed_edges.prefix, .prefix = true },
+        .{ .key = typed_edges.active_key },
+        .{ .key = typed_edges.cursor_key },
+        .{ .key = typed_edges.ready_key },
+        .{ .key = graph_metric_type_epoch_floor_key },
+        .{ .key = graph_metric_type_epochs_prefix, .prefix = true },
+        .{ .key = typed_edges.node_prefix, .prefix = true },
+        .{ .key = "meta:node_ref:", .prefix = true },
+    };
+
+    comptime {
+        for (counter_rebuild_targets[1..], 0..) |target, i| {
+            if (std.mem.order(u8, counter_rebuild_targets[i].key, target.key) != .lt)
+                @compileError("counter rebuild targets must be strictly ordered");
+        }
+    }
+
     // §3.2a audit: stays durable -- see `rebuildCounterMetadata`'s note above.
     fn rebuildCounterPage(self: *GraphIndex) !bool {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
@@ -7084,51 +7111,45 @@ pub const GraphIndex = struct {
             phase = progress[0];
             var cursor = try read.openCursor();
             defer cursor.close();
-            var item = if (progress.len > 1) try cursor.seekAtOrAfter(progress[1..]) else if (phase == 0) try cursor.seekAtOrAfter(graph_meta_prefix) else try cursor.first();
+            var target_index: usize = 0;
+            var item = if (progress.len > 1)
+                try cursor.seekAtOrAfter(progress[1..])
+            else if (phase == 0)
+                try cursor.seekAtOrAfter(counter_rebuild_targets[0].key)
+            else
+                try cursor.first();
             if (item) |entry| if (std.mem.eql(u8, entry.key, progress[1..])) {
                 item = try cursor.next();
             };
             var bytes: usize = 0;
-            while (item) |entry| {
-                if (phase == 0 and !std.mem.startsWith(u8, entry.key, graph_meta_prefix)) {
-                    item = null;
-                    break;
-                }
-                // Published scores are immutable and stay available as stale.
-                // Skip their entire namespace without scanning every score.
-                if (phase == 0 and std.mem.startsWith(u8, entry.key, graph_metric_key_prefix)) {
-                    item = try cursor.seekAtOrAfter("meta:metric;");
-                    continue;
-                }
-                if (phase == 0 and std.mem.startsWith(u8, entry.key, relationship_owner_prefix)) {
-                    item = try cursor.seekAtOrAfter("meta:relationship_owner:v1;");
-                    continue;
-                }
-                // Lifecycle ownership is durable, including monotonic score
-                // epochs, retired scores, failed-job/deletion cleanup cursors,
-                // and operator intent for metrics no longer in the config.
-                // Do not scan large job namespaces merely to preserve them.
-                if (phase == 0 and std.mem.startsWith(u8, entry.key, graph_metric_control_key_prefix)) {
-                    item = try cursor.seekAtOrAfter("meta:metric_control;");
-                    continue;
-                }
-                if (phase == 1 and std.mem.startsWith(u8, entry.key, graph_meta_prefix)) {
+            scan_rows: while (item) |entry| {
+                if (phase == 0) {
+                    // A restarted page can begin inside any target, or in a
+                    // gap left by the previous page's last deletion.
+                    while (target_index < counter_rebuild_targets.len) : (target_index += 1) {
+                        const target = counter_rebuild_targets[target_index];
+                        if (target.prefix and std.mem.startsWith(u8, entry.key, target.key)) break;
+                        switch (std.mem.order(u8, entry.key, target.key)) {
+                            .lt => {
+                                item = try cursor.seekAtOrAfter(target.key);
+                                continue :scan_rows;
+                            },
+                            .eq => break,
+                            .gt => {},
+                        }
+                    }
+                    if (target_index == counter_rebuild_targets.len) {
+                        item = null;
+                        break;
+                    }
+                } else if (std.mem.startsWith(u8, entry.key, graph_meta_prefix)) {
                     item = try cursor.seekAtOrAfter("meta;");
                     continue;
                 }
                 if (keys.items.len == maintenance.max_records or (keys.items.len > 0 and bytes +| entry.key.len > maintenance.max_bytes)) break;
                 last = try temp.dupe(u8, entry.key);
-                // Counter repair cannot recreate the forward/reverse commit
-                // pair or the reverse rebuild epoch used to fence old cursors.
-                if (phase == 1 or (!std.mem.eql(u8, entry.key, maintenance.counters_key) and
-                    !std.mem.eql(u8, entry.key, graph_read_generation_key) and !std.mem.eql(u8, entry.key, graph_reverse_read_generation_key) and
-                    !std.mem.eql(u8, entry.key, graph_edge_count_key) and !std.mem.eql(u8, entry.key, graph_node_count_key) and
-                    !std.mem.eql(u8, entry.key, graph_edge_generation_key) and !std.mem.eql(u8, entry.key, "meta:relationship_ids:v1") and !std.mem.eql(u8, entry.key, topology_task_incarnation_key) and
-                    !std.mem.eql(u8, entry.key, maintenance.range_key) and !std.mem.eql(u8, entry.key, maintenance.ownership_key)))
-                {
-                    try keys.append(temp, last);
-                    bytes +|= entry.key.len;
-                }
+                try keys.append(temp, last);
+                bytes +|= entry.key.len;
                 item = try cursor.next();
             }
             complete = item == null;
@@ -39940,6 +39961,89 @@ test "graph maintenance reverse rebuild preserves the paired epoch and fences ol
         defer page.deinit(a);
         try std.testing.expectEqual(@as(usize, 1), page.edges.len);
     }
+}
+
+test "graph maintenance interrupted encrypted counter repair preserves producer policy and expiry" {
+    const a = std.testing.allocator;
+    const Directory = @import("../common/test_directory.zig").TestDirectory;
+    var forward = try Directory.init("graph-repair-forward");
+    defer forward.cleanup();
+    var reverse = try Directory.init("graph-repair-reverse");
+    defer reverse.cleanup();
+    var parent = lsm_backend.WalProtection.initForDirectory(std.testing.io, &@splat(0x35), @splat(0xc1));
+    defer parent.deinit();
+    parent.index_format = .graph;
+    const opts: GraphIndexOptions = .{ .directory_parent = &parent, .ttl_duration_ns = 100 };
+    var prior: EdgeScanCursor = .{ .direction = .out, .type_index = 0, .edge_type = @constCast("links"), .adjacent_key = @constCast("b") };
+    {
+        var g = try GraphIndex.openWithPrivateStores(a, forward.path().ptr, reverse.path().ptr, "g", opts);
+        defer g.abandonAfterCrash();
+        try g.batchApply(&.{
+            .{ .source = "a", .target = "b", .edge_type = "links", .owner = "doc:b", .weight = 3, .ttl_created_ns = 75 },
+            .{ .source = "a", .target = "b", .edge_type = "links", .owner = "doc:a", .weight = 2, .ttl_created_ns = 10 },
+        }, &.{});
+        try g.replaceContributionSnapshots(&.{
+            .{
+                .source = "a",
+                .target = "b",
+                .edge_type = "links",
+                .owner = "doc:a",
+                .contributions = &.{.{ .state_key = "primary", .source_priority = 0, .weight = 2, .created_at = 0, .updated_at = 0, .ttl_created_ns = 10, .metadata_json = "" }},
+            },
+            .{
+                .source = "a",
+                .target = "b",
+                .edge_type = "links",
+                .owner = "doc:b",
+                .contributions = &.{.{ .state_key = "fallback", .source_priority = 1, .weight = 3, .created_at = 0, .updated_at = 0, .ttl_created_ns = 75, .metadata_json = "" }},
+            },
+        });
+        try g.publishContributionOrderingReady();
+        try g.publishArtifactRebuildSequence(42);
+        try g.sync(true);
+        {
+            var read = try g.beginEdgeReadContextWithProof(.both);
+            defer read.deinit();
+            read.bindContinuation(&prior);
+            try read.validateContinuation(prior);
+        }
+        // Interrupt after metadata cleanup, before the reverse scan can
+        // reconstruct node counts. No clean close can repair the damage.
+        test_abort_counter_rebuild_after_pages = 1;
+        defer test_abort_counter_rebuild_after_pages = null;
+        try std.testing.expectError(error.TestInjectedBackfillFailure, g.rebuildReverseFromOwnedOutgoingEdges(a, "", ""));
+    }
+    var g = try GraphIndex.openWithPrivateStores(a, forward.path().ptr, reverse.path().ptr, "g", opts);
+    defer g.close();
+    try std.testing.expectEqual(@as(u64, 1), g.edge_count);
+    try std.testing.expectEqual(@as(u64, 2), g.node_count);
+    try std.testing.expectEqual(@as(u64, 42), try g.artifactRebuildSequence());
+    try std.testing.expect(try g.contributionOrderingReady());
+    try std.testing.expectEqual(@as(?u64, 110), try g.nextContributionExpirationAtOrAfter(0));
+    try std.testing.expectEqual(@as(?u64, 175), try g.nextContributionExpirationAtOrAfter(111));
+    var pinned = try g.retainEdgeReadWithProof(.both);
+    defer pinned.deinit();
+    try std.testing.expectEqual(prior.read_generation, pinned.context.read_generation);
+    try std.testing.expect(pinned.context.reverse_generation > prior.reverse_generation.?);
+    try std.testing.expectError(error.TopologyChanged, pinned.context.validateContinuation(prior));
+
+    // At the same physical cut, the expired winner must yield to doc:b.
+    // Access must still require the real producers, never just entity "a".
+    var page = try pinned.getPageDirected(a, "a", &.{"links"}, .out, null, .{ .max_edges = 4, .max_owned_bytes = 16384 }, 111);
+    defer page.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), page.edges.len);
+    try std.testing.expectEqual(@as(f64, 3), page.edges[0].weight);
+    const owners = try pinned.policyOwners(a, page.edges, 16384, 128);
+    defer {
+        for (owners.documents) |group| {
+            for (group) |owner| a.free(owner);
+            a.free(group);
+        }
+        a.free(owners.documents);
+    }
+    try std.testing.expectEqual(@as(usize, 2), owners.documents[0].len);
+    try std.testing.expectEqualStrings("doc:a", owners.documents[0][0]);
+    try std.testing.expectEqualStrings("doc:b", owners.documents[0][1]);
 }
 
 test "graph maintenance counter repair preserves score epochs and retirement ownership" {
