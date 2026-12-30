@@ -503,6 +503,13 @@ fn pass(db: anytype, manager: *Manager, rows: usize, answers: []Result, comptime
     var before = try Snapshot.sample();
     const stride = answers.len / 4;
     const callers = platform.env.getenvUsize("ANTFLY_BENCH_PASSAGE_CALLERS") orelse 1;
+    // The meter follows the calling thread. Concurrent waves would count
+    // the same cgroup I/O multiple times and miss the worker scopes.
+    const trace = platform.env.getenvBool("ANTFLY_BENCH_FIXED_STAGE_IO");
+    if (trace and callers != 1) return error.UnsupportedSearchIo;
+    var meter: @import("../benchmark_device_io.zig").SearchIo = .{ .last = before.io };
+    if (trace) try meter.attach();
+    defer if (trace) meter.detach();
     var durations: [512]u64 = undefined;
     var start: usize = 0;
     while (start < answers.len) : (start += callers) {
@@ -528,6 +535,9 @@ fn pass(db: anytype, manager: *Manager, rows: usize, answers: []Result, comptime
             before = after;
         }
     }
+    // Reuse the last quarter boundary so stage totals and pass totals
+    // describe the same interval even with concurrent maintenance.
+    if (trace) emit("stages", .{ .phase = phase, .stage_io = try meter.finish(before.io) });
     const ordered = std.fmt.bytesToHex(digest.finalResult(), .lower);
     if (platform.env.getenv("ANTFLY_BENCH_FIXED_TREE") != null)
         emit("residency", .{ .phase = phase, .hot_bytes = @import("antfly_vectorindex").quantized_directory.hotLeafBytes() });
@@ -873,7 +883,12 @@ fn bypassedBlocks(cache: *const Cache) u64 {
 // Sample outside the timed windows. These charges overlap anonymous RSS.
 fn reportCache(cache: *const Cache, manager: *Manager, phase: []const u8) void {
     const snapshot = manager.snapshot();
+    const table = cache.snapshotStats().run_table_index;
     emit("cache", .{
+        .table_loads = table.inserts + table.transient_serves,
+        .table_hits = table.hits,
+        .table_evictions = table.evictions,
+        .table_bytes = table.used_bytes,
         .bypassed = bypassedBlocks(cache),
         .phase = phase,
         .capacity = cache.max_bytes,

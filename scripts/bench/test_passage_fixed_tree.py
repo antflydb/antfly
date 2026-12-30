@@ -80,6 +80,10 @@ class FixedTree(unittest.TestCase):
                 emit(
                     "cache",
                     phase=phase,
+                    table_loads=10,
+                    table_evictions=3,
+                    table_bytes=1000,
+                    table_hits=9,
                     capacity=64 * 1024**2,
                     entries=20,
                     used=5000,
@@ -109,6 +113,66 @@ class FixedTree(unittest.TestCase):
         result = fixture.parse(self.lines, self.setup, self.seed)
         result.update(arm="control", flags={})
         return result
+
+    def test_flat_trace_needs_balanced_spans_and_real_reads(self):
+        self.setup["trace_stages"] = True
+        with self.assertRaisesRegex(ValueError, "stage measurements"):
+            self.row()
+        counts = {k: dict(spans=0, reads=0, bytes=0) for k in fixture.DEVICE_STAGES}
+        counts["ordered_postings"].update(spans=20, reads=48000, bytes=200000000)
+        counts["scan_admission"].update(spans=20)
+        for phase in ("indexed", "repeat"):
+            self.lines.append(
+                "passage_stages " + json.dumps(dict(phase=phase, stage_io=counts))
+            )
+        self.assertIn("no_ordered_reads", fixture.rejection_reasons(self.row()))
+        self.lines.append("passage_ordered_reads calls=2 bytes=400000 span=1048576")
+        row = self.row()
+        self.assertEqual(fixture.rejection_reasons(row), [])
+        row["stage_io"]["repeat"]["scan_admission"]["spans"] = 0
+        self.assertIn("repeat_missing_flat_path", fixture.rejection_reasons(row))
+        self.lines[-2] = self.lines[-2].replace("48000", "48001")
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            self.row()
+
+    def test_posting_windows_require_sliced_work_in_both_passes(self):
+        self.lines.append("passage_ordered_reads calls=2 bytes=400000 span=1048576")
+        row = self.row()
+        row.update(arm="window256", flags={"ANTFLY_EXPERIMENT_WINDOW_POSTING_READS": 1})
+        self.assertFalse(fixture.exercised(row))
+        row["stage_io"] = {
+            p: dict(ordered_postings=dict(spans=80)) for p in ["indexed", "repeat"]
+        }
+        self.assertTrue(fixture.exercised(row))
+        row["stage_io"]["repeat"]["ordered_postings"]["spans"] = 20
+        self.assertFalse(fixture.exercised(row))
+
+    def test_mapped_policy_requires_admission_and_no_ordered_work(self):
+        row = self.row()
+        row.update(arm="mapped", flags={"ANTFLY_EXPERIMENT_ORDERED_POSTING_READS": 0})
+        self.assertFalse(fixture.exercised(row))
+        row["stage_io"] = {
+            p: dict(scan_admission=dict(spans=20), ordered_postings=dict(spans=0))
+            for p in ["indexed", "repeat"]
+        }
+        self.assertTrue(fixture.exercised(row))
+        row["stage_io"]["repeat"]["ordered_postings"]["spans"] = 1
+        self.assertFalse(fixture.exercised(row))
+
+    def test_adaptive_flat_path_must_use_changed_window(self):
+        def active():
+            row = self.row()
+            row.update(
+                arm="adaptive", flags={"ANTFLY_EXPERIMENT_ADAPTIVE_POSTING_READS": 1}
+            )
+            return fixture.exercised(row)
+
+        self.lines.append("passage_ordered_reads calls=1 bytes=400000 span=1048576")
+        self.lines.append("passage_ordered_reads calls=0 bytes=0 span=262144")
+        self.assertFalse(active())
+        self.lines.append("passage_ordered_reads calls=1 bytes=200000 span=262144")
+        self.assertTrue(active())
+        self.assertFalse(fixture.exercised(self.row()))
 
     def test_cloned_probe_preserves_inodes_and_isolates_mutable_files(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -402,16 +466,19 @@ class FixedTree(unittest.TestCase):
             limit_mib=1280,
             rate=6000,
             release_mib=128,
+            trace_stages=False,
             arms=["control", "relief", "control"],
         )
         with mock.patch.object(fixture, "docker") as docker:
             for invalid in (
                 dict(callers=8),
+                dict(queries=32, callers=8, trace_stages=True),
                 dict(arms=[]),
                 dict(arms=["control", "control"]),
                 dict(arms=["control", "selected"]),
                 dict(arms=["control", "guard", "control"]),
                 dict(arms=["control", "counter", "control"]),
+                dict(arms=["control", "mapped", "control"]),
                 dict(hold_mib=127),
                 dict(hold_mib=1260),
             ):

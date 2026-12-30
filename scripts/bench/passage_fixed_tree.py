@@ -28,6 +28,7 @@ import subprocess
 from pathlib import Path
 
 import passage_pressure as pressure
+from passage_retained_pressure import DEVICE_STAGES, PostingActivity, stage_totals
 
 POLICIES = {
     "control": {},
@@ -41,8 +42,11 @@ POLICIES = {
     "return64": {},
     "return128": {},
     "resident16": {"HOT_POSTING_MIB": 16},
+    "resident128": {"HOT_POSTING_MIB": 128},
     "selected": {"SELECTED_POSTING_READS": 1},
     "adaptive": {"ADAPTIVE_POSTING_READS": 1},
+    "mapped": {"ORDERED_POSTING_READS": 0},
+    "window256": {"WINDOW_POSTING_READS": 1},
     "lsm32": {},
     "lsm16": {},
     "lsm8": {},
@@ -120,6 +124,22 @@ def check_ownership(samples):
     # All users of the probe must be gone before its storage is released.
     if samples[-1]["live"] or any(samples[-1]["by_size"]):
         raise ValueError("outstanding DB requests after close")
+
+
+def measured_stages(events, totals, phases):
+    samples = events.get("stages", [])
+    if tuple(s["phase"] for s in samples) != phases:
+        raise ValueError("missing or duplicate stage measurements")
+    result = {}
+    for sample in samples:
+        phase = sample["phase"]
+        interval = totals[phase]
+        physical = dict(reads=interval["reads"], bytes=interval["read_bytes"])
+        counts = stage_totals([dict(io=physical, stage_io=sample["stage_io"])])
+        if counts is None or counts.keys() != set(DEVICE_STAGES):
+            raise ValueError("missing stage breakdown")
+        result[phase] = counts
+    return result
 
 
 def parse(lines, setup, seed):
@@ -206,9 +226,14 @@ def parse(lines, setup, seed):
     cache = events["cache"]
     if [r["phase"] for r in cache] != ["idle", *phases]:
         raise ValueError("missing cache samples")
-    for r in cache:
+    for i, r in enumerate(cache):
         for k in ("capacity", "entries", "used", "managed", "reclaimed", "bypassed"):
             pressure.integer(r[k])
+        if setup.get("trace_stages") or "table_bytes" in r:
+            pressure.integer(r["table_bytes"])
+            for k in ("table_loads", "table_hits", "table_evictions"):
+                if pressure.integer(r[k]) < (cache[i - 1][k] if i else 0):
+                    raise ValueError("decreasing SST index counter")
     result = dict(
         setup=setup,
         clone=events.get("clone", []),
@@ -234,30 +259,22 @@ def parse(lines, setup, seed):
     )
     # Logical request sizes only. Device counters include read-ahead and
     # background activity. Keep those separate from explicit posting calls.
-    selected = [
-        int(m[1])
-        for line in lines
-        if (m := re.search(r"passage_selected_read bytes=(\d+)", line))
-    ]
-    ordered = [
-        tuple(map(int, m.groups()))
-        for line in lines
-        if (
-            m := re.search(
-                r"passage_ordered_reads calls=(\d+) bytes=(\d+) span=(\d+)", line
-            )
-        )
-    ]
+    posting = PostingActivity()
+    for line in lines:
+        posting.observe(line)
     result["posting_requests"] = dict(
-        selected_calls=len(selected),
-        selected_bytes=sum(selected),
-        ordered_calls=sum(item[0] for item in ordered),
-        ordered_bytes=sum(item[1] for item in ordered),
-        spans=sorted({item[2] for item in ordered}),
+        **posting.totals(),
+        ordered_calls=sum(item["calls"] for item in posting.windows.values()),
+        ordered_bytes=sum(item["bytes"] for item in posting.windows.values()),
+        spans=sorted(map(int, posting.windows)),
     )
     result["totals"] = {
         k: pressure.phase_totals(result, k) for k in ("open", "idle", *phases)
     }
+    if setup.get("trace_stages"):
+        result["stage_io"] = measured_stages(events, result["totals"], phases)
+    elif "stages" in events:
+        raise ValueError("unexpected stage instrumentation")
     result["pressure"] = pressure.pressure(result)
     return result
 
@@ -325,6 +342,23 @@ def failure_receipt(owner, stage, error):
 
 
 def exercised(row, control_bypasses=0):
+    if row["arm"] == "window256":
+        if not row.get("stage_io") or not row["posting_requests"]["ordered_calls"]:
+            return False
+        if any(
+            s["ordered_postings"]["spans"] <= row["config"]["queries"]
+            for s in row["stage_io"].values()
+        ):
+            return False
+    if row["arm"] == "mapped":
+        if not row.get("stage_io") or row["posting_requests"]["windows"]:
+            return False
+        if any(
+            s["ordered_postings"]["spans"]
+            or s["scan_admission"]["spans"] < row["config"]["queries"]
+            for s in row["stage_io"].values()
+        ):
+            return False
     if row["prime"]["used_counter"] != (row["arm"] == "counter"):
         return False
     if (row.get("startup") is not None) != (row["arm"] == "startup"):
@@ -349,14 +383,34 @@ def exercised(row, control_bypasses=0):
     ):
         return False
     reads = row["posting_requests"]["selected_calls"] > 0
+    # Flat adaptive reads can narrow the ordinary 1 MiB window without
+    # issuing any individual reads. Require actual work in the narrow window.
+    narrow = row["posting_requests"]["windows"].get(str(256 * 1024), {})
+    if narrow.get("calls", 0):
+        if "ANTFLY_EXPERIMENT_ADAPTIVE_POSTING_READS" not in row["flags"]:
+            return False
+        reads = True
     hot = any(row["hot"].values())
-    return reads == any("POSTING_READS" in k for k in row["flags"]) and hot == (
+    selected = any(
+        row["flags"].get("ANTFLY_EXPERIMENT_" + name)
+        for name in ("ADAPTIVE_POSTING_READS", "SELECTED_POSTING_READS")
+    )
+    return reads == selected and hot == (
         "ANTFLY_EXPERIMENT_HOT_POSTING_MIB" in row["flags"]
     )
 
 
 def rejection_reasons(row):
     reasons = list(row["pressure"]["rejected_by"])
+    if row["setup"].get("trace_stages"):
+        for phase, stages in row["stage_io"].items():
+            if (
+                stages["scan_admission"]["spans"] < row["config"]["queries"]
+                or not stages["ordered_postings"]["spans"]
+            ):
+                reasons.append(f"{phase}_missing_flat_path")
+        if not row["posting_requests"]["ordered_calls"]:
+            reasons.append("no_ordered_reads")
     if not row["totals"]["repeat"]["refaults"] or not row["totals"]["repeat"]["reads"]:
         reasons.append("warm_repeat")
     # Require sampled turnover equivalent to at least one tenth of the
@@ -393,6 +447,10 @@ def run(args):
         raise ValueError("bracket the series with controls")
     if not args.prime and {"counter", "guard", "no-scan"}.intersection(args.arms):
         raise ValueError("counter, guard and no-scan require --prime controls")
+    if args.trace_stages and args.callers != 1:
+        raise ValueError("stage attribution requires a single caller")
+    if {"mapped", "window256"}.intersection(args.arms) and not args.trace_stages:
+        raise ValueError("posting policy comparison requires stage attribution")
     if docker("ps", "-q"):
         raise RuntimeError("benchmark requires an idle VM")
     image = docker("image", "inspect", "-f", "{{.Id}}", args.image)
@@ -408,6 +466,7 @@ def run(args):
         limit_mib=args.limit_mib,
         prime=args.prime,
         trace_open=args.trace_open,
+        trace_stages=args.trace_stages,
         clone_storage=args.clone_storage,
         schedule="controlled",
         callers=args.callers,
@@ -477,6 +536,7 @@ def run(args):
         # process. Never count that process as a control. Reject changes
         # to any posting or exact-vector files during the actual comparison.
         stage = "setup"
+        env["ANTFLY_BENCH_FIXED_STAGE_IO"] = int(args.trace_stages)
         warmup = execute(
             owner,
             dict(env, ANTFLY_BENCH_FIXED_TREE="probe"),
@@ -574,6 +634,11 @@ def main():
         "--prime",
         action="store_true",
         help="scan primary keys before search to measure cache pollution",
+    )
+    parser.add_argument(
+        "--trace-stages",
+        action="store_true",
+        help="attribute cgroup reads and bytes to single-caller search stages and require flat posting coverage",
     )
     parser.add_argument("--hold-mib", type=int, required=True)
     parser.add_argument("--release-mib", type=int, default=128)

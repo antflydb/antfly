@@ -85,6 +85,28 @@ def fixture():
 
 
 class RetainedPressureTest(unittest.TestCase):
+    def test_incomplete_probe_uses_oom_counter_delta_and_cannot_qualify(self):
+        for before, after, kills in (
+            (0, 1, 1),
+            (4, 4, 0),
+            (2, 0, None),
+            (None, None, None),
+        ):
+            result = pressure.incomplete_receipt(-9, True, 0, 3, before, after)
+            self.assertEqual(
+                result,
+                dict(
+                    passed=False,
+                    exit_code=-9,
+                    opened=True,
+                    complete_passes=0,
+                    partial_requests=3,
+                    oom_kills=kills,
+                ),
+            )
+            with self.assertRaisesRegex(ValueError, "unverified"):
+                comparison([fixture(), result])
+
     def test_navigation_receipt_requires_an_observed_bounded_table_cache(self):
         info = dict(enabled=True, compact=False, ceiling=448 * 2**20)
         observed = [{"table": {}}]
@@ -245,6 +267,85 @@ class RetainedPressureTest(unittest.TestCase):
         ]:
             with self.assertRaises(ValueError):
                 pressure.validate_admission([first, malformed], memory, 64)
+
+    def test_logical_posting_reads_are_separate_from_device_io(self):
+        meter = pressure.PostingActivity()
+        for line in [
+            "passage_ordered_reads calls=2 bytes=8192 span=262144\n",
+            "passage_ordered_reads calls=0 bytes=0 span=262144",
+            "passage_ordered_reads calls=1 bytes=8192 span=1048576",
+            "passage_selected_read bytes=123",
+        ]:
+            meter.observe(line)
+        counts = meter.totals()
+        self.assertEqual(
+            counts["windows"]["262144"], dict(frontiers=2, calls=2, bytes=8192)
+        )
+        self.assertEqual(counts["windows"]["1048576"]["calls"], 1)
+        self.assertEqual(counts["selected_bytes"], 123)
+        self.assertEqual(pressure.PostingActivity().totals()["windows"], {})
+        for line in [
+            "passage_ordered_reads calls=0 bytes=3 span=10",
+            "passage_ordered_reads calls=1 bytes=3",
+            "passage_selected_read bytes=-1",
+        ]:
+            with self.assertRaises(ValueError):
+                meter.observe(line)
+
+    def test_report_rejects_mixed_or_unexpected_posting_fields(self):
+        measured = fixture()
+        meter = pressure.PostingActivity()
+        meter.observe("passage_ordered_reads calls=1 bytes=4096 span=1048576")
+        for p in measured["passes"]:
+            p["posting_requests"] = meter.totals()
+        self.assertEqual(
+            comparison([measured])[0]["passes"][0]["posting_requests"], meter.totals()
+        )
+        with self.assertRaisesRegex(ValueError, "posting instrumentation"):
+            comparison([fixture(), measured])
+        for invalid in (
+            {"extra": 42},
+            {"selected_bytes": 1},
+            {"windows": {"1": {}}},
+            {"selected_calls": True},
+        ):
+            measured["passes"][0]["posting_requests"] = meter.totals() | invalid
+            with self.assertRaises(ValueError):
+                comparison([measured])
+
+    def test_lookup_stats_require_complete_aggregate_counters(self):
+        empty = dict(
+            lookups=0,
+            selected_calls=0,
+            selected_bytes=0,
+            charged_bytes=0,
+            major_faults=0,
+        )
+        single = dict(
+            lookups=3,
+            selected_calls=2,
+            selected_bytes=301,
+            charged_bytes=4096,
+            major_faults=1,
+        )
+        row = dict(lookup_stats=dict(singleton=single, multi=empty))
+        counts = pressure.lookup_totals([row, row])
+        self.assertEqual(counts["singleton"]["selected_calls"], 4)
+        self.assertEqual(counts["multi"], empty)
+        changed = fixture()
+        changed["passes"][0].update(row)
+        with self.assertRaisesRegex(ValueError, "lookup instrumentation"):
+            comparison([changed])
+        for bad in [
+            dict(lookups=1),
+            dict(selected_bytes=0),
+            dict(major_faults=-1),
+            dict(unexpected=9),
+        ]:
+            with self.assertRaisesRegex(ValueError, "lookup counters"):
+                pressure.lookup_totals(
+                    [row, dict(lookup_stats=dict(singleton=single | bad, multi=empty))]
+                )
 
     def test_stage_accounting(self):
         row = dict(
