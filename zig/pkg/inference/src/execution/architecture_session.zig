@@ -120,19 +120,6 @@ const directQuantEnabled = host_weights.directQuantEnabled;
 
 const gpuHostedQuantExecutionMode = device_weights.gpuHostedQuantExecutionMode;
 
-fn parseMetalGemmaKvDTypeOverride(value: []const u8) ?runtime.kv.pool.KvDType {
-    if (std.ascii.eqlIgnoreCase(value, "f16")) return .f16;
-    if (std.ascii.eqlIgnoreCase(value, "f32")) return .f32;
-    return null;
-}
-
-fn metalGemmaKvDTypeOverride() ?runtime.kv.pool.KvDType {
-    const value = platform.env.getenv("ANTFLY_METAL_GEMMA_KV_DTYPE") orelse
-        platform.env.getenv("ANTFLY_INFERENCE_METAL_GEMMA_KV_DTYPE") orelse
-        return null;
-    return parseMetalGemmaKvDTypeOverride(value);
-}
-
 fn graphRuntimeStrategyEnabled(strategy: ?graph_runtime.Strategy) bool {
     return if (strategy) |s| s != .interpreter else false;
 }
@@ -1920,25 +1907,9 @@ fn publishMetalProviderOutsideExecution(session: Session, arch: *ArchSession, co
 }
 
 /// A BERT's attention takes the F32 TensorOps row schedule by default
-/// (docs/design/inference/plan-execution.md, "BERT against the references");
-/// `ANTFLY_METAL_BERT_TENSOR_ATTENTION=0` restores the generic one-query
-/// kernel.
+/// (docs/design/inference/plan-execution.md, "BERT against the references").
 fn bertTensorAttention(self: *const ArchSession) bool {
-    if (std.meta.activeTag(self.arch_config) != .bert) return false;
-    return bertTensorAttentionEnabled(platform.env.getenv("ANTFLY_METAL_BERT_TENSOR_ATTENTION"));
-}
-
-fn bertTensorAttentionEnabled(setting: ?[]const u8) bool {
-    const value = setting orelse return true;
-    return !(std.mem.eql(u8, value, "0") or std.ascii.eqlIgnoreCase(value, "false") or std.ascii.eqlIgnoreCase(value, "off"));
-}
-
-test "BERT's Metal attention takes the TensorOps rows unless the variable turns them off" {
-    try std.testing.expect(bertTensorAttentionEnabled(null));
-    try std.testing.expect(bertTensorAttentionEnabled("1"));
-    try std.testing.expect(!bertTensorAttentionEnabled("0"));
-    try std.testing.expect(!bertTensorAttentionEnabled("false"));
-    try std.testing.expect(!bertTensorAttentionEnabled("OFF"));
+    return std.meta.activeTag(self.arch_config) == .bert;
 }
 
 fn makeMetalHostedComputeBackend(self: *ArchSession, allocator: std.mem.Allocator, run_budget: ?*runtime.tier.memory.RunBudget) !ops.ComputeBackend {
@@ -4024,7 +3995,6 @@ pub fn describeQwenWorkspaceOutsideExecution(session: Session, request: *const o
     var census = (try snapshotQwenWorkspaceOutsideExecution(session, control)) orelse return null;
     var census_owned = true;
     defer if (census_owned) census.deinitOutsideExecution();
-    if (platform.env.getenvBool("ANTFLY_METAL_DISABLE_QWEN3_PREPARED_PREFILL")) return null;
     // Tie the request to the ACTUAL factory-owned config, not a forwarded
     // model-contract pointer or caller-supplied dimensions. Full table was
     // accepted by the retained target before this context cast.
@@ -5373,7 +5343,7 @@ pub fn recommendedKvDTypeForGptConfig(config: gpt_mod.Config, backend_kind: runt
     return switch (backend_kind) {
         .native => .f32,
         .cuda => if (config.family == .gemma and !isGemma4KvArchitecture(config)) .f32 else .f16,
-        .metal => if (config.family == .gemma) metalGemmaKvDTypeOverride() orelse .f16 else .f16,
+        .metal => .f16,
     };
 }
 
@@ -5393,12 +5363,6 @@ pub fn recommendedKvDTypeForSession(session: Session, backend_kind: runtime.kv.p
         .native => .f32,
         .cuda, .metal => .f16,
     };
-}
-
-test "parseMetalGemmaKvDTypeOverride only accepts staged Gemma Metal dtypes" {
-    try std.testing.expectEqual(runtime.kv.pool.KvDType.f16, parseMetalGemmaKvDTypeOverride("f16").?);
-    try std.testing.expectEqual(runtime.kv.pool.KvDType.f32, parseMetalGemmaKvDTypeOverride("F32").?);
-    try std.testing.expect(parseMetalGemmaKvDTypeOverride("int8") == null);
 }
 
 test "recommendedKvDTypeForGptConfig keeps backend defaults without a session" {
@@ -7349,6 +7313,14 @@ pub fn getEmbeddingGemma2PlanCache(session: Session) !?*plan_mod.Cache {
     return try planCache(self);
 }
 
+/// Development off arm (`gpt rerank --eager`): later forwards of this
+/// session run eagerly instead of through plans. Not reachable from serving.
+pub fn disableSessionPlans(session: Session) void {
+    if (session.vtable != &arch_vtable) return;
+    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    self.plans_unsupported.store(true, .monotonic);
+}
+
 pub fn getGlinerBoundaryIdentity(session: Session) !boundary_bundle.Identity {
     if (session.vtable != &arch_vtable) return error.NotArchSession;
     const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
@@ -9283,8 +9255,6 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
     if (preentry) |marker| marker.* = false;
     if (control) |active| try active.check();
     const self: *ArchSession = @ptrCast(@alignCast(ptr));
-    const debug_cuda_session = platform.env.getenvBool("ANTFLY_INFERENCE_DEBUG_CUDA_SESSION");
-    if (debug_cuda_session) std.log.info("arch-run: start backend={s}", .{@tagName(self.backend_type)});
 
     if (self.backend_type == .pjrt) return runCapturedProgram(self, inputs, allocator, control);
 
@@ -9319,7 +9289,6 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
             try cuda_compute_mod.CudaCompute.validateTemporaryRecurrentBackend(&cb, budget);
         } else return error.CudaNotEnabled;
     }
-    if (debug_cuda_session) std.log.info("arch-run: compute backend made kind={s}", .{@tagName(cb.kind())});
 
     if (preentry) |marker| marker.* = false;
     if (self.decider_head) |head| {
@@ -9354,12 +9323,12 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
 
     if (self.memorilla_profile) |profile| {
         if (memorilla_qualification.role(profile) == .encoder)
-            return try runPlannedDispatch(self, &cb, allocator, inputs, control, debug_cuda_session) orelse error.PlanUnsupportedOp;
+            return try runPlannedDispatch(self, &cb, allocator, inputs, control, false) orelse error.PlanUnsupportedOp;
     }
     if (planEnabledForDispatch(self)) {
-        if (try runPlannedDispatch(self, &cb, allocator, inputs, control, debug_cuda_session)) |result| return result;
+        if (try runPlannedDispatch(self, &cb, allocator, inputs, control, false)) |result| return result;
     }
-    return archDispatch(self, &cb, allocator, inputs, control, debug_cuda_session);
+    return archDispatch(self, &cb, allocator, inputs, control, false);
 }
 
 /// Architectures whose resident encoder forward (`plannedResidentEncoder`)
@@ -9418,7 +9387,20 @@ fn architectureListed(variable: [:0]const u8, name: []const u8) bool {
 /// a trial one keeps them visible, so a forward that relies on one runs
 /// eagerly with its fast path.
 fn planRegions(self: *const ArchSession) plan_mod.RegionPolicy {
-    return if (planSafe(self)) .hidden else .fallback;
+    return if (planSafe(self) or qwen3RerankerPlanned(self)) .hidden else .fallback;
+}
+
+/// Qwen3 and Qwen3-VL generative rerankers score through a plan on Metal
+/// and CUDA by default, with regions hidden: the yes/no forward takes its
+/// fast paths through backend rewrites, not the decoder region frame
+/// (docs/design/inference/plan-execution.md, "Qwen3 rerankers on plans").
+fn qwen3RerankerPlanned(self: *const ArchSession) bool {
+    if (self.task != .classifier) return false;
+    if (self.backend_type != .metal and self.backend_type != .cuda) return false;
+    return switch (self.arch_config) {
+        .gpt => |cfg| isQwen3GenerativeRerankerFamily(cfg.family),
+        else => false,
+    };
 }
 
 /// Whether the resident encoder forward runs through a plan.
@@ -9432,7 +9414,7 @@ fn planEnabled(self: *ArchSession) bool {
 /// when an environment list names the architecture.
 fn planEnabledForDispatch(self: *ArchSession) bool {
     if (self.plans_unsupported.load(.monotonic) or !plan_mod.requested()) return false;
-    if (planSafeListed(self)) return true;
+    if (planSafeListed(self) or qwen3RerankerPlanned(self)) return true;
     return architectureListed("ANTFLY_INFERENCE_PLAN_ARCHITECTURES", @tagName(self.arch_config));
 }
 
@@ -9485,7 +9467,15 @@ fn runPlannedDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: st
     // physical allocation fence. No CUDA recording may pin that scratch.
     if (self.memorilla_profile != null)
         return plan_mod.runOnceUncaptured(allocator, cb.*, cache, planKey(self, inputs), .hidden, Forward, forward);
-    if (try plan_mod.runOnce(allocator, cb.*, cache, planKey(self, inputs), planRegions(self), Forward, forward)) |result| return result;
+    // A reranker forward is one long prefill: its command frames carry
+    // across the borrowed attention calls (Metal) and its per-layer
+    // evalTensor hints are absorbed, so the forward streams as one frame
+    // instead of one submission and wait per layer.
+    const planned = if (qwen3RerankerPlanned(self))
+        try plan_mod.runOnceStreamed(allocator, cb.*, cache, planKey(self, inputs), planRegions(self), Forward, forward)
+    else
+        try plan_mod.runOnce(allocator, cb.*, cache, planKey(self, inputs), planRegions(self), Forward, forward);
+    if (planned) |result| return result;
     self.plans_unsupported.store(true, .monotonic);
     return null;
 }
@@ -11702,7 +11692,14 @@ test "LightOnOCR3 published Q4_K_M decoder and F16 projector match the CPU contr
         break;
     } else return error.MissingProjectorNormalization;
     try std.testing.expectEqual(@as(u32, 0), contract.deepstack_layer_count);
-    try std.testing.expectError(error.InvalidProjectorContract, format.inspectFileContract(&projector.parsed));
+    // Without the decoder config the generic inspection only knows the
+    // file's own declared layout, and a deepstack-free Qwen3-VL merger is
+    // valid there (Qwen4's mmproj is one). The Qwen 3.5 lineage checks above
+    // need the sidecar, which every LightOnOCR-3 route passes.
+    const generic = try format.inspectFileContract(&projector.parsed);
+    try std.testing.expectEqual(format.Kind.clip_qwen3vl_image, generic.kind);
+    try std.testing.expectEqual(@as(u32, 0), generic.deepstack_layer_count);
+    try std.testing.expectEqual(contract.text_hidden_size, generic.text_hidden_size);
 }
 
 test "Qwen3.5 GGUF separate recurrent parameters map to native decoder names" {

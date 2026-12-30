@@ -603,7 +603,7 @@ pub fn createSessionWithOptions(
         try parent.packed_projections.rewrite(allocator, parameter_names_arena.allocator(), &model, &converted);
     }
     const pack_projections = options.static_source == null and requested_backend == .cuda and
-        @import("antfly_platform").env.getenvBool("ANTFLY_INFERENCE_CUDA_GRAPH_PACK_STATIC_PROJECTIONS");
+        false;
     var projection_plan = if (pack_projections)
         try onnx_projection_pack.Plan.init(allocator, &model, &converted.graph)
     else

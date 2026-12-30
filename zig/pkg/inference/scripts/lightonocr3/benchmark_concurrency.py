@@ -175,17 +175,9 @@ def run(args, model, label, mode, concurrency, output):
         if key.startswith(
             ("ANTFLY_METAL_DISABLE_LIGHTONOCR3", "ANTFLY_METAL_DISABLE_QWEN35")
         ) or key in (
-            "ANTFLY_METAL_LIGHTONOCR3_BF16_ACTIVATIONS",
-            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_WEIGHT_RESIDENCY",
-            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_RECURRENT_PARALLEL",
-            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_RECURRENT_COALESCING",
-            "ANTFLY_METAL_TRACE_LIGHTONOCR3_RECURRENT_PARALLEL",
-            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_PREFILL_ATTENTION_MPP",
             "ANTFLY_METAL_TRACE_LIGHTONOCR3_PREFILL_ATTENTION_MPP",
-            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_PREFILL_CORE_NORM",
             "ANTFLY_METAL_TRACE_LIGHTONOCR3_PREFILL_CORE_NORM",
             "ANTFLY_TEST_OCR_POLICY_ROUNDS",
-            "ANTFLY_METAL_LIGHTONOCR3_BF16_PREFILL_INPUTS",
             "ANTFLY_INFERENCE_FLORENCE_DISABLE_KV_CACHE",
             "ANTFLY_FLORENCE2_BATCH_WAIT_US",
             "ANTFLY_FLORENCE2_DISABLE_NO_REPEAT_ARGMAX",
@@ -206,7 +198,6 @@ def run(args, model, label, mode, concurrency, output):
             "ANTFLY_LIGHTONOCR3_WAIT_FOR_PREFILL_PEERS",
             "ANTFLY_LIGHTONOCR3_READY_COHORTS",
             "ANTFLY_LIGHTONOCR3_DISABLE_GATE_PARK",
-            "ANTFLY_METAL_ENABLE_LIGHTONOCR3_FRAME_POLICY",
             "ANTFLY_METAL_TRACE_FRAME_BUFFER_COMPUTE_COPY",
             "ANTFLY_METAL_TRACE_LIGHTONOCR3_PACKED_CORE",
             "ANTFLY_METAL_TRACE_LIGHTONOCR3_WEIGHT_HANDLES",
@@ -220,25 +211,11 @@ def run(args, model, label, mode, concurrency, output):
             "ANTFLY_LIGHTONOCR3_PREFILL_ACTIVATION_POOL",
             "ANTFLY_LIGHTONOCR3_VISION_WAIT_US",
             "ANTFLY_LIGHTONOCR3_PREFILL_WAIT_US",
-            "ANTFLY_METAL_ENABLE_PREFILL_SG_ATTENTION",
-            "ANTFLY_METAL_ENABLE_QWEN3VL_PREFILL_SG_ATTENTION",
-            "ANTFLY_METAL_DISABLE_QWEN3VL_PREFILL_SG_ATTENTION",
-            "ANTFLY_METAL_DISABLE_PREFILL_SG_ATTENTION",
-            "ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD",
             "ANTFLY_METAL_DISABLE_PREFILL_SG_DIRECT_LOAD",
             "ANTFLY_SERVER_GENERATE_TIMING",
             "ANTFLY_METAL_ENABLE_ACTIVE_PAGED_SLOT_ATTENTION_DEFERRED",
             "ANTFLY_METAL_DISABLE_ACTIVE_PAGED_SLOT_ATTENTION_DEFERRED",
             "ANTFLY_METAL_DISABLE_QWEN35_CORE_BATCH",
-            "ANTFLY_METAL_DISABLE_QWEN35_CORE_ENCODER",
-            "ANTFLY_METAL_DISABLE_QWEN35_CORE_PARALLEL_NORM",
-            "ANTFLY_METAL_LIGHTONOCR3_SMALL_MPP",
-            "ANTFLY_METAL_FLORENCE2_ENCODER_MIRRORS",
-            "ANTFLY_METAL_DISABLE_FLORENCE2_CHANNEL_REDUCTION",
-            "ANTFLY_METAL_DISABLE_F16_ENCODER_MPP",
-            "ANTFLY_METAL_DISABLE_FLORENCE2_WINDOW_SOFTMAX",
-            "ANTFLY_METAL_DISABLE_BF16_FUSED_GATE_UP",
-            "ANTFLY_METAL_DISABLE_LIGHTONOCR3_FFN_SMALL_TILE",
         ):
             del env[key]
     env["ANTFLY_LIGHTONOCR3_PACKED_MIXED"] = "1" if args.packed_mixed else "0"
@@ -255,16 +232,10 @@ def run(args, model, label, mode, concurrency, output):
     env["ANTFLY_LIGHTONOCR3_PREFILL_ACTIVATION_POOL"] = (
         "1" if args.prefill_activation_pool else "0"
     )
-    if args.frame_policy:
-        env["ANTFLY_METAL_ENABLE_LIGHTONOCR3_FRAME_POLICY"] = "1"
     if args.contention_wait_us is not None:
         env["ANTFLY_LIGHTONOCR3_CONTENTION_WAIT_US"] = str(args.contention_wait_us)
     if args.policy_rounds:
         env["ANTFLY_TEST_OCR_POLICY_ROUNDS"] = json.dumps(args.policy_rounds)
-    if args.prefill_core_norm:
-        env["ANTFLY_METAL_ENABLE_LIGHTONOCR3_PREFILL_CORE_NORM"] = "1"
-    if args.disable_prefill_core_norm:
-        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_CORE_NORM"] = "1"
     if args.require_prefill_core_norm:
         env["ANTFLY_METAL_TRACE_LIGHTONOCR3_PREFILL_CORE_NORM"] = "1"
     if args.static_work_assignment:
@@ -272,8 +243,6 @@ def run(args, model, label, mode, concurrency, output):
         env["ANTFLY_LIGHTONOCR3_STATIC_PAGE_ASSIGNMENT"] = "1"
     if args.disable_direct_core_output:
         env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_DIRECT_CORE_OUTPUT"] = "1"
-    if args.disable_compute_copies:
-        env["ANTFLY_METAL_DISABLE_FRAME_BUFFER_COMPUTE_COPY"] = "1"
     if args.weight_handles:
         env["ANTFLY_METAL_ENABLE_LIGHTONOCR3_WEIGHT_HANDLES"] = "1"
     if args.require_weight_handles:
@@ -284,48 +253,17 @@ def run(args, model, label, mode, concurrency, output):
         env["ANTFLY_METAL_TRACE_LIGHTONOCR3_PACKED_CORE"] = "1"
     if args.trace_compute_copies:
         env["ANTFLY_METAL_TRACE_FRAME_BUFFER_COMPUTE_COPY"] = "1"
-    if args.disable_prefill_direct_kv_mpp:
-        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_DIRECT_KV"] = "1"
-    if args.prefill_attention_mpp:
-        env["ANTFLY_METAL_ENABLE_LIGHTONOCR3_PREFILL_ATTENTION_MPP"] = "1"
-    if args.disable_prefill_attention_mpp:
-        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_ATTENTION_MPP"] = "1"
     if args.require_prefill_attention_mpp:
         env["ANTFLY_METAL_TRACE_LIGHTONOCR3_PREFILL_ATTENTION_MPP"] = "1"
-    env["ANTFLY_METAL_ENABLE_LIGHTONOCR3_WIDE_RECURRENT"] = (
-        "1" if args.wide_recurrent or args.require_wide_recurrent else "0"
-    )
-    if args.recurrent_parallel:
-        env["ANTFLY_METAL_ENABLE_LIGHTONOCR3_RECURRENT_PARALLEL"] = "1"
-    if args.disable_recurrent_parallel:
-        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_RECURRENT_PARALLEL"] = "1"
-    if args.recurrent_coalescing:
-        env["ANTFLY_METAL_ENABLE_LIGHTONOCR3_RECURRENT_COALESCING"] = "1"
-    if args.require_recurrent_parallel:
-        env["ANTFLY_METAL_TRACE_LIGHTONOCR3_RECURRENT_PARALLEL"] = "1"
-    if args.disable_decode_pack_reuse:
-        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_DECODE_PACK_REUSE"] = "1"
-    if args.disable_vision_pack_reuse:
-        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_VISION_PACK_REUSE"] = "1"
     env["ANTFLY_LIGHTONOCR3_TOKEN_ENCODER"] = (
         "0" if args.disable_lighton_token_encoder else "1"
     )
-    env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_WIDE_GATE_UP"] = (
-        "1" if args.disable_wide_gate_up else "0"
-    )
-    if args.batch_argmax is not None:
-        env["ANTFLY_METAL_ENABLE_LIGHTONOCR3_BATCH_ARGMAX"] = (
-            "1" if args.batch_argmax else "0"
-        )
     env["ANTFLY_LIGHTONOCR3_VISION_LATE_SEAL"] = "1" if args.defer_vision_seal else "0"
     env["ANTFLY_LIGHTONOCR3_PREFILL_LATE_SEAL"] = (
         "1" if args.defer_prefill_seal else "0"
     )
     env["ANTFLY_LIGHTONOCR3_KEEP_VISION_WORKSPACE"] = (
         "1" if args.cache_vision_workspace else "0"
-    )
-    env["ANTFLY_METAL_ENABLE_LIGHTONOCR3_LARGE_VISION_PACK_REUSE"] = (
-        "1" if args.large_vision_pack_reuse else "0"
     )
     env["ANTFLY_LIGHTONOCR3_RESIDENT_VISION_BUDGET"] = (
         "1" if args.resident_vision_budget else "0"
@@ -343,16 +281,6 @@ def run(args, model, label, mode, concurrency, output):
     if args.stream_chunk_layers:
         env["ANTFLY_LIGHTONOCR3_STREAM_FIRST_LAYERS"] = str(args.stream_chunk_layers)
     env["ANTFLY_LIGHTONOCR3_GPU_GREEDY_STREAM"] = "1" if args.gpu_greedy_stream else "0"
-    env["ANTFLY_METAL_ENABLE_LIGHTONOCR3_WIDE64_GATE_UP"] = (
-        "1" if args.wide64_gate_up else "0"
-    )
-    env["ANTFLY_METAL_ENABLE_LIGHTONOCR3_FULL64_GATE_UP"] = (
-        "1" if args.full64_gate_up else "0"
-    )
-    if args.disable_64_row_tile:
-        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_64_ROW_TILE"] = "1"
-    if args.disable_planned_mpp:
-        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_PLANNED_MPP"] = "1"
     env["ANTFLY_METAL_ENABLE_LIGHTONOCR3_PREFILL_FFN"] = (
         "1" if args.prefill_fused_ffn else "0"
     )
@@ -366,12 +294,6 @@ def run(args, model, label, mode, concurrency, output):
         env["ANTFLY_TEST_OCR_BF16_PROJECTION_ROUNDS"] = json.dumps(
             [value == "on" for value in args.bf16_projection_rounds]
         )
-    if args.bf16_prefill_inputs:
-        env["ANTFLY_METAL_LIGHTONOCR3_BF16_PREFILL_INPUTS"] = "1"
-    if args.prefill_sg_attention:
-        env["ANTFLY_METAL_ENABLE_PREFILL_SG_ATTENTION"] = "1"
-    if args.prefill_direct_kv:
-        env["ANTFLY_METAL_ENABLE_PREFILL_SG_DIRECT_LOAD"] = "1"
     env["ANTFLY_LIGHTONOCR3_VISION_WAIT_US"] = str(args.vision_wait_us)
     env["ANTFLY_LIGHTONOCR3_PREFILL_WAIT_US"] = str(args.prefill_wait_us)
     if args.prefill_batch:
@@ -438,80 +360,8 @@ def run(args, model, label, mode, concurrency, output):
         env["ANTFLY_METAL_ENABLE_ACTIVE_PAGED_SLOT_ATTENTION_DEFERRED"] = "1"
     elif args.deferred_attention == "off":
         env["ANTFLY_METAL_DISABLE_ACTIVE_PAGED_SLOT_ATTENTION_DEFERRED"] = "1"
-    if args.disable_florence_window_softmax:
-        env["ANTFLY_METAL_DISABLE_FLORENCE2_WINDOW_SOFTMAX"] = "1"
-    if args.disable_ocr_ffn_fusion:
-        env["ANTFLY_METAL_DISABLE_BF16_FUSED_GATE_UP"] = "1"
-    if args.disable_ocr_attention:
-        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_GQA_SPLIT"] = "1"
-    if args.disable_tail_split:
-        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_TAIL_SPLIT"] = "1"
-    if args.disable_partial_qkv_split:
-        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_PARTIAL_QKV_SPLIT"] = "1"
-    if args.disable_partial_down_split:
-        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_PARTIAL_DOWN_SPLIT"] = "1"
-    if args.disable_gate_up_split:
-        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_GATE_UP_SPLIT"] = "1"
-    if args.disable_batch_gate_up:
-        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_BATCH_GATE_UP"] = "1"
-    if args.disable_prefill_columns:
-        env["ANTFLY_METAL_DISABLE_QWEN35_PREFILL_COLUMNS"] = "1"
-    if args.disable_single_down_tile:
-        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_SINGLE_DOWN_TILE"] = "1"
-    if args.disable_four_row_split:
-        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_FOUR_ROW_SPLIT"] = "1"
-    if args.disable_prefill_norm:
-        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_NORM"] = "1"
-    if args.disable_prefill_conv_vec4:
-        env["ANTFLY_METAL_DISABLE_QWEN35_PREFILL_CONV_VEC4"] = "1"
-    if args.disable_prefill_projections:
-        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_PROJECTIONS"] = "1"
-    if args.disable_vision_mpp:
-        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_VISION_MPP"] = "1"
-    if args.disable_local_kernels:
-        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_LOCAL_KERNELS"] = "1"
-    if args.weight_residency:
-        env["ANTFLY_METAL_ENABLE_LIGHTONOCR3_WEIGHT_RESIDENCY"] = "1"
-    if args.disable_f16_encoder_mpp:
-        env["ANTFLY_METAL_DISABLE_F16_ENCODER_MPP"] = "1"
-    if args.disable_four_row_tile:
-        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_FOUR_ROW_TILE"] = "1"
-    if args.disable_down_split:
-        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_DOWN_SPLIT"] = "1"
-    if args.disable_qkv_small_tile:
-        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_QKV_SMALL_TILE"] = "1"
-    if args.disable_ffn_small_tile:
-        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_FFN_SMALL_TILE"] = "1"
-    if args.disable_recurrent_fusion:
-        env["ANTFLY_METAL_DISABLE_QWEN35_FUSED_DECODE"] = "1"
-    if args.disable_florence_channel_reduction:
-        env["ANTFLY_METAL_DISABLE_FLORENCE2_CHANNEL_REDUCTION"] = "1"
     if args.disable_recurrent_batch:
         env["ANTFLY_METAL_DISABLE_QWEN35_CORE_BATCH"] = "1"
-    if args.disable_recurrent_encoder:
-        env["ANTFLY_METAL_DISABLE_QWEN35_CORE_ENCODER"] = "1"
-    if args.disable_recurrent_norm:
-        env["ANTFLY_METAL_DISABLE_QWEN35_CORE_PARALLEL_NORM"] = "1"
-    if args.disable_step_pool:
-        env["ANTFLY_METAL_DISABLE_QWEN35_STEP_POOL"] = "1"
-    if args.small_mpp:
-        env["ANTFLY_METAL_LIGHTONOCR3_SMALL_MPP"] = "1"
-    if args.florence_encoder_mirrors:
-        env["ANTFLY_METAL_FLORENCE2_ENCODER_MIRRORS"] = "1"
-    elif args.disable_florence_encoder_mirrors:
-        env["ANTFLY_METAL_FLORENCE2_ENCODER_MIRRORS"] = "0"
-    if args.disable_prefill_pack_reuse:
-        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_PREFILL_PACK_REUSE"] = "1"
-    if args.disable_wide_mpp:
-        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_WIDE_MPP"] = "1"
-    if args.disable_wide_projection_tiles:
-        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_WIDE_PROJECTION_TILES"] = "1"
-    if args.bf16_projection_inputs:
-        env["ANTFLY_METAL_LIGHTONOCR3_BF16_ACTIVATIONS"] = "1"
-    if args.disable_batch_projections:
-        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_BATCH_PROJECTIONS"] = "1"
-    if args.disable_tiled_projections:
-        env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_TILED_PROJECTIONS"] = "1"
     env.update(
         ANTFLY_TEST_LIGHTONOCR3_MODEL_DIR=str(model),
         ANTFLY_TEST_LIGHTONOCR3_CONCURRENCY=str(concurrency),
@@ -931,12 +781,6 @@ def run(args, model, label, mode, concurrency, output):
                     sample["wide_recurrent_staged_bytes"] = sum(
                         size for _, _, size in wide_recurrent
                     )
-                    if args.require_wide_recurrent and (
-                        not sample["wide_recurrent_dispatches"]
-                        or not 16 < sample["wide_recurrent_lifetime_max_rows"] <= 64
-                        or not sample["wide_recurrent_staged_bytes"]
-                    ):
-                        result["status"] = "missing_timed_wide_recurrent_steps"
                     short_prefill = re.findall(
                         r"LIGHTONOCR3 short_prefill_core_dispatches=(\d+) short_direct_attention_dispatches=(\d+)",
                         section,
@@ -1057,8 +901,6 @@ def run(args, model, label, mode, concurrency, output):
                                 if args.backend == "cuda" and args.physical128
                                 else 64
                                 if args.backend == "cuda"
-                                or args.wide_recurrent
-                                or args.require_wide_recurrent
                                 else 16
                             )
                             * int(groups)
@@ -1333,9 +1175,8 @@ def run(args, model, label, mode, concurrency, output):
             if not rounds:
                 result["status"] = "frame_policy_requires_rounds"
             for sample in rounds:
-                enabled = sample["policy"] == "flags" or (
-                    (sample["policy"] == "current" and args.frame_policy)
-                    or sample["policy"].startswith("engine")
+                enabled = sample["policy"] == "flags" or sample["policy"].startswith(
+                    "engine"
                 )
                 if enabled != (sample["frame_policy_snapshots"] > 0):
                     result["status"] = "frame_policy_control_mismatch"
@@ -1799,21 +1640,6 @@ def run(args, model, label, mode, concurrency, output):
             result["packed_core_rows_observed_including_warmup"] = rows
             if not rows:
                 result["status"] = "missing_packed_core"
-        if args.require_recurrent_parallel:
-            dispatches = re.findall(
-                r"lightonocr3_recurrent_parallel: rows=\d+ heads=\d+ threads=512", text
-            )
-            result["recurrent_parallel_observed_including_warmup"] = bool(dispatches)
-            result["recurrent_parallel_rows_observed_including_warmup"] = sorted(
-                {
-                    int(value)
-                    for value in re.findall(
-                        r"lightonocr3_recurrent_parallel: rows=(\d+)", text
-                    )
-                }
-            )
-            if not dispatches:
-                result["status"] = "missing_recurrent_parallel"
         if args.require_small_tail_fusion:
             dispatches = re.findall(
                 r"site=bf16_gate_up_device[^\n]*rows=([234])[^\n]*variant=lightonocr3_gate_up_(?:split|local_vector|local_tg)(?:\s|$)",
@@ -1989,8 +1815,6 @@ def main():
         action="store_true",
         help="Require an actual two-/three-/four-row fused FFN dispatch (includes warmup)",
     )
-    parser.add_argument("--prefill-sg-attention", action="store_true")
-    parser.add_argument("--bf16-prefill-inputs", action="store_true")
     parser.add_argument("--prefill-fused-ffn", action="store_true")
     parser.add_argument("--require-prefill-fused-ffn", action="store_true")
     parser.add_argument(
@@ -1999,17 +1823,10 @@ def main():
         choices=("off", "on"),
         help="Override the FFN flag per policy round within one resident model",
     )
-    parser.add_argument("--prefill-direct-kv", action="store_true")
     parser.add_argument("--decode-wait-us", type=int, default=1000)
     parser.add_argument(
         "--deferred-attention", choices=["auto", "on", "off"], default="auto"
     )
-    parser.add_argument(
-        "--disable-batch-projections",
-        action="store_true",
-        help="Ablate the specialized small-batch Metal kernel",
-    )
-    parser.add_argument("--disable-tiled-projections", action="store_true")
     parser.add_argument(
         "--policy-rounds",
         nargs="+",
@@ -2053,11 +1870,8 @@ def main():
             "enginetailepoch",
         ],
     )
-    parser.add_argument("--prefill-core-norm", action="store_true", default=None)
-    parser.add_argument("--disable-prefill-core-norm", action="store_true")
     parser.add_argument("--require-prefill-core-norm", action="store_true")
     parser.add_argument("--disable-direct-core-output", action="store_true")
-    parser.add_argument("--disable-compute-copies", action="store_true")
     parser.add_argument("--trace-compute-copies", action="store_true")
     parser.add_argument("--disable-packed-core", action="store_true")
     parser.add_argument("--trace-packed-core", action="store_true")
@@ -2065,39 +1879,18 @@ def main():
     parser.add_argument("--require-weight-handles", action="store_true")
     parser.add_argument("--weight-handles", action="store_true")
     parser.add_argument("--require-execution-gate-wait", action="store_true")
-    parser.add_argument("--frame-policy", action="store_true")
     parser.add_argument("--require-frame-policy", action="store_true")
-    parser.add_argument("--disable-prefill-direct-kv-mpp", action="store_true")
     parser.add_argument("--static-work-assignment", action="store_true")
     parser.add_argument(
         "--contention-wait-us", type=int, choices=range(1001), metavar="0..1000"
     )
-    parser.add_argument("--prefill-attention-mpp", action="store_true", default=None)
-    parser.add_argument("--disable-prefill-attention-mpp", action="store_true")
     parser.add_argument("--require-prefill-attention-mpp", action="store_true")
-    parser.add_argument("--wide-recurrent", action="store_true")
     parser.add_argument("--prefill-activation-pool", action="store_true")
     parser.add_argument("--require-prefill-activation-pool", action="store_true")
-    parser.add_argument("--require-wide-recurrent", action="store_true")
-    parser.add_argument("--recurrent-parallel", action="store_true", default=None)
-    parser.add_argument("--disable-recurrent-parallel", action="store_true")
-    parser.add_argument("--recurrent-coalescing", action="store_true")
-    parser.add_argument("--require-recurrent-parallel", action="store_true")
     parser.add_argument("--disable-recurrent-batch", action="store_true")
-    parser.add_argument("--disable-recurrent-fusion", action="store_true")
-    parser.add_argument("--disable-ffn-small-tile", action="store_true")
-    parser.add_argument("--disable-qkv-small-tile", action="store_true")
-    parser.add_argument("--disable-down-split", action="store_true")
-    parser.add_argument("--disable-four-row-tile", action="store_true")
-    parser.add_argument("--disable-f16-encoder-mpp", action="store_true")
-    parser.add_argument("--weight-residency", action="store_true")
-    parser.add_argument("--disable-local-kernels", action="store_true")
-    parser.add_argument("--disable-vision-mpp", action="store_true")
-    parser.add_argument("--disable-prefill-projections", action="store_true")
     parser.add_argument("--require-vision-mpp", action="store_true")
     parser.add_argument("--require-prefill-gates", action="store_true")
     parser.add_argument("--require-decode-projections", action="store_true")
-    parser.add_argument("--disable-prefill-conv-vec4", action="store_true")
     parser.add_argument(
         "--continuous",
         action="store_true",
@@ -2153,17 +1946,6 @@ def main():
     )
     parser.add_argument("--vision-wait-us", type=int, default=2000)
     parser.add_argument("--prefill-wait-us", type=int, default=5000)
-    parser.add_argument("--disable-tail-split", action="store_true")
-    parser.add_argument("--disable-partial-qkv-split", action="store_true")
-    parser.add_argument("--disable-partial-down-split", action="store_true")
-    parser.add_argument("--disable-gate-up-split", action="store_true")
-    parser.add_argument("--disable-batch-gate-up", action="store_true")
-    parser.add_argument("--disable-prefill-columns", action="store_true")
-    parser.add_argument("--disable-single-down-tile", action="store_true")
-    parser.add_argument("--disable-four-row-split", action="store_true")
-    parser.add_argument("--disable-prefill-norm", action="store_true")
-    parser.add_argument("--disable-ocr-attention", action="store_true")
-    parser.add_argument("--disable-florence-window-softmax", action="store_true")
     parser.add_argument("--disable-florence-no-repeat-argmax", action="store_true")
     parser.add_argument("--require-florence-no-repeat-argmax", action="store_true")
     parser.add_argument("--require-florence-cudnn-attention", action="store_true")
@@ -2231,15 +2013,6 @@ def main():
     parser.add_argument("--require-florence-batched-vision-tail", action="store_true")
     parser.add_argument("--require-lighton-fused-projections", action="store_true")
     parser.add_argument("--require-lighton-fused-ffn", action="store_true")
-    parser.add_argument("--disable-ocr-ffn-fusion", action="store_true")
-    parser.add_argument("--disable-florence-channel-reduction", action="store_true")
-    parser.add_argument("--disable-recurrent-encoder", action="store_true")
-    parser.add_argument("--disable-recurrent-norm", action="store_true")
-    parser.add_argument("--disable-step-pool", action="store_true")
-    parser.add_argument("--small-mpp", action="store_true")
-    parser.add_argument("--florence-encoder-mirrors", action="store_true")
-    parser.add_argument("--disable-florence-encoder-mirrors", action="store_true")
-    parser.add_argument("--bf16-projection-inputs", action="store_true")
     parser.add_argument(
         "--bf16-projection-rounds",
         nargs="+",
@@ -2251,24 +2024,14 @@ def main():
         action="store_true",
         help="Require before/after buffer lifetime gauges outside timed policy rounds",
     )
-    parser.add_argument("--disable-wide-mpp", action="store_true")
     parser.add_argument("--disable-florence-single-frame", action="store_true")
     parser.add_argument("--require-florence-single-frame", action="store_true")
-    parser.add_argument("--disable-planned-mpp", action="store_true")
-    parser.add_argument("--disable-64-row-tile", action="store_true")
-    parser.add_argument("--disable-wide-gate-up", action="store_true")
-    parser.add_argument("--wide64-gate-up", action="store_true")
-    parser.add_argument("--full64-gate-up", action="store_true")
     parser.add_argument("--gpu-greedy-stream", action="store_true")
     parser.add_argument(
         "--stream-chunk-layers", type=int, choices=[0, 1, 2, 4, 8, 16], default=0
     )
     parser.add_argument("--florence-cpu-preprocess", action="store_true")
     parser.add_argument("--disable-lighton-token-encoder", action="store_true")
-    parser.add_argument("--disable-prefill-pack-reuse", action="store_true")
-    parser.add_argument("--disable-decode-pack-reuse", action="store_true")
-    parser.add_argument("--disable-vision-pack-reuse", action="store_true")
-    parser.add_argument("--disable-wide-projection-tiles", action="store_true")
     parser.add_argument("--native-read-batch-size", type=int, default=8)
     parser.add_argument("--memory-gib", type=int, default=13)
     parser.add_argument("--shared-memory-gib", type=int, default=24)
@@ -2303,12 +2066,6 @@ def main():
         help="Saved binary/source fingerprints for the tested build",
     )
     parser.add_argument(
-        "--batch-argmax",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="Override automatic batched token selection for qualified M4 LightOnOCR3 rows",
-    )
-    parser.add_argument(
         "--defer-vision-seal",
         action="store_true",
         help="Keep queued vision groups open until their stage executor is ready",
@@ -2322,11 +2079,6 @@ def main():
         "--cache-vision-workspace",
         action="store_true",
         help="Reuse vision SDPA packing banks under the existing shared epoch lease",
-    )
-    parser.add_argument(
-        "--large-vision-pack-reuse",
-        action="store_true",
-        help="Reuse frame-local BF16 projection inputs for 4097..16384 vision rows",
     )
     parser.add_argument(
         "--resident-vision-budget",
@@ -2373,14 +2125,6 @@ def main():
         or len(args.bf16_projection_rounds) != len(args.policy_rounds)
     ):
         parser.error("--bf16-projection-rounds must match --policy-rounds length")
-    if (
-        args.bf16_projection_rounds
-        and "on" in args.bf16_projection_rounds
-        and not args.bf16_prefill_inputs
-    ):
-        parser.error(
-            "decode precision rounds require --bf16-prefill-inputs to hold prefill precision fixed"
-        )
     if args.require_memory_rounds and args.backend == "cuda":
         parser.error(
             "--require-memory-rounds uses Metal lifetime gauges; use --require-cuda-temp-cache for CUDA allocation accounting"
@@ -2398,8 +2142,6 @@ def main():
     prefill_ffn_enabled = args.prefill_fused_ffn or "on" in (
         args.prefill_ffn_rounds or []
     )
-    if prefill_ffn_enabled and not args.bf16_prefill_inputs:
-        parser.error("packed prefill FFN requires --bf16-prefill-inputs")
     if args.prefill_ffn_rounds and (
         not args.policy_rounds
         or len(args.prefill_ffn_rounds) != len(args.policy_rounds)
@@ -2521,8 +2263,6 @@ def main():
         )
     if (args.vision_batch or args.prefill_batch) and not args.continuous:
         parser.error("vision/prefill batching requires --continuous")
-    if args.prefill_direct_kv and not args.prefill_sg_attention:
-        parser.error("direct KV prefill requires --prefill-sg-attention")
     if args.policy_rounds and len(args.policy_rounds) > 16:
         parser.error("at most 16 policy rounds are supported")
     if args.requests < 1 or any(c < 1 or c > 256 for c in args.concurrency):
@@ -2629,8 +2369,6 @@ def main():
         )
     if not 1 <= args.native_read_batch_size <= 64:
         parser.error("native read batch size must be 1..64")
-    if args.florence_encoder_mirrors and args.disable_florence_encoder_mirrors:
-        parser.error("choose only one Florence mirror override")
     if not 0 <= args.decode_wait_us <= 10000:
         parser.error("decode wait must be 0..10000 microseconds")
     florence_wait_limit = 1000000 if args.backend == "cuda" else 20000
@@ -2709,9 +2447,7 @@ def main():
             if key not in ("native_test", "images", "output_dir")
         },
         "stream_chunk_layers": args.stream_chunk_layers,
-        "batch_argmax": args.batch_argmax,
         "cache_vision_workspace": args.cache_vision_workspace,
-        "large_vision_pack_reuse": args.large_vision_pack_reuse,
         "resident_vision_budget": args.resident_vision_budget,
         "pipeline_vision": args.pipeline_vision,
         "prefill_stream_layers": args.prefill_stream_layers,

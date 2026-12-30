@@ -26,6 +26,7 @@
 #include "../kernels/routed_block_scaled_quantize.cuh"
 #include "../kernels/routed_block_scaled_combine.cuh"
 #include "../kernels/routed_block_scaled_activate.cuh"
+#include "../kernels/routed_q8_0_projection.cuh"
 
 // Grouped training matrices preserve the original route index in order[].
 extern "C" __global__ void antfly_pack_routed_input_and_adjoint_bf16(
@@ -311,7 +312,6 @@ extern "C" __global__ void antfly_routed_weight_adjoint_ordered_f32(
     dw[route] = sum;
 }
 
-// tile-codegen:begin training.exp_routed family (do not edit; run: zig build tile-kernel-codegen -- --write)
 // Arithmetic profile for ordered FP32 exponentiation before BF16 publication.
 // Adapted from Zig 0.17 compiler_rt/exp.zig (exp_f32), derived from musl.
 // Copyright (c) Zig contributors. Copyright (c) 2005-2020 Rich Felker et al.
@@ -361,7 +361,6 @@ static __device__ float ordered_exp_f32(float x) {
     const float y = 1.0f + (x * c / (2.0f - c) - lo + hi);
     return ldexpf(y, k);
 }
-// tile-codegen:end training.exp_routed family
 
 extern "C" __global__ void antfly_silu_product_f32_to_bf16_ordered_vjp(
     const float* gate, const float* up, const float* seed,

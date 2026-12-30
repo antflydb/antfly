@@ -59,6 +59,20 @@
   "zig/lib/compress/src/brotli/decode.zig": {
     "file": "LICENSES/third-party/Brotli-Zig-MIT.txt"
   },
+  "zig/lib/tile/src/routed_block_scaled_projection.zig": {
+    "file": "LICENSES/third-party/Zig-Stdlib-MIT.txt",
+    "required": [
+      "SPDX-License-Identifier: Apache-2.0 AND MIT",
+      "2005-2020 Rich Felker et al."
+    ]
+  },
+  "zig/pkg/inference/src/ops/cuda/prototypes/bidirectional_delta_training.cu": {
+    "file": "LICENSES/third-party/Zig-Stdlib-MIT.txt",
+    "required": [
+      "SPDX-License-Identifier: Apache-2.0 AND MIT",
+      "2005-2020 Rich Felker et al."
+    ]
+  },
   "zig/pkg/inference/src/ops/cuda/prototypes/routed_block_scaled_projection.cu": {
     "file": "LICENSES/third-party/Zig-Stdlib-MIT.txt",
     "required": [

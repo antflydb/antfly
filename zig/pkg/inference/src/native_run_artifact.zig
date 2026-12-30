@@ -46,7 +46,7 @@ const PjrtBuffer = if (build_options.enable_pjrt) @import("pjrt").pjrt.Buffer el
 const print = std.debug.print;
 
 fn pjrtExecDebugEnabled() bool {
-    return platform.env.getenvBool("ANTFLY_INFERENCE_PJRT_EXEC_DEBUG");
+    return false;
 }
 
 const Options = struct {

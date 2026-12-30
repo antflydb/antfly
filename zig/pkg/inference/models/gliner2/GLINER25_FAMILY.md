@@ -108,8 +108,6 @@ FP32 numerical contract and cancellation boundaries:
   bias/residual/centered-LayerNorm epilogues into request-local scratch (a
   further 4–6% median reduction on Decide requests). Missing fused pipelines
   fall back before acquiring weights.
-  `ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_FUSED_FFN` disables it; the family
-  parity test uses it as its reference arm.
 
 Decide-1B serving uses a typed Decide span route that avoids the extraction
 JSON round trip; tokenizer listing projects marker metadata without

@@ -68,18 +68,7 @@ pub const question_recipe = "python-strip-unicode-v1;no-empty;no-memory-token";
 /// Apply only to the versioned Memorilla profiles. Ordinary CUDA models keep
 /// their operator-selected diagnostic and reduced-precision routes.
 pub const forbidden_cuda_flags = [_][*:0]const u8{
-    "ANTFLY_CUDA_ALLOW_HOST_ATTENTION_FALLBACK",
-    "ANTFLY_CUDA_FORCE_HOST_GQA_ATTENTION",
-    "ANTFLY_CUDA_CROSS_BACKEND_COPY_SYNC",
-    "ANTFLY_CUDA_ALLOW_PLANNED_FALLBACK",
-    "ANTFLY_CUDA_FORCE_EVAL_SYNC",
     "ANTFLY_GEMMA4_MTP_PROFILE_SYNC",
-    "ANTFLY_INFERENCE_CUDA_RMS_NORM_BF16_MIRROR",
-    "ANTFLY_INFERENCE_CUDA_FUSED_GATE_UP_BF16",
-    "ANTFLY_INFERENCE_CUDA_PLE_MODEL_PROJ_BF16",
-    "ANTFLY_INFERENCE_CUDA_CAPTURE_PERSISTENT_REPLAY",
-    "ANTFLY_INFERENCE_CUDA_CAPTURE_UPDATE_EXEC",
-    "ANTFLY_INFERENCE_CUDA_CAPTURE_DEVICE_SCALARS",
 };
 
 /// Research-only opt-in, read once per check: with
@@ -123,7 +112,7 @@ pub fn requireCudaExecutionStats(stats: anytype) !void {
     const bf16_matrices = researchBf16Matrices();
     inline for (@typeInfo(@TypeOf(stats)).@"struct".field_names) |name| {
         if (comptime std.mem.startsWith(u8, name, "bf16_") or std.mem.startsWith(u8, name, "f16_") or
-            std.mem.eql(u8, name, "rms_norm_bf16_mirror_hits") or std.mem.eql(u8, name, "fused_gate_up_bf16_hits"))
+            std.mem.eql(u8, name, "rms_norm_bf16_mirror_hits"))
         {
             // The research mode's BF16 routes, including the RMS-norm BF16
             // mirror that feeds its BF16 projections.
@@ -140,12 +129,6 @@ pub fn requireCudaExecutionStats(stats: anytype) !void {
 pub fn requireCudaEnvironment() !void {
     const env = @import("antfly_platform").env;
     for (forbidden_cuda_flags) |name| if (env.getenvBool(name)) return error.UnsupportedMemorillaCudaPolicy;
-    if (env.getenv("ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE")) |value| {
-        if (!std.mem.eql(u8, value, "automatic")) return error.UnsupportedMemorillaCudaPolicy;
-    }
-    if (env.getenvBool("ANTFLY_INFERENCE_CUDA_GQA_PREFILL_FAST") or
-        env.getenvBool("ANTFLY_INFERENCE_CUDA_GQA_PREFILL_TILED") or
-        env.getenvBool("ANTFLY_INFERENCE_CUDA_GQA_PREFILL_MMA")) return error.UnsupportedMemorillaCudaPolicy;
     if (env.getenv("ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY") != null or
         env.getenvUsize("ANTFLY_INFERENCE_CUDA_CAPTURE_FORCE_KV_CAPACITY") != null or
         env.getenvBool("ANTFLY_GEMMA4_MTP_UNSAFE_TARGET_REPLAY")) return error.UnsupportedMemorillaCudaPolicy;
@@ -159,7 +142,6 @@ test "Memorilla execution proof rejects reduced precision and every host fallbac
         bf16_future_kernel_calls: usize = 0,
         f16_cublaslt_activation_staging_calls: usize = 0,
         rms_norm_bf16_mirror_hits: usize = 0,
-        fused_gate_up_bf16_hits: usize = 0,
         host_attention_fallbacks: usize = 0,
         paged_attention_host_fallbacks: usize = 0,
         rope_host_fallbacks: usize = 0,
@@ -172,7 +154,7 @@ test "Memorilla execution proof rejects reduced precision and every host fallbac
             var bad = Stats{};
             @field(bad, name) = 1;
             const precision = comptime std.mem.startsWith(u8, name, "bf16_") or std.mem.startsWith(u8, name, "f16_") or
-                std.mem.eql(u8, name, "rms_norm_bf16_mirror_hits") or std.mem.eql(u8, name, "fused_gate_up_bf16_hits");
+                std.mem.eql(u8, name, "rms_norm_bf16_mirror_hits");
             try std.testing.expectError(if (precision) error.UnsupportedMemorillaPrecision else error.UnsupportedMemorillaCudaPolicy, requireCudaExecutionStats(bad));
         }
     }

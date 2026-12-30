@@ -498,20 +498,46 @@ pub const RerankingPipeline = struct {
         const alloc = self.allocator;
         const scores = try alloc.alloc(f32, encoded.len);
         errdefer alloc.free(scores);
+        const raw = if (self.generative_qualification_trace != null) try alloc.alloc(f32, encoded.len) else null;
+        defer if (raw) |values| alloc.free(values);
         const chunk_limit = self.config.batch_size;
+
+        // Batches take the pairs in order of length, so a batch pads its
+        // rows to a width close to each of theirs; scores go back to the
+        // caller's order. Each pair's rows are the same at any batch row
+        // count, so the order does not change a score.
+        const order = try alloc.alloc(usize, encoded.len);
+        defer alloc.free(order);
+        for (order, 0..) |*slot, index| slot.* = index;
+        const ByLength = struct {
+            fn lessThan(items: []const tokenizer_mod.EncodeResult, a: usize, b: usize) bool {
+                return activeTokenLength(items[a].attention_mask) < activeTokenLength(items[b].attention_mask);
+            }
+        };
+        std.sort.pdq(usize, order, encoded, ByLength.lessThan);
+        const chunk = try alloc.alloc(tokenizer_mod.EncodeResult, @min(chunk_limit, encoded.len));
+        defer alloc.free(chunk);
 
         var offset: usize = 0;
         while (offset < encoded.len) {
             try self.checkExecution();
             const chunk_len = @min(chunk_limit, encoded.len - offset);
+            const indices = order[offset .. offset + chunk_len];
+            for (indices, chunk[0..chunk_len]) |index, *item| item.* = encoded[index];
+            var chunk_raw: [64]f32 = undefined;
             const chunk_scores = try self.rerankGenerativeYesNoPreparedBatch(
-                encoded[offset .. offset + chunk_len],
+                chunk[0..chunk_len],
                 run_permit,
+                if (raw != null and chunk_len <= chunk_raw.len) chunk_raw[0..chunk_len] else null,
             );
             defer alloc.free(chunk_scores);
-            @memcpy(scores[offset..][0..chunk_len], chunk_scores);
+            for (indices, chunk_scores, 0..) |index, score, at| {
+                scores[index] = score;
+                if (raw) |values| values[index] = chunk_raw[at];
+            }
             offset += chunk_len;
         }
+        if (self.generative_qualification_trace) |trace| try trace.raw_logits.appendSlice(trace.allocator, raw.?);
         return scores;
     }
 
@@ -519,6 +545,7 @@ pub const RerankingPipeline = struct {
         self: *RerankingPipeline,
         encoded: []const tokenizer_mod.EncodeResult,
         run_permit: *session_mod.RunPermit,
+        raw_out: ?[]f32,
     ) ![]f32 {
         const alloc = self.allocator;
         var effective_len: usize = 1;
@@ -557,16 +584,17 @@ pub const RerankingPipeline = struct {
         );
         defer run.deinit();
         const output = try run.output();
-        if (self.generative_qualification_trace) |trace| {
+        if (self.generative_qualification_trace != null) {
             const raw = output.asFloat32();
+            const out = raw_out orelse return error.ResourceLimitExceeded;
             if (output.shape.len != 2 or
                 output.shape[0] != @as(i64, @intCast(encoded.len)) or
                 output.shape[1] != 1 or
-                raw.len != encoded.len)
+                raw.len != encoded.len or out.len != encoded.len)
             {
                 return error.UnexpectedOutputShape;
             }
-            try trace.raw_logits.appendSlice(trace.allocator, raw);
+            @memcpy(out, raw);
         }
         return try self.extractScores(output, encoded.len);
     }
@@ -1271,6 +1299,35 @@ test "generative yes-no reranking batches exact prompt paths without CLS extract
     try std.testing.expectEqual(@as(f32, 0), trace.raw_logits.items[0]);
 }
 
+test "generative yes-no reranking batches pairs by length and returns scores in the caller's order" {
+    const allocator = std.testing.allocator;
+    var tokenizer_state = FakeRerankingTokenizer{ .byte_tokens = true };
+    var session_state = FakeRerankingSession{ .fixed_sequence = false, .logit_active_length = true };
+    var pipeline = RerankingPipeline.init(allocator, session_state.session(), tokenizer_state.tokenizer(), .{
+        .max_length = 512,
+        .batch_size = 2,
+        .mode = .generative_yes_no,
+    });
+    var trace = GenerativeQualificationTrace.init(allocator);
+    defer trace.deinit();
+    pipeline.generative_qualification_trace = &trace;
+    // Lengths long, short, long, short: in length order the two short
+    // pairs share the first forward and the two long ones the second.
+    const documents = [_][]const u8{ "a much longer document about Mars", "Mars", "a much longer document about Venus", "Venus" };
+    const scores = try pipeline.rerank("red planet", &documents);
+    defer allocator.free(scores);
+    try std.testing.expectEqual(@as(usize, 2), session_state.run_count.load(.acquire));
+    for (trace.pairs.items, trace.raw_logits.items, scores) |pair, raw, score| {
+        // The raw logit is the pair's own token count, in input order.
+        try std.testing.expectEqual(@as(f32, @floatFromInt(pair.token_ids.len)), raw);
+        try std.testing.expectApproxEqAbs(1.0 / (1.0 + @exp(-raw)), score, 1e-6);
+    }
+    // The last forward held the two long pairs: its width is the longest.
+    var longest: usize = 0;
+    for (trace.pairs.items) |pair| longest = @max(longest, pair.token_ids.len);
+    try std.testing.expectEqual(longest, session_state.last_sequence.load(.acquire));
+}
+
 test "Qwen3 text reranking selects its distinct prompt profile" {
     const allocator = std.testing.allocator;
     var tokenizer_state = FakeRerankingTokenizer{};
@@ -1380,6 +1437,8 @@ const FakeRerankingSession = struct {
     run_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     last_sequence: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     max_batch: usize = 0,
+    /// Each row's logit is its active token count, so a score names its row.
+    logit_active_length: bool = false,
 
     fn session(self: *FakeRerankingSession) backends.Session {
         return .{
@@ -1417,6 +1476,14 @@ const FakeRerankingSession = struct {
         const logits = try allocator.alloc(f32, batch);
         defer allocator.free(logits);
         @memset(logits, 0.0);
+        if (self.logit_active_length) {
+            const mask = inputs[1].asInt64();
+            for (logits, 0..) |*logit, row| {
+                var active: f32 = 0;
+                for (mask[row * sequence ..][0..sequence]) |value| active += @floatFromInt(value);
+                logit.* = active;
+            }
+        }
         const out = try allocator.alloc(Tensor, 1);
         out[0] = try Tensor.initFloat32(allocator, "logits", &.{ @intCast(batch), 1 }, logits);
         return out;
@@ -1467,6 +1534,8 @@ const FakeRerankingSession = struct {
 
 const FakeRerankingTokenizer = struct {
     encode_count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    /// One token per byte, so prompts differ in length.
+    byte_tokens: bool = false,
 
     fn tokenizer(self: *FakeRerankingTokenizer) Tokenizer {
         return .{ .ptr = self, .vtable = vtable() };
@@ -1488,6 +1557,11 @@ const FakeRerankingTokenizer = struct {
     fn encode(ptr: *anyopaque, allocator: std.mem.Allocator, text: []const u8) anyerror![]i32 {
         const self: *FakeRerankingTokenizer = @ptrCast(@alignCast(ptr));
         _ = self.encode_count.fetchAdd(1, .acq_rel);
+        if (self.byte_tokens) {
+            const bytes = try allocator.alloc(i32, @max(@as(usize, 1), text.len));
+            for (bytes, 0..) |*id, at| id.* = if (at < text.len) @max(@as(i32, 1), @as(i32, text[at]) & 0x7f) else 1;
+            return bytes;
+        }
         const ids = try allocator.alloc(i32, 1);
         ids[0] = if (text.len == 0) 1 else @intCast(text[0]);
         return ids;

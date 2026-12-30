@@ -262,9 +262,9 @@ def main():
                 if args.cached_gates:
                     conv_args += [db, da, dalog, ddt, output, vh]
                 gpu.launch(
-                    "lighton_prefix_conv_normalize_cached_gates"
+                    "antfly_gdn_prefix_conv_normalize_cached_gates"
                     if args.parallel_prefix
-                    else "lighton_conv_cached_gates"
+                    else "antfly_gdn_conv_cached_gates"
                     if args.cached_gates
                     else "antfly_gdn_causal_conv",
                     ((channels + 127) // 128, seq if args.parallel_prefix else 1),
@@ -273,7 +273,12 @@ def main():
                 )
                 if not args.parallel_prefix:
                     gpu.launch(
-                        "lighton_normalize", (seq * 2 * kh, 1), 128, conv, channels, kh
+                        "antfly_gdn_normalize",
+                        (seq * 2 * kh, 1),
+                        128,
+                        conv,
+                        channels,
+                        kh,
                     )
                 else:
                     # Compare private intermediate arithmetic bit for bit with
@@ -283,7 +288,7 @@ def main():
                     reference_history = gpu.buffer([0.0] * len(history))
                     reference_gates = gpu.buffer([0.0] * (seq * width))
                     gpu.launch(
-                        "lighton_conv_cached_gates",
+                        "antfly_gdn_conv_cached_gates",
                         (channels // 128, 1),
                         128,
                         dx,
@@ -302,7 +307,7 @@ def main():
                         vh,
                     )
                     gpu.launch(
-                        "lighton_normalize",
+                        "antfly_gdn_normalize",
                         (seq * 2 * kh, 1),
                         128,
                         reference_conv,
@@ -337,15 +342,15 @@ def main():
                 if args.cached_gates:
                     recurrent_args += [output]
                 gpu.launch(
-                    "lighton_recurrent_cached_gates"
+                    "antfly_gdn_recurrent_cached_gates"
                     if args.cached_gates
-                    else "lighton_recurrent",
+                    else "antfly_gdn_recurrent",
                     (4, vh),
                     128,
                     *recurrent_args,
                 )
                 gpu.launch(
-                    "lighton_gated_norm",
+                    "antfly_gdn_gated_norm",
                     (seq * vh, 1),
                     128,
                     core,

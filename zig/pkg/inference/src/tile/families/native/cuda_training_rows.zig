@@ -350,56 +350,5 @@ pub const source_12 =
 ;
 
 pub const exponent = struct {
-    pub const source_0 =
-        \\// Arithmetic profile for ordered FP32 exponentiation before BF16 publication.
-        \\// Adapted from Zig 0.17 compiler_rt/exp.zig (exp_f32), derived from musl.
-        \\// Copyright (c) Zig contributors. Copyright (c) 2005-2020 Rich Felker et al.
-        \\// The MIT License (Expat)
-        \\//
-        \\// Copyright (c) Zig contributors
-        \\//
-        \\// Permission is hereby granted, free of charge, to any person obtaining a copy
-        \\// of this software and associated documentation files (the "Software"), to deal
-        \\// in the Software without restriction, including without limitation the rights
-        \\// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-        \\// copies of the Software, and to permit persons to whom the Software is
-        \\// furnished to do so, subject to the following conditions:
-        \\//
-        \\// The above copyright notice and this permission notice shall be included in
-        \\// all copies or substantial portions of the Software.
-        \\//
-        \\// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-        \\// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-        \\// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-        \\// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-        \\// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-        \\// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
-        \\// THE SOFTWARE.
-        \\// Keep each range reduction and polynomial operation separately rounded.
-        \\// Even one BF16 midpoint crossing can redirect subsequent top-k selections.
-        \\static __device__ float ordered_exp_f32(float x) {
-        \\    const unsigned magnitude = __float_as_uint(x) & 0x7fffffffU;
-        \\    if (magnitude <= 0x39000000U) return 1.0f + x;
-        \\    if (magnitude >= 0x42aeac50U) {
-        \\        if (isnan(x)) return x;
-        \\        if (x > 0 && magnitude >= 0x42b17218U) return INFINITY;
-        \\        if (x < 0 && magnitude >= 0x42cff1b5U) return 0;
-        \\    }
-        \\    int k = 0;
-        \\    float hi = x, lo = 0;
-        \\    if (magnitude > 0x3eb17218U) {
-        \\        k = magnitude > 0x3f851592U
-        \\            ? __float2int_rz(x * 1.4426950216f + copysignf(0.5f, x))
-        \\            : (x < 0 ? -1 : 1);
-        \\        hi -= k * 6.9314575195e-1f;
-        \\        lo = k * 1.4286067653e-6f;
-        \\        x = hi - lo;
-        \\    }
-        \\    const float square = x * x;
-        \\    const float c = x - square * (1.6666625440e-1f - square * 2.7667332906e-3f);
-        \\    const float y = 1.0f + (x * c / (2.0f - c) - lo + hi);
-        \\    return ldexpf(y, k);
-        \\}
-        \\
-    ;
+    pub const source_0 = @import("antfly_tile").routed_block_scaled_projection.ordered_exp;
 };

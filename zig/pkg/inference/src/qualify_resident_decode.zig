@@ -26,10 +26,9 @@ const Ctx = @import("ops/cuda/context.zig").CudaContext;
 const Buffer = @import("ops/cuda/buffer.zig").DeviceBuffer;
 const HF = @import("inference_hf_tokenizer").HfTokenizer;
 extern "c" fn getchar() c_int;
-extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
 const modes = [_][:0]const u8{ "0", "auto", "pairs", "fp8", "snapkv" };
 fn mode(value: [:0]const u8) !void {
-    if (setenv("ANTFLY_INFERENCE_RESIDENT_ATTENTION_MATCH", value, 1) != 0) return error.SetEnvFailed;
+    matching.study_mode = std.meta.stringToEnum(matching.Mode, value);
 }
 const Times = struct {
     io: std.Io,

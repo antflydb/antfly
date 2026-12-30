@@ -803,11 +803,8 @@ fn whisperMetalFramesEnabled() bool {
 /// its Q/K/V triples at load. What decides each slot is the provider: a
 /// weight it cannot alias from the checkpoint, a pack its cache has no room
 /// for, or a slot table that is full leaves that projection on the request.
-/// `ANTFLY_METAL_WHISPER_PREPARE_PACKED_QKV=0` leaves all of them there.
 pub fn metalPackedPrefillEnabled() bool {
-    return whisperMetalFramesEnabled() and
-        !platform.env.getenvBool("ANTFLY_METAL_DISABLE_DENSE_QKV_PACKED") and
-        platform.env.getenvBoolDefault("ANTFLY_METAL_WHISPER_PREPARE_PACKED_QKV", true);
+    return whisperMetalFramesEnabled();
 }
 
 /// Layers a decoder frame encodes between hand-offs to the device.
@@ -2408,6 +2405,16 @@ fn populateHd64(store: *@import("../ops/native_compute.zig").WeightStore) !void 
 }
 
 test "CUDA Whisper decode steps through a plan relaunch one recording and match eager steps bit for bit" {
+    try checkCudaPlannedWhisperSteps(.split_kv_128);
+}
+
+test "CUDA Whisper decode steps through a plan with the legacy cross schedule match eager steps bit for bit" {
+    // Its cross attention takes the self cache's live length as an
+    // argument, so a step frame holding it must not relaunch.
+    try checkCudaPlannedWhisperSteps(.legacy);
+}
+
+fn checkCudaPlannedWhisperSteps(schedule: @import("../ops/cuda/runtime_policy.zig").Seq2seq.CrossSchedule) !void {
     try built_architectures.skipUnless(.whisper);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const cuda = @import("../ops/cuda/cuda_compute.zig");
@@ -2424,7 +2431,7 @@ test "CUDA Whisper decode steps through a plan relaunch one recording and match 
     const compute = &owned;
     // Whisper's CUDA route: F16 encoder K/V and the split cross schedule.
     compute.capability_profile = .transformer_seq2seq;
-    try compute.configureSeq2seqPolicy(.{ .cross_kv = .f16, .cross_schedule = .split_kv_128, .kv_reuse = false });
+    try compute.configureSeq2seqPolicy(.{ .cross_kv = if (schedule == .split_kv_128) .f16 else .f32, .cross_schedule = schedule, .kv_reuse = false });
     var it = weights.resident_weights.iterator();
     while (it.next()) |entry| try compute.insertWeightFromTensor(try a.dupe(u8, entry.key_ptr.*), &entry.value_ptr.tensor);
     const cb = compute.computeBackend();
@@ -2479,7 +2486,7 @@ test "CUDA Whisper decode steps through a plan relaunch one recording and match 
     try std.testing.expectEqual(eager_cache.positions, planned_cache.positions);
     // The steps after the first few relaunch one recording: the self cache
     // write and attention read the step's row and length from the device.
-    try std.testing.expect(compute.plan_frame.stats.relaunched > relaunched_before);
+    if (schedule == .split_kv_128) try std.testing.expect(compute.plan_frame.stats.relaunched > relaunched_before);
     try std.testing.expect(diverged <= 2);
     // The step forward that recorded the arena's layout ran its segments as
     // their frames do, and no replayed step parted from it.

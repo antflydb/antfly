@@ -23,7 +23,7 @@ const types = @import("../../../../gguf/tensor_types.zig");
 
 pub fn requested() bool {
     // ANTFLY_INFERENCE_CUDA_GEMMA4_PLE_HOST=0 restores the device copy.
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA4_PLE_HOST", true);
+    return true;
 }
 
 const Config = @import("../../../../models/gpt.zig").Config;

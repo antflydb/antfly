@@ -557,7 +557,7 @@ pub const Tape = struct {
         const original_ids = scratch.selected;
         var geometry = ffn;
         var transpose_groups: ?*Tensor = null;
-        const compact = gate.values.isReadOnlyPhysical() and !@import("antfly_platform").env.getenvBool("ANTFLY_METAL_TRAINING_DIRECT_EXPERT_MAP");
+        const compact = gate.values.isReadOnlyPhysical();
         if (compact) {
             const projection: metal.DenseBf16Projection = .{ .ordered_dot = ffn.ordered_dot, .rows = rows, .input_width = h, .output_width = ffn.experts };
             try projection.encode(t.rt, bx, router, logits);

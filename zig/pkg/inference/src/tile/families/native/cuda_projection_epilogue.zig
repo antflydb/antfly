@@ -92,12 +92,12 @@ pub const source_0 = program.render(
 pub const gated = struct {
     const product = expr(f.acc.siluOf().times(.gate), "g", "", "up[i]", "");
     pub const source_0 = program.render(
-        \\extern "C" __global__ void lighton_silu_up_bf16(
+        \\extern "C" __global__ void antfly_silu_product_f32_bf16(
         \\    unsigned short* out,const float* gate,const float* up,unsigned count) {
         \\    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count)return;
         \\    const float g=gate[i];
         \\    const float value={{product}};
-        \\    out[i]=lighton_activation_bf16(value);
+        \\    out[i]=antfly_activation_round_bf16(value);
         \\}
         \\extern "C" __global__ void antfly_silu_product_strided_f16(
         \\    half* out,const float* gate,const float* up,unsigned cols,unsigned stride) {

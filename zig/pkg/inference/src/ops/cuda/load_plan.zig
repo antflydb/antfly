@@ -30,54 +30,14 @@ pub const ResidencyPolicy = struct {
     retain_q4_0_bf16_mirror: bool = false,
 };
 
-pub fn dequantizeAllWeights() bool {
-    return platform.env.getenvBoolDefault(
-        "ANTFLY_CUDA_DEQUANTIZE_QUANT_WEIGHTS",
-        false,
-    );
-}
-
-pub fn dequantizeQ4_0ToBf16() bool {
-    return platform.env.getenvBoolDefault(
-        "ANTFLY_INFERENCE_CUDA_DEQUANTIZE_Q4_0_MATRIX_WEIGHTS_BF16",
-        false,
-    );
-}
-
-/// Limit mirrors to shapes supported by the packed BF16 tensor-core path.
-pub fn tensorCoreShapeMirrorsOnly() bool {
-    const value = platform.env.getenv("ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL") orelse return false;
-    return std.mem.eql(u8, value, "tc-shapes");
-}
-
-pub fn retainQ4_0Bf16Mirror() bool {
-    return tensorCoreShapeMirrorsOnly() or platform.env.getenvBoolDefault(
-        "ANTFLY_INFERENCE_CUDA_Q4_0_WEIGHTS_BF16_PREFILL",
-        false,
-    );
-}
-
-pub fn tensorCorePackedWeightsRequested() bool {
-    const raw = platform.env.getenv("ANTFLY_CUDA_QMATMUL_VARIANT") orelse
-        return true;
-    return !(std.ascii.eqlIgnoreCase(raw, "legacy") or
-        std.ascii.eqlIgnoreCase(raw, "fast_r2c4") or
-        std.ascii.eqlIgnoreCase(raw, "r2c4") or
-        std.ascii.eqlIgnoreCase(raw, "fast_r2c8") or
-        std.ascii.eqlIgnoreCase(raw, "r2c8") or
-        std.ascii.eqlIgnoreCase(raw, "fast_r4c4") or
-        std.ascii.eqlIgnoreCase(raw, "r4c4"));
-}
-
 pub fn residencyPolicyFromEnv() ResidencyPolicy {
     return .{
-        .tensor_core_packed_weights = tensorCorePackedWeightsRequested(),
-        .dequantize_all_weights = dequantizeAllWeights(),
-        .dequantize_q4_0_to_bf16 = dequantizeQ4_0ToBf16(),
+        .tensor_core_packed_weights = true,
+        .dequantize_all_weights = false,
+        .dequantize_q4_0_to_bf16 = false,
         // Reserve the existing conservative upper bound before model
         // geometry is available. Actual donor allocation is selective.
-        .retain_q4_0_bf16_mirror = retainQ4_0Bf16Mirror() or
-            @import("../../execution/gemma4_native_plan.zig").explicitSelection() == .bf16_donors,
+        .retain_q4_0_bf16_mirror = false,
     };
 }
 

@@ -63,7 +63,7 @@ pub const narrow = struct {
 
     fn projectionInput(comptime output: enum { f16, bf16 }) []const u8 {
         const name = if (output == .f16) "antfly_rms_tree_f16" else "antfly_rms_tree_bf16";
-        const convert = if (output == .f16) "__float2half_rn" else "lighton_activation_bf16";
+        const convert = if (output == .f16) "__float2half_rn" else "antfly_activation_round_bf16";
         const storage = if (output == .f16) "half" else "unsigned short";
         return "extern \"C\" __global__ void " ++ name ++ "(\n    " ++ storage ++
             \\* out, const float* input, const float* raw_weight,

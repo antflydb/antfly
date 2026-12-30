@@ -344,7 +344,8 @@ def apply_header(text: str, path: Path, header: Header) -> str:
 def normalized_notice(text: str) -> str:
     # Ignore source comment decoration and whitespace, while retaining every
     # copyright, condition, and disclaimer word from the canonical notice.
-    lines = [re.sub(r"^\s*(?://|\*) ?", "", line) for line in text.splitlines()]
+    # Zig generators embed C++ comments in multiline string literals (\\//).
+    lines = [re.sub(r"^\s*(?:(?:\\\\)?//|\*) ?", "", line) for line in text.splitlines()]
     return " ".join("\n".join(lines).split())
 
 

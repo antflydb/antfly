@@ -276,9 +276,7 @@
       "antfly_disentangled_relative_attention_f32",
       "antfly_disentangled_relative_attention_f32_flash4"
      ],
-     "envFlagNames": [
-      "ANTFLY_METAL_DISABLE_DEBERTA_FLASH_ATTENTION"
-     ],
+     "envFlagNames": [],
      "backend": "metal",
      "fusedOps": [
       "c2c",

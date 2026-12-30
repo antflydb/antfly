@@ -458,7 +458,7 @@ pub fn Runtime(comptime backend_kind: backends.BackendType) type {
             errdefer self.store.deinit();
             self.device = try initDevice(a);
             if (backend_kind == .cuda) self.device.request_high_water.enabled =
-                @import("antfly_platform").env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_REQUEST_HIGH_WATER_REUSE", true);
+                true;
             errdefer if (self.bf16_upload_fallbacks) |*fallbacks| fallbacks.deinit(a);
             errdefer self.deinitDevice();
             // The resident BF16 text weights where the device qualifies, as the

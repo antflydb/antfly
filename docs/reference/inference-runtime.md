@@ -48,9 +48,7 @@ prevent batching independent callers.
 On Ampere-or-newer CUDA devices, LightOn's automatic kernel policy uses split
 paged decode attention. Single-stream 0.8B page prefill uses cooperative F32
 accumulation to preserve close first-token rankings on scans. The 4B reader
-uses the tensor-core prefill route for its supported geometry. Explicit
-`ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION=0` and
-`ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE=off` disable the respective selections.
+uses the tensor-core prefill route for its supported geometry.
 These choices do not raise memory or request ceilings. Decoder row batching is
 independent of vision batching: the canonical reader profile reserves one page's
 vision workspace, so a single full-size page does not require an eight-image
@@ -372,12 +370,9 @@ different installation. Antfly does not search another model runtime's Python
 packages. An active source-precision operation does not initialize an SDK or
 replay different arithmetic after work has started.
 
-Making cuDNN available can also enable an existing optional attention route.
-When validating convolution alone against a previously unavailable cuDNN
-attention runtime, pin the existing
-`ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_CUDNN=0` attention policy explicitly and
-record the actual dispatch witnesses. SDK availability alone does not establish
-attention numerical equivalence.
+Making cuDNN available also enables the cuDNN attention route. SDK
+availability alone does not establish attention numerical equivalence; record
+the actual dispatch witnesses when validating.
 
 Source vision (EmbeddingGemma 2 images) attends through the generic BF16 BSHD
 prefix-key attention program (HD64, 64-query/64-key tiles with register
@@ -387,16 +382,8 @@ an explicit post-dot F32 scale, and keeps unnormalized BF16 probabilities with
 an F32 denominator; no score workspace is allocated. On a GB10 it took the 896
 and 5,600 pixel images from 124 to 72 ms and 324 to 272 ms, with cosine 0.99980
 and 0.99953 to PyTorch F32 (PyTorch BF16's own: 0.99978 and 0.99949).
-`ANTFLY_INFERENCE_CUDA_BF16_PREFIX_ATTENTION=0` keeps the tiled BF16 schedule
-(vendor score GEMM, separate softmax, vendor value GEMM); `=1` requires the
-program and fails on a device without it instead of changing schedules.
-
-`ANTFLY_INFERENCE_CUDA_SOURCE_BIAS_WORKSPACE_1MIB=1` is an experimental
-source BF16 biased-projection policy. It limits the cuBLASLt preference to at
-most 1 MiB of the existing funded workspace, preserving its allocation and
-lifetime. Vendor plans and audio capture identities distinguish this policy
-from the default full funded capacity. Numerical and performance qualification
-is required before deployment; no particular vendor algorithm is forced.
+Devices without the native program use the tiled BF16 schedule (vendor score
+GEMM, separate softmax, vendor value GEMM).
 
 ### Qualify a LightOnOCR GPU reader before indexing
 

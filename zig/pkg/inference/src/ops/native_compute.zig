@@ -8167,6 +8167,7 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .modelScalarBounds = &modelScalarBoundsOp,
     .clampSilu = &clampSiluOp,
     .multiplyScalar = &multiplyScalarOp,
+    .clampScalar = &clampScalarOp,
     .reshape2d = &reshape2dOp,
     .rmsNormConsumeInput = &rmsNormConsumeInputOp,
     .gelu = &geluOp,
@@ -9045,23 +9046,12 @@ pub fn ensureLazyWeightLoadedLocked(data: *WeightStore, run_budget: ?*run_memory
 }
 
 fn ensureLazyWeightLoadedForUseLocked(data: *WeightStore, run_budget: ?*run_memory.RunBudget, entry: *LazyWeightEntry, prepare_matrix: bool) !void {
-    const trace = platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_LAZY_TRACE");
-    const trace_start = platform.time.monotonicNs();
-    if (trace) {
-        std.log.info("native_lazy_trace: ensure_start name={s} active_tier={s} loaded={} ref_mb={d}", .{
-            entry.tensor_ref.name,
-            @tagName(entry.active_tier),
-            entry.loaded != null,
-            entry.tensor_ref.byte_len / (1024 * 1024),
-        });
-    }
     if (entry.expert_coord) |coord| {
         if (data.residency) |*residency| {
             try residency.noteTouch(coord, data.moe_num_experts);
         }
     }
     if (entry.loaded != null) {
-        if (trace) std.log.info("native_lazy_trace: ensure_hit name={s}", .{entry.tensor_ref.name});
         return;
     }
     const tensor_store = data.tensor_store orelse return error.MissingWeight;
@@ -9146,13 +9136,6 @@ fn ensureLazyWeightLoadedForUseLocked(data: *WeightStore, run_budget: ?*run_memo
             entry.loaded.?.quantized = false;
         }
         entry.loaded_bytes = entry.loaded.?.tensor.data.len;
-    }
-    if (trace) {
-        std.log.info("native_lazy_trace: loaded name={s} loaded_mb={d} total_ms={d}", .{
-            entry.tensor_ref.name,
-            entry.loaded_bytes / (1024 * 1024),
-            (platform.time.monotonicNs() - trace_start) / 1_000_000,
-        });
     }
     entry.active_tier = .host;
     if (data.tier_cache) |*tier_cache| {
@@ -35268,6 +35251,22 @@ fn multiplyScalarOp(ctx: *anyopaque, input: CT, scale: f32) anyerror!?CT {
     return owned_output.intoLike(input);
 }
 
+/// `min(max(x, min_value), max_value)` per element, each bound optional.
+fn clampScalarOp(ctx: *anyopaque, input: CT, min_value: ?f32, max_value: ?f32) anyerror!?CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    const data = getData(input);
+    var owned_output = try OwnedDenseOutput.alloc(self, data.len);
+    defer owned_output.deinit();
+    const out = owned_output.storage.?;
+    for (data, out) |value, *slot| {
+        var clamped = value;
+        if (min_value) |low| clamped = @max(clamped, low);
+        if (max_value) |high| clamped = @min(clamped, high);
+        slot.* = clamped;
+    }
+    return owned_output.intoLike(input);
+}
+
 fn reshape2dOp(ctx: *anyopaque, input: CT, rows: usize, cols: usize) anyerror!CT {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
     if ((std.math.mul(usize, rows, cols) catch return error.InvalidTensorShape) != getData(input).len) return error.InvalidTensorShape;
@@ -38157,10 +38156,7 @@ fn gqaPagedAttentionDirect(
     const sink_scores = try attentionSinkScores(attention.attention_sink, num_heads);
     const output = try self.allocator.alloc(f32, q_seq_len * H_q);
     errdefer self.allocator.free(output);
-    const prefer_tiled = if (platform.env.getenv("ANTFLY_INFERENCE_NATIVE_TILED_PAGED_PREFILL")) |value|
-        platform.env.truthy(value)
-    else
-        self.data.prefer_tiled_paged_prefill or (native_aarch64_dotprod and q_seq_len >= 512 and num_heads == 8 and num_kv_heads == 2 and head_dim == 256);
+    const prefer_tiled = self.data.prefer_tiled_paged_prefill or (native_aarch64_dotprod and q_seq_len >= 512 and num_heads == 8 and num_kv_heads == 2 and head_dim == 256);
     const tiled = bias == null and sink_scores == null and prefer_tiled and
         try tryGqaTiledPagedPrefill(self, pool, block_ids, layer_index, Q, attention, num_heads, num_kv_heads, head_dim, output);
     if (!tiled and attention.query_sequence_len == 1 and attention.kv_sequence_len >= 256 and self.io != null and
@@ -41913,7 +41909,7 @@ fn segmentAttentionOp(ctx: *anyopaque, q: CT, k: CT, v: CT, request: *const ops.
     const q_values = try getDataChecked(q);
     const k_values = try getDataChecked(k);
     const v_values = try getDataChecked(v);
-    const short = if (!self.cache_embeddinggemma2_bf16_weights and !platform.env.getenvBool("ANTFLY_INFERENCE_DISABLE_SHORT_SEGMENT_ATTENTION"))
+    const short = if (!self.cache_embeddinggemma2_bf16_weights)
         try @import("short_segment_attention.zig").execute(self.allocator, self.io, q_values, k_values, v_values, request)
     else
         null;

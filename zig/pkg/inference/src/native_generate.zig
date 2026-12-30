@@ -86,23 +86,35 @@ fn shouldSkipAutoMtpDraftLoad(opts: Options, draft_cfg: gpt_mod.Config) bool {
     return requested_max_tokens < generation.gemma4MtpAutoMinGenerationTokens();
 }
 
-/// Opted-in planned rounds of a Gemma 4 assistant take auto speculation on
-/// their own (an adaptive draft length, down to plain planned greedy steps):
-/// the unplanned rounds' auto gates do not skip loading the assistant.
-fn adaptivePlannedRounds(draft_cfg: gpt_mod.Config) bool {
-    return draft_cfg.gemma4_mtp_assistant and generation.plannedSpeculationOptIn() and
-        std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "1");
-}
-
 /// A Gemma 4 assistant on the planned route (`generation.plannedSpeculationRequested`)
-/// drafts only as opted-in planned rounds; otherwise the request decodes as planned
-/// greedy steps and the assistant is not loaded at all.
-fn shouldSkipPlannedRouteDraftLoad(opts: Options, draft_cfg: gpt_mod.Config) bool {
-    if (!draft_cfg.gemma4_mtp_assistant or generation.plannedSpeculationOptIn()) return false;
+/// drafts only as planned rounds a measurement asks for (`--planned-rounds`,
+/// `generation.plannedRoundsRequested`); otherwise the request decodes as
+/// planned greedy steps, with the same tokens, and the assistant is not
+/// loaded at all. `target_planned`: the target takes planned steps
+/// (`generation.plannedStepsRequested`).
+/// On Metal the assistant is never loaded otherwise: its non-plan verify
+/// route is gone.
+fn shouldSkipPlannedRouteDraftLoad(opts: Options, draft_cfg: gpt_mod.Config, target_planned: bool) bool {
+    if (!draft_cfg.gemma4_mtp_assistant) return false;
+    if (opts.backend == .metal) return !(opts.planned_rounds and opts.speculation_policy == .force and target_planned);
+    if ((opts.planned_rounds and opts.speculation_policy == .force) or !target_planned) return false;
     if (opts.backend != .metal and opts.backend != .cuda) return false;
-    if (!std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "1")) return false;
     if (opts.temperature > 0 or opts.repetition_penalty != 1.0) return false;
     return opts.image_count == 0 and opts.audio_count == 0 and opts.video_path == null;
+}
+
+/// Whether the target in `model_dir` takes planned steps on `backend`
+/// (`generation.plannedStepsRequested`); false when its config cannot be read.
+fn targetTakesPlannedSteps(allocator: std.mem.Allocator, model_dir: []const u8, backend: BackendChoice) bool {
+    const kind: ops.BackendKind = switch (backend) {
+        .metal => .metal,
+        .cuda => .cuda,
+        else => return false,
+    };
+    var manifest = manifest_mod.loadFromDir(allocator, model_dir) catch return false;
+    defer manifest.deinit();
+    const target_cfg = session_factory.loadGptConfigFromModelDir(allocator, model_dir, manifest) catch return false;
+    return gpt_arch.plainKvServes(&target_cfg) and generation.plannedStepsRequested(kind, &target_cfg);
 }
 
 const Options = struct {
@@ -130,6 +142,9 @@ const Options = struct {
     speculation_plain_first: bool = false,
     /// Measurement: planned rounds one at a time (no pipelined next round).
     speculation_unpipelined: bool = false,
+    /// Measurement: a forced assistant draft on the planned route runs
+    /// planned rounds instead of planned greedy decode.
+    planned_rounds: bool = false,
     speculation_calibration: generation.SpeculationCalibration = .none,
     no_chat_template: bool = false,
     enable_thinking: ?bool = null,
@@ -303,14 +318,12 @@ fn writeKernelJitWorkloadProfile(
     kernel_jit_profile_output.logWriteSummary(path, report);
 }
 
-fn shouldSkipMetalAutoDraftLoadWithGate(opts: Options, draft_is_gemma4_mtp: bool, metal_auto_enabled: bool) bool {
-    return opts.backend == .metal and
-        opts.speculation_policy == .auto and
-        (!draft_is_gemma4_mtp or !metal_auto_enabled);
-}
-
+/// Metal auto speculation loads no draft: a Gemma 4 assistant drafts on
+/// Metal only as planned rounds a measurement asks for
+/// (`shouldSkipPlannedRouteDraftLoad`), and other drafts were never qualified.
 fn shouldSkipMetalAutoDraftLoad(opts: Options, draft_is_gemma4_mtp: bool) bool {
-    return shouldSkipMetalAutoDraftLoadWithGate(opts, draft_is_gemma4_mtp, generation.gemma4MtpMetalAutoEnabled());
+    _ = draft_is_gemma4_mtp;
+    return opts.backend == .metal and opts.speculation_policy == .auto;
 }
 
 fn validateCacheCompactionOption(ratio: ?f32) !void {
@@ -324,7 +337,6 @@ fn validateCacheCompactionOption(ratio: ?f32) !void {
 /// the eager route. The dev CLI's `gpt generate` runs `main` itself, so both
 /// decode through one route.
 pub const GenerationRoute = struct {
-    automatic_prepared_runtime: bool,
     explicit_partition_backend: ?ops.BackendKind,
     compiled_attachment_target: CompiledTarget,
     graph_mode: bool,
@@ -338,41 +350,34 @@ pub const GenerationRoute = struct {
         prompt_cache_enabled: bool = false,
         speculation_requested: bool = false,
         has_draft: bool = false,
+        /// Images, audio or video in the request.
+        media: bool = false,
     };
 
     pub fn select(session: backends.Session, gpt_config: gpt_mod.Config, request: Request) GenerationRoute {
-        // Qualified prepared native execution shares the same pipeline for text and
-        // media. Explicit modes and diagnostic live execution keep their policies.
+        _ = gpt_config;
+        // Explicit modes and diagnostic live execution keep their policies.
         const compiled_mode_requested = if (request.mode) |mode| mode == .compiled else false;
-        const automatic_prepared_runtime = build_options.enable_metal and session.backend() == .metal and
-            request.mode == null and request.compiled_target == null and
-            platform.env.getenv("ANTFLY_METAL_DUMP_GENERATE_LOGITS_F32") == null and
-            platform.env.getenv("ANTFLY_METAL_TEACHER_FORCE_TOKEN_IDS") == null and
-            @import("execution/decoder_routes.zig").prefersPreparedMediaRuntime(gpt_config, request.cache_dtype orelse session_factory.recommendedKvDTypeForSession(session, .metal)) and graph_mod.metal_executor.supportsSession(session) and !forcePrefillHostLogits() and
-            !request.prompt_cache_enabled and !request.speculation_requested and !request.has_draft and
-            (request.backend == .auto or request.backend == .metal);
         const explicit_partition_backend = blk: {
             const requested = native_backend_choice.compiledPartitionBackendForMode(
                 request.backend,
                 compiled_mode_requested,
             );
             if (requested) |backend| break :blk backend;
-            if (automatic_prepared_runtime) break :blk ops.BackendKind.metal;
             if (compiled_mode_requested and request.backend == .auto and build_options.enable_metal and session.backend() == .metal) {
                 break :blk ops.BackendKind.metal;
             }
             break :blk @as(?ops.BackendKind, null);
         };
         const compiled_attachment_target: CompiledTarget = request.compiled_target orelse blk: {
-            if (automatic_prepared_runtime or explicit_partition_backend == .pjrt or (compiled_mode_requested and explicit_partition_backend == .metal)) break :blk .whole_model;
+            if (explicit_partition_backend == .pjrt or (compiled_mode_requested and explicit_partition_backend == .metal)) break :blk .whole_model;
             break :blk .partitioned;
         };
         return .{
-            .automatic_prepared_runtime = automatic_prepared_runtime,
             .explicit_partition_backend = explicit_partition_backend,
             .compiled_attachment_target = compiled_attachment_target,
             .graph_mode = native_backend_choice.forcesGraphMode(request.backend) or
-                automatic_prepared_runtime or compiled_mode_requested or graphModeEnabled(),
+                compiled_mode_requested or graphModeEnabled(),
         };
     }
 
@@ -459,8 +464,8 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         var draft_manifest = manifest_mod.loadFromDir(allocator, draft_model_dir) catch |err| if (metal_auto) return err else break :blk draft_model_dir;
         defer draft_manifest.deinit();
         const draft_cfg = session_factory.loadGptConfigFromModelDir(allocator, draft_model_dir, draft_manifest) catch |err| if (metal_auto) return err else break :blk draft_model_dir;
-        if ((metal_auto and !adaptivePlannedRounds(draft_cfg) and (shouldSkipAutoMtpDraftLoad(opts, draft_cfg) or shouldSkipMetalAutoDraftLoad(opts, draft_cfg.gemma4_mtp_assistant))) or
-            shouldSkipPlannedRouteDraftLoad(opts, draft_cfg))
+        if ((metal_auto and (shouldSkipAutoMtpDraftLoad(opts, draft_cfg) or shouldSkipMetalAutoDraftLoad(opts, draft_cfg.gemma4_mtp_assistant))) or
+            (draft_cfg.gemma4_mtp_assistant and shouldSkipPlannedRouteDraftLoad(opts, draft_cfg, targetTakesPlannedSteps(allocator, opts.model_dir, opts.backend))))
         {
             preflight_draft_gpt_config = draft_cfg;
             break :blk null;
@@ -547,6 +552,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         .speculation_policy = opts.speculation_policy,
         .speculation_plain_first = opts.speculation_plain_first,
         .speculation_unpipelined = opts.speculation_unpipelined,
+        .planned_rounds = opts.planned_rounds,
         .speculation_calibration = opts.speculation_calibration,
         .cache_compaction_ratio = opts.cache_compaction_ratio,
         .ignore_eos = opts.ignore_eos,
@@ -623,10 +629,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             const host = @import("builtin").target;
             const overlap_default = host.os.tag == .linux and host.cpu.arch == .aarch64 and
                 opts.raw_prompt and std.mem.endsWith(u8, opts.model_dir, ".gguf");
-            if (opts.backend == .cuda and platform.env.getenvBoolDefault(
-                "ANTFLY_INFERENCE_CUDA_OVERLAP_CONTEXT_INIT",
-                overlap_default,
-            )) {
+            if (opts.backend == .cuda and overlap_default) {
                 pending_context = io.concurrent(warmInitCudaBeforeLargeModelScan, .{opts.backend}) catch null;
             }
         }
@@ -665,7 +668,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             var draft_manifest = try manifest_mod.loadFromDir(allocator, draft_model_dir);
             defer draft_manifest.deinit();
             const draft_cfg = try session_factory.loadGptConfigFromModelDir(allocator, draft_model_dir, draft_manifest);
-            if (!adaptivePlannedRounds(draft_cfg) and (shouldSkipAutoMtpDraftLoad(opts, draft_cfg) or shouldSkipMetalAutoDraftLoad(opts, draft_cfg.gemma4_mtp_assistant))) {
+            if (shouldSkipAutoMtpDraftLoad(opts, draft_cfg) or shouldSkipMetalAutoDraftLoad(opts, draft_cfg.gemma4_mtp_assistant)) {
                 draft_gpt_config = draft_cfg;
                 break :blk null;
             }
@@ -692,7 +695,9 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     else
         try generation.formatMessages(allocator, &messages);
     defer allocator.free(rendered_prompt);
-    const prompt_projector = if (generation.needsAudioProjectorMetadata(&messages)) try model.ensureProjectorStore() else null;
+    // Media requests use the model's projector store, as the server's do:
+    // its tower matrices stay bound between requests instead of a copy each.
+    const prompt_projector = if (promptHasMedia(&messages)) try model.ensureProjectorStore() else null;
     var transport_inspection = @import("pipelines/gemma4_video.zig").transportInspection(allocator);
     defer transport_inspection.deinit();
     var prompt_media_admission = try generation.nativeGenerationMediaAdmissionWithInspection(
@@ -765,8 +770,8 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         .prompt_cache_enabled = config.prompt_cache_enabled,
         .speculation_requested = config.speculation_requested,
         .has_draft = effective_draft_model != null,
+        .media = opts.video_path != null or opts.image_count != 0 or opts.audio_count != 0,
     });
-    const automatic_prepared_runtime = route.automatic_prepared_runtime;
     const explicit_partition_backend = route.explicit_partition_backend;
     try native_backend_choice.validateRequiredCompiledBackend(&session_manager, explicit_partition_backend);
     const compiled_attachment_target = route.compiled_attachment_target;
@@ -830,33 +835,6 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         prompt_tokens,
         @intCast(@max(opts.max_tokens, 1)),
     );
-    const a4b_flags = @import("util/resident_experts.zig");
-    const previous_resident_request = a4b_flags.resident_decode_request;
-    const resident_decode = if (comptime build_options.enable_metal)
-        backend_kind == .metal and kv_dtype == .f16 and (opts.mode orelse .eager) == .eager and
-            a4bResidentRequested(opts) and opts.pipeline_stage == null and
-            opts.raw_prompt and opts.image_count == 0 and opts.audio_count == 0 and opts.video_path == null and
-            draft_model == null and !config.speculation_requested and isPureGreedyConfig(config) and
-            ((prompt_tokens <= 870 and opts.max_tokens > 0 and opts.max_tokens <= 512) or
-                qualifiesMetalLongPrefill(opts, prompt_tokens)) and
-            gemma4_runtime.isQualifiedA4bArchitecture(gpt_config) and metal_runtime.appleSimdgroupDeviceDefault() and
-            platform.env.getenv("ANTFLY_METAL_ENABLE_A4B_HIGH_MEMORY_FAST_PATH") == null and
-            platform.env.getenv("ANTFLY_METAL_DISABLE_A4B_HIGH_MEMORY_FAST_PATH") == null and
-            platform.env.getenv("ANTFLY_METAL_ENABLE_A4B_PREPARED_DECODE") == null
-    else
-        false;
-    const previous_metal_request = if (comptime build_options.enable_metal) blk: {
-        if (!resident_decode) break :blk false;
-        a4b_flags.resident_decode_request = true;
-        if (opts.print_timing) print("metal_a4b_resident_decode: enabled\n", .{});
-        break :blk metal_runtime.antfly_metal_set_resident_decode_request(true);
-    } else false;
-    defer if (comptime build_options.enable_metal) {
-        if (resident_decode) {
-            _ = metal_runtime.antfly_metal_set_resident_decode_request(previous_metal_request);
-            a4b_flags.resident_decode_request = previous_resident_request;
-        }
-    };
     if (opts.print_timing and kv_dtype != requested_kv_dtype) {
         print("cache_dtype_effective: requested={s} effective={s}\n", .{ @tagName(requested_kv_dtype), @tagName(kv_dtype) });
     }
@@ -924,18 +902,18 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         .metal => .metal,
         .native => .native,
     }, gpt_config, draft_gpt_config, config);
-    // Opted-in planned rounds read only rows inside the window, so their
+    // Planned rounds read only rows inside the window, so their
     // storage is the whole-model route's (its window ring): a full history
     // made an assistant's 18,291-token prefill 3.3 times the GPU time of the
     // same prompt without one.
-    const planned_rounds_ring = backend_kind == .metal and config.planned_speculation and generation.plannedSpeculationOptIn();
+    const planned_rounds_ring = backend_kind == .metal and generation.plannedRoundsRequested(config);
     const kv_capacity_policy = generation.generationKvCapacityPolicyForRoute(
         if (compiled_whole_model_route or live_whole_model_route or planned_rounds_ring)
             .metal_whole_model
         else if (backend_kind == .cuda)
             .cuda_device
         else
-            .standard,
+            generation.generationPagedKvRoute(backend_kind),
         gpt_config,
         config,
         kv_dtype,
@@ -1014,6 +992,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         }
         return err;
     };
+    debugGenerateSetup("kv capacity policy={s} prefill_chunk_size={d}", .{ @tagName(kv_capacity_policy), config.prefill_chunk_size });
 
     var generation_resources = try acquireCliGenerationResources(
         &model_manager,
@@ -1033,7 +1012,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     // route, not an admission bypass. Reuse the effective KV dtype, capacity
     // policy, scheduler lease, and selected prefill geometry above.
     debugGenerateSetup("live whole-model executor probe begin", .{});
-    const live_whole_model_executed = if (automatic_prepared_runtime) false else tryRunLiveWholeModelExecutorGenerate(
+    const live_whole_model_executed = tryRunLiveWholeModelExecutorGenerate(
         allocator,
         io,
         &opts,
@@ -1066,7 +1045,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     // operation. Re-admit the actual fallback route before it allocates a cache;
     // a split-ring estimate must never leak into a full-history execution.
     const fallback_kv_capacity_policy = generation.generationKvCapacityPolicyForRoute(
-        if (compiled_whole_model_route or planned_rounds_ring) .metal_whole_model else if (backend_kind == .cuda) .cuda_device else .standard,
+        if (compiled_whole_model_route or planned_rounds_ring) .metal_whole_model else if (backend_kind == .cuda) .cuda_device else generation.generationPagedKvRoute(backend_kind),
         gpt_config,
         config,
         kv_dtype,
@@ -1168,7 +1147,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     }
 
     var cuda_gemma_prefill_prewarm_ms: u64 = 0;
-    if (cudaGemmaPrefillPrewarmEnabled()) {
+    {
         const prewarm_started_at = std.Io.Timestamp.now(io, .awake);
         // Prewarm is a pure residency optimization; a failure must not
         // abort the generation the real prefill could still serve.
@@ -1203,7 +1182,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     if (draft_model != null) {
         if (draft_gpt_config) |draft_cfg| {
             draft_kv_manager = runtime.kv.manager.KvManager.init(allocator);
-            const draft_pool_config = decoder_storage.poolPlan(draft_backend_kind.?, draft_kv_dtype.?, &draft_cfg, .{ .force_sliding_trim = decoder_storage.slidingTrimForced() });
+            const draft_pool_config = decoder_storage.poolPlan(draft_backend_kind.?, draft_kv_dtype.?, &draft_cfg, .{ .force_sliding_trim = false });
             const draft_pool_id = try draft_kv_manager.?.addPool(draft_pool_config);
             draft_decode_state = generation.NativeDecodeState.initPaged(allocator, &draft_kv_manager.?, draft_pool_id, null);
         }
@@ -2701,11 +2680,7 @@ fn runRawDecodeBench(
     defer if (last_hidden) |hidden| cb.free(hidden);
     var last_token_tensor: ?ops.CT = null;
     defer if (last_token_tensor) |token| cb.free(token);
-    const include_greedy_token = rawDecodeBenchGreedyTokenTensorEnabled();
-    const scope = if (include_greedy_token)
-        "greedy_token_tensor_no_host_resolution"
-    else
-        "hidden_decode_no_lm_head_sampler";
+    const scope = "hidden_decode_no_lm_head_sampler";
 
     const prefill_started_at = std.Io.Timestamp.now(io, .awake);
     var offset: usize = 0;
@@ -2744,20 +2719,6 @@ fn runRawDecodeBench(
         for (resident_token_tensors.items) |token_tensor| cb.free(token_tensor);
         resident_token_tensors.deinit(allocator);
     }
-    if (rawDecodeBenchResidentTokenInputsEnabled()) {
-        var idx: usize = 0;
-        while (idx < total_decode_steps) : (idx += 1) {
-            const token_id = rawDecodeBenchToken(idx, gpt_config.vocab_size);
-            const token_id_i32 = std.math.cast(i32, token_id) orelse return error.InvalidTokenId;
-            token_buf_i32[0] = token_id_i32;
-            const token_tensor = (try cb.fromInt32Shape(token_buf_i32[0..], &token_shape)) orelse break;
-            try resident_token_tensors.append(allocator, token_tensor);
-        }
-        if (resident_token_tensors.items.len != total_decode_steps) {
-            for (resident_token_tensors.items) |token_tensor| cb.free(token_tensor);
-            resident_token_tensors.clearRetainingCapacity();
-        }
-    }
     const use_resident_token_tensors = resident_token_tensors.items.len == total_decode_steps;
     const device_warmup_ms = try runRawDecodeDeviceWarmup(allocator, io, cb);
 
@@ -2783,19 +2744,6 @@ fn runRawDecodeBench(
             try cb.fromInt32Shape(token_buf_i32[0..], &token_shape);
         if (token_tensor_opt) |token_tensor| {
             defer if (!use_resident_token_tensors) cb.free(token_tensor);
-            if (include_greedy_token) {
-                last_token_tensor = (try gpt_arch.forwardGreedyLastTokenTensorOnlyFromTokenTensor(
-                    cb,
-                    allocator,
-                    gpt_config,
-                    token_tensor,
-                    1,
-                    seq_len,
-                    &decode_context,
-                    null,
-                )) orelse return error.RawDecodeGreedyTokenTensorUnavailable;
-                continue;
-            }
             if (!need_hidden and try gpt_arch.forwardHiddenOnlyFromTokenTensorWithCudaReplayDiscard(
                 cb,
                 allocator,
@@ -2851,19 +2799,6 @@ fn runRawDecodeBench(
             try cb.fromInt32Shape(token_buf_i32[0..], &token_shape);
         if (token_tensor_opt) |token_tensor| {
             defer if (!use_resident_token_tensors) cb.free(token_tensor);
-            if (include_greedy_token) {
-                last_token_tensor = (try gpt_arch.forwardGreedyLastTokenTensorOnlyFromTokenTensor(
-                    cb,
-                    allocator,
-                    gpt_config,
-                    token_tensor,
-                    1,
-                    seq_len,
-                    &decode_context,
-                    null,
-                )) orelse return error.RawDecodeGreedyTokenTensorUnavailable;
-                continue;
-            }
             if (!need_hidden and try gpt_arch.forwardHiddenOnlyFromTokenTensorWithCudaReplayDiscard(
                 cb,
                 allocator,
@@ -2914,11 +2849,11 @@ fn runRawDecodeDeviceWarmup(
     cb: *const ops.ComputeBackend,
 ) !u64 {
     _ = allocator;
-    const target_ms = platform.env.getenvUsize("ANTFLY_INFERENCE_RAW_DECODE_DEVICE_WARMUP_MS") orelse 0;
-    const fixed_iters = platform.env.getenvUsize("ANTFLY_INFERENCE_RAW_DECODE_DEVICE_WARMUP_ITERS") orelse 0;
+    const target_ms = 0;
+    const fixed_iters = 0;
     if (target_ms == 0 and fixed_iters == 0) return 0;
 
-    const warmup_mb = platform.env.getenvUsize("ANTFLY_INFERENCE_RAW_DECODE_DEVICE_WARMUP_MB") orelse 256;
+    const warmup_mb = 256;
     const warmup_bytes = try std.math.mul(usize, warmup_mb, 1024 * 1024);
     const iterations = if (fixed_iters != 0) fixed_iters else @max(target_ms, 1);
     const started_at = std.Io.Timestamp.now(io, .awake);
@@ -2927,15 +2862,7 @@ fn runRawDecodeDeviceWarmup(
 }
 
 fn rawDecodeBenchWarmupTokens() usize {
-    return platform.env.getenvUsize("ANTFLY_INFERENCE_RAW_DECODE_WARMUP_TOKENS") orelse 0;
-}
-
-fn rawDecodeBenchResidentTokenInputsEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_RAW_DECODE_RESIDENT_TOKEN_INPUTS", false);
-}
-
-fn rawDecodeBenchGreedyTokenTensorEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_RAW_DECODE_GREEDY_TOKEN_TENSOR", false);
+    return 0;
 }
 
 fn rawDecodeBenchToken(index: usize, vocab_size: u32) i64 {
@@ -6331,8 +6258,8 @@ fn dumpGenerateLogits(
 
 fn traceGenerateTopLogits(label: []const u8, step: usize, logits: []const f32) void {
     if (!traceGenerateTopLogitsEnabled()) return;
-    var top_ids = @as([8]usize, @splat(0));
-    var top_vals = @as([8]f32, @splat(-std.math.inf(f32)));
+    var top_ids = @as([20]usize, @splat(0));
+    var top_vals = @as([20]f32, @splat(-std.math.inf(f32)));
     for (logits, 0..) |logit, idx| {
         var insert_at: ?usize = null;
         for (top_vals, 0..) |current, slot| {
@@ -6365,26 +6292,6 @@ fn generationKvBackendKind(backend: backends.BackendType) ?runtime.kv.pool.Backe
         .cuda => .cuda,
         .pjrt, .wasm => null,
     };
-}
-
-// Promoted default: prefill residency prewarm is default-on. It is a pure
-// residency optimization guarded downstream to the CUDA backend and Gemma
-// non-MoE configs, and a failure never aborts generation. Explicit env values
-// keep overriding in both directions (the DISABLE variables and an explicit
-// `0` on either enable variable turn it off).
-fn cudaGemmaPrefillPrewarmEnabled() bool {
-    if (envFlagEnabled("ANTFLY_INFERENCE_DISABLE_GEMMA_PREFILL_PREWARM")) return false;
-    if (envFlagEnabled("ANTFLY_INFERENCE_CUDA_DISABLE_GEMMA_PREFILL_PREWARM")) return false;
-    if (platform.env.getenv("ANTFLY_INFERENCE_GEMMA_PREFILL_PREWARM")) |_| {
-        if (!platform.env.getenvBoolDefault("ANTFLY_INFERENCE_GEMMA_PREFILL_PREWARM", true)) return false;
-    }
-    if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_GEMMA_PREFILL_PREWARM")) |_| {
-        if (!platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA_PREFILL_PREWARM", true)) return false;
-    }
-    return platform.env.getenvBoolDefault(
-        "ANTFLY_INFERENCE_GEMMA_PREFILL_PREWARM",
-        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_GEMMA_PREFILL_PREWARM", true),
-    );
 }
 
 fn prewarmCudaGemmaPrefillResidency(
@@ -6443,36 +6350,18 @@ fn liveWholeModelDeclineError(err: anyerror) bool {
     };
 }
 
-fn liveWholeModelExecutorRequestedForPreparedA4b(
-    opts: *const Options,
-    prepared_a4b: bool,
-) bool {
-    if (opts.pipeline_stage != null or envFlagEnabled("ANTFLY_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR")) return false;
-    const explicit_whole_model = opts.mode != null and opts.mode.? == .compiled and
-        opts.compiled_target != null and opts.compiled_target.? == .whole_model;
-    if (explicit_whole_model and !prepared_a4b) return false;
-    if (!explicit_whole_model and opts.backend != .metal) return false;
-    return switch (opts.backend) {
-        .auto, .native, .metal => true,
-        else => false,
-    };
-}
-
+/// The live executor serves a Metal text request of a model it is tuned for
+/// (`metal_executor.servesConfig`); an explicit compiled whole-model mode,
+/// a pipeline stage or `ANTFLY_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR=1`
+/// keeps a request off it.
 fn liveWholeModelExecutorRequested(
     opts: *const Options,
     gpt_config: gpt_mod.Config,
 ) bool {
-    if (!liveWholeModelExecutorServesFamily(gpt_config.family)) return false;
-    return liveWholeModelExecutorRequestedForPreparedA4b(
-        opts,
-        gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config),
-    );
-}
-
-/// The live executor's families (`metal_executor.servesFamily`), shared
-/// with the server's choice.
-fn liveWholeModelExecutorServesFamily(family: gpt_mod.ModelFamily) bool {
-    return graph_mod.metal_executor.servesFamily(family);
+    if (!graph_mod.metal_executor.servesConfig(gpt_config)) return false;
+    if (opts.pipeline_stage != null or envFlagEnabled("ANTFLY_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR")) return false;
+    if (opts.mode != null and opts.mode.? == .compiled and opts.compiled_target != null and opts.compiled_target.? == .whole_model) return false;
+    return opts.backend == .metal;
 }
 
 fn liveWholeModelFirstGreedyToken(
@@ -6622,22 +6511,7 @@ fn tryRunLiveWholeModelExecutorGenerate(
     // Passing the complete long-context prompt to prepare() would preplan and
     // reserve full-prompt Metal scratch before chunked execution begins.
     const admitted_chunk = liveWholeModelPrefillChunkSize(config, prompt_ids.len);
-    const requested_chunk = @min(prompt_tokens, metal_long_prefill_chunk);
-    const long_prefill_enabled = if (comptime build_options.enable_metal)
-        model.session.backend() == .metal and kv_dtype == .f16 and
-            admitted_chunk >= requested_chunk and qualifiesMetalLongPrefill(opts.*, prompt_tokens) and
-            gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config) and isPureGreedyConfig(config) and
-            @import("util/resident_experts.zig").fastPathFor(gpt_config.resident_experts) and metal_runtime.appleSimdgroupDeviceDefault() and
-            graph_mod.metal_executor.setGroupedFlashPrefill(&runtime_model, true)
-    else
-        false;
-    defer if (comptime build_options.enable_metal) {
-        if (long_prefill_enabled) _ = graph_mod.metal_executor.setGroupedFlashPrefill(&runtime_model, false);
-    };
-    const prefill_chunk_size = if (long_prefill_enabled) requested_chunk else admitted_chunk;
-    if (long_prefill_enabled and opts.print_timing) {
-        print("metal_a4b_long_prefill: enabled={d} admitted_chunk={d} effective_chunk={d}\n", .{ @intFromBool(long_prefill_enabled), admitted_chunk, prefill_chunk_size });
-    }
+    const prefill_chunk_size = admitted_chunk;
 
     var warmed_runtime_at = created_runtime_at;
     var runtime_prewarm_ms: u64 = 0;
@@ -6704,18 +6578,10 @@ fn tryRunLiveWholeModelExecutorGenerate(
         std.debug.print("\n", .{});
     }
     const use_runtime_token_decode = runtimeTokenDecodeEnabled() and !diagnostic_host_logits;
-    const use_greedy_decode = use_runtime_token_decode and runtime_caps.supports_greedy_decode and isPureGreedyConfig(config);
+    const use_greedy_decode = use_runtime_token_decode and runtime_caps.supports_greedy_decode and isPureGreedyConfig(config) and !traceGenerateTopLogitsEnabled();
     const use_sample_decode = use_runtime_token_decode and runtime_caps.supports_sample_decode and !use_greedy_decode;
     const prefer_prefill_greedy_token = prefillGreedyTokenEnabled() and use_greedy_decode;
     const allow_swa_ring = kv_capacity_policy == .split_swa_ring;
-    // The full-history planes are sized once for the prompt and the
-    // generation that follows, instead of growing a chunk at a time.
-    const kv_backing_capacity_hint = if (long_prefill_enabled and @import("util/resident_experts.zig").resident_decode_request and
-        prompt_ids.len > prefill_chunk_size and
-        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PREFILL_RESERVE_KV", true))
-        decoder_prefill.knownSequenceTokens(prompt_ids.len, configured_max_tokens)
-    else
-        0;
     const graph_stats_before_generate = graph_mod.executor_stats.snapshot();
     debugGenerateSetup("live prefill prompt_token_count={d}", .{prompt_ids.len});
     const prefill_started_at = std.Io.Timestamp.now(io, .awake);
@@ -6735,7 +6601,6 @@ fn tryRunLiveWholeModelExecutorGenerate(
                 .attention_mode = .paged_prefill,
                 .max_inflight_tokens = if (allow_swa_ring) runtime.tier.memory.generationMaxInflightTokens(prefill_chunk_size) else 0,
                 .allow_swa_ring = allow_swa_ring,
-                .kv_backing_capacity_hint = if (processed == 0) kv_backing_capacity_hint else 0,
                 .kv_only = chunk_end < prompt_ids.len,
                 .force_host_logits = forcePrefillHostLogits(),
                 .prefer_greedy_token = prefer_prefill_greedy_token and chunk_end == prompt_ids.len,
@@ -7728,6 +7593,8 @@ fn parseArgs(args: []const []const u8) !Options {
             opts.speculation_plain_first = true;
         } else if (std.mem.eql(u8, arg, "--speculation-unpipelined")) {
             opts.speculation_unpipelined = true;
+        } else if (std.mem.eql(u8, arg, "--planned-rounds")) {
+            opts.planned_rounds = true;
         } else if (std.mem.eql(u8, arg, "--speculation-policy")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -7940,15 +7807,6 @@ fn applyA4bEnvironment(opts: *Options) !void {
 /// Resident placement, asked for or the default where every expert fits
 /// (Metal: 32 GiB of system memory with live room for the resident envelope,
 /// as `metalA4bResidentDefault`).
-fn a4bResidentRequested(opts: Options) bool {
-    return switch (opts.a4b_residency_mode) {
-        .resident => true,
-        .streamed => false,
-        .auto => opts.backend == .metal and opts.a4b_memory_budget_mb == 0 and
-            @import("graph/backend_contracts.zig").metalA4bResidentDefault(std.process.totalSystemMemory() catch 0),
-    };
-}
-
 fn parseBackendChoice(value: []const u8) ?BackendChoice {
     return native_backend_choice.parse(value);
 }
@@ -8226,52 +8084,6 @@ fn a4bInferenceRequest(opts: Options) ?ops.A4bInferenceRequest {
         .prepared_pack = opts.a4b_prepared_pack,
         .drop_host_cache_after_load = opts.a4b_drop_host_cache_after_load,
     };
-}
-
-const metal_long_prefill_chunk: usize = 896;
-
-fn qualifiesMetalLongPrefill(opts: Options, prompt_tokens: usize) bool {
-    // An unset mode runs eagerly; only `--mode compiled` opts out.
-    return (opts.mode orelse .eager) == .eager and a4bResidentRequested(opts) and
-        opts.pipeline_stage == null and opts.draft_model == null and opts.raw_prompt and
-        opts.image_count == 0 and opts.video_path == null and opts.audio_count == 0 and
-        (prompt_tokens == 870 or prompt_tokens >= metal_long_prefill_chunk) and
-        (opts.prefill_chunk_size == 0 or opts.prefill_chunk_size == metal_long_prefill_chunk);
-}
-
-test "Metal long prefill preserves shorter, streamed and explicit chunk routes" {
-    var opts = try parseArgs(&.{ "model", "prompt", "--mode", "eager", "--backend", "metal", "--raw-prompt", "--max-tokens", "512" });
-    opts.a4b_residency_mode = .resident;
-    try std.testing.expect(qualifiesMetalLongPrefill(opts, 3750));
-    try std.testing.expect(qualifiesMetalLongPrefill(opts, 870));
-    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 869));
-    try std.testing.expect(!qualifiesMetalLongPrefill(opts, metal_long_prefill_chunk - 1));
-    try std.testing.expect(qualifiesMetalLongPrefill(opts, metal_long_prefill_chunk));
-    try std.testing.expect(qualifiesMetalLongPrefill(opts, metal_long_prefill_chunk + 1));
-    opts.prefill_chunk_size = 256;
-    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 3750));
-    opts.prefill_chunk_size = 0;
-    opts.a4b_residency_mode = .streamed;
-    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 3750));
-    opts.a4b_residency_mode = .resident;
-    opts.max_tokens = 128;
-    try std.testing.expect(qualifiesMetalLongPrefill(opts, 3750));
-    opts.max_tokens = 16;
-    try std.testing.expect(qualifiesMetalLongPrefill(opts, 4096));
-    opts.max_tokens = 512;
-    opts.pipeline_stage = .{ 0, 1 };
-    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 3750));
-}
-
-test "Metal long prefill is the default path: unset --mode qualifies, explicit compiled opts out" {
-    var opts = try parseArgs(&.{ "model", "prompt", "--backend", "metal", "--raw-prompt", "--max-tokens", "32" });
-    try std.testing.expectEqual(@as(?ExecutionMode, null), opts.mode);
-    opts.a4b_residency_mode = .resident;
-    try std.testing.expect(qualifiesMetalLongPrefill(opts, 3750));
-    opts.mode = .eager;
-    try std.testing.expect(qualifiesMetalLongPrefill(opts, 3750));
-    opts.mode = .compiled;
-    try std.testing.expect(!qualifiesMetalLongPrefill(opts, 3750));
 }
 
 fn acquireCliGenerationResources(
@@ -9090,7 +8902,7 @@ test "video CLI accepts one clip and rejects conflicting inputs" {
 
 fn printUsage() void {
     print(
-        \\usage: antfly inference generate <model-dir|model> <prompt|--prompt-file path> [--server http://host:port] [--require-server] [--stream] [--image path]... [--audio path] [--video clip] [--backend auto|native|metal|cuda|xla|webgpu] [--mode eager|compiled] [--compiled-target partitioned|whole-model] [--max-tokens N] [--temperature V] [--top-p V] [--top-k N] [--repetition-penalty V] [--prefill-chunk-size N] [--draft-model path | --prompt-lookup] [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-calibration none|probe|positive] [--speculation-plain-first] [--speculation-unpipelined] [--cache-dtype f16|f32|int8|fp8|int4|polar4|turbo3] [--host-budget-mb N] [--backend-budget-mb N] [--combined-budget-mb N] [--kv-budget-mb N] [--scratch-budget-mb N] [--artifact-dir <path>] [--no-chat-template] [--enable-thinking|--disable-thinking] [--raw-prompt] [--no-bos] [--raw-decode-bench] [--ignore-eos] [--debug-mtp] [--debug-gemma4-target] [--disable-gemma-embedding-scale] [--print-finish-reason] [--print-token-count] [--print-token-ids] [--print-prompt-token-ids] [--print-prompt] [--print-chat-template-status] [--print-timing] [--json-timing path] [--qwen3vl-parity-json path] [--qwen3vl-parity-patch-f32le path] [--qwen3vl-parity-logits-f32le path] [--kernel-jit-mode off|shadow|on|required] [--kernel-jit-cache-dir path] [--kernel-jit-max-cache-mb N] [--kernel-jit-preload-budget-ms N] [--kernel-jit-profile-out path] [--kernel-jit-qualified-profile path] [--kernel-jit-draft-profile-out path] [--kernel-jit-draft-qualified-profile path]
+        \\usage: antfly inference generate <model-dir|model> <prompt|--prompt-file path> [--server http://host:port] [--require-server] [--stream] [--image path]... [--audio path] [--video clip] [--backend auto|native|metal|cuda|xla|webgpu] [--mode eager|compiled] [--compiled-target partitioned|whole-model] [--max-tokens N] [--temperature V] [--top-p V] [--top-k N] [--repetition-penalty V] [--prefill-chunk-size N] [--draft-model path | --prompt-lookup] [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-calibration none|probe|positive] [--speculation-plain-first] [--speculation-unpipelined] [--planned-rounds] [--cache-dtype f16|f32|int8|fp8|int4|polar4|turbo3] [--host-budget-mb N] [--backend-budget-mb N] [--combined-budget-mb N] [--kv-budget-mb N] [--scratch-budget-mb N] [--artifact-dir <path>] [--no-chat-template] [--enable-thinking|--disable-thinking] [--raw-prompt] [--no-bos] [--raw-decode-bench] [--ignore-eos] [--debug-mtp] [--debug-gemma4-target] [--disable-gemma-embedding-scale] [--print-finish-reason] [--print-token-count] [--print-token-ids] [--print-prompt-token-ids] [--print-prompt] [--print-chat-template-status] [--print-timing] [--json-timing path] [--qwen3vl-parity-json path] [--qwen3vl-parity-patch-f32le path] [--qwen3vl-parity-logits-f32le path] [--kernel-jit-mode off|shadow|on|required] [--kernel-jit-cache-dir path] [--kernel-jit-max-cache-mb N] [--kernel-jit-preload-budget-ms N] [--kernel-jit-profile-out path] [--kernel-jit-qualified-profile path] [--kernel-jit-draft-profile-out path] [--kernel-jit-draft-qualified-profile path]
         \\  Loads a native GGUF/SafeTensors model and prints generated text to stdout.
         \\  --a4b-worker HOST BIN GGUF END_LAYER repeats contiguous Gemma 4 A4B Metal stages over SSH. Use - for the positional GGUF and local for a local worker.
         \\  --a4b-timeout-seconds SECONDS sets an optional deadline for the whole distributed request.
@@ -9159,11 +8971,11 @@ pub fn effectiveGenerationKvDType(
         .polar4, .turbo3 => {},
         else => return requested,
     }
-    const min_tokens = platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_TURBOQUANT_MIN_TOKENS") orelse 256;
+    const min_tokens = 256;
     if (min_tokens == 0) return requested;
     const total_tokens = prompt_tokens + max_tokens;
     if (total_tokens < min_tokens) return .f32;
-    if (requested == .turbo3 and !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_ENABLE_TURBO3_KV")) {
+    if (requested == .turbo3) {
         return .polar4;
     }
     return requested;
@@ -9506,17 +9318,25 @@ test "raw decode bench json includes metal compact stats" {
     try std.testing.expectEqual(@as(i64, 2), metal.get("quant_kernel_plan").?.object.get("top_fallback_count").?.integer);
 }
 
-test "Metal auto draft admission defaults off and stays Gemma4 MTP-only" {
+test "Metal loads a Gemma 4 assistant draft only for planned-round measurements" {
     const opts = Options{
         .model_dir = "model",
         .prompt = "prompt",
         .backend = .metal,
         .speculation_policy = .auto,
     };
-    try std.testing.expect(shouldSkipMetalAutoDraftLoadWithGate(opts, false, false));
-    try std.testing.expect(shouldSkipMetalAutoDraftLoadWithGate(opts, true, false));
-    try std.testing.expect(shouldSkipMetalAutoDraftLoadWithGate(opts, false, true));
-    try std.testing.expect(!shouldSkipMetalAutoDraftLoadWithGate(opts, true, true));
+    try std.testing.expect(shouldSkipMetalAutoDraftLoad(opts, false));
+    try std.testing.expect(shouldSkipMetalAutoDraftLoad(opts, true));
+    var forced = opts;
+    forced.speculation_policy = .force;
+    try std.testing.expect(!shouldSkipMetalAutoDraftLoad(forced, true));
+    // A forced assistant draft on Metal decodes as planned greedy steps
+    // unless a measurement asks for planned rounds of a planned target.
+    const assistant = gpt_mod.Config{ .gemma4_mtp_assistant = true };
+    try std.testing.expect(shouldSkipPlannedRouteDraftLoad(forced, assistant, true));
+    try std.testing.expect(shouldSkipPlannedRouteDraftLoad(forced, assistant, false));
+    forced.planned_rounds = true;
+    try std.testing.expect(!shouldSkipPlannedRouteDraftLoad(forced, assistant, true));
 }
 
 test "draft KV backend follows the loaded draft session" {
@@ -10097,7 +9917,7 @@ test "server model name strips local models dir prefix" {
     ) == null);
 }
 
-test "only explicit prepared A4B may route compiled whole model through live executor" {
+test "an explicit compiled whole-model mode keeps a request off the live executor" {
     const opts = Options{
         .model_dir = "/tmp/model",
         .prompt = "hello",
@@ -10105,8 +9925,7 @@ test "only explicit prepared A4B may route compiled whole model through live exe
         .mode = .compiled,
         .compiled_target = .whole_model,
     };
-    try std.testing.expect(!liveWholeModelExecutorRequestedForPreparedA4b(&opts, false));
-    try std.testing.expect(liveWholeModelExecutorRequestedForPreparedA4b(&opts, true));
+    try std.testing.expect(!liveWholeModelExecutorRequested(&opts, .{ .family = .gemma }));
 }
 
 test "live whole-model route uses the shared KV capacity policy" {
@@ -10210,60 +10029,6 @@ test "teacher forcing requires a dump path and never truncates its token contrac
         @as(usize, ids.len),
         try diagnosticGenerateTokenLimit(8, &ids, "/tmp/logits"),
     );
-}
-
-extern fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
-extern fn unsetenv(name: [*:0]const u8) c_int;
-
-test "cuda gemma prefill prewarm defaults on with bidirectional env overrides" {
-    const allocator = std.testing.allocator;
-    const names = [_][:0]const u8{
-        "ANTFLY_INFERENCE_DISABLE_GEMMA_PREFILL_PREWARM",
-        "ANTFLY_INFERENCE_CUDA_DISABLE_GEMMA_PREFILL_PREWARM",
-        "ANTFLY_INFERENCE_GEMMA_PREFILL_PREWARM",
-        "ANTFLY_INFERENCE_CUDA_GEMMA_PREFILL_PREWARM",
-    };
-    var saved: [names.len]?[:0]u8 = @splat(null);
-    defer for (names, saved) |name, value| {
-        if (value) |owned| {
-            _ = setenv(name.ptr, owned.ptr, 1);
-            allocator.free(owned);
-        } else {
-            _ = unsetenv(name.ptr);
-        }
-    };
-    for (names, &saved) |name, *slot| {
-        if (platform.env.getenv(name.ptr)) |value| slot.* = try allocator.dupeSentinel(u8, value, 0);
-        _ = unsetenv(name.ptr);
-    }
-
-    // Unset: promoted default-on.
-    try std.testing.expect(cudaGemmaPrefillPrewarmEnabled());
-
-    // Explicit 0 on either enable variable disables.
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_CUDA_GEMMA_PREFILL_PREWARM", "0", 1));
-    try std.testing.expect(!cudaGemmaPrefillPrewarmEnabled());
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_CUDA_GEMMA_PREFILL_PREWARM", "1", 1));
-    try std.testing.expect(cudaGemmaPrefillPrewarmEnabled());
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_GEMMA_PREFILL_PREWARM", "0", 1));
-    try std.testing.expect(!cudaGemmaPrefillPrewarmEnabled());
-    try std.testing.expectEqual(@as(c_int, 0), unsetenv("ANTFLY_INFERENCE_GEMMA_PREFILL_PREWARM"));
-
-    // Either explicit false wins when both enable variables are configured.
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_GEMMA_PREFILL_PREWARM", "1", 1));
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_CUDA_GEMMA_PREFILL_PREWARM", "0", 1));
-    try std.testing.expect(!cudaGemmaPrefillPrewarmEnabled());
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_GEMMA_PREFILL_PREWARM", "0", 1));
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_CUDA_GEMMA_PREFILL_PREWARM", "1", 1));
-    try std.testing.expect(!cudaGemmaPrefillPrewarmEnabled());
-    try std.testing.expectEqual(@as(c_int, 0), unsetenv("ANTFLY_INFERENCE_GEMMA_PREFILL_PREWARM"));
-
-    // The DISABLE variables always win.
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_CUDA_DISABLE_GEMMA_PREFILL_PREWARM", "1", 1));
-    try std.testing.expect(!cudaGemmaPrefillPrewarmEnabled());
-    try std.testing.expectEqual(@as(c_int, 0), unsetenv("ANTFLY_INFERENCE_CUDA_DISABLE_GEMMA_PREFILL_PREWARM"));
-    try std.testing.expectEqual(@as(c_int, 0), setenv("ANTFLY_INFERENCE_DISABLE_GEMMA_PREFILL_PREWARM", "1", 1));
-    try std.testing.expect(!cudaGemmaPrefillPrewarmEnabled());
 }
 
 test "native generation raw budget overrides preserve omitted composite and scratch provenance" {
@@ -10386,4 +10151,9 @@ test "prompt lookup CLI is local and never loads a draft model" {
     try std.testing.expect(selectedServerUrl(opts, "http://localhost:8080") == null);
     try std.testing.expectError(error.UnsupportedDiffusionOption, runDiffusionText(std.testing.allocator, std.testing.io, opts));
     try std.testing.expectError(error.ConflictingDraftSources, parseArgs(&.{ "model", "prompt", "--prompt-lookup", "--draft-model", "draft" }));
+}
+
+fn promptHasMedia(messages: []const generation.Message) bool {
+    for (messages) |message| if (message.hasImages() or message.hasAudio() or message.video_bytes != null) return true;
+    return false;
 }

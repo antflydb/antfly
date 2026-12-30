@@ -17,9 +17,12 @@ const std = @import("std");
 const context = @import("context.zig");
 const driver = @import("driver.zig");
 
-const Program = @import("embedded_module.zig").EmbeddedModule(struct {
-    pub const image = @embedFile("scalar_clamp.ptx");
-}, .{ .clamp = "scalar_clamp", .widen = "widen_16bit", .nonfinite_f16 = "mark_nonfinite_f16", .split = "split_bf16_terms", .split_rounded = "split_rounded_terms", .finish_projection = "finish_projection" });
+// The `lib/tile` precision boundary family (`precision_boundary_f32`).
+const catalog = @import("../../tile/cuda_standalone.zig");
+const embedded = @import("embedded_module.zig");
+const Program = embedded.EmbeddedModule(struct {
+    pub const image = embedded.profile(catalog.precision_boundary).image;
+}, catalog.precision_boundary_entries);
 
 pub const Kernel = struct {
     program: Program = .{},

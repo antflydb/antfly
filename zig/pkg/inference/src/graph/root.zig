@@ -102,7 +102,7 @@ pub const metal_executor = if (build_options.enable_metal) @import("metal_execut
         return false;
     }
 
-    pub fn servesFamily(_: gpt_mod.ModelFamily) bool {
+    pub fn servesConfig(_: gpt_mod.Config) bool {
         return false;
     }
 

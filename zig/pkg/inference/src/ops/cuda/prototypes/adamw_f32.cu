@@ -15,7 +15,6 @@
 
 #include <cuda_runtime.h>
 
-// tile-codegen:begin training.adamw_guard family (do not edit; run: zig build tile-kernel-codegen -- --write)
 namespace antfly_optimizer {
 // The FP32 fused optimizer forms each moment with two rounded FMAs.
 // Bias corrections use the same precision as the optimizer state.
@@ -98,7 +97,7 @@ struct AntflyClipReport {
     float scale;
     unsigned active_a, active_b, reserved;
 };
-extern "C" __global__ void antfly_norm_clip_pairs_f64_ordered(
+extern "C" __global__ void antfly_global_norm_clipping_pairs_f64_ordered(
     AntflyClipReport *out, const float *norms, unsigned n,
     const float *losses, unsigned labels, double limit, double epsilon) {
     double loss=0, squares=0;
@@ -124,4 +123,3 @@ extern "C" __global__ void antfly_adamw_f32_guarded_scale(
     float lr, float b1, float b2, float eps, float decay, unsigned step, const float *scale) {
     antfly_optimizer::adamw<true>(w,g,m,v,n,lr,b1,b2,eps,decay,step,scale);
 }
-// tile-codegen:end training.adamw_guard family

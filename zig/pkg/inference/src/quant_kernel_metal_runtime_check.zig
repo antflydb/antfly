@@ -49,6 +49,13 @@ extern fn unsetenv(name: [*:0]const u8) c_int;
 extern fn antfly_metal_device_available() c_int;
 extern fn antfly_metal_copy_device_name(buffer: [*c]u8, capacity: usize) usize;
 extern fn antfly_metal_provider_create() ?*RawMetalProvider;
+extern fn antfly_metal_generated_route_admit_shape(
+    provider: ?*RawMetalProvider,
+    runtime: ?*RawMetalDecodeRuntime,
+    slot: c_uint,
+    out_dim: usize,
+    in_dim: usize,
+) c_int;
 extern fn antfly_metal_provider_destroy(provider: ?*RawMetalProvider) void;
 extern fn antfly_metal_provider_linear_q2_k(
     provider: ?*RawMetalProvider,
@@ -1557,16 +1564,6 @@ fn splitGqaResolvedVariant(variant: SplitGqaVariant) SplitGqaVariant {
     return if (variant == .auto) .s32_k32_r256 else variant;
 }
 
-fn splitGqaVariantEnvValue(variant: SplitGqaVariant) [*:0]const u8 {
-    return switch (variant) {
-        .auto => "auto",
-        .s8_k32_r256 => "s8-k32-r256",
-        .s16_k32_r256 => "s16-k32-r256",
-        .s24_k32_r256 => "s24-k32-r256",
-        .s32_k32_r256 => "s32-k32-r256",
-    };
-}
-
 fn independentlyEligibleAppleDevice() !bool {
     var info: metal_runtime.MetalDeviceInfo = .{};
     if (metal_runtime.antfly_metal_device_info_get(&info) != 0) {
@@ -2122,142 +2119,7 @@ fn runSplitGqaConcreteVariantChecks(
 }
 
 fn runSplitGqaChecks(allocator: std.mem.Allocator) !void {
-    const enable_env = "ANTFLY_METAL_ENABLE_DECODE_GQA_SPLIT";
-    const disable_env = "ANTFLY_METAL_DISABLE_DECODE_GQA_SPLIT";
-    const swa_variant_env = "ANTFLY_METAL_DECODE_GQA_SPLIT_SWA_VARIANT";
-    const global_variant_env = "ANTFLY_METAL_DECODE_GQA_SPLIT_GLOBAL_VARIANT";
-    const min_kv_env = "ANTFLY_METAL_DECODE_GQA_SPLIT_MIN_KV";
-    const old_enable = if (std.c.getenv(enable_env)) |value| try allocator.dupeSentinel(u8, std.mem.span(value), 0) else null;
-    defer if (old_enable) |value| allocator.free(value);
-    const old_disable = if (std.c.getenv(disable_env)) |value| try allocator.dupeSentinel(u8, std.mem.span(value), 0) else null;
-    defer if (old_disable) |value| allocator.free(value);
-    const old_swa_variant = if (std.c.getenv(swa_variant_env)) |value| try allocator.dupeSentinel(u8, std.mem.span(value), 0) else null;
-    defer if (old_swa_variant) |value| allocator.free(value);
-    const old_global_variant = if (std.c.getenv(global_variant_env)) |value| try allocator.dupeSentinel(u8, std.mem.span(value), 0) else null;
-    defer if (old_global_variant) |value| allocator.free(value);
-    const old_min_kv = if (std.c.getenv(min_kv_env)) |value| try allocator.dupeSentinel(u8, std.mem.span(value), 0) else null;
-    defer if (old_min_kv) |value| allocator.free(value);
-    defer if (old_enable) |value| {
-        _ = setenv(enable_env, value.ptr, 1);
-    } else {
-        _ = unsetenv(enable_env);
-    };
-    defer if (old_disable) |value| {
-        _ = setenv(disable_env, value.ptr, 1);
-    } else {
-        _ = unsetenv(disable_env);
-    };
-    defer if (old_swa_variant) |value| {
-        _ = setenv(swa_variant_env, value.ptr, 1);
-    } else {
-        _ = unsetenv(swa_variant_env);
-    };
-    defer if (old_global_variant) |value| {
-        _ = setenv(global_variant_env, value.ptr, 1);
-    } else {
-        _ = unsetenv(global_variant_env);
-    };
-    defer if (old_min_kv) |value| {
-        _ = setenv(min_kv_env, value.ptr, 1);
-    } else {
-        _ = unsetenv(min_kv_env);
-    };
-
     try runSplitGqaPolicyProbeChecks();
-    if (setenv(enable_env, "1", 1) != 0 or unsetenv(disable_env) != 0) return error.MetalRuntimeUnavailable;
-    for (split_gqa_concrete_variants) |variant| {
-        const env_value = splitGqaVariantEnvValue(variant);
-        if (setenv(swa_variant_env, env_value, 1) != 0 or
-            setenv(global_variant_env, env_value, 1) != 0) return error.MetalRuntimeUnavailable;
-        try runSplitGqaConcreteVariantChecks(allocator, variant);
-    }
-
-    // Invalid shape-specific overrides are captured once at runtime creation,
-    // counted, and resolved conservatively to AUTO (the production s32 route).
-    if (setenv(swa_variant_env, "not-a-split-schedule", 1) != 0 or
-        setenv(global_variant_env, "auto", 1) != 0) return error.MetalRuntimeUnavailable;
-    {
-        const invalid_override_runtime = antfly_metal_decode_runtime_create() orelse return error.MetalRuntimeUnavailable;
-        antfly_metal_decode_runtime_set_resident_experts(invalid_override_runtime, true);
-        defer antfly_metal_decode_runtime_destroy(invalid_override_runtime);
-        if (antfly_metal_decode_runtime_ready(invalid_override_runtime) == 0) return error.MetalRuntimeUnavailable;
-        const before = try splitGqaScheduleSnapshot(invalid_override_runtime);
-        if (before.invalid_override_count != 1 or before.fallback_calls != 0) {
-            std.debug.print(
-                "split GQA invalid override capture mismatch: invalid={d} fallbacks={d}\n",
-                .{ before.invalid_override_count, before.fallback_calls },
-            );
-            return error.GeneratedMetalKernelMismatch;
-        }
-        const invalid_override_check = split_gqa_checks[0];
-        const result = try runSplitGqaCheck(
-            allocator,
-            invalid_override_runtime,
-            invalid_override_check,
-            .s32_k32_r256,
-        );
-        const after = try splitGqaScheduleSnapshot(invalid_override_runtime);
-        if (after.invalid_override_count != 1 or after.fallback_calls != 0) {
-            return error.GeneratedMetalKernelMismatch;
-        }
-        std.debug.print(
-            "quant-kernel-metal-runtime-check decode_gqa_split_invalid_override_auto ok max_abs_error={d:.7} invalid_overrides={d} route_calls={d} resolved_variant=s32 op_kind=attention_decode_gqa_split_policy\n",
-            .{ result.max_error, after.invalid_override_count, result.route_calls },
-        );
-    }
-
-    // strtoull accepts a leading minus sign, so exercise the environment
-    // parser through real runtime creation rather than only testing the pure
-    // schedule selector. Every malformed/non-positive value must warn and
-    // retain the topology-qualified E2B default.
-    if (setenv(swa_variant_env, "auto", 1) != 0 or
-        setenv(global_variant_env, "auto", 1) != 0)
-    {
-        return error.MetalRuntimeUnavailable;
-    }
-    for ([_][*:0]const u8{ "-1", "0", "not-a-kv-floor" }) |invalid_min_kv| {
-        if (setenv(min_kv_env, invalid_min_kv, 1) != 0) return error.MetalRuntimeUnavailable;
-        const invalid_min_runtime = antfly_metal_decode_runtime_create() orelse return error.MetalRuntimeUnavailable;
-        antfly_metal_decode_runtime_set_resident_experts(invalid_min_runtime, true);
-        defer antfly_metal_decode_runtime_destroy(invalid_min_runtime);
-        if (antfly_metal_decode_runtime_ready(invalid_min_runtime) == 0) return error.MetalRuntimeUnavailable;
-        const result = try runSplitGqaCheck(
-            allocator,
-            invalid_min_runtime,
-            split_gqa_production_selection_checks[3].check,
-            .s32_k32_r256,
-        );
-        std.debug.print(
-            "quant-kernel-metal-runtime-check decode_gqa_split_invalid_min_kv_default ok value={s} max_abs_error={d:.7} route_calls={d} resolved_variant=s32 op_kind=attention_decode_gqa_split_policy\n",
-            .{ std.mem.span(invalid_min_kv), result.max_error, result.route_calls },
-        );
-    }
-
-    if (setenv(swa_variant_env, "auto", 1) != 0 or
-        setenv(global_variant_env, "auto", 1) != 0 or
-        setenv(min_kv_env, "1", 1) != 0)
-    {
-        return error.MetalRuntimeUnavailable;
-    }
-    {
-        const short_runtime = antfly_metal_decode_runtime_create() orelse return error.MetalRuntimeUnavailable;
-        antfly_metal_decode_runtime_set_resident_experts(short_runtime, true);
-        defer antfly_metal_decode_runtime_destroy(short_runtime);
-        if (antfly_metal_decode_runtime_ready(short_runtime) == 0) return error.MetalRuntimeUnavailable;
-        for (split_gqa_short_checks) |check| {
-            const result = try runSplitGqaCheck(allocator, short_runtime, check, .s32_k32_r256);
-            std.debug.print(
-                "quant-kernel-metal-runtime-check {s} ok min_kv=1 max_abs_error={d:.7} route_calls={d} op_kind=attention_decode_gqa_split_policy\n",
-                .{ check.name, result.max_error, result.route_calls },
-            );
-        }
-    }
-
-    if (unsetenv(enable_env) != 0 or unsetenv(disable_env) != 0 or
-        unsetenv(swa_variant_env) != 0 or unsetenv(global_variant_env) != 0 or unsetenv(min_kv_env) != 0)
-    {
-        return error.MetalRuntimeUnavailable;
-    }
     const production_runtime = antfly_metal_decode_runtime_create() orelse return error.MetalRuntimeUnavailable;
     defer antfly_metal_decode_runtime_destroy(production_runtime);
     if (antfly_metal_decode_runtime_ready(production_runtime) == 0) return error.MetalRuntimeUnavailable;
@@ -2281,24 +2143,6 @@ fn runSplitGqaChecks(allocator: std.mem.Allocator) !void {
             .{ selection.check.name, result.max_error, result.route_calls, expected_route },
         );
     }
-
-    if (setenv(enable_env, "1", 1) != 0 or setenv(disable_env, "1", 1) != 0 or
-        setenv(swa_variant_env, "s8-k32-r256", 1) != 0 or
-        setenv(global_variant_env, "s32-k32-r256", 1) != 0) return error.MetalRuntimeUnavailable;
-    const disabled_runtime = antfly_metal_decode_runtime_create() orelse return error.MetalRuntimeUnavailable;
-    defer antfly_metal_decode_runtime_destroy(disabled_runtime);
-    if (antfly_metal_decode_runtime_ready(disabled_runtime) == 0) return error.MetalRuntimeUnavailable;
-    const disabled_check = split_gqa_checks[2];
-    const disabled_result = try runSplitGqaCheck(allocator, disabled_runtime, disabled_check, null);
-    std.debug.print(
-        "quant-kernel-metal-runtime-check decode_gqa_split_disable_rollback ok max_abs_error={d:.7} route_calls={d} expected_route=false op_kind=attention_decode_gqa_split_policy\n",
-        .{ disabled_result.max_error, disabled_result.route_calls },
-    );
-    const paged_result = try runSplitGqaCheck(allocator, disabled_runtime, paged_local_ragged_check, null);
-    std.debug.print(
-        "quant-kernel-metal-runtime-check {s} ok max_abs_error={d:.7} route_calls={d} expected_route=false op_kind=attention_paged_1x\n",
-        .{ paged_local_ragged_check.name, paged_result.max_error, paged_result.route_calls },
-    );
 }
 
 fn metalRuntimeCheckCount() comptime_int {
@@ -2804,15 +2648,13 @@ test "quant kernel metal runtime production benchmark cases match compiler manif
     try std.testing.expectEqual(quant_kernel_compiler.first_metal_production_benchmark_case_count, index);
 }
 
-test "quant kernel metal runtime enables qualified opt-in production routes" {
+test "quant kernel metal runtime admits qualified production routes by JIT slot" {
     var qualified_count: usize = 0;
     for (metal_runtime_checks) |check| {
         if (!productionMetalRuntimeCheck(check)) continue;
         const artifact = metalArtifactForCheck(check) orelse return error.MissingGeneratedArtifact;
         if (artifact.runtime_default_enabled) continue;
-        const override = productionRouteGateOverride(check) orelse return error.MissingRuntimeGate;
-        try std.testing.expect(override.enable);
-        try std.testing.expect(std.mem.startsWith(u8, std.mem.span(override.name), "ANTFLY_METAL_ENABLE_"));
+        _ = generatedRouteSlot(check) orelse return error.MissingRuntimeGate;
         qualified_count += 1;
     }
     try std.testing.expect(qualified_count > 0);
@@ -4389,21 +4231,11 @@ fn runHandwrittenBaselineIfSupported(
     expected: []const f32,
 ) !?u64 {
     if (!handwrittenBaselineSupported(check)) return null;
-    const master_disable_env = "ANTFLY_METAL_DISABLE_ANTFLY_GENERATED_QUANT";
-    const old_master_disable = std.c.getenv(master_disable_env);
-    const old_master_disable_copy = if (old_master_disable) |value| try allocator.dupeSentinel(u8, std.mem.span(value), 0) else null;
-    defer if (old_master_disable_copy) |value| allocator.free(value);
-    if (setenv(master_disable_env, "1", 1) != 0) return error.MetalRuntimeUnavailable;
-    defer if (old_master_disable_copy) |value| {
-        _ = setenv(master_disable_env, value.ptr, 1);
-    } else {
-        _ = unsetenv(master_disable_env);
-    };
-
+    // A fresh runtime admits no generated route: it is the handwritten oracle.
     if (isQuantBiasEpilogue(check)) {
         return try runQuantBiasSplitBaseline(allocator, check, raw_weight, input, bias, expected);
     }
-    return try runDecodeRuntime(allocator, check, raw_weight, input, null, expected, "handwritten", false);
+    return try runDecodeRuntime(allocator, check, raw_weight, input, null, expected, "handwritten", null);
 }
 
 fn runQuantBiasSplitBaseline(
@@ -4418,21 +4250,6 @@ fn runQuantBiasSplitBaseline(
     defer antfly_metal_decode_runtime_destroy(runtime);
     if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.MetalRuntimeUnavailable;
     const format = metalFormatFor(check.format) orelse return error.MetalRuntimeUnavailable;
-
-    const disable_env = disableEnvForSplitBaselineLinearRoute(check);
-    const old_disable = if (disable_env) |env_name| std.c.getenv(env_name) else null;
-    const old_disable_copy = if (old_disable) |value| try allocator.dupeSentinel(u8, std.mem.span(value), 0) else null;
-    defer if (old_disable_copy) |value| allocator.free(value);
-    if (disable_env) |env_name| {
-        if (setenv(env_name, "1", 1) != 0) return error.MetalRuntimeUnavailable;
-    }
-    defer if (disable_env) |env_name| {
-        if (old_disable_copy) |value| {
-            _ = setenv(env_name, value.ptr, 1);
-        } else {
-            _ = unsetenv(env_name);
-        }
-    };
 
     const slot: usize = 0;
     const prep_rc = antfly_metal_decode_runtime_prepare_quantized_linear_slot(
@@ -4619,27 +4436,8 @@ fn runProductionRouteIfGenerated(
 ) !?u64 {
     const route = quant_kernel_compiler.loweringFor(.metal, check.format, quant_matmul.rowBucket(check.rows), check.epilogue);
     if (route.production_route != .generated_production) return null;
-    const gate_override = productionRouteGateOverride(check);
-    const route_env_name = if (gate_override) |override| override.name else null;
-    var old_value_copy: ?[:0]u8 = null;
-    defer if (old_value_copy) |value| allocator.free(value);
-    defer if (route_env_name) |env_name| {
-        if (old_value_copy) |value| {
-            _ = setenv(env_name, value.ptr, 1);
-        } else {
-            _ = unsetenv(env_name);
-        }
-    };
-    if (route_env_name) |env_name| {
-        const old_value = std.c.getenv(env_name);
-        old_value_copy = if (old_value) |value| try allocator.dupeSentinel(u8, std.mem.span(value), 0) else null;
-        if (gate_override.?.enable) {
-            if (setenv(env_name, "1", 1) != 0) return error.MetalRuntimeUnavailable;
-        } else if (unsetenv(env_name) != 0) {
-            return error.MetalRuntimeUnavailable;
-        }
-    }
-    return try runDecodeRuntime(allocator, check, raw_weight, input, bias, expected, "production", true);
+    const generated_slot = generatedRouteSlot(check) orelse return error.MissingRuntimeGate;
+    return try runDecodeRuntime(allocator, check, raw_weight, input, bias, expected, "production", generated_slot);
 }
 
 fn runGeneratedRouteForPromotion(
@@ -4651,19 +4449,8 @@ fn runGeneratedRouteForPromotion(
     expected: []const f32,
 ) !?u64 {
     if (try runProductionRouteIfGenerated(allocator, check, raw_weight, input, bias, expected)) |elapsed| return elapsed;
-    const env_name = enableEnvForGeneratedCandidateRoute(check) orelse return null;
-    const old_value = std.c.getenv(env_name);
-    const old_value_copy = if (old_value) |value| try allocator.dupeSentinel(u8, std.mem.span(value), 0) else null;
-    defer if (old_value_copy) |value| allocator.free(value);
-    if (setenv(env_name, "1", 1) != 0) return error.MetalRuntimeUnavailable;
-    defer {
-        if (old_value_copy) |value| {
-            _ = setenv(env_name, value.ptr, 1);
-        } else {
-            _ = unsetenv(env_name);
-        }
-    }
-    return try runDecodeRuntime(allocator, check, raw_weight, input, bias, expected, "promotion", true);
+    const generated_slot = generatedRouteSlot(check) orelse return null;
+    return try runDecodeRuntime(allocator, check, raw_weight, input, bias, expected, "promotion", generated_slot);
 }
 
 fn runProviderRouteIfSupported(
@@ -4678,42 +4465,13 @@ fn runProviderRouteIfSupported(
     const route_supported = providerRouteSupported(check);
     const use_candidate_route = selected_for_generated_candidate and providerCandidateRouteSupported(check);
     if (!route_supported and !use_candidate_route) return false;
-    var enabled_env_name: ?[*:0]const u8 = null;
-    var enabled_old_value_copy: ?[:0]u8 = null;
-    defer if (enabled_old_value_copy) |value| allocator.free(value);
-    defer if (enabled_env_name) |env_name| {
-        if (enabled_old_value_copy) |value| {
-            _ = setenv(env_name, value.ptr, 1);
-        } else {
-            _ = unsetenv(env_name);
-        }
-    };
-    if (use_candidate_route) {
-        const env_name = enableEnvForGeneratedCandidateRoute(check) orelse return false;
-        const old_value = std.c.getenv(env_name);
-        enabled_old_value_copy = if (old_value) |value| try allocator.dupeSentinel(u8, std.mem.span(value), 0) else null;
-        enabled_env_name = env_name;
-        if (setenv(env_name, "1", 1) != 0) return error.MetalRuntimeUnavailable;
-    }
-    var disabled_env_name: ?[*:0]const u8 = null;
-    var disabled_old_value_copy: ?[:0]u8 = null;
-    defer if (disabled_old_value_copy) |value| allocator.free(value);
-    defer if (disabled_env_name) |env_name| {
-        if (disabled_old_value_copy) |value| {
-            _ = setenv(env_name, value.ptr, 1);
-        } else {
-            _ = unsetenv(env_name);
-        }
-    };
-    if (disableEnvForGeneratedProductionRoute(check)) |env_name| {
-        const old_value = std.c.getenv(env_name);
-        disabled_old_value_copy = if (old_value) |value| try allocator.dupeSentinel(u8, std.mem.span(value), 0) else null;
-        disabled_env_name = env_name;
-        if (unsetenv(env_name) != 0) return error.MetalRuntimeUnavailable;
-    }
-
     const provider = antfly_metal_provider_create() orelse return error.MetalRuntimeUnavailable;
     defer antfly_metal_provider_destroy(provider);
+    if (use_candidate_route) {
+        const slot = generatedRouteSlot(check) orelse return false;
+        if (antfly_metal_generated_route_admit_shape(provider, null, slot, check.out_dim, check.in_dim) != 0)
+            return error.MetalRuntimeUnavailable;
+    }
 
     const actual = try allocator.alloc(f32, expected.len);
     defer allocator.free(actual);
@@ -4773,7 +4531,7 @@ fn providerRouteSupported(check: CheckCase) bool {
 
 fn providerCandidateRouteSupported(check: CheckCase) bool {
     const artifact = metalArtifactForCheck(check) orelse return false;
-    return enableEnvForGeneratedCandidateRoute(check) != null and
+    return generatedRouteSlot(check) != null and
         quant_kernel_compiler.artifactHasMetalProviderRouteEvidence(artifact);
 }
 
@@ -4782,34 +4540,15 @@ fn runtimeRouteAllSupported(check: CheckCase) bool {
     return quant_kernel_compiler.artifactRuntimeWired(artifact);
 }
 
-fn enableEnvForGeneratedCandidateRoute(check: CheckCase) ?[*:0]const u8 {
+/// The JIT slot of the check's generated route: the runtime admits the
+/// check's shape to it to run the generated kernel.
+fn generatedRouteSlot(check: CheckCase) ?c_uint {
     const artifact = metalArtifactForCheck(check) orelse return null;
-    const env_name = quant_kernel_compiler.artifactRuntimeGateEnv(artifact) orelse return null;
-    return if (std.mem.startsWith(u8, std.mem.span(env_name), "ANTFLY_METAL_ENABLE_")) env_name else null;
-}
-
-fn disableEnvForGeneratedProductionRoute(check: CheckCase) ?[*:0]const u8 {
-    const artifact = metalArtifactForCheck(check) orelse return null;
-    const env_name = quant_kernel_compiler.artifactRuntimeGateEnv(artifact) orelse return null;
-    return if (std.mem.startsWith(u8, std.mem.span(env_name), "ANTFLY_METAL_DISABLE_")) env_name else null;
-}
-
-const ProductionRouteGateOverride = struct {
-    name: [*:0]const u8,
-    enable: bool,
-};
-
-fn productionRouteGateOverride(check: CheckCase) ?ProductionRouteGateOverride {
-    if (disableEnvForGeneratedProductionRoute(check)) |name| return .{ .name = name, .enable = false };
-    if (enableEnvForGeneratedCandidateRoute(check)) |name| return .{ .name = name, .enable = true };
+    if (!quant_kernel_compiler.artifactRuntimeWired(artifact)) return null;
+    for (metal_runtime.metal_jit_routes) |route| {
+        if (std.mem.eql(u8, route.kernel_id, artifact.kernel_id)) return @backingInt(route.slot);
+    }
     return null;
-}
-
-fn disableEnvForSplitBaselineLinearRoute(check: CheckCase) ?[*:0]const u8 {
-    if (!isQuantBiasEpilogue(check)) return null;
-    var linear_check = check;
-    linear_check.epilogue = .none;
-    return disableEnvForGeneratedProductionRoute(linear_check);
 }
 
 fn runtimeMemorySnapshot(runtime: ?*RawMetalDecodeRuntime) metal_runtime.RawRuntimeMemoryStats {
@@ -4864,12 +4603,16 @@ fn runDecodeRuntime(
     bias: ?[]const f32,
     expected: []const f32,
     label: []const u8,
-    require_generated_route: bool,
+    generated_slot: ?c_uint,
 ) !u64 {
     const format = metalFormatFor(check.format) orelse return error.MetalRuntimeUnavailable;
     const runtime = antfly_metal_decode_runtime_create() orelse return error.MetalRuntimeUnavailable;
     defer antfly_metal_decode_runtime_destroy(runtime);
     if (antfly_metal_decode_runtime_ready(runtime) == 0) return error.MetalRuntimeUnavailable;
+    if (generated_slot) |route_slot| {
+        if (antfly_metal_generated_route_admit_shape(null, runtime, route_slot, check.out_dim, check.in_dim) != 0)
+            return error.MetalRuntimeUnavailable;
+    }
 
     const slot: usize = 0;
     const prep_rc = antfly_metal_decode_runtime_prepare_quantized_linear_slot(
@@ -4919,7 +4662,7 @@ fn runDecodeRuntime(
     try submitAndWaitDecodeFrame(runtime, label, check);
     const elapsed = nowNs() - start;
     const snapshot = runtimeMemorySnapshot(runtime);
-    if (require_generated_route) {
+    if (generated_slot != null) {
         const count = generatedDispatchCount(check, snapshot) orelse {
             std.debug.print("production Metal route has no generated dispatch counter {s}\n", .{check.name});
             return error.GeneratedMetalProductionRouteNotUsed;
@@ -7144,7 +6887,7 @@ fn evidenceCaseMatchesCheck(
     if (!standalone_generated_checked) return false;
     const decode_runtime_route_checked = jsonBoolValue(case_value.object.get("decode_runtime_route_checked")) orelse return false;
     if (decode_runtime_route_checked != generated_route_checked) return false;
-    const generated_route_expected = generatedRouteSupported(check) or (selected_for_route and enableEnvForGeneratedCandidateRoute(check) != null);
+    const generated_route_expected = generatedRouteSupported(check) or (selected_for_route and generatedRouteSlot(check) != null);
     if (generated_route_checked != generated_route_expected) return false;
     const generated_timing_route = jsonString(case_value.object.get("generated_timing_route")) orelse return false;
     const expected_timing_route = if ((selected_for_route or selected_for_promotion) and generated_route_expected)

@@ -20,7 +20,7 @@
 //! values, its geometry as `Config` and its embedding stage; nothing here is
 //! named after a model.
 //!
-//! Two precisions share the layer:
+//! Two storage formats share the layer.
 //! - BF16 rows (`Precision.bf16`) run on the patch transformer's norm and
 //!   scaled-residual stages, `bf16Linear` and `visionAttention`, whose head
 //!   width, scale and rotary positions come from `Config`, so a backend
@@ -29,7 +29,9 @@
 //!   above the backend's `projection_row_limit`), `add`, a fused QKV split
 //!   with two-axis rotary positions and the unmasked vision attention. CUDA's
 //!   plan rewrites match this chain (`families/qwen35/lightonocr`), so its
-//!   order is part of the contract.
+//!   order is part of the contract. The `f32_rounded_bf16` schedule uses
+//!   the same chain and narrows projection, rotary and residual results
+//!   to BF16 before publishing each as F32.
 
 const std = @import("std");
 const ops = @import("../ops/ops.zig");
@@ -64,7 +66,68 @@ pub const Layer = struct {
     mlp_scale: ?CT = null,
 };
 
-pub const Precision = enum { bf16, f32 };
+/// A bias-free projection whose input and output may be clamped to scalar
+/// bounds (a clipped linear).
+pub const ClippedLinear = struct {
+    weight: CT,
+    input_min: ?f32 = null,
+    input_max: ?f32 = null,
+    output_min: ?f32 = null,
+    output_max: ?f32 = null,
+
+    fn clipsInput(self: ClippedLinear) bool {
+        return self.input_min != null or self.input_max != null;
+    }
+
+    fn clipsOutput(self: ClippedLinear) bool {
+        return self.output_min != null or self.output_max != null;
+    }
+};
+
+/// One RMS sandwich layer, F32 rows: `h += post1(out(attn(q, k, v)))` with
+/// `q = rotary(head_norm(q(norm1(h))))` (scaled by `sqrt(head_dim)`, the
+/// attention's own scale undoing it), `k` the same unscaled and `v` head
+/// normed with a unit weight; then `h += post2(down(gelu(gate(n) * up(n))))`
+/// with `n = norm2(h)`. Every norm is an RMS norm.
+pub const SandwichLayer = struct {
+    attention_norm: CT,
+    q: ClippedLinear,
+    k: ClippedLinear,
+    v: ClippedLinear,
+    q_norm: CT,
+    k_norm: CT,
+    /// `[head_dim]` ones.
+    v_norm: CT,
+    out: ClippedLinear,
+    attention_post_norm: CT,
+    mlp_norm: CT,
+    gate: ClippedLinear,
+    up: ClippedLinear,
+    down: ClippedLinear,
+    mlp_post_norm: CT,
+};
+
+/// The attention schedule of RMS sandwich layers, all unmasked with F32
+/// output: F32 operands, or the backend's qualified reduced-storage schedule
+/// (`video_batch`: its schedule for batches of equal video frames).
+pub const SandwichAttention = enum { f32, reduced, video_batch };
+
+pub const Precision = enum {
+    bf16,
+    f32,
+    /// F32 storage with BF16 projection, rotary and residual boundaries.
+    f32_rounded_bf16,
+
+    /// Consume a fresh result. Borrowed weights and split views must stay intact.
+    pub fn publish(self: Precision, cb: *const ComputeBackend, value: CT) !CT {
+        if (self != .f32_rounded_bf16) return value;
+        errdefer cb.free(value);
+        if (try cb.tryRoundOwnedBf16F32(value)) return value;
+        const rounded = try cb.tryRoundBf16F32(value) orelse return error.UnsupportedOperation;
+        cb.free(value);
+        return rounded;
+    }
+};
 
 /// The F32 MLP's GELU: tanh-approximated, or exact erf where the backend has
 /// it (tanh otherwise).
@@ -86,6 +149,8 @@ pub const Config = struct {
     /// positions (`Shape.positions`) at `rope_theta`.
     rotary: ops.VisionAttentionRotary = .none,
     rope_theta: f32 = 0,
+    /// RMS sandwich layers' attention schedule.
+    attention: SandwichAttention = .f32,
 
     fn scale(self: Config) f32 {
         return 1.0 / @sqrt(@as(f32, @floatFromInt(self.head_dim)));
@@ -173,13 +238,17 @@ pub const Encoder = struct {
     fn layerOwned(self: Encoder, hidden: CT, l: *const Layer, consume: bool) !CT {
         return switch (self.config.precision) {
             .bf16 => if (consume) self.layerBf16(hidden, l) else error.InvalidShape,
-            .f32 => self.layerF32(hidden, l, consume),
+            .f32, .f32_rounded_bf16 => self.layerF32(hidden, l, consume),
         };
     }
 
     fn layerBf16(self: Encoder, hidden: CT, l: *const Layer) !CT {
-        if (l.q == null or l.k == null or l.v == null or l.attention_scale == null or l.mlp_scale == null) return error.InvalidShape;
         const cb = self.cb;
+        // Consumed on every return: freed here on errors until the attention
+        // residual takes it.
+        var hidden_live = true;
+        errdefer if (hidden_live) cb.free(hidden);
+        if (l.q == null or l.k == null or l.v == null or l.attention_scale == null or l.mlp_scale == null) return error.InvalidShape;
         const rows = self.shape.rows;
         const w = self.config.width;
         var normalized = try self.norm(hidden, l.attention_norm, rows);
@@ -207,11 +276,13 @@ pub const Encoder = struct {
         };
         self.mark(.projections);
         const after_attention = blk: {
+            hidden_live = false;
             defer cb.free(update);
             defer cb.free(hidden);
             break :blk try self.scaledResidual(hidden, update, l.attention_scale.?);
         };
-        errdefer cb.free(after_attention);
+        var after_live = true;
+        errdefer if (after_live) cb.free(after_attention);
         normalized = try self.norm(after_attention, l.mlp_norm, rows);
         self.mark(.other);
         const wide = blk: {
@@ -223,6 +294,7 @@ pub const Encoder = struct {
             break :blk try self.linear(wide, l.down, rows, self.config.inner, w, .none);
         };
         self.mark(.projections);
+        after_live = false;
         defer cb.free(down);
         defer cb.free(after_attention);
         defer self.mark(.other);
@@ -234,9 +306,17 @@ pub const Encoder = struct {
     pub fn layers(self: Encoder, hidden: CT, all: []const Layer, consume: bool) !CT {
         var h = hidden;
         for (all, 0..) |*l, index| {
-            try self.cb.checkExecutionControl();
+            // Rows a layer made are the encoder's until returned; a layer
+            // that fails has already released its input.
+            self.cb.checkExecutionControl() catch |err| {
+                if (h != hidden) self.cb.free(h);
+                return err;
+            };
             h = try self.layerOwned(h, l, consume or index != 0);
-            if (self.capture) |c| try c.call(c.context, index, h);
+            if (self.capture) |c| c.call(c.context, index, h) catch |err| {
+                self.cb.free(h);
+                return err;
+            };
         }
         return h;
     }
@@ -251,6 +331,11 @@ pub const Encoder = struct {
     /// A biased F32 projection; above the backend's row limit, in chunks of
     /// that many rows.
     pub fn linearRows(self: Encoder, input: CT, projection: Linear, rows: usize, depth: usize, columns: usize) !CT {
+        const out = try self.linearRowsRaw(input, projection, rows, depth, columns);
+        return self.config.precision.publish(self.cb, out);
+    }
+
+    fn linearRowsRaw(self: Encoder, input: CT, projection: Linear, rows: usize, depth: usize, columns: usize) !CT {
         const cb = self.cb;
         const bias = projection.bias orelse return error.InvalidShape;
         const chunk = self.chunkRows();
@@ -317,7 +402,14 @@ pub const Encoder = struct {
             defer cb.free(planes.first);
             defer cb.free(planes.second);
             defer cb.free(planes.third);
-            break :attended try cb.scaledDotProductAttentionQwen3VlVision(planes.first, planes.second, planes.third, images, rows / images, c.heads, head_dim);
+            // Split views can share storage. Round Q and K after rotary in
+            // independent buffers and keep V at its projection precision.
+            const round = c.precision == .f32_rounded_bf16;
+            const q = if (round) try cb.tryRoundBf16F32(planes.first) orelse return error.UnsupportedOperation else planes.first;
+            defer if (round) cb.free(q);
+            const k = if (round) try cb.tryRoundBf16F32(planes.second) orelse return error.UnsupportedOperation else planes.second;
+            defer if (round) cb.free(k);
+            break :attended try cb.scaledDotProductAttentionQwen3VlVision(q, k, planes.third, images, rows / images, c.heads, head_dim);
         };
         self.mark(.attention);
         const projected = projected: {
@@ -326,7 +418,7 @@ pub const Encoder = struct {
         };
         const residual = residual: {
             defer cb.free(projected);
-            break :residual try cb.add(x, projected);
+            break :residual try c.precision.publish(cb, try cb.add(x, projected));
         };
         defer cb.free(residual);
         defer self.mark(.projections);
@@ -357,7 +449,7 @@ pub const Encoder = struct {
             break :down try self.linearRows(activated, l.down, rows, intermediate, hidden_size);
         };
         defer cb.free(down);
-        return cb.add(residual, down);
+        return c.precision.publish(cb, try cb.add(residual, down));
     }
 
     fn mlpF32Chunked(self: Encoder, residual: CT, l: *const Layer, rows: usize) !CT {
@@ -376,6 +468,180 @@ pub const Encoder = struct {
             if (!try cb.copyRows2D(self.allocator, output, start, sum, 0, count, hidden_size)) return error.UnsupportedOperation;
         }
         return output;
+    }
+
+    // RMS sandwich layers.
+
+    /// A bias-free projection, its input and output optionally clamped to
+    /// scalar bounds (`clippedLinear` where the backend has it).
+    fn clippedProjection(self: Encoder, input: CT, p: ClippedLinear, rows: usize, in_width: usize, out_width: usize) !CT {
+        const cb = self.cb;
+        if (!p.clipsInput() and !p.clipsOutput()) return cb.linearNoBias(input, p.weight, rows, in_width, out_width);
+        if (try cb.clippedLinear(input, p.weight, .{
+            .rows = std.math.cast(u32, rows) orelse return error.InvalidShape,
+            .in_dim = std.math.cast(u32, in_width) orelse return error.InvalidShape,
+            .out_dim = std.math.cast(u32, out_width) orelse return error.InvalidShape,
+            .flags = @as(u32, @intFromBool(p.input_min != null)) | (@as(u32, @intFromBool(p.input_max != null)) << 1) | (@as(u32, @intFromBool(p.output_min != null)) << 2) | (@as(u32, @intFromBool(p.output_max != null)) << 3),
+            .input_min = p.input_min orelse 0,
+            .input_max = p.input_max orelse 0,
+            .output_min = p.output_min orelse 0,
+            .output_max = p.output_max orelse 0,
+        })) |result| return result;
+        const clamped = if (p.clipsInput()) (try cb.clampScalar(input, p.input_min, p.input_max)) orelse return error.UnsupportedOperation else input;
+        defer if (clamped != input) cb.free(clamped);
+        const output = try cb.linearNoBias(clamped, p.weight, rows, in_width, out_width);
+        if (!p.clipsOutput()) return output;
+        defer cb.free(output);
+        return (try cb.clampScalar(output, p.output_min, p.output_max)) orelse error.UnsupportedOperation;
+    }
+
+    /// Per-head RMS norm (`weight`, `[head_dim]`) and two-axis rotary
+    /// positions over the patch grid, with the rows scaled by `sqrt(head_dim)`
+    /// when `compensate` is set (the queries of an attention scaled by one).
+    fn headNormRotary(self: Encoder, input: CT, weight: CT, compensate: bool) !CT {
+        const cb = self.cb;
+        const c = self.config;
+        const rows: usize = self.shape.rows;
+        const width: usize = c.width;
+        const head_dim: usize = c.head_dim;
+        const root = @sqrt(@as(f32, @floatFromInt(head_dim)));
+        if (head_dim % 4 != 0 or width % head_dim != 0) return error.InvalidShape;
+        if (try cb.visionNormRope(input, weight, .{ .rows = self.shape.rows, .hidden = c.width, .head_dim = c.head_dim, .grid_x = self.shape.grid_x, .grid_y = self.shape.grid_y, .eps = c.epsilon, .theta = c.rope_theta, .scale = if (compensate) root else 1 })) |output| return output;
+        // Per-head norm, then each half of a head's rotary pairs in place.
+        const heads = width / head_dim;
+        const chunks = try cb.primReshape(input, &.{ @intCast(rows * heads), @intCast(head_dim) });
+        defer cb.free(chunks);
+        const normed = try cb.rmsNorm(chunks, weight, head_dim, c.epsilon);
+        defer cb.free(normed);
+        const layout = [_]i64{ @intCast(rows), @intCast(heads), 2, 2, @intCast(head_dim / 4) };
+        const shaped = try cb.primReshape(normed, &layout);
+        defer cb.free(shaped);
+        const reordered = try cb.primTranspose(shaped, &.{ 0, 1, 3, 2, 4 }, &layout);
+        defer cb.free(reordered);
+        const flat = try cb.primReshape(reordered, &.{ @intCast(rows), @intCast(width) });
+        defer cb.free(flat);
+        const positions = try self.allocator.alloc(u32, 2 * rows);
+        defer self.allocator.free(positions);
+        const grid_x: usize = self.shape.grid_x;
+        const grid_y: usize = self.shape.grid_y;
+        for (0..rows) |row| {
+            positions[row] = @intCast(row % grid_x);
+            positions[rows + row] = @intCast((row / grid_x) % grid_y);
+        }
+        const rotated = (try cb.visionRope(flat, rows, head_dim, c.rope_theta, positions)) orelse return error.UnsupportedOperation;
+        defer cb.free(rotated);
+        const rotated_shape = try cb.primReshape(rotated, &layout);
+        defer cb.free(rotated_shape);
+        const restored = try cb.primTranspose(rotated_shape, &.{ 0, 1, 3, 2, 4 }, &layout);
+        defer cb.free(restored);
+        const result = try cb.primReshape(restored, &.{ @intCast(rows), @intCast(width) });
+        if (!compensate) return result;
+        defer cb.free(result);
+        return (try cb.multiplyScalar(result, root)) orelse error.UnsupportedOperation;
+    }
+
+    /// Per-head RMS norm with a unit `weight` (`[head_dim]` ones).
+    fn headNorm(self: Encoder, input: CT, weight: CT) !CT {
+        const cb = self.cb;
+        const rows: usize = self.shape.rows;
+        const width: usize = self.config.width;
+        const head_dim: usize = self.config.head_dim;
+        const chunks = try cb.primReshape(input, &.{ @intCast(rows * (width / head_dim)), @intCast(head_dim) });
+        defer cb.free(chunks);
+        const normed = try cb.rmsNorm(chunks, weight, head_dim, self.config.epsilon);
+        defer cb.free(normed);
+        return cb.primReshape(normed, &.{ @intCast(rows), @intCast(width) });
+    }
+
+    /// Unmasked attention over each image's rows, scaled by `1/sqrt(head_dim)`.
+    fn sandwichAttention(self: Encoder, q: CT, k: CT, v: CT) !CT {
+        const cb = self.cb;
+        const c = self.config;
+        const images: usize = self.shape.images;
+        const sequence: usize = self.shape.rows / self.shape.images;
+        return switch (c.attention) {
+            .f32 => cb.scaledDotProductAttentionUnmaskedF32(q, k, v, images, sequence, c.heads, c.head_dim),
+            .reduced => cb.scaledDotProductAttentionUnmaskedReduced(q, k, v, images, sequence, c.heads, c.head_dim),
+            .video_batch => cb.scaledDotProductAttentionUnmaskedVideoBatch(q, k, v, images, sequence, c.heads, c.head_dim),
+        };
+    }
+
+    /// `h + post_norm(x)`.
+    fn normedResidual(self: Encoder, hidden: CT, update: CT, weight: CT) !CT {
+        const cb = self.cb;
+        const normed = try cb.rmsNorm(update, weight, self.config.width, self.config.epsilon);
+        defer cb.free(normed);
+        return cb.add(hidden, normed);
+    }
+
+    /// One RMS sandwich layer; the caller keeps `hidden`.
+    pub fn sandwichLayer(self: Encoder, hidden: CT, l: *const SandwichLayer) !CT {
+        const cb = self.cb;
+        const c = self.config;
+        const rows: usize = self.shape.rows;
+        const w: usize = c.width;
+        const after_attention = blk: {
+            const normalized = try cb.rmsNorm(hidden, l.attention_norm, w, c.epsilon);
+            var q: ?CT = null;
+            var k: ?CT = null;
+            var v: ?CT = null;
+            defer for ([_]?CT{ q, k, v }) |t| if (t) |x| cb.free(x);
+            {
+                defer cb.free(normalized);
+                const raw_q = try self.clippedProjection(normalized, l.q, rows, w, w);
+                defer cb.free(raw_q);
+                q = try self.headNormRotary(raw_q, l.q_norm, true);
+                const raw_k = try self.clippedProjection(normalized, l.k, rows, w, w);
+                defer cb.free(raw_k);
+                k = try self.headNormRotary(raw_k, l.k_norm, false);
+                const raw_v = try self.clippedProjection(normalized, l.v, rows, w, w);
+                defer cb.free(raw_v);
+                v = try self.headNorm(raw_v, l.v_norm);
+            }
+            self.mark(.projections);
+            const attended = try self.sandwichAttention(q.?, k.?, v.?);
+            self.mark(.attention);
+            defer cb.free(attended);
+            const update = try self.clippedProjection(attended, l.out, rows, w, w);
+            defer cb.free(update);
+            self.mark(.projections);
+            break :blk try self.normedResidual(hidden, update, l.attention_post_norm);
+        };
+        defer cb.free(after_attention);
+        const normalized = try cb.rmsNorm(after_attention, l.mlp_norm, w, c.epsilon);
+        const gated = blk: {
+            defer cb.free(normalized);
+            const gate = try self.clippedProjection(normalized, l.gate, rows, w, c.inner);
+            defer cb.free(gate);
+            const up = try self.clippedProjection(normalized, l.up, rows, w, c.inner);
+            defer cb.free(up);
+            if (try cb.activationMultiply(gate, up, .gelu)) |product| break :blk product;
+            const activated = try cb.gelu(gate);
+            defer cb.free(activated);
+            break :blk try cb.multiply(activated, up);
+        };
+        const down = blk: {
+            defer cb.free(gated);
+            break :blk try self.clippedProjection(gated, l.down, rows, c.inner, w);
+        };
+        defer cb.free(down);
+        self.mark(.projections);
+        defer self.mark(.other);
+        return self.normedResidual(after_attention, down, l.mlp_post_norm);
+    }
+
+    /// Every RMS sandwich layer in order; the caller keeps `hidden`.
+    pub fn sandwichLayers(self: Encoder, hidden: CT, all: []const SandwichLayer) !CT {
+        var h = hidden;
+        errdefer if (h != hidden) self.cb.free(h);
+        for (all, 0..) |*l, index| {
+            try self.cb.checkExecutionControl();
+            const next = try self.sandwichLayer(h, l);
+            if (h != hidden) self.cb.free(h);
+            h = next;
+            if (self.capture) |c| try c.call(c.context, index, h);
+        }
+        return h;
     }
 };
 
@@ -460,4 +726,25 @@ pub fn encodePlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, key
             else => return failure,
         }
     }
+}
+
+test "a consuming BF16 layer releases its input when it fails before the attention residual" {
+    const native_compute = @import("../ops/native_compute.zig");
+    const allocator = std.testing.allocator;
+    var store = native_compute.WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
+    defer native_compute.deinitPrefetchQueue(&store);
+    var compute = native_compute.NativeCompute.init(allocator, &store, null);
+    defer compute.deinit();
+    const cb = ComputeBackend{ .ptr = &compute, .vtable = &native_compute.vtable_impl };
+    const weight = try cb.fromFloat32Shape(&.{ 1, 0, 0, 1 }, &.{ 2, 2 });
+    defer cb.free(weight);
+    const norm: Norm = .{ .gamma = weight, .beta = weight };
+    const projection: Linear = .{ .weight = weight };
+    // No Q/K/V projections: the layer refuses the shape before any stage.
+    const layer: Layer = .{ .attention_norm = norm, .out = projection, .mlp_norm = norm, .up = projection, .down = projection };
+    const e: Encoder = .{ .cb = &cb, .config = .{ .width = 2, .heads = 1, .head_dim = 2, .inner = 2, .epsilon = 1e-6 }, .shape = .{ .rows = 2 } };
+    // Two layers: the first input is the caller's, consumed on the error
+    // too; std.testing.allocator reports the leak otherwise.
+    const hidden = try cb.fromFloat32Shape(&.{ 1, 2, 3, 4 }, &.{ 2, 2 });
+    try std.testing.expectError(error.InvalidShape, e.layers(hidden, &.{ layer, layer }, true));
 }

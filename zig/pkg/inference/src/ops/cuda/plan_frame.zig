@@ -87,6 +87,15 @@ pub const Stats = struct {
     refused: u64 = 0,
     /// Relaunchable recordings that did something a relaunch cannot repeat.
     broken: u64 = 0,
+    /// Relaunchable recordings not kept: no results named, a graph node
+    /// that cannot be fingerprinted, or a result not made in the frame.
+    unkept_no_outputs: u64 = 0,
+    unkept_fingerprint: u64 = 0,
+    unkept_outputs: u64 = 0,
+    /// Kept recordings that were the first under their key and arena
+    /// state, and those that disagreed with the one before them.
+    recordings_first: u64 = 0,
+    recordings_disagreed: u64 = 0,
     /// Unframed segments run as their step's frame (`rehearse`).
     rehearsed: u64 = 0,
     /// Frames failed because a library plan (cuBLASLt) was not cached
@@ -118,6 +127,19 @@ const Output = struct {
     /// A strict resident result (the boundary entries' tensors) is made
     /// again as one.
     strict_resident: bool = false,
+    /// A result that views part of the tensor made over the place.
+    view: ?View = null,
+};
+
+/// Where a result's storage sits in its parent's, and the parent's type.
+pub const View = struct {
+    /// The frame input the parent is, when it is one; else the parent is
+    /// made over the output's place.
+    input: ?u32 = null,
+    offset: u64,
+    len: u64,
+    parent_dtype: @FieldType(CudaTensor, "dtype"),
+    parent_elem_count: usize,
 };
 
 /// A relaunchable frame's recording.
@@ -125,6 +147,10 @@ const Log = struct {
     key: u64,
     planner_state: u64,
     inputs: []u64 = &.{},
+    /// The inputs' element counts, lengths and types (`inputShapes`): a
+    /// relaunch reads inputs of the sizes recorded, as a kernel planned
+    /// from an input's size (a page table's length) launched with it.
+    input_shapes: u64 = 0,
     dying: []bool = &.{},
     events: std.ArrayList(Event) = .empty,
     outputs: []Output = &.{},
@@ -140,6 +166,14 @@ const Log = struct {
     /// The first written layer's facts, to name what changed when a
     /// relaunch is refused.
     first_layer: [16]u64 = @splat(0),
+
+    /// Whether a view result is made over `event`'s place.
+    fn parentOf(self: *const Log, event: u32) bool {
+        for (self.outputs) |output| {
+            if (output.view != null and output.event == event) return true;
+        }
+        return false;
+    }
 
     fn deinit(self: *Log, allocator: std.mem.Allocator) void {
         allocator.free(self.inputs);
@@ -159,7 +193,7 @@ const Log = struct {
             diagLog("planner_state/events/outputs ({d}!={d} or {d}!={d} or {d}!={d})", .{ self.planner_state, other.planner_state, self.events.items.len, other.events.items.len, self.outputs.len, other.outputs.len });
             return false;
         }
-        if (!std.mem.eql(u64, self.inputs, other.inputs) or !std.mem.eql(bool, self.dying, other.dying)) {
+        if (!std.mem.eql(u64, self.inputs, other.inputs) or !std.mem.eql(bool, self.dying, other.dying) or self.input_shapes != other.input_shapes) {
             diagLog("inputs/dying differ (lens {d}/{d}, {d}/{d})", .{ self.inputs.len, other.inputs.len, self.dying.len, other.dying.len });
             return false;
         }
@@ -168,7 +202,7 @@ const Log = struct {
             return false;
         };
         for (self.outputs, other.outputs, 0..) |a, b, i| {
-            if (a.event != b.event or a.dtype != b.dtype or a.elem_count != b.elem_count or !std.mem.eql(i64, a.shape, b.shape)) {
+            if (a.event != b.event or a.dtype != b.dtype or a.elem_count != b.elem_count or !std.mem.eql(i64, a.shape, b.shape) or !std.meta.eql(a.view, b.view)) {
                 diagLog("output {d} differs", .{i});
                 return false;
             }
@@ -273,6 +307,30 @@ fn execSlots() usize {
     return std.math.clamp(count, 1, max_execs);
 }
 
+/// `ANTFLY_INFERENCE_PLAN_CUDA_RELAUNCH_LIMIT=<n>` relaunches at most `n`
+/// frames, to find the relaunch that changes a result. Diagnostic only.
+fn relaunchLimit() ?u64 {
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_CUDA_RELAUNCH_LIMIT") orelse return null;
+    return std.fmt.parseInt(u64, value, 10) catch null;
+}
+
+/// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, the first relaunches: the frame,
+/// its step and what its results are.
+var relaunches_logged: u8 = 0;
+fn noteRelaunch(self: *const CudaCompute, log: *const Log, frame: *const ops.ComputeBackend.PlanSegmentFrame) void {
+    if (relaunches_logged >= 96) return;
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return;
+    if (!std.mem.eql(u8, value, "1")) return;
+    relaunches_logged += 1;
+    var input_views: usize = 0;
+    var place_views: usize = 0;
+    for (log.outputs) |output| if (output.view) |view| {
+        if (view.input != null) input_views += 1 else place_views += 1;
+    };
+    const length: i64 = if (frame.step) |step| @intCast(step.length) else -1;
+    std.log.info("cuda plan relaunch {d}: frame {x} step {d}, {d} inputs, {d} results ({d} views of inputs, {d} of places), {d} events", .{ self.plan_frame.stats.relaunched, frame.key, length, log.inputs.len, log.outputs.len, input_views, place_views, log.events.items.len });
+}
+
 /// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, the first instantiations of
 /// cached executables: their node count and how many are cached.
 var instantiations_logged: u8 = 0;
@@ -330,6 +388,9 @@ pub fn beginFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegmentF
     self.plan_frame.frame_key = frame.key;
     self.plan_frame.step = step;
     if (relaunchable) startLog(self, frame, step != null, settled) catch dropLog(self);
+    // No CUDA step entry reads a batched step's other lanes' words: their
+    // calls would bake their lanes' values in.
+    if (step) |current| if (current.lane_count > 1) breakStepFor(self, "batched step lanes");
     return true;
 }
 
@@ -345,7 +406,7 @@ fn startLog(self: *CudaCompute, frame: *const ops.ComputeBackend.PlanSegmentFram
     errdefer self.allocator.free(inputs);
     for (frame.inputs, inputs) |tensor, *address| address.* = cuda_compute.tensorFromCt(tensor).buffer.ptr;
     const dying = try self.allocator.dupe(bool, frame.dying);
-    self.plan_frame.log = .{ .key = frame.key, .planner_state = planner_state, .inputs = inputs, .dying = dying, .step = step, .settled = settled, .first_layer = self.plan_frame.settled_first };
+    self.plan_frame.log = .{ .key = frame.key, .planner_state = planner_state, .inputs = inputs, .input_shapes = inputShapes(frame), .dying = dying, .step = step, .settled = settled, .first_layer = self.plan_frame.settled_first };
 }
 
 /// The step a decode step's frame records, or an unframed segment
@@ -439,7 +500,18 @@ pub fn stepLengthScalars(self: *CudaCompute, tokens: usize) ?buffer_mod.DeviceBu
 /// (a write elsewhere takes no step value).
 pub fn stepRowScalars(self: *CudaCompute, row: usize, rows: usize) ?buffer_mod.DeviceBuffer {
     const bank = stepBank(self) orelse return null;
-    return if (rows == 1 and row == currentStep(self).?.position) bank else null;
+    // The kernels write the row before the step's length (the words'
+    // length - 1): only a one-row step's own row is that row.
+    const step = currentStep(self).?;
+    return if (rows == 1 and row == step.position and step.length == row + 1) bank else null;
+}
+
+/// Whether `value` is one of the step's own values while a decode step's
+/// frame records or a segment rehearses one: a launch that bakes it in
+/// must break the step (`breakStepFor`).
+pub fn stepTakes(self: *const CudaCompute, value: usize) bool {
+    const step = currentStep(self) orelse return false;
+    return value == step.position or value == step.length;
 }
 
 /// A launch inside a decode step's frame took the step's own values: the
@@ -596,15 +668,102 @@ pub fn noteRelease(self: *CudaCompute, address: u64) void {
 /// buffer, type and shape, or those of a strict resident tensor of this
 /// backend (`resident_owner` and `strict_resident_training`).
 fn plainHeader(self: *const CudaCompute, tensor: *const CudaTensor) bool {
+    return headerDifference(self, tensor) == null;
+}
+
+/// The first field that keeps `tensor`'s header from being made again, or
+/// null when it can be (`plainHeader`).
+fn headerDifference(self: *const CudaCompute, tensor: *const CudaTensor) ?[]const u8 {
+    return heldHeaderDifference(self, tensor, 1);
+}
+
+/// `headerDifference` for a header with `holders` references.
+fn heldHeaderDifference(self: *const CudaCompute, tensor: *const CudaTensor, holders: usize) ?[]const u8 {
     const strict = tensor.strict_resident_training and tensor.resident_owner == self;
     const blank: CudaTensor = .{ .buffer = .{}, .dtype = tensor.dtype, .shape = &.{}, .elem_count = 0, .resident_owner = if (strict) tensor.resident_owner else null, .strict_resident_training = strict };
     const info = @typeInfo(CudaTensor).@"struct";
     inline for (info.field_names) |name| {
         const skip = comptime std.mem.eql(u8, name, "buffer") or std.mem.eql(u8, name, "dtype") or std.mem.eql(u8, name, "shape") or
             std.mem.eql(u8, name, "elem_count") or std.mem.eql(u8, name, "resident_references");
-        if (!skip and !std.meta.eql(@field(tensor.*, name), @field(blank, name))) return false;
+        if (!skip and !std.meta.eql(@field(tensor.*, name), @field(blank, name))) return name;
     }
-    return tensor.resident_references.load(.monotonic) == 1;
+    if (tensor.resident_references.load(.monotonic) != holders) return "resident_references";
+    return null;
+}
+
+/// `headerDifference` for one of a frame's `results`. A result may view a
+/// plain tensor the frame made (a reshape or a row range of it) when that
+/// tensor's references are the results' views of it, and its own when it
+/// is a result too: they own its storage as it would, and the relaunch
+/// makes its header over its place again and the views over that
+/// (`View`).
+pub fn resultDifference(self: *const CudaCompute, tensor: *const CudaTensor, results: []const CT) ?[]const u8 {
+    return frameResultDifference(self, tensor, results, &.{}, &.{});
+}
+
+/// The frame input (of `inputs`, the recorded addresses, that the frame
+/// does not free) that `parent` is.
+fn inputOf(parent: *const CudaTensor, inputs: []const u64, dying: []const bool) ?u32 {
+    for (inputs, 0..) |address, index| {
+        if (address == parent.buffer.ptr and !(index < dying.len and dying[index])) return @intCast(index);
+    }
+    return null;
+}
+
+/// `resultDifference` in a frame with `inputs`: a view of an input the
+/// frame keeps holds it as any reader does, and is made again over it.
+fn frameResultDifference(self: *const CudaCompute, tensor: *const CudaTensor, results: []const CT, inputs: []const u64, dying: []const bool) ?[]const u8 {
+    const parent = tensor.resident_parent orelse return heldHeaderDifference(self, tensor, 1 + viewsOf(tensor, results));
+    if (tensor.buffer.ptr < parent.buffer.ptr or tensor.buffer.ptr + tensor.buffer.len > parent.buffer.ptr + parent.buffer.len) return "resident_parent (storage outside its parent)";
+    if (parent.resident_parent != null) return "resident_parent (a view of a view)";
+    if (parent.dtype != tensor.dtype) return "resident_parent (of another type)";
+    if (inputOf(parent, inputs, dying) == null) {
+        const own: usize = for (results) |ct| {
+            if (cuda_compute.tensorFromCt(ct) == parent) break 1;
+        } else 0;
+        if (heldHeaderDifference(self, parent, own + viewsOf(parent, results))) |field| return field;
+    }
+    var bare = tensor.*;
+    bare.resident_parent = null;
+    bare.owns_buffer = true;
+    bare.owns_tc_quant = true;
+    bare.owns_bf16_mirror = true;
+    bare.owns_training_upload_host = true;
+    return heldHeaderDifference(self, &bare, 1);
+}
+
+fn viewsOf(parent: *const CudaTensor, results: []const CT) usize {
+    var count: usize = 0;
+    for (results) |ct| {
+        if (cuda_compute.tensorFromCt(ct).resident_parent == parent) count += 1;
+    }
+    return count;
+}
+
+/// The storage a result's header is made over: its own, or for a view
+/// (`resultDifference`) its parent's.
+pub fn resultStorage(tensor: *const CudaTensor) struct { buffer: buffer_mod.DeviceBuffer, view: ?View } {
+    const parent = tensor.resident_parent orelse return .{ .buffer = tensor.buffer, .view = null };
+    return .{ .buffer = parent.buffer, .view = .{ .offset = tensor.buffer.ptr - parent.buffer.ptr, .len = tensor.buffer.len, .parent_dtype = parent.dtype, .parent_elem_count = parent.elem_count } };
+}
+
+/// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, why the first frames' results
+/// could not be made again.
+var result_diag_logged: u8 = 0;
+fn noteResult(index: usize, why: []const u8, len: usize) void {
+    if (result_diag_logged >= 8) return;
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return;
+    if (!std.mem.eql(u8, value, "1")) return;
+    result_diag_logged += 1;
+    std.log.info("cuda plan frame: result {d} ({d} bytes) not made in the frame: {s}", .{ index, len, why });
+}
+
+fn noteHolders(parent: *const CudaTensor, results: []const CT) void {
+    const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return;
+    if (!std.mem.eql(u8, value, "1")) return;
+    var own = false;
+    for (results) |ct| own = own or cuda_compute.tensorFromCt(ct) == parent;
+    std.log.info("cuda plan frame: its parent ({d} bytes) has {d} references, {d} views among the {d} results, and is a result: {}", .{ parent.buffer.len, parent.resident_references.load(.monotonic), viewsOf(parent, results), results.len, own });
 }
 
 /// Note the frame's results; false when one cannot be made again.
@@ -615,13 +774,31 @@ fn finishLog(self: *CudaCompute, log: *Log, outputs: []const CT) !bool {
         for (made[0..count]) |output| self.allocator.free(output.shape);
         self.allocator.free(made);
     };
-    for (outputs) |ct| {
+    for (outputs, 0..) |ct, at| {
         const tensor = cuda_compute.tensorFromCt(ct);
-        if (!plainHeader(self, tensor)) return false;
+        if (frameResultDifference(self, tensor, outputs, log.inputs, log.dying)) |field| {
+            noteResult(at, field, tensor.buffer.len);
+            if (result_diag_logged <= 8) if (tensor.resident_parent) |parent| noteHolders(parent, outputs);
+            return false;
+        }
+        const storage = resultStorage(tensor);
+        if (tensor.resident_parent) |parent| if (inputOf(parent, log.inputs, log.dying)) |input| {
+            var view = storage.view.?;
+            view.input = input;
+            made[count] = .{ .event = 0, .dtype = tensor.dtype, .shape = try self.allocator.dupe(i64, tensor.shape), .elem_count = tensor.elem_count, .strict_resident = tensor.strict_resident_training, .view = view };
+            count += 1;
+            continue;
+        };
         const event = for (log.events.items, 0..) |event, index| {
-            if (event == .place and event.place.address == tensor.buffer.ptr and event.place.len == tensor.buffer.len) break index;
-        } else return false;
-        made[count] = .{ .event = @intCast(event), .dtype = tensor.dtype, .shape = try self.allocator.dupe(i64, tensor.shape), .elem_count = tensor.elem_count, .strict_resident = tensor.strict_resident_training };
+            if (event == .place and event.place.address == storage.buffer.ptr and event.place.len == storage.buffer.len) break index;
+        } else {
+            const inside = for (log.events.items) |event| {
+                if (event == .place and storage.buffer.ptr >= event.place.address and storage.buffer.ptr < event.place.address + event.place.len) break true;
+            } else false;
+            noteResult(at, if (inside) "a view into a place of the frame" else "storage from outside the frame's places", tensor.buffer.len);
+            return false;
+        };
+        made[count] = .{ .event = @intCast(event), .dtype = tensor.dtype, .shape = try self.allocator.dupe(i64, tensor.shape), .elem_count = tensor.elem_count, .strict_resident = tensor.strict_resident_training, .view = storage.view };
         count += 1;
     }
     log.outputs = made;
@@ -633,7 +810,8 @@ fn finishLog(self: *CudaCompute, log: *Log, outputs: []const CT) !bool {
 fn keepLog(self: *CudaCompute, log: Log, graph: driver_mod.CUgraph) !?driver_mod.CUgraphExec {
     const state = &self.plan_frame;
     var owned = log;
-    if (state.relaunchable.getPtr(owned.key)) |entry| {
+    const map_key = relaunchKey(owned.key, owned.planner_state);
+    if (state.relaunchable.getPtr(map_key)) |entry| {
         if (entry.exec == null and entry.log.same(&owned)) {
             const exec = try self.ctx.instantiateGraph(graph);
             entry.exec = exec;
@@ -646,12 +824,14 @@ fn keepLog(self: *CudaCompute, log: Log, graph: driver_mod.CUgraph) !?driver_mod
         if (entry.exec != null) self.ctx.destroyGraphExec(entry.exec);
         entry.log.deinit(self.allocator);
         entry.* = .{ .log = owned, .used = state.clock };
+        state.stats.recordings_disagreed += 1;
         return null;
     }
+    state.stats.recordings_first += 1;
     if (state.relaunchable.count() >= max_relaunchable) evictOne(self);
     const exec = if (state.trust_first_recording) try self.ctx.instantiateGraph(graph) else null;
     errdefer if (exec != null) self.ctx.destroyGraphExec(exec);
-    try state.relaunchable.put(self.allocator, owned.key, .{ .log = owned, .used = state.clock, .exec = exec });
+    try state.relaunchable.put(self.allocator, map_key, .{ .log = owned, .used = state.clock, .exec = exec });
     // A graph executable handle is itself nullable, so returning it as is
     // would wrap "no executable yet" as a present, null handle and the
     // caller would launch it.
@@ -676,6 +856,14 @@ fn evictOne(self: *CudaCompute) void {
     };
 }
 
+/// A relaunchable frame's recordings are compared, and relaunched, per
+/// arena state as well as per frame key: a forward that alternates
+/// between two arena states (an escaped result held by the next forward
+/// under one key, `plan_arena` escapes) keeps one recording for each.
+fn relaunchKey(frame_key: u64, planner_state: u64) u64 {
+    return std.hash.Wyhash.hash(planner_state, std.mem.asBytes(&frame_key));
+}
+
 /// Run a verified frame again without its calls. Declines, before
 /// anything happened, unless the arena is where the recordings started and
 /// the inputs are the recorded tensors.
@@ -683,11 +871,19 @@ pub fn relaunchFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegme
     const self = compute(ctx);
     const state = &self.plan_frame;
     if (!enabled() or !state.graphs or state.active or self.debug_cuda_graph_capture_active) return false;
-    const entry = state.relaunchable.getPtr(frame.key) orelse return false;
+    const arena_state = plan_arena.plannerState(self) orelse return false;
+    const entry = state.relaunchable.getPtr(relaunchKey(frame.key, arena_state)) orelse return false;
     if (entry.exec == null) return false;
+    if (relaunchLimit()) |limit| if (state.stats.relaunched >= limit) return false;
     const log = &entry.log;
     if (frame.inputs.len != log.inputs.len or outputs.len != log.outputs.len or !std.mem.eql(bool, frame.dying, log.dying)) return false;
     for (frame.inputs, log.inputs) |tensor, address| if (cuda_compute.tensorFromCt(tensor).buffer.ptr != address) return false;
+    if (inputShapes(frame) != log.input_shapes) {
+        // A kernel planned from an input's size (a page table that grew a
+        // page) would launch as recorded: record again.
+        refuse(self, entry);
+        return false;
+    }
     if ((plan_arena.plannerState(self) orelse return false) != log.planner_state) return false;
     if (try self.ctx.streamCaptureActive()) return false;
     if ((frame.step != null) != log.step) return false;
@@ -719,9 +915,80 @@ pub fn relaunchFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegme
         return false;
     }
     var made: usize = 0;
+    // Parents made for views; those that are not results themselves are
+    // held by their views alone once all are made.
+    var parents: std.ArrayList(struct { event: u32, tensor: CT, result: bool = false }) = .empty;
+    defer {
+        for (parents.items) |held| if (!held.result) cuda_compute.freeTensor(self, held.tensor);
+        parents.deinit(self.allocator);
+    }
     errdefer for (outputs[0..made]) |tensor| cuda_compute.freeTensor(self, tensor);
     for (log.outputs, outputs) |output, *slot| {
+        if (output.view) |view| if (view.input) |input| {
+            // A view of an input the frame keeps, at its recorded address.
+            const shape = try self.allocator.dupe(i64, output.shape);
+            slot.* = cuda_compute.makeRetainedTensorView(self, cuda_compute.tensorFromCt(frame.inputs[input]), .{ .ptr = log.inputs[input] + view.offset, .len = view.len, .borrowed = true }, shape, output.elem_count) catch |err| {
+                self.allocator.free(shape);
+                return err;
+            };
+            made += 1;
+            continue;
+        };
         const place = log.events.items[output.event].place;
+        if (output.view) |view| {
+            // The views of one place share the parent made over it (a
+            // result itself, or else held by its views alone).
+            const parent = for (parents.items) |shared| {
+                if (shared.event == output.event) break shared.tensor;
+            } else made_parent: {
+                const parent_shape = try self.allocator.alloc(i64, 1);
+                parent_shape[0] = @intCast(view.parent_elem_count);
+                const parent = cuda_compute.createTensorWithDType(self, .{ .ptr = place.address, .len = place.len, .borrowed = true }, parent_shape, view.parent_elem_count, view.parent_dtype) catch |err| {
+                    self.allocator.free(parent_shape);
+                    return err;
+                };
+                parents.append(self.allocator, .{ .event = output.event, .tensor = parent }) catch |err| {
+                    cuda_compute.freeTensor(self, parent);
+                    return err;
+                };
+                break :made_parent parent;
+            };
+            const shape = try self.allocator.dupe(i64, output.shape);
+            slot.* = cuda_compute.makeRetainedTensorView(self, cuda_compute.tensorFromCt(parent), .{ .ptr = place.address + view.offset, .len = view.len, .borrowed = true }, shape, output.elem_count) catch |err| {
+                self.allocator.free(shape);
+                return err;
+            };
+            made += 1;
+            continue;
+        }
+        // A parent of views made over the same place is this result.
+        if (log.parentOf(output.event)) {
+            const shape = try self.allocator.dupe(i64, output.shape);
+            const parent = for (parents.items) |*shared| {
+                if (shared.event == output.event) break shared;
+            } else null;
+            if (parent) |shared| {
+                // Made for an earlier view: reshape its header to this result.
+                const tensor = cuda_compute.tensorFromCt(shared.tensor);
+                self.allocator.free(tensor.shape);
+                tensor.shape = shape;
+                tensor.elem_count = output.elem_count;
+                tensor.dtype = output.dtype;
+                shared.result = true;
+                slot.* = shared.tensor;
+            } else {
+                slot.* = cuda_compute.createTensorWithDType(self, .{ .ptr = place.address, .len = place.len, .borrowed = true }, shape, output.elem_count, output.dtype) catch |err| {
+                    self.allocator.free(shape);
+                    return err;
+                };
+                parents.append(self.allocator, .{ .event = output.event, .tensor = slot.*, .result = true }) catch |err| {
+                    cuda_compute.freeTensor(self, slot.*);
+                    return err;
+                };
+            }
+            made += 1;
+            continue;
+        }
         const shape = try self.allocator.dupe(i64, output.shape);
         errdefer self.allocator.free(shape);
         slot.* = try cuda_compute.createTensorWithDType(self, .{ .ptr = place.address, .len = place.len, .borrowed = true }, shape, output.elem_count, output.dtype);
@@ -740,6 +1007,7 @@ pub fn relaunchFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegme
     state.clock += 1;
     entry.used = state.clock;
     state.stats.relaunched += 1;
+    noteRelaunch(self, log, frame);
     return true;
 }
 
@@ -759,6 +1027,17 @@ fn noteRefusal(self: *CudaCompute, log: *const Log, settled: ?u64, step: ops.Com
         named = true;
     };
     if (!named) std.log.info("cuda plan step {d}: refused, a later layer changed", .{step.length});
+}
+
+/// A hash of the frame's inputs' element counts, lengths and types.
+fn inputShapes(frame: *const ops.ComputeBackend.PlanSegmentFrame) u64 {
+    var hasher = std.hash.Wyhash.init(frame.inputs.len);
+    for (frame.inputs) |ct| {
+        const tensor = cuda_compute.tensorFromCt(ct);
+        const facts = [_]u64{ tensor.elem_count, tensor.buffer.len, @backingInt(tensor.dtype) };
+        hasher.update(std.mem.sliceAsBytes(&facts));
+    }
+    return hasher.final();
 }
 
 fn refuse(self: *CudaCompute, entry: *Relaunchable) void {
@@ -797,9 +1076,15 @@ pub fn submitFrame(ctx: *anyopaque, outputs: ?[]const CT) anyerror!void {
         return error.CudaGraphCaptureLibraryPlanMiss;
     }
     noteNodeKinds(self, graph);
-    if (log) |*open| if (outputs) |list| if (!open.broken) {
+    if (log) |*open| if (outputs == null) {
+        self.plan_frame.stats.unkept_no_outputs += 1;
+    } else if (!open.broken) {
+        const list = outputs.?;
         const launches = fingerprint(self, graph);
-        if (launches != null and (finishLog(self, open, list) catch false)) {
+        if (launches == null) self.plan_frame.stats.unkept_fingerprint += 1;
+        const finished = launches != null and (finishLog(self, open, list) catch false);
+        if (launches != null and !finished) self.plan_frame.stats.unkept_outputs += 1;
+        if (finished) {
             open.launches = launches.?;
             const kept = open.*;
             log = null;
@@ -835,6 +1120,17 @@ pub fn cancelFrame(ctx: *anyopaque) anyerror!void {
 /// also agree on scratch the arena log never sees (a temporary ring, a
 /// pooled upload). Null when a node cannot be read (an older driver, a node
 /// kind frames do not make): the frame is then never relaunched.
+/// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, why the first graphs could not
+/// be fingerprinted (their frames are never relaunched).
+var unreadable_logged: u8 = 0;
+fn unreadable(why: []const u8, kind: c_uint) ?u64 {
+    if (unreadable_logged < 8) if (platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS")) |value| if (std.mem.eql(u8, value, "1")) {
+        unreadable_logged += 1;
+        std.log.info("cuda plan frame: graph not fingerprinted: {s} (node kind {d})", .{ why, kind });
+    };
+    return null;
+}
+
 fn fingerprint(self: *CudaCompute, graph: driver_mod.CUgraph) ?u64 {
     const fns = &self.ctx.driver.fns;
     const get_nodes = fns.cuGraphGetNodes orelse return null;
@@ -857,30 +1153,51 @@ fn fingerprint(self: *CudaCompute, graph: driver_mod.CUgraph) ?u64 {
         switch (kind) {
             driver_mod.CU_GRAPH_NODE_TYPE_KERNEL => {
                 var params: driver_mod.CUDA_KERNEL_NODE_PARAMS = .{};
-                if (kernel_params(node, &params) != driver_mod.CUDA_SUCCESS) return null;
-                // Packed `extra` arguments have no per-argument sizes.
-                if (params.extra != null) return null;
+                if (kernel_params(node, &params) != driver_mod.CUDA_SUCCESS) return unreadable("kernel parameters unavailable", kind);
                 hasher.update(std.mem.asBytes(&@intFromPtr(params.func)));
                 const dims = [_]c_uint{ params.gridDimX, params.gridDimY, params.gridDimZ, params.blockDimX, params.blockDimY, params.blockDimZ, params.sharedMemBytes };
                 hasher.update(std.mem.sliceAsBytes(&dims));
+                // A library launch (cuBLASLt) packs its arguments into one
+                // buffer (`CU_LAUNCH_PARAM_BUFFER_POINTER` / `_SIZE` pairs):
+                // hash that buffer.
+                if (params.extra) |extra| {
+                    var buffer: ?[*]const u8 = null;
+                    var size: ?usize = null;
+                    var at: usize = 0;
+                    while (at < 16) : (at += 2) {
+                        const tag = @intFromPtr(extra[at]);
+                        if (tag == 0) break;
+                        const value = extra[at + 1] orelse return unreadable("packed kernel argument missing", kind);
+                        switch (tag) {
+                            1 => buffer = @ptrCast(value),
+                            2 => size = @as(*const usize, @ptrCast(@alignCast(value))).*,
+                            else => return unreadable("packed kernel arguments of an unknown kind", kind),
+                        }
+                    }
+                    const bytes = buffer orelse return unreadable("packed kernel arguments without a buffer", kind);
+                    const len = size orelse return unreadable("packed kernel arguments without a size", kind);
+                    hasher.update(bytes[0..len]);
+                    hasher.update(std.mem.asBytes(&len));
+                    continue;
+                }
                 var index: usize = 0;
                 while (index < 256) : (index += 1) {
                     var offset: usize = 0;
                     var size: usize = 0;
                     // Past the last argument the driver reports an error.
                     if (param_info(params.func, index, &offset, &size) != driver_mod.CUDA_SUCCESS) break;
-                    const args = params.kernelParams orelse return null;
-                    const arg: [*]const u8 = @ptrCast(args[index] orelse return null);
+                    const args = params.kernelParams orelse return unreadable("kernel without arguments", kind);
+                    const arg: [*]const u8 = @ptrCast(args[index] orelse return unreadable("kernel argument missing", kind));
                     hasher.update(arg[0..size]);
                 }
                 hasher.update(std.mem.asBytes(&index));
             },
             driver_mod.CU_GRAPH_NODE_TYPE_MEMCPY => {
                 var params: driver_mod.CUDA_MEMCPY3D = .{};
-                if (memcpy_params(node, &params) != driver_mod.CUDA_SUCCESS) return null;
+                if (memcpy_params(node, &params) != driver_mod.CUDA_SUCCESS) return unreadable("copy parameters unavailable", kind);
                 // A copy from or to host memory reads what the caller holds
                 // at launch: not the same work twice.
-                if (params.srcHost != null or params.dstHost != null) return null;
+                if (params.srcHost != null or params.dstHost != null) return unreadable("copy from or to host memory", kind);
                 const fields = [_]u64{
                     params.srcXInBytes,   params.srcY,      params.srcZ,        params.srcMemoryType, params.srcDevice,
                     params.srcPitch,      params.srcHeight, params.dstXInBytes, params.dstY,          params.dstZ,
@@ -896,7 +1213,7 @@ fn fingerprint(self: *CudaCompute, graph: driver_mod.CUgraph) ?u64 {
                 hasher.update(std.mem.sliceAsBytes(&fields));
             },
             driver_mod.CU_GRAPH_NODE_TYPE_EMPTY => {},
-            else => return null,
+            else => return unreadable("node kind frames do not make", kind),
         }
     }
     return hasher.final();
@@ -1078,7 +1395,7 @@ pub fn deinit(self: *CudaCompute) void {
     dropLog(self);
     const stats = self.plan_frame.stats;
     if (stats.launched + stats.relaunched != 0) if (platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS")) |value| if (std.mem.eql(u8, value, "1")) {
-        std.log.info("cuda plan frames: {d} recorded ({d} updated, {d} instantiated, {d} not replayable), {d} verified, {d} relaunched, {d} refused, {d} cancelled, {d} failed ({d} for a library plan); {d} segments rehearsed", .{ stats.launched, stats.updated, stats.instantiated, stats.broken, stats.verified, stats.relaunched, stats.refused, stats.cancelled, stats.failed, stats.library_plan_misses, stats.rehearsed });
+        std.log.info("cuda plan frames: {d} recorded ({d} updated, {d} instantiated, {d} not replayable), {d} verified, {d} relaunched, {d} refused, {d} cancelled, {d} failed ({d} for a library plan); {d} segments rehearsed; recordings not kept: {d} without results, {d} unreadable graphs, {d} results not made in the frame; kept: {d} first, {d} disagreeing", .{ stats.launched, stats.updated, stats.instantiated, stats.broken, stats.verified, stats.relaunched, stats.refused, stats.cancelled, stats.failed, stats.library_plan_misses, stats.rehearsed, stats.unkept_no_outputs, stats.unkept_fingerprint, stats.unkept_outputs, stats.recordings_first, stats.recordings_disagreed });
     };
     var it = self.plan_frame.relaunchable.valueIterator();
     while (it.next()) |entry| {

@@ -33,7 +33,7 @@ struct AttentionInputs {
 };
 static_assert(sizeof(AttentionInputs) == 104, "attention input ABI");
 
-extern "C" __global__ void lighton_qk_norm_partial_mrope_gate(
+extern "C" __global__ void antfly_qk_head_rms_partial_mrope_sigmoid_gate_f32_d256(
     const __grid_constant__ AttentionInputs p) {
     const unsigned row = blockIdx.y, id = blockIdx.x, d = threadIdx.x;
     if (row >= p.rows || id >= p.query_heads + p.key_heads || p.dim != 256 ||

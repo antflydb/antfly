@@ -107,7 +107,7 @@ def check(cuda, module, model, projection, k, n, repeat):
 
     tw, ts = cuda.alloc(w.numel()), cuda.alloc(ws.numel())
     run(
-        "antfly_pack_m16n8_routed_weights_sm120",
+        "antfly_pack_m16n8_routed_weights",
         (2 * n // 16, 1),
         256,
         [tw, ts, upload(w), upload(ws)],
@@ -151,7 +151,7 @@ def check(cuda, module, model, projection, k, n, repeat):
 
     dst = cuda.alloc(routes * n * 2)
     run(
-        "antfly_routed_e2m1_e4m3_m16n8k64_bf16_sm120",
+        "antfly_routed_e2m1_e4m3_m16n8k64_bf16",
         (n // 16, routes),
         128,
         [dst, a, sf, tw, ts, route_ptr, outer],
@@ -186,7 +186,7 @@ def check(cuda, module, model, projection, k, n, repeat):
             (int((ids == e).sum()) + width - 1) // width for e in range(3)
         )
         grouped = upload(~expected_bits)  # An unwritten row must fail the comparison.
-        fn = cuda.function(module, f"antfly_routed_e2m1_e4m3_{schedule}_bf16_sm120")
+        fn = cuda.function(module, f"antfly_routed_e2m1_e4m3_{schedule}_bf16")
         ptrs = [grouped, a, sf, tw, ts, groups, outer]
         args = [ctypes.c_uint64(ptr) for ptr in ptrs] + [
             ctypes.c_uint32(k),
@@ -221,7 +221,7 @@ def check(cuda, module, model, projection, k, n, repeat):
         # A common input scale permits packing once for both banks. Keep
         # weights and output scales distinct to catch swapped projections.
         up, us = cuda.alloc(w.numel()), cuda.alloc(ws.numel())
-        run("antfly_pack_m16n8_routed_weights_sm120", (2 * n // 16, 1), 256,
+        run("antfly_pack_m16n8_routed_weights", (2 * n // 16, 1), 256,
             [up, us, upload(w.flip(0)), upload(ws.flip(0))], [k // 64, 4])
         common = global_x[0].expand_as(global_x)
         uniform = int(common[0].view(torch.int32))
@@ -231,7 +231,7 @@ def check(cuda, module, model, projection, k, n, repeat):
         for tile, scales, gain in ((tw, ts, gains[0]), (up, us, gains[1])):
             run("antfly_quantize_bf16_routed_e2m1_e4m3_calibrated", ((k // 16 + 127) // 128, routes), 128,
                 [xptr, route_ptr, upload(common), gain, a, sf, outer], [k, repeat, 2])
-            run("antfly_routed_e2m1_e4m3_m16n8k64_bf16_sm120", (n // 16, routes), 128,
+            run("antfly_routed_e2m1_e4m3_m16n8k64_bf16", (n // 16, routes), 128,
                 [dst, a, sf, tile, scales, route_ptr, outer], [k, n, 2])
             expected_pair.append(read(dst, routes * n, torch.int16))
         run("antfly_quantize_bf16_e2m1_e4m3_uniform", ((k // 16 + 127) // 128, routes // repeat), 128,
@@ -239,7 +239,7 @@ def check(cuda, module, model, projection, k, n, repeat):
         outputs = [upload(~bits) for bits in expected_pair]
         args = [ctypes.c_uint64(v) for v in [*outputs, a, sf, tw, ts, up, us, route_ptr, *gains]]
         args += [ctypes.c_uint32(v) for v in [k, n, 2, repeat, uniform]]
-        fn = cuda.function(module, "antfly_routed_e2m1_e4m3_pair_m16n8k64_bf16_sm120")
+        fn = cuda.function(module, "antfly_routed_e2m1_e4m3_pair_m16n8k64_bf16")
         cuda.launch(fn, (n // 16, routes, 2), (128, 1, 1), args)
         for address, bits in zip(outputs, expected_pair):
             assert torch.equal(read(address, routes * n, torch.int16), bits), projection
@@ -719,7 +719,7 @@ def main():
         check_verification(cuda, args.reference_cubin)
         if args.model:
             check_mapped_lookup(cuda, args.model)
-        module = cuda.load_module(CUDA / "routed_block_scaled_matvec_sm120.ptx")
+        module = cuda.load_module(CUDA / "routed_block_scaled_matvec.ptx")
         for proj, k, n, repeat in (
             ("gate", 2048, 512, 8),
             ("up", 2048, 512, 8),

@@ -172,6 +172,13 @@ with the series overview above and are not a complete version-by-version record
 of 0.3. Changes must be assigned to their release tags before publishing final
 versioned notes.
 
+- **CUDA route environment switches removed** — CUDA kernels and routes no
+  longer have environment overrides; each case has one route.
+  `ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION` and
+  `ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE` (documented since 0.3.0) are gone
+  along with the undocumented route, tuning and trace switches.
+  `ANTFLY_INFERENCE_CUDA_CUDNN_LIBRARY` still selects the cuDNN library.
+
 - **CUDA toolkit refresh** — native CUDA kernels are built with CUDA 13.5 and
   every shipped PTX with CUDA 13.0, so CUDA builds need an R580 or newer driver
   (Driver API 13.0). The GLiNER2.5 resident-CUDA training kernels are part of

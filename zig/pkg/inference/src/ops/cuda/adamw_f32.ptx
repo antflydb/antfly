@@ -930,15 +930,15 @@ $L__BB1_15:
 	ret;
 
 }
-	// .globl	antfly_norm_clip_pairs_f64_ordered
-.visible .entry antfly_norm_clip_pairs_f64_ordered(
-	.param .u64 antfly_norm_clip_pairs_f64_ordered_param_0,
-	.param .u64 antfly_norm_clip_pairs_f64_ordered_param_1,
-	.param .u32 antfly_norm_clip_pairs_f64_ordered_param_2,
-	.param .u64 antfly_norm_clip_pairs_f64_ordered_param_3,
-	.param .u32 antfly_norm_clip_pairs_f64_ordered_param_4,
-	.param .f64 antfly_norm_clip_pairs_f64_ordered_param_5,
-	.param .f64 antfly_norm_clip_pairs_f64_ordered_param_6
+	// .globl	antfly_global_norm_clipping_pairs_f64_ordered
+.visible .entry antfly_global_norm_clipping_pairs_f64_ordered(
+	.param .u64 antfly_global_norm_clipping_pairs_f64_ordered_param_0,
+	.param .u64 antfly_global_norm_clipping_pairs_f64_ordered_param_1,
+	.param .u32 antfly_global_norm_clipping_pairs_f64_ordered_param_2,
+	.param .u64 antfly_global_norm_clipping_pairs_f64_ordered_param_3,
+	.param .u32 antfly_global_norm_clipping_pairs_f64_ordered_param_4,
+	.param .f64 antfly_global_norm_clipping_pairs_f64_ordered_param_5,
+	.param .f64 antfly_global_norm_clipping_pairs_f64_ordered_param_6
 )
 {
 	.local .align 8 .b8 	__local_depot2[8];
@@ -952,13 +952,13 @@ $L__BB1_15:
 
 
 	mov.u64 	%SPL, __local_depot2;
-	ld.param.u64 	%rd11, [antfly_norm_clip_pairs_f64_ordered_param_0];
-	ld.param.u64 	%rd12, [antfly_norm_clip_pairs_f64_ordered_param_1];
-	ld.param.u32 	%r27, [antfly_norm_clip_pairs_f64_ordered_param_2];
-	ld.param.u64 	%rd13, [antfly_norm_clip_pairs_f64_ordered_param_3];
-	ld.param.u32 	%r28, [antfly_norm_clip_pairs_f64_ordered_param_4];
-	ld.param.f64 	%fd16, [antfly_norm_clip_pairs_f64_ordered_param_5];
-	ld.param.f64 	%fd17, [antfly_norm_clip_pairs_f64_ordered_param_6];
+	ld.param.u64 	%rd11, [antfly_global_norm_clipping_pairs_f64_ordered_param_0];
+	ld.param.u64 	%rd12, [antfly_global_norm_clipping_pairs_f64_ordered_param_1];
+	ld.param.u32 	%r27, [antfly_global_norm_clipping_pairs_f64_ordered_param_2];
+	ld.param.u64 	%rd13, [antfly_global_norm_clipping_pairs_f64_ordered_param_3];
+	ld.param.u32 	%r28, [antfly_global_norm_clipping_pairs_f64_ordered_param_4];
+	ld.param.f64 	%fd16, [antfly_global_norm_clipping_pairs_f64_ordered_param_5];
+	ld.param.f64 	%fd17, [antfly_global_norm_clipping_pairs_f64_ordered_param_6];
 	cvta.to.global.u64 	%rd1, %rd13;
 	cvta.to.global.u64 	%rd2, %rd12;
 	add.u64 	%rd3, %SPL, 0;

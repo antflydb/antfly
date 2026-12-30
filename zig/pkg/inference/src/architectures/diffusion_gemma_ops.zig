@@ -492,7 +492,9 @@ pub const Planned = struct {
 
     /// One refinement pass over a canvas: logits `[canvas, vocab]` F32 on the
     /// wrapped backend (the caller frees them). `soft` is the prior pass's
-    /// projected signal `[canvas, hidden]`, or null.
+    /// sampler output, its processed logits widened from BF16
+    /// (`[canvas, vocab]` F32), or null; the pass projects it
+    /// (`projectSoftSignal`).
     const soft_role: u64 = 0x6467_736f_6674; // "dgsoft"
 
     fn prefixRole(layer: usize, plane: u64) u64 {
@@ -532,8 +534,8 @@ pub const Planned = struct {
             plan.beginDynamic(plan_mod.key("diffusiongemma-refine", &.{ ids.len, cache.positions, @intFromBool(soft != null) }), &.{});
             var forward = plan.backend();
             const failure: anyerror = blk: {
-                // The previous pass's probabilities are a new tensor every
-                // pass: named by their role, every pass of a block reads
+                // The previous pass's processed logits are a new tensor
+                // every pass: named by their role, every pass of a block reads
                 // the same and the first pass's plan guides the rest.
                 const signal = if (soft) |tensor| plan.adoptAs(tensor, soft_role) catch |err| break :blk err else null;
                 defer if (signal) |wrap| forward.free(wrap);
@@ -561,7 +563,9 @@ pub const Planned = struct {
         const rows = ids.len;
         const embeddings = try embed(f, text, ids);
         defer f.free(embeddings);
-        var hidden = try roundBf16(f, try selfConditioning(f, text, embeddings, soft, rows));
+        const projected = if (soft) |scores| try projectSoftSignal(f, text, scores, rows) else null;
+        defer if (projected) |value| f.free(value);
+        var hidden = try roundBf16(f, try selfConditioning(f, text, embeddings, projected, rows));
         defer f.free(hidden);
         for (text.layers, cache.layers, 0..) |layer, entry, i| {
             if (entry.key == null or entry.value == null) return error.InvalidCheckpoint;
@@ -879,6 +883,37 @@ fn selfConditioning(f: *const ComputeBackend, text: *const model.TextModel, embe
     return need(try f.rmsNormBare(combined, c.width, c.epsilon), "rmsNormBare");
 }
 
+/// The previous pass's processed logits as the sampler published them
+/// (`[rows, vocab]` F32 holding BF16 values) to the next canvas's soft
+/// embeddings `[rows, hidden]`: a softmax over the vocabulary, the
+/// probabilities times the tied `[vocab, hidden]` table in its source
+/// layout (Transformers multiplies the whole BF16 canvas by it), scaled by
+/// sqrt(hidden), each product published as BF16.
+pub fn projectSoftSignal(f: *const ComputeBackend, text: *const model.TextModel, scores: CT, rows: usize) !CT {
+    const width = text.cfg.hidden_size;
+    const vocab = text.cfg.vocab_size;
+    const probs = (try f.wideRowSoftmax(&.{ .input = scores, .width = vocab })) orelse try f.primSoftmax(scores, vocab);
+    defer f.free(probs);
+    const product = (try f.tryBf16SourceLinear(&.{
+        .input = probs,
+        .weight = text.embedding,
+        .rows = rows,
+        .width = vocab,
+        .columns = width,
+        .reference_weight_layout = .column_major,
+        .cache_workspace = model.arithmetic.cacheCudaLinearWorkspace(),
+    })) orelse product: {
+        // Without BF16 source arithmetic: the same BF16 operands, an F32
+        // contraction, then the BF16 publication.
+        const rounded = try need(try f.tryRoundBf16F32(probs), "roundBf16F32");
+        defer f.free(rounded);
+        break :product try roundBf16(f, try f.primDotGeneral(rounded, text.embedding, &.{ @intCast(rows), vocab }, &.{ vocab, width }, &.{1}, &.{0}, &.{}, &.{}));
+    };
+    defer f.free(product);
+    const factor = @import("antfly_tile").fexpr.roundBf16Value(@sqrt(@as(f32, @floatFromInt(width))));
+    return roundBf16(f, try scaled(f, product, factor));
+}
+
 fn sharedBranch(f: *const ComputeBackend, ffn: model.LayerFeedForward, residual: CT, rows: usize) !CT {
     const normalized = try f.rmsNorm(residual, ffn.pre_norm, ffn.width, ffn.epsilon);
     defer f.free(normalized);
@@ -909,4 +944,83 @@ fn injectMedia(f: *const ComputeBackend, allocator: std.mem.Allocator, embedding
         }
     }
     return f.embeddingLookup(joined, index, rows, width);
+}
+
+/// The soft-signal projection over a wrapped backend inside one plan
+/// forward, freed of its plan handle, retried as `Planned.refine` retries.
+fn plannedSoftSignal(plan: *plan_mod.PlanCompute, text: *const model.TextModel, scores: CT, rows: usize) !CT {
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        plan.begin(plan_mod.key("diffusiongemma-soft-signal-test", &.{rows}));
+        const f = plan.backend();
+        const failure: anyerror = blk: {
+            const adopted = plan.adoptAs(scores, 0x7465_7374) catch |err| break :blk err;
+            defer f.free(adopted);
+            const value = projectSoftSignal(&f, text, adopted, rows) catch |err| break :blk err;
+            const raw = plan.detach(value) catch |err| {
+                f.free(value);
+                break :blk err;
+            };
+            plan.end() catch |err| {
+                plan.inner.free(raw);
+                break :blk err;
+            };
+            return raw;
+        };
+        plan.abandon();
+        if (plan.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) continue;
+        if (failure == error.PlanDiverged and attempt == 0) continue;
+        return failure;
+    }
+}
+
+fn expectSoftSignalPlanMatchesEager(cb: *const ComputeBackend, source_arithmetic: bool) !void {
+    const allocator = std.testing.allocator;
+    const rows = 4;
+    const vocab = 8192;
+    const width = 64;
+    if (source_arithmetic) try @import("../ops/cuda/cuda_compute.zig").prepareBf16SourceOperations(cb);
+    const table = try allocator.alloc(f32, vocab * width);
+    defer allocator.free(table);
+    for (table, 0..) |*v, i| v.* = roundBf16Value(@as(f32, @floatFromInt(@as(i32, @intCast((i * 7919) % 211)) - 105)) / 64);
+    const scores_host = try allocator.alloc(f32, rows * vocab);
+    defer allocator.free(scores_host);
+    for (scores_host, 0..) |*v, i| v.* = roundBf16Value(@as(f32, @floatFromInt(@as(i32, @intCast((i * 104729) % 977)) - 488)) / 37);
+    const embedding = try cb.fromFloat32Shape(table, &.{ vocab, width });
+    defer cb.free(embedding);
+    const scores = try cb.fromFloat32Shape(scores_host, &.{ rows, vocab });
+    defer cb.free(scores);
+    var text: model.TextModel = undefined;
+    text.cfg = .{ .hidden_size = width, .vocab_size = vocab };
+    text.embedding = embedding;
+    const eager = try projectSoftSignal(cb, &text, scores, rows);
+    defer cb.free(eager);
+    const want = try cb.toFloat32(eager, allocator);
+    defer allocator.free(want);
+    // The model's weights enter as foreign tensors, as in `Planned`.
+    var options = plan_mod.optionsFor(cb);
+    options.adopt_foreign = true;
+    options.assume_optional_answers = true;
+    const plan = try plan_mod.PlanCompute.create(allocator, cb.*, options);
+    defer plan.destroy();
+    // The recording, then a guided replay.
+    for (0..2) |_| {
+        const planned = try plannedSoftSignal(plan, &text, scores, rows);
+        defer cb.free(planned);
+        const got = try cb.toFloat32(planned, allocator);
+        defer allocator.free(got);
+        try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(want)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got)));
+    }
+}
+
+test "DiffusionGemma soft-signal projection records in a CUDA plan and matches its eager call bit for bit" {
+    try @import("built.zig").skipUnless(.diffusion_gemma);
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const cuda = @import("../ops/cuda/cuda_compute.zig");
+    for ([_]bool{ false, true }) |source_arithmetic| {
+        var compute = cuda.CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;
+        defer compute.deinit();
+        const cb = compute.computeBackend();
+        try expectSoftSignalPlanMatchesEager(&cb, source_arithmetic);
+    }
 }

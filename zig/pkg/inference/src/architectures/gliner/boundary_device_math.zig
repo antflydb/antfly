@@ -26,6 +26,10 @@ const CT = compute.CT;
 /// Optimized inference requires a separately admitted immutable model owner.
 pub const ExecutionPolicy = enum { reference_v1, optimized_v2 };
 
+/// The family parity test's reference arm: the unfused FFN composition. Test
+/// code sets it; serving never does.
+pub var test_disable_fused_ffn: bool = false;
+
 pub const Limits = struct {
     max_batch: usize = 8,
     max_text_words: usize = 8192,
@@ -174,7 +178,7 @@ pub const Context = struct {
         // The fused FFN's switch is the family parity test's reference arm.
         self.fused_ffn_enabled = ((policy == .optimized_v2 and self.cb.kind() == .metal) or self.cb.kind() == .cuda) and
             self.encoder_precision == .f32 and self.cb.boundaryFusedFfnAvailable() and
-            !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_BOUNDARY_FUSED_FFN");
+            !test_disable_fused_ffn;
         self.qkv_composite = !self.packed_qkv_enabled and self.encoder_precision == .f32 and self.cb.vtable.boundaryQkv != null;
         self.stage_downloads = self.cb.vtable.stageReadback != null;
         if (platform.env.getenvBool("ANTFLY_METAL_TRACE_GLINER_STAGES")) self.trace.enabled = true;
@@ -568,9 +572,7 @@ pub const Context = struct {
     }
 
     pub fn addNormEps(self: *Context, input: CT, residual: CT, rows: usize, width: usize, prefix: []const u8, eps: f32) !CT {
-        if (self.resident_weights and self.encoder_precision == .f32 and self.cb.kind() == .metal and
-            !platform.env.getenvBool("ANTFLY_METAL_DISABLE_GLINER_ADD_NORM"))
-        {
+        if (self.resident_weights and self.encoder_precision == .f32 and self.cb.kind() == .metal) {
             var name: [256]u8 = undefined;
             const w = try self.weight(try std.fmt.bufPrint(&name, "{s}.weight", .{prefix}), &.{@intCast(width)});
             const b = try self.weight(try std.fmt.bufPrint(&name, "{s}.bias", .{prefix}), &.{@intCast(width)});

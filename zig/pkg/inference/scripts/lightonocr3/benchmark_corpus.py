@@ -130,9 +130,6 @@ def main():
     parser.add_argument("--model-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--cases", nargs="*", default=[])
-    parser.add_argument(
-        "--modes", nargs="+", choices=["baseline", "f32", "bf16"], default=["f32"]
-    )
     parser.add_argument("--warm-runs", type=int, default=3)
     parser.add_argument("--process-limit-gib", type=int, default=13)
     parser.add_argument("--shared-limit-gib", type=int, default=24)
@@ -158,7 +155,7 @@ def main():
         "limitations": [
             "Four synthetic smoke pages, not a representative accuracy evaluation.",
             "Shared machine; sequential measurements, loading excluded from warm latency.",
-            "Native F32 state/accumulation; BF16 mode rounds multi-token projection inputs only.",
+            "Native F32 state/accumulation.",
             "CER includes Markdown formatting differences after whitespace normalization.",
         ],
         "model_dir": str(args.model_dir),
@@ -176,64 +173,55 @@ def main():
         reference = (
             benchmark_reference(here, args, case, image) if args.pytorch_first else None
         )
-        for mode in args.modes:
-            env = os.environ.copy()
-            for key in list(env):
-                if (
-                    key.startswith("ANTFLY_METAL_DISABLE_LIGHTONOCR3")
-                    or key == "ANTFLY_METAL_LIGHTONOCR3_BF16_ACTIVATIONS"
-                ):
-                    del env[key]
-            env.update(
-                ANTFLY_TEST_LIGHTONOCR3_MODEL_DIR=str(args.model_dir.resolve()),
-                ANTFLY_TEST_LIGHTONOCR3_IMAGE_PATH=str(image),
-                ANTFLY_TEST_LIGHTONOCR3_MAX_TOKENS=str(case["max_new_tokens"]),
-                ANTFLY_TEST_LIGHTONOCR3_WARM_RUNS=str(args.warm_runs),
-                ANTFLY_TEST_LIGHTONOCR3_MEMORY_LIMIT_GIB=str(args.process_limit_gib),
-                ANTFLY_TEST_LIGHTONOCR3_SHARED_LIMIT_GIB=str(args.shared_limit_gib),
-                ANTFLY_BENCH_LIGHTONOCR3="1",
-                ANTFLY_SERVER_GENERATE_TIMING="1",
-                ANTFLY_INFERENCE_PREFERRED_BACKEND="metal",
-                ANTFLY_INFERENCE_REQUIRED_BACKEND="metal",
+        mode = "f32"
+        env = os.environ.copy()
+        for key in list(env):
+            if key.startswith("ANTFLY_METAL_DISABLE_LIGHTONOCR3"):
+                del env[key]
+        env.update(
+            ANTFLY_TEST_LIGHTONOCR3_MODEL_DIR=str(args.model_dir.resolve()),
+            ANTFLY_TEST_LIGHTONOCR3_IMAGE_PATH=str(image),
+            ANTFLY_TEST_LIGHTONOCR3_MAX_TOKENS=str(case["max_new_tokens"]),
+            ANTFLY_TEST_LIGHTONOCR3_WARM_RUNS=str(args.warm_runs),
+            ANTFLY_TEST_LIGHTONOCR3_MEMORY_LIMIT_GIB=str(args.process_limit_gib),
+            ANTFLY_TEST_LIGHTONOCR3_SHARED_LIMIT_GIB=str(args.shared_limit_gib),
+            ANTFLY_BENCH_LIGHTONOCR3="1",
+            ANTFLY_SERVER_GENERATE_TIMING="1",
+            ANTFLY_INFERENCE_PREFERRED_BACKEND="metal",
+            ANTFLY_INFERENCE_REQUIRED_BACKEND="metal",
+        )
+        log_path = args.output_dir / f"{case['name']}-{mode}.log"
+        print(f"{case['name']}: native {mode}", flush=True)
+        with log_path.open("w") as log:
+            subprocess.run(
+                [
+                    str(args.native_test.resolve()),
+                    "--test-filter",
+                    "LightOnOCR3 real checkpoint",
+                ],
+                env=env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                check=True,
+                timeout=args.timeout_seconds,
             )
-            if mode == "baseline":
-                env["ANTFLY_METAL_DISABLE_LIGHTONOCR3_PROJECTIONS"] = "1"
-            elif mode == "bf16":
-                env["ANTFLY_METAL_LIGHTONOCR3_BF16_ACTIVATIONS"] = "1"
-            log_path = args.output_dir / f"{case['name']}-{mode}.log"
-            print(f"{case['name']}: native {mode}", flush=True)
-            with log_path.open("w") as log:
-                subprocess.run(
-                    [
-                        str(args.native_test.resolve()),
-                        "--test-filter",
-                        "LightOnOCR3 real checkpoint",
-                    ],
-                    env=env,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    check=True,
-                    timeout=args.timeout_seconds,
-                )
-            result = native_report(log_path.read_text())
-            if len(result["runs"]) != args.warm_runs:
-                raise RuntimeError("Unexpected number of native warm runs")
-            result["median_seconds"] = statistics.median(
-                run["seconds"] for run in result["runs"]
-            )
-            result["warm_text_stable"] = (
-                len({run["text"] for run in result["runs"]}) == 1
-            )
-            result["cer"] = cer(case["expected"], result["runs"][0]["text"])
-            result["plain_text_cer"] = cer(
-                plain_text(case["expected"]), plain_text(result["runs"][0]["text"])
-            )
-            result["required_present"] = {
-                text: text in normalize(result["runs"][0]["text"])
-                for text in case["required"]
-            }
-            entry["native"][mode] = result
-            print(f"  median {result['median_seconds']:.3f}s", flush=True)
+        result = native_report(log_path.read_text())
+        if len(result["runs"]) != args.warm_runs:
+            raise RuntimeError("Unexpected number of native warm runs")
+        result["median_seconds"] = statistics.median(
+            run["seconds"] for run in result["runs"]
+        )
+        result["warm_text_stable"] = len({run["text"] for run in result["runs"]}) == 1
+        result["cer"] = cer(case["expected"], result["runs"][0]["text"])
+        result["plain_text_cer"] = cer(
+            plain_text(case["expected"]), plain_text(result["runs"][0]["text"])
+        )
+        result["required_present"] = {
+            text: text in normalize(result["runs"][0]["text"])
+            for text in case["required"]
+        }
+        entry["native"][mode] = result
+        print(f"  median {result['median_seconds']:.3f}s", flush=True)
         if reference is None:
             reference = benchmark_reference(here, args, case, image)
         reference["median_seconds"] = statistics.median(
