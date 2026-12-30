@@ -16,6 +16,7 @@
 
 import contextlib
 import io
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -28,6 +29,7 @@ from measure_json_wire import (
     confirm_regressions,
     paired_change,
     paired_samples,
+    timed_build,
     timings,
 )
 
@@ -42,6 +44,28 @@ def result(size=100, peak=100, calls=10, ns=100):
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_build_retries_only_transient_fetch_once(self):
+        fetch = subprocess.CalledProcessError(
+            1, "zig", "unable to discover remote git server capabilities: ProtocolError"
+        )
+        compile_error = subprocess.CalledProcessError(1, "zig", "error: invalid type")
+        with (
+            patch("measure_json_wire.run", side_effect=[fetch, "built"]),
+            patch("measure_json_wire.time.sleep"),
+            patch("measure_json_wire.time.monotonic", side_effect=[1, 10, 14]),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            self.assertEqual(("built", 4), timed_build("zig"))
+        for error, attempts in ((fetch, 2), (compile_error, 1)):
+            with (
+                patch("measure_json_wire.run", side_effect=error) as run,
+                patch("measure_json_wire.time.sleep"),
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(subprocess.CalledProcessError),
+            ):
+                timed_build("zig")
+            self.assertEqual(attempts, run.call_count)
+
     def test_memory_and_size_limits(self):
         variants = {"standard": result(), "descriptor": result(95, 120, 12)}
         for op in ("client", "server", "populated"):

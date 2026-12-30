@@ -136,6 +136,25 @@ def measure_internal(mode, rounds, cache, quick):
         return before, after
 
 
+def timed_build(*cmd):
+    # Zig resolves package dependencies before compiling the isolated probe.
+    # A failed fetch is not a timing sample. Never retry the benchmark itself.
+    for attempt in range(2):
+        start = time.monotonic()
+        try:
+            log = run(*cmd)
+        except subprocess.CalledProcessError as exc:
+            if attempt or (
+                "unable to discover remote git server capabilities: ProtocolError"
+                not in (exc.stdout or "")
+            ):
+                raise
+            print("Retrying Zig dependency fetch after ProtocolError", file=sys.stderr)
+            time.sleep(2)
+        else:
+            return log, time.monotonic() - start
+
+
 def measure(mode, op, baseline, rounds, cache, reader=None, source=None):
     cmd = [
         sys.executable,
@@ -163,9 +182,8 @@ def measure(mode, op, baseline, rounds, cache, reader=None, source=None):
     builds = []
     for _ in range(2 if cache else 1):
         # A different options source forces the unit to recompile, keeping dependencies warm.
-        start = time.monotonic()
-        log = run(*cmd, f"-Drevision={time.time_ns()}") if cache else run(*cmd)
-        wall = time.monotonic() - start
+        revision = [f"-Drevision={time.time_ns()}"] if cache else []
+        log, wall = timed_build(*cmd, *revision)
         match = re.search(r"compile exe json-wire .*? success (\S+) MaxRSS:(\S+)", log)
         if not cache and re.search(r"compile exe json-wire .*? cached", log):
             builds.append({"cached": True, "wall_s": round(wall, 3)})
