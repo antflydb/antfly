@@ -1557,11 +1557,19 @@ test "QuePaxa HTTP follower resumes the same slot after apply admission is defer
     try std.testing.expectError(error.ApplyStorageFull, follower.readBarrier(&full, rng.random(), 64, 0));
     try std.testing.expectEqual(1, full.attempts);
     try std.testing.expectEqual(0, full.index);
+    try std.testing.expect(follower.projection_retry_after_ns != null);
+    // Pin the retry deadline to avoid depending on the network round time.
+    follower.projection_retry_after_ns = std.math.maxInt(i96);
     try std.testing.expectEqual(Group.FollowStatus.unavailable, try follower.followOnce(2, &full, 8));
+    try std.testing.expectError(error.ApplyStorageFull, follower.applyThrough(1, &full, 1));
+    try std.testing.expectError(error.ApplyStorageFull, follower.readBarrier(&full, rng.random(), 64, 0));
     try std.testing.expectEqual(0, full.index);
+    try std.testing.expectEqual(1, full.attempts);
     full.failure = null;
+    follower.projection_retry_after_ns = 0;
     try std.testing.expectEqual(2, try follower.readBarrier(&full, rng.random(), 64, 0));
-    try std.testing.expectEqual(4, full.attempts);
+    try std.testing.expectEqual(3, full.attempts);
+    try std.testing.expectEqual(null, follower.projection_retry_after_ns);
 }
 
 test "QuePaxa HTTP follower batches cold catch-up within the response budget and rejects invalid range requests" {
