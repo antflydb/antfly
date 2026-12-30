@@ -458,6 +458,7 @@
     "exports": [
       "antfly_routed_e2m1_e4m3_projection_bf16",
       "antfly_routed_e4m3_e8m0_projection_bf16",
+      "antfly_routed_q8_0_projection_bf16",
       "antfly_quantize_bf16_rows_e2m1_e4m3",
       "antfly_quantize_bf16_rows_e2m1_e4m3_calibrated",
       "antfly_quantize_bf16_rows_e4m3_e8m0",

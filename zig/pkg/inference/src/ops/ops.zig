@@ -1355,7 +1355,7 @@ pub const GroupedAttentionRequest = struct {
     // `groupedAttentionKeysF16` rows.
 };
 
-pub const BlockScaledFormat = enum { nvfp4, mxfp8 };
+pub const BlockScaledFormat = enum { nvfp4, mxfp8, q8_0 };
 
 /// Reorder a block-scaled expert bank (`values` and `scales` of `experts`
 /// experts, each `[out_width, in_width]`) in place into the tile layout the
