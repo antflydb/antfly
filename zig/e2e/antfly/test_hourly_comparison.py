@@ -4754,6 +4754,12 @@ def comparison_coverage_fixture():
             ],
             requested=1,
             batches=1,
+            initial="ok",
+            final=["ok", "ok"],
+            sentinel=["ok", "ok"],
+            sentinel_receipts=[
+                dict(batch=2, rows=1, status="committed", ack_ns=1, confirmed_ns=2)
+            ],
             write_p99_ms=300,
         )
         metrics["p99_observations"] = p99_observations(metrics)
