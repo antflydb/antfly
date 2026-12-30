@@ -86,12 +86,7 @@ pub const SnapshotResume = struct {
         std.mem.writeInt(u64, encoded[72..80], state.total, .little);
         std.mem.writeInt(u64, encoded[80..88], state.offset, .little);
         std.crypto.hash.Blake3.hash(encoded[0..88], encoded[88..], .{});
-        var marker = try self.dir.createFileAtomic(io, self.name, .{ .permissions = snapshot_files.permissions, .replace = true });
-        defer marker.deinit(io);
-        try marker.file.writeStreamingAll(io, &encoded);
-        try marker.file.sync(io);
-        try marker.replace(io);
-        try @import("antfly_runtime_fs").fs_paths.syncDirectoryHandlePortable(io, self.dir);
+        try snapshot_files.replaceControl(io, self.dir, self.name, &encoded, null);
     }
 };
 
@@ -752,6 +747,10 @@ test "QuePaxa streams and authenticates a native package above the legacy snapsh
         const saved = (try progress.load(io)).?;
         try std.testing.expectEqual(donor.transferred, saved.offset);
         try std.testing.expect(saved.offset > 0);
+        if (@import("builtin").os.tag != .windows) {
+            const stat = try tmp.dir.statFile(io, progress.name, .{ .follow_symlinks = false });
+            try std.testing.expect(stat.permissions.toMode() & 0o077 == 0);
+        }
         try spool.writePositionalAll(io, "unpublished tail", saved.offset);
     }
     const spool = try tmp.dir.openFile(io, "spool", .{ .mode = .read_write });

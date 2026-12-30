@@ -2814,6 +2814,10 @@ test "QuePaxa routed rows survive a linked owner restart" {
             defer replica_dir.close(io);
             const voter_wal = @import("quepaxa/voter_wal.zig");
             const generation = (try voter_wal.Generation.read(io, replica_dir)) orelse return error.MissingVoterWalGeneration;
+            if (@import("builtin").os.tag != .windows) {
+                const stat = try replica_dir.statFile(io, voter_wal.selected_name, .{ .follow_symlinks = false });
+                try std.testing.expect(stat.permissions.toMode() & 0o077 == 0);
+            }
             const selected = try generation.openDir(io, replica_dir);
             defer selected.close(io);
             try std.testing.expectError(error.FileNotFound, selected.access(io, voter_wal.snapshot_name, .{}));

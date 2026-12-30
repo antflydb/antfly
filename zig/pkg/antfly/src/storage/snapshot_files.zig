@@ -25,6 +25,30 @@ pub const stagingSize = files.stagingSize;
 pub const canLink = files.canLink;
 pub const retain = files.retain;
 
+/// Publish fixed-size recovery cursors only. Application payloads and
+/// managed Raft watermarks stay in their protected stores. Once replacement
+/// is attempted, recovery must consult the directory even if the sync fails.
+pub fn replaceControl(
+    io: std.Io,
+    dir: std.Io.Dir,
+    path: []const u8,
+    bytes: []const u8,
+    replacement_attempted: ?*bool,
+) !void {
+    if (replacement_attempted) |started| std.debug.assert(!started.*);
+    var staged = try dir.createFileAtomic(io, path, .{ .permissions = permissions, .replace = true });
+    defer {
+        const previous = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(previous);
+        staged.deinit(io);
+    }
+    try staged.file.writeStreamingAll(io, bytes);
+    try staged.file.sync(io);
+    if (replacement_attempted) |started| started.* = true;
+    try staged.replace(io);
+    try @import("antfly_runtime_fs").fs_paths.syncDirectoryHandlePortable(io, staged.dir);
+}
+
 /// Only for a name already owned by the caller. Preserve cancellation for
 /// the outer operation, but finish rollback even when it was canceled.
 pub fn discardFile(io: std.Io, dir: std.Io.Dir, path: []const u8) void {

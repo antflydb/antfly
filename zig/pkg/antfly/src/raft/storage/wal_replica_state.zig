@@ -26,6 +26,7 @@ const Trigger = enum { records, size, time, snapshot, flush };
 const wal_mod = @import("../../storage/wal_runtime.zig");
 const storage_mod = @import("mod.zig");
 const snapshot_payload_store = @import("snapshot_payload_store.zig");
+const snapshot_files = @import("../../storage/snapshot_files.zig");
 const handoff = @import("../../replication/handoff.zig");
 const returned = @import("../return_admission.zig");
 const storage_iface = raft_engine.runtime.storage_iface;
@@ -55,8 +56,6 @@ const applied_watermark_version: u32 = 3;
 const applied_watermark_payload_len = 28;
 const max_conf_state_nodes: usize = 1024;
 const min_encoded_entry_len = 8 + 8 + 1 + 4;
-
-var applied_watermark_tmp_nonce: std.atomic.Value(u64) = .init(0);
 
 pub const NodeWalProtection = struct {
     root_incarnation: u128,
@@ -2275,7 +2274,7 @@ pub const WalReplicaState = struct {
         std.mem.writeInt(u32, payload[24..28], Crc32.hash(payload[0..24]), .little);
         if (self.managed_wal) {
             _ = try self.wal.append(&payload);
-        } else try writeFileAtomically(self.io_impl.io(), self.applied_watermark_path, &payload);
+        } else try snapshot_files.replaceControl(self.io_impl.io(), .cwd(), self.applied_watermark_path, &payload, null);
         wal_mod.recordRaftEvent(.raft_incremental_syncs, 1);
     }
 
@@ -2732,25 +2731,6 @@ pub const WalReplicaState = struct {
 
     fn elapsedSince(started_ns: u64) u64 {
         return nowNs() - started_ns;
-    }
-
-    fn writeFileAtomically(io: anytype, path: []const u8, contents: []const u8) !void {
-        const tmp_path = try std.fmt.allocPrint(std.heap.page_allocator, "{s}.tmp-{d}", .{
-            path,
-            applied_watermark_tmp_nonce.fetchAdd(1, .monotonic),
-        });
-        defer std.heap.page_allocator.free(tmp_path);
-
-        {
-            var file = try std.Io.Dir.cwd().createFile(io, tmp_path, .{ .truncate = true });
-            defer file.close(io);
-            var writer = file.writer(io, &.{});
-            try writer.interface.writeAll(contents);
-            try writer.end();
-            try file.sync(io);
-        }
-        try std.Io.Dir.rename(std.Io.Dir.cwd(), tmp_path, std.Io.Dir.cwd(), path, io);
-        try fs_paths.syncDirPortable(io, std.fs.path.dirname(path) orelse ".");
     }
 
     fn decodeConfState(alloc: std.mem.Allocator, bytes: []const u8, cursor: *usize) !raft_engine.core.ConfState {
@@ -3744,6 +3724,37 @@ test "wal replica snapshot retention requires checkpoint publication and survive
     try snapshot_payload_store.releaseRetained(alloc, std.testing.io, layout.snapshot_dir, current);
 }
 
+test "wal replica state shares tracked durable cursor replacement with snapshot recovery" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var attempted = false;
+    try std.testing.expectError(error.FileNotFound, snapshot_files.replaceControl(io, tmp.dir, "generation/control", "first", &attempted));
+    try std.testing.expect(!attempted);
+
+    // A failed rename can have an uncertain outcome. A generation owner must
+    // observe the selected generation before it can discard a prepared WAL.
+    try tmp.dir.createDirPath(io, "generation");
+    if (snapshot_files.replaceControl(io, tmp.dir, "generation", "first", &attempted)) |_| {
+        return error.ExpectedReplacementFailure;
+    } else |_| {}
+    try std.testing.expect(attempted);
+    var iter = tmp.dir.iterate();
+    try std.testing.expectEqualStrings("generation", (try iter.next(io)).?.name);
+    try std.testing.expect(try iter.next(io) == null);
+
+    attempted = false;
+    try snapshot_files.replaceControl(io, tmp.dir, "generation/control", "first", &attempted);
+    try std.testing.expect(attempted);
+    try snapshot_files.replaceControl(io, tmp.dir, "generation/control", "next", null);
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("next", try tmp.dir.readFile(io, "generation/control", &buf));
+    if (@import("builtin").os.tag != .windows) {
+        const stat = try tmp.dir.statFile(io, "generation/control", .{ .follow_symlinks = false });
+        try std.testing.expect(stat.permissions.toMode() & 0o077 == 0);
+    }
+}
+
 test "wal replica state persists applied watermark in sidecar and replays only unapplied suffix" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3783,6 +3794,10 @@ test "wal replica state persists applied watermark in sidecar and replays only u
             },
         });
         try state.setAppliedIndex(10);
+        if (@import("builtin").os.tag != .windows) {
+            const stat = try std.Io.Dir.cwd().statFile(std.testing.io, state.applied_watermark_path, .{ .follow_symlinks = false });
+            try std.testing.expect(stat.permissions.toMode() & 0o077 == 0);
+        }
     }
 
     {
@@ -3876,7 +3891,7 @@ test "wal replica completion never infers native completion from legacy watermar
         std.mem.writeInt(u32, legacy[4..8], 2, .little);
         std.mem.writeInt(u64, legacy[8..16], 1, .little);
         std.mem.writeInt(u32, legacy[16..20], Crc32.hash(legacy[0..16]), .little);
-        try WalReplicaState.writeFileAtomically(std.testing.io, state.applied_watermark_path, &legacy);
+        try snapshot_files.replaceControl(std.testing.io, .cwd(), state.applied_watermark_path, &legacy, null);
     }
     var state = try WalReplicaState.init(alloc, layout, .{});
     defer state.deinit();

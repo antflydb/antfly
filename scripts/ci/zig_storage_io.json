@@ -600,7 +600,7 @@
   ],
   "antfly/src/quepaxa/handoff_client.zig": [
     ["load", "openFile"],
-    ["save", "createFileAtomic", "writeStreamingAll"],
+    ["save", "snapshot_files.replaceControl"],
     ["downloadApplicationSnapshotWith", "writePositionalAll"],
     ["stageVoterSnapshot", "snapshot_files.create"],
     ["downloadChunks", "setLength", "setLength", "setLength", "setLength", "writePositionalAll"]
@@ -622,7 +622,7 @@
   "antfly/src/quepaxa/voter_wal.zig": [
     ["probeQuota", "createFileAtomic", "writeStreamingAll"],
     ["read", "openFile"],
-    ["publishTracked", "openFile", "createFileAtomic", "writeStreamingAll"]
+    ["publishTracked", "openFile", "snapshot_files.replaceControl"]
   ],
   "antfly/src/raft/enrichment_executor.zig": [
     ["testEventedExecutor", "createFile", "writePositionalAll"]
@@ -697,7 +697,7 @@
   "antfly/src/raft/storage/wal_replica_state.zig": [
     ["openOwner", "openFile"],
     ["loadAppliedWatermark", "openFile"],
-    ["writeFileAtomically", "createFile", "writer"],
+    ["writeAppliedWatermark", "snapshot_files.replaceControl"],
     ["testDirectoryArtifact", "writeFile"],
     ["exerciseMembershipPair", "writeFile"]
   ],
@@ -813,7 +813,8 @@
     ["checkBoundedAdoption", "writeFile"]
   ],
   "antfly/src/storage/snapshot_files.zig": [
-    [null, "createFile", "snapshot_files.retain"]
+    [null, "createFile", "snapshot_files.retain"],
+    ["replaceControl", "createFileAtomic", "writeStreamingAll"]
   ],
   "antfly/src/storage/vector_migration_offline.zig": [
     ["copyChunk", "openFile", "createFile", "writePositionalAll", "setLength"]
