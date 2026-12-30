@@ -31257,8 +31257,9 @@ fn routedExpertsBlockScaled(self: *CudaCompute, request: *const ops.MoeRoutedExp
     // Banks in the tile order project BF16 activations below the prefill
     // width on the GB10, the route (and arithmetic) of the resident
     // decoder's decode steps.
-    if (ffn.gate_up.interleaved and ffn.down.interleaved and ffn.rows < @import("paged_relative_attention.zig").wide_query_rows and
-        self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1)
+    // Tile-order banks exist only where the block-scaled MMA image loads
+    // (`prepareBlockScaledExperts`), so they imply its ISA.
+    if (ffn.gate_up.interleaved and ffn.down.interleaved and ffn.rows < @import("paged_relative_attention.zig").wide_query_rows)
         ffn.activation_precision = .bf16;
     const scratch_bytes = block.ffnScratchBytes(ffn) catch return null;
     var lease = try takeOpScratch(self, .routed_experts, scratch_bytes, 0);
