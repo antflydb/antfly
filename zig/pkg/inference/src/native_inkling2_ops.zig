@@ -138,6 +138,11 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             i += 1;
             continue;
         }
+        if (std.mem.eql(u8, args[i], "--logits-head")) {
+            logits_head = true;
+            i += 1;
+            continue;
+        }
         if (std.mem.eql(u8, args[i], "--adaptive")) {
             adaptive = true;
             i += 1;
@@ -519,6 +524,24 @@ const Generated = struct {
 
 /// Each row's greedy token, chosen on the device where the backend can
 /// (one id a row read back instead of the rows' logits).
+/// `--logits-head`: greedy decode steps write the vocabulary's logits and
+/// choose from them even where the backend has a greedy head (the off arm).
+var logits_head = false;
+
+/// The greedy tokens of a decode step's rows, from its hidden rows on the
+/// backend's greedy head or from its logits.
+fn bestStepRows(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, model: *const inkling2.Model, step: *const inkling2.Rows) ![inkling2.max_step_rows]u32 {
+    var best: [inkling2.max_step_rows]u32 = undefined;
+    const ids = try inkling2.greedyRows(cb, allocator, model, step);
+    defer allocator.free(ids);
+    @memcpy(best[0..ids.len], ids);
+    return best;
+}
+
+fn decodeHead(model: *const inkling2.Model) inkling2.Head {
+    return if (logits_head) .logits else inkling2.greedyHeadKind(model);
+}
+
 fn bestRows(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, logits: ops.CT, rows: u32, vocab: usize) ![inkling2.max_step_rows]u32 {
     var best: [inkling2.max_step_rows]u32 = undefined;
     if (try cb.argmaxRows(logits, 0, rows, vocab, allocator)) |ids| {
@@ -735,9 +758,9 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
             // exact wherever several-row steps are not row-invariant.
             kept = 0;
             while (kept < rows) {
-                var step = if (plan) |p| try inkling2.stepRowsPlanned(cb, p, allocator, model, &seq, tokens[kept..][0..1], features) else try inkling2.stepRows(cb, allocator, model, &seq, tokens[kept..][0..1], features);
+                var step = if (plan) |p| try inkling2.stepRowsPlannedHead(cb, p, allocator, model, &seq, tokens[kept..][0..1], features, decodeHead(model)) else try inkling2.stepRowsHead(cb, allocator, model, &seq, tokens[kept..][0..1], features, decodeHead(model));
                 defer step.deinit();
-                const best = try bestRows(cb, allocator, step.logits.?, 1, vocab);
+                const best = try bestStepRows(cb, allocator, model, &step);
                 try step.commit(1);
                 if (draft) |d| {
                     const staged = now();
@@ -749,9 +772,9 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
                 if (kept == rows or pending_token != tokens[kept]) break;
             }
         } else {
-            var step = if (plan) |p| try inkling2.stepRowsPlanned(cb, p, allocator, model, &seq, tokens[0..rows], features) else try inkling2.stepRows(cb, allocator, model, &seq, tokens[0..rows], features);
+            var step = if (plan) |p| try inkling2.stepRowsPlannedHead(cb, p, allocator, model, &seq, tokens[0..rows], features, decodeHead(model)) else try inkling2.stepRowsHead(cb, allocator, model, &seq, tokens[0..rows], features, decodeHead(model));
             defer step.deinit();
-            const best = try bestRows(cb, allocator, step.logits.?, @intCast(rows), vocab);
+            const best = try bestStepRows(cb, allocator, model, &step);
             while (kept < rows and best[kept - 1] == tokens[kept]) kept += 1;
             try step.commit(@intCast(kept));
             if (draft) |d| {

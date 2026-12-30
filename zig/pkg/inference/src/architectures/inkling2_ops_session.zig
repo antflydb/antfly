@@ -235,12 +235,16 @@ pub const Runtime = struct {
         const device = self.cb();
         if (slots.len == 1) {
             const slot = slots[0];
-            const logits = if (self.plan) |plan|
-                try inkling2.stepPlanned(device, plan, allocator, &self.model, slot.seq, slot.token)
+            const head = inkling2.greedyHeadKind(&self.model);
+            var pending = if (self.plan) |plan|
+                try inkling2.stepRowsPlannedHead(device, plan, allocator, &self.model, slot.seq, &.{slot.token}, null, head)
             else
-                try inkling2.step(device, allocator, &self.model, slot.seq, slot.token);
-            defer device.free(logits);
-            slot.result = try inkling2.greedy(device, allocator, &self.model, logits);
+                try inkling2.stepRowsHead(device, allocator, &self.model, slot.seq, &.{slot.token}, null, head);
+            defer pending.deinit();
+            const ids = try inkling2.greedyRows(device, allocator, &self.model, &pending);
+            defer allocator.free(ids);
+            try pending.commit(1);
+            slot.result = ids[0];
             return;
         }
         var lanes: [max_active_requests]*inkling2.Sequence = undefined;
@@ -393,12 +397,13 @@ pub const Pipeline = struct {
         tokens[0] = last;
         @memcpy(tokens[1..][0..proposed.len], proposed);
         const rows = proposed.len + 1;
+        const head = inkling2.greedyHeadKind(&model.model);
         var pending = if (model.plan) |plan|
-            try inkling2.stepRowsPlanned(cb, plan, self.allocator, &model.model, seq, tokens[0..rows], null)
+            try inkling2.stepRowsPlannedHead(cb, plan, self.allocator, &model.model, seq, tokens[0..rows], null, head)
         else
-            try inkling2.stepRows(cb, self.allocator, &model.model, seq, tokens[0..rows], null);
+            try inkling2.stepRowsHead(cb, self.allocator, &model.model, seq, tokens[0..rows], null, head);
         defer pending.deinit();
-        const ids = (try cb.argmaxRows(pending.logits.?, 0, rows, model.model.text.unpadded_vocab_size, self.allocator)) orelse return error.UnsupportedOperation;
+        const ids = try inkling2.greedyRows(cb, self.allocator, &model.model, &pending);
         defer self.allocator.free(ids);
         var kept: usize = 1;
         while (kept < rows and ids[kept - 1] == tokens[kept]) kept += 1;
@@ -461,12 +466,13 @@ pub const Pipeline = struct {
         @memcpy(tokens[1..][0..count], proposal[0..count]);
         const rows = count + 1;
         const features = &draft.features.?;
+        const head = inkling2.greedyHeadKind(&model.model);
         var pending = if (model.plan) |plan|
-            try inkling2.stepRowsPlanned(cb, plan, self.allocator, &model.model, seq, tokens[0..rows], features)
+            try inkling2.stepRowsPlannedHead(cb, plan, self.allocator, &model.model, seq, tokens[0..rows], features, head)
         else
-            try inkling2.stepRows(cb, self.allocator, &model.model, seq, tokens[0..rows], features);
+            try inkling2.stepRowsHead(cb, self.allocator, &model.model, seq, tokens[0..rows], features, head);
         defer pending.deinit();
-        const ids = (try cb.argmaxRows(pending.logits.?, 0, rows, model.model.text.unpadded_vocab_size, self.allocator)) orelse return error.UnsupportedOperation;
+        const ids = try inkling2.greedyRows(cb, self.allocator, &model.model, &pending);
         defer self.allocator.free(ids);
         var kept: u32 = 1;
         while (kept < rows and ids[kept - 1] == tokens[kept]) kept += 1;

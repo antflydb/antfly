@@ -825,3 +825,58 @@ test "Inkling 2 ops image prompts agree with vLLM's first token" {
     }
     try std.testing.expectEqual(@as(usize, 0), failures);
 }
+
+test "Inkling 2 ops greedy head chooses the logits' argmax" {
+    // Two sequences in lockstep through planned one-row steps: one writes
+    // the logits and takes their argmax, the other stops at the normalized
+    // rows and chooses on the backend's greedy head. Both take the logits
+    // arm's token. They may part only at a near tie of the logits.
+    try built_architectures.skipUnless(.inkling2);
+    const allocator = std.testing.allocator;
+    const dir = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.SkipZigTest;
+    const h = try Harness.init(allocator, dir);
+    defer h.deinit();
+    const cb = h.cb();
+    const vocab = h.vocab();
+    if (!h.model.greedy_head) return error.SkipZigTest;
+    var plan_options = plan_mod.optionsFor(cb);
+    plan_options.adopt_foreign = true;
+    const plan = try plan_mod.PlanCompute.create(allocator, cb.*, plan_options);
+    defer plan.destroy();
+    var prompt: [24]u32 = undefined;
+    promptIds(&prompt);
+    const steps = 96;
+    const capacity: u32 = prompt.len + steps + 1;
+    var by_logits = try inkling2.Sequence.initAppend(cb, allocator, &h.model, capacity, 1, prompt.len);
+    defer by_logits.deinit(cb);
+    var by_head = try inkling2.Sequence.initAppend(cb, allocator, &h.model, capacity, 1, prompt.len);
+    defer by_head.deinit(cb);
+    cb.free(try inkling2.append(cb, allocator, &h.model, &by_logits, .{ .tokens = prompt[0 .. prompt.len - 1] }));
+    cb.free(try inkling2.append(cb, allocator, &h.model, &by_head, .{ .tokens = prompt[0 .. prompt.len - 1] }));
+    var token = prompt[prompt.len - 1];
+    var parted: usize = 0;
+    for (0..steps) |index| {
+        var a = try inkling2.stepRowsPlannedHead(cb, plan, allocator, &h.model, &by_logits, &.{token}, null, .logits);
+        defer a.deinit();
+        var b = try inkling2.stepRowsPlannedHead(cb, plan, allocator, &h.model, &by_head, &.{token}, null, .hidden);
+        defer b.deinit();
+        const values = try cb.toFloat32(a.logits.?, allocator);
+        defer allocator.free(values);
+        const ids_a = try inkling2.greedyRows(cb, allocator, &h.model, &a);
+        defer allocator.free(ids_a);
+        const ids_b = try inkling2.greedyRows(cb, allocator, &h.model, &b);
+        defer allocator.free(ids_b);
+        try a.commit(1);
+        try b.commit(1);
+        if (ids_a[0] != ids_b[0]) {
+            const margin = values[ids_a[0]] - values[ids_b[0]];
+            std.debug.print("Inkling ops greedy head step {d}: logits argmax {d}, head {d}, logit margin {e}\n", .{ index, ids_a[0], ids_b[0], margin });
+            try std.testing.expect(@abs(margin) < 1e-2);
+            parted += 1;
+        }
+        token = ids_a[0];
+        _ = vocab;
+    }
+    std.debug.print("Inkling ops greedy head: {d} of {d} steps chose another token than the logits' argmax\n", .{ parted, steps });
+    try std.testing.expect(parted <= 2);
+}
