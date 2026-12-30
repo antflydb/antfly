@@ -3729,7 +3729,9 @@ pub const AntflyApiHandler = struct {
             .success => |value| value,
             .failure => |failure| return textResponse(ctx, failure.status, failure.name),
         };
-        _ = ctx.status(if (result.phase == .rotation_selected or result.phase == .rotation_cancel_recovered) 200 else 202);
+        const inspect = if (action == .begin) parsed.value.inspect_only else false;
+        try ctx.setHeader("cache-control", "no-store");
+        _ = ctx.status(if (inspect or result.phase == .rotation_selected or result.phase == .rotation_cancel_recovered) 200 else 202);
         return ctx.json(result);
     }
 
@@ -20604,6 +20606,21 @@ test "httpx managed replica rotation requires an admin and forwards the exact ta
             if (group != 41 or input.store_id != 42 or input.sequence != 1) return error.StoreRootEnrollmentChanged;
             try std.testing.expectEqualStrings("disk-next", input.file_key_id);
             try std.testing.expectEqualStrings("fields-next", input.field_key_id);
+            if (input.inspect_only) {
+                return .{
+                    .file_id = @splat(7),
+                    .phase = .installed,
+                    .rotation = .{
+                        .nonce = input.nonce.?,
+                        .binding = @splat(6),
+                        .cohort = @splat(2),
+                        .reporter = 4,
+                        .cut_term = 0,
+                        .cut_index = 0,
+                        .manifest_sha256 = @splat(0),
+                    },
+                };
+            }
             if (self.recovering) |err| return err;
             self.calls += 1;
             return .{ .file_id = @splat(7), .phase = if (self.calls == 1) .rotation_authorized else .rotation_selected };
@@ -20644,6 +20661,31 @@ test "httpx managed replica rotation requires an admin and forwards the exact ta
     var rejected = try requestWithRetry(&client, client_io.io(), .POST, url, wrong_target, &headers, 20);
     defer rejected.deinit();
     try std.testing.expectEqual(@as(u16, 409), rejected.status.code);
+
+    var inspect: wire.LocalRotationRequest = .{
+        .store_id = 42,
+        .sequence = 1,
+        .file_key_id = "disk-next",
+        .field_key_id = "fields-next",
+        .inspect_only = true,
+        .nonce = @splat(3),
+    };
+    const query = try std.json.Stringify.valueAlloc(alloc, inspect, .{});
+    defer alloc.free(query);
+    var preview = try requestWithRetry(&client, client_io.io(), .POST, url, query, &headers, 20);
+    defer preview.deinit();
+    try std.testing.expectEqual(@as(u16, 200), preview.status.code);
+    const observed = try std.json.parseFromSlice(wire.Status, alloc, preview.body.?, .{});
+    defer observed.deinit();
+    try std.testing.expectEqual(.installed, observed.value.phase);
+    try std.testing.expectEqualDeep(inspect.nonce.?, observed.value.rotation.?.nonce);
+    inspect.inspect_only = false;
+    const unbound = try std.json.Stringify.valueAlloc(alloc, inspect, .{});
+    defer alloc.free(unbound);
+    var invalid = try requestWithRetry(&client, client_io.io(), .POST, url, unbound, &headers, 20);
+    defer invalid.deinit();
+    try std.testing.expectEqual(@as(u16, 400), invalid.status.code);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
 
     var accepted = try requestWithRetry(&client, client_io.io(), .POST, url, body, &headers, 20);
     defer accepted.deinit();

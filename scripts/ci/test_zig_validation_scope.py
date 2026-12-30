@@ -1103,6 +1103,13 @@ class ZigValidationScopeTests(unittest.TestCase):
                     "zig/bench/consensus/test_native_raft_return_fleet.py",
                     "zig/bench/consensus/test_native_raft_return_repair.py",
                     "scripts/test_raft_return_receipt.py",
+                    "scripts/test_operation_voter.py",
+                    "scripts/test_operation_rotation.py",
+                    "scripts/test_operation_replica.py",
+                    "scripts/test_operation_retirement.py",
+                    "scripts/test_operation_standby.py",
+                    "scripts/test_operation_standby_restore.py",
+                    "scripts/test_operation_standby_rewrap.py",
                     "scripts/test_verify_key_retirement_evidence.py",
                     "scripts/test_verify_aws_storage_encryption.py",
                     "scripts/test_verify_gcp_disk_retirement.py",
@@ -1118,7 +1125,15 @@ class ZigValidationScopeTests(unittest.TestCase):
             self.assertEqual(command[command.index("--project") + 1], "zig/e2e/antfly")
             for fixture in expected:
                 self.assertIn(fixture, command)
-        native = step("Verify managed rotation and retirement with the installed C ABI")
+        native = step("Verify encrypted operations with the installed C ABI and CLI")
+        self.assertIn("ANTFLY_CLI:", native)
+        for suite in (
+            "operations",
+            "operation_managed",
+            "operation_fleet",
+            "operation_restore",
+        ):
+            self.assertIn(f"scripts/test_{suite}.py", native)
         self.assertIn("ANTFLY_LIBRARY:", native)
         self.assertIn("scripts/bench/test_embedded_archive_export.py", native)
 

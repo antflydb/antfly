@@ -7481,14 +7481,16 @@ def test_live_replica_rotation_waits_for_quorum(
         "StoreRootEnrollmentChanged",
     )
 
+    from managed_rotation_operation import RotationOperations
+
+    operations = RotationOperations(cluster, route, name, policy, admin, lookup)
+
     def phase(voter=target):
         nonlocal last
-        response = rotation_request(voter, voter)
-        last = (response.status_code, response.text)
-        if response.status_code == 503:
-            return None
-        assert response.status_code in (200, 202), (last, cluster.debug_logs())
-        return response.json()["phase"]
+        result = operations.phase(voter)
+        report = operations.previous.get(voter, {})
+        last = (voter, result, report.get("phase"), report.get("error"))
+        return result
 
     cluster.rotation_gate_blocked_voter = other
     assert wait_until(phase, timeout_s=45) == "rotation_authorized", (
@@ -7542,6 +7544,7 @@ def test_live_replica_rotation_waits_for_quorum(
         traffic = cluster.rotation_gate_traffic[voter]
         before_restart = len(traffic)
         cluster.withdraw_predecessor_wrappers(voter, policy, "disk-next", "fields-next")
+        operations.stopped(voter, inventories[voter])
         cluster.restart_crashed_node(metadata=False, index=voter - 4)
         assert wait_until(
             lambda: phase(voter),

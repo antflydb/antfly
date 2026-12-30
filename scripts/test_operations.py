@@ -1,0 +1,401 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Fault-injected contract for the durable maintenance cursor."""
+
+import json
+import os
+import time
+from contextlib import contextmanager
+from copy import deepcopy
+from functools import partial
+
+import pytest
+
+from recovery import operations as ops
+
+
+class Crash(BaseException):
+    pass
+
+
+class Owner:
+    def __init__(self):
+        self.term = 1
+        self.serving = True
+        self.started = []
+        self.committed = set()
+        self.interrupt = None
+        self.block = False
+
+    def describe(self):
+        return dict(
+            scope="table:orders",
+            dependencies=["disk:2"],
+            estimated={"rows": 3},
+            prerequisites=["cold recovery"],
+        )
+
+    @contextmanager
+    def admit(self, ctx, data):
+        term = self.term
+
+        class Guard:
+            def check(_self):
+                if not self.serving or self.term != term:
+                    raise BlockingIOError()
+
+        yield Guard()
+
+    def _step(self, ctx, data):
+        self.started.append((ctx.phase, ctx.retry))
+        ctx.check()
+        receipt = (ctx.phase, data.get("rows", 0))
+        self.committed.add(receipt)
+        if ctx.phase == self.interrupt:
+            self.interrupt = None
+            raise Crash()
+        if self.block:
+            self.term += 1
+            ctx.check()
+        if ctx.phase == "execute":
+            count = min(data.get("rows", 0) + ctx.max_rows, 3)
+            return ops.Step(
+                dict(data, rows=count, source_path="private"), done=count == 3
+            )
+        if ctx.phase == "publish":
+            assert ctx.evidence["verify"] == {"verified": True}
+        if ctx.phase == "retire":
+            assert ctx.evidence["publish"] == {"verified": True}
+        evidence = (
+            {"verified": True}
+            if ctx.phase in ("verify", "publish", "retire", "cancel")
+            else None
+        )
+        return ops.Step(data, evidence=evidence)
+
+    validate = prepare = execute = verify = publish = retire = cancel = _step
+
+
+@pytest.fixture
+def case(tmp_path):
+    tmp_path.chmod(0o700)
+    owner = Owner()
+    plan = dict(
+        version=1,
+        operation_id="b" * 32,
+        operation="migrate",
+        backend="local",
+        spec={"object": "orders"},
+        limits=dict(
+            max_rows=2, memory_bytes=64 << 20, max_bytes=512 << 20, concurrency=1
+        ),
+    )
+    pin = tmp_path / (plan["operation_id"] + ".json")
+    return (
+        owner,
+        plan,
+        pin,
+        partial(ops.run, plan, pin, operator_secret=os.urandom(32), adapter=owner),
+    )
+
+
+@pytest.mark.parametrize("phase", ops.PHASES[1:])
+@pytest.mark.parametrize("backend", ops.BACKENDS)
+def test_crash_during_committed_turn(case, backend, phase):
+    owner, plan, pin, turn = case
+    plan["backend"] = backend
+    owner.interrupt = phase
+    with pytest.raises(Crash):
+        for _ in range(10):
+            turn()
+    cursor = turn(action="status")
+    assert cursor["phase"] == phase and cursor["claimed"]
+    if phase in ("publish", "retire"):
+        with pytest.raises(ValueError, match="authorized"):
+            turn(action="cancel")
+    owner.term += 1
+    result = turn()
+    assert owner.started[-1] == (phase, True)
+    for _ in range(9):
+        if result["finished"]:
+            break
+        result = turn()
+    assert result["phase"] == "complete" and not result["claimed"]
+    assert (
+        len(owner.committed) == 7 and result["attempts"] == 8 and result["turns"] == 7
+    )
+    assert result["progress"] == {"rows": 3} and "private" not in json.dumps(result)
+    assert turn() == result
+    assert set(result["evidence"]) == {"verify", "publish", "retire"}
+    assert pin.stat().st_mode & 0o077 == 0
+
+
+@pytest.mark.parametrize("phase", ("plan", "prepare", "execute", "verify", "publish"))
+def test_control_at_safe_boundaries(case, phase):
+    owner, plan, pin, turn = case
+    preview = turn(action="plan")
+    assert not pin.exists()
+    observed = preview
+    while observed["phase"] != phase:
+        observed = turn()
+    stop = turn(action="pause", expected=observed["checkpoint_sha256"])
+    assert stop["paused"] and turn(action="pause") == stop
+    with pytest.raises(ValueError, match="paused"):
+        turn()
+    with pytest.raises(ValueError, match="preview"):
+        turn(action="resume", expected=preview["checkpoint_sha256"])
+    assert not turn(action="resume")["paused"]
+    cancelled = turn(action="cancel")
+    assert cancelled["phase"] == "cancelled" and turn(action="cancel") == cancelled
+    assert "publish" not in {phase for phase, _ in owner.started}
+
+
+def test_mandatory_recovery_before_publication(case):
+    owner, plan, pin, turn = case
+    owner.verify = lambda ctx, data: ops.Step(data)
+    for _ in range(4):
+        turn()
+    with pytest.raises(ops.OperationFailed, match="rejected") as failed:
+        turn()
+    assert failed.value.report["phase"] == "verify"
+    assert "publish" not in {phase for phase, _ in owner.started}
+    with pytest.raises(ValueError, match="plan"):
+        ops.run(dict(plan, backend="raft"), pin, **turn.keywords)
+
+
+def test_retirement_requires_checkpoint_bound_evidence(case):
+    owner, plan, pin, turn = case
+    plan["operation"] = "retire"
+    for _ in range(6):
+        observed = turn()
+    assert observed["phase"] == "retire"
+    for approval in (None, observed["checkpoint_sha256"]):
+        with pytest.raises(ValueError, match="approval"):
+            turn(approval=approval)
+    owner.interrupt = "retire"
+    with pytest.raises(Crash):
+        turn(approval=observed["required_approval"])
+    assert turn(approval=observed["required_approval"])["finished"]
+
+
+def test_leadership_and_quorum_rechecked_on_resume(case):
+    owner, plan, pin, turn = case
+    plan["backend"] = "quepaxa"
+    owner.serving = False
+    with pytest.raises(ops.OperationFailed, match="busy"):
+        turn()
+    assert owner.started == []
+    owner.serving = True
+    owner.block = True
+    with pytest.raises(ops.OperationFailed, match="busy"):
+        turn()
+    assert turn(action="status")["turns"] == 0
+    owner.block = False
+    assert turn()["turns"] == 1
+    assert owner.started[-1] == ("validate", True)
+
+
+def test_binds_plan_limits_location_and_secret(case, tmp_path):
+    owner, plan, pin, turn = case
+    turn()
+    with pytest.raises(ValueError, match="unauthenticated"):
+        turn(operator_secret=os.urandom(32))
+    altered = deepcopy(plan)
+    altered["limits"]["max_rows"] = 1
+    with pytest.raises(ValueError, match="plan"):
+        ops.run(altered, pin, **turn.keywords)
+    other = tmp_path / "other"
+    other.mkdir(mode=0o700)
+    moved = other / pin.name
+    pin.rename(moved)
+    with pytest.raises(ValueError, match="location"):
+        ops.run(plan, moved, **turn.keywords)
+    moved.rename(pin)
+    pin.chmod(0o640)
+    with pytest.raises(ValueError, match="invalid operation checkpoint"):
+        turn()
+
+
+def test_concurrent_advance_cannot_enter_owner(case):
+    owner, plan, pin, turn = case
+
+    def nested(ctx, data):
+        with pytest.raises(BlockingIOError):
+            turn()
+        return ops.Step(data)
+
+    owner.prepare = nested
+    turn()
+    assert turn()["phase"] == "execute"
+
+
+def test_timeout_before_or_during_execution_keeps_prior_checkpoint(case):
+    owner, plan, pin, turn = case
+    with pytest.raises(Exception, match="deadline"):
+        turn(deadline=time.monotonic() - 1)
+    assert not pin.exists()
+
+    def expire(ctx, data):
+        raise TimeoutError("sensitive diagnostic")
+
+    owner.validate = expire
+    with pytest.raises(ops.OperationFailed, match="deadline") as failure:
+        turn()
+    assert "sensitive" not in json.dumps(failure.value.report)
+    assert failure.value.report["turns"] == 0
+    owner.validate = owner._step
+    assert turn()["phase"] == "prepare"
+
+
+@pytest.mark.parametrize("phase", ("prepare", "publish"))
+def test_partial_cohort_cancellation_respects_publication_boundary(case, phase):
+    owner, _, _, turn = case
+    setattr(owner, f"incremental_{phase}", True)
+    setattr(owner, phase, lambda ctx, data: ops.Step(dict(data, members=1), done=False))
+    for _ in range(8):
+        if turn()["phase"] == phase:
+            break
+    else:
+        pytest.fail("did not reach incremental phase")
+    progress = turn()
+    assert progress["phase"] == phase and not progress["claimed"]
+    assert not progress["finished"]
+    if phase == "publish":
+        with pytest.raises(ValueError, match="authorized"):
+            turn(action="cancel")
+        owner.publish = owner._step
+        assert turn()["phase"] == "retire"
+    else:
+        assert turn(action="cancel")["phase"] == "cancelled"
+
+
+@pytest.mark.parametrize(
+    "error,code",
+    [(ops.VerificationError, "rejected"), (ops.RecoveryDeadlineExceeded, "deadline")],
+)
+def test_invalid_evidence_is_not_a_timeout(case, error, code):
+    owner, _, _, turn = case
+
+    def reject(ctx, data):
+        raise error("private provider details")
+
+    owner.validate = reject
+    with pytest.raises(ops.OperationFailed) as failure:
+        turn()
+    assert failure.value.report["error"] == code
+    assert "private" not in json.dumps(failure.value.report)
+    assert turn(action="status")["error"] == code
+
+
+@pytest.mark.parametrize(
+    "backend,operation,job_id,visible",
+    [
+        ("raft", "restore", "9007199254740993", True),
+        ("quepaxa", "migrate", "9223372036854775807", True),
+        ("local", "restore", "1", False),
+        ("hot_standby", "recover", "1", False),
+        ("hot_standby", "restore", "1", True),
+        ("hot_standby", "migrate", "1", True),
+        ("quepaxa", "rewrap", "1", False),
+        ("raft", "restore", 1, False),
+        ("raft", "restore", "007", False),
+        ("quepaxa", "migrate", "9" * 20, False),
+        ("raft", "restore", "/private/input", False),
+    ],
+)
+def test_progress_exposes_only_replicated_restore_job_ids(
+    case, backend, operation, job_id, visible
+):
+    owner, plan, _, turn = case
+    plan.update(backend=backend, operation=operation)
+    owner.validate = lambda ctx, data: ops.Step(
+        dict(data, job_id=job_id, path="private")
+    )
+    report = turn()
+    if report["phase"] == "validate":
+        report = turn()
+    assert report["phase"] == "prepare"
+    assert report["progress"] == ({"job_id": job_id} if visible else {})
+    assert turn(action="status") == report
+    assert "private" not in json.dumps(report)
+
+
+def test_operation_discovery_and_dispatch_are_one_contract(capsys):
+    import encryption_operation as cli
+    from recovery import operation_managed
+
+    assert cli.main(["capabilities"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["version"] == 1
+    assert report["phases"] == list(ops.PHASES)
+    assert report["actions"] == list(ops.ACTIONS)
+    assert report["terminal"] == list(ops.TERMINAL)
+    rows = report["capabilities"]
+    routes = {(r["backend"], r["operation"]): r for r in rows}
+    assert len(rows) == len(routes) == len(tuple(cli._capabilities()))
+    assert routes.keys() == cli.ROUTES.keys()
+    assert set(operation_managed.ADAPTERS) | {"restore"} == set(ops.KINDS)
+    for backend, allowed in (
+        ("local", set(ops.KINDS)),
+        ("raft", {"migrate", "restore", "rewrap", "rotate", "retire"}),
+        ("quepaxa", {"migrate", "restore", "rewrap", "rotate", "retire"}),
+        ("hot_standby", {"recover", "rewrap", "retire", "migrate", "restore"}),
+    ):
+        assert {op for b, op in routes if b == backend} == allowed
+        for operation in ops.KINDS:
+            plan = dict(backend=backend, operation=operation, spec={})
+            if operation not in allowed:
+                with pytest.raises(ValueError, match="unsupported replication"):
+                    cli.implementation(plan, None)
+                continue
+            row = routes[backend, operation]
+            assert row["cohort"] == (backend == "local")
+            assert row["cold_rejoin"] == (
+                backend != "local" and operation not in ("recover", "retire")
+            )
+            if not row["cohort"]:
+                plan["spec"]["members"] = []
+                with pytest.raises(ValueError, match="unsupported operation scope"):
+                    cli.implementation(plan, None)
+    assert {b for b, op in routes} == set(ops.BACKENDS)
+    for operation in ("migrate", "restore", "rewrap"):
+        assert cli.ROUTES["raft", operation] == cli.ROUTES["quepaxa", operation]
+
+
+@pytest.mark.parametrize("action", ("status", "plan", "advance"))
+def test_expired_completed_evidence_is_never_reissued(case, action):
+    owner, _, path, turn = case
+    for _ in range(8):
+        result = turn()
+        if result["finished"]:
+            break
+    assert result["phase"] == "complete"
+    receipt = path.read_bytes()
+    verified = []
+
+    def validate(report, deadline, current):
+        current()
+        assert report == result
+        verified.append(deadline)
+        if len(verified) > 1:
+            raise ValueError("external evidence expired")
+
+    owner.check_completed = validate
+    assert turn(action=action) == result
+    with pytest.raises(ValueError, match="external evidence expired"):
+        turn(action=action)
+    assert len(verified) == 2
+    assert path.read_bytes() == receipt

@@ -8710,44 +8710,48 @@ def _verify_vector_files(binary, primary, owner, ring, *additional):
     return verify_dense_postings(binary, primary, owner, ring, "dense", *additional)
 
 
-def _wait_vector_files(cluster, groups, *, released_writer=None):
+def _wait_vector_files(cluster, groups, *, released_writer=None, nodes=None):
     # A released Raft source can serve a complete range before all followers
     # flush its files. Require both indexes on the same replica for every
     # range. Current writers and recipients must publish on all replicas.
     source = released_writer is not None and os.path.samefile(
         cluster.cli_binary, released_writer
     )
+    if nodes is None:
+        nodes = cluster.data_node_ids
+    else:
+        # Replacements are current writers, never released source replicas.
+        assert not source
+        nodes = tuple(nodes)
     ready = any if source else all
 
-    def published(primary):
-        return any(primary.rglob("posting-segments/CURRENT")) and (
+    def publication(primary):
+        return (
+            any(
+                p.is_file()
+                for p in primary.rglob("indexes/dense/posting-segments/CURRENT")
+            ),
             any(primary.rglob("indexes/terms/wal/*.log"))
-            or any(primary.rglob("indexes/terms/runs/*.tbl"))
+            or any(primary.rglob("indexes/terms/runs/*.tbl")),
         )
 
     for group in groups:
         primaries = {
-            node: cluster.data_volumes[node - 4]
+            node: cluster._data_volume(node)
             / f"data-{node}-replicas/group-{group}/table-db"
-            for node in cluster.data_node_ids
+            for node in nodes
         }
         assert primaries
         if source:
             assert all(not (p / "directory.key").exists() for p in primaries.values())
         assert wait_until(
-            lambda: ready(published(p) for p in primaries.values()),
+            lambda: ready(all(publication(p)) for p in primaries.values()),
             timeout_s=45,
             interval_s=0.25,
         ), (
+            "missing dense checkpoint or sparse files",
             group,
-            {
-                node: [
-                    str(p.relative_to(primary))
-                    for p in primary.rglob("*")
-                    if "terms" in str(p) or "posting" in str(p)
-                ]
-                for node, primary in primaries.items()
-            },
+            {node: publication(primary) for node, primary in primaries.items()},
         )
 
 
@@ -8762,7 +8766,7 @@ def test_released_index_coverage_is_scoped_to_each_source_range(tmp_path, monkey
     released.touch()
     current.touch()
     cluster = SimpleNamespace(
-        cli_binary=released, data_volumes=[tmp_path] * 2, data_node_ids=(4, 5)
+        cli_binary=released, _data_volume=lambda node: tmp_path, data_node_ids=(4, 5)
     )
 
     def add(node, group, *, dense=False, sparse=False):
@@ -8789,6 +8793,18 @@ def test_released_index_coverage_is_scoped_to_each_source_range(tmp_path, monkey
     add(4, 2, sparse=True)
     add(5, 1, dense=True, sparse=True)
     _wait_vector_files(cluster, (1, 2), released_writer=released)
+
+    # A fully published original roster cannot satisfy a replacement's gate.
+    # Check both ranges even though the incoming voter is outside that roster.
+    add(7, 1, dense=True, sparse=True)
+    add(7, 2, sparse=True)
+    other = tmp_path / "data-7-replicas/group-2/table-db/indexes/other/posting-segments"
+    other.mkdir(parents=True)
+    (other / "CURRENT").touch()
+    with pytest.raises(AssertionError, match="missing dense checkpoint"):
+        _wait_vector_files(cluster, (1, 2), nodes=(7,))
+    add(7, 2, dense=True)
+    _wait_vector_files(cluster, (1, 2), nodes=(7,))
 
 
 def _audit_vector_snapshot(cluster, session, group, table):
@@ -12054,6 +12070,7 @@ def _rewrap_stopped_groups(
     history_ring=None,
     expect_open=False,
     expect_issuer=False,
+    operate=None,
 ):
     root = root.resolve(strict=True)
     key_id = json.loads(successor.read_text())["active"]
@@ -12131,16 +12148,29 @@ def _rewrap_stopped_groups(
     count = len(directories)
     command.extend(["--plan", plan, "--expect-plan-sha256", file_sha256(plan).hex()])
     assert set(json.loads(invoke())["pending"]) == set(before)
-    # Discard the first reply. A new process must recover progress from
-    # authenticated envelopes, without trusting the caller's cursor.
-    invoke("--max-envelopes", "1")
-    partial = json.loads(invoke())
-    assert len(partial["pending"]) == count - 1
     completion = cluster.root / f"rotation-{root.name}-completed.json"
-    completion.write_bytes(invoke("--max-envelopes", str(count - 1)))
+    if operate is None:
+        # Discard the first reply. A new process must recover progress from
+        # authenticated envelopes, without trusting the caller's cursor.
+        invoke("--max-envelopes", "1")
+        partial = json.loads(invoke())
+        assert len(partial["pending"]) == count - 1
+        completion.write_bytes(invoke("--max-envelopes", str(count - 1)))
+    else:
+        # Only the admitted controller can mutate a serving fleet member.
+        # Independently reopen the resulting envelopes in a fresh process.
+        evidence = operate(plan, count, invoke)
+        completion.write_bytes(invoke())
     final = json.loads(completion.read_bytes())
     assert final["phase"] == "rewrapped" and not final["pending"]
-    assert json.loads(invoke("--max-envelopes", str(count))) == final
+    if operate is None:
+        assert json.loads(invoke("--max-envelopes", str(count))) == final
+    else:
+        assert evidence["stores_sha256"] == canonical_json_sha256(final["stores"])
+        assert evidence["requires_cold_rejoin"] is True
+        assert evidence["directory_keys_sha256"] == canonical_json_sha256(
+            {name: row["sha256"] for name, row in final["stores"].items()}
+        )
     for name, row in final["stores"].items():
         assert row["store_id"] == before[name]["store_id"]
         assert row["wrapping_key_id"] == key_id
@@ -25862,7 +25892,7 @@ class _IndexedHandoff:
                 )
         return pending
 
-    def check(self, cluster, groups, edge):
+    def check(self, cluster, groups, edge, *, receiver=None):
         moved = bool(edge.previous)
         ordered = (self.explicit, self.field, self.destination) if moved else self.keys
         probes = [
@@ -25882,9 +25912,15 @@ class _IndexedHandoff:
             terms[55] = self.after_loss.source
         for term, hit in terms.items():
             probes.append(("terms", {"indices": [term], "values": [1.0]}, hit))
-        _check_vector_probes(cluster, self.session, self.table, probes)
-        _wait_vector_files(cluster, groups, released_writer=self.released_writer)
-        self.check_graph(cluster, edge)
+        apis = nodes = None
+        if receiver is not None:
+            node, endpoint = receiver
+            apis, nodes = (endpoint,), (node,)
+        _check_vector_probes(cluster, self.session, self.table, probes, apis=apis)
+        _wait_vector_files(
+            cluster, groups, released_writer=self.released_writer, nodes=nodes
+        )
+        self.check_graph(cluster, edge, apis=apis)
 
     def check_graph(self, cluster, edge, *, apis=None):
         # Identify the affected adjacency without logging document keys.

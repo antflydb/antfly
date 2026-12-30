@@ -19483,14 +19483,10 @@ pub const DataServer = struct {
         defer target.ticket.deinit();
         const entry = target.ticket.value.file.entry;
         const plan = entry.plan;
-        const template = try entry.localCaptureIntent(a, input, target.request.reporter);
-        if (template.cut_index != 0) {
-            const state = entry.rotation.?;
-            return .{
-                .file_id = plan.expected.file_id,
-                .phase = if (state.completion == .selected) .rotation_selected else if (state.cutover != null) .rotation_committed else .rotation_authorized,
-            };
-        }
+        const admission = try entry.localRotationAdmission(a, input, target.request.reporter);
+        const template = admission.intent;
+        try context.ensureActive();
+        if (input.inspect_only or template.cut_index != 0) return admission.status;
         var resolved = try target.node.snapshot_registry.resolve(a, target.ranges.io, .{ .bytes = plan.primary_policy }, plan.group);
         defer resolved.deinit(a);
         var capture = try target.ranges.pinRotationCapture(plan, target.request.reporter);

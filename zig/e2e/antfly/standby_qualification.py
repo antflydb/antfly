@@ -16,20 +16,53 @@
 """Exercise table-scoped HA recovery on a restored, encrypted-volume primary."""
 
 import json
+import os
+import secrets
 import subprocess
+import sys
+import traceback
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import requests
+import pytest
 import test_backup_restore as storage
 import test_replication_conformance as replication
 import test_standby as ha
+from helpers import wait_until
 from recovery_files import file_sha256
 from retained_root import audit_standby_metadata_retirement
 
+_SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
+with pytest.MonkeyPatch.context() as patch:
+    patch.syspath_prepend(str(_SCRIPTS))
+    from recovery.operation_standby_rewrap import capture_roles, serve_standby_observer
+
 _OWNER = "antfly/standalone/metadata/v1"
 _ROTATION = storage.envelope_rotation
+
+# Keep implementation diagnostics in the fixture. Never include exception
+# text, native arguments, file contents, configuration or local paths.
+_RECOVERY_WORKER = """
+import json, sys, traceback
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+import encryption_operation
+from recovery.operations import OperationFailed
+try:
+    report = encryption_operation.run(sys.argv[2:])
+except Exception as exc:
+    cause = exc.__cause__ if isinstance(exc,OperationFailed) else exc
+    print(json.dumps(dict(
+        phase=exc.report["phase"] if isinstance(exc,OperationFailed) else "control",
+        error=type(cause).__name__,
+        where=[[Path(frame.filename).name,frame.lineno] for frame in traceback.extract_tb(cause.__traceback__)]
+    )))
+    raise SystemExit(1)
+print(json.dumps(report))
+"""
 
 
 def _seed(cluster, workload, ring, evidence):
@@ -68,7 +101,18 @@ def _seed(cluster, workload, ring, evidence):
     evidence.record(
         "checkpoints", generation=generation, sha256=digest, size_bytes=size
     )
-    return capture, generation, binding, retained, digest
+    # Pin the archive independently while the just-installed seed is live.
+    receipt = cluster.root / "standby-staging" / ".antfly-ha-seed-receipt.json"
+    pin = dict(
+        archive_receipt=str(receipt.resolve(strict=True)),
+        archive_receipt_sha256=file_sha256(receipt).hex(),
+        capture_receipt_sha256=capture["capture_receipt_sha256"],
+        total_bytes=json.loads(receipt.read_bytes())["total_bytes"],
+        topology_sha256=file_sha256(
+            retained / "generations" / generation / "content" / "TOPOLOGY.json"
+        ).hex(),
+    )
+    return pin, generation, binding, retained, digest
 
 
 def _standby_rows(cluster, workload, *, include_later=False):
@@ -103,31 +147,249 @@ def _enrollment(cluster, ring, evidence):
     return enrolled
 
 
-def _rotate(node, store, before, ring, key_id, successor, other):
-    """Rewrap only this stopped role. The other role keeps serving."""
-    node.stop()
-    _ROTATION.rewrap(node.binary, store, _OWNER, ring, successor)
-    _ROTATION.verified_successor(
-        node.binary,
-        store,
-        _OWNER,
-        ring,
-        successor,
-        {"id": "metadata"},
-        {"id": key_id},
-        before,
-    )
-    denied = subprocess.run(
-        _ROTATION.verification_command(node.binary, store, _OWNER, other),
-        capture_output=True,
-        timeout=30,
-    )
-    assert denied.returncode == 1
-    _ROTATION.verify_denial_diagnostic(
-        denied.stdout, denied.stderr, "storage", "Unavailable"
-    )
-    node.metadata_keyring = successor
-    node.start()
+def _secret(path):
+    with os.fdopen(
+        os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
+    ) as f:
+        f.write(secrets.token_bytes(32))
+
+
+def _controller(home, plan):
+    state = home / "state"
+    state.mkdir(mode=0o700)
+    secret = home / "controller"
+    _secret(secret)
+    source = home / "plan"
+    source.write_text(json.dumps(plan))
+    command = [
+        sys.executable,
+        "-B",
+        "-c",
+        _RECOVERY_WORKER,
+        _SCRIPTS,
+        "--plan",
+        source,
+        "--state-dir",
+        state,
+        "--controller-secret-file",
+        secret,
+        "--timeout-seconds",
+        "120",
+    ]
+
+    def turn(action, *options):
+        reply = subprocess.run(
+            [*command, action, *options], capture_output=True, timeout=130
+        )
+        assert reply.stdout, (action, reply.returncode)
+        report = json.loads(reply.stdout)
+        assert reply.returncode == 0, (
+            action,
+            report.get("phase"),
+            report.get("error"),
+            report.get("where"),
+        )
+        return report
+
+    return turn
+
+
+class _StandbyReconnecting(AssertionError):
+    pass
+
+
+def _reconnecting(exc):
+    # Match the single, fixed rejection raised by capture_roles. Never
+    # forward exception text or interpret identity or fence errors as lag.
+    return type(exc) is ValueError and exc.args == ("standby has not reconnected",)
+
+
+@contextmanager
+def _observe(cluster, plan):
+    failures = []
+    reconnecting = []
+
+    def rejected(exc):
+        reconnecting.append(_reconnecting(exc))
+        failures.append(
+            (
+                type(exc).__name__,
+                [
+                    (Path(frame.filename).name, frame.lineno)
+                    for frame in traceback.extract_tb(exc.__traceback__)
+                ],
+            )
+        )
+
+    try:
+        with serve_standby_observer(cluster, plan, observation_error=rejected):
+            yield
+    except AssertionError as exc:
+        if failures:
+            failure = _StandbyReconnecting if all(reconnecting) else AssertionError
+            raise failure(("standby observation rejected", failures[-1])) from exc
+        raise
+
+
+def _confirm_rejoin(cluster, plan, turn, report, ready):
+    # A pull can lose connectivity between readiness and a later challenge
+    # in this read-only turn. Repeat the full turn only on the exact held
+    # checkpoint. The controller still has to admit every live observation.
+    for attempt in range(4):
+        ready()
+        try:
+            with _observe(cluster, plan):
+                return turn("advance", "--if-match", report["checkpoint_sha256"])
+        except _StandbyReconnecting:
+            if attempt == 3:
+                raise
+            current = turn("status")
+            assert current["phase"] == "retire" and current["claimed"]
+            assert current["error"] == "rejected"
+            assert current["attempts"] == report["attempts"] + 1
+            for field in ("plan", "evidence", "progress_sha256", "turns"):
+                assert current[field] == report[field], field
+            report = current
+
+
+@contextmanager
+def _rotate(cluster, node, store, before, ring, key_id, successor, other, lsn):
+    """The harness owns process control. The worker must prove cold return."""
+
+    def ready():
+        # A primary restart leaves the standby's last successful timestamp
+        # and durable LSN intact. Require a new successful pull and the
+        # primary's exact slot acknowledgement after every restart or retry.
+        snapshot = ha._wait_for_standby_applied(
+            cluster, lsn, require_live_replication=True
+        )
+        previous = snapshot["last_success_ns"]
+
+        def next_round():
+            current = cluster.standby.admin_get("/status", request_timeout_s=2)[
+                "snapshot"
+            ]
+            return (
+                (current.get("last_success_ns") or 0) > previous
+                and current.get("last_error") is None
+                and current["received_lsn"] == current["applied_lsn"] == lsn
+            )
+
+        assert wait_until(next_round, timeout_s=20, interval_s=0.2), (
+            "no fresh standby acknowledgement",
+            lsn,
+        )
+        slot = ha._wait_for_primary_slot_applied(
+            cluster, cluster.standby.slot_name, lsn
+        )
+        assert slot["received_lsn"] == slot["applied_lsn"] == lsn
+        assert slot["active"] is True and slot["reseed_required"] is False
+
+    for attempt in range(4):
+        ready()
+        try:
+            authority = capture_roles(cluster)
+            break
+        except ValueError as exc:
+            if not _reconnecting(exc) or attempt == 3:
+                raise
+    assert authority["primary"]["lsn"] == authority["standby"]["lsn"] == lsn
+    with TemporaryDirectory(dir=cluster.root) as work:
+        home = Path(work).resolve(strict=True)
+        scratch, mailbox = home / "scratch", home / "observer"
+        scratch.mkdir(mode=0o700)
+        mailbox.mkdir(mode=0o700)
+        secret = home / "observer.key"
+        _secret(secret)
+        inputs = dict(
+            antfly=Path(node.binary).resolve(strict=True),
+            current=ring,
+            successor=successor,
+            counterpart=other,
+        )
+        peer = cluster.primary if node is cluster.standby else cluster.standby
+        peer_store = (
+            peer.node_root / "metadata/local-state/metadata-apply-store"
+        ).resolve(strict=True)
+        peer_receipt = _ROTATION.verify(
+            peer.binary,
+            peer_store,
+            _OWNER,
+            peer.metadata_keyring or ring,
+            ("metadata" if peer is cluster.primary else "metadata-standby",),
+        )
+        plan = dict(
+            version=1,
+            operation_id=secrets.token_hex(16),
+            backend="hot_standby",
+            operation="rewrap",
+            limits=dict(
+                max_rows=1, max_bytes=8 << 30, memory_bytes=128 << 20, concurrency=1
+            ),
+            spec=dict(
+                root=str(cluster.root),
+                role=node.role,
+                before=authority,
+                predecessor=before,
+                peer_receipt=peer_receipt,
+                observer_dir=str(mailbox),
+                observer_secret=str(secret),
+                observer_sha256=file_sha256(secret).hex(),
+                scratch=str(scratch),
+                **{k: str(v) for k, v in inputs.items()},
+                **{k + "_sha256": file_sha256(v).hex() for k, v in inputs.items()},
+            ),
+        )
+        turn = _controller(home, plan)
+        preview = turn("plan")
+        assert preview["plan"]["estimated"]["files"] == 1
+        node.stop()
+        with _observe(cluster, plan):
+            prepared = turn("advance", "--max-turns", "2")
+            assert prepared["phase"] == "execute"
+            paused = turn("pause", "--if-match", prepared["checkpoint_sha256"])
+            assert paused["paused"] and turn("status") == paused
+            resumed = turn("resume", "--if-match", paused["checkpoint_sha256"])
+            report = turn(
+                "advance",
+                "--max-turns",
+                "6",
+                "--if-match",
+                resumed["checkpoint_sha256"],
+            )
+        assert report["phase"] == "retire" and not report["finished"]
+        published = report["evidence"]["publish"]
+        assert published == report["evidence"]["verify"]
+        assert published["requires_cold_rejoin"] and published["counterpart_rejected"]
+        assert published["peer_store_id"] == peer_receipt["store_id"]
+        assert (
+            published["independent_role_keys"] and not published["promotion_fence_held"]
+        )
+        assert published["peer_on_successor"] is (peer is cluster.standby)
+        assert (
+            published["acknowledged_lsn"] == lsn
+            and published["store_id"] == before["store_id"]
+        )
+        assert (
+            published["envelope_sha256"] == file_sha256(store / "directory.key").hex()
+        )
+        assert published["original_authority_sha256"] == ha._canonical_json_sha256(
+            authority
+        )
+        node.metadata_keyring = successor
+        node.start()
+        ready()
+        # Verify actual data and any client retry under the rejoined role
+        # before allowing the operation to leave the publication barrier.
+        yield
+        done = _confirm_rejoin(cluster, plan, turn, report, ready)
+        assert done["phase"] == "complete" and done == turn("status")
+        assert done["evidence"]["publish"] == published
+        recovered = done["evidence"]["retire"]
+        assert not recovered["requires_cold_rejoin"] and not recovered["keys_destroyed"]
+        assert recovered["requires_fleet_reconciliation"]
+        assert key_id in done["plan"]["dependencies"]
+        assert not list(scratch.iterdir())
 
 
 @dataclass(frozen=True)
@@ -225,26 +487,68 @@ def _promote(backend, workload, acknowledged, primary_ring, monkeypatch, evidenc
 
 def _retained(cluster, seed, stores, ring, successors, evidence):
     """Both live KEKs changed. Immutable archives must still prevent retirement."""
-    capture, generation, binding, retained, digest = seed
-    # Fetch the published object again with both servers offline. The original
-    # staging directory and activated copy cannot satisfy this restore.
+    pins, generation, binding, retained, digest = seed
+    # Both private WAL copies must agree with the observed, non-forced
+    # promotion. A fresh worker restores the independently published seed.
+    assert cluster.primary.proc is None and cluster.standby.proc is None
     with TemporaryDirectory(dir=cluster.root) as work:
-        stage = Path(work) / "restored"
-        cluster.seed_artifact(
-            "restore",
-            capture,
-            generation,
-            cluster.standby.slot_name,
-            binding,
-            location=(cluster.root / "object-store").as_uri(),
-            staging_root=stage,
-            **cluster.seed_identity(),
+        home = Path(work).resolve(strict=True)
+        scratch = home / "scratch"
+        scratch.mkdir(mode=0o700)
+        binary = Path(cluster.primary.binary).resolve(strict=True)
+        plan = dict(
+            version=1,
+            operation_id=secrets.token_hex(16),
+            backend="hot_standby",
+            operation="recover",
+            limits=dict(
+                max_rows=1, concurrency=1, max_bytes=8 << 30, memory_bytes=128 << 20
+            ),
+            spec=dict(
+                **pins,
+                antfly=str(binary),
+                antfly_sha256=file_sha256(binary).hex(),
+                generation=generation,
+                identity=cluster.seed_identity(),
+                binding=binding,
+                checkpoint_lsn=evidence.observations["seed"]["checkpoint_lsn"],
+                acknowledged_lsn=evidence.observations["acknowledgement"]["lsn"],
+                fence_sha256=evidence.observations["fencing"]["fence_sha256"],
+                old_primary_id=cluster.primary.node_id,
+                slot_name=cluster.standby.slot_name,
+                former_fence=str(
+                    (cluster.primary.ha_root / "fence.wal").resolve(strict=True)
+                ),
+                promoted_fence=str(
+                    (cluster.standby.ha_root / "fence.wal").resolve(strict=True)
+                ),
+                metadata_sha256=digest,
+                metadata_keyring=str(ring.resolve(strict=True)),
+                retained=str(retained.resolve(strict=True)),
+                object_store=str((cluster.root / "object-store").resolve(strict=True)),
+                scratch=str(scratch),
+            ),
         )
-        saved = retained / "generations" / generation / "content"
-        assert file_sha256(stage / "standalone-metadata.afe").hex() == digest
-        assert file_sha256(stage / "TOPOLOGY.json") == file_sha256(
-            saved / "TOPOLOGY.json"
+        turn = _controller(home, plan)
+        prepared = turn("advance", "--max-turns", "2")
+        assert prepared["phase"] == "execute"
+        paused = turn("pause", "--if-match", prepared["checkpoint_sha256"])
+        assert paused["paused"]
+        resumed = turn("resume", "--if-match", paused["checkpoint_sha256"])
+        done = turn(
+            "advance", "--max-turns", "4", "--if-match", resumed["checkpoint_sha256"]
         )
+        assert done["phase"] == "complete" and done == turn("status")
+        verified = done["evidence"]["verify"]
+        assert verified["metadata_sha256"] == digest
+        assert verified["key_dependency"]["key_reference"] == "metadata"
+        assert (
+            verified["fence_sha256"] == evidence.observations["fencing"]["fence_sha256"]
+        )
+        assert done["evidence"]["retire"] == dict(
+            copies=2, retained=True, key_retirement_authorized=False
+        )
+        assert not list(scratch.iterdir())
     refs = audit_standby_metadata_retirement(
         cluster.primary.binary, cluster.root, retained, stores, ring, successors
     )
@@ -281,11 +585,17 @@ def qualify_standby(cluster, ring, monkeypatch, workload, evidence):
     # Replay on the rewrapped standby, then rotate the primary. Keep the
     # original receipt and row version through both cold restarts.
     lsn = ha._primary_lsn(cluster)
-    _rotate(
-        standby, installed, enrolled[installed], ring, *successors[installed], first
-    )
-    ha._wait_for_standby_applied(cluster, lsn, require_live_replication=True)
-    _standby_rows(cluster, workload)
+    with _rotate(
+        cluster,
+        standby,
+        installed,
+        enrolled[installed],
+        ring,
+        *successors[installed],
+        first,
+        lsn,
+    ):
+        _standby_rows(cluster, workload)
     with requests.Session() as session:
         session.headers["Connection"] = "close"
         url = primary.url + ha.DB_API_ROOT
@@ -295,9 +605,22 @@ def qualify_standby(cluster, ring, monkeypatch, workload, evidence):
             "hot_standby", cluster, session, url, workload.table, group
         )
         acknowledged = _replay(backend, workload, monkeypatch, evidence)
-        _rotate(primary, source, enrolled[source], ring, *successors[source], second)
-        ha._wait_for_primary_slot_applied(cluster, standby.slot_name, acknowledged.lsn)
-        _standby_rows(cluster, workload, include_later=True)
+        with _rotate(
+            cluster,
+            primary,
+            source,
+            enrolled[source],
+            ring,
+            *successors[source],
+            second,
+            acknowledged.lsn,
+        ):
+            _standby_rows(cluster, workload, include_later=True)
+            assert backend.lookup("later", mounting=True) == acknowledged.committed
+            retry = backend.batch(acknowledged.batch, key=acknowledged.key)
+            assert retry.status_code == 201 and retry.json() == acknowledged.receipt
+            assert backend.lookup("later") == acknowledged.committed
+            assert ha._primary_lsn(cluster) == acknowledged.lsn
         evidence.record(
             "independent_keys",
             primary_scope_id=enrolled[source]["store_id"],

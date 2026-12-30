@@ -27,6 +27,7 @@ from recovery.evidence import file_generation, hash_generation, validate_data_ro
 from recovery.key_dependency import (
     MANAGED_PRIMARY_FORMAT,
     ORDINARY_STATE_FORMAT,
+    ORDINARY_STATE_TREES,
     PHYSICAL_FORMAT,
     RAFT_DIRECTORY_ROLES,
     physical_descriptors,
@@ -310,6 +311,41 @@ def require_idle(path, generation, *, allow_payload=False):
             raise ManagedCoverageError("managed_generation_in_use") from None
     finally:
         os.close(fd)
+
+
+def physical_generations(source, *, ordinary=False):
+    """Pin one stopped tree and verify the owner locks throughout its walk."""
+    root_lock = source / REPLICA_ROOT_LOCK
+    pending = [source]
+    observed = []
+    if ordinary:
+        root = source.lstat()
+        if not stat.S_ISDIR(root.st_mode):
+            raise ValueError("expected an ordinary Raft node directory")
+        observed.append((source, file_generation(root)))
+        if source.parent.name in GENERATION_DIRS or os.path.lexists(
+            source / "cohort.manifest"
+        ):
+            raise ManagedCoverageError("managed_physical_generation_required")
+        pending = [source / name for name in ORDINARY_STATE_TREES]
+        if os.path.lexists(root_lock):
+            pending.append(root_lock)
+    while pending:
+        path = pending.pop()
+        info = path.lstat()
+        if path == root_lock:
+            require_idle(path, file_generation(info))
+        elif stat.S_ISDIR(info.st_mode):
+            for child in path.iterdir():
+                if len(observed) + len(pending) >= 65_536:
+                    raise ValueError("too many physical generation members")
+                pending.append(child)
+        elif path == source or not stat.S_ISREG(info.st_mode):
+            raise ValueError("unexpected physical generation file type")
+        elif path.name in OWNER_LOCKS:
+            require_idle(path, file_generation(info))
+        observed.append((path, file_generation(info)))
+    return observed
 
 
 def register(receipts, path, item, audit):

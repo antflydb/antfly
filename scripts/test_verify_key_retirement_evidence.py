@@ -20,7 +20,8 @@ from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 
 import pytest
-import verify_key_retirement_evidence as evidence
+import verify_key_retirement_evidence as verifier
+from recovery import retirement as evidence
 from recovery import retained_dependencies as retained_model
 from recovery import snapshots as snapshot_audit
 from recovery.evidence import canonical_json_sha256
@@ -204,7 +205,7 @@ MANAGED_TABLE_CIPHERS = (
 @pytest.mark.parametrize("field", MANAGED_TABLE_CIPHERS)
 def test_all_scopes_clear_or_report_dependency(retirement, capsys, field):
     plan, reports, write, _ = retirement
-    assert evidence.main([str(write())]) == 0
+    assert verifier.main([str(write())]) == 0
     verified = json.loads(capsys.readouterr().out)
     assert len(verified["scopes"]) == 5
     assert all(row["status"] == "verified_clear" for row in verified["scopes"])
@@ -215,14 +216,14 @@ def test_all_scopes_clear_or_report_dependency(retirement, capsys, field):
         "aes256-gcm"
     ]
     del table[field]
-    assert evidence.main([str(write())]) == 2
+    assert verifier.main([str(write())]) == 2
     assert json.loads(capsys.readouterr().out)["status"] == evidence.UNVERIFIED
     table[field] = "aes256-gcm"
-    assert evidence.main([str(write())]) == 2
+    assert verifier.main([str(write())]) == 2
     assert json.loads(capsys.readouterr().out)["status"] == evidence.UNVERIFIED
     copy["uses_retiring_archive_cipher"] = True
     reports["s3"]["status"] = "retirement_dependency"
-    assert evidence.main([str(write())]) == 1
+    assert verifier.main([str(write())]) == 1
     checked = json.loads(capsys.readouterr().out)
     assert checked["scopes"][-1]["status"] == "retirement_dependency"
 
@@ -817,7 +818,7 @@ def test_fleet_recomputes_hidden_local_ebs_and_vault_dependencies(retirement, ca
             required_retiring_keys=[],
         )
     ]
-    assert evidence.main([str(write())]) == 1
+    assert verifier.main([str(write())]) == 1
     report = json.loads(capsys.readouterr().out)
     assert report["status"] == evidence.DEPENDENCY
     cleared, blocked = report["fleet"]["keys"]
@@ -841,7 +842,7 @@ def test_fleet_recomputes_hidden_local_ebs_and_vault_dependencies(retirement, ca
     # Version 1 keeps the independent key namespaces of its original scopes.
     plan["version"] = 1
     del plan["fleet_retiring_keys"]
-    assert evidence.main([str(write())]) == 0
+    assert verifier.main([str(write())]) == 0
     assert "fleet" not in json.loads(capsys.readouterr().out)
 
 
@@ -964,7 +965,7 @@ def test_fleet_cannot_publish_after_report_changes(retirement, monkeypatch, caps
         return result
 
     monkeypatch.setattr(evidence, "fleet_status", mutate)
-    assert evidence.main([str(path)]) == 2
+    assert verifier.main([str(path)]) == 2
     report = json.loads(capsys.readouterr().out)
     assert report["status"] == evidence.UNVERIFIED
     assert "changed during fleet reconciliation" in report["reason"]
@@ -1185,7 +1186,7 @@ def test_fleet_distinguishes_soft_deleted_gcs_copies(inventories, tmp_path):
 
 def test_version_three_matches_independent_inventories(inventories, capsys):
     plan, reports, write, _ = inventories
-    assert evidence.main([str(write())]) == 0
+    assert verifier.main([str(write())]) == 0
     result = json.loads(capsys.readouterr().out)
     assert [row["inventory_sha256"] for row in result["scopes"]] == [
         row["inventory_sha256"] for row in plan["scopes"]
@@ -1193,7 +1194,7 @@ def test_version_three_matches_independent_inventories(inventories, capsys):
     reports["s3"]["copies"][0]["managed_tables"][1]["field_wrapping_key_id"] = "old"
     reports["s3"]["copies"][0]["required_retiring_keys"] = ["old"]
     reports["s3"]["status"] = evidence.DEPENDENCY
-    assert evidence.main([str(write())]) == 1
+    assert verifier.main([str(write())]) == 1
     result = json.loads(capsys.readouterr().out)
     assert result["fleet"]["keys"][0]["dependencies"][0]["scope_id"] == "s3"
 
@@ -2014,7 +2015,7 @@ def test_version_three_rechecks_inventories_after_reconciliation(
         return result
 
     monkeypatch.setattr(evidence, "fleet_status", mutate)
-    assert evidence.main(["--dependency-manifest", str(path)]) == 2
+    assert verifier.main(["--dependency-manifest", str(path)]) == 2
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == evidence.UNVERIFIED
     assert "fleet" not in result
@@ -3184,7 +3185,7 @@ def test_manifest_links_voter_restarts_to_final_membership(rolling_plan):
 
 def test_voter_recovery_and_retained_dependency(voter_plan, capsys):
     plan, reports, receipts, path, publish, now = voter_plan
-    assert evidence.main([str(publish())]) == 0
+    assert verifier.main([str(publish())]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["fleet"]["voter_recovery"] == dict(
         status="verified",
@@ -3195,11 +3196,11 @@ def test_voter_recovery_and_retained_dependency(voter_plan, capsys):
     )
     reports["local"]["copies"][0].update(wrapping_key_id="old", status="requires_key")
     reports["local"]["status"] = evidence.DEPENDENCY
-    assert evidence.main([str(publish())]) == 1
+    assert verifier.main([str(publish())]) == 1
     result = json.loads(capsys.readouterr().out)
     assert result["fleet"]["voter_recovery"]["status"] == "verified"
     receipts.pop()
-    assert evidence.main([str(publish())]) == 2
+    assert verifier.main([str(publish())]) == 2
     result = json.loads(capsys.readouterr().out)
     assert all(row["status"] == evidence.UNVERIFIED for row in result["fleet"]["keys"])
     assert any(
@@ -7009,7 +7010,7 @@ def test_backup_recovery_binds_every_copy_without_clearing_retained_keys(
 ):
     plan, reports, voters, report, _, publish, _ = backup_plan
     report["copies"].reverse()
-    assert evidence.main([str(publish())]) == 0
+    assert verifier.main([str(publish())]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["fleet"]["backup_recovery"] == {
         "status": "verified",
@@ -7021,11 +7022,11 @@ def test_backup_recovery_binds_every_copy_without_clearing_retained_keys(
     assert result["fleet"]["voter_recovery"]["status"] == "verified"
     reports["local"]["copies"][0].update(wrapping_key_id="old", status="requires_key")
     reports["local"]["status"] = evidence.DEPENDENCY
-    assert evidence.main([str(publish())]) == 1
+    assert verifier.main([str(publish())]) == 1
     result = json.loads(capsys.readouterr().out)
     assert result["fleet"]["backup_recovery"]["status"] == "verified"
     voters.pop()
-    assert evidence.main([str(publish())]) == 2
+    assert verifier.main([str(publish())]) == 2
     result = json.loads(capsys.readouterr().out)
     assert result["fleet"]["voter_recovery"]["status"] == evidence.UNVERIFIED
     assert result["fleet"]["backup_recovery"]["status"] == "verified"
@@ -8012,7 +8013,7 @@ def test_restored_store_reconciles_owner_across_rewraps(snapshot_plan):
 def test_snapshot_drills_retain_inner_dependencies(snapshot_plan, capsys):
     plan, reports, report, publish, _ = snapshot_plan
     report["copies"].reverse()
-    assert evidence.main([str(publish())]) == 0
+    assert verifier.main([str(publish())]) == 0
     fleet = json.loads(capsys.readouterr().out)["fleet"]
     assert fleet["snapshot_recovery"] == {
         "status": "verified",
@@ -8024,7 +8025,7 @@ def test_snapshot_drills_retain_inner_dependencies(snapshot_plan, capsys):
     restored = reports["restored-ebs"]
     restored["copies"][0].update(wrapping_key_id="old", status="requires_key")
     restored["status"] = evidence.DEPENDENCY
-    assert evidence.main([str(publish())]) == 1
+    assert verifier.main([str(publish())]) == 1
     fleet = json.loads(capsys.readouterr().out)["fleet"]
     assert fleet["snapshot_recovery"]["status"] == "verified"
     assert (
@@ -10893,7 +10894,7 @@ def test_manifest_preserves_roles_and_nonretiring_keys(inventories, capsys):
     plan = write()
     plain = evidence.reconcile(plan, lambda: now)
     assert "dependency_manifest" not in plain
-    assert evidence.main(["--dependency-manifest", str(plan)]) == 0
+    assert verifier.main(["--dependency-manifest", str(plan)]) == 0
     result = json.loads(capsys.readouterr().out)
     scopes = manifest_scopes(result)
     del result["dependency_manifest"]
@@ -10936,13 +10937,13 @@ def test_manifest_preserves_roles_and_nonretiring_keys(inventories, capsys):
     assert components[0]["recovery_checks"] == sorted(evidence.BACKUP_RECOVERY_CHECKS)
     assert components[0]["ciphers"] == ["aes256-gcm"]
     reports["s3"]["copies"][0]["managed_tables"].pop()
-    assert evidence.main(["--dependency-manifest", str(write())]) == 2
+    assert verifier.main(["--dependency-manifest", str(write())]) == 2
     assert "dependency_manifest" not in json.loads(capsys.readouterr().out)
 
 
 def test_manifest_requires_independent_inventories(retirement, capsys):
     _, _, write, _ = fleet_plan(retirement)
-    assert evidence.main(["--dependency-manifest", str(write())]) == 2
+    assert verifier.main(["--dependency-manifest", str(write())]) == 2
     result = json.loads(capsys.readouterr().out)
     assert "dependency_manifest" not in result
     assert "version 3" in result["reason"]
@@ -11302,29 +11303,29 @@ def test_rotation_progress_cli_never_clears_a_retained_dependency(
         reports["gcs"]["retiring_keys"][0] + "/cryptoKeyVersions/3"
     )
     path = publish(document)
-    assert evidence.main(["--rotation-progress", str(path)]) == 3
+    assert verifier.main(["--rotation-progress", str(path)]) == 3
     progress = json.loads(capsys.readouterr().out)
     assert progress["retained_dependency"] is True
     checkpoint = tmp_path / "checkpoint.json"
     checkpoint.write_text(json.dumps(progress))
     assert (
-        evidence.main(
+        verifier.main(
             ["--rotation-progress", "--resume-from", str(checkpoint), str(path)]
         )
         == 3
     )
     assert json.loads(capsys.readouterr().out) == progress
-    assert evidence.main([str(path)]) == 1
+    assert verifier.main([str(path)]) == 1
     assert json.loads(capsys.readouterr().out)["status"] == evidence.DEPENDENCY
-    assert evidence.main(["--resume-from", str(checkpoint), str(path)]) == 1
+    assert verifier.main(["--resume-from", str(checkpoint), str(path)]) == 1
     assert json.loads(capsys.readouterr().out)["status"] == evidence.DEPENDENCY
     assert (
-        evidence.main(["--rotation-progress", "--dependency-manifest", str(path)]) == 2
+        verifier.main(["--rotation-progress", "--dependency-manifest", str(path)]) == 2
     )
     assert json.loads(capsys.readouterr().out)["status"] == evidence.UNVERIFIED
     progress["clusters"]["cluster-1"]["receipt_sha256"][0] = "00" * 32
     checkpoint.write_text(json.dumps(progress))
-    assert evidence.main(["--resume-from", str(checkpoint), str(path)]) == 2
+    assert verifier.main(["--resume-from", str(checkpoint), str(path)]) == 2
     assert json.loads(capsys.readouterr().out)["status"] == evidence.UNVERIFIED
 
 
@@ -11485,7 +11486,7 @@ def test_rotation_cli_binds_retry_to_approved_plan(
     expected = hashlib.sha256(approved).hexdigest()
     prior, output = tmp_path / "prior", tmp_path / "next"
     assert (
-        evidence.main(
+        verifier.main(
             ["--rotation-progress", "--checkpoint-out", str(prior), str(path)]
         )
         == 3
@@ -11521,15 +11522,15 @@ def test_rotation_cli_binds_retry_to_approved_plan(
                 "withdrawn approval reached voter verification"
             ),
         )
-        assert evidence.main(args) == 2
+        assert verifier.main(args) == 2
         assert "changed" in json.loads(capsys.readouterr().out)["reason"]
         assert "gcs" in seen
         seen.clear()
-        assert evidence.main(args) == 2
+        assert verifier.main(args) == 2
         assert "unapproved" in json.loads(capsys.readouterr().out)["reason"]
         assert not seen and not output.exists()
     path.write_bytes(approved)
-    assert evidence.main(args) == 3
+    assert verifier.main(args) == 3
     assert output.read_bytes() == prior.read_bytes() == capsys.readouterr().out.encode()
 
 
@@ -11554,19 +11555,19 @@ def test_retry_checkpoint_revalidates_ambiguous_publication(
 
     with monkeypatch.context() as faults:
         faults.setattr(rolling.os, "fsync", fail_directory)
-        assert evidence.main(args) == 2
+        assert verifier.main(args) == 2
     original = path.stat()
     capsys.readouterr()
 
-    assert evidence.main(["--retry-checkpoint", *args]) == 3
+    assert verifier.main(["--retry-checkpoint", *args]) == 3
     assert capsys.readouterr().out == path.read_text()
     assert original.st_ino == path.stat().st_ino
-    assert evidence.main(args) == 2
-    assert evidence.main(["--retry-checkpoint", "--resume-from", str(path), *args]) == 2
-    assert evidence.main(["--rotation-progress", "--retry-checkpoint", str(plan)]) == 2
+    assert verifier.main(args) == 2
+    assert verifier.main(["--retry-checkpoint", "--resume-from", str(path), *args]) == 2
+    assert verifier.main(["--rotation-progress", "--retry-checkpoint", str(plan)]) == 2
     document["final"].clear()
     voter_plan[4](document)
-    assert evidence.main(["--retry-checkpoint", *args]) == 2
+    assert verifier.main(["--retry-checkpoint", *args]) == 2
     assert path.stat().st_ino == original.st_ino
 
 
@@ -11582,7 +11583,7 @@ def test_rotation_progress_rechecks_evidence_through_sync(
     prior = tmp_path / "prior.json"
     output = tmp_path / "next.json"
     assert (
-        evidence.main(
+        verifier.main(
             ["--rotation-progress", "--checkpoint-out", str(prior), str(path)]
         )
         == 3
@@ -11596,7 +11597,7 @@ def test_rotation_progress_rechecks_evidence_through_sync(
         str(path),
     ]
     if stage == "retry":
-        assert evidence.main(args) == 3
+        assert verifier.main(args) == 3
         args.append("--retry-checkpoint")
     capsys.readouterr()
     scope = next(row for row in plan["scopes"] if row["id"] == "gcs")
@@ -11621,7 +11622,7 @@ def test_rotation_progress_rechecks_evidence_through_sync(
         calls += 1
         if calls == (1 if stage == "file" else 2):
             if source == "expiry":
-                monkeypatch.setattr(evidence, "datetime", Expired)
+                monkeypatch.setattr(verifier, "datetime", Expired)
             else:
                 original = sources[source]
                 replacement = tmp_path / "replacement"
@@ -11629,7 +11630,7 @@ def test_rotation_progress_rechecks_evidence_through_sync(
                 replacement.replace(original)
 
     monkeypatch.setattr(os, "fsync", change)
-    assert evidence.main(args) == 2
+    assert verifier.main(args) == 2
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == evidence.UNVERIFIED
     assert "clusters" not in result
@@ -11646,22 +11647,22 @@ def test_rotation_progress_publishes_only_verified_checkpoints(
     first = tmp_path / "first.json"
     second = tmp_path / "second.json"
     command = ["--checkpoint-out", str(first), str(path)]
-    assert evidence.main(command) == 2
+    assert verifier.main(command) == 2
     assert not first.exists()
     capsys.readouterr()
-    assert evidence.main(["--rotation-progress", *command]) == 3
+    assert verifier.main(["--rotation-progress", *command]) == 3
     original = first.read_bytes()
     assert original == capsys.readouterr().out.encode()
     assert first.stat().st_mode & 0o077 == 0
     resume = ["--rotation-progress", "--resume-from", str(first)]
-    assert evidence.main([*resume, *command]) == 2
+    assert verifier.main([*resume, *command]) == 2
     assert json.loads(capsys.readouterr().out)["status"] == evidence.UNVERIFIED
     assert first.read_bytes() == original
-    assert evidence.main([*resume, "--checkpoint-out", str(second), str(path)]) == 3
+    assert verifier.main([*resume, "--checkpoint-out", str(second), str(path)]) == 3
     assert second.read_bytes() == original
     assert not list(tmp_path.glob(".rotation-*"))
     invalid = tmp_path / "unverified.json"
-    assert evidence.main([*resume, "--checkpoint-out", str(invalid), str(first)]) == 2
+    assert verifier.main([*resume, "--checkpoint-out", str(invalid), str(first)]) == 2
     assert not invalid.exists()
 
 
@@ -11692,7 +11693,7 @@ def test_rotation_checkpoint_publication_failure(
         if failure == "rename":
             faults.setattr(publication, "_publish_new_checkpoint", fail_rename)
         assert (
-            evidence.main(
+            verifier.main(
                 ["--rotation-progress", "--checkpoint-out", str(output), str(path)]
             )
             == 2

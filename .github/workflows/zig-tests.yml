@@ -421,6 +421,8 @@ jobs:
             scripts/managed_lifecycle.py \
             scripts/managed_restore_worker.py \
             scripts/test_managed_lifecycle.py \
+            scripts/encryption_operation.py \
+            ':(glob)scripts/test_operation*.py' \
             scripts/test_recovery_authority.py \
             scripts/test_recovery_digest.py \
             scripts/test_raft_placement.py \
@@ -890,7 +892,7 @@ jobs:
         if: needs.changes.outputs.zig_tests == 'true'
         working-directory: zig
         run: >-
-          zig build antfly-sql-managed-relation-test
+          zig build antfly-sql-managed-relation-test sql-protected-plan-test
           antfly-storage-protection-test antfly-metadata-proof-policy-test
           antfly-index-proof-recovery-test antfly-cohort-recovery-test
           antfly-api-artifact-http-test antfly-resolver-adjudication-api-test
@@ -2390,15 +2392,29 @@ jobs:
           ANTFLY_SDK_NATIVE_REPORT_DIR: ${{ runner.temp }}/embedded-sdk-native-reports
         run: scripts/ci/test-embedded-sdk-native.sh "${RUNNER_TEMP}/native-sdk" "${{ matrix.sdk }}"
 
-      - name: Verify managed rotation and retirement with the installed C ABI
+      - name: Download matching CLI for encrypted recovery
+        if: matrix.sdk == 'python' && matrix.python_shard == 'core'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: antfly-e2e-${{ needs.e2e-base-build.result == 'success' && 'base' || 'full' }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/encryption-operation-artifact
+      - name: Install matching CLI for encrypted recovery
+        if: matrix.sdk == 'python' && matrix.python_shard == 'core'
+        run: tar -xzf "${RUNNER_TEMP}/encryption-operation-artifact/"*.tar.gz -C zig
+      - name: Verify encrypted operations with the installed C ABI and CLI
         if: matrix.sdk == 'python' && matrix.python_shard == 'core'
         env:
           ANTFLY_LIBRARY: ${{ runner.temp }}/native-sdk/lib/libantfly.so
+          ANTFLY_CLI: ${{ github.workspace }}/zig/zig-out/bin/antfly
           PYTHONPATH: ${{ github.workspace }}/py/packages/embedded/src
         run: >-
           uv run --project py/packages/embedded --locked python -m pytest -q
           scripts/bench/test_embedded_archive_export.py
           scripts/test_managed_lifecycle.py
+          scripts/test_operations.py
+          scripts/test_operation_managed.py
+          scripts/test_operation_fleet.py
+          scripts/test_operation_restore.py
           scripts/test_recovery_authority.py
           scripts/test_recovery_digest.py
           scripts/test_verify_key_retirement_evidence.py::test_managed_live_and_retained_fleet
@@ -2624,6 +2640,13 @@ jobs:
           scripts/test_rewrap_stopped_raft_snapshots.py
           scripts/test_consensus_rotation.py
           scripts/test_rewrap_stopped_voter.py
+          scripts/test_operation_voter.py
+          scripts/test_operation_rotation.py
+          scripts/test_operation_replica.py
+          scripts/test_operation_retirement.py
+          scripts/test_operation_standby_rewrap.py
+          scripts/test_operation_standby_restore.py
+          scripts/test_operation_standby.py
           scripts/test_retained_voter_rotation.py
           scripts/test_local_transport.py
           scripts/test_native_primary.py

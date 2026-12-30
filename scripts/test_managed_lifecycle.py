@@ -8224,23 +8224,15 @@ def test_verified_retirement_pin_cannot_authorize_unlink(tmp_path, verify_phase)
     assert path.read_bytes() == receipt
 
 
-@pytest.mark.skipif(
-    not os.environ.get("ANTFLY_LIBRARY"), reason="requires native library"
-)
-@pytest.mark.parametrize(
-    "relational", [False, True], ids=["document", "released-column"]
-)
-def test_native_lifecycle_resumes_after_lost_publication(
-    tmp_path, monkeypatch, relational
-):
-    """Crash after the engine commits but before the coordinator records it."""
-    import managed_lifecycle
+def managed_operation_fixture(tmp_path, monkeypatch, relational):
+    """Same released-column export and document source for each CLI."""
+    from types import SimpleNamespace
     import antfly_embedded as af
 
     monkeypatch.syspath_prepend(
         Path(__file__).resolve().parents[1] / "py/packages/embedded/tests"
     )
-    from test_protected_tables import _column_schemas, _proof, released_column_export
+    from test_protected_tables import _column_schemas, released_column_export
 
     secret = secrets.token_bytes(32)
     options = dict(database="main", issuer="hospital", auth_revision=7, catalog_epoch=4)
@@ -8301,6 +8293,44 @@ def test_native_lifecycle_resumes_after_lost_publication(
     operator.write_bytes(secret)
     config = tmp_path / "options.json"
     config.write_text(json.dumps(options))
+    return SimpleNamespace(
+        secret=secret,
+        options=options,
+        mount=mount,
+        roles=roles,
+        migrate=migrate,
+        count=count,
+        batch=batch,
+        root=root,
+        operator=operator,
+        config=config,
+    )
+
+
+@pytest.mark.skipif(
+    not os.environ.get("ANTFLY_LIBRARY"), reason="requires native library"
+)
+@pytest.mark.parametrize(
+    "relational", [False, True], ids=["document", "released-column"]
+)
+def test_native_lifecycle_resumes_after_lost_publication(
+    tmp_path, monkeypatch, relational
+):
+    """Crash after the engine commits but before the coordinator records it."""
+    import managed_lifecycle
+    import antfly_embedded as af
+
+    fixture = managed_operation_fixture(tmp_path, monkeypatch, relational)
+    from test_protected_tables import _proof
+
+    secret, options, mount, roles = (
+        fixture.secret,
+        fixture.options,
+        fixture.mount,
+        fixture.roles,
+    )
+    migrate, count, batch = fixture.migrate, fixture.count, fixture.batch
+    root, operator, config = fixture.root, fixture.operator, fixture.config
     common = [
         "--directory",
         str(root),

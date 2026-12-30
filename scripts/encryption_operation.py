@@ -1,0 +1,268 @@
+# Copyright 2026 Antfly, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Advance or inspect an authenticated Antfly encryption operation.
+
+The operator provides a private, stable state directory and a controller
+secret separate from the keys used to open the database. A command runs
+one safe turn unless a bounded number is requested. No recovery service,
+cloud client or background job is started by this command.
+"""
+
+import argparse
+import json
+import math
+import re
+import sys
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+from managed_lifecycle import read_secret
+from recovery import operations
+from recovery.authority import pin_file, read_bytes
+from recovery.evidence import VerificationError, unique_fields
+from recovery.generations import current_generations
+from recovery.operations import require
+
+
+# The operator and the dispatcher consume one closed set of capabilities.
+# Keep optional native and provider imports out of discovery and status.
+def _local(plan, checkpoint):
+    spec = plan["spec"]
+    if "members" in spec:
+        from recovery.operation_fleet import FleetAdapter
+
+        return FleetAdapter(plan, checkpoint)
+    if plan["operation"] == "restore":
+        from recovery.operation_restore import RestoreAdapter
+
+        return RestoreAdapter(spec)
+    from recovery.operation_managed import ADAPTERS
+
+    return ADAPTERS[plan["operation"]](spec, checkpoint)
+
+
+def _replica(plan, _checkpoint):
+    from recovery.operation_replica import ReplicaRestoreAdapter
+
+    return ReplicaRestoreAdapter(plan)
+
+
+def _rotation(plan, _checkpoint):
+    from recovery.operation_rotation import ManagedReplicaRotationAdapter
+
+    return ManagedReplicaRotationAdapter(plan)
+
+
+def _voter(plan, _checkpoint):
+    from recovery.operation_voter import VoterRewrapAdapter
+
+    return VoterRewrapAdapter(plan["backend"], plan["spec"])
+
+
+def _retirement(plan, _checkpoint):
+    from recovery.operation_retirement import RetirementAdapter
+
+    return RetirementAdapter(plan)
+
+
+def _standby_restore(plan, _checkpoint):
+    from recovery.operation_standby_restore import StandbyRestoreAdapter
+
+    return StandbyRestoreAdapter(plan)
+
+
+def _standby_rewrap(plan, _checkpoint):
+    from recovery.operation_standby_rewrap import StandbyRewrapAdapter
+
+    return StandbyRewrapAdapter(plan["spec"])
+
+
+def _standby_recovery(plan, _checkpoint):
+    from recovery.operation_standby import StandbyRecoveryAdapter
+
+    return StandbyRecoveryAdapter(plan["spec"])
+
+
+@dataclass(frozen=True)
+class Capability:
+    scope: str
+    factory: Callable
+    cold_rejoin: bool = False
+    cohort: bool = False
+
+
+def _capabilities():
+    local = Capability("managed_table", _local, cohort=True)
+    yield "local", "restore", Capability("managed_directory", _local, cohort=True)
+    for operation in ("migrate", "rewrap", "rotate", "recover", "retire"):
+        yield "local", operation, local
+    for backend in ("raft", "quepaxa"):
+        for operation in ("migrate", "restore"):
+            yield backend, operation, Capability("portable_table", _replica, True)
+        yield backend, "rewrap", Capability("stopped_voter", _voter, True)
+        yield backend, "rotate", Capability("managed_replica", _rotation, True)
+    for backend in ("raft", "quepaxa", "hot_standby"):
+        yield backend, "retire", Capability("retained_dependencies", _retirement)
+    for operation in ("migrate", "restore"):
+        yield (
+            "hot_standby",
+            operation,
+            Capability("pre_seed_table", _standby_restore, True),
+        )
+    yield "hot_standby", "recover", Capability("retained_seed", _standby_recovery)
+    yield "hot_standby", "rewrap", Capability("stopped_node", _standby_rewrap, True)
+
+
+ROUTES = {(b, op): cap for b, op, cap in _capabilities()}
+
+
+def capabilities():
+    return dict(
+        version=1,
+        phases=list(operations.PHASES),
+        actions=list(operations.ACTIONS),
+        terminal=list(operations.TERMINAL),
+        capabilities=[
+            dict(
+                backend=backend,
+                operation=operation,
+                scope=cap.scope,
+                cold_rejoin=cap.cold_rejoin,
+                cohort=cap.cohort,
+            )
+            for (backend, operation), cap in sorted(ROUTES.items())
+        ],
+    )
+
+
+def implementation(plan, checkpoint):
+    route = ROUTES.get((plan["backend"], plan["operation"]))
+    require(route is not None, "unsupported replication capability")
+    require(
+        isinstance(plan["spec"], dict)
+        and (route.cohort or "members" not in plan["spec"]),
+        "unsupported operation scope",
+    )
+    return route.factory(plan, checkpoint)
+
+
+def run(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=(*operations.ACTIONS, "capabilities"))
+    parser.add_argument("--plan", type=Path)
+    parser.add_argument("--state-dir", type=Path)
+    parser.add_argument("--controller-secret-file", type=Path)
+    parser.add_argument("--timeout-seconds", type=float, default=60)
+    parser.add_argument("--max-turns", type=int, default=1)
+    parser.add_argument(
+        "--if-match",
+        help="require this checkpoint_sha256 from the previous observation",
+    )
+    parser.add_argument(
+        "--retirement-approval",
+        help="confirm required_approval for the verified predecessor, cohort or dependency audit",
+    )
+    args = parser.parse_args(argv)
+    if args.action == "capabilities":
+        return capabilities()
+    if None in (args.plan, args.state_dir, args.controller_secret_file):
+        parser.error("--plan, --state-dir and --controller-secret-file are required")
+    require(
+        math.isfinite(args.timeout_seconds) and args.timeout_seconds > 0,
+        "invalid operation timeout",
+    )
+    require(
+        1 <= args.max_turns <= 1024
+        and (args.action == "advance" or args.max_turns == 1),
+        "invalid turn limit",
+    )
+    deadline = time.monotonic() + args.timeout_seconds
+    plan_pin = pin_file(args.plan)
+    operator_pin = pin_file(args.controller_secret_file)
+    plan = json.loads(
+        read_bytes(plan_pin, limit=1024 * 1024), object_pairs_hook=unique_fields
+    )
+    require(
+        type(plan) is dict
+        and isinstance(plan.get("operation_id"), str)
+        and re.fullmatch("[0-9a-f]{32}", plan["operation_id"]),
+        "invalid operation ID",
+    )
+    operator = read_secret(args.controller_secret_file)
+    path = args.state_dir / (plan["operation_id"] + ".json")
+
+    def current():
+        require(
+            current_generations([*plan_pin, *operator_pin]), "control input changed"
+        )
+
+    current()
+    adapter = implementation(plan, path)
+    expected = args.if_match
+    for _ in range(args.max_turns):
+        observed = operations.run(
+            plan,
+            path,
+            operator_secret=operator,
+            adapter=adapter,
+            action=args.action,
+            deadline=deadline,
+            check_current=current,
+            expected=expected,
+            approval=args.retirement_approval,
+        )
+        expected = observed["checkpoint_sha256"]
+        if (
+            observed["phase"] == "retire"
+            and observed["evidence"].get("publish", {}).get("requires_cold_rejoin")
+            is True
+        ):
+            break
+        if observed["finished"] or (
+            "required_approval" in observed
+            and observed["required_approval"] != args.retirement_approval
+        ):
+            break
+    current()
+    return observed
+
+
+def main(argv=None):
+    try:
+        report = run(argv)
+    except operations.OperationFailed as failure:
+        print(json.dumps(failure.report, sort_keys=True, allow_nan=False))
+        return 1
+    except (
+        KeyError,
+        ValueError,
+        TypeError,
+        OSError,
+        VerificationError,
+        RecursionError,
+    ) as exc:
+        # Never export arbitrary paths, provider errors or input values.
+        error = operations._error(exc)
+        print(json.dumps(dict(version=1, error=error, finished=False)))
+        return 1
+    print(json.dumps(report, sort_keys=True, allow_nan=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

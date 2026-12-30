@@ -28,6 +28,7 @@ from pathlib import Path
 from collect_vector_inventory import ReplicaIndexes
 from recovery.authority import pin_executable
 from recovery.managed_generations import require_idle
+from recovery.lifecycle import check_deadline
 from recovery.replica_directories import DATA_JOBS, jobs_present
 from recovery.metadata_auth import AuthMount, collect_mount, declared_data_auth
 from recovery.stopped_rotation import (
@@ -382,6 +383,12 @@ def reconcile(args, root, fd):
 
 
 def rotate_locked(args, root, fd, pins, auth=None):
+    # The operation controller owns the quorum lease. Check it under the
+    # same root lock as discovery, each replacement and the final receipt.
+    check_current = getattr(args, "check_current", None)
+    deadline = getattr(args, "deadline", None)
+    if check_current is not None:
+        check_current()
     cli = pin_executable(args.antfly)
     args.antfly = cli[-1][0]
     authority = {}
@@ -522,6 +529,7 @@ def rotate_locked(args, root, fd, pins, auth=None):
         require(history, "no retained voter stores")
         retained_controls = {}
         for path, owner in history.items():
+            check_deadline(deadline)
             envelope = path / "directory.key"
             _, digest = pin_inventory_file(envelope, history_pins[envelope], {})
             row = verify(args.antfly, path, owner, args.retained_keyring, retained_ids)
@@ -551,8 +559,11 @@ def rotate_locked(args, root, fd, pins, auth=None):
         )
     before = {}
     if args.plan is not None:
-        # A voter plan includes retained history and has no fixed size cap.
-        plan = approved_plan(args, authority, "voter", limit=None)
+        # The standalone tool accepts arbitrarily large retained inventories.
+        # A managed turn is bounded by its approved metadata budget.
+        plan = approved_plan(
+            args, authority, "voter", limit=getattr(args, "plan_limit", None)
+        )
         before = plan.pop("stores")
         require(
             plan == spec
@@ -572,6 +583,8 @@ def rotate_locked(args, root, fd, pins, auth=None):
         )
 
     def check():
+        if check_current is not None:
+            check_current()
         if auth is not None:
             current_mount = {}
             auth.check_publication(current_mount)
@@ -604,12 +617,14 @@ def rotate_locked(args, root, fd, pins, auth=None):
         )
         require(current_generations(cli), "rotation executable changed")
         check_rotation_inputs(root, fd, authority)
+        check_deadline(deadline)
 
     entries = {}
     pending = []
     identities = {independent["store_id"]} if independent else set()
 
     def inspect(name, *, after_write=False):
+        check_deadline(deadline)
         path = paths[name]
         envelope = path / "directory.key"
         pins[envelope] = recovery_generation(envelope)[1]
@@ -644,6 +659,15 @@ def rotate_locked(args, root, fd, pins, auth=None):
     check()
     if args.plan is None:
         return dict(spec, stores=entries)
+    if admit_batch := getattr(args, "admit_batch", None):
+        # A committed batch may have lost its acknowledgement. Let the
+        # controller reconcile that prefix without writing the next one.
+        limit = admit_batch(entries, pending)
+        require(
+            type(limit) is int and 0 <= limit <= args.max_envelopes,
+            "unexpected voter batch size",
+        )
+        args.max_envelopes = limit
     # The approved predecessor receipts and the atomically replaced
     # envelopes are the recovery cursor. Never infer success from an
     # unavailable predecessor alone.
@@ -727,7 +751,9 @@ def rotate_locked(args, root, fd, pins, auth=None):
     )
 
 
-def run(argv=None):
+def run(
+    argv=None, *, check_current=None, admit_batch=None, deadline=None, plan_limit=None
+):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--antfly", default="antfly")
     parser.add_argument("--root", type=Path, required=True)
@@ -771,6 +797,10 @@ def run(argv=None):
         help="maximum writes, default 0 for inspection only",
     )
     args = parser.parse_args(argv)
+    args.check_current = check_current
+    args.admit_batch = admit_batch
+    args.deadline = deadline
+    args.plan_limit = plan_limit
     require(
         (args.plan is None) == (args.expect_plan_sha256 is None)
         and 0 <= args.max_envelopes <= 128

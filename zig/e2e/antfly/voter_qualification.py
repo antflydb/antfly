@@ -15,19 +15,36 @@
 
 """Voter orchestration for the shared encryption qualification contract."""
 
+import hashlib
 import json
+import os
+import secrets
 import signal
 import struct
+import subprocess
+import sys
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
+import pytest
 import requests
 
 import test_backup_restore as backup
 from encryption_qualification import Evidence, Workload, range_rows
 from recovery_files import file_sha256
+from replica_operation import ReplicaOperation
 from test_encrypted_volume_recovery import keyring
+
+SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
+with pytest.MonkeyPatch.context() as patch:
+    patch.syspath_prepend(str(SCRIPTS))
+    from recovery.operation_voter import (
+        capture_voters,
+        serve_voter_observer,
+        verify_rejoin,
+    )
 
 
 @contextmanager
@@ -87,6 +104,208 @@ def _pending(session, target, job_id, *, before_cancel=False):
     job = backup.wait_until(inspect, timeout_s=45, interval_s=0.1)
     assert job is not None, "restore worker did not acquire the migration"
     return job
+
+
+@dataclass
+class _RollingRewrap:
+    """Exercise the actual controller and its independent CLI reopens."""
+
+    target: object
+    node: int
+    groups: dict
+    cancelled_authority: object
+
+    def observe(self, *, offline=None, rejoin=False):
+        failures = []
+
+        def probe():
+            try:
+                sample = capture_voters(
+                    self.target,
+                    self.groups,
+                    offline=offline,
+                    quepaxa_samples=backup._quepaxa_catalog_samples,
+                    cancelled_authority=self.cancelled_authority,
+                )
+                if rejoin:
+                    verify_rejoin(
+                        self.groups, self.node, self.before, self.during, sample
+                    )
+                return sample
+            except (
+                ValueError,
+                FileNotFoundError,
+                requests.ConnectionError,
+                requests.Timeout,
+            ) as exc:
+                failures.append(
+                    str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+                )
+                return None
+
+        observed = backup.wait_until(probe, timeout_s=100, interval_s=0.5)
+        assert observed, ("stale voter observations", self.node, failures[-2:])
+        return observed
+
+    def operate(self, replica, predecessor, successor, stopped_plan, count, inspect):
+        root = self.target.root / f"controller-{self.node}"
+        root.mkdir(mode=0o700)
+        state, mailbox = root / "state", root / "observer"
+        for directory in (state, mailbox):
+            directory.mkdir(mode=0o700)
+        controller_secret, observer_secret = (
+            root / "controller.key",
+            root / "observer.key",
+        )
+        for path in (controller_secret, observer_secret):
+            with os.fdopen(
+                os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
+            ) as stream:
+                stream.write(secrets.token_bytes(32))
+        batch = count // 2
+        plan = dict(
+            version=1,
+            operation_id=secrets.token_hex(16),
+            operation="rewrap",
+            backend=self.target.backend,
+            limits=dict(
+                max_rows=batch, max_bytes=16 << 20, memory_bytes=64 << 20, concurrency=1
+            ),
+            spec=dict(
+                antfly=str(Path(self.target.cli_binary).absolute()),
+                root=str(replica),
+                current=str(predecessor),
+                successor=str(successor),
+                plan=str(stopped_plan),
+                plan_sha256=file_sha256(stopped_plan).hex(),
+                groups=self.groups,
+                voter=self.node,
+                before=self.before,
+                observer_dir=str(mailbox),
+                observer_secret=str(observer_secret),
+                observer_sha256=file_sha256(observer_secret).hex(),
+            ),
+        )
+        path = root / "operation.json"
+        path.write_text(json.dumps(plan))
+        command = [
+            sys.executable,
+            "-B",
+            SCRIPTS / "encryption_operation.py",
+            "--plan",
+            path,
+            "--state-dir",
+            state,
+            "--controller-secret-file",
+            controller_secret,
+        ]
+        previous = None
+
+        def run(action):
+            nonlocal previous
+            flags = ["--if-match", previous["checkpoint_sha256"]] if previous else []
+            result = subprocess.run(
+                [*command, action, *flags], capture_output=True, timeout=80
+            )
+            assert result.stdout, (action, result.returncode, result.stderr[:160])
+            report = json.loads(result.stdout)
+            assert report.get("plan", {}).get(
+                "plan_sha256"
+            ) == backup.canonical_json_sha256(plan), (action, report.get("error"))
+            previous = report
+            if result.returncode:
+                assert (
+                    action == "advance"
+                    and report["claimed"]
+                    and report["error"] in ("rejected", "deadline", "io", "busy")
+                ), (action, report["phase"], report["error"])
+                return None
+            return report
+
+        with serve_voter_observer(
+            self.target,
+            plan,
+            quepaxa_samples=backup._quepaxa_catalog_samples,
+            cancelled_authority=self.cancelled_authority,
+        ):
+            preview = run("plan")
+            assert preview["plan"]["estimated"]["files"] == count
+            observed = 0
+            interrupted = False
+            for _ in range(count + 5):
+                report = backup.wait_until(
+                    lambda: run("advance"), timeout_s=100, interval_s=0.5
+                )
+                assert report is not None, (
+                    "voter operation",
+                    self.node,
+                    previous["phase"],
+                    previous["error"],
+                )
+                completed = report["progress"]["files"]
+                assert 0 <= completed - observed <= batch
+                observed = completed
+                if not interrupted and completed:
+                    assert 0 < completed < count
+                    assert run("pause")["paused"]
+                    # A new process must recover the exact same private
+                    # cursor and the independent reader must agree with it.
+                    paused = previous
+                    assert run("status") == paused
+                    assert len(json.loads(inspect())["pending"]) == count - completed
+                    assert not run("resume")["paused"]
+                    interrupted = True
+                if report["phase"] == "retire":
+                    break
+            assert interrupted and report["phase"] == "retire" and observed == count
+            assert not report["finished"]
+            evidence = report["evidence"]
+            assert evidence["verify"] == evidence["publish"]
+            receipt = evidence["publish"]
+            assert receipt["files"] == count and receipt["pending"] == 0
+            assert (
+                receipt["voter"] == self.node
+                and receipt["plan_sha256"] == file_sha256(stopped_plan).hex()
+            )
+            assert receipt["requires_cold_rejoin"] is True and "retire" not in evidence
+            assert run("status") == report
+            self.published = receipt
+            self.operation = plan
+            self.reopen = run
+            return receipt
+
+    def finish(self):
+        """A separate worker must admit the same operation on the live voter."""
+        with serve_voter_observer(
+            self.target,
+            self.operation,
+            quepaxa_samples=backup._quepaxa_catalog_samples,
+            cancelled_authority=self.cancelled_authority,
+        ):
+            report = backup.wait_until(
+                lambda: self.reopen("advance"), timeout_s=100, interval_s=0.5
+            )
+        assert report is not None, (
+            "unverified voter restart",
+            self.node,
+            self.reopen("status")["error"],
+        )
+        assert report["phase"] == "complete" and report["finished"]
+        assert report == self.reopen("status")
+        assert report["evidence"]["publish"] == self.published
+        recovered = report["evidence"]["retire"]
+        for key in ("stopped_cut_sha256", "rejoin_sha256"):
+            assert len(bytes.fromhex(recovered[key])) == 32
+        assert recovered["stopped_cut_sha256"] != recovered["rejoin_sha256"]
+        assert recovered == dict(
+            self.published,
+            requires_cold_rejoin=False,
+            requires_fleet_reconciliation=True,
+            keys_destroyed=False,
+            stopped_cut_sha256=recovered["stopped_cut_sha256"],
+            rejoin_sha256=recovered["rejoin_sha256"],
+            live_groups=len(self.groups),
+        )
 
 
 @dataclass
@@ -168,7 +387,7 @@ class Migration:
             self.cancelled_plan = pin
             self.cancelled_groups[node] = frozenset(groups)
 
-    def _cancelled_receipts(self, target, session):
+    def _cancelled_receipts(self, target, session, *, only=None):
         # After cancellation the provisioning projection vanishes. Each
         # independently addressed node must still be authorized for each of
         # its tombstones at the same terminal plan revision.
@@ -178,11 +397,13 @@ class Migration:
         plan_id = list(struct.pack("<QQ", *pin["staging"]))
         receipts = {}
         revisions = set()
+        owner = target.wait_for_metadata_work_owner()
         for node, groups in self.cancelled_groups.items():
+            if only is not None and node != only:
+                continue
             for group in sorted(groups):
 
                 def observe():
-                    owner = target.wait_for_metadata_work_owner()
                     base = target.metadata_admin_urls[owner]
                     response = session.post(
                         base + "/internal/v1/catalog/restore-staging-authority",
@@ -223,10 +444,31 @@ class Migration:
                 assert job["plan"]["id"] == plan_id
                 assert bytes(job["plan_digest"]).hex() == pin["plan_digest"]
                 assert bytes(job["plan"]["cohort_digest"]).hex() == pin["cohort_digest"]
+                encoded = json.dumps(job["plan"], separators=(",", ":")).encode()
+                assert hashlib.sha256(encoded).hexdigest() == pin["projection_sha256"]
                 digest = bytes(result["receipt"])
                 assert len(digest) == 32 and any(digest)
                 assert receipts.setdefault(group, digest) == digest
         assert len(revisions) == 1 and len(receipts) == len(self.source_topology[1])
+        if only is not None:
+            # Re-read per-owner authority at the terminal revision. These
+            # groups have no voting placement and cannot satisfy a quorum.
+            assert revisions == {
+                self.evidence.observations["cancelled_owners"]["revision"]
+            }
+            assert receipts == self.cancelled_receipts
+            return dict(
+                cluster=pin["catalog"][1],
+                voter=only,
+                plan_blake3=pin["plan_digest"],
+                cohort_blake3=pin["cohort_digest"],
+                projection_sha256=pin["projection_sha256"],
+                revision=revisions.pop(),
+                owners={
+                    str(group): receipt.hex() for group, receipt in receipts.items()
+                },
+            )
+        self.cancelled_receipts = receipts
         self.evidence.record(
             "cancelled_owners",
             plan_blake3=pin["plan_digest"],
@@ -255,6 +497,17 @@ class Migration:
                 ).stdout
             )
 
+        self.operation = ReplicaOperation(
+            target,
+            session,
+            cli,
+            restore,
+            recovery,
+            self.evidence.observations["backup"]["sha256"],
+            self.workload.table,
+            quepaxa_samples=backup._quepaxa_catalog_samples,
+        )
+        self.operation.prepare()
         with _hold_data_voters(target):
             first = (
                 self._native_restore(target, session)
@@ -314,7 +567,7 @@ class Migration:
         self._cancelled_receipts(target, session)
 
         with _hold_data_voters(target):
-            admitted = submit(restore[-1])
+            admitted = self.operation.submit()
             job_id = admitted["job_id"]
             assert job_id != cancelled_id
             running = _pending(session, target, job_id)
@@ -377,6 +630,8 @@ class Migration:
         before = self.evidence.observations["interruption"]
         assert terminal["job_id"] == before["job_id"]
         assert terminal["attempt_id"] >= before["attempt_id"]
+        publication = self.operation.complete_publication()
+        assert terminal["table_manifest_sha256"] == publication["table_manifest_sha256"]
         self.evidence.record(
             "resume", job_id=terminal["job_id"], attempt_id=terminal["attempt_id"]
         )
@@ -398,6 +653,7 @@ class Migration:
             file_sha256(p) == digest for p, digest in envelopes.items()
         )
         assert bool(indexes) == (self.workload.mode == "document")
+        self.operation.confirm_restart()
         # The initial relational schema can be version zero.
         assert (schema_version is not None) == (self.workload.mode == "relational")
         self.evidence.record(
@@ -429,7 +685,7 @@ class Migration:
             # rolling rewrap restarts every voter before the small learner
             # workload needs a fresh encrypted checkpoint on each range.
             target.process_env["ANTFLY_RAFT_CHECKPOINT_ENTRIES"] = "1"
-        original = self._roll(target, topology, rows, markers, indexes)
+        original = self._roll(target, session, topology, rows, markers, indexes)
         if target.backend == "raft":
             from raft_migration_checkpoints import prime_raft_checkpoints as prime
         else:
@@ -459,10 +715,11 @@ class Migration:
             target, session, topology, rows, markers, departing, indexes, original
         )
 
-    def _stop_for_rewrap(self, target, topology, rows, index, indexes):
+    def _stop_for_rewrap(self, target, topology, rows, index, indexes, controller):
         node = target.data_node_ids[index]
         live = tuple(i for i in range(len(target.data_node_ids)) if i != index)
         for attempt in range(4):
+            controller.before = controller.observe()
             process = target.data_procs[index]
             process.kill()
             process.wait(timeout=10)
@@ -488,7 +745,7 @@ class Migration:
                 [wal.name for wal in pending],
             )
 
-    def _roll(self, target, topology, rows, markers, indexes):
+    def _roll(self, target, session, topology, rows, markers, indexes):
         import shutil
 
         setting = f"ANTFLY_{target.backend.upper()}_PRIMARY_KEYRING"
@@ -498,8 +755,20 @@ class Migration:
         voter_ids = tuple(target.data_node_ids)
         identities = set()
         private = set()
+        live = {
+            str(group): dict(
+                voters=list(map(str, voter_ids)), quorum=len(voter_ids) // 2 + 1
+            )
+            for group in sorted(topology[1])
+        }
         for index, node in enumerate(voter_ids):
-            self._stop_for_rewrap(target, topology, rows, index, indexes)
+            authority = (
+                partial(self._cancelled_receipts, target, session, only=node)
+                if self.cancelled_groups
+                else None
+            )
+            controller = _RollingRewrap(target, node, live, authority)
+            self._stop_for_rewrap(target, topology, rows, index, indexes, controller)
             replica = target._data_volume(node) / f"data-{node}-replicas"
             backup.assert_voter_no_cleartext(replica.parent, node, markers)
             if index == 0:
@@ -510,7 +779,12 @@ class Migration:
             assert cancelled.isdisjoint(topology[1])
             groups = sorted(cancelled.union(topology[1]))
             stores, invoke = backup._rewrap_stopped_groups(
-                target, replica, groups, predecessor, successor
+                target,
+                replica,
+                groups,
+                predecessor,
+                successor,
+                operate=partial(controller.operate, replica, predecessor, successor),
             )
             assert len(stores) == 1 + 2 * len(groups)
             for name, receipt in stores.items():
@@ -526,11 +800,14 @@ class Migration:
             if index == 0:
                 donor = replica.resolve(strict=True)
                 history_manifest = copies
+            controller.during = controller.observe(offline=node)
             target.voter_primary_keyrings[node] = successor
             target.restart_crashed_node(metadata=False, index=index)
             backup._assert_group_local_rows(
                 target, topology, rows, consistency="read_index"
             )
+            controller.observe(rejoin=True)
+            controller.finish()
 
         assert len(identities) == len(voter_ids) * (1 + 2 * len(topology[1]))
         assert len(private) == 2 * sum(map(len, self.cancelled_groups.values()))
@@ -689,7 +966,16 @@ class Migration:
                     consistency="read_index",
                 )
                 if indexes:
-                    indexes.check_graph(target, indexes.redirected, apis=(endpoint,))
+                    # Row and graph readiness do not establish publication of
+                    # the learner's dense checkpoint. Check the serving API and
+                    # wait for its own files before either forced stop. The
+                    # offline audit still authenticates every checkpoint member.
+                    indexes.check(
+                        target,
+                        topology[1],
+                        indexes.redirected,
+                        receiver=(incoming, endpoint),
+                    )
 
             verify(url)
             proc.kill()

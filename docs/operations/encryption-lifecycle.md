@@ -1,0 +1,232 @@
+# Run an encryption lifecycle operation
+
+Use [encryption_operation.py](../../scripts/encryption_operation.py) from the
+repository root with the matching Antfly executable and embedded SDK. Check
+the installed controller before choosing a plan.
+
+```sh
+python3 scripts/encryption_operation.py capabilities
+```
+
+Select one advertised `backend` and `operation`. Keep that backend throughout
+recovery. `cohort` allows a group of local plans. `cold_rejoin` requires
+operator-controlled restart. The operator owns the maintenance fence,
+mounts and retention. A submitted job can continue after the CLI exits.
+
+## Prepare the controller
+
+- Use absolute paths. Keep the plan and worker-owned `0700` state directory
+  on durable protected storage outside all stores and staging areas.
+- Supply exactly 32 random bytes in an owner-only, single-link regular file
+  for `--controller-secret-file`. Separate database, observer and controller
+  secrets. Keep credentials and key material out of plans.
+- Give each plan a fresh nonzero 32-character lowercase hex `operation_id`.
+  Preserve `$STATE/<operation_id>.json`, its name, parent directory and
+  controller secret. The authenticated checkpoint binds the directory device
+  and inode. Record the latest digest and revision independently. If a
+  previously started plan returns to revision zero, stop and investigate.
+
+Plans are limited to 1 MiB and checkpoints to 256 KiB. Set `concurrency` to 1,
+`max_rows` to 1–256, `max_bytes` to 1 through 2⁶³−1 and `memory_bytes` to
+4 MiB through 1 PiB. Supply integer byte counts. Adapters use these budgets for
+batches, probes, files and working buffers. Budget native process memory and
+temporary disk separately.
+
+## Rotate an offline managed table
+
+Stop other access to the directory. Replace the sample identities, paths
+and key references with values from the approved inventory. Obtain
+`expected_file_id` from the active table's `key_dependencies`. Provision
+the successor keys before starting and keep the old keys available.
+
+```json
+{
+  "version": 1,
+  "operation_id": "26c4c2f01dab42999c6e26cf22924e8b",
+  "backend": "local",
+  "operation": "rotate",
+  "limits": {"max_rows": 64, "max_bytes": 1073741824, "memory_bytes": 67108864, "concurrency": 1},
+  "spec": {
+    "directory": "/srv/antfly/reports",
+    "directory_owner": "reports",
+    "directory_keyring": "/run/keys/directory.json",
+    "options": "/etc/antfly/managed.json",
+    "operator_secret": "/run/keys/database-operator",
+    "plan": {
+      "operation": "rotate",
+      "table": "invoices",
+      "operation_id": "26c4c2f01dab42999c6e26cf22924e8b",
+      "expected_file_id": "4ab83c9c254c4b979ea9774fe0d323fb",
+      "file_key_id": "file-v2",
+      "field_key_id": "fields-v2",
+      "max_rows": 64
+    }
+  }
+}
+```
+
+The two rotation IDs must match. The inner `max_rows` is at most 128 and
+cannot exceed the outer limit. Other [managed table plans](../../scripts/recovery/lifecycle.py)
+also include `operation` and `table` in `spec.plan`.
+
+| Operation | Additional fields in `spec.plan` |
+|---|---|
+| `migrate` | `schema`, `source` and `source_sha256` for a closed plaintext source and unused target |
+| `rewrap` | `expected_file_id`, `version`, `scope` (`file` or `field`), `key_id`, `file_envelope_sha256` and `field_envelope_sha256` |
+| `recover` or `retire` | Active `expected_file_id` plus predecessor `version` and `envelope_sha256`. Use `null` for the original unsuffixed version. |
+
+[Local restore](../../scripts/recovery/operation_restore.py) uses a separate
+`spec` with `archive`, `archive_size`, `archive_sha256`, `archive_keyring`,
+`destination`, `antfly`, `options`, `operator_secret`, `directory_keyring`,
+`directory_owner`, `checks` and `checks_sha256`. Use an authenticated managed
+`.afe`, an unused offline destination in a private parent and version 2 checks
+with public and decryption grants.
+
+For a [local cohort](../../scripts/recovery/operation_fleet.py), `spec` contains
+only `members`, an ordered list of 1–32 complete local plans. Use distinct
+IDs, disjoint directories, limits within the parent's budget and a common
+operation, table and rewrap scope where applicable. **Publication and
+reclamation proceed one member at a time.** Fence the cohort and resume
+only the parent.
+
+## Advance and inspect
+
+```sh
+umask 077
+PLAN=/etc/antfly/approved-operation.json
+STATE=/var/lib/antfly-maintenance/state
+CONTROL=/run/keys/lifecycle-controller
+antfly_operation() {
+  python3 scripts/encryption_operation.py "$@" --plan "$PLAN" \
+    --state-dir "$STATE" --controller-secret-file "$CONTROL"
+}
+antfly_operation plan
+antfly_operation status
+```
+
+Review `plan.plan_sha256` and the scope, dependencies, estimates and
+prerequisites under `plan`. A preview creates no checkpoint. Copy the reviewed
+`checkpoint_sha256` into `CHECKPOINT` before each change. Refresh it from
+the new report after each accepted turn. Keep the approved plan unchanged.
+
+```sh
+antfly_operation advance --if-match "$CHECKPOINT" --timeout-seconds 120 --max-turns 1
+```
+
+`plan → validate → prepare → execute → verify → publish → retire → complete`
+
+`phase` describes the next step. The default is one turn with a 60-second
+deadline. Only `advance` accepts multiple turns, up to 1024 under one deadline.
+Batches stop for cold rejoin or approval. Check the exit status and JSON
+`error` before proceeding.
+
+| Observation | Operator action |
+|---|---|
+| Need to pause | Use `pause --if-match "$CHECKPOINT"` between turns. When `paused=true`, use `resume` with the latest digest, then advance. Native jobs may still finish. |
+| Need to cancel | While `publication_started=false`, repeat `cancel --if-match "$CHECKPOINT"` with the latest digest until `cancelled`. Inspect `evidence.cancel` for retained staging or changed envelopes. Keep both keyrings and verify any required rejoin. |
+| `publication_started=true` | Cancellation is closed from the first publication intent. Reconcile the original job or file under the same operation. |
+| Timeout, busy controller, lost reply or stale digest | Read `status` without `--if-match`. Compare the plan, revision and checkpoint to the last receipt. A `claimed` turn may already have written data. Retry the same operation with the fresh digest. Never resubmit manually. |
+| `rejected`, changed inputs or missing checkpoint | Hold the fence. Investigate identity, permissions, quorum and evidence freshness. Reconcile existing writes before approving replacement work. |
+| `finished=true` | Check `phase`. Only `complete` indicates success. Archive the report and retain the authenticated checkpoint. |
+
+A cancelled local migration can retain a verified copy. To adopt it, supply
+the exact `evidence.cancel.retained_stage` as `spec.retained_stage` in a
+new migration plan. Keep the original receipt and source digest.
+
+## Operate replicated stores
+
+Run the matching Python observer during live turns. In `spec`, set
+`observer_dir` to a separate private directory, `observer_secret` to a private
+32-byte file and `observer_sha256` to its SHA-256 digest. Challenges expire
+within ten seconds. Restore the observer and retry if one expires. For
+restore and rotation keep the same submitter, using `ANTFLY_TOKEN` or
+`ANTFLY_USERNAME` and `ANTFLY_PASSWORD`.
+
+Both portable adapters also require `archive`, `archive_size`, `archive_sha256`,
+`archive_keyring`, `antfly`, `repository`, `table`, `backup_id`, `connection`,
+`shards` and the enrolled `destination`. Hot standby requires one shard.
+
+- **Portable migration or restore.** Follow the [shared example](../../zig/e2e/antfly/replica_operation.py).
+  Use `replica_destination` and `serve_replica_observer` for Raft or QuePaxa.
+  Supply `quepaxa_samples` for QuePaxa. Stage an encrypted portable `.afe`
+  into an empty private repository on protected storage. Keep the original
+  files and publication lock. Look up `progress.job_id` on the server. Require
+  its manifest digest to match `evidence.verify.table_manifest_sha256`.
+  After six days from verification the controller blocks another submission.
+  Reconcile the original job history even if the idempotency record expires.
+  Cold-restart the enrolled replicas and advance to confirm recovery.
+- **Hot-standby migration or restore.** Use [standby_restore_destination and
+  serve_standby_restore_observer](../../scripts/recovery/operation_standby_restore.py)
+  on a sole setup process before the first seed. Cold-open the exact published
+  table and shard as the unfenced primary. Confirm point and index reads before
+  seeding. `recover` separately verifies a [retained seed](../../scripts/recovery/operation_standby.py)
+  against promotion evidence.
+- **Rewrap.** Use `capture_voters` before stopping one [voter](../../scripts/recovery/operation_voter.py)
+  or `capture_roles` before stopping one [standby role](../../scripts/recovery/operation_standby_rewrap.py).
+  Run `serve_voter_observer` or `serve_standby_observer` against the survivors.
+  At `evidence.publish.requires_cold_rejoin`, restart only that member with its
+  successor keyring. Wait for quorum or fresh replay acknowledgements, then
+  advance to prove rejoin before stopping another member.
+- **[Managed replica rotation](../../scripts/recovery/operation_rotation.py).**
+  On Raft or QuePaxa, use `rotation_target` for one live follower of a
+  dedicated managed Raft cohort. Set `spec.target` and the three observer
+  fields. Use `serve_rotation_observer` and the enrolled loopback admin
+  endpoint. Set `max_rows` at least as high as the voter count (3–64).
+  After selection, `retire` requires two steps. Read `status` if a reply is lost.
+  1. If `progress.stopped_verified` is absent, stop the selected follower
+     or keep it stopped. Supply `inventory` and successor-only `recovery_config`
+     to the observer and advance once.
+  2. Once `progress.stopped_verified=true`, restart that follower with the
+     verified configuration. Resume live observation without the stopped inputs.
+     Advance and check `cold_recovery` and `successor_only` in `evidence.retire`.
+
+## Verify before retirement
+
+**Local `retire` can unlink a predecessor.** Use `recover` first to verify
+it while retaining the file. Confirm the active successor and reconcile
+retained readers, snapshots, detached volumes, backup versions and
+[standby archives](standby-key-retirement.md) before authorizing removal.
+
+Replicated `retire` audits a frozen inventory. This Raft example references
+an independently approved [evidence plan](../../scripts/verify_key_retirement_evidence.py).
+Replace the sample digest with the SHA-256 of that exact file. List each
+scope, cluster and retiring key or cipher once in sorted order.
+
+```json
+{
+  "version": 1,
+  "operation_id": "86bad731077749d384d0c45f96136868",
+  "backend": "raft",
+  "operation": "retire",
+  "limits": {"max_rows": 32, "max_bytes": 1073741824, "memory_bytes": 134217728, "concurrency": 1},
+  "spec": {
+    "plan": "/srv/audit/approved-retirement.json",
+    "plan_sha256": "aa361352f6b9bca523c2bd382418a04ccd88a20b3f6320fb6f302b8ad343809c",
+    "scopes": ["reports"],
+    "clusters": ["east"],
+    "keys": ["file-v1"],
+    "archive_ciphers": []
+  }
+}
+```
+
+Require complete rolling recovery evidence for each Raft or QuePaxa cluster.
+Hot standby uses `standby_refs` and an absolute `antfly` path in place of
+`clusters`.
+
+For every `retire` operation, compare `evidence.verify` and `evidence.publish`
+to the approved scope and recovery results at `phase=retire`. After operator
+approval, use `required_approval` as `APPROVAL` and `checkpoint_sha256` as
+`CHECKPOINT`. A lost reply requires a fresh status check before another turn.
+
+```sh
+antfly_operation advance --if-match "$CHECKPOINT" --retirement-approval "$APPROVAL"
+```
+
+For a replicated audit, confirm `evidence.retire.status` is `verified_clear`
+and the current time precedes `evidence.retire.valid_until`. Expired or
+changed evidence can invalidate a completed status check. Use fresh evidence
+and a new audit ID. The audit leaves `keys_destroyed=false` and
+`deletion_authorized=false`.
+Reconcile current provider inventory and recovery access separately before
+any key-management decision.

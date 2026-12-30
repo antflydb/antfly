@@ -47,11 +47,15 @@ class VerificationError(Exception):
     """Provider or recovery evidence could not be verified."""
 
 
+class RecoveryDeadlineExceeded(VerificationError):
+    """An expired recovery budget, distinct from invalid evidence."""
+
+
 def remaining_seconds(deadline):
     """Never start a new step or accept evidence after the monotonic deadline."""
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise VerificationError("recovery deadline exceeded")
+        raise RecoveryDeadlineExceeded("recovery deadline exceeded")
     return remaining
 
 
