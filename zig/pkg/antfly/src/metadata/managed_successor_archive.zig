@@ -535,7 +535,7 @@ fn retainedKeys(owner: A, scratch: A, reader: anytype, group: u64, members: coho
     const keys = try owner.alloc(signing.PqPublicKey, members.replicas.len);
     errdefer owner.free(keys);
     for (members.replicas, keys) |*member, *key| {
-        const public = (try hybrid.retainedRootVerifier(scratch, reader, group, member.identity, true)) orelse return error.InvalidCheckpointVerifier;
+        const public = try hybrid.retainedRootVerifier(scratch, reader, group, member.identity);
         key.* = public.*;
     }
     return keys;
@@ -1335,7 +1335,7 @@ pub fn requireArchivedFile(a: A, values: anytype, group: u64, floor: policy.Acti
     const where: Location = .{ .group = group, .data = floor.scope.data_group, .revision = index.published.revision };
     const slot = try Slot.decode(try reader.get(try where.at(&buf, first_slot + @as(u16, @intCast(plan.replica_id - 1)))));
     const next = try table_file.validateStored(a, group, try plan.key(&buf), slot.previous);
-    const public = (try hybrid.retainedRootVerifier(a, reader, group, plan.identity, true)) orelse return error.InvalidCheckpointVerifier;
+    const public = try hybrid.retainedRootVerifier(a, reader, group, plan.identity);
     try next.requireRetainedInstallation(&old, public);
 }
 

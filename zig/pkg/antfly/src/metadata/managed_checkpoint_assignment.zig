@@ -215,7 +215,7 @@ pub const Inspection = struct {
 
         if (self.keys.len != count) return error.InvalidCheckpointVerifier;
         const old = &self.previous.replicas[slot];
-        const departed = (try @import("hybrid_proof.zig").retainedRootVerifier(a, reader, group, old.identity, true)) orelse return error.InvalidCheckpointVerifier;
+        const departed = try @import("hybrid_proof.zig").retainedRootVerifier(a, reader, group, old.identity);
         const keys = try a.alloc(Key, count + 1);
         @memcpy(keys[0..count], self.keys);
         keys[count] = departed.*;

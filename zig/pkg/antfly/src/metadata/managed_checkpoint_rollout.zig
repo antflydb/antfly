@@ -83,8 +83,9 @@ pub const Command = union(enum) {
     }
 };
 
-/// All values come from the committing metadata transaction. Enrolled
-/// public keys are only needed for the voter contributing a proof.
+/// All values come from the committing metadata transaction. Approving
+/// copies only one enrolled key. Publication needs the live ordered roster
+/// so even restored votes are checked against independent enrollment.
 pub const Current = struct {
     cluster: [32]u8,
     group: u64,
@@ -93,6 +94,7 @@ pub const Current = struct {
     commit_index: u64,
     voters: []const activation.Voter,
     approving_key: ?*const signing.PqPublicKey = null,
+    publication_keys: []const signing.PqPublicKey = &.{},
 };
 
 pub fn prefix(buf: []u8, metadata_group: u64) ![]const u8 {
@@ -177,8 +179,9 @@ fn optional(txn: anytype, key: []const u8) !?[]const u8 {
     };
 }
 
-/// Restarted followers can retain their node, root, cohort and term.
-/// Only resume a receipt bound to the complete current voter identity.
+/// This is a scheduling hint only. Restarted followers can retain their
+/// node, root, cohort and term. Skip unchanged reporters during collection,
+/// then reauthenticate every vote in the publication transaction.
 pub fn nextVoter(txn: anytype, metadata_group: u64, cut: activation.Cut, voters: []const activation.Voter) !?u64 {
     var buf: [144]u8 = undefined;
     for (voters) |voter| {
@@ -249,18 +252,40 @@ fn deleteIfPresent(txn: anytype, key: []const u8) !void {
     };
 }
 
-const receipt_size = 8 + 48;
+// Keep one bounded record per voter. The digest is only a restart hint,
+// never a substitute for the signatures. No verifier is accepted from disk.
+const hint_size = 8 + 48;
+const receipt_size = hint_size + activation.Approval.encoded_size;
 
-fn encodeReceipt(receipt: activation.Verified) [receipt_size]u8 {
+fn encodeReceipt(receipt: activation.Verified, approval: *const activation.Approval) [receipt_size]u8 {
     var bytes: [receipt_size]u8 = undefined;
     std.mem.writeInt(u64, bytes[0..8], receipt.node, .big);
-    bytes[8..].* = receipt.message;
+    bytes[8..hint_size].* = receipt.message;
+    bytes[hint_size..].* = approval.encode();
     return bytes;
 }
 
-fn decodeReceipt(bytes: []const u8) !activation.Verified {
+const StoredReceipt = struct {
+    node: u64,
+    message: [48]u8,
+    /// Borrowed until the next metadata read.
+    approval: []const u8,
+
+    fn verify(self: StoredReceipt, cut: activation.Cut, voter: activation.Voter, public: *const signing.PqPublicKey) !activation.Verified {
+        if (self.node != voter.node or !std.mem.eql(u8, &self.message, &try voter.message(cut)))
+            return error.InvalidCheckpointActivation;
+        const proof = try activation.Approval.decode(self.approval);
+        return activation.verify(cut, voter, public, &proof);
+    }
+};
+
+fn decodeReceipt(bytes: []const u8) !StoredReceipt {
     if (bytes.len != receipt_size) return error.InvalidCheckpointActivation;
-    return .{ .node = std.mem.readInt(u64, bytes[0..8], .big), .message = bytes[8..][0..48].* };
+    return .{
+        .node = std.mem.readInt(u64, bytes[0..8], .big),
+        .message = bytes[8..hint_size].*,
+        .approval = bytes[hint_size..],
+    };
 }
 
 fn checkedRoster(current: Current, cut: activation.Cut) !void {
@@ -314,23 +339,34 @@ pub fn apply(a: A, txn: anytype, metadata_group: u64, current: Current, command:
             } else return error.InvalidCheckpointActivation;
             const key = try approvalKey(&approval_buf, metadata_group, current.group, voter.node);
             const public = current.approving_key orelse return error.InvalidCheckpointVerifier;
-            const receipt = encodeReceipt(try activation.verify(cut, voter, public, &vote.proof));
+            const receipt = encodeReceipt(try activation.verify(cut, voter, public, &vote.proof), &vote.proof);
             if (try optional(txn, key)) |stored| {
                 if (std.mem.eql(u8, stored, &receipt)) return;
                 // A verified signature for the current identity supersedes
                 // the pre-restart receipt. Never repair a foreign record.
-                if ((try decodeReceipt(stored)).node != voter.node) return error.InvalidCheckpointActivation;
+                const previous = try decodeReceipt(stored);
+                if (previous.node != voter.node) return error.InvalidCheckpointActivation;
+                // A retry may have a different valid signature for the same
+                // cut. Preserve the original once its proof is rechecked.
+                if (std.mem.eql(u8, &previous.message, receipt[8..hint_size])) {
+                    if (previous.verify(cut, voter, public)) |_| return else |err| switch (err) {
+                        error.SignatureVerificationFailed => {},
+                        else => return err,
+                    }
+                }
             }
             if (observe) return error.MetadataMutationOutcomeUnknown;
             try txn.put(key, &receipt);
         },
         .publish => {
             if (!same_intent or current.commit_index <= cut.catalog_revision) return error.CheckpointActivationChanged;
+            if (current.publication_keys.len != current.voters.len) return error.InvalidCheckpointVerifier;
             const verified = try a.alloc(activation.Verified, current.voters.len);
             defer a.free(verified);
-            for (current.voters, verified) |voter, *receipt| {
+            for (current.voters, current.publication_keys, verified) |voter, *key_pin, *receipt| {
                 const key = try approvalKey(&approval_buf, metadata_group, current.group, voter.node);
-                receipt.* = try decodeReceipt((try optional(txn, key)) orelse return error.IncompleteCheckpointActivation);
+                const stored = try decodeReceipt((try optional(txn, key)) orelse return error.IncompleteCheckpointActivation);
+                receipt.* = try stored.verify(cut, voter, key_pin);
             }
             try activation.requireAll(cut, current.voters, verified);
             const record: policy.Activation = .{ .scope = scope, .revision = current.commit_index, .cohort = current.cohort };
@@ -447,6 +483,8 @@ test "checkpoint policy activation persists each verified vote until every curre
     try t.expectEqual(cut, (try readIntent(a, &memory, 1, cut.data_group)).?);
     try t.expectEqual(@as(?u64, voters[0].node), try nextVoter(&memory, 1, cut, &voters));
     try apply(a, &memory, 1, current, .{ .begin = cut }, true);
+    try t.expectError(error.InvalidCheckpointVerifier, apply(a, &memory, 1, current, .{ .publish = cut }, false));
+    current.publication_keys = &public;
     try t.expectError(error.IncompleteCheckpointActivation, apply(a, &memory, 1, current, .{ .publish = cut }, false));
     // Voter three approves and then leaves. Replacing the cut must remove
     // that approval even though the new roster cannot enumerate its key.
@@ -505,9 +543,21 @@ test "checkpoint policy activation persists each verified vote until every curre
     try apply(a, &memory, 1, current, renewed, true);
     try t.expectError(error.SignatureVerificationFailed, apply(a, &memory, 1, current, stale, false));
     try t.expectEqual(@as(?u64, null), try nextVoter(&memory, 1, cut, &voters));
+    // A pending record can have a current scheduling hint and classical
+    // vote but a PQ approval from before the reporter restart. Publication
+    // must recheck every vote. An observation may never repair it.
+    const prior_key = try approvalKey(&snapshot_key_buf, 1, cut.data_group, voters[1].node);
+    var prior = renewed.approve.proof;
+    prior.pq = approvals[1].pq;
+    const mixed = encodeReceipt(.{ .node = voters[1].node, .message = fresh }, &prior);
+    try memory.put(prior_key, &mixed);
+    try t.expectEqual(@as(?u64, null), try nextVoter(&memory, 1, cut, &voters));
+    try t.expectError(error.SignatureVerificationFailed, apply(a, &memory, 1, current, .{ .publish = cut }, false));
+    try t.expectError(error.MetadataMutationOutcomeUnknown, apply(a, &memory, 1, current, renewed, true));
+    try apply(a, &memory, 1, current, renewed, false);
     // A restored pending rollout can also contain a stale receipt.
     const removed_key = try approvalKey(&snapshot_key_buf, 1, cut.data_group, 99);
-    const removed = encodeReceipt(.{ .node = 99, .message = @splat(3) });
+    const removed = encodeReceipt(.{ .node = 99, .message = @splat(3) }, &previous_vote);
     try memory.put(removed_key, &removed);
     try apply(a, &memory, 1, current, .{ .publish = cut }, false);
     try apply(a, &memory, 1, current, .{ .publish = cut }, true);
@@ -555,7 +605,10 @@ test "managed checkpoint activation clears departed voter receipts across cold r
         var txn = try store.beginWriteTxn();
         errdefer txn.abort();
         for ([_]u64{ 1, 4, 57 }) |node| {
-            const receipt = encodeReceipt(.{ .node = node, .message = @splat(5) });
+            // Prefix cleanup must remove even unusable receipts from a
+            // departed cohort. It cannot require an active enrollment.
+            const unusable: activation.Approval = .{ .classical = @splat(0), .pq = @splat(0) };
+            const receipt = encodeReceipt(.{ .node = node, .message = @splat(5) }, &unusable);
             try txn.put(try approvalKey(&buf, 1, 37, node), &receipt);
             try txn.put(try approvalKey(&buf, 1, 38, node), &receipt);
             try txn.put(try approvalKey(&buf, 2, 37, node), &receipt);
@@ -655,6 +708,7 @@ test "managed checkpoint activation reapproves a replacement cohort across cold 
         try store.sync(true);
     }
     const successor = [_]activation.Voter{ voters[0], voters[1], voters[3] };
+    const successor_keys = [_]signing.PqPublicKey{ public[0], public[1], public[3] };
     {
         var store = try DocStore.open(a, path.ptr, .{});
         defer store.close();
@@ -667,6 +721,7 @@ test "managed checkpoint activation reapproves a replacement cohort across cold 
             try t.expectError(error.NotFound, read.get(floor_key));
         }
         current.voters = &successor;
+        current.publication_keys = &successor_keys;
         current.catalog_revision = replacement.catalog_revision;
         current.commit_index = replacement.catalog_revision;
         current.cohort = replacement.cohort;
@@ -702,6 +757,9 @@ test "managed checkpoint activation reapproves a replacement cohort across cold 
         try t.expectError(error.InvalidCheckpointVerifier, Fixture.commit(&store, &current, incoming));
         current.approving_key = &public[3];
         try Fixture.commit(&store, &current, incoming);
+        current.publication_keys = public[0..3];
+        try t.expectError(error.InvalidCheckpointVerifier, Fixture.commit(&store, &current, .{ .publish = replacement }));
+        current.publication_keys = &successor_keys;
         try Fixture.commit(&store, &current, .{ .publish = replacement });
         try store.sync(true);
     }

@@ -2529,7 +2529,8 @@ pub fn readRetainedProof(alloc: Allocator, reader: anytype, group: u64, head: pr
     const bytes = (try optionalGet(reader, try proofKey(&buf, group, head.table_id, owner.owner.ordinal, action))) orelse return error.InvalidCatalogRecord;
     const decoded = try storedProof(alloc, bytes, head, owner, action);
     const signed = &decoded.signed;
-    const public = try hybrid_proof.retainedRootVerifier(alloc, reader, group, signed.proof.identity, signed.mldsa87 != null);
+    const confirmed = try hybrid_proof.retainedEnrollment(alloc, reader, group, signed.proof.identity);
+    const public = try hybrid_proof.ReleasedRecord.indexOwnerVerifier(reader, group, confirmed, signed);
     signed.requireVerifier(public) catch return error.InvalidCatalogRecord;
     return decoded;
 }
@@ -3503,7 +3504,7 @@ pub fn verifyOwned(a: Allocator, txn: anytype, group: u64, table: u64) !Verified
             if (cached_enrollment == null or !cached_enrollment.?.matchesClaim(signed.proof.identity)) {
                 cached_enrollment = try hybrid_proof.retainedEnrollment(a, txn, group, signed.proof.identity);
             }
-            const verifier = try hybrid_proof.retainedVerifier(txn, group, cached_enrollment.?, signed.mldsa87 != null);
+            const verifier = try hybrid_proof.ReleasedRecord.indexOwnerVerifier(txn, group, cached_enrollment.?, &signed);
             signed.requireVerifier(verifier) catch return error.InvalidCatalogRecord;
             if (try owner.latestReceiptAction() == action and !std.meta.eql(signed.receipt.position, owner.position.?)) return error.InvalidCatalogRecord;
             receipt_count += 1;

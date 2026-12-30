@@ -90,6 +90,7 @@ const standalone_native_owner = @import("../standalone_native_owner.zig");
 const runtime_status_protocol = @import("../runtime_status_protocol.zig");
 const topology_protocol = @import("../topology_protocol.zig");
 const ProofPolicy = @import("../hybrid_proof.zig").Policy;
+const ReleasedProof = @import("../hybrid_proof.zig").ReleasedProof;
 const transition_state = @import("../transition_state.zig");
 const extension_domain = @import("../../extensions/mod.zig");
 const metadata_table_manager = @import("../table_manager.zig");
@@ -6083,7 +6084,7 @@ test "store root PQ migration pins authority across released FK archive repair a
         const original_root = try proofs.retainedEnrollment(a, &read, group, identity);
         try std.testing.expectEqualDeep(upgrade.identity, original_root);
         try released.signed.verifyRetainedClassical(original_root.public_key);
-        const retained = (try proofs.retainedVerifier(&read, group, original_root, true)).?;
+        const retained = try proofs.retainedRootVerifier(a, &read, group, identity);
         try hybrid.signed.verifyEnrolled(original_root.public_key, retained);
         var changed = identity;
         changed.public_key = successor.public_key;
@@ -6145,10 +6146,11 @@ test "store root PQ migration pins authority for a released FK receipt across co
     var read = try reopened.store.beginReadTxn();
     defer read.abort();
     try std.testing.expectEqual(@as(u64, 2), try ApplyStore.unboundAppliedIndexTxn(&read, group));
-    try std.testing.expect(try proofs.retainedRootVerifier(a, &read, group, identity, false) == null);
-    try request.signed.verifyRetainedClassical(identity.public_key);
+    const original = try proofs.retainedEnrollment(a, &read, group, identity);
+    try std.testing.expect(original.pq_key_id == null);
+    try request.signed.verifyRetainedClassical(original.public_key);
     // The released enrollment can authenticate the archived signature only.
-    try std.testing.expectError(error.InvalidCatalogRecord, proofs.retainedRootVerifier(a, &read, group, identity, true));
+    try std.testing.expectError(error.InvalidCatalogRecord, proofs.retainedRootVerifier(a, &read, group, identity));
     const successor_key = (try StoreRootSigning.MLDSA87.KeyPair.generateDeterministic(@splat(21))).public_key.toBytes();
     try std.testing.expectError(error.InvalidInitialFkRetirementSignature, request.signed.verifyEnrolled(identity.public_key, &successor_key));
     const replica = request.signed.receipt.ticket.replica;
@@ -6471,15 +6473,16 @@ test "store root PQ migration pins authority across snapshot restore and refuses
         // Historical verification still resolves each original enrollment.
         var read = try reopened.store.beginReadTxn();
         defer read.abort();
-        try std.testing.expect(try proofs.retainedRootVerifier(a, &read, group, old.identity, false) == null);
+        const archived_root = try proofs.retainedEnrollment(a, &read, group, old.identity);
+        try std.testing.expect(archived_root.matchesClaim(old.identity));
         try old.verify(archived.digest);
         const promoted = try std.json.parseFromSliceLeaky(@TypeOf(old), a, promoted_bytes, .{});
-        const prior_key = (try proofs.retainedRootVerifier(a, &read, group, old.identity, true)).?.*;
+        const prior_key = (try proofs.retainedRootVerifier(a, &read, group, old.identity)).*;
         try std.testing.expectEqual(public, prior_key);
         try promoted.verifyPq(&prior_key, archived.digest);
         try std.testing.expectError(error.InvalidGenerationPublication, old.verifyPq(&prior_key, archived.digest));
         const fresh = try current.signHybrid(rotated_root, &rotated_pq, archived.digest);
-        const next_key = (try proofs.retainedRootVerifier(a, &read, group, rotated, true)).?.*;
+        const next_key = (try proofs.retainedRootVerifier(a, &read, group, rotated)).*;
         try fresh.verifyPq(&next_key, archived.digest);
         try std.testing.expectError(error.InvalidGenerationPublication, promoted.verifyPq(&next_key, archived.digest));
         try std.testing.expectError(error.InvalidGenerationPublication, fresh.verifyPq(&prior_key, archived.digest));
@@ -6487,14 +6490,14 @@ test "store root PQ migration pins authority across snapshot restore and refuses
         // A claim naming the original verifier still works after rotation.
         // Naming the successor on the same root must fail even on a classical read.
         substituted.pq_key_id = pq.key_id;
-        const named_key = (try proofs.retainedRootVerifier(a, &read, group, substituted, true)).?.*;
+        const named_key = (try proofs.retainedRootVerifier(a, &read, group, substituted)).*;
         try std.testing.expectEqual(prior_key, named_key);
         substituted.pq_key_id = rotated_pq.key_id;
-        try std.testing.expectError(error.InvalidCatalogRecord, proofs.retainedRootVerifier(a, &read, group, substituted, false));
-        try std.testing.expectError(error.InvalidCatalogRecord, proofs.retainedRootVerifier(a, &read, group, substituted, true));
+        try std.testing.expectError(error.InvalidCatalogRecord, proofs.retainedEnrollment(a, &read, group, substituted));
+        try std.testing.expectError(error.InvalidCatalogRecord, proofs.retainedRootVerifier(a, &read, group, substituted));
         substituted = old.identity;
         substituted.public_key = rotated.public_key;
-        try std.testing.expectError(error.InvalidCatalogRecord, proofs.retainedRootVerifier(a, &read, group, substituted, false));
+        try std.testing.expectError(error.InvalidCatalogRecord, proofs.retainedEnrollment(a, &read, group, substituted));
     }
 
     const required_snapshot = try source.snapshotBuilder().buildSnapshot(a, group);
@@ -6632,7 +6635,7 @@ test "CDC initialization metadata requires enrolled ML-DSA from first use and re
         defer txn.abort();
         const verifier = try store.publicationCollectionVerifierTxn(&txn, group, identity);
         try std.testing.expectEqualSlices(u8, &public, verifier);
-        try std.testing.expect(try store.negotiatedRootVerifierTxn(&txn, group, identity, .logical_capture) == null);
+        try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.requiredOwnerVerifierTxn(&txn, group, identity, .logical_capture));
     }
     const signing_query: ApplyStore.publication_installation.WorkRequest = .{ .signing = identity };
     try std.testing.expectError(error.Forbidden, source.sqlPublicationCaptureWork(a, group, signing_query, .{}));
@@ -6648,8 +6651,8 @@ test "CDC initialization metadata requires enrolled ML-DSA from first use and re
         try std.testing.expectEqualSlices(u8, &pq.key_id, &actual_id);
         var txn = try store.store.beginReadTxn();
         defer txn.abort();
-        const verifier = try store.negotiatedRootVerifierTxn(&txn, group, identity, .logical_capture);
-        try std.testing.expectEqualSlices(u8, &public, verifier.?);
+        const verifier = try store.requiredOwnerVerifierTxn(&txn, group, identity, .logical_capture);
+        try std.testing.expectEqualSlices(u8, &public, verifier);
     }
     // Capture activation alone never selects a schema signing key.
     const schema_query: ApplyStore.publication_installation.WorkRequest = .{ .schema_signing = identity };
@@ -9675,7 +9678,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
                 const retirement = try store.requiredOwnerVerifierTxn(&txn, group, identity, .initial_fk_retirement);
                 try std.testing.expectEqualSlices(u8, &public, retirement);
             } else try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.requiredOwnerVerifierTxn(&txn, group, identity, .initial_fk_retirement));
-            try std.testing.expect(try store.indexProofVerifierTxn(&txn, group, identity) == null);
+            try std.testing.expectError(error.TableTopologyProtocolUpgradeRequired, store.requiredOwnerVerifierTxn(&txn, group, identity, .index_publication));
         }
         const reporter: index_publication.RaftReporter = .{ .node_id = identity.node_id, .store_id = identity.store_id };
         if (owner.authority == .raft) {
@@ -9716,7 +9719,7 @@ pub const OwnerAckTestFixture = if (@import("builtin").is_test) struct {
         try txn.delete(try store_root_enrollment.pqKey(&key_row, group, identity.store_id, identity.root_incarnation));
         activation.version = ProofPolicy.index_publication.version() - 1;
         try txn.put(activation_key, try std.json.Stringify.valueAlloc(a, activation, .{}));
-        try std.testing.expectError(error.StoreRootEnrollmentChanged, store.indexProofVerifierTxn(&txn, group, identity));
+        try std.testing.expectError(error.IndexOwnerReceiptChanged, store.requireIndexDeliveryVerifierTxn(&txn, group, ack.signed));
         try std.testing.expectError(error.StoreRootEnrollmentChanged, store.requiredOwnerVerifierTxn(&txn, group, identity, .initial_fk_retirement));
         try std.testing.expectError(error.StoreRootEnrollmentChanged, store.managedReadVerifierTxn(&txn, group, identity, activation));
     }
@@ -31382,12 +31385,11 @@ pub const ApplyStore = struct {
 
     /// Only an already acknowledged historical observation may omit its
     /// countersignature. An enrolled verifier must still be intact.
-    fn negotiatedRootVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity, comptime policy: ProofPolicy) !?*const StoreRootSigning.PqPublicKey {
+    fn acknowledgedFkVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity) !?*const StoreRootSigning.PqPublicKey {
         const enrolled = (try self.storeRootEnrollmentTxn(txn, group, identity)) orelse return error.StoreRootEnrollmentChanged;
         if (enrolled.pq_key_id == null) return enrolledKeyRowTxn(txn, group, enrolled);
         const activation = try self.requireTopologyActivationTxn(txn, group, topology_protocol.pq_store_root_version);
-        const decision = try policy.negotiate(activation.version, true, .classical);
-        return decision.verifier(try enrolledKeyRowTxn(txn, group, enrolled));
+        return ReleasedProof.acknowledged_fk_retirement.verifierForReplay(activation.version, try enrolledKeyRowTxn(txn, group, enrolled));
     }
 
     /// A live issuer must never interpret a missing verifier as permission
@@ -31577,12 +31579,12 @@ pub const ApplyStore = struct {
             defer metadata_table_manager.freeStore(self.alloc, current);
             break :ready current.native_generation_restore_version;
         } else 0;
-        const decision = try ProofPolicy.sql_binding.negotiate(activation.version, capability >= metadata_table_manager.native_sql_binding_pq_version, .hybrid);
+        const decision = try ProofPolicy.sql_binding.negotiate(activation.version, capability >= metadata_table_manager.native_sql_binding_pq_version);
         const enrolled = (try self.storeRootEnrollmentTxn(txn, group, claim)) orelse return error.StoreRootEnrollmentChanged;
         // Suppress new JSON fields for old reporters. Metadata independently
         // enforces the activated minimum on every incoming native receipt.
         return .{
-            .fk_generation = ProofPolicy.fk_generation.active(activation.version) and capability >= metadata_table_manager.native_fk_generation_pq_version,
+            .fk_generation = ProofPolicy.fk_generation.active(decision.decoder) and capability >= metadata_table_manager.native_fk_generation_pq_version,
             .public = try decision.requiredVerifier(try self.storeRootPqKeyTxn(txn, group, enrolled)),
         };
     }
@@ -33143,7 +33145,7 @@ pub const ApplyStore = struct {
         const registration = (try relationOptional(txn, try store_root_enrollment.key(&key, group, plan.identity.store_id, plan.identity.root_incarnation))) orelse return error.StoreRootEnrollmentChanged;
         _ = try entry.installed.?.verify(a, current, registration, plan.policy_id, plan.policy_digest, plan.expected);
         if (entry.hasHybridInstallation() or entry.hasHybridRotationProofs()) {
-            const verifier = (try @import("../hybrid_proof.zig").retainedRootVerifier(a, txn, group, plan.identity, true)) orelse return error.InvalidCatalogRecord;
+            const verifier = try @import("../hybrid_proof.zig").retainedRootVerifier(a, txn, group, plan.identity);
             if (entry.hasHybridInstallation()) try entry.installed.?.verifyEnrollment(verifier);
             try entry.verifyHybridRotationProofs(a, verifier);
         }
@@ -33870,7 +33872,7 @@ pub const ApplyStore = struct {
 
     fn verifyRetainedCohortProofs(a: std.mem.Allocator, reader: anytype, group: u64, plan: managed_cohort.Cohort) !void {
         for (plan.replicas) |*replica| {
-            const verifier = (try @import("../hybrid_proof.zig").retainedRootVerifier(a, reader, group, replica.identity, true)) orelse return error.InvalidCatalogRecord;
+            const verifier = try @import("../hybrid_proof.zig").retainedRootVerifier(a, reader, group, replica.identity);
             try replica.verifyPq(plan.scope, verifier);
         }
     }
@@ -36334,7 +36336,7 @@ pub const ApplyStore = struct {
         }
         if (!observe and (command == .acknowledge or command == .commit_rotation or
             command == .confirm_rotation_selection or command == .confirm_rotation_cancel_recovery))
-            _ = try ProofPolicy.managed_file.negotiate(activation.version, true, .hybrid);
+            _ = try ProofPolicy.managed_file.negotiate(activation.version, true);
         if (command == .acknowledge) {
             const enrolled = (try self.storeRootEnrollmentTxn(txn, group_id, plan.identity)) orelse return error.StoreRootEnrollmentChanged;
             const verifier = try self.storeRootPqKeyTxn(txn, group_id, enrolled);
@@ -36408,7 +36410,7 @@ pub const ApplyStore = struct {
 
     fn managedReadVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity, activation: topology_protocol.Activation) !*const StoreRootSigning.PqPublicKey {
         const enrolled = (try self.storeRootEnrollmentTxn(txn, group, identity)) orelse return error.StoreRootEnrollmentChanged;
-        const decision = try ProofPolicy.managed_file.negotiate(activation.version, true, .hybrid);
+        const decision = try ProofPolicy.managed_file.negotiate(activation.version, true);
         return decision.requiredVerifier(try self.storeRootPqKeyTxn(txn, group, enrolled));
     }
 
@@ -36508,7 +36510,7 @@ pub const ApplyStore = struct {
             }
             const url = try self.managedDataUrlTxn(a, &txn, group, replica.identity);
             const pin = if (url != null) blk: {
-                _ = try ProofPolicy.managed_file.negotiate(activation.version, true, .hybrid);
+                _ = try ProofPolicy.managed_file.negotiate(activation.version, true);
                 break :blk (try self.resolveStoreRootPqPinTxn(&txn, group, activation.incarnation, replica.identity)) orelse return error.StoreRootEnrollmentChanged;
             } else null;
             missing[count] = .{
@@ -36722,22 +36724,40 @@ pub const ApplyStore = struct {
         };
     }
 
-    /// Resolve the reporter and verifier in the same transaction as the
-    /// approvals. A reboot can change the reporter without a new cohort.
-    fn checkpointVotersTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, role: []const u8, replicas: []const managed_cohort.Replica, approving_node: ?u64, retained_keys: ?[]StoreRootSigning.PqPublicKey) !struct {
+    const CheckpointPins = union(enum) {
+        identities,
+        approve: u64,
+        publish,
+
+        fn forCommand(command: *const checkpoint_rollout.Command) CheckpointPins {
+            return switch (command.*) {
+                .begin => .identities,
+                .approve => |*approval| .{ .approve = approval.node },
+                .publish => .publish,
+            };
+        }
+    };
+
+    const CheckpointVoters = struct {
         voters: []const checkpoint_activation.Voter,
         approving_key: ?*const StoreRootSigning.PqPublicKey,
-    } {
+        publication_keys: []const StoreRootSigning.PqPublicKey,
+    };
+
+    /// A reboot can change the reporter without changing the voter set.
+    /// Copy the verifier for each required voter before the transaction
+    /// recycles its read buffer.
+    fn checkpointVotersTxn(self: *ApplyStore, a: std.mem.Allocator, txn: *docstore.DocStore.Txn, group: u64, role: []const u8, replicas: []const managed_cohort.Replica, pins: CheckpointPins) !CheckpointVoters {
         const voters = try a.alloc(checkpoint_activation.Voter, replicas.len);
         var approving_key: ?*const StoreRootSigning.PqPublicKey = null;
-        if (retained_keys) |keys| if (keys.len != replicas.len) return error.InvalidCheckpointVerifier;
+        const retained_keys = if (pins == .publish) try a.alloc(StoreRootSigning.PqPublicKey, voters.len) else null;
         for (replicas, voters, 0..) |member, *voter, i| {
             const identity = member.identity;
             const live = try self.checkpointVoterTxn(a, txn, group, role, identity, null);
             const public = live.verifier;
             voter.* = live.voter;
             if (retained_keys) |keys| keys[i] = public.*;
-            if (approving_node == identity.node_id) {
+            if (pins == .approve and pins.approve == identity.node_id) {
                 // The transaction may recycle its read buffer for the next
                 // voter or catalog lookup. Retain only the approving key.
                 const pinned = try a.create(StoreRootSigning.PqPublicKey);
@@ -36745,7 +36765,7 @@ pub const ApplyStore = struct {
                 approving_key = pinned;
             }
         }
-        return .{ .voters = voters, .approving_key = approving_key };
+        return .{ .voters = voters, .approving_key = approving_key, .publication_keys = retained_keys orelse &.{} };
     }
 
     /// Reads always come from the pinned transaction. Archive pages cannot
@@ -36911,8 +36931,8 @@ pub const ApplyStore = struct {
         try start.next.requireAuthority(a, authority);
         if (!std.meta.eql(start.predecessor, floor)) return error.CheckpointActivationChanged;
         try successor_archive.requireSuccessor(txn, group, floor, start.generation, start.sealed);
-        const keys = try a.alloc(StoreRootSigning.PqPublicKey, start.next.replicas.len);
-        const roster = try self.checkpointVotersTxn(a, txn, group, pending.placement.?.role, start.next.replicas, null, keys);
+        const roster = try self.checkpointVotersTxn(a, txn, group, pending.placement.?.role, start.next.replicas, .publish);
+        const keys = roster.publication_keys;
         if (saved == null) {
             for (start.next.replicas, roster.voters) |member, voter| {
                 if (member.reporter_incarnation != voter.reporter) return error.StoreRootEnrollmentChanged;
@@ -36997,7 +37017,7 @@ pub const ApplyStore = struct {
         var buf: [256]u8 = undefined;
         const raw = (try stagingGet(txn, try managed_cohort.key(&buf, group, cut.data_group))) orelse return error.CheckpointActivationChanged;
         const retained = try retainedManagedCohort(a, txn, group, authority, raw);
-        const roster = try self.checkpointVotersTxn(a, txn, group, authority.pending.placement.?.role, retained.members.replicas, if (command == .approve) command.approve.node else null, null);
+        const roster = try self.checkpointVotersTxn(a, txn, group, authority.pending.placement.?.role, retained.members.replicas, CheckpointPins.forCommand(&command));
         const revision = (try stagingGet(txn, try catalogRevisionKeyForGroup(&buf, group))) orelse return error.CheckpointActivationChanged;
         if (revision.len != @sizeOf(u64)) return error.InvalidCatalogRecord;
         const catalog_revision = std.mem.readInt(u64, revision[0..8], .little);
@@ -37010,6 +37030,7 @@ pub const ApplyStore = struct {
             .commit_index = if (mode == .preflight) applied +| 1 else applied,
             .voters = roster.voters,
             .approving_key = roster.approving_key,
+            .publication_keys = roster.publication_keys,
         }, command, mode == .observe);
     }
 
@@ -37038,8 +37059,7 @@ pub const ApplyStore = struct {
         for (previous.replicas, candidates) |*prior, *candidate| {
             const changed = prior.identity.node_id == query.peer;
             const id: store_root_enrollment.Identity = if (changed) blk: {
-                const public = (try @import("../hybrid_proof.zig").retainedRootVerifier(a, txn, group, prior.identity, true)) orelse
-                    return error.InvalidCheckpointVerifier;
+                const public = try @import("../hybrid_proof.zig").retainedRootVerifier(a, txn, group, prior.identity);
                 departed = public.*;
                 const header = (try self.loadStoreHeaderTxn(txn, group, desired.incoming_store)) orelse return error.StoreRootEnrollmentChanged;
                 defer metadata_table_manager.freeStore(self.alloc, header);
@@ -37187,7 +37207,7 @@ pub const ApplyStore = struct {
         policy.pending_activation = current_intent;
         if (current_intent) |cut| {
             const authority = (try self.managedRangeAuthorityTxn(a, &txn, group, cut.data_group)) orelse return error.CheckpointActivationChanged;
-            const roster = try self.checkpointVotersTxn(a, &txn, group, authority.pending.placement.?.role, members.value.replicas, null, null);
+            const roster = try self.checkpointVotersTxn(a, &txn, group, authority.pending.placement.?.role, members.value.replicas, .identities);
             policy.next_activation_voter = try checkpoint_rollout.nextVoter(&txn, group, cut, roster.voters);
         }
         return std.json.Stringify.valueAlloc(alloc, policy, .{});
@@ -37252,7 +37272,7 @@ pub const ApplyStore = struct {
         const raw_cluster = (try relationOptional(reader, try metadataIncarnationKeyForGroup(&key, group))) orelse return error.InvalidCatalogRecord;
         const cluster = try decodeMetadataIncarnationRecord(raw_cluster);
         if (!std.mem.eql(u8, &identity.metadata_incarnation, &cluster.incarnation)) return error.InvalidCatalogRecord;
-        const verifier = try @import("../hybrid_proof.zig").retainedRootVerifier(a, reader, group, identity, entry.hasHybridInstallation() or entry.hasHybridRotationProofs());
+        const verifier = try @import("../hybrid_proof.zig").ReleasedRecord.managedFileVerifier(a, reader, group, &entry);
         if (verifier) |public| {
             if (entry.hasHybridInstallation()) try entry.installed.?.verifyEnrollment(public);
             try entry.verifyHybridRotationProofs(a, public);
@@ -37581,7 +37601,7 @@ pub const ApplyStore = struct {
         // A historical observation cannot advance either work index. Fresh
         // ACKs and all countersigned observations require the active verifier.
         const ack_verifier = if (group_work.acked and store_work.acked and signed.mldsa87 == null)
-            try self.negotiatedRootVerifierTxn(txn, metadata_group_id, identity, .initial_fk_retirement)
+            try self.acknowledgedFkVerifierTxn(txn, metadata_group_id, identity)
         else
             try self.requiredOwnerVerifierTxn(txn, metadata_group_id, identity, .initial_fk_retirement);
         const disposition = try fk_initial_retirement_ack.validate(
@@ -40671,7 +40691,7 @@ pub const ApplyStore = struct {
         // previous source bytes. Check its own pin before accepting it.
         if (signed.proof.native_pin != null)
             _ = try self.requireTopologyActivationTxn(txn, group, topology_protocol.index_command_fence_version);
-        const public = self.indexProofVerifierTxn(txn, group, signed.proof.identity) catch |err| switch (err) {
+        const public = self.replayedIndexVerifierTxn(txn, group, signed.proof.identity) catch |err| switch (err) {
             error.StoreRootEnrollmentChanged => return error.IndexOwnerReceiptChanged,
             else => return err,
         };
@@ -40727,17 +40747,16 @@ pub const ApplyStore = struct {
         try retained.signed.requireVerifier(public);
     }
 
-    /// Resolve the signer hint and admission policy from the same enrollment.
+    /// Standby delivery may replay proof bytes committed before activation.
+    /// Issuers and fresh ACKs must use requiredOwnerVerifierTxn.
     /// Fetch the borrowed verifier last. Further txn reads can invalidate it.
-    fn indexProofVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity) !?*const StoreRootSigning.PqPublicKey {
+    fn replayedIndexVerifierTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group: u64, identity: store_root_enrollment.Identity) !?*const StoreRootSigning.PqPublicKey {
         const enrolled = (try self.storeRootEnrollmentTxn(txn, group, identity)) orelse return error.StoreRootEnrollmentChanged;
         const minimum = if (enrolled.pq_key_id != null) topology_protocol.pq_store_root_version else topology_protocol.index_publication_head_version;
         const activation = try self.requireTopologyActivationTxn(txn, group, minimum);
         // The cut applies to every owner, including those awaiting enrollment.
         // Only replay before the cut may resolve a classical verifier.
-        const policy = ProofPolicy.index_publication;
-        const decision = try policy.negotiate(activation.version, true, if (policy.active(activation.version)) .hybrid else .classical);
-        return decision.verifier(try enrolledKeyRowTxn(txn, group, enrolled));
+        return ReleasedProof.index_publication.verifierForReplay(activation.version, try enrolledKeyRowTxn(txn, group, enrolled));
     }
 
     fn prepareRelationalIndexOwnerAckTxn(self: *ApplyStore, txn: *docstore.DocStore.Txn, group_id: u64, bytes: []const u8) !IndexOwnerAck {
@@ -40790,13 +40809,13 @@ pub const ApplyStore = struct {
         const cleanup_refresh = head.phase == .canceling and logical_present and (action == .fenced or action == .reserved) and (try previous_owner.latestReceiptAction()) == action;
         try self.requireIndexOwnerSignedCutTxn(txn, group_id, ack.signed, head.reader_requirements, action == .canceled or action == .cancel_released or cleanup_refresh);
         const completed = ack.signed.completedPrefix();
-        const pq_public = self.indexProofVerifierTxn(txn, group_id, ack.signed.proof.identity) catch |err| switch (err) {
-            error.StoreRootEnrollmentChanged => return error.IndexOwnerReceiptChanged,
+        const pq_public = self.requiredOwnerVerifierTxn(txn, group_id, ack.signed.proof.identity, .index_publication) catch |err| switch (err) {
+            error.StoreRootEnrollmentChanged, error.TableTopologyProtocolUpgradeRequired => return error.IndexOwnerReceiptChanged,
             else => return err,
         };
         // Replay of retained proofs uses the historical verifier. Fresh
         // owner acknowledgments always need the enrolled ML-DSA-87 key.
-        ack.signed.requireVerifier(pq_public orelse return error.IndexOwnerReceiptChanged) catch return error.IndexOwnerReceiptChanged;
+        ack.signed.requireVerifier(pq_public) catch return error.IndexOwnerReceiptChanged;
         if (ack.validation) |witness| {
             if (logical_present and (try previous_owner.latestReceiptAction()) == .validated) {
                 _ = try self.verifyRelationalIndexAuditModeTxn(txn, group_id, witness.signed, witness.outcome, completed, .validation_recovery);
@@ -41575,11 +41594,11 @@ pub const ApplyStore = struct {
         if (!std.mem.eql(u8, &view.identity.metadata_incarnation, &incarnation)) return error.InvalidCatalogRecord;
         if (view.native_pin != null)
             _ = try self.standbyRelationActivationTxn(txn, group, topology_protocol.index_command_fence_version);
-        const verifier = self.indexProofVerifierTxn(txn, group, view.identity) catch |err| switch (err) {
-            error.StoreRootEnrollmentChanged => return null,
+        const verifier = self.requiredOwnerVerifierTxn(txn, group, view.identity, .index_publication) catch |err| switch (err) {
+            error.StoreRootEnrollmentChanged, error.TableTopologyProtocolUpgradeRequired => return null,
             else => return err,
         };
-        view.ack_pq_key_id = StoreRootSigning.pqKeyId(verifier orelse return null);
+        view.ack_pq_key_id = StoreRootSigning.pqKeyId(verifier);
         return view;
     }
 
@@ -41737,11 +41756,11 @@ pub const ApplyStore = struct {
             if (requirements) |required| if (!current.schema_reader.supports(required)) return null;
         }
         const identity: store_root_enrollment.Identity = .{ .metadata_incarnation = incarnation, .node_id = current.node_id, .store_id = current.store_id, .root_incarnation = current.replica_root_incarnation, .public_key = current.replica_root_public_key };
-        const verifier = self.indexProofVerifierTxn(txn, group_id, identity) catch |err| switch (err) {
-            error.StoreRootEnrollmentChanged => return null,
+        const verifier = self.requiredOwnerVerifierTxn(txn, group_id, identity, .index_publication) catch |err| switch (err) {
+            error.StoreRootEnrollmentChanged, error.TableTopologyProtocolUpgradeRequired => return null,
             else => return err,
         };
-        const ack_pq_key_id = StoreRootSigning.pqKeyId(verifier orelse return null);
+        const ack_pq_key_id = StoreRootSigning.pqKeyId(verifier);
         var buf: [256]u8 = undefined;
         const range_bytes = (try stagingGet(txn, try rangeKeyForGroup(&buf, group_id, owner.group_id))) orelse return null;
         const range = try decodeRangeRecord(self.alloc, range_bytes);
@@ -94393,8 +94412,8 @@ test "managed table file journal fences metadata voters, encrypted placements, s
         var txn = try recovered.store.beginWriteTxn();
         defer txn.abort();
         const proofs = @import("../hybrid_proof.zig");
-        try std.testing.expectEqual(wrong_public, (try proofs.retainedRootVerifier(a, &txn, group, successor, true)).?.*);
-        try std.testing.expectEqual(public, (try proofs.retainedRootVerifier(a, &txn, group, identity, true)).?.*);
+        try std.testing.expectEqual(wrong_public, (try proofs.retainedRootVerifier(a, &txn, group, successor)).*);
+        try std.testing.expectEqual(public, (try proofs.retainedRootVerifier(a, &txn, group, identity)).*);
         const original = try scratch.dupe(u8, try txn.get(addrs[3]));
         _ = try ApplyStore.verifyManagedFileRecord(scratch, &txn, group, addrs[3], original);
         // The successor's valid ML-DSA key cannot vouch for the old receipt.
