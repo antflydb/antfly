@@ -666,7 +666,9 @@ def _rotate_quepaxa_statements(backend, current, markers, monkeypatch):
             return None
 
         raw = wait_until(selected, timeout_s=60)
-        assert raw and raw[:4] == b"QWG2", cluster.debug_logs()
+        # Local compaction copies the checkpoint and the detached results.
+        # QWG2 instead describes an install from another voter.
+        assert raw and len(raw) == 132 and raw[:4] == b"QWG3", cluster.debug_logs()
         distributed._assert_group_local_rows(cluster, topology, current, voters={0})
         return raw
 
@@ -715,6 +717,8 @@ def _rotate_quepaxa_statements(backend, current, markers, monkeypatch):
             )
         )
         assert audit["id"] == selected[4:20].hex()
+        assert audit["cut_index"] == int.from_bytes(selected[20:28], "little")
+        assert audit["snapshot_index"] == int.from_bytes(selected[60:68], "little")
         assert 0 < audit["snapshot_index"] <= audit["cut_index"]
         evidence = audit["transfer"]
         assert (
