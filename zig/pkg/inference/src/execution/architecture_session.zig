@@ -9415,10 +9415,11 @@ fn runPlannedDispatch(self: *ArchSession, cb: *ops.ComputeBackend, allocator: st
     if (self.memorilla_profile != null)
         return plan_mod.runOnceUncaptured(allocator, cb.*, cache, planKey(self, inputs), .hidden, Forward, forward);
     // A reranker forward is one long prefill: its command frames carry
-    // across the borrowed attention calls (Metal), so the forward streams
-    // as one frame instead of one submission per layer.
+    // across the borrowed attention calls (Metal) and its per-layer
+    // evalTensor hints are absorbed, so the forward streams as one frame
+    // instead of one submission and wait per layer.
     const planned = if (qwen3RerankerPlanned(self))
-        try plan_mod.runOnceUncaptured(allocator, cb.*, cache, planKey(self, inputs), planRegions(self), Forward, forward)
+        try plan_mod.runOnceStreamed(allocator, cb.*, cache, planKey(self, inputs), planRegions(self), Forward, forward)
     else
         try plan_mod.runOnce(allocator, cb.*, cache, planKey(self, inputs), planRegions(self), Forward, forward);
     if (planned) |result| return result;
