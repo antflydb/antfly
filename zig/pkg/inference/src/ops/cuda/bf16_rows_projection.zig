@@ -61,15 +61,13 @@ pub const Module = struct {
         const schedule = description.Schedule.choose(schedule_width);
         const blocks = std.math.divCeil(u32, n, schedule.outputsPerBlock()) catch unreachable;
         // Column groups by row count; the schedule (and so every output's
-        // summation order) by width only.
-        const entries = [3][6]Program.Entry{
-            .{ .f32_split32, .bf16_split32, .f32_split8_tiles4, .bf16_split8_tiles4, .f32_split8, .bf16_split8 },
-            .{ .f32_split32_rows16, .bf16_split32_rows16, .f32_split8_tiles4_rows16, .bf16_split8_tiles4_rows16, .f32_split8_rows16, .bf16_split8_rows16 },
-            .{ .f32_split32_rows24, .bf16_split32_rows24, .f32_split8_tiles4_rows24, .bf16_split8_tiles4_rows24, .f32_split8_rows24, .bf16_split8_rows24 },
+        // summation order) is the same at every width.
+        const entries = [3][2]Program.Entry{
+            .{ .f32_split32, .bf16_split32 },
+            .{ .f32_split32_rows16, .bf16_split32_rows16 },
+            .{ .f32_split32_rows24, .bf16_split32_rows24 },
         };
-        const base: usize = if (schedule.split == 32) 0 else if (schedule.tiles == 4) 2 else 4;
-        const form = base + @intFromBool(!f32_output);
-        const entry = entries[description.groups(rows) - 1][form];
+        const entry = entries[description.groups(rows) - 1][@intFromBool(!f32_output)];
         try self.program.launch(ctx, entry, blocks, 1, schedule.threads(), &args);
     }
 
