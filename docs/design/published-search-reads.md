@@ -36,22 +36,30 @@ to look up prior results and superseded designs.
 The [visibility protocol](statement-visibility.md) defines the read cut.
 
 Use the 120,000-row, 16-shard [#2164 workload](https://github.com/antflydb/antfly/issues/2164)
-with 1,200 replacements and four readers at 100 ms. The p99 targets are
-20 ms for acquisition, 50 ms for materialized reads, 200 ms for exact
-reads and 250 ms for indexed commits. Measure the original distribution
-and the balanced control separately on an idle host. Also run read-only,
-saturation and deliberately slow-reader workloads.
+with 1,200 alternating 24- and 120-row replacements, three ordinary readers
+and one forced scan reader at a 100 ms cadence on an idle host. Each p99
+must be strictly below the applicable limit.
 
-**Release gates** require no mixed revisions, unauthorized delivery, leaks,
-lost committed decisions or avoidable availability failures. Slow readers
-must permit writer progress and recovery must converge. Latency targets
-are engineering objectives. Investigate material regressions on comparable
-workloads and report outliers separately from correctness failures.
+| Operation | Release limit | Engineering objective |
+|---|---:|---:|
+| Statement acquisition | 75 ms | 20 ms |
+| Materialized hourly histogram | 100 ms | 50 ms |
+| Forced exact hourly histogram | 200 ms | 200 ms |
+| Confirmed `full_index` commit | 350 ms | 250 ms |
+
+**Release gates** require three consecutive clean optimized candidate runs.
+Compare each with native main. Require zero mixed versions, incorrect buckets,
+unauthorized results, lost decisions, leaks, avoidable 503s and timeouts.
+Investigate material regressions, multi-second outliers and progressive
+slowdowns across the run even when p99 passes. Verify bounded retention,
+writer progress during slow reads and eventual reclamation independently.
+Run balanced, read-only, saturation and slow-reader controls separately.
 
 ## Current evidence
 
-**Release remains blocked.** Each row records what a particular build
-proved. Run the [release checks](#required-on-one-candidate) together
+**Release remains blocked.** The [#2316 merge](published-search-reads-evidence.md#verification-after-2316)
+contains changes after the optimized control build. Each row records
+what a particular build proved. Run the [release checks](#required-on-one-candidate) together
 on the same candidate before promoting it.
 
 | Check | Evidence | Remaining verification |
@@ -61,6 +69,9 @@ on the same candidate before promoting it.
 | [Graph discovery](published-search-reads-evidence.md#busy-graph-binding-after-cycle-rejection) | c05aa09e80 rejected a valid reparent after a cycle. Both backends reproduced the forced refusal. | Require one POST and the same catalog fence and read controls on the repeated evidence read. |
 | [Follower delivery](published-search-reads-evidence.md#resolving-a-decision-during-dag-installation) | On c05aa09e80 all 16 common adapter cases passed. The extended suite passed 77 of 79 cases. | Release the prepared follower after declaring a DAG, live and after restart. Preserve the original graph, retire the commit and reject the cycle without exposing keys. |
 | [Provider checks](published-search-reads-evidence.md#sources-and-viewer-checks) | All twelve native Sources tests passed on c05aa09e80. | Run the client and server from one build and verify live permissions independently. |
+| [Merge and revocation](published-search-reads-evidence.md#delivery-and-failover-controls) | The retained owner grant checks passed on both protocols. One post-merge QuePaxa ranked read returned 503 after metadata owner loss. | Explain the failing one-page case and protect the first read after the update. Repeat revocation with no skipped backends. |
+| [Lite export](published-search-reads-evidence.md#lite-export-after-deferred-reclamation) | The repeated failure occurred when pinning a reader after a sync. The #2316 fix publishes a proven fold and resolves uncertain handoffs. | Verify both visibility mechanisms, faulted handoff, warm and cold readers, immutable exports and three complete Lite runs with restarts. |
+| [Pacing](published-search-reads-evidence.md#reader-admission-while-the-limiting-shard-is-idle) | A non-row notification could extend a retry interval. The #2316 fixes accept fractional milliseconds. | Reproduce and retest the 750 µs wake. Compare per-request waits and alignment across all four clients. |
 | [Measurement](published-search-reads-evidence.md#main-runs-2124-and-2125) | The earlier full profile verified 6,438 reads and 1,200 writes but missed 258 offers and overlapped compilation. | Measure main and the candidate on an idle host and account for every offer. |
 
 See [earlier public checks](published-search-reads-evidence.md#earlier-public-recovery-and-placement-checks)
