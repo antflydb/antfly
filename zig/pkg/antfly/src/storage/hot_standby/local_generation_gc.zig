@@ -18,6 +18,7 @@ const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const fs_paths = @import("antfly_runtime_fs").fs_paths;
 const validation = @import("validation.zig");
+const activation_pin = @import("activation_pin.zig");
 
 pub const marker_name = ".antfly-ha-local-gc-eligible.json";
 pub const generations_dir_name = "generations";
@@ -319,6 +320,14 @@ fn pruneWithOptions(alloc: Allocator, request: PruneRequest, options: PruneOptio
 
         const source_path = try std.fs.path.join(alloc, &.{ generations_root, candidate.generation });
         defer alloc.free(source_path);
+        // A runtime can still own the previous image during a rolling
+        // handoff. Exclude startup before deleting either half of the pair.
+        // Keep this generation in the retained inventory until the next GC.
+        const reclamation = if (request.scope == .target_activation)
+            (try activation_pin.tryReclaim(io, source_path)) orelse continue
+        else
+            null;
+        defer if (reclamation) |file| file.close(io);
         const tombstone_name = try std.fmt.allocPrint(alloc, "{s}{s}", .{ tombstone_prefix, candidate.generation });
         defer alloc.free(tombstone_name);
         const tombstone_path = try std.fs.path.join(alloc, &.{ generations_root, tombstone_name });
@@ -646,6 +655,9 @@ test "storage.hot_standby local generation gc crash between paired and raw delet
         defer alloc.free(generation);
         const raw_path = try prepareGeneration(alloc, root, generation);
         defer alloc.free(raw_path);
+        const receipt = try std.fs.path.join(alloc, &.{ raw_path, activation_pin.generation_receipt_name });
+        defer alloc.free(receipt);
+        try writeTestFile(receipt, generation);
         const live_path = try pairedGenerationPath(alloc, root, generation);
         defer alloc.free(live_path);
         const live_payload = try std.fs.path.join(alloc, &.{ live_path, "runtime/payload" });

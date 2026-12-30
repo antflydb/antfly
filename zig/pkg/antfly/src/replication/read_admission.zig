@@ -42,22 +42,57 @@ pub const HotStandbyReadGate = union(enum) {
         }
     };
 
+    /// Replay may advance within a standby generation. Promotion invalidates
+    /// its outstanding reads even when a new primary could serve the request.
+    pub const Delivery = union(enum) {
+        primary: PrimaryStatement,
+        stale: ?struct {
+            state: *const hot_standby_public_gate_state.State,
+            generation: u64,
+            role: hot_standby_public_gate_state.Role,
+        },
+
+        pub fn validate(self: @This()) !void {
+            switch (self) {
+                .primary => |proof| try proof.validate(),
+                .stale => |binding| if (binding) |proof| {
+                    if (proof.generation != proof.state.currentGeneration() or proof.role != proof.state.currentRole())
+                        return error.HAReadRequiresPrimary;
+                    try proof.state.checkRead(.{ .consistency = .stale_ok });
+                    if (proof.role != proof.state.currentRole() or proof.generation != proof.state.currentGeneration())
+                        return error.HAReadRequiresPrimary;
+                },
+            }
+        }
+    };
+
+    pub fn admitDelivery(self: HotStandbyReadGate, consistency: ReadConsistency) !Delivery {
+        const state = switch (self) {
+            .standby => {
+                // This non-promoting adapter has no shared role state. Do
+                // not retain a mutable Standby pointer past admission.
+                try self.check(consistency);
+                return .{ .stale = null };
+            },
+            .shared => |published| published,
+        };
+        const generation = state.currentGeneration();
+        const role = state.currentRole();
+        const proof: Delivery = if (consistency == .stale and role != .primary)
+            .{ .stale = .{ .state = state, .generation = generation, .role = role } }
+        else
+            .{ .primary = .{ .state = state, .generation = generation } };
+        try proof.validate();
+        return proof;
+    }
+
     /// A stale read can pass the deployment gate without acquiring primary
     /// authority. Such a read must keep using the standby's existing path.
     pub fn admitStatement(self: HotStandbyReadGate, consistency: ReadConsistency) !?PrimaryStatement {
-        const proof: PrimaryStatement = switch (self) {
-            .standby => {
-                try self.check(consistency);
-                return null;
-            },
-            .shared => |state| .{ .state = state, .generation = state.currentGeneration() },
+        return switch (try self.admitDelivery(consistency)) {
+            .primary => |proof| proof,
+            .stale => null,
         };
-        if (consistency == .stale and proof.state.currentRole() != .primary) {
-            try self.check(consistency);
-            return null;
-        }
-        try proof.validate();
-        return proof;
     }
 
     pub fn check(self: HotStandbyReadGate, consistency: ReadConsistency) !void {

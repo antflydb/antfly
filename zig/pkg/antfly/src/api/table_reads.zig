@@ -4953,19 +4953,39 @@ pub const ProvisionedTableReadSource = struct {
         pages: table_read_source.RelationalReadView.Controlled = undefined,
         alloc: std.mem.Allocator,
         prepared: PreparedSpanRead,
+        admission: ?HotStandbyReadGate.Delivery,
         view: @import("antfly_local_sources").api_table_read_source.RelationalReadView,
 
         fn countRows(ptr: *anyopaque) !?u64 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            return self.view.countRows();
+            if (self.admission) |proof| try proof.validate();
+            const count = try self.view.countRows();
+            if (self.admission) |proof| try proof.validate();
+            return count;
         }
         fn next(ptr: *anyopaque, alloc: std.mem.Allocator, limit: u32, request: *const table_read_source.RelationalReadView.RequestContext) !table_read_source.RelationalReadView.Page {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            return self.view.nextControlled(alloc, limit, request);
+            if (self.admission) |proof| try proof.validate();
+            var page = try self.view.nextControlled(alloc, limit, request);
+            errdefer page.deinit();
+            if (self.admission) |proof| try proof.validate();
+            return page;
         }
         fn normalize(ptr: *anyopaque, alloc: std.mem.Allocator, writes: []const db_mod.types.BatchWrite) ![]db_mod.types.BatchWrite {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            return self.view.normalize(alloc, writes);
+            if (self.admission) |proof| try proof.validate();
+            const result = try self.view.normalize(alloc, writes);
+            errdefer {
+                for (result) |row| {
+                    alloc.free(row.key);
+                    alloc.free(row.value);
+                    for (row.json_null_fields) |field| alloc.free(field);
+                    if (row.json_null_fields.len != 0) alloc.free(row.json_null_fields);
+                }
+                alloc.free(result);
+            }
+            if (self.admission) |proof| try proof.validate();
+            return result;
         }
         fn close(ptr: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
@@ -4977,7 +4997,7 @@ pub const ProvisionedTableReadSource = struct {
 
     fn openRelationalRead(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, from: []const u8, to: []const u8, opts: db_mod.types.ScanOptions, consistency: raft_mod.ReadConsistency) !?@import("antfly_local_sources").api_table_read_source.RelationalReadView {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
-        try self.ensureHotStandbyReadAllowed(consistency);
+        const admission = if (self.hot_standby_read_gate) |gate| try gate.admitDelivery(consistency) else null;
         if (self.distributed_router != null) {
             const Single = struct {
                 alloc: std.mem.Allocator,
@@ -5016,7 +5036,7 @@ pub const ProvisionedTableReadSource = struct {
             const combined = try self.openCoordinatedRelationalRead(alloc, &prepared, table, from, to, opts);
             errdefer combined.deinit();
             const retained = try alloc.create(RetainedSingleOwnerRead);
-            retained.* = .{ .alloc = alloc, .prepared = prepared, .view = combined };
+            retained.* = .{ .alloc = alloc, .prepared = prepared, .admission = admission, .view = combined };
             transferred = true;
             return retained.pages.bind(retained, &.{ .count_rows = RetainedSingleOwnerRead.countRows, .next = RetainedSingleOwnerRead.next, .close = RetainedSingleOwnerRead.close, .normalize = RetainedSingleOwnerRead.normalize }, combined.text_filter_digest, combined.required_indexes_digest);
         }
@@ -5024,7 +5044,7 @@ pub const ProvisionedTableReadSource = struct {
         const view = (try local_source.openRelationalReadGroupLocal(alloc, prepared.group_ids[0], table, from, to, opts, .stale)) orelse return null;
         errdefer view.deinit();
         const retained = try alloc.create(RetainedSingleOwnerRead);
-        retained.* = .{ .alloc = alloc, .prepared = prepared, .view = view };
+        retained.* = .{ .alloc = alloc, .prepared = prepared, .admission = admission, .view = view };
         transferred = true;
         return retained.pages.bind(retained, &.{ .count_rows = RetainedSingleOwnerRead.countRows, .next = RetainedSingleOwnerRead.next, .close = RetainedSingleOwnerRead.close, .normalize = RetainedSingleOwnerRead.normalize }, view.text_filter_digest, view.required_indexes_digest);
     }
@@ -6831,23 +6851,23 @@ pub const ProvisionedTableReadSource = struct {
         const self: *ProvisionedTableReadSource = @ptrCast(@alignCast(ptr));
         try validateDecisionRequest(alloc, req, self.decision_registry);
         if (self.hot_standby_read_gate) |gate| {
-            const primary = try gate.admitStatement(consistency) orelse {
-                // Explicit stale admission preserves the existing standby
-                // path. Only a primary may acquire a standalone cohort.
+            var handoff = ReadHandoff{ .admission = try gate.admitDelivery(consistency) };
+            const sink = handoff.wrap(requested_delivery);
+            const response = if (handoff.admission == .stale) blk: {
+                // Preserve standby execution without granting a primary
+                // cohort. Both paths revalidate before publishing results.
                 var stale = self.*;
                 if (stale.local_read_source) |*local| local.standalone_statement_owner = false;
-                return stale.queryAdmitted(alloc, table_name, req, consistency, requested_delivery);
-            };
-            var handoff = PrimaryHandoff{ .primary = primary };
-            const response = try self.queryAdmitted(alloc, table_name, req, consistency, handoff.wrap(requested_delivery));
+                break :blk try stale.queryAdmitted(alloc, table_name, req, consistency, sink);
+            } else try self.queryAdmitted(alloc, table_name, req, consistency, sink);
             return handoff.finish(alloc, response);
         }
         return self.queryAdmitted(alloc, table_name, req, consistency, requested_delivery);
     }
 
-    const PrimaryHandoff = struct {
+    const ReadHandoff = struct {
         const Delivery = @import("antfly_local_sources").api_query_response.Delivery;
-        primary: HotStandbyReadGate.PrimaryStatement,
+        admission: HotStandbyReadGate.Delivery,
         parent: ?Delivery.Authorization = null,
 
         fn wrap(self: *@This(), requested: ?Delivery) ?Delivery {
@@ -6859,21 +6879,21 @@ pub const ProvisionedTableReadSource = struct {
 
         fn check(raw: *anyopaque) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            try self.primary.validate();
+            try self.admission.validate();
             if (self.parent) |parent| {
                 try parent.revalidate();
-                try self.primary.validate();
+                try self.admission.validate();
             }
         }
 
         fn finish(self: *@This(), alloc: std.mem.Allocator, response: ?query_api.QueryResponse) !?query_api.QueryResponse {
             var page = response orelse {
-                try self.primary.validate();
+                try self.admission.validate();
                 return null;
             };
             errdefer page.deinit(alloc);
             // Synchronous consumers validated before their first byte.
-            if (page.delivered_bytes == null) try self.primary.validate();
+            if (page.delivered_bytes == null) try self.admission.validate();
             return page;
         }
     };
@@ -12509,7 +12529,7 @@ test "retained read client search cohort forwards published pins only from a cap
 test "retained read client search cohort verifies the hot standby primary at delivery" {
     const State = @import("../storage/hot_standby/public_gate_state.zig").State;
     const Primary = @import("../replication/hot_standby/primary.zig").Primary;
-    const Handoff = ProvisionedTableReadSource.PrimaryHandoff;
+    const Handoff = ProvisionedTableReadSource.ReadHandoff;
     const Test = struct {
         state: *State,
         deny: bool = true,
@@ -12536,12 +12556,17 @@ test "retained read client search cohort verifies the hot standby primary at del
     try std.testing.expect(try gate.admitStatement(.stale) == null);
     try std.testing.expectError(error.HAReadRequiresPrimary, gate.admitStatement(.read_index));
 
+    var stale = Handoff{ .admission = try gate.admitDelivery(.stale) };
+    state.publishStandbyProgress(.{ .received_lsn = 9, .applied_lsn = 8, .safe_read_lsn = 8 });
+    try stale.admission.validate();
     var primary: Primary = undefined; // The read gate never dereferences a mutable primary.
     state.beginPromotion();
+    try std.testing.expectError(error.HAReadRequiresPrimary, stale.admission.validate());
     try std.testing.expectError(error.HAReadRequiresPrimary, gate.admitStatement(.stale));
     state.publishPrimary(&primary, false);
-    var prior = Handoff{ .primary = (try gate.admitStatement(.read_index)).? };
-    try prior.primary.validate();
+    try std.testing.expectError(error.HAReadRequiresPrimary, stale.finish(a, .{ .json = try a.dupe(u8, "{}") }));
+    var prior = Handoff{ .admission = try gate.admitDelivery(.read_index) };
+    try prior.admission.validate();
     state.beginPromotion();
     state.publishPrimary(&primary, false);
     try std.testing.expectError(error.HAReadRequiresPrimary, prior.finish(a, .{ .json = try a.dupe(u8, "{}") }));
@@ -12552,7 +12577,7 @@ test "retained read client search cohort verifies the hot standby primary at del
     state.publishExternalAuthority(false);
     try std.testing.expectError(error.HAReadRequiresPrimary, checked.validate());
     state.publishExternalAuthority(true);
-    var current = Handoff{ .primary = (try gate.admitStatement(.read_index)).? };
+    var current = Handoff{ .admission = try gate.admitDelivery(.read_index) };
     var fixture = Test{ .state = &state };
     const delivery = current.wrap(.{
         .ptr = &fixture,
@@ -37131,6 +37156,20 @@ fn implementationTests() type {
                 std.Io.Limit.limited(threaded_io_limits.service),
                 cache.threaded.concurrent_limit,
             );
+        }
+
+        test "protected owner-local statement pins across storage.hot_standby replay and promotion" {
+            var catalog = MutableReadTopologyCatalog{};
+            var tracker = TopologyReadAdmissionTracker{ .catalog = &catalog };
+            var routed = ProvisionedTableReadSource{
+                .replica_root_dir = "unused",
+                .catalog = catalog.iface(),
+                .read_safety_barrier = raft_mod.read_gate.alreadyReadSafeBarrier(),
+                .prepare_for_read = tracker.iface(),
+            };
+            try @import("standby_reader_test.zig").run(&routed);
+            try std.testing.expectEqual(0, tracker.active);
+            try std.testing.expectEqual(tracker.begins, tracker.ends);
         }
 
         test "protected owner-local statement pins survive SQL forks and release on failed admission" {

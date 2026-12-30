@@ -7854,6 +7854,14 @@ pub fn runFromIterator(
         hot_standby_role_requested,
         hot_standby_startup_expectation != null,
     );
+    // Acquire before validating ACTIVE, so the offline collector cannot
+    // remove the raw/live pair between validation and opening the replicas.
+    // Release only after every server, statement and physical owner drains.
+    const generation_pin = if (hot_standby_startup_expectation) |expectation|
+        try @import("../storage/hot_standby/activation_pin.zig").retain(alloc, setup_io.io(), expectation.target_root, expectation.expected.generation)
+    else
+        null;
+    defer if (generation_pin) |file| file.close(setup_io.io());
     const hot_standby_startup_checkpoint_lsn = if (hot_standby_startup_expectation) |expectation| blk: {
         if (comptime control_only_storage_sources) {
             const request_json = try std.json.Stringify.valueAlloc(alloc, expectation, .{});
