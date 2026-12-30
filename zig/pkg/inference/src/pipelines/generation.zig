@@ -5511,6 +5511,21 @@ pub const NativeGenerationPipeline = struct {
         allow_resident_greedy: bool,
     ) !PrefillOutput {
         if (prepared.plan.tokenCount() != seq_len or !decode_state.isPaged()) return error.InvalidPreparedPrompt;
+        if (self.plannedQwen3VlPrefillServes(prepared, seq_len, decode_state, config)) {
+            const assembled = prepared.input_embeddings orelse return error.InvalidPreparedPrompt;
+            prepared.input_embeddings = null;
+            const resident = try self.cb.ensureDeviceResidentOwned(assembled);
+            prepared.input_embeddings = resident;
+            debugGenerationStage("prepared qwen3vl prefill planned rows={d} deepstack_layers={d}", .{ seq_len, prepared.deepstack_layer_count });
+            return self.executePrefill(prepared.token_ids[0..seq_len], seq_len, 0, decode_state, config, allow_resident_greedy, false, .{
+                .embeddings = resident,
+                .ple_ids = prepared.token_ids[0..seq_len],
+                .mrope_positions = prepared.plan.mrope_positions,
+                .visual_mask = prepared.plan.visual_token_mask,
+                .deepstack = if (prepared.deepstack_layer_count != 0) prepared.deepstack_embeddings else null,
+                .deepstack_layer_count = prepared.deepstack_layer_count,
+            });
+        }
         const route = try decoder_prefill.PositionedRoute.select(
             self.prepared_qwen_prefill_chunk_rows,
             self.qwen_prefill_batch != null,
@@ -6873,6 +6888,14 @@ pub const NativeGenerationPipeline = struct {
         ple_ids: []const i64,
         /// Runs `[first, end)` that see each other on sliding layers.
         visible_spans: ?[]const [2]u32 = null,
+        /// Qwen3-VL: every row's three M-RoPE position axes, axis-major
+        /// (`[3 * prompt]`), which rows are visual, and the DeepStack rows
+        /// added to the first `deepstack_layer_count` layers' visual rows
+        /// (`[layers][visual rows][hidden]`).
+        mrope_positions: ?[]const u32 = null,
+        visual_mask: ?[]const bool = null,
+        deepstack: ?[]const f32 = null,
+        deepstack_layer_count: usize = 0,
 
         /// The spans that reach into rows `[start, end)`, or null. A chunk
         /// never splits a span (`prefillChunkLimit`).
@@ -6883,6 +6906,55 @@ pub const NativeGenerationPipeline = struct {
             var last = first;
             while (last < runs.len and runs[last][0] < end) last += 1;
             return if (last == first) null else runs[first..last];
+        }
+    };
+
+    /// One planned chunk's rows of a Qwen3-VL prompt's positioned inputs
+    /// (`PreparedPromptRows.mrope_positions` and the rest): its positions
+    /// axis-major, its visual mask, and its visual rows' DeepStack rows of
+    /// each layer. A chunk without visual rows carries no mask.
+    const PositionedChunk = struct {
+        positions: ?[]u32 = null,
+        visual_mask: ?[]const bool = null,
+        deepstack: ?[]f32 = null,
+        deepstack_layer_count: usize = 0,
+
+        fn init(allocator: std.mem.Allocator, prepared: ?PreparedPromptRows, start: usize, end: usize, hidden_size: usize) !PositionedChunk {
+            const rows = prepared orelse return .{};
+            const all_positions = rows.mrope_positions orelse return .{};
+            const prompt = all_positions.len / 3;
+            if (all_positions.len != 3 * prompt or end > prompt) return error.InvalidQwen3VlMropeShape;
+            const count = end - start;
+            var out = PositionedChunk{ .positions = try allocator.alloc(u32, 3 * count) };
+            errdefer out.deinit(allocator);
+            for (0..3) |axis| @memcpy(out.positions.?[axis * count ..][0..count], all_positions[axis * prompt + start ..][0..count]);
+            const mask = rows.visual_mask orelse return out;
+            if (mask.len != prompt) return error.InvalidPreparedPrompt;
+            var before: usize = 0;
+            for (mask[0..start]) |visual| before += @intFromBool(visual);
+            var inside: usize = 0;
+            for (mask[start..end]) |visual| inside += @intFromBool(visual);
+            if (inside == 0 or rows.deepstack_layer_count == 0) return out;
+            var total: usize = before + inside;
+            for (mask[end..]) |visual| total += @intFromBool(visual);
+            const features = rows.deepstack orelse return error.InvalidDeepstackContext;
+            const stride = total * hidden_size;
+            if (features.len != stride * rows.deepstack_layer_count) return error.InvalidDeepstackContext;
+            const chunk_stride = inside * hidden_size;
+            const packed_rows = try allocator.alloc(f32, chunk_stride * rows.deepstack_layer_count);
+            for (0..rows.deepstack_layer_count) |layer| {
+                @memcpy(packed_rows[layer * chunk_stride ..][0..chunk_stride], features[layer * stride + before * hidden_size ..][0..chunk_stride]);
+            }
+            out.visual_mask = mask[start..end];
+            out.deepstack = packed_rows;
+            out.deepstack_layer_count = rows.deepstack_layer_count;
+            return out;
+        }
+
+        fn deinit(self: *PositionedChunk, allocator: std.mem.Allocator) void {
+            if (self.positions) |values| allocator.free(values);
+            if (self.deepstack) |values| allocator.free(values);
+            self.* = .{};
         }
     };
 
@@ -6945,6 +7017,16 @@ pub const NativeGenerationPipeline = struct {
         try std.testing.expect(PreparedPromptRows.chunkSpans(&spans, 20, 24) == null);
     }
 
+    /// Whether a Qwen3-VL media prompt takes planned prefill chunks with its
+    /// M-RoPE positions and DeepStack rows, then planned decode.
+    fn plannedQwen3VlPrefillServes(self: *const NativeGenerationPipeline, prepared: *const qwen3vl_projector.PreparedPrompt, seq_len: usize, decode_state: *const NativeDecodeState, config: GenerationConfig) bool {
+        if (self.gpt_config.family != .qwen3_vl or self.cb.kind() != .metal or !self.plainKvEnabled() or self.compiledWholeModel()) return false;
+        if (self.qwen_prefill_batch != null or (self.draft_cb != null and !plannedRoundsRequested(config))) return false;
+        if (prepared.input_embeddings == null or prepared.token_ids.len < seq_len or prepared.plan.mrope_positions.len != 3 * seq_len) return false;
+        if (prepared.plan.visual_token_mask.len != seq_len) return false;
+        return decode_state.isPaged() and seq_len > 1 and decode_state.total_tokens == 0;
+    }
+
     /// Whether a prepared media prompt takes planned prefill chunks over the
     /// sequence's paged KV (the text route's `plannedPrefillServes`), and
     /// then planned decode steps.
@@ -6980,7 +7062,9 @@ pub const NativeGenerationPipeline = struct {
         if (decode_state.kvView()) |view| {
             if (view.position_offset != 0) return false;
         } else if (decode_state.total_tokens != 0) return false;
-        if (decode_state.selection_capture_enabled or (decode_state.qwen3vl_mrope_position_delta orelse 0) != 0) return false;
+        // A Qwen3-VL prompt's chunks carry their positions; its delta shifts
+        // only the text decoded after them.
+        if (decode_state.selection_capture_enabled or ((decode_state.qwen3vl_mrope_position_delta orelse 0) != 0 and self.gpt_config.family != .qwen3_vl)) return false;
         // A prompt-cache hit's attached prefix is the sequence's first rows,
         // which the views read as any earlier chunk's.
         if (request.capture_hidden or request.compact_selected or request.exact_repeat_probe) return false;
@@ -7019,7 +7103,20 @@ pub const NativeGenerationPipeline = struct {
         } else null;
         defer if (part) |tensor| self.cb.free(tensor);
         const spans = if (prepared) |rows| PreparedPromptRows.chunkSpans(rows.visible_spans, start, end) else null;
-        const ctx = gpt_arch.DecodeContext{ .total_sequence_len = end, .query_sequence_len = chunk.len, .kv_sequence_len = end, .plain_kv = &plain.cache, .position_delta = plain.position_delta, .visible_spans = spans };
+        var positioned = try PositionedChunk.init(self.allocator, prepared, start, end, self.gpt_config.hidden_size);
+        defer positioned.deinit(self.allocator);
+        const ctx = gpt_arch.DecodeContext{
+            .total_sequence_len = end,
+            .query_sequence_len = chunk.len,
+            .kv_sequence_len = end,
+            .plain_kv = &plain.cache,
+            .position_delta = plain.position_delta,
+            .visible_spans = spans,
+            .mrope_positions = positioned.positions,
+            .qwen3vl_visual_mask = positioned.visual_mask,
+            .qwen3vl_deepstack_embeddings = positioned.deepstack,
+            .qwen3vl_deepstack_layer_count = positioned.deepstack_layer_count,
+        };
         const plan = plain.plan;
         // A chunk's first recording asks each optional entry: assuming the
         // answer would rerun the whole chunk for each entry that declines.
@@ -7029,7 +7126,7 @@ pub const NativeGenerationPipeline = struct {
         var forward = plan.backend();
         var attempt: usize = 0;
         while (true) : (attempt += 1) {
-            plan.beginStepShifted(plan_mod.key("gpt-plain-prefill", &.{ chunk.len, @backingInt(request.output_intent), @intFromBool(part != null), if (spans) |runs| runs.len else 0 }), start, end, plain.position_delta);
+            plan.beginStepShifted(plan_mod.key("gpt-plain-prefill", &.{ chunk.len, @backingInt(request.output_intent), @intFromBool(part != null), if (spans) |runs| runs.len else 0, @intFromBool(positioned.positions != null), @intFromBool(positioned.deepstack != null) }), start, end, plain.position_delta);
             const failure: anyerror = blk: {
                 const input: gpt_arch.PlainKvPrefillInput = if (part) |tensor| .{ .embeddings = .{
                     .hidden = plan.adoptAs(tensor, plan_mod.key("gpt-plain-prefill-rows", &.{})) catch |err| break :blk err,
