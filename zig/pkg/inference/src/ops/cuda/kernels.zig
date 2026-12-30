@@ -10084,12 +10084,31 @@ pub const KernelModule = struct {
     /// decode schedule. With device step words (`decode_scalars`) the length
     /// is read on the device and the grid covers the cache's capacity, so a
     /// relaunched step keeps its arguments. False where it does not apply.
+    var shared_decode_declines_logged: u8 = 0;
+    /// Under `ANTFLY_INFERENCE_PLAN_STATS=1`, why the first few one-row
+    /// decodes did not take the shared decode attention.
+    fn noteSharedDecodeDecline(reason: []const u8, r: *const GqaAttentionRequest) void {
+        if (shared_decode_declines_logged >= 16) return;
+        const value = platform.env.getenv("ANTFLY_INFERENCE_PLAN_STATS") orelse return;
+        if (!std.mem.eql(u8, value, "1")) return;
+        shared_decode_declines_logged += 1;
+        std.log.info("cuda shared decode declined: {s} (capacity={d} kv_len={d} device_len={} scratch_bytes={d} needed={d})", .{
+            reason,                                                                                                                        r.physical_token_capacity, r.kv_seq_len, r.decode_scalars.ptr != 0, r.shared_scratch.len,
+            sharedDecodeScratchBytes(r.num_heads, r.head_dim, if (r.decode_scalars.ptr != 0) r.physical_token_capacity else r.kv_seq_len),
+        });
+    }
+
     fn launchSharedDecode(self: *KernelModule, ctx: *context_mod.CudaContext, r: *const GqaAttentionRequest) driver_mod.Error!bool {
         const partial = self.decode_attention_f16_partial orelse return false;
         const combine = self.decode_attention_f16_combine orelse return false;
+        if (r.shared_scratch.ptr == 0 and r.q_seq_len == 1) noteSharedDecodeDecline("no shared scratch", r);
         if (r.shared_scratch.ptr == 0 or r.batch != 1 or r.q_seq_len != 1 or r.format != 2 or r.value_format != 2 or
             r.base_key_row_bytes != r.key_row_bytes or r.mask_len != 0 or r.bias_mode != 0 or r.num_kv_heads == 0 or r.num_heads % r.num_kv_heads != 0 or
-            r.head_dim < 32 or r.head_dim > 512 or !std.math.isPowerOfTwo(r.head_dim) or r.kv_position_offset != 0) return false;
+            r.head_dim < 32 or r.head_dim > 512 or !std.math.isPowerOfTwo(r.head_dim) or r.kv_position_offset != 0)
+        {
+            if (r.shared_scratch.ptr != 0 and r.q_seq_len == 1) noteSharedDecodeDecline("request shape", r);
+            return false;
+        }
         const row = r.num_kv_heads * r.head_dim * 2;
         if (r.key_row_bytes != row or r.value_row_bytes != row) return false;
         const device_len = r.decode_scalars.ptr != 0;
@@ -10098,8 +10117,14 @@ pub const KernelModule = struct {
         const longest = if (device_len) r.physical_token_capacity else r.kv_seq_len;
         const chunks = @max(1, (longest + shared_decode_chunk_keys - 1) / shared_decode_chunk_keys);
         // The combine keeps one weight per chunk in shared memory.
-        if (chunks > shared_decode_max_chunks) return false;
-        if (r.shared_scratch.len < sharedDecodeScratchBytes(r.num_heads, r.head_dim, longest)) return false;
+        if (chunks > shared_decode_max_chunks) {
+            noteSharedDecodeDecline("too many chunks", r);
+            return false;
+        }
+        if (r.shared_scratch.len < sharedDecodeScratchBytes(r.num_heads, r.head_dim, longest)) {
+            noteSharedDecodeDecline("shared scratch smaller than the capacity", r);
+            return false;
+        }
         const Params = extern struct { kv_len: u32, heads: u32, kv_heads: u32, head_dim: u32, key_row: u32, value_row: u32, page_size: u32, page_unit: u32, window: u32, chunks: u32, scale: f32, device_len: u32, group_heads: u32 = 1, reserved: [3]u32 = .{ 0, 0, 0 } };
         var params: Params = .{
             .kv_len = try toU32(if (device_len) 0 else r.kv_seq_len),

@@ -15682,9 +15682,15 @@ const TempAllocPolicy = enum { required, optional, scoped };
 /// The shared decode attention's partials for `tokens` keys, or an empty
 /// buffer (the launch takes another kernel) when it would have to grow
 /// during capture.
-/// The shortest cache the shared decode scratch is sized for, so a step
-/// recorded before the cache grows past it still has its partials.
-const shared_decode_min_tokens: usize = 8192;
+/// The cache the shared decode scratch is sized for: the longest the kernel
+/// serves (its combine holds 1,024 chunk weights), so a layer that grows
+/// after a step was recorded never needs more partials during a capture.
+/// Sized at 8,192 keys, a layer that doubled past them (LightOnOCR-3 at 8,704
+/// keys after its planned steps' first reserve ahead) found no scratch in the
+/// captured step, which then took the slower wide kernel at every relaunch.
+/// The buffer is one per backend: heads x 1,024 x (head_dim + 2) floats,
+/// 8.1 MiB for 8 heads of 256.
+const shared_decode_min_tokens: usize = kernels_mod.KernelModule.shared_decode_max_chunks * kernels_mod.KernelModule.shared_decode_chunk_keys;
 
 fn sharedDecodeScratch(self: *CudaCompute, heads: usize, head_dim: usize, tokens: usize) !buffer_mod.DeviceBuffer {
     const bytes = kernels_mod.KernelModule.sharedDecodeScratchBytes(heads, head_dim, tokens);
@@ -64972,4 +64978,28 @@ test "CUDA argmaxTokenTensor chooses the greedy id on the device, suppressed ids
         try std.testing.expectEqual(case.want, std.mem.readInt(i32, bytes[0..4], .little));
     }
     try std.testing.expectEqual(@as(usize, 2), compute.greedy_suppress.count);
+}
+
+test "CUDA shared decode scratch covers a layer that grows after its step was captured" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    var compute = CudaCompute.init(std.testing.allocator) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
+    };
+    defer compute.deinit();
+    const heads = 8;
+    const head_dim = 256;
+    // Prefill sizes the scratch for the first layer capacity it sees.
+    const first = try sharedDecodeScratch(&compute, heads, head_dim, @max(4352, shared_decode_min_tokens));
+    try std.testing.expect(first.ptr != 0);
+    // A captured step after the layer doubled to 8,704 keys, and one at the
+    // kernel's longest cache, still find partials (the launch then takes
+    // `launchSharedDecode`, which declines only on an empty or short scratch).
+    compute.debug_cuda_graph_capture_active = true;
+    defer compute.debug_cuda_graph_capture_active = false;
+    for ([_]usize{ 8704, 131_072 }) |capacity| {
+        const scratch = try sharedDecodeScratch(&compute, heads, head_dim, @max(capacity, shared_decode_min_tokens));
+        try std.testing.expectEqual(first.ptr, scratch.ptr);
+        try std.testing.expect(scratch.len >= kernels_mod.KernelModule.sharedDecodeScratchBytes(heads, head_dim, capacity));
+    }
 }
