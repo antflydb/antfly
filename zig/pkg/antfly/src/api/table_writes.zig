@@ -6591,15 +6591,40 @@ pub const BoundTableWriteSource = @import("antfly_local_sources").api_local_tabl
 /// Session recovery can run on a gateway that hosts no coordinator replica.
 /// Follow the same participant route as commit and preserve a failed reply so
 /// the session cannot retire its acknowledgement before the coordinator does.
+fn coordinatorParticipantId(alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, lineage: ?[16]u8) ![]u8 {
+    if (lineage) |id| {
+        const Member = @import("antfly_local_sources").api_local_transaction_contract.StatementMember;
+        return (Member{ .group_id = group_id, .lineage = id }).allocId(alloc);
+    }
+    return distributed_txn.participantIdForGroup(alloc, table_name, group_id);
+}
+
+test "durable transaction sessions retain terminal commit coordinator handoff with an explicit statement roster" {
+    const a = std.testing.allocator;
+    const contract = @import("antfly_local_sources").api_local_transaction_contract;
+    const ordinary = try coordinatorParticipantId(a, 7001, "docs", null);
+    defer a.free(ordinary);
+    try std.testing.expectEqualStrings("table2:00000004:docs:7001", ordinary);
+    const typed = try coordinatorParticipantId(a, 7001, "docs", @splat(7));
+    defer a.free(typed);
+    try std.testing.expectEqualDeep(contract.StatementMember{ .group_id = 7001, .lineage = @splat(7) }, contract.StatementMember.parse(typed).?);
+    try std.testing.expectError(error.InvalidTimelineOwner, coordinatorParticipantId(a, 7001, "docs", @splat(0)));
+}
+
 fn acknowledgeHostedCoordinator(
     worker: distributed_txn.ParticipantWorker,
     alloc: std.mem.Allocator,
     txn_id: db_mod.types.TxnId,
     group_id: u64,
     table_name: []const u8,
+    lineage: ?[16]u8,
 ) !?void {
-    const participant = try distributed_txn.participantIdForGroup(alloc, table_name, group_id);
+    const participant = try coordinatorParticipantId(alloc, group_id, table_name, lineage);
     defer alloc.free(participant);
+    if (lineage != null) {
+        try worker.acknowledgeManyGroup(alloc, group_id, table_name, .{ .txn_id = txn_id, .participants = &.{participant} });
+        return {};
+    }
     try worker.acknowledgeGroup(alloc, group_id, table_name, .{
         .txn_id = txn_id,
         .participant = participant,
@@ -23665,14 +23690,15 @@ pub const ProvisionedTableWriteSource = struct {
         txn_id: db_mod.types.TxnId,
         coordinator_group_id: u64,
         coordinator_table_name: []const u8,
+        coordinator_lineage: ?[16]u8,
     ) !?void {
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         if (self.hosted_transaction_worker) |hosted| {
             try enforceReplicationWriteGateOptional(self.replication_write_gate);
             var worker = hosted;
-            return acknowledgeHostedCoordinator(worker.worker(), alloc, txn_id, coordinator_group_id, coordinator_table_name);
+            return acknowledgeHostedCoordinator(worker.worker(), alloc, txn_id, coordinator_group_id, coordinator_table_name, coordinator_lineage);
         }
-        const participant = try distributed_txn.participantIdForGroup(alloc, coordinator_table_name, coordinator_group_id);
+        const participant = try coordinatorParticipantId(alloc, coordinator_group_id, coordinator_table_name, coordinator_lineage);
         defer alloc.free(participant);
         return try self.source().txnAcknowledgeGroupLocal(
             alloc,
@@ -28593,11 +28619,12 @@ pub const HostedProvisionedTableWriteSource = struct {
         txn_id: db_mod.types.TxnId,
         coordinator_group_id: u64,
         coordinator_table_name: []const u8,
+        coordinator_lineage: ?[16]u8,
     ) !?void {
         const self: *HostedProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         var worker = distributed_txn.HostedParticipantWorker.init(self.catalog, self.router, self.source(), self.executor);
         _ = worker.withInternalServiceAuth(self.internal_service_secret, self.internal_service_issuer);
-        return acknowledgeHostedCoordinator(worker.worker(), alloc, txn_id, coordinator_group_id, coordinator_table_name);
+        return acknowledgeHostedCoordinator(worker.worker(), alloc, txn_id, coordinator_group_id, coordinator_table_name, coordinator_lineage);
     }
 
     fn commitHostedTransaction(

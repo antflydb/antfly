@@ -463,11 +463,11 @@ pub const Coordinator = struct {
             },
             .committed => |committed| {
                 const status = transactions.terminalCommitStatusForOutcome(committed.propagation_pending, committed.visibility_pending, committed.visibility_retry_pending, committed.visibility_repair_required);
-                _ = (server.txn_sessions.recordTerminalCommitWithRepair(alloc, id, status, committed.visibility_repair_required, committed.coordinator_group_id, committed.coordinator_table_name) catch return .{ .outcome = .committed_pending, .reconciliation_id = id }) orelse return .{ .outcome = .committed_pending, .reconciliation_id = id };
+                _ = (server.txn_sessions.recordTerminalResult(alloc, id, status, committed.visibility_repair_required, committed, null) catch return .{ .outcome = .committed_pending, .reconciliation_id = id }) orelse return .{ .outcome = .committed_pending, .reconciliation_id = id };
                 if (status == .committed) {
                     if (committed.coordinator_group_id) |group| {
                         const table = committed.coordinator_table_name orelse return .{ .outcome = .committed_pending, .reconciliation_id = id };
-                        _ = (source.acknowledgeTransactionCommit(alloc, id, group, table) catch return .{ .outcome = .committed_pending, .reconciliation_id = id }) orelse return .{ .outcome = .committed_pending, .reconciliation_id = id };
+                        _ = (source.acknowledgeTransactionCommitWithLineage(alloc, id, group, table, committed.coordinator_lineage) catch return .{ .outcome = .committed_pending, .reconciliation_id = id }) orelse return .{ .outcome = .committed_pending, .reconciliation_id = id };
                         _ = (server.txn_sessions.markTerminalCoordinatorAcknowledged(alloc, id) catch return .{ .outcome = .committed_pending, .reconciliation_id = id }) orelse return .{ .outcome = .committed_pending, .reconciliation_id = id };
                     }
                 }

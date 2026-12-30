@@ -284,6 +284,7 @@ pub const TableWriteSource = struct {
             txn_id: db_mod.types.TxnId,
             coordinator_group_id: u64,
             coordinator_table_name: []const u8,
+            coordinator_lineage: ?[16]u8,
         ) anyerror!?void = null,
         batch: *const fn (
             ptr: *anyopaque,
@@ -1279,8 +1280,19 @@ pub const TableWriteSource = struct {
         coordinator_group_id: u64,
         coordinator_table_name: []const u8,
     ) !?void {
+        return self.acknowledgeTransactionCommitWithLineage(alloc, txn_id, coordinator_group_id, coordinator_table_name, null);
+    }
+
+    pub fn acknowledgeTransactionCommitWithLineage(
+        self: TableWriteSource,
+        alloc: std.mem.Allocator,
+        txn_id: db_mod.types.TxnId,
+        coordinator_group_id: u64,
+        coordinator_table_name: []const u8,
+        coordinator_lineage: ?[16]u8,
+    ) !?void {
         const fn_ptr = self.vtable.acknowledge_transaction_commit orelse return null;
-        return try BoundaryAbi.call("acknowledge_transaction_commit", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, txn_id, coordinator_group_id, coordinator_table_name });
+        return try BoundaryAbi.call("acknowledge_transaction_commit", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, txn_id, coordinator_group_id, coordinator_table_name, coordinator_lineage });
     }
 
     pub fn replicatedBatchGroupLocal(

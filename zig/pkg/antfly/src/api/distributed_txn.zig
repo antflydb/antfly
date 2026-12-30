@@ -5779,6 +5779,7 @@ fn executeMultiTableCommitOnce(
             .participant_count = participants.items.len,
             .coordinator_group_id = first.group_id,
             .coordinator_table_name = first.table_name,
+            .coordinator_lineage = if (roster == .cross_table) first.route_fence.?.statement_timeline.?.lineage else null,
             .propagation_pending = true,
         } };
     }
@@ -5865,6 +5866,7 @@ fn executeMultiTableCommitOnce(
         .participant_count = participants.items.len,
         .coordinator_group_id = if (participants.items.len > 0) participants.items[0].group_id else null,
         .coordinator_table_name = if (participants.items.len > 0) participants.items[0].table_name else null,
+        .coordinator_lineage = if (roster == .cross_table) participants.items[0].route_fence.?.statement_timeline.?.lineage else null,
     };
     if (options.report_post_commit_failure) {
         // Recovery and retryable visibility remain live work even when a
