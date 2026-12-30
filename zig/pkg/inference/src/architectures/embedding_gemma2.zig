@@ -1078,7 +1078,9 @@ pub fn forwardPooledEmbeddingsCT(cb: *const ComputeBackend, allocator: std.mem.A
             if (value != 0 and value != 1) return error.InvalidAttentionMask;
             active += @intFromBool(value != 0);
         }
-        if (active < mask.len) return forwardCompactPooled(cb, allocator, cfg, embeddings, mask, batch, seq, dimensions);
+        // CUDA's text forward is the compact one (its head preparation, segment
+        // means and truncating normalize); a cohort without padding runs it too.
+        if (active < mask.len or cb.kind() == .cuda) return forwardCompactPooled(cb, allocator, cfg, embeddings, mask, batch, seq, dimensions);
     }
     return forwardEmbeddingsImpl(cb, allocator, cfg, embeddings, mask, batch, seq, dimensions, null);
 }
