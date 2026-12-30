@@ -119,7 +119,8 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // It also binds pending standby acknowledgements to their exact publisher
 // and exposes the managed WAL directory ID independently of wrapping keys.
 // Version 173 carries bounded public key alternatives on retained managed reads.
-pub const abi_version: u32 = 173;
+// Version 174 carries an optional bounded public ordering on managed range open.
+pub const abi_version: u32 = 174;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -641,6 +642,9 @@ pub const ManagedFileRangeRequest = extern struct {
     condition_count: u32 = 0,
     public_primary_keys: ?[*]const BorrowedBytes = null,
     public_primary_key_count: u32 = 0,
+    candidate_column: BorrowedBytes = .{},
+    candidate_count: u16 = 0,
+    candidate_descending: u8 = 0,
 };
 
 pub const ManagedFileRangePosition = extern struct {

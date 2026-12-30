@@ -545,6 +545,13 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .{ .root = sql_test_mod, .name = "protected-sql-planner", .filters = &.{
             "SQL relation access",
             "SQL managed hash join",
+            "SQL managed residual joins",
+            "SQL managed nested build",
+            "SQL managed join bounds",
+            "SQL managed public candidates",
+            "SQL managed qualified top K",
+            "SQL managed transparent",
+            "transparent graph relations forward order",
             "managed join stars",
             "SQL streaming joins",
             "managed SQL primary-key",

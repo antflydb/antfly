@@ -29,9 +29,15 @@ pub const Config = struct {
     max_compile_bytes: usize = 4 << 20,
     max_concurrent_compiles: usize = 4,
     compiler_limits: compiler.Limits = .{},
+    /// Before catalog binding an ordinary query can target a managed table.
+    /// Controllers with a managed grant issuer keep values out of shared ASTs.
+    managed_literals: bool = false,
 };
 pub const Key = struct {
     statement: []const u8,
+    /// An explicit managed operation can strengthen the cache default. This
+    /// bit affects retention only and never partitions parameter-only plans.
+    managed_literals: bool = false,
     principal: []const u8 = "",
     database: []const u8 = "",
     namespace: []const u8 = "",
@@ -155,7 +161,11 @@ pub const Cache = struct {
         }
         if (key.principal.len > 4096 or key.database.len > 4096 or key.namespace.len > 4096)
             return error.SqlLimitExceeded;
-        var digest = try hash(key, control);
+        // Check before either cache lookup. The same SQL bytes can occur as
+        // a standalone statement and within a managed operation. Bypasses
+        // never observe or publish another request's reusable syntax.
+        const retain = !try privateLiterals(key.statement, self.config.managed_literals or key.managed_literals, control);
+        var digest: Digest = if (retain) try hash(key, control) else @splat(0);
         defer std.crypto.secureZero(u8, &digest);
         if (control) |c| try c.checkpoint(c.ptr);
         try self.mutex.lock(io);
@@ -164,7 +174,7 @@ pub const Cache = struct {
         try self.ensureBuckets();
         const reservation = self.config.max_compile_bytes + @sizeOf(Entry);
         while (true) {
-            if (self.find(digest)) |entry| {
+            if (if (retain) self.find(digest) else null) |entry| {
                 self.counters.hits +%= 1;
                 var result = self.lease(entry);
                 self.mutex.unlock(io);
@@ -202,7 +212,6 @@ pub const Cache = struct {
             self.counters.bytes -= reservation;
             self.mutex.unlock(io);
         };
-        const retain = !try hasInlineSecret(key.statement, control);
         const entry = try self.allocator.create(Entry);
         errdefer self.freeEntry(entry);
         entry.* = .{
@@ -222,7 +231,7 @@ pub const Cache = struct {
         if (control) |c| try c.checkpoint(c.ptr);
         try self.mutex.lock(io);
         locked = true;
-        if (self.find(digest)) |winner| {
+        if (if (retain) self.find(digest) else null) |winner| {
             const result = self.lease(winner);
             self.counters.race_hits +%= 1;
             // Free losing compiled data without holding the publication mutex.
@@ -314,9 +323,9 @@ pub const Cache = struct {
 // Conservatively classify the whole source, including nested routine bodies,
 // quoted or qualified function names and literals supplied by subqueries.
 // A name in a comment can only disable retention. Parsing and binding remain
-// the compiler's job. This pass is allocation free and runs only on misses.
-fn hasInlineSecret(sql: []const u8, control: ?compiler.WorkControl) !bool {
-    var sensitive = false;
+// the compiler's job. This allocation-free pass also checks cancellation.
+fn privateLiterals(sql: []const u8, managed: bool, control: ?compiler.WorkControl) !bool {
+    var sensitive = managed;
     var literal = false;
     var start: usize = 0;
     for (sql, 0..) |byte, i| {
@@ -326,6 +335,7 @@ fn hasInlineSecret(sql: []const u8, control: ?compiler.WorkControl) !bool {
             // inline value. A standalone number may be cast to a passphrase.
             if (i == start and std.ascii.isDigit(byte) and (i == 0 or sql[i - 1] != '$')) literal = true;
         } else {
+            if (managed and i > start and booleanLiteral(sql[start..i])) return true;
             if (!sensitive and i > start) sensitive = sensitiveWord(sql[start..i]);
             // Covers standard, escaped, bytea, $$ and tagged dollar strings.
             if (byte == '\'' or (byte == '$' and (i + 1 == sql.len or !std.ascii.isDigit(sql[i + 1])))) literal = true;
@@ -333,7 +343,11 @@ fn hasInlineSecret(sql: []const u8, control: ?compiler.WorkControl) !bool {
         }
         if (sensitive and literal) return true;
     }
-    return literal and sensitiveWord(sql[start..]);
+    return (managed and booleanLiteral(sql[start..])) or (literal and sensitiveWord(sql[start..]));
+}
+
+fn booleanLiteral(word: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(word, "true") or std.ascii.eqlIgnoreCase(word, "false");
 }
 
 fn sensitiveWord(word: []const u8) bool {
@@ -410,12 +424,54 @@ test "SQL plan cache keeps inline crypto inputs private while reusing parameteri
         "SELECT pgp_sym_encrypt(body, 1234::text) FROM t",
         "CREATE FUNCTION f() RETURNS text LANGUAGE sql AS $$SELECT crypt('p', 's')$$",
         "WITH k AS (SELECT 'key') SELECT hmac(body, k, algorithm) FROM t",
-    }) |sql| try std.testing.expect(try hasInlineSecret(sql, null));
+    }) |sql| try std.testing.expect(try privateLiterals(sql, false, null));
     for ([_][]const u8{
         "SELECT hmac($1, $2, $3)",
         "SELECT sha256(data) FROM encrypted_records",
         "SELECT 'ordinary' FROM encrypted_records",
-    }) |sql| try std.testing.expect(!try hasInlineSecret(sql, null));
+    }) |sql| try std.testing.expect(!try privateLiterals(sql, false, null));
+}
+
+test "SQL plan cache managed literals bypass a preexisting entry and parameters stay reusable" {
+    const t = std.testing;
+    const io = t.io;
+    var cache = Cache.init(t.allocator, .{});
+    defer cache.deinit(io);
+    var diagnostic: compiler.Diagnostic = .{};
+    const statement = "UPDATE reports SET notes = 'private' WHERE id=$1";
+    var ordinary = try cache.acquire(io, .{ .statement = statement }, &diagnostic);
+    defer ordinary.release(io);
+    try t.expect(ordinary.reusable());
+    const baseline = cache.stats(io);
+    {
+        var private = try cache.acquire(io, .{ .statement = statement, .managed_literals = true }, &diagnostic);
+        defer private.release(io);
+        try t.expect(private.compiled() != ordinary.compiled());
+        try t.expectError(error.UnsupportedSqlExecution, private.requireDurable());
+        try t.expect(private.entry.budget.erase_on_free);
+    }
+    try t.expectEqual(baseline.bytes, cache.stats(io).bytes);
+    try t.expectEqual(baseline.hits, cache.stats(io).hits);
+    var managed = Cache.init(t.allocator, .{ .managed_literals = true });
+    defer managed.deinit(io);
+    for ([_][]const u8{
+        statement,
+        "SELECT id FROM reports WHERE notes = $$private$$",
+        "SELECT id FROM reports WHERE visits = -123",
+        "SELECT id FROM reports WHERE flag = TRUE",
+    }) |sql| {
+        var private = try managed.acquire(io, .{ .statement = sql }, &diagnostic);
+        defer private.release(io);
+        try t.expect(!private.reusable());
+        try t.expect(managed.find(try hash(.{ .statement = sql }, null)) == null);
+    }
+    try t.expectEqual(0, managed.stats(io).entries);
+    const key: Key = .{ .statement = "SELECT col42 FROM reports WHERE notes=$1 AND id=$2" };
+    var first = try managed.acquire(io, key, &diagnostic);
+    defer first.release(io);
+    var second = try managed.acquire(io, key, &diagnostic);
+    defer second.release(io);
+    try t.expect(first.reusable() and first.compiled() == second.compiled());
 }
 
 test "SQL plan cache erases private compiler storage on success and failed parsing" {
@@ -446,6 +502,8 @@ test "SQL plan cache erases private compiler storage on success and failed parsi
     var diagnostic: compiler.Diagnostic = .{};
     var plan = try cache.acquire(io, .{ .statement = "SELECT pgp_sym_encrypt('message','inline-key')" }, &diagnostic);
     plan.release(io);
+    var managed = try cache.acquire(io, .{ .statement = "SELECT id FROM reports WHERE notes = 'private'", .managed_literals = true }, &diagnostic);
+    managed.release(io);
     const released = audit.released;
     try std.testing.expect(released > 0);
     if (cache.acquire(io, .{ .statement = "SELECT pgp_sym_encrypt('message','unterminated" }, &diagnostic)) |unexpected| {
@@ -677,37 +735,45 @@ test "SQL plan cache racing misses publish one owned plan and return both reserv
     };
     const Worker = struct {
         cache: *Cache,
+        managed: bool = false,
+        reusable: bool = false,
         address: ?*const compiler.Compiled = null,
         failure: ?anyerror = null,
         fn run(self: *@This()) void {
             var diagnostic: compiler.Diagnostic = .{};
-            var acquired = self.cache.acquire(std.testing.io, .{ .statement = "SELECT name FROM t WHERE age=$1" }, &diagnostic) catch |err| {
+            var acquired = self.cache.acquire(std.testing.io, .{ .statement = "SELECT name FROM t WHERE age=37", .managed_literals = self.managed }, &diagnostic) catch |err| {
                 self.failure = err;
                 return;
             };
-            self.address = acquired.compiled();
+            self.reusable = acquired.reusable();
+            if (self.reusable) self.address = acquired.compiled();
             acquired.release(std.testing.io);
         }
     };
-    var gate: Gate = .{};
-    var cache = Cache.init(gate.allocator(), .{});
-    defer cache.deinit(std.testing.io);
-    var first: Worker = .{ .cache = &cache };
-    var second: Worker = .{ .cache = &cache };
-    var first_task = try std.testing.io.concurrent(Worker.run, .{&first});
-    errdefer {
-        gate.ready.set(std.testing.io);
+    for ([_]bool{ false, true }) |private_second| {
+        var gate: Gate = .{};
+        var cache = Cache.init(gate.allocator(), .{});
+        defer cache.deinit(std.testing.io);
+        var first: Worker = .{ .cache = &cache };
+        var second: Worker = .{ .cache = &cache, .managed = private_second };
+        var first_task = try std.testing.io.concurrent(Worker.run, .{&first});
+        errdefer {
+            gate.ready.set(std.testing.io);
+            first_task.await(std.testing.io);
+        }
+        var second_task = try std.testing.io.concurrent(Worker.run, .{&second});
         first_task.await(std.testing.io);
+        second_task.await(std.testing.io);
+        try std.testing.expect(first.failure == null and second.failure == null);
+        try std.testing.expect(first.reusable and first.address != null);
+        try std.testing.expectEqual(!private_second, second.reusable);
+        if (!private_second) try std.testing.expect(first.address == second.address);
+        const observed = cache.stats(std.testing.io);
+        try std.testing.expectEqual(@as(u64, @intFromBool(!private_second)), observed.race_hits);
+        try std.testing.expectEqual(@as(u64, @intFromBool(private_second)), observed.bypasses);
+        try std.testing.expectEqual(@as(usize, 1), observed.entries);
+        try std.testing.expectEqual(@as(usize, 0), observed.compiling);
+        try std.testing.expectEqual(@as(usize, 0), observed.leases);
+        try std.testing.expect(observed.bytes < cache.config.max_compile_bytes);
     }
-    var second_task = try std.testing.io.concurrent(Worker.run, .{&second});
-    first_task.await(std.testing.io);
-    second_task.await(std.testing.io);
-    try std.testing.expect(first.failure == null and second.failure == null);
-    try std.testing.expect(first.address != null and first.address == second.address);
-    const observed = cache.stats(std.testing.io);
-    try std.testing.expectEqual(@as(u64, 1), observed.race_hits);
-    try std.testing.expectEqual(@as(usize, 1), observed.entries);
-    try std.testing.expectEqual(@as(usize, 0), observed.compiling);
-    try std.testing.expectEqual(@as(usize, 0), observed.leases);
-    try std.testing.expect(observed.bytes < cache.config.max_compile_bytes);
 }

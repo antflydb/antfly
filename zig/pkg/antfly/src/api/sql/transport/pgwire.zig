@@ -2724,18 +2724,18 @@ const OwnedRead = struct {
         // prepared epoch on that same snapshot before binding or reading rows.
         var opening: CursorAdmission = .{ .out = arena, .adapter = adapter, .native = &self.native_adapter, .credential = credential, .admitted = admitted_revision, .lease_epoch = tenure, .expected_columns = request.expected_stream_columns, .expected_tables = if (self.guarded.allow_revision_advance) self.guarded.expected_guard else null };
         opening.install(&stream_backend);
-        const managed_plaintext = self.native_adapter.managed_plaintext_projections.len != 0;
+        const managed_plaintext = self.native_adapter.managed_read.projections.len != 0;
         const default_limits: @import("antfly_local_sources").sql_runtime.Limits = .{};
         var limits = server.cfg.sqlLimits(.{
             .result_rows = if (plan.compiled().statement == .copy_to) std.math.maxInt(usize) else request.limit,
             .page_rows = 256,
             // Bound retained plaintext while amortizing authority checks on large binary reads.
-            .page_bytes = if (managed_plaintext and self.native_adapter.managed_join == null) 1024 * 1024 else default_limits.page_bytes,
+            .page_bytes = if (managed_plaintext and self.native_adapter.managed_read.joinSource() == null) 1024 * 1024 else default_limits.page_bytes,
             .spill_bytes = if (@import("../execution/managed_relation.zig").requiresInMemoryRead(&self.native_adapter)) 0 else default_limits.spill_bytes,
             .parameter_cells = request.parameter_cells,
             .parameter_owner = request.parameter_owner,
         });
-        if (self.native_adapter.managed_group_keys.len != 0) try boundGroupMemory(&limits, alloc);
+        if (self.native_adapter.managed_read.group_keys.len != 0) try boundGroupMemory(&limits, alloc);
         const opened = opening: {
             // Only lend the execution lease during synchronous cursor creation.
             // Subsequent page publication independently rechecks owner tenure.
@@ -2865,7 +2865,7 @@ const OwnedRead = struct {
         for (self.policies) |policy| if (policy.name) |name| {
             var scoped = adapter;
             var projections: [max_managed_private_projections]ast.Projection = undefined;
-            scoped.managed_plaintext_projections = try managedPolicyProjections(policy.managed_private_projections, &projections);
+            scoped.managed_read.projections = try managedPolicyProjections(policy.managed_private_projections, &projections);
             var effective: ?http.AuthenticatedIdentity = null;
             defer if (effective) |*identity| identity.deinit(self.adapter.server.alloc);
             if (policy.authority_table) |pinned| {
@@ -4448,6 +4448,7 @@ const Job = struct {
         }
         var lease = preparePlan(self.adapter.server, &self.request, .{
             .statement = statement,
+            .managed_literals = managed_write != null,
             .principal = self.credential.principal,
             .database = self.request.database orelse "default",
             .namespace = self.request.namespace orelse "public",
@@ -4845,7 +4846,7 @@ const Job = struct {
         };
         tenant_limits.tighten(&limits);
         if (managed_relation.requiresInMemoryRead(&native_adapter)) limits.spill_bytes = 0;
-        if (native_adapter.managed_group_keys.len != 0) try boundGroupMemory(&limits, result_allocator);
+        if (native_adapter.managed_read.group_keys.len != 0) try boundGroupMemory(&limits, result_allocator);
         var result = (if (write_state) |*state| guarded_write: {
             state.route.params = parameters;
             if (block != null) {

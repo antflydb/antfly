@@ -101,6 +101,8 @@ fn classify(a: Allocator, program: *const scalar.Program) ![]const bool {
 }
 
 pub const Prepared = struct {
+    /// Every leaf produced a direct, exact public condition.
+    complete_public_conditions: bool = false,
     equalities: []const native.ExpressionEqualityHint = &.{},
     conditions: []const catalog.Condition = &.{},
     primary_key: ?[]const u8 = null,
@@ -153,6 +155,7 @@ const Preparation = struct {
     constants: []const bool,
     nullable: []const bool,
     state: State,
+    complete_public_conditions: bool = true,
     hints: std.ArrayList(native.ExpressionEqualityHint) = .empty,
     conditions: std.ArrayList(catalog.Condition) = .empty,
     primary_key: ?[]const u8 = null,
@@ -188,19 +191,32 @@ const Preparation = struct {
         };
     }
 
+    fn losslessIntegerCast(source: scalar.Type, target: scalar.Type) bool {
+        if (source.kind != .integer or target.kind != .integer) return false;
+        const from = canonicalElement(.integer, source.element_type) orelse return false;
+        const to = canonicalElement(.integer, target.element_type) orelse return false;
+        const casts = @import("builtin_cast.zig");
+        return casts.integral(from) and casts.integral(to) and (casts.commonNumeric(from, to) catch return false) == to;
+    }
+
     fn explicitOperand(self: *const @This(), root: u32) bool {
         const value = self.program.instructions[root];
         switch (value.operation) {
             .literal, .parameter => return true,
             .cast => |cast| {
-                // The binder may wrap a text parameter to give both sides
-                // the same text type. Admit only this identity operation.
-                if (cast.operand >= root or cast.type != .string or canonicalElement(cast.type, cast.element_type) != .text or
-                    cast.domain_check or cast.domain_source or cast.enum_view != null or value.type.domain_binding != null) return false;
+                // Only identity text casts and lossless integer promotion
+                // preserve a public input. Never unwrap computed operands.
+                if (cast.operand >= root or cast.domain_check or cast.domain_source or
+                    cast.enum_view != null or cast.numeric_modifier != null or
+                    value.type.kind != cast.type or value.type.domain_binding != null or
+                    value.type.enum_view != null or value.type.enum_reference != null or
+                    canonicalElement(cast.type, value.type.element_type) != canonicalElement(cast.type, cast.element_type)) return false;
                 const source = self.program.instructions[cast.operand];
-                return (source.operation == .parameter or source.operation == .literal) and
-                    source.type.kind == .string and canonicalElement(.string, source.type.element_type) == .text and
-                    source.type.domain_binding == null and source.type.enum_view == null and source.type.enum_reference == null;
+                if ((source.operation != .parameter and source.operation != .literal) or
+                    source.type.domain_binding != null or source.type.enum_view != null or source.type.enum_reference != null) return false;
+                return losslessIntegerCast(source.type, value.type) or
+                    (cast.type == .string and canonicalElement(.string, cast.element_type) == .text and
+                        source.type.kind == .string and canonicalElement(.string, source.type.element_type) == .text);
             },
             else => return false,
         }
@@ -250,8 +266,7 @@ const Preparation = struct {
         const source_type = self.program.instructions[value_root].type;
         if (type_.kind != source_type.kind or type_.kind == null or canonicalElement(type_.kind.?, type_.element_type) != canonicalElement(source_type.kind.?, source_type.element_type)) {
             const unknown_text_literal = type_.kind == .string and source_type.kind == .string and source_type.element_type == null and self.program.instructions[value_root].operation == .literal;
-            const casts = @import("builtin_cast.zig");
-            const integral_widening = type_.kind == .integer and source_type.kind == .integer and type_.element_type != null and source_type.element_type != null and casts.integral(type_.element_type.?) and casts.integral(source_type.element_type.?) and (try casts.commonNumeric(type_.element_type.?, source_type.element_type.?)) == type_.element_type.?;
+            const integral_widening = losslessIntegerCast(source_type, type_);
             if (!unknown_text_literal and !integral_widening and !(type_.kind == .number and type_.element_type == .numeric and source_type.kind == .integer)) return;
         }
         if (!(self.rejectsNull(a, root, key_root) catch |err| {
@@ -569,6 +584,32 @@ const Preparation = struct {
         if (depth >= 128 or root >= self.program.instructions.len) return error.InvalidSqlProgram;
         try State.poll(&self.state);
         const instruction = self.program.instructions[root];
+        if (instruction.operation == .binary and instruction.operation.binary.op == .@"and") {
+            try self.walk(instruction.operation.binary.left, depth + 1);
+            return self.walk(instruction.operation.binary.right, depth + 1);
+        }
+        const before = self.conditions.items.len;
+        try self.prepareLeaf(root);
+        // Only these comparisons can fully discharge a SQL WHERE leaf.
+        // Hints from OR, prefix and IN terms may include additional rows.
+        const exact_form = switch (instruction.operation) {
+            .column => instruction.type.kind == .boolean,
+            .unary => |part| switch (part.op) {
+                .is_null, .is_not_null, .is_true, .is_false, .not => true,
+                else => false,
+            },
+            .binary => |part| switch (part.op) {
+                .eq, .neq, .lt, .lte, .gt, .gte => true,
+                else => false,
+            },
+            else => false,
+        };
+        if (!exact_form or self.conditions.items.len != before + 1)
+            self.complete_public_conditions = false;
+    }
+
+    fn prepareLeaf(self: *@This(), root: u32) !void {
+        const instruction = self.program.instructions[root];
         if (instruction.operation == .column and instruction.type.kind == .boolean and self.state.control.include_conditions and self.conditions.items.len < 256) {
             if (self.directColumn(root)) |column| try self.conditions.append(self.output, .{ .column = column.name, .op = .eq, .value = .{ .bool = true } });
             return;
@@ -608,10 +649,6 @@ const Preparation = struct {
         const binary = instruction.operation.binary;
         if (binary.op == .like) return self.joinSpan(root, binary.left, &.{binary.right}, .like);
         if (binary.op == .@"or") return self.joinDisjunction(root);
-        if (binary.op == .@"and") {
-            try self.walk(binary.left, depth + 1);
-            return self.walk(binary.right, depth + 1);
-        }
         const op: catalog.Condition.Op = switch (binary.op) {
             .eq => .eq,
             .neq => .neq,
@@ -673,7 +710,14 @@ pub fn prepareAccess(output: Allocator, temporary: Allocator, table: catalog.Tab
     };
     var preparation: Preparation = .{ .output = output, .backing = temporary, .table = table, .columns = columns, .schema = schema, .program = program, .parameters = parameters, .constants = constants, .nullable = nullable, .state = state };
     try preparation.walk(program.root, 0);
-    return .{ .equalities = try preparation.hints.toOwnedSlice(output), .conditions = try preparation.conditions.toOwnedSlice(output), .primary_key = preparation.primary_key };
+    return .{
+        .complete_public_conditions = table.managed_relational != null and
+            control.public_operands_only and preparation.complete_public_conditions and
+            preparation.conditions.items.len != 0 and preparation.primary_key == null,
+        .equalities = try preparation.hints.toOwnedSlice(output),
+        .conditions = try preparation.conditions.toOwnedSlice(output),
+        .primary_key = preparation.primary_key,
+    };
 }
 
 pub fn prepareEqualities(output: Allocator, temporary: Allocator, table: catalog.Table, program: *const scalar.Program, columns: []const scalar.Column, parameters: []const std.json.Value, control: Control) ![]const native.ExpressionEqualityHint {

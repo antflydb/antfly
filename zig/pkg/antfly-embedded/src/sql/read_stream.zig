@@ -1218,10 +1218,15 @@ pub const Stream = struct {
             for (names) |*name| name.* = iterator.next().?.*;
             const row_goal: ?u64 = if (statement.limit != null and predicates.complete) (try self.context.count(statement.offset, 0)) +| (try self.context.count(statement.limit, 0)) else null;
             const request: catalog.Scan = .{ .row_goal = row_goal, .fields = names, .order = requested_order, .conditions = predicates.terms.items, .expression_equalities = try self.context.expressionEqualities(table, predicates.primary_key == null and !predicates.empty), .primary_key = predicates.primary_key, .managed_primary_bounds = predicates.managed_primary_bounds, .limit = limits.page_rows };
-            if (backend.vtable.open_scan) |open_scan| {
-                const candidate = try open_scan(backend.ptr, self.budget.allocator(), table, request);
-                if (candidate) |cursor| {
-                    if (cursor.order_satisfied) preferred = cursor else cursor.close(cursor.ptr);
+            // A managed range always returns primary-key order. An order
+            // trial would pin and close all shards before the real top-K
+            // operator can request its public candidate projection.
+            if (!predicates.empty and (table.managed_relational == null or predicates.primary_key != null)) {
+                if (backend.vtable.open_scan) |open_scan| {
+                    const candidate = try open_scan(backend.ptr, self.budget.allocator(), table, request);
+                    if (candidate) |cursor| {
+                        if (cursor.order_satisfied) preferred = cursor else cursor.close(cursor.ptr);
+                    }
                 }
             }
         }

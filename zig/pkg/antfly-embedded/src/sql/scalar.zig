@@ -955,6 +955,12 @@ fn byteaBitCount(bytes: []const u8, work: *@import("numeric/value.zig").Context)
     return total;
 }
 
+/// Key, password and cipher-parameter operands have row-local lifetimes.
+/// A managed expression must never source them from an aggregate state.
+pub fn takesKeyMaterial(function: Function) bool {
+    return rawCipher(function) or pgpSignature(function) != null or function == .hmac or function == .crypt;
+}
+
 fn rawCipher(function: Function) bool {
     return switch (function) {
         .encrypt, .decrypt, .encrypt_iv, .decrypt_iv => true,

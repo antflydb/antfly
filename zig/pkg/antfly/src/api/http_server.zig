@@ -3641,7 +3641,7 @@ pub const ApiHttpServer = struct {
             .local_resource_manager = resource_manager_mod.ResourceManager.init(.{}),
             .shared_resource_manager = cfg.resource_manager,
             .query_embedding_cache = query_embedding_cache.QueryEmbeddingCache.init(owner_alloc, api_io, effective_query_embedding_cache),
-            .sql_plan_cache = sql_plan_cache.Cache.init(owner_alloc, .{}),
+            .sql_plan_cache = sql_plan_cache.Cache.init(owner_alloc, .{ .managed_literals = cfg.managed_grant_secret != null }),
             .sql_schema_cache = sql_schema_cache.Cache.init(owner_alloc),
             .lake_text_corpora = .{
                 .max_seekable_bytes = if (cfg.node_config) |config| config.lake_indexes.text_cache.max_seekable_artifact_bytes else 64 * 1024 * 1024 * 1024,
@@ -9720,11 +9720,12 @@ pub const ApiHttpServer = struct {
         access: usermgr.row_policy_authority.Access,
         decrypt: bool,
         projection: []const []const u8,
+        filter_json: ?[]const u8,
     ) ![]u8 {
         const manager = identity.live_user_manager orelse return error.RowPolicyAuthenticationRequired;
         const instance = identity.user_instance_id orelse return error.RowPolicyAuthenticationRequired;
         if (identity.is_internal_service or manager != self.cfg.user_manager) return error.RowPolicyAuthenticationRequired;
-        if (identity.row_filter.len != 0 or (decrypt and access == .write)) return error.Forbidden;
+        if (identity.row_filter.len != 0 or ((decrypt or filter_json != null) and access == .write)) return error.Forbidden;
         const secret = self.cfg.managed_grant_secret orelse return error.RowPolicyAuthenticationRequired;
         const authority = route.grant_authority orelse return error.ReadUnavailable;
         if (authority.kind != .document) return error.Forbidden;
@@ -9752,7 +9753,8 @@ pub const ApiHttpServer = struct {
                 .revision = route.publication.grant_revision,
                 .user_instance = instance,
                 .required_role = if (access == .write) authority.write_role else authority.read_role,
-                .document_projection = if (decrypt) projection else &.{},
+                .document_projection = if (access == .read) projection else &.{},
+                .document_filter_json = filter_json,
                 .decrypt_role = if (decrypt and authority.decrypt_roles.len == 0) authority.decrypt_role else null,
                 .decrypt_roles = if (decrypt) authority.decrypt_roles else &.{},
             },
@@ -9773,7 +9775,7 @@ pub const ApiHttpServer = struct {
         var parsed = try self.resolveManagedPointRoute(alloc, serving_lookup, context);
         defer parsed.deinit();
         const route = parsed.value orelse return error.ReadUnavailable;
-        return self.readResolvedManagedDocumentPoint(alloc, identity, serving_lookup, route, minimum_index, decrypt, &.{}, context);
+        return self.readResolvedManagedDocumentPoint(alloc, identity, serving_lookup, route, minimum_index, decrypt, &.{}, null, context);
     }
 
     // Capture before grant issuance. Check after network I/O, before the
@@ -9856,11 +9858,12 @@ pub const ApiHttpServer = struct {
         minimum_index: u64,
         decrypt: bool,
         projection: []const []const u8,
+        filter_json: ?[]const u8,
         context: api_operation.RequestContext,
     ) !?managed_client.OwnedRow {
         if (!lookup.require_serving or (decrypt and context.forbid_managed_field_decryption)) return error.Forbidden;
         const fence = try ManagedReadFence.capture(identity);
-        const grant = try self.signManagedDocumentPointGrant(identity, lookup.target, route, .read, decrypt, projection);
+        const grant = try self.signManagedDocumentPointGrant(identity, lookup.target, route, .read, decrypt, projection, filter_json);
         defer {
             std.crypto.secureZero(u8, grant);
             self.alloc.free(grant);
@@ -10246,13 +10249,14 @@ pub const ApiHttpServer = struct {
             return prefix;
         }
 
-        pub fn captureShard(self: *const ManagedSqlRange, shard_index: usize, conditions: []const managed_ranges.Request.Condition, public_keys: []const []const u8, context: api_operation.RequestContext) !managed_ranges.Client.Capture {
+        pub fn captureShard(self: *const ManagedSqlRange, shard_index: usize, conditions: []const managed_ranges.Request.Condition, public_keys: []const []const u8, candidates: ?managed_ranges.Request.Candidates, context: api_operation.RequestContext) !managed_ranges.Client.Capture {
             const a = self.alloc;
             var request = try self.shardRequest(a, shard_index, context);
             defer a.free(request.lookup.key_hex);
             request.retained = .open;
             request.conditions = conditions;
             request.public_primary_keys = public_keys;
+            request.public_candidates = candidates;
             return self.client.exchange(a, self.plan(), shard_index, request, managed_ranges.Prefix.complete_wire_len, null, null, context);
         }
 
@@ -10361,7 +10365,7 @@ pub const ApiHttpServer = struct {
         return .{
             .alloc = a,
             .parsed = parsed,
-            .client = .{ .executor = transport.executor, .secret = transport.secret, .issuer = transport.issuer },
+            .client = .{ .voters = &self.managed_voters, .executor = transport.executor, .secret = transport.secret, .issuer = transport.issuer },
             .input = input,
             .grant = grant,
             .fence = retained_fence,
@@ -10382,7 +10386,7 @@ pub const ApiHttpServer = struct {
         defer parsed.deinit();
         const route = parsed.value orelse return error.ReadUnavailable;
         const fence = try ManagedReadFence.capture(identity);
-        const grant = try self.signManagedDocumentPointGrant(identity, lookup.target, route, .write, false, &.{});
+        const grant = try self.signManagedDocumentPointGrant(identity, lookup.target, route, .write, false, &.{}, null);
         defer {
             std.crypto.secureZero(u8, grant);
             self.alloc.free(grant);
@@ -10422,7 +10426,7 @@ pub const ApiHttpServer = struct {
         const authority = route.grant_authority orelse return error.ReadUnavailable;
         if (authority.kind != .document) return false;
         const fence = try ManagedReadFence.capture(identity);
-        const grant = try self.signManagedDocumentPointGrant(identity, target, route, .write, false, &.{});
+        const grant = try self.signManagedDocumentPointGrant(identity, target, route, .write, false, &.{}, null);
         defer {
             std.crypto.secureZero(u8, grant);
             self.alloc.free(grant);

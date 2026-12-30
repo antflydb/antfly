@@ -361,7 +361,7 @@ pub fn renderMeasuredWithContext(alloc: Allocator, explanation: ast.Explain, bou
         for (measured.nodes.items) |node| {
             try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, "  {s}: rows={d} calls={d}", .{ node.node_type, node.rows, node.calls }));
             if (node.managed_access) |access| {
-                try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, " managed_access={s} public_conditions={d} private_cells_per_row={d} row_upper_bound={?d}", .{ @tagName(access.path), access.public_conditions, access.private_cells_per_row, node.row_upper_bound }));
+                try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, " managed_access={s} public_conditions={d} private_cells_per_row={d} row_upper_bound={?d} candidate_limit_per_shard={d}", .{ @tagName(access.path), access.public_conditions, access.private_cells_per_row, node.row_upper_bound, access.candidate_limit_per_shard }));
             }
             if (node.hash_build) |side| try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, " hash_build={s} hash_budget_bytes={?d}", .{ @tagName(side), node.hash_budget_bytes }));
             if (explanation.timingEnabled()) try out.appendSlice(alloc, try std.fmt.allocPrint(alloc, " elapsed_ns={?d}", .{node.elapsed_ns}));

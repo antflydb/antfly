@@ -5302,6 +5302,11 @@ pub fn managedFileOpenRange(owner: ?*anyopaque, request: *const kernel_owner_abi
     if (request.token.ptr == null or request.token.len == 0 or request.lower_inclusive > 1 or request.upper_inclusive > 1 or
         !validRangeBytes(request.lower, 1024) or !validRangeBytes(request.upper, 1024) or
         request.private_count > max_fields or (request.private_count != 0 and request.private_columns == null) or
+        !validRangeBytes(request.candidate_column, 256) or request.candidate_descending > 1 or
+        (request.candidate_count == 0 and (request.candidate_column.len != 0 or request.candidate_descending != 0)) or
+        (request.candidate_count != 0 and (request.candidate_column.len == 0 or
+            request.candidate_count > ManagedRangeTable.RangeOptions.Candidates.max_rows or
+            request.public_primary_key_count != 0 or request.private_count == 0)) or
         request.public_primary_key_count > ManagedRangeTable.RangeOptions.max_public_keys or
         (request.public_primary_key_count != 0 and request.public_primary_keys == null) or
         request.condition_count > 256 or (request.condition_count != 0 and request.conditions == null)) return .invalid_argument;
@@ -5349,6 +5354,11 @@ pub fn managedFileOpenRange(owner: ?*anyopaque, request: *const kernel_owner_abi
         .private_columns = requested,
         .conditions = filters,
         .public_primary_keys = public_keys,
+        .public_candidates = if (request.candidate_count == 0) null else .{
+            .column = request.candidate_column.slice(),
+            .descending = request.candidate_descending == 1,
+            .count = request.candidate_count,
+        },
     }) catch |err| return storageOwnerStatusFromError(err);
     const handle = a.create(ManagedRangeHandle) catch {
         cursor.close();

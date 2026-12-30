@@ -5467,6 +5467,184 @@ def function_flow(source, name):
 
 
 class EncryptionQualificationPolicy(unittest.TestCase):
+    def test_private_manifest_replay_is_pinned_through_reauthorization(self):
+        embedded = ROOT / "antfly-embedded/src"
+        publication = (embedded / "api/backups.zig").read_text()
+        ordinary = function_flow(
+            publication, "writeFileAbsoluteIfAbsentWithIoAndCancellation"
+        )
+        self.assertIn(
+            "publishFileIfAbsent(alloc,io,path,data,cancellation,null)", ordinary
+        )
+        create = function_flow(publication, "publishFileIfAbsent")
+        checks = (
+            "lockFileExclusiveWithCancellation(",
+            "replay_digestorelsereturnerror.BackupAlreadyExists",
+            "hashFileContentsCancellable(",
+            "std.mem.eql(u8,&hash.finalResult(),&expected)",
+            "localArtifactStatsEqual(initial,tryparent.statFile(",
+            "syncPathAncestorsWithIo(",
+            "Publication.writeIfAbsent(",
+        )
+        positions = [create.index(guard) for guard in checks]
+        self.assertEqual(positions, sorted(positions))
+        stage = (embedded / "storage/lite/restore_staging.zig").read_text()
+        admission = function_flow(stage, "stageInputRestoreBackupWithOptions")
+        self.assertIn(
+            "if(options.replay_manifestandoptions.source_sha256==null)", admission
+        )
+        replay = [
+            line.partition(".replay_local = ")[2].split("}")[0].strip()
+            for line in stage.splitlines()
+            if ".replay_local = " in line
+        ]
+        self.assertGreaterEqual(len(replay), 2)
+        self.assertEqual(
+            set(replay), {"options.replay_manifest and options.source_sha256 != null"}
+        )
+        jobs = (ROOT / "antfly/src/api/restore_jobs.zig").read_text()
+        for method in (
+            "requestFingerprintAlloc",
+            "matchesFingerprint",
+            "destinationReauthorizationMatches",
+        ):
+            self.assertIn("req.table_manifest_sha256", function_flow(jobs, method))
+
+    def test_managed_rotation_uses_the_same_admission_before_inspection_and_capture(
+        self,
+    ):
+        server = ROOT / "antfly/src"
+        runtime = function_flow(
+            (server / "data/runtime.zig").read_text(), "beginManagedReplicaRotation"
+        )
+        admission = runtime.index("entry.localRotationAdmission(")
+        inspection = runtime.index(
+            "if(input.inspect_onlyortemplate.cut_index!=0)returnadmission.status;"
+        )
+        self.assertLess(admission, inspection)
+        self.assertLess(inspection, runtime.index("snapshot_registry.resolve("))
+        self.assertLess(inspection, runtime.index("pinRotationCapture("))
+        authority = function_flow(
+            (server / "metadata/managed_table_file.zig").read_text(),
+            "localRotationAdmission",
+        )
+        self.assertIn("self.localCaptureIntent(", authority)
+        for commitment in (
+            "self.plan",
+            "intent.sequence",
+            "intent.predecessor_sha256",
+            "intent.wrapping_sha256",
+        ):
+            self.assertIn(
+                commitment,
+                authority[
+                    authority.index("valueAlloc(") : authority.index("defera.free(")
+                ],
+            )
+        self.assertIn("std.crypto.timing_safe.eql([32]u8,expected,binding)", authority)
+
+    def test_private_plan_acquisition_skips_cache_hits_and_competing_publications(self):
+        server = ROOT / "antfly/src"
+        cache = function_flow(
+            (server / "sql/plan_cache.zig").read_text(), "acquireControlled"
+        )
+        self.assertIn("self.config.managed_literalsorkey.managed_literals", cache)
+        self.assertLess(cache.index("privateLiterals("), cache.index("self.find("))
+        self.assertEqual(cache.count("self.find("), 2)
+        self.assertEqual(cache.count("if(retain)self.find(digest)elsenull"), 2)
+        self.assertIn(".erase_on_free=!retain", cache)
+        for path in (
+            "api/http_server.zig",
+            "api/httpx_handler.zig",
+            "api/sql/transport/pgwire.zig",
+        ):
+            self.assertIn(".managed_literals =", (server / path).read_text())
+
+    def test_protected_access_paths_share_policy_boundaries(self):
+        sql = ROOT / "antfly-embedded/src/sql"
+        binding = (sql / "relation_binding.zig").read_text()
+        boundary = function_flow(binding, "restrictsPushdown")
+        self.assertIn("self.security_barrierorself.row_filter!=null", boundary)
+        for name in (
+            "scanColumn",
+            "rowPreservingSource",
+            "textScan",
+            "attachGraphConditionsAt",
+        ):
+            self.assertIn("node.restrictsPushdown()", function_flow(binding, name))
+        access = (sql / "relation_access.zig").read_text()
+        self.assertIn("node.restrictsPushdown()", function_flow(access, "lineage"))
+        execution = (sql / "relation_runtime.zig").read_text()
+        self.assertIn("binding.scanColumn(", function_flow(execution, "publicLineage"))
+        for name in ("probeColumns", "columnStatistics"):
+            self.assertIn("self.publicLineage(", function_flow(execution, name))
+
+    def test_managed_candidate_reads_preserve_grants_and_the_storage_snapshot(self):
+        embedded = ROOT / "antfly-embedded/src"
+        catalog = (
+            (embedded / "sql/catalog.zig")
+            .read_text()
+            .split("pub const ManagedCandidates = struct", 1)[1]
+        )
+        order = function_flow(catalog, "plan")
+        for check in (
+            "table.isManagedPrivateColumn(column)",
+            "column.nullable",
+            "window>max_rows",
+        ):
+            self.assertIn(check, order)
+        table = (embedded / "storage/lite/protected_documents.zig").read_text()
+        opening = function_flow(table, "openRange")
+        self.assertLess(
+            opening.index("selected.subsetOf(grant.decrypted_fields)"),
+            opening.index("Selection.init("),
+        )
+        self.assertIn(".typed_page_fields=if(candidates)", opening)
+        scoring = function_flow(table, "selectPage")
+        lookup = function_flow(table, "sparsePage")
+        self.assertIn("c.reader.nextTypedPage(", scoring)
+        self.assertIn("c.reader.lookupTypedRow(", lookup)
+        self.assertIn("selection.requireVersion(", lookup)
+        for body in (scoring, lookup):
+            for forbidden in (".beginRelationalRows(", "readKey(", "revealPrivate("):
+                self.assertNotIn(forbidden, body)
+        relation = (embedded / "sql/relation_runtime.zig").read_text()
+        self.assertIn(
+            "plan.covers(request.conditions)",
+            function_flow(relation, "managedCandidates"),
+        )
+        server = (
+            ROOT / "antfly/src/api/sql/execution/managed_relation.zig"
+        ).read_text()
+        capture = function_flow(server, "captureRange")
+        self.assertIn("entry.request.row_goal!=order.count", capture)
+        self.assertIn("catalog.Scan.ManagedCandidates.plan(", capture)
+        page = function_flow(server.split("const Range = struct", 1)[1], "readPage")
+        self.assertIn("page.count>bound-self.returned_in_slot", page)
+
+    def test_migration_adapters_use_common_archive_and_inventory_handoffs(self):
+        e2e = ROOT.parent / "e2e/antfly"
+        archive = (e2e / "archive_operation.py").read_text()
+        self.assertIn("portable_archive", archive)
+        self.assertIn("fixture-lose", archive)
+        for name in ("test_backup_restore.py", "standby_migration.py"):
+            self.assertIn("handoff_archive(", (e2e / name).read_text())
+        voter = (e2e / "voter_qualification.py").read_text()
+        self.assertIn("operate_detached,", voter)
+        detached = (e2e / "detached_operation.py").read_text()
+        for requirement in (
+            'operation="recover"',
+            "spec=recovery_spec(",
+            "keyring=successor,",
+            'assert confirmed == recovered["evidence"]["verify"]',
+            'assert not confirmed["retirement_authorized"]',
+        ):
+            self.assertIn(requirement, detached)
+        self.assertGreaterEqual(voter.count("qualify_directory_inventory("), 2)
+        inventories = (e2e / "retained_root.py").read_text()
+        self.assertIn("qualify_inventory_operation(", inventories)
+        self.assertIn('operation="reconcile"', inventories)
+
     def test_all_storage_modes_exercise_real_generation_leases(self):
         src = ROOT / "antfly/src"
         owner = (src / "storage/kernel_owner_test.zig").read_text()
@@ -6229,13 +6407,25 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertIn("decrypt,options.opts.fields,", handler)
         server = (api / "http_server.zig").read_text()
         sign = function_flow(server, "signManagedDocumentPointGrant")
-        self.assertIn(".document_projection=if(decrypt)projection", sign)
+        self.assertIn(".document_projection=if(access==.read)projectionelse&.{}", sign)
+        self.assertIn(".decrypt_roles=if(decrypt)authority.decrypt_roleselse&.{}", sign)
+        self.assertIn(".document_filter_json=filter_json", sign)
+        replica = (ROOT / "antfly/src/data/managed_replica.zig").read_text()
+        self.assertIn("owner.getProjectedVersioned(", function_flow(replica, "readRow"))
         embedded = ROOT / "antfly-embedded/src"
         authority = (embedded / "usermgr/row_policy_authority.zig").read_text()
         for name in ("sign", "requireScope"):
             self.assertIn("validManagedProjection(", function_flow(authority, name))
         documents = (embedded / "storage/lite/protected_documents.zig").read_text()
-        admit = function_flow(documents, "admit")
+        projected = function_flow(documents, "getProjectedVersioned")
+        self.assertIn("s.admitVerified(token,.read,decrypt,true)", projected)
+        self.assertIn("verified.proof.value.document_projection", projected)
+        predicate = projected.index("verified.proof.value.document_filter_json")
+        self.assertIn(
+            "document_filter.Plan.bind(a,json,s.config.policy)",
+            projected[predicate : projected.index("returnreadDocument(")],
+        )
+        admit = function_flow(documents, "admitVerified")
         roles = admit.index("fields.count()==0")
         narrow = admit.index("!user.selectsDocumentPath(path)", roles)
         self.assertIn(
@@ -6249,6 +6439,16 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         self.assertLess(
             reveal.index("s.readKey(grant)"), reveal.index("s.unsealWithKey(")
         )
+        view = reveal.index("query.projectLookupView(")
+        self.assertIn(
+            ".fields=fields", reveal[view : reveal.index("valueAlloc(a,view,")]
+        )
+        self.assertIn("grant.check(s)", reveal[view : reveal.index("returnoutput;")])
+        read = function_flow(documents, "readDocument")
+        miss = read.index("resultorelse{")
+        self.assertIn(".credential_filter_json=if(filter)|plan|plan.json", read[:miss])
+        self.assertLess(miss, read.index("revealDocument("))
+        self.assertIn("grant.check(s)", read[miss : read.index("returnnull;", miss)])
 
     def test_lite_sql_binds_grants_and_erases_decrypted_pages(self):
         lite = ROOT / "antfly-embedded/src/storage/lite"
@@ -6318,7 +6518,7 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             function_flow(manager, "signManagedSqlGrant"),
         )
         documents = (embedded / "storage/lite/protected_documents.zig").read_text()
-        admit = function_flow(documents, "admit")
+        admit = function_flow(documents, "admitVerified")
         mask = admit.index("user.sql_projection)|mask|")
         check = admit.index("!selected.subsetOf(fields)", mask)
         self.assertIn(
@@ -6380,8 +6580,19 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         guard = "if(!scalarCall(call,function))returnerror.Forbidden;"
         arity = visit.index(guard, row)
         self.assertIn(
-            "for(call.args)|arg|tryvisit(inputs,arg,false,depth-1);",
+            "constaggregate_args=allow_aggregateand!local.sql_scalar.takesKeyMaterial(function);",
             visit[arity : visit.index("if(!allow_aggregate)", arity)],
+        )
+        self.assertIn(
+            "for(call.args)|arg|tryvisit(inputs,arg,aggregate_args,depth-1);",
+            visit[arity : visit.index("if(!allow_aggregate)", arity)],
+        )
+        aggregate = visit[visit.index("if(!allow_aggregate)", arity) :]
+        self.assertIn(
+            "for(call.args)|arg|tryvisit(inputs,arg,false,depth-1);", aggregate
+        )
+        self.assertIn(
+            "if(call.filter)|filter|tryvisit(inputs,filter,false,depth-1);", aggregate
         )
         # Volatile encryption is an output boundary, never a row function.
         # Both eligibility and grant collection must visit the same operands.
@@ -6458,11 +6669,19 @@ class QueryAuthorizationPolicy(unittest.TestCase):
             "for(call.args)|arg|tryvisit(inputs,arg,false,31);",
             function_flow(source, "visitOutput"),
         )
-        for reader in ("directRead", "configureJoinedRead"):
-            self.assertIn(
-                "if(!directOutput(&select,column,expr,&aggregate))returnfalse;",
-                function_flow(source, reader),
-            )
+        admission = function_flow(source, "configureRead")
+        self.assertIn("if(!directRead(statement))returnfalse;", admission)
+        self.assertIn(".source=select.source", admission)
+        for reader, next_call in (
+            ("configurePlaintextRead", "configureRead("),
+            ("configureMaterializedRead", "configurePlaintextRead("),
+        ):
+            self.assertIn(next_call, function_flow(source, reader))
+        direct = function_flow(source, "directRead")
+        self.assertIn("!directJoin(source,32)", direct)
+        self.assertIn(
+            "if(!directOutput(&select,column,expr,&aggregate))returnfalse;", direct
+        )
         output = function_flow(source, "directOutput")
         guards = output[
             output.index("if(ScalarInputs.outputCipher(expr)!=null)") : output.index(
@@ -6490,7 +6709,7 @@ class QueryAuthorizationPolicy(unittest.TestCase):
         # Recipient keys and options may come from different tables. Check
         # the same table-specific selection that feeds the backend request.
         start = bind.index(
-            ".source=root.managed_join,.target=target,.names=protected_names,.selected=&selected"
+            ".source=root.managed_read.source,.target=target,.names=protected_names,.selected=&selected"
         )
         output = bind.index("tryScalarInputs.visitOutput(inputs,expr);", start)
         grant = bind.index("varrequired_decryptions=selected.iterator(.{});", output)
@@ -13248,7 +13467,7 @@ class ScratchPolicy(unittest.TestCase):
             (
                 "antfly-embedded",
                 [
-                    ("writeFileAbsoluteIfAbsentWithIoAndCancellation", "writeIfAbsent"),
+                    ("publishFileIfAbsent", "writeIfAbsent"),
                 ],
             ),
             (

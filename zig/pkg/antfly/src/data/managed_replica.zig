@@ -1278,7 +1278,7 @@ pub const ManagedFileOwner = struct {
             .document => |owner| blk: {
                 if (!versioned) break :blk .{ .json = (try owner.get(a, token, key, decrypt)) orelse return null };
                 var version: u64 = undefined;
-                const json = (try owner.getVersioned(a, token, key, decrypt, &version)) orelse return null;
+                const json = (try owner.getProjectedVersioned(a, token, key, decrypt, &version)) orelse return null;
                 break :blk .{ .json = json, .version = version };
             },
             .relational => |owner| blk: {
@@ -1715,6 +1715,9 @@ pub const ManagedFileOwnerRef = struct {
             .condition_count = @intCast(conditions.len),
             .public_primary_keys = if (public_keys.len != 0) public_keys.ptr else null,
             .public_primary_key_count = @intCast(public_keys.len),
+            .candidate_column = .fromSlice(if (options.public_candidates) |order| order.column else ""),
+            .candidate_count = if (options.public_candidates) |order| order.count else 0,
+            .candidate_descending = if (options.public_candidates) |order| @intFromBool(order.descending) else 0,
         }, &cursor));
         return .{ .native = cursor orelse return error.BackendRuntimeUnavailable };
     }

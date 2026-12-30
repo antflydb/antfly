@@ -77,6 +77,10 @@ pub const Request = struct {
     row_filter: ?RowFilter = null,
     /// Explicit column names. Empty means an empty projection, not SELECT *.
     fields: []const []const u8 = &.{},
+    /// Optionally narrow sequential typed pages to a subset of fields.
+    /// Point lookups still hydrate the original projection from the same
+    /// snapshot. Only primary readers support this two-stage access path.
+    typed_page_fields: ?[]const []const u8 = null,
     /// Conjunction of typed comparisons; SQL UNKNOWN does not match WHERE.
     conditions: []const Condition = &.{},
 

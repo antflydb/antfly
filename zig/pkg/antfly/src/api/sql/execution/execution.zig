@@ -785,13 +785,7 @@ pub const Adapter = struct {
     revision: ?u64 = null,
     missing_target_epoch: ?@import("antfly_local_sources").system_catalog_relation_reconciliation.Epoch = null,
     target: ?system_catalog.Target = null,
-    managed_plaintext_projections: []const ast.Projection = &.{},
-    managed_plaintext_order: []const ast.Order = &.{},
-    managed_having: ?*const ast.Scalar = null,
-    managed_group_keys: []const *const ast.Scalar = &.{},
-    managed_distinct_keys: ?[]const *const ast.Scalar = null,
-    managed_plaintext_predicate: ?*const ast.Predicate = null,
-    managed_join: ?*const ast.Relation = null,
+    managed_read: @import("managed_relation.zig").ReadRequirements = .{},
     managed_natural_probe: bool = false,
     managed_point_write: ?@import("managed_relation.zig").PointWrite = null,
     managed_operation: ?@import("managed_relation.zig").TrackedExecution = null,
@@ -2005,9 +1999,11 @@ pub const Adapter = struct {
                 return error.TableNotFound;
             };
             if (table.managed_relational != null) {
-                const original = self.managed_plaintext_projections;
-                defer self.managed_plaintext_projections = original;
-                if (retained) |projections| self.managed_plaintext_projections = projections[i];
+                const original = self.managed_read;
+                defer self.managed_read = original;
+                // A retained policy already names physical protected inputs.
+                // Never reinterpret them through a prior query's aliases.
+                if (retained) |projections| self.managed_read = .{ .projections = projections[i] };
                 binding.* = try self.bindResolvedTable(alloc, target, table, snapshot.revision, action);
                 continue;
             }

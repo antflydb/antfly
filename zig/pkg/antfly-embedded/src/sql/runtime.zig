@@ -1739,7 +1739,19 @@ pub const Context = struct {
         defer scan_state.deinit();
         const requested_order = if (!self.binding.primary_order and !statement.count_all) try @import("describe.zig").scanOrder(self.arena, self.binding, statement) else &.{};
         const expression_equalities = try self.expressionEqualities(table_def, !self.binding.primary_order and predicates.primary_key == null and !predicates.empty and limit != 0);
-        const scan_request: catalog.Scan = .{ .row_goal = if (statement.limit != null and predicates.complete and !statement.count_all) offset +| limit else null, .fields = native_fields.items, .primary_order = self.binding.primary_order, .order = requested_order, .primary_key = predicates.primary_key, .managed_primary_bounds = predicates.managed_primary_bounds, .conditions = predicates.terms.items, .expression_equalities = expression_equalities, .limit = @intCast(self.limits.page_rows) };
+        // A value-sensitive operation above a scan (including even one
+        // private or unlowered predicate) needs the complete input. Issue
+        // this narrower proof only after full binding for this invocation.
+        const candidates = if (statement.limit != null and limit != 0 and !statement.count_all and
+            statement.distinct == null and predicates.complete and predicates.primary_key == null and
+            predicates.managed_primary_bounds.alternatives.len == 0 and expression_equalities.len == 0 and
+            for (statement.columns) |column| {
+                if (column.expression != null) break false;
+            } else true)
+            catalog.Scan.ManagedCandidates.plan(table_def, requested_order, offset +| limit)
+        else
+            null;
+        const scan_request: catalog.Scan = .{ .managed_candidates = candidates, .row_goal = if (statement.limit != null and predicates.complete and !statement.count_all) offset +| limit else null, .fields = native_fields.items, .primary_order = self.binding.primary_order, .order = requested_order, .primary_key = predicates.primary_key, .managed_primary_bounds = predicates.managed_primary_bounds, .conditions = predicates.terms.items, .expression_equalities = expression_equalities, .limit = @intCast(self.limits.page_rows) };
         var ordered_source = false;
         if (self.backend.vtable.supports_scan_order and requested_order.len != 0 and limit != 0 and !predicates.empty) {
             try scan_state.open(self, table_def, scan_request);
@@ -1761,7 +1773,7 @@ pub const Context = struct {
             for (self.binding.scalars.orders) |p| if (p) |program| if (!program.repeatable()) break :blk false;
             break :blk true;
         };
-        const weighted_top = weight_safe and try scan_state.weights(self, table_def, scan_request, .capped);
+        const weighted_top = !predicates.empty and weight_safe and try scan_state.weights(self, table_def, scan_request, .capped);
         const deferred = try self.arena.alloc(bool, fields.items.len);
         @memset(deferred, false);
         if (top_k != null) for (self.binding.scalars.projections, 0..) |optional, index| {
@@ -7789,6 +7801,38 @@ test "SQL finalized aggregate runtime stops unordered limits after filtering and
     try std.testing.expectError(error.SqlResultTooLarge, execute(a, overflow.backend(), &unbounded, &.{}, .{ .result_rows = 3 }));
     try std.testing.expectEqual(@as(usize, 4), overflow.emitted);
     try std.testing.expectEqual(@as(usize, 1), overflow.closes);
+}
+
+test "SQL managed public candidates require an exact public order and a bounded window" {
+    const Candidate = catalog.Scan.ManagedCandidates;
+    var source: catalog.Table = .{
+        .id = 1,
+        .physical_name = "reports",
+        .schema_version = 1,
+        .storage_mode = .relational,
+        .columns = &.{
+            .{ .name = "visits", .path = "visits", .type = .integer, .nullable = false },
+            .{ .name = "notes", .path = "notes", .type = .bytea },
+            .{ .name = "alias", .path = "private_count", .type = .integer, .nullable = false },
+            .{ .name = "public_name", .path = "public_name", .type = .string, .nullable = false },
+            .{ .name = "nullable_visit", .path = "nullable_visit", .type = .integer },
+        },
+        .managed_relational = .{ .policy_id = @splat(1), .generation = 1, .catalog_epoch = 1 },
+        .managed_private_columns = &.{ "notes", "private_count" },
+        .managed_private_projections = &.{"notes"},
+    };
+    const order = [_]catalog.Scan.Order{ .{ .column = "visits", .descending = true }, .{ .column = "_id" } };
+    const valid = Candidate.plan(source, &order, 64) orelse return error.TestExpectedEqual;
+    try std.testing.expect(valid.count == 64 and valid.descending);
+    try std.testing.expectEqualStrings("visits", valid.column);
+    try std.testing.expect(Candidate.plan(source, &order, 0) == null);
+    try std.testing.expect(Candidate.plan(source, &order, 65) == null);
+    try std.testing.expect(Candidate.plan(source, &.{ order[0], .{ .column = "_id", .descending = true } }, 1) == null);
+    for ([_][]const u8{ "private_count", "notes", "public_name", "nullable_visit", "unknown" }) |field| {
+        try std.testing.expect(Candidate.plan(source, &.{.{ .column = field }}, 1) == null);
+    }
+    source.managed_relational = null;
+    try std.testing.expect(Candidate.plan(source, &order, 1) == null);
 }
 
 test "managed SQL primary-key bounds intersect without discarding the residual" {

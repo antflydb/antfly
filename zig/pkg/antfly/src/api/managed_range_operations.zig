@@ -52,7 +52,9 @@ pub const Request = struct {
     /// Only the retained open can choose public keys. Pages use the
     /// immutable selection copied by the owner at that snapshot.
     public_primary_keys: []const []const u8 = &.{},
+    public_candidates: ?Candidates = null,
 
+    pub const Candidates = ColumnTable.RangeOptions.Candidates;
     pub const Retained = union(enum) {
         open,
         page: struct { token: Token, sequence: u64, rows: u32 },
@@ -83,6 +85,11 @@ pub const Request = struct {
         if (self.upper) |bound| _ = try bound.key(&key);
         if (self.public_primary_keys.len != 0 and (self.retained == null or self.retained.? != .open or
             !ColumnTable.RangeOptions.validPublicKeys(self.public_primary_keys))) return error.InvalidCatalogMutation;
+        if (self.public_candidates) |order| {
+            if (self.retained == null or self.retained.? != .open or !order.valid() or
+                self.private_columns.len == 0 or self.public_primary_keys.len != 0)
+                return error.InvalidCatalogMutation;
+        }
         if (self.snapshot_only and (self.conditions.len != 0 or self.retained != null)) return error.InvalidCatalogMutation;
         if (self.retained) |operation| switch (operation) {
             .open => {},
@@ -124,6 +131,7 @@ pub const Request = struct {
             .conditions = conditions,
             .private_columns = self.private_columns,
             .public_primary_keys = self.public_primary_keys,
+            .public_candidates = self.public_candidates,
         };
     }
 };
@@ -400,7 +408,10 @@ const http = @import("../raft/transport/http_common.zig");
 const auth = @import("internal_service_auth.zig");
 const time = @import("antfly_platform").time;
 
+const VoterHints = @import("managed_voter_hints.zig").VoterHints;
+
 pub const Client = struct {
+    voters: ?*VoterHints = null,
     executor: http.RequestExecutor,
     secret: []const u8,
     issuer: []const u8,
@@ -452,8 +463,11 @@ pub const Client = struct {
         }
         if (body.len > max_request_bytes) return error.InvalidCatalogMutation;
         const cancellation = http.RequestCancellation.fromToken(context.cancellation);
-        for (shard.replicas) |index| {
-            if (captured) |pinned| if (index != pinned.endpoint) continue;
+        // Hints only order fresh probes. A retained token belongs to one
+        // physical owner, including while a new leader takes over.
+        var probes = Probes.init(shard, self.voters, captured);
+        while (probes.next()) |probe| {
+            const index = probe.endpoint;
             try context.ensureActive();
             const endpoint = plan.endpoints[index].data_url orelse continue;
             if (!@import("../metadata/managed_replica_cohort.zig").Candidate.validUrl(endpoint)) return error.InvalidCatalogMutation;
@@ -510,11 +524,68 @@ pub const Client = struct {
                 else => return err,
             };
             if (consumed != true) return error.UnsupportedOperation;
-            return .{ .endpoint = index, .proof = try receiver.decoder.result() };
+            const proof = try receiver.decoder.result();
+            if (captured == null) {
+                if (self.voters) |voters| voters.remember(shard, probe.ordinal);
+            }
+            return .{ .endpoint = index, .proof = proof };
         }
         return error.ReadUnavailable;
     }
 };
+
+const Probes = struct {
+    replicas: []const u32,
+    ordinal: usize,
+    remaining: usize,
+
+    const Probe = struct { endpoint: u32, ordinal: usize };
+
+    fn init(shard: birth.RangePlan.Shard, voters: ?*VoterHints, captured: ?Client.Capture) Probes {
+        if (captured) |pinned| {
+            const ordinal = std.mem.indexOfScalar(u32, shard.replicas, pinned.endpoint);
+            return .{ .replicas = shard.replicas, .ordinal = ordinal orelse 0, .remaining = @intFromBool(ordinal != null) };
+        }
+        return .{
+            .replicas = shard.replicas,
+            .ordinal = if (voters) |cache| cache.first(shard) else 0,
+            .remaining = shard.replicas.len,
+        };
+    }
+
+    fn next(self: *Probes) ?Probe {
+        if (self.remaining == 0) return null;
+        self.remaining -= 1;
+        const i = self.ordinal;
+        self.ordinal = if (i + 1 == self.replicas.len) 0 else i + 1;
+        return .{ .endpoint = self.replicas[i], .ordinal = i };
+    }
+};
+
+test "managed relational range stream hints never move an owned read" {
+    const t = std.testing;
+    var voters: VoterHints = .{};
+    var shard: birth.RangePlan.Shard = undefined;
+    shard.range.metadata_incarnation = @splat(1);
+    shard.range.group_id = 31;
+    shard.cohort_digest = @splat(2);
+    shard.replicas = &.{ 5, 0, 3 };
+    var start = Probes.init(shard, &voters, null);
+    try t.expectEqual(5, start.next().?.endpoint);
+    voters.remember(shard, 2);
+    var shifted = Probes.init(shard, &voters, null);
+    for ([_]u32{ 3, 5, 0 }) |idx| try t.expectEqual(idx, shifted.next().?.endpoint);
+    try t.expect(shifted.next() == null);
+    var owner = Probes.init(shard, &voters, .{ .endpoint = 0, .proof = undefined });
+    try t.expectEqual(0, owner.next().?.endpoint);
+    try t.expect(owner.next() == null);
+    shard.cohort_digest[0] ^= 1;
+    var rejoined = Probes.init(shard, &voters, null);
+    try t.expectEqual(5, rejoined.next().?.endpoint);
+    shard.replicas = &.{ 5, 3 };
+    var missing = Probes.init(shard, &voters, .{ .endpoint = 0, .proof = undefined });
+    try t.expect(missing.next() == null);
+}
 
 const Receiver = struct {
     context: Context,

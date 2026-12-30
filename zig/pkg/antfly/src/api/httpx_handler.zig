@@ -10807,6 +10807,7 @@ pub const AntflyApiHandler = struct {
             }
             var lease = self.cache.acquire(self.cache_io, .{
                 .statement = self.statement,
+                .managed_literals = self.managed_write != null,
                 .principal = self.principal,
                 .database = self.database,
                 .namespace = self.namespace,
@@ -14502,6 +14503,11 @@ pub const AntflyApiHandler = struct {
         body: []const u8,
     ) !httpx.Response {
         const a = ctx.allocator;
+        const filter = lookupFilterQuery(a, ctx.request.uri.query orelse "") catch |err| switch (err) {
+            error.InvalidQueryRequest => return jsonErrorResponse(ctx, 400, "invalid filter_query"),
+            else => return err,
+        };
+        if (filter != null) return jsonErrorResponse(ctx, 400, "filter_query requires a managed document lookup");
         const public_batch = @import("antfly_local_sources").api_batch;
         const point = @import("native_point_operations.zig");
         const ops = @import("managed_point_operations.zig");
@@ -14524,6 +14530,7 @@ pub const AntflyApiHandler = struct {
             request.deinit(a);
         }
         const root = parsed.value.object;
+        if (root.contains("filter_query")) return jsonErrorResponse(ctx, 400, "filter_query requires a managed document lookup");
         var options = root.iterator();
         while (options.next()) |field| {
             const key = field.key_ptr.*;
@@ -15582,6 +15589,47 @@ pub const AntflyApiHandler = struct {
         };
     }
 
+    /// Inspect the original query. Generated parameter parsers may retain
+    /// just one occurrence, including when the second name is encoded.
+    fn lookupFilterQuery(a: std.mem.Allocator, query: []const u8) !?[]const u8 {
+        var raw: ?[]const u8 = null;
+        var parts = std.mem.splitScalar(u8, query, '&');
+        while (parts.next()) |part| {
+            const separator = std.mem.indexOfScalar(u8, part, '=') orelse part.len;
+            const name = part[0..separator];
+            if (!std.mem.eql(u8, name, "filter_query")) {
+                if (std.mem.indexOfScalar(u8, name, '%') == null) continue;
+                const decoded = http_route_helpers.decodePercentEncodedPathComponentAlloc(a, name) catch |err| switch (err) {
+                    error.InvalidArgument => return error.InvalidQueryRequest,
+                    else => return err,
+                };
+                defer a.free(decoded);
+                if (!std.mem.eql(u8, decoded, "filter_query")) continue;
+            }
+            if (raw != null or separator + 1 >= part.len) return error.InvalidQueryRequest;
+            raw = part[separator + 1 ..];
+        }
+        return raw;
+    }
+
+    fn decodeManagedFilter(a: std.mem.Allocator, raw: []const u8) ![]u8 {
+        const planner = @import("antfly_local_sources").storage_lite_protected_documents.document_filter;
+        if (raw.len > 3 * planner.max_bytes) return error.InvalidQueryRequest;
+        // A form-encoded plus is a space. Decode %2B only after that step.
+        const form = try a.dupe(u8, raw);
+        defer a.free(form);
+        for (form) |*ch| {
+            if (ch.* == '+') ch.* = ' ';
+        }
+        const json = http_route_helpers.decodePercentEncodedPathComponentAlloc(a, form) catch |err| switch (err) {
+            error.InvalidArgument => return error.InvalidQueryRequest,
+            else => return err,
+        };
+        errdefer a.free(json);
+        try planner.validateRequest(a, json);
+        return json;
+    }
+
     fn lookupKeyImpl(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8, key: []const u8, params: metadata_server_openapi.server.LookupKeyParams) !httpx.Response {
         _ = params;
         const alloc = ctx.allocator;
@@ -15589,7 +15637,11 @@ pub const AntflyApiHandler = struct {
             error.InvalidLookupDecrypt => return textResponse(ctx, 400, "decrypt must be a single true or false value"),
             else => return err,
         };
-        if (decrypt) try ctx.setHeader("cache-control", "private, no-store");
+        const filter = lookupFilterQuery(alloc, ctx.request.uri.query orelse "") catch |err| switch (err) {
+            error.InvalidQueryRequest => return textResponse(ctx, 400, "invalid or repeated filter_query"),
+            else => return err,
+        };
+        if (decrypt or filter != null) try ctx.setHeader("cache-control", "private, no-store");
         var authenticated_identity: ?AuthenticatedIdentity = null;
         defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
@@ -15597,11 +15649,12 @@ pub const AntflyApiHandler = struct {
         const admission = ApiHttpServer.ManagedReadFence.agent(authenticated_identity);
         const binding = switch (resolved) {
             .ordinary => |ordinary| ordinary,
-            .managed => |managed| return self.lookupManagedDocument(ctx, managed, if (authenticated_identity) |*identity| identity else null, decrypt, admission),
-            .native => |native| return self.lookupNativeDocument(ctx, native, authenticated_identity, decrypt, admission),
+            .managed => |managed| return self.lookupManagedDocument(ctx, managed, if (authenticated_identity) |*identity| identity else null, decrypt, filter, admission),
+            .native => |native| return self.lookupNativeDocument(ctx, native, authenticated_identity, decrypt, filter != null, admission),
             .encrypted_batch, .native_drop => unreachable,
         };
         defer binding.deinit(alloc);
+        if (filter != null) return textResponse(ctx, 400, "filter_query requires a managed document lookup");
         if (decrypt) return textResponse(ctx, 400, "decrypt is supported only for managed document tables");
         const decoded_table_name = binding.physical;
         const decoded_key = (try decodePathParamOrBadRequest(ctx, key)) orelse return ctx.text("invalid path parameter");
@@ -15748,6 +15801,7 @@ pub const AntflyApiHandler = struct {
         selection: @FieldType(PublicTableSelection, "managed"),
         identity: ?*const AuthenticatedIdentity,
         decrypt: bool,
+        raw_filter: ?[]const u8,
         admission: ?ApiHttpServer.ManagedReadFence,
     ) !httpx.Response {
         const a = ctx.allocator;
@@ -15757,8 +15811,18 @@ pub const AntflyApiHandler = struct {
         defer a.free(selection.key_hex);
         try ctx.setHeader("cache-control", "private, no-store");
         const user = identity orelse return textResponse(ctx, 403, "managed document authentication required");
+        const filter_json = if (raw_filter) |raw| decodeManagedFilter(a, raw) catch |err| switch (err) {
+            error.InvalidQueryRequest => return textResponse(ctx, 400, "invalid or unsupported managed document filter_query"),
+            else => return err,
+        } else null;
+        defer if (filter_json) |json| {
+            std.crypto.secureZero(u8, json);
+            a.free(json);
+        };
         const query = ctx.request.uri.query orelse "";
-        var options = http_route_helpers.parseLookupView(a, query, decrypt) catch |err| switch (err) {
+        // Both public and decrypting selections now enter the signed grant.
+        // Reject ambiguous or explicitly empty fields in either case.
+        var options = http_route_helpers.parseLookupView(a, query, true) catch |err| switch (err) {
             error.InvalidArgument, error.InvalidLookupProjection => return textResponse(ctx, 400, "invalid or repeated field projection"),
             error.InvalidQueryRequest => return textResponse(ctx, 400, "invalid artifact_view: expected descriptive or seed"),
             else => return err,
@@ -15770,7 +15834,7 @@ pub const AntflyApiHandler = struct {
             .key_hex = selection.key_hex,
             .require_serving = true,
         };
-        var owned = (self.api_server.readResolvedManagedDocumentPoint(a, user, lookup, routing.value.?, 0, decrypt, options.opts.fields, operationContext(ctx, user.*)) catch |err| switch (err) {
+        var owned = (self.api_server.readResolvedManagedDocumentPoint(a, user, lookup, routing.value.?, 0, decrypt, options.opts.fields, filter_json, operationContext(ctx, user.*)) catch |err| switch (err) {
             error.InvalidRowPolicyPrincipal => return textResponse(ctx, 400, "invalid or oversized managed document grant"),
             error.Forbidden, error.RowPolicyAuthenticationRequired, error.ApiKeyNotFound, error.ApiKeyExpired, error.UserNotFound => return textResponse(ctx, 403, "managed document access denied"),
             error.CatalogGenerationChanged, error.RowPolicyCatalogChanged => return textResponse(ctx, 409, "managed document routing changed"),
@@ -15781,6 +15845,8 @@ pub const AntflyApiHandler = struct {
         }) orelse return releaseDocumentAbsence(ctx, admission);
         defer owned.deinit();
         const version = owned.row.version orelse return textResponse(ctx, 503, "managed document version unavailable");
+        // Keep the release projection for peers that only narrow decryption.
+        // Managed documents contain objects and scalars, never indexed arrays.
         return if (options.opts.fields.len == 0)
             formatDocumentLookup(ctx, admission, owned.row.json, version)
         else blk: {
@@ -15797,13 +15863,14 @@ pub const AntflyApiHandler = struct {
         };
     }
 
-    fn lookupNativeDocument(self: *AntflyApiHandler, ctx: *httpx.Context, selection: @FieldType(PublicTableSelection, "native"), identity: ?AuthenticatedIdentity, decrypt: bool, admission: ?ApiHttpServer.ManagedReadFence) !httpx.Response {
+    fn lookupNativeDocument(self: *AntflyApiHandler, ctx: *httpx.Context, selection: @FieldType(PublicTableSelection, "native"), identity: ?AuthenticatedIdentity, decrypt: bool, has_filter: bool, admission: ?ApiHttpServer.ManagedReadFence) !httpx.Response {
         const a = ctx.allocator;
         var routing = selection.routing;
         defer routing.deinit();
         defer a.free(selection.logical);
         defer a.free(selection.key);
         defer a.free(selection.key_hex);
+        if (has_filter) return textResponse(ctx, 400, "filter_query requires a managed document lookup");
         if (decrypt) return textResponse(ctx, 400, "decrypt is supported only for managed document tables");
         if (self.api_server.cfg.auth_enabled and identity == null) return unauthorizedResponse(ctx);
         if (!try http_server_mod.tablePermissionCurrentlyAllowed(identity, selection.logical, .read))
@@ -26910,6 +26977,7 @@ test "HTTP managed public document lookup and batch use the published encrypted 
 
         route: birth.PointRoute,
         state: enum { pending, active, missing_row, old_peer, ambiguous_write } = .pending,
+        expected_filter: ?[]const u8 = null,
         calls: usize = 0,
         writes: usize = 0,
         check_lookup: bool = false,
@@ -26962,8 +27030,9 @@ test "HTTP managed public document lookup and batch use the published encrypted 
             try std.testing.expectEqualStrings("clinician", token.value.principal);
             try std.testing.expectEqual(self.route.publication.grant_revision, token.value.auth_revision);
             const expected: []const []const u8 = if (read.decrypt) &.{ "clinical", "reader" } else &.{"reader"};
-            const projection: []const []const u8 = if (read.decrypt) &.{ "title", "details.private" } else &.{};
+            const projection: []const []const u8 = if (self.state == .active) &.{ "title", "details.private" } else &.{};
             try std.testing.expectEqualDeep(projection, token.value.document_projection);
+            try std.testing.expectEqualDeep(self.expected_filter, token.value.document_filter_json);
             if (read.decrypt) {
                 try std.testing.expect(token.value.selectsDocumentPath("details.private"));
                 try std.testing.expect(!token.value.selectsDocumentPath("details.other"));
@@ -27087,6 +27156,10 @@ test "HTTP managed public document lookup and batch use the published encrypted 
         try std.testing.expectEqualStrings("private, no-store", response.header("cache-control").?);
     }
     for ([_][]const u8{
+        "?filter_query",          "?filter_query=",                        "?filter_query=%GG",                           "?filter_query=%7B%7D",
+        "?filter_query=null",     "?filter_query=1",                       "?filter_query=%5B%5D",                        "?filter_query=1&filter%5Fquery=2",
+        "?fields=",               "?fields",                               "?fields=title&fie%6Cds=details",              "?fields=title%2C",
+        "?fields=-",              "?fields=details..private",              "?fields=%GG",                                 "?fields=title%2C%20-details",
         "?decrypt",               "?decrypt=True",                         "?decrypt=%GG",                                "?decrypt=true&decr%79pt=false",
         "?decrypt=true&fields=",  "?decrypt=true&fields",                  "?decrypt=true&fields=title&fie%6Cds=details", "?decrypt=true&fields=title%2C",
         "?decrypt=true&fields=-", "?decrypt=true&fields=details..private", "?decrypt=true&fields=%GG",                    "?decrypt=true&fields=title%2C%20-details",
@@ -27097,7 +27170,13 @@ test "HTTP managed public document lookup and batch use the published encrypted 
     }
     try std.testing.expectEqual(@as(usize, 0), fixture.calls);
     try auth.manager.addRoleToUser("clinician", "clinical");
-    for ([_][]const u8{ "?fields=title%2Cdetails.private", "?fields=title%2Cdetails.private&decrypt=false", "?fie%6Cds=title%2Cdetails.private&decrypt=%74rue" }, 0..) |query, i| {
+    const term = "%7B%22term%22%3A+%7B%22title%22%3A+%22alpha%22%7D%7D";
+    for ([_][]const u8{
+        "?fields=title%2Cdetails.private",
+        "?fields=title%2Cdetails.private&decrypt=false&filter_query=" ++ term,
+        "?fie%6Cds=title%2Cdetails.private&decrypt=%74rue&filter%5Fquery=" ++ term,
+    }, 0..) |query, i| {
+        fixture.expected_filter = if (i == 0) null else "{\"term\": {\"title\": \"alpha\"}}";
         var response = try Fixture.lookup(&handler, authorization, query);
         defer response.deinit();
         try std.testing.expectEqual(@as(u16, 200), response.status.code);
@@ -27108,6 +27187,12 @@ test "HTTP managed public document lookup and batch use the published encrypted 
             "{\"title\":\"alpha\",\"details\":{\"private\":\"sensitive \\\"note\\\"\"}}"
         else
             "{\"title\":\"alpha\",\"details\":{}}", response.body.?);
+    }
+    fixture.expected_filter = null;
+    {
+        var response = try Fixture.lookup(&handler, authorization, "?filter_query=" ++ term ++ "&filter%5Fquery=" ++ term);
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 400), response.status.code);
     }
     try auth.manager.removeRoleFromUser("clinician", "clinical");
     {
@@ -27150,6 +27235,12 @@ test "HTTP managed public document lookup and batch use the published encrypted 
         try std.testing.expectEqual(0, fixture.writes);
     }
     fixture.check_lookup = false;
+    {
+        var response = try Fixture.batch(&handler, authorization, "{\"filter_query\":null,\"deletes\":[\"doc:a\"]}");
+        defer response.deinit();
+        try std.testing.expectEqual(@as(u16, 400), response.status.code);
+        try std.testing.expectEqual(0, fixture.writes);
+    }
     {
         var response = try Fixture.batch(&handler, authorization, "{}");
         defer response.deinit();

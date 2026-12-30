@@ -891,6 +891,43 @@ test "SQL document root null provenance marks only explicit declared JSON member
 pub const Scan = struct {
     pub const max_managed_primary_keys = 256;
     pub const max_managed_key_bytes = 64 * 1024;
+
+    /// A certified public ordering for one managed scan. The best K of
+    /// each disjoint shard contain the global best K. The SQL operator
+    /// still applies its full ordering and OFFSET after merging the shards.
+    /// Storage returns candidates in primary order to preserve stable ties.
+    pub const ManagedCandidates = struct {
+        pub const max_rows = 64;
+        column: []const u8,
+        descending: bool,
+        count: u16,
+
+        pub fn valid(self: ManagedCandidates) bool {
+            return self.count != 0 and self.count <= max_rows and self.column.len != 0 and
+                self.column.len <= 256 and std.mem.indexOfScalar(u8, self.column, 0) == null and
+                std.unicode.utf8ValidateSlice(self.column);
+        }
+
+        pub fn plan(table: Table, orders: []const Order, window: u64) ?ManagedCandidates {
+            if (window == 0 or window > max_rows or table.managed_relational == null or
+                table.managed_private_projections.len == 0 or orders.len == 0 or orders.len > 2) return null;
+            if (orders.len == 2 and (orders[1].descending or !std.mem.eql(u8, orders[1].column, "_id"))) return null;
+            // Managed schemas require an exact non-null public value. There
+            // is no collation conversion or NULL ordering to approximate.
+            for (table.columns) |column| {
+                if (!std.mem.eql(u8, orders[0].column, column.path)) continue;
+                if (table.isManagedPrivateColumn(column) or column.read_type_guard or column.nullable or
+                    (column.type != .integer and column.type != .boolean)) return null;
+                const result: ManagedCandidates = .{
+                    .column = column.path,
+                    .descending = orders[0].descending,
+                    .count = @intCast(window),
+                };
+                return if (result.valid()) result else null;
+            }
+            return null;
+        }
+    };
     pub const ManagedPrimaryBounds = struct {
         pub const Bound = @import("../storage/read_reader_values.zig").PrimaryBound;
         lower: ?Bound = null,
@@ -1039,6 +1076,9 @@ pub const Scan = struct {
     };
     pub const Search = struct { expression: ast.Search, request_text: ?[]const u8 = null, limit: ?u32 = null };
     pub const TextPredicate = struct { expressions: []const ast.Value, query: ?[]const u8 = null };
+    /// Independent of the advisory row goal. Only the single-table executor
+    /// can certify that every residual has already been applied by storage.
+    managed_candidates: ?ManagedCandidates = null,
     search: ?*const Search = null,
     graph: ?*const ast.Graph = null,
     text_predicate: ?*const TextPredicate = null,
@@ -1687,6 +1727,7 @@ pub const ManagedAccess = struct {
     path: enum { point, sparse, range, scan, empty },
     public_conditions: u32,
     private_cells_per_row: u32,
+    candidate_limit_per_shard: u16 = 0,
 };
 
 pub const Cursor = struct {

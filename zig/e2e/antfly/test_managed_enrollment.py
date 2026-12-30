@@ -2662,9 +2662,10 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                     timeout_s=timeout_s,
                 )
 
-            def check_projection(fields, expected, endpoint=document):
+            def check_projection(fields, expected, endpoint=document, *, decrypt=True):
                 response = read_document(
-                    endpoint, {"decrypt": "true", "fields": fields}
+                    endpoint,
+                    {"decrypt": "true" if decrypt else "false", "fields": fields},
                 )
                 assert response.status_code == 200, response.text
                 assert response.json() == expected
@@ -2674,6 +2675,54 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                     == public.headers["X-Antfly-Version"]
                 )
 
+            check_projection("notes", {}, decrypt=False)
+            check_projection("visits,visits", {"visits": 7}, decrypt=False)
+            if diagnosis is not None:
+                check_projection("patient.*", {"patient": {"ward": 14}}, decrypt=False)
+
+            def filtered_lookup(predicate, *, decrypt=False, fields=None, url=document):
+                params = {
+                    "filter_query": json.dumps(predicate),
+                    "decrypt": "true" if decrypt else "false",
+                }
+                if fields is not None:
+                    params["fields"] = fields
+                return read_document(url, params)
+
+            matching = {"term": {"visits": 7}}
+            nonmatching = {"term": {"visits": 6}}
+            visible = filtered_lookup(matching)
+            assert visible.status_code == 200, visible.text
+            assert visible.json() == public_row
+            assert visible.headers["Cache-Control"] == "private, no-store"
+            assert (
+                visible.headers["X-Antfly-Version"]
+                == public.headers["X-Antfly-Version"]
+            )
+            for predicate in (nonmatching, {"term": {"visits": "7"}}):
+                hidden = filtered_lookup(predicate)
+                assert hidden.status_code == 404
+                assert "X-Antfly-Version" not in hidden.headers
+                assert notes not in hidden.text
+            # A false filter cannot short circuit the required decrypt role.
+            assert filtered_lookup(nonmatching, decrypt=True).status_code == 403
+            for invalid in (
+                "",
+                "{}",
+                '{"term":{"visits":7,"visits":6}}',
+                '{"term":{"path":"visits","value":7,"value":6}}',
+                '{"term":{"visits":7.1}}',
+                [json.dumps(matching), json.dumps(nonmatching)],
+            ):
+                malformed = session.get(
+                    document, params={"filter_query": invalid}, timeout=5
+                )
+                assert malformed.status_code == 400, malformed.text
+                assert notes not in malformed.text
+            for fields in ("", ["visits", "notes"], "patient..diagnosis"):
+                malformed = session.get(document, params={"fields": fields}, timeout=5)
+                assert malformed.status_code == 400
+                assert notes not in malformed.text
             assert (
                 session.get(document, params={"decrypt": "true"}, timeout=5).status_code
                 == 403
@@ -2697,7 +2746,46 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 assert private.json() == private_row
             check_projection("visits", {"visits": 7})
             check_projection("notes", {"notes": notes})
+            selected = filtered_lookup(matching, decrypt=True, fields="notes")
+            assert selected.status_code == 200, selected.text
+            assert selected.json() == {"notes": notes}
+            assert (
+                selected.headers["X-Antfly-Version"]
+                == public.headers["X-Antfly-Version"]
+            )
+            assert (
+                filtered_lookup(nonmatching, decrypt=True, fields="notes").status_code
+                == 404
+            )
+            # Bind all operands before touching either row. A decrypt role
+            # allows a projected value but does not permit filtering on it.
+            for endpoint in (document, tables + "/documents/nonexistent"):
+                denied = filtered_lookup(
+                    {"conjuncts": [nonmatching, {"term": {"notes": "hidden"}}]},
+                    decrypt=True,
+                    url=endpoint,
+                )
+                assert denied.status_code == 403, denied.text
+                assert notes not in denied.text
             if diagnosis is not None:
+                predicate = {
+                    "conjuncts": [
+                        matching,
+                        {"term": {"path": "patient.ward", "value": 14}},
+                    ]
+                }
+                selected = filtered_lookup(
+                    predicate,
+                    decrypt=True,
+                    fields="patient.diagnosis",
+                    url=api + "/tables/enrolled_records/documents/visit-a",
+                )
+                assert selected.status_code == 200, selected.text
+                assert selected.json() == {"patient": {"diagnosis": diagnosis}}
+                for path in ("patient", "patient.diagnosis", "patient.diagnosis.value"):
+                    denied = filtered_lookup({"term": {path: "hidden"}}, decrypt=True)
+                    assert denied.status_code == 403, denied.text
+                    assert diagnosis not in denied.text
                 for endpoint in (
                     document,
                     api + "/tables/enrolled_records/documents/visit-a",
@@ -2763,7 +2851,8 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                 private.headers["X-Antfly-Version"]
                 == public.headers["X-Antfly-Version"]
             )
-            if checkpoint_table_id is None:
+
+            def check_derivative_denials():
                 # Handler authorization must keep ordinary indexing and
                 # enrichment away from this table, including for catalog
                 # administrators and readers who can decrypt point reads.
@@ -2772,6 +2861,11 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                         "POST",
                         "/indexes/notes_text",
                         {"type": "full_text", "field": "notes"},
+                    ),
+                    (
+                        "POST",
+                        "/indexes/notes_vector",
+                        {"type": "embeddings", "field": "notes", "dimension": 3},
                     ),
                     (
                         "PUT",
@@ -2805,6 +2899,16 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                             "count": True,
                         },
                     ),
+                    (
+                        "POST",
+                        "/query",
+                        {
+                            "indexes": ["notes_vector"],
+                            "embeddings": {"notes_vector": [1, 0, 0]},
+                            "fields": ["_embeddings.notes_vector", "notes"],
+                            "limit": 1,
+                        },
+                    ),
                     ("GET", "/documents/visit-a/artifacts/notes_copy", None),
                 )
                 for base in (tables, api + "/tables/enrolled_records"):
@@ -2821,7 +2925,10 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                         )
                         assert response.status_code == 404, (route, response.text)
                         assert notes not in response.text
+                        if diagnosis is not None:
+                            assert diagnosis not in response.text
 
+            check_derivative_denials()
             requests.delete(
                 membership, auth=admin, params={"role": decrypt_role}, timeout=5
             ).raise_for_status()
@@ -2850,6 +2957,9 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
             )
             assert revoked.status_code == 403
             assert notes not in revoked.text
+            denied = filtered_lookup(matching, decrypt=True, fields="notes")
+            assert denied.status_code == 403
+            assert notes not in denied.text
             assert session.get(document, timeout=5).json() == public_row
             if checkpoint_table_id is not None:
                 activation_request, activated = self.start_checkpoint_rollout(
@@ -3042,6 +3152,13 @@ class ManagedEnrollmentCluster(ThreeByThreeBackupCluster):
                     decrypted.headers["X-Antfly-Version"]
                     == reopened.headers["X-Antfly-Version"]
                 )
+                check_projection("notes", {}, decrypt=False)
+                check_projection(
+                    "*,-notes", {k: v for k, v in private_row.items() if k != "notes"}
+                )
+                assert filtered_lookup(matching, decrypt=True).json() == private_row
+                assert filtered_lookup(nonmatching, decrypt=True).status_code == 404
+                check_derivative_denials()
                 if checkpoint_compaction:
                     for key in later_keys:
                         decrypted = read_document(
@@ -9276,6 +9393,7 @@ def test_clustered_managed_relational_range_reads(
                 "path": "sparse",
                 "public_conditions": 1,
                 "private_cells_per_row": 1,
+                "candidate_limit_per_shard": 0,
             }
             return True
 
@@ -9501,6 +9619,106 @@ def test_clustered_managed_relational_range_reads(
 
         expected_private = [(key, notes) for key, _, notes in (rows[0], rows[-1])]
 
+        def late_rank(minimum):
+            return reads.execute(
+                "SELECT _id, notes FROM range_records WHERE visits >= %s "
+                "ORDER BY visits DESC LIMIT 1",
+                (minimum,),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
+        def aliased_rank(minimum):
+            return reads.execute(
+                "SELECT r.notes FROM range_records r WHERE r.visits >= %s AND r.visits <= %s "
+                "ORDER BY r.visits DESC LIMIT 1",
+                (minimum, 5),
+                binary=True,
+                prepare=True,
+            ).fetchall()
+
+        def check_public_candidates():
+            assert aliased_rank(3) == [(rows[-1][2],)]
+            assert aliased_rank(6) == []
+            assert reads.execute(
+                "SELECT r.notes FROM range_records r WHERE r.visits >= %s AND r.notes <> %s "
+                "ORDER BY r.visits DESC LIMIT 1",
+                (3, rows[-1][2]),
+                binary=True,
+                prepare=True,
+            ).fetchall() == [(rows[1][2],)]
+            assert late_rank(0) == expected_private[-1:]
+            assert late_rank(6) == []
+            assert reads.execute(
+                "SELECT _id, notes FROM range_records WHERE visits >= %s "
+                "ORDER BY visits DESC LIMIT 1 OFFSET 1",
+                (3,),
+                binary=True,
+                prepare=True,
+            ).fetchall() == [(split_key, rows[1][2])]
+            # An unpushed private condition can remove the winner. Neither
+            # a row goal nor a bounded sort is a proof of predicate coverage.
+            for query, arguments, cap in (
+                (
+                    "SELECT _id, notes FROM range_records WHERE visits >= %s "
+                    "ORDER BY visits DESC LIMIT 1",
+                    (3,),
+                    1,
+                ),
+                (
+                    "SELECT _id, notes FROM range_records WHERE visits >= %s AND notes <> %s "
+                    "ORDER BY visits DESC LIMIT 1",
+                    (3, rows[-1][2]),
+                    0,
+                ),
+                (
+                    "SELECT r.notes FROM range_records r WHERE r.visits >= %s AND r.visits <= %s "
+                    "ORDER BY r.visits DESC LIMIT 1",
+                    (3, 5),
+                    1,
+                ),
+                (
+                    "SELECT r.notes FROM range_records r WHERE r.visits >= %s AND r.notes <> %s "
+                    "ORDER BY r.visits DESC LIMIT 1",
+                    (3, rows[-1][2]),
+                    0,
+                ),
+            ):
+                try:
+                    (raw,) = reads.execute(
+                        "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF) " + query,
+                        arguments,
+                        prepare=True,
+                    ).fetchone()
+                except psycopg.Error as exc:
+                    exc.add_note(f"managed candidate query {query}")
+                    raise
+                plan = json.loads(raw)
+                assert plan["runtime"]["result_rows"] == 1, query
+                scans = [n for n in plan["runtime"]["nodes"] if n.get("managed_access")]
+                assert len(scans) == 1
+                assert scans[0]["managed_access"]["candidate_limit_per_shard"] == cap
+                if cap:
+                    assert scans[0]["row_upper_bound"] == 2
+                    assert scans[0]["rows"] <= 2
+            assert reads.execute(
+                "SELECT _id, notes FROM range_records WHERE visits >= %s "
+                "AND notes <> %s ORDER BY visits DESC LIMIT 1",
+                (3, rows[-1][2]),
+                binary=True,
+                prepare=True,
+            ).fetchall() == [(split_key, rows[1][2])]
+
+        def wrapped_mixed_sum(secret, minimum):
+            return reads.execute(
+                "SELECT COALESCE(SUM(n.score) FILTER (WHERE r.notes = %s), 0)::bigint + 1 "
+                "FROM range_native n JOIN range_records r ON n.id = r._id "
+                "WHERE n.score >= %s",
+                (secret, minimum),
+                binary=True,
+                prepare=True,
+            ).fetchone()
+
         def mixed_rows():
             return sorted(
                 reads.execute(
@@ -9675,6 +9893,10 @@ def test_clustered_managed_relational_range_reads(
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             shared_native_key(split_key)
         assert mixed_rows() == expected_mixed
+        check_public_candidates()
+        assert wrapped_mixed_sum(rows[0][2], 0) == (10,)
+        assert wrapped_mixed_sum(rows[-1][2], 0) == (12,)
+        assert wrapped_mixed_sum(rows[-1][2], 12) == (1,)
         for (key, _, notes), score in zip((rows[0], rows[-1]), (9, 11), strict=True):
             assert reads.execute(
                 "SELECT n.score, r.notes FROM range_native n "
@@ -12137,6 +12359,8 @@ def test_clustered_managed_relational_range_reads(
             return result
 
         assert read_after_election(mixed_rows) == expected_mixed
+        assert read_after_election(lambda: late_rank(0)) == expected_private[-1:]
+        assert read_after_election(lambda: aliased_rank(3)) == [(rows[-1][2],)]
         assert read_after_election(joined_private) == expected_private
         assert read_after_election(joined_rows) == expected_join
         check_private_keys()
@@ -12263,6 +12487,13 @@ def test_clustered_managed_relational_range_reads(
         assert read_after_election(mixed_residual) == [(11,)]
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             mixed_rows()
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            late_rank(6)
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            aliased_rank(6)
+        # The filter consumes a private input even with an empty public side.
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            wrapped_mixed_sum(rows[0][2], 12)
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
             joined_private()
         with pytest.raises(psycopg.errors.InsufficientPrivilege):

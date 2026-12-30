@@ -1200,6 +1200,7 @@ fn Engine(comptime Context: type) type {
         // Only managed inputs require the smaller decoded-page budget and
         // streaming probe strategy. Ordinary encrypted runs can partition.
         managed_plaintext: bool = false,
+        managed_sources: bool = false,
         // Runtime filters disclose build-side membership to the target
         // provider. This is distinct from pushing explicit public literals.
         allow_runtime_filters: bool = true,
@@ -1433,16 +1434,31 @@ fn Engine(comptime Context: type) type {
                 else => null,
             };
         }
-        fn columnStatistics(self: *Self, node: *const binding.Node, position: usize) ?catalog.ColumnStatistics {
-            if (node.columns[position].managed_private) return null;
+        fn publicLineage(self: *Self, node: *const binding.Node, position: usize) ?binding.ScanColumn {
+            if (position >= node.columns.len or node.columns[position].managed_private) return null;
             const lineage = binding.scanColumn(node, position) orelse return null;
+            // A derived alias can lose the output marker. Check the physical
+            // field before using source statistics or negotiating a filter.
+            if (self.managed_sources) {
+                const relation = self.context.binding.relation orelse return null;
+                if (lineage.scan_index >= relation.scans.len) return null;
+                const table = relation.scans[lineage.scan_index].table;
+                if (lineage.position < table.columns.len and table.isManagedPrivateColumn(table.columns[lineage.position])) return null;
+            }
+            return lineage;
+        }
+        fn columnStatistics(self: *Self, node: *const binding.Node, position: usize) ?catalog.ColumnStatistics {
+            const lineage = self.publicLineage(node, position) orelse return null;
             for (self.cursors[lineage.scan_index].column_statistics) |statistics| if (std.mem.eql(u8, statistics.name, lineage.name)) return statistics;
             if (std.mem.eql(u8, lineage.name, "_id")) return .{ .name = lineage.name, .unique = true };
             return null;
         }
         fn estimateBytes(self: *Self, node: *const binding.Node) ?u64 {
+            if (node.operation == .query) return self.buildInput(node).input.payload;
             const row_count = self.estimate(node) orelse return null;
-            const protection = self.protectionFor(node);
+            return row_count *| self.rowWidth(node, self.protectionFor(node));
+        }
+        fn rowWidth(self: *Self, node: *const binding.Node, protection: costs.Protection) u64 {
             var width: u64 = 0;
             var private_bytes: u64 = 0;
             for (node.columns, 0..) |column, i| {
@@ -1463,7 +1479,7 @@ fn Engine(comptime Context: type) type {
             // Cost the private value and authenticated transport, using only
             // types and demand. The allocator enforces actual live bytes.
             width +|= protection.transientBytes(private_bytes);
-            return row_count *| @max(8, width);
+            return @max(8, width);
         }
         fn protectionFor(self: *Self, node: *const binding.Node) costs.Protection {
             if (node.operation != .scan) return .{};
@@ -1482,13 +1498,60 @@ fn Engine(comptime Context: type) type {
         fn scratchCost(self: *Self) ?costs.ProtectedSpill {
             return if (self.context.spill != null) @import("spill.zig").protected_cost else null;
         }
-        fn buildInput(self: *Self, node: *const binding.Node) costs.BuildInput {
-            return .{
-                .rows = self.estimate(node),
-                .upper = self.cursors[node.operation.scan.index].row_upper_bound,
-                .payload = self.estimateBytes(node),
-                .protection = self.protectionFor(node),
-            };
+        const BuildEstimate = struct {
+            width: u64,
+            input: costs.BuildInput,
+        };
+        fn buildInput(self: *Self, node: *const binding.Node) BuildEstimate {
+            if (node.operation == .query) {
+                // Use the originating scan's demand and hard bound only for
+                // identity frames. USING and NATURAL can also introduce a
+                // proven one-to-one projection above a physical join.
+                const query = node.operation.query;
+                const source = if (query.elidable_projection) query.source else binding.rowPreservingSource(node);
+                if (source) |origin| {
+                    var child = self.buildInput(origin);
+                    child.width = @max(child.width, self.rowWidth(node, .{}));
+                    if (child.input.rows) |rows| child.input.payload = rows *| child.width;
+                    return child;
+                }
+            }
+            if (node.operation == .join) {
+                const join = node.operation.join;
+                if (join.membership == null and !join.correlation) {
+                    const left = self.buildInput(join.left);
+                    const right = self.buildInput(join.right);
+                    // Account for each alias's frame size and actual column
+                    // demand once, even after logical output permutation.
+                    const width = left.width +| right.width;
+                    const upper = binding.JoinPlanning.pairBound(join.kind, left.input.upper, right.input.upper);
+                    const estimate_rows = binding.JoinPlanning.nestedRows(join, left.input.rows, right.input.rows);
+                    const rows = if (upper) |cap| @min(cap, estimate_rows orelse cap) else estimate_rows;
+                    return .{ .width = width, .input = .{
+                        .rows = rows,
+                        .upper = upper,
+                        .payload = if (rows) |count| count *| width else null,
+                        .protection = .{
+                            .managed = left.input.protection.managed or right.input.protection.managed,
+                            .private_cells = left.input.protection.private_cells +| right.input.protection.private_cells,
+                        },
+                    } };
+                }
+            }
+            const protection = self.protectionFor(node);
+            const width = self.rowWidth(node, protection);
+            const rows = self.estimate(node);
+            return .{ .width = width, .input = .{
+                .rows = rows,
+                .upper = switch (node.operation) {
+                    .scan => |scan| self.cursors[scan.index].row_upper_bound,
+                    .singleton, .outer_ref => 1,
+                    .literal_rows => |values| values.len,
+                    else => null,
+                },
+                .payload = if (rows) |count| count *| width else null,
+                .protection = protection,
+            } };
         }
         fn probeColumns(self: *Self, node: *const binding.Node, programs: []const scalar.Program, columns: []@import("dynamic_filter.zig").Column) ?usize {
             if (!self.allow_runtime_filters or programs.len == 0 or columns.len != programs.len) return null;
@@ -1496,7 +1559,7 @@ fn Engine(comptime Context: type) type {
             for (programs, columns) |program, *column| {
                 if (program.instructions.len != 1 or program.root != 0 or program.instructions[0].operation != .column) return null;
                 const instruction = program.instructions[0];
-                const lineage = binding.scanColumn(node, instruction.operation.column) orelse return null;
+                const lineage = self.publicLineage(node, instruction.operation.column) orelse return null;
                 if (scan_index != null and scan_index.? != lineage.scan_index) return null;
                 scan_index = lineage.scan_index;
                 const kind = instruction.type.kind orelse return null;
@@ -1533,14 +1596,14 @@ fn Engine(comptime Context: type) type {
             // A native exact probe avoids opening source pages altogether.
             // Preserve that access path before comparing scan/build sizes;
             // scan-only estimates do not price index seeks or covering payloads.
-            const left_probe = join.kind != .left and join.kind != .full and try self.exactProbe(left, join.left_keys);
-            const right_probe = join.kind != .right and join.kind != .full and try self.exactProbe(right, join.right_keys);
+            const paired = binding.JoinPlanning.hasPairedHashKey(join);
+            const left_probe = paired and join.kind != .left and join.kind != .full and try self.exactProbe(left, join.left_keys);
+            const right_probe = paired and join.kind != .right and join.kind != .full and try self.exactProbe(right, join.right_keys);
             if (left_probe != right_probe) return right_probe;
-            if (left.operation == .scan and right.operation == .scan and
-                (self.protectionFor(left).managed or self.protectionFor(right).managed))
-            {
-                if (self.buildInput(left).preferLeft(self.buildInput(right), self.hashBudget(false), self.scratchCost())) |choice|
-                    return choice;
+            if (self.managed_sources) {
+                const lhs = self.buildInput(left).input;
+                const rhs = self.buildInput(right).input;
+                if (lhs.preferLeft(rhs, self.hashBudget(false), self.scratchCost())) |choice| return choice;
             }
             if (self.estimate(left)) |l| {
                 if (self.estimate(right)) |r| {
@@ -1684,7 +1747,7 @@ fn Engine(comptime Context: type) type {
                         // for direct streaming concatenation; ordinary recursive
                         // joins still probe the delta and build invariant data.
                         const outer_attachment = (join.kind == .inner or join.kind == .cross) and join.membership == null and join.condition == null and join.left_keys.len == 0 and join.right_keys.len == 0 and (join.left.operation == .outer_ref or join.right.operation == .outer_ref);
-                        if (engine.allow_runtime_filters and !outer_attachment and recursive_id == null and !apply_mode and !join.correlation and join.membership == null) {
+                        if (engine.allow_runtime_filters and !outer_attachment and recursive_id == null and !apply_mode and !join.correlation and join.membership == null and binding.JoinPlanning.hasPairedHashKey(join)) {
                             if (engine.context.backend.distributed_join) |remote| {
                                 self.remote_join = try remote.open(remote.ptr, alloc, node, engine.context.binding.relation.?.scans, engine.cursors, engine.context.parameters, engine.context.backend.distributed_context);
                                 if (self.remote_join != null) return self;
@@ -2851,9 +2914,16 @@ fn Engine(comptime Context: type) type {
             }
             fn keyBatch(self: *Iterator, a: Allocator, programs: []const scalar.Program, batch: @import("execution_batch.zig").Batch, errors: ?[]?anyerror) ![]const []const Datum {
                 const count = batch.len();
+                const keys_ = try a.alloc([]const Datum, count);
+                if (programs.len == 0) {
+                    // One local chain, no coercion or key material. Both probe
+                    // paths charge every candidate and evaluate the original
+                    // ON predicate before recording an outer-join match.
+                    @memset(keys_, &.{});
+                    return keys_;
+                }
                 const cells = try a.alloc(Datum, count * programs.len);
                 @memset(cells, .{});
-                const keys_ = try a.alloc([]const Datum, count);
                 for (keys_, 0..) |*row, index| row.* = cells[index * programs.len ..][0..programs.len];
                 const native_values = if (batch == .columns) blk: {
                     const pointers = try a.alloc(*const scalar.Program, programs.len);
@@ -3268,7 +3338,8 @@ fn Engine(comptime Context: type) type {
                         profile.nodes.items[index].hash_budget_bytes = build_bytes;
                     };
                     self.hash_join = try operators.HashJoin.create(self.engine.context.alloc, .{ .rows = self.engine.context.limits.scan_rows, .bytes = build_bytes, .spill = self.engine.context.spill, .widen_control = .{ .ptr = self.engine.context.backend.ptr, .check = self.engine.context.backend.vtable.checkpoint } });
-                    if (!shared and kind != .left and kind != .full) try self.prepareScanFilter(if (self.flipped_join) join.right_keys else join.left_keys);
+                    const paired = binding.JoinPlanning.hasPairedHashKey(join);
+                    if (paired and !shared and kind != .left and kind != .full) try self.prepareScanFilter(if (self.flipped_join) join.right_keys else join.left_keys);
                     var scratch = std.heap.ArenaAllocator.init(self.engine.context.alloc);
                     defer scratch.deinit();
                     while (true) {
@@ -3281,7 +3352,9 @@ fn Engine(comptime Context: type) type {
                         // Keep the probe side streaming for managed joins. A
                         // partitioned join would spool both private inputs and
                         // split the bounded workspace across multiple workers.
-                        if (!protected and !shared and self.engine.context.spill != null) {
+                        // Partitioning a residual-only comparison cannot reduce
+                        // the build and would also spool the streaming probe.
+                        if (paired and !protected and !shared and self.engine.context.spill != null) {
                             if (self.partition_join) |owner| {
                                 try owner.addBatch(true, batch, keys_, 0);
                             } else {
@@ -4194,21 +4267,59 @@ fn Source(comptime Context: type) type {
         fn create(context: Context) !*Self {
             return createProjected(context, false, false);
         }
+
+        // The physical reader can return a bounded set of candidates in
+        // primary-key order. The SQL operator still owns the final order,
+        // tie ordinals and OFFSET across shards. A filtered scan must
+        // retain the exact conditions bound for this invocation.
+        fn managedCandidates(self: *Self, scans: []const catalog.StatementScan, order: []const catalog.Scan.Order, plan: @import("relation_access.zig").PreparedPlan) ?catalog.Scan.ManagedCandidates {
+            const context = &self.engine.context;
+            const relation = context.binding.relation orelse return null;
+            const s = relation.statement;
+            if (scans.len != 1 or s.limit == null or s.scalar_cardinality_limit or s.selection_prefix or
+                s.locking != null or s.distinct != null or s.invocation_constants.len != 0 or
+                !binding.identityProjections(context.binding.scalars.projections)) return null;
+            const source = binding.rowPreservingSource(relation.root) orelse return null;
+            if (source.operation.scan.index != 0 or !scanCarriesPrivateValues(source, scans)) return null;
+            const scan = scans[0];
+            const request = scan.request;
+            const bounds = request.managed_primary_bounds;
+            if (s.predicate != null or context.binding.scalars.predicate != null) {
+                if (context.binding.scalars.predicate == null or !plan.covers(request.conditions)) return null;
+            } else if (request.conditions.len != 0) return null;
+            if (scan.table.external_base_source != null or scan.table.graph != null or
+                request.primary_key != null or bounds.lower != null or bounds.upper != null or bounds.alternatives.len != 0 or
+                request.expression_equalities.len != 0 or request.index_equality != null or request.index_range != null or
+                request.search != null or request.graph != null or request.text_predicate != null or request.include_primary_digest or request.include_document or
+                request.after != null or request.before != null or request.physical_selection != null or request.row_refs != null) return null;
+            const limit = context.count(s.limit, std.math.maxInt(usize)) catch return null;
+            const skip = context.offsetCount(s.offset) catch return null;
+            if (limit == 0 or limit > context.limits.result_rows or skip +| limit > context.limits.scan_rows) return null;
+            return catalog.Scan.ManagedCandidates.plan(scan.table, order, skip +| limit);
+        }
+
         fn createProjected(context: Context, complete_query: bool, force_prefix: bool) !*Self {
             const relation = context.binding.relation orelse return error.InvalidSqlBackendResponse;
             const self = try context.alloc.create(Self);
             self.* = .{ .alloc = context.alloc, .regex_execution = .init(context.alloc, @min(16 * 1024 * 1024, context.limits.retained_bytes)), .engine = .{ .context = context, .managed_plaintext = context.spill != null and context.binding.projectsManagedPlaintext(), .allow_runtime_filters = !context.binding.projectsManagedPlaintext(), .cursors = &.{}, .cache_arena = .init(context.alloc) } };
             errdefer self.close();
+            self.engine.managed_sources = for (relation.scans) |scan| {
+                if (scan.table.managed_relational != null) break true;
+            } else false;
             if (self.engine.context.backend.regex_execution == null) self.engine.context.backend.regex_execution = &self.regex_execution;
             var search_arena = std.heap.ArenaAllocator.init(context.alloc);
             defer search_arena.deinit();
-            const prepared_scans = if (context.statement_capture != null) relation.scans else try @import("relation_access.zig").prepareScans(search_arena.allocator(), context.alloc, context.backend, &context.binding, context.parameters);
+            const access = @import("relation_access.zig");
+            const prepared: access.PreparedPlan = if (context.statement_capture != null)
+                .{ .scans = relation.scans }
+            else
+                try access.preparePlan(search_arena.allocator(), context.alloc, context.backend, &context.binding, context.parameters);
+            const prepared_scans = prepared.scans;
             var hinted_relation = relation.*;
             hinted_relation.scans = prepared_scans;
             const graph_scans = if (context.statement_capture != null) prepared_scans else try outerGraphScans(search_arena.allocator(), &hinted_relation, context.binding.scalars.predicate);
             var scans = try bindSearchScans(search_arena.allocator(), graph_scans, context.parameters);
-            // A transparent graph scan preserves its physical cursor's order.
-            // Negotiate before capturing the statement cut; never reopen a
+            // Negotiate before capturing the statement cut. Never reopen a
             // captured cursor or propagate order through joins/derived errors.
             var ordered: []const catalog.Scan.Order = &.{};
             var ordered_scan: ?usize = null;
@@ -4221,13 +4332,30 @@ fn Source(comptime Context: type) type {
                     const index = for (relation.root.columns, 0..) |column, index| {
                         if (std.mem.eql(u8, column.internal, key.column)) break index;
                     } else break :negotiate;
-                    const origin = binding.scanColumn(relation.root, index) orelse break :negotiate;
+                    const origin = self.engine.publicLineage(relation.root, index) orelse break :negotiate;
                     if (scan_index) |known| if (known != origin.scan_index) break :negotiate;
                     scan_index = origin.scan_index;
                     out.* = key;
                     out.column = origin.name;
+                    const table = scans[origin.scan_index].table;
+                    if (table.managed_relational != null) {
+                        const column = table.column(origin.name) catch break :negotiate;
+                        if (table.isManagedPrivateColumn(column)) break :negotiate;
+                        out.column = column.path;
+                    }
                 }
                 const index = scan_index orelse break :negotiate;
+                if (scans[index].table.managed_relational != null) {
+                    if (force_prefix) break :negotiate;
+                    const candidates = self.managedCandidates(scans, physical, prepared) orelse break :negotiate;
+                    const managed = try search_arena.allocator().dupe(catalog.StatementScan, scans);
+                    managed[index].request.order = physical;
+                    managed[index].request.row_goal = candidates.count;
+                    managed[index].request.managed_candidates = candidates;
+                    scans = managed;
+                    // The cursor returns a set, never an ordered prefix.
+                    break :negotiate;
+                }
                 // A search scan may also attest order: the hierarchy
                 // navigation scan behind `_hierarchy_parent`/`_hierarchy_level`
                 // predicates already returns `_hierarchy_position` order
@@ -4308,8 +4436,8 @@ fn Source(comptime Context: type) type {
                 }
                 fn indexed(raw: *anyopaque, node: *const binding.Node, position: usize) bool {
                     const engine: *Engine(Context) = @ptrCast(@alignCast(raw));
-                    if (!engine.allow_runtime_filters or node.columns[position].managed_private) return false;
-                    const lineage = binding.scanColumn(node, position) orelse return false;
+                    if (!engine.allow_runtime_filters) return false;
+                    const lineage = engine.publicLineage(node, position) orelse return false;
                     const cursor = engine.cursors[lineage.scan_index];
                     const wants = cursor.wants_exact_filter orelse return false;
                     if (cursor.set_dynamic_filter == null) return false;
@@ -4584,6 +4712,101 @@ test "SQL derived demand reaches physical scan planning before opening readers" 
     try std.testing.expectEqualStrings("n", scans[0].request.fields[0]);
 }
 
+test "SQL managed qualified top K keeps ties and OFFSET above the candidate scan" {
+    const Fixture = struct {
+        const keys = [_][]const u8{ "a", "b", "c", "d", "e" };
+        const scores = [_]i64{ 0, 4, 4, 1, 5 };
+        const all = [_]usize{ 0, 1, 2, 3, 4 };
+        const winners = [_]usize{ 1, 2, 4 };
+        cursor: catalog.Cursor = undefined,
+        candidate: bool = false,
+        opened: bool = false,
+        offset: usize = 0,
+
+        fn resolve(_: *anyopaque, _: Allocator, name: @import("ast.zig").Name, _: catalog.Action) !catalog.Table {
+            return .{
+                .id = 1,
+                .physical_name = name.table,
+                .schema_version = 1,
+                .storage_mode = .relational,
+                .managed_relational = .{ .policy_id = @splat(1), .generation = 1, .catalog_epoch = 1 },
+                .managed_private_columns = &.{"notes"},
+                .managed_private_projections = &.{"notes"},
+                .columns = &.{
+                    .{ .name = "visits", .path = "visits", .type = .integer, .nullable = false },
+                    .{ .name = "notes", .path = "notes", .type = .string, .nullable = false },
+                },
+            };
+        }
+        fn capture(raw: *anyopaque, _: Allocator, scans: []const catalog.StatementScan) !catalog.StatementRead {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expect(!self.opened and scans.len == 1);
+            self.opened = true;
+            const request = scans[0].request;
+            try std.testing.expect(request.ordered_window == null);
+            if (request.managed_candidates) |order| {
+                self.candidate = true;
+                try std.testing.expectEqualStrings("visits", order.column);
+                try std.testing.expect(order.descending and order.count == winners.len);
+                try std.testing.expectEqual(@as(?u64, winners.len), request.row_goal);
+                try std.testing.expect(request.order.len == 1 or request.order.len == 2);
+                try std.testing.expectEqualStrings("visits", request.order[0].column);
+                if (request.order.len == 2) {
+                    try std.testing.expectEqualStrings("_id", request.order[1].column);
+                    try std.testing.expect(!request.order[1].descending);
+                }
+            }
+            self.cursor = .{ .ptr = self, .next = next, .close = close };
+            return .{ .ptr = self, .cursors = @as(*const [1]catalog.Cursor, &self.cursor), .close = close };
+        }
+        fn next(raw: *anyopaque, a: Allocator, limit: u32) !catalog.Page {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const identities: []const usize = if (self.candidate) &winners else &all;
+            const end = @min(identities.len, self.offset + limit);
+            const rows = try a.alloc(catalog.Row, end - self.offset);
+            const layout = try catalog.Row.TypedLayout.init(a, &.{ "visits", "notes" });
+            for (rows, identities[self.offset..end]) |*row, i| {
+                row.* = try catalog.Row.fromDatums(a, keys[i], layout, &.{ Datum.json(.{ .integer = scores[i] }), Datum.json(.{ .string = keys[i] }) });
+            }
+            self.offset = end;
+            return .{ .rows = rows, .after = if (end < identities.len) rows[rows.len - 1].id else null };
+        }
+        fn close(_: *anyopaque) void {}
+        fn check(_: *anyopaque) !void {}
+    };
+    const a = std.testing.allocator;
+    const Case = struct { sql: []const u8, candidate: bool = false, expected: []const []const u8 = &.{ "b", "c" } };
+    for ([_]Case{
+        .{ .sql = "SELECT d.notes FROM docs d ORDER BY d.visits DESC LIMIT 2 OFFSET 1", .candidate = true },
+        .{ .sql = "SELECT d.notes, d.visits AS hits FROM docs d ORDER BY hits DESC, d._id LIMIT 2 OFFSET 1", .candidate = true },
+        .{ .sql = "SELECT d.notes, d.visits FROM docs d ORDER BY 2 DESC LIMIT 2 OFFSET 1", .candidate = true },
+        .{ .sql = "SELECT x.note FROM (SELECT d.notes AS note, d.visits AS hits FROM docs d) x ORDER BY x.hits DESC LIMIT 2 OFFSET 1", .candidate = true },
+        .{ .sql = "SELECT d.notes FROM docs d WHERE d.visits >= 1 AND d.visits <= 5 ORDER BY d.visits DESC LIMIT 2 OFFSET 1", .candidate = true },
+        .{ .sql = "SELECT d.notes FROM docs d WHERE 5 >= d.visits AND d.visits >= CAST(1 AS BIGINT) ORDER BY d.visits DESC LIMIT 2 OFFSET 1", .candidate = true },
+        .{ .sql = "SELECT d.notes FROM docs d WHERE d.visits >= 1 AND (d.visits <= 4 OR d.visits = 5) ORDER BY d.visits DESC LIMIT 2 OFFSET 1" },
+        .{ .sql = "SELECT d.notes FROM docs d WHERE d.visits >= 1 AND d.notes <> 'e' ORDER BY d.visits DESC LIMIT 2 OFFSET 1", .expected = &.{ "c", "d" } },
+        .{ .sql = "SELECT d.notes FROM docs d WHERE d.visits >= 1 AND d.visits+1 < 6 ORDER BY d.visits DESC LIMIT 2 OFFSET 1", .expected = &.{ "c", "d" } },
+        .{ .sql = "SELECT d.notes FROM docs d WHERE d.notes <> 'e' ORDER BY d.visits DESC LIMIT 2 OFFSET 1", .expected = &.{ "c", "d" } },
+        .{ .sql = "SELECT x.note FROM (SELECT d.notes AS note, d.visits AS hits FROM docs d WHERE d.visits < 5) x ORDER BY x.hits DESC LIMIT 2 OFFSET 1", .expected = &.{ "c", "d" } },
+        .{ .sql = "SELECT d.notes FROM docs d ORDER BY d.notes DESC LIMIT 2 OFFSET 1", .expected = &.{ "d", "c" } },
+        .{ .sql = "SELECT d.notes FROM docs d ORDER BY d.visits DESC, d._id DESC LIMIT 2 OFFSET 1", .expected = &.{ "c", "b" } },
+        .{ .sql = "SELECT d.notes FROM docs d ORDER BY d.visits DESC, d.notes LIMIT 2 OFFSET 1" },
+        .{ .sql = "SELECT d.notes, d.visits+1 FROM docs d ORDER BY d.visits DESC LIMIT 2 OFFSET 1" },
+        .{ .sql = "SELECT d.notes FROM docs d ORDER BY d.visits DESC LIMIT 2 OFFSET 63", .expected = &.{} },
+    }) |case| {
+        var fixture: Fixture = .{};
+        const backend: catalog.Backend = .{ .ptr = &fixture, .supports_expression_access_hints = true, .vtable = &.{ .resolve = Fixture.resolve, .scan = SetTestBackend.scan, .mutate = SetTestBackend.mutate, .checkpoint = Fixture.check, .supports_scan_order = true, .open_statement = Fixture.capture } };
+        var compiled = try @import("compiler.zig").compile(a, case.sql, .{});
+        defer compiled.deinit();
+        var result = try @import("runtime.zig").execute(a, backend, &compiled, &.{}, .{ .page_rows = 1 });
+        defer result.deinit();
+        try std.testing.expect(fixture.opened);
+        try std.testing.expectEqual(case.candidate, fixture.candidate);
+        try std.testing.expectEqual(case.expected.len, result.output.rows.len);
+        for (result.output.rows, case.expected) |row, expected| try std.testing.expectEqualStrings(expected, row[0].string);
+    }
+}
+
 test "SQL managed hash join costs private demand per alias including hidden predicates" {
     const Fixture = struct {
         fn check(_: *anyopaque) !void {}
@@ -4602,7 +4825,7 @@ test "SQL managed hash join costs private demand per alias including hidden pred
         }
     };
     var fixture: u8 = 0;
-    const backend: catalog.Backend = .{ .ptr = &fixture, .vtable = &.{ .resolve = Fixture.resolve, .scan = SetTestBackend.scan, .mutate = SetTestBackend.mutate, .checkpoint = Fixture.check } };
+    const backend: catalog.Backend = .{ .ptr = &fixture, .supports_expression_access_hints = true, .vtable = &.{ .resolve = Fixture.resolve, .scan = SetTestBackend.scan, .mutate = SetTestBackend.mutate, .checkpoint = Fixture.check } };
     const a = std.testing.allocator;
     for ([_]struct { sql: []const u8, left: bool, right: bool }{
         .{ .sql = "SELECT l._id, r.notes FROM docs l JOIN docs r ON l._id = r._id", .left = false, .right = true },
@@ -4620,6 +4843,226 @@ test "SQL managed hash join costs private demand per alias including hidden pred
         try std.testing.expectEqual(case.right, scanCarriesPrivateValues(join.right, relation.scans));
         for (relation.scans) |scan| try std.testing.expectEqual(1, scan.table.managed_private_projections.len);
     }
+}
+
+const MixedJoinFixture = struct {
+    const Input = struct {
+        count: usize = 4,
+        upper: ?u64 = null,
+        estimate: ?u64 = 4,
+        offset: usize = 0,
+
+        fn next(raw: *anyopaque, a: Allocator, limit: u32) !catalog.Page {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const count = @min(limit, self.count - self.offset);
+            const rows = try a.alloc(catalog.Row, count);
+            const layout = try catalog.Row.TypedLayout.init(a, &.{ "k", "v" });
+            for (rows) |*row| {
+                const k: Datum = if (self.offset == 2) .{} else Datum.json(.{ .string = if (self.offset < 2) "tie" else "end" });
+                row.* = try catalog.Row.fromDatums(a, "row", layout, &.{ k, Datum.json(.{ .integer = @intCast(self.offset) }) });
+                self.offset += 1;
+            }
+            return .{ .rows = rows, .after = if (self.offset < self.count) "more" else null };
+        }
+        fn wants(_: *anyopaque, _: []const @import("dynamic_filter.zig").Column) !bool {
+            return error.UnexpectedBackendCall;
+        }
+        fn install(_: *anyopaque, _: *const @import("dynamic_filter.zig").Filter) !bool {
+            return error.UnexpectedBackendCall;
+        }
+    };
+    inputs: [3]Input = @splat(.{}),
+    cursors: [3]catalog.Cursor = undefined,
+
+    fn resolve(_: *anyopaque, _: Allocator, name: @import("ast.zig").Name, _: catalog.Action) !catalog.Table {
+        // An explicit TEXT element and an implicit string have a valid scalar
+        // equality, but joinKeys cannot assume their hash domains coincide.
+        if (std.mem.eql(u8, name.table, "reports")) return .{
+            .id = 1,
+            .physical_name = name.table,
+            .schema_version = 1,
+            .managed_relational = .{ .policy_id = @splat(1), .generation = 1, .catalog_epoch = 1 },
+            .managed_private_projections = &.{"k"},
+            .managed_frame_bytes = 48,
+            .requires_join_equality = true,
+            .columns = &.{ .{ .name = "k", .path = "k", .type = .string, .element_type = .text }, .{ .name = "v", .path = "v", .type = .integer } },
+        };
+        return .{
+            .id = 2,
+            .physical_name = name.table,
+            .schema_version = 1,
+            .columns = &.{ .{ .name = "k", .path = "k", .type = .string }, .{ .name = "v", .path = "v", .type = .integer } },
+        };
+    }
+    fn close(_: *anyopaque) void {}
+    fn check(_: *anyopaque) !void {}
+    fn capture(raw: *anyopaque, _: Allocator, scans: []const catalog.StatementScan) !catalog.StatementRead {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        const cursors = self.cursors[0..scans.len];
+        for (cursors, self.inputs[0..scans.len]) |*cursor, *input| {
+            input.offset = 0;
+            cursor.* = .{ .ptr = input, .next = Input.next, .close = close, .estimated_rows = input.estimate, .row_upper_bound = input.upper, .wants_exact_filter = Input.wants, .set_dynamic_filter = Input.install };
+        }
+        return .{ .ptr = self, .cursors = cursors, .close = close };
+    }
+    fn backend(self: *@This()) catalog.Backend {
+        return .{ .ptr = self, .vtable = &.{ .resolve = resolve, .scan = SetTestBackend.scan, .mutate = SetTestBackend.mutate, .checkpoint = check, .open_statement = capture } };
+    }
+};
+
+test "SQL managed residual joins preserve same-key ties NULLs and empty sides under protected spill" {
+    const a = std.testing.allocator;
+    const Pair = [2]?i64;
+    const Case = struct { sql: []const u8, left: usize = 4, right: usize = 4, expected: []const Pair, paired: bool = false };
+    for ([_]Case{
+        .{ .sql = "SELECT x.v,y.v FROM reports x FULL JOIN codes y ON x.k=y.k", .expected = &.{ .{ 0, 0 }, .{ 0, 1 }, .{ 1, 0 }, .{ 1, 1 }, .{ 2, null }, .{ null, 2 }, .{ 3, 3 } } },
+        .{ .sql = "SELECT x.v,y.v FROM reports x LEFT JOIN codes y ON x.k=y.k AND x.v=0", .left = 1, .expected = &.{ .{ 0, 0 }, .{ 0, 1 } } },
+        .{ .sql = "SELECT x.v,y.v FROM reports x RIGHT JOIN codes y ON x.k=y.k", .left = 0, .right = 2, .expected = &.{ .{ null, 0 }, .{ null, 1 } } },
+        .{ .sql = "SELECT x.v,y.v FROM reports x FULL JOIN codes y ON x.k=y.k", .left = 2, .right = 0, .expected = &.{ .{ 0, null }, .{ 1, null } } },
+        .{ .sql = "SELECT x.v,y.v FROM reports x JOIN codes y ON x.k=y.k AND x.v=y.v", .expected = &.{ .{ 0, 0 }, .{ 1, 1 }, .{ 3, 3 } }, .paired = true },
+    }) |case| for ([_]bool{ false, true }) |spill| {
+        var fixture: MixedJoinFixture = .{};
+        fixture.inputs[0] = .{ .count = case.left, .upper = case.left };
+        fixture.inputs[1] = .{ .count = case.right, .upper = case.right };
+        var compiled = try @import("compiler.zig").compile(a, case.sql, .{});
+        defer compiled.deinit();
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const sa = arena.allocator();
+        const bound = try describe.bind(sa, fixture.backend(), &compiled, &.{});
+        var manager: @import("spill.zig").Manager = .{ .alloc = a, .io = std.testing.io, .context = &fixture, .checkpoint = MixedJoinFixture.check, .async_writes = false };
+        defer manager.deinit();
+        const owner = try Source(@import("runtime.zig").Context).create(.{
+            .alloc = a,
+            .arena = sa,
+            .backend = fixture.backend(),
+            .binding = bound,
+            .parameters = &.{},
+            .spill = if (spill) &manager else null,
+            .limits = .{ .retained_bytes = if (spill) 16 * 1024 else 2 * 1024 * 1024, .page_rows = 2 },
+        });
+        defer owner.close();
+        const iterator = owner.iterator.?;
+        const join = iterator.node.operation.join;
+        try std.testing.expectEqual(case.paired, binding.JoinPlanning.hasPairedHashKey(join));
+        try std.testing.expect(!owner.engine.allow_runtime_filters);
+        try std.testing.expectEqual(case.left <= 1, iterator.flipped_join);
+        var seen: [7]bool = @splat(false);
+        while (true) {
+            const batch = try iterator.nextBatch(sa, 2, null);
+            if (batch.len() == 0) break;
+            for (0..batch.len()) |row| {
+                const l = try batch.cell(sa, row, 1);
+                const r = try batch.cell(sa, row, join.left.columns.len + 1);
+                const pair: Pair = .{ if (l.sql_null) null else l.value.integer, if (r.sql_null) null else r.value.integer };
+                for (case.expected, 0..) |expected, i| {
+                    if (!std.meta.eql(pair, expected)) continue;
+                    try std.testing.expect(!seen[i]);
+                    seen[i] = true;
+                    break;
+                } else return error.TestUnexpectedResult;
+            }
+        }
+        for (seen[0..case.expected.len]) |matched| try std.testing.expect(matched);
+        if (spill and case.left > 0 and case.right > 0) {
+            try std.testing.expect(iterator.hash_join.?.disk != null);
+            try std.testing.expect(manager.written_bytes > 0);
+        }
+    };
+}
+
+test "SQL managed transparent aliases retain private build costs and stop at view boundaries" {
+    const a = std.testing.allocator;
+    var fixture: MixedJoinFixture = .{};
+    fixture.inputs[0] = .{ .count = 1, .upper = 1, .estimate = 30 };
+    var compiled = try @import("compiler.zig").compile(a, "SELECT x.n,y.v FROM (SELECT r.k AS tag,r.v AS n FROM reports r) x JOIN codes y ON x.tag=y.k", .{});
+    defer compiled.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const bound = try describe.bind(arena.allocator(), fixture.backend(), &compiled, &.{});
+    const owner = try Source(@import("runtime.zig").Context).create(.{ .alloc = a, .arena = arena.allocator(), .backend = fixture.backend(), .binding = bound, .parameters = &.{}, .limits = .{} });
+    defer owner.close();
+    const alias = bound.relation.?.root.operation.join.left;
+    try std.testing.expect(alias.operation == .query);
+    const source = binding.rowPreservingSource(alias) orelse return error.TestUnexpectedResult;
+    const physical = owner.engine.buildInput(source);
+    const estimate = owner.engine.buildInput(alias);
+    try std.testing.expect(estimate.input.protection.managed);
+    try std.testing.expectEqual(1, estimate.input.protection.private_cells);
+    try std.testing.expectEqual(48, estimate.input.protection.framing());
+    try std.testing.expect(estimate.width >= physical.width);
+    try std.testing.expectEqual(@as(?u64, 1), estimate.input.upper);
+    try std.testing.expectEqual(@as(?u64, 1), estimate.input.rows);
+    try std.testing.expectEqual(estimate.input.payload, owner.engine.estimateBytes(alias));
+    try std.testing.expect(owner.engine.publicLineage(alias, 0) == null);
+    try std.testing.expect(owner.engine.publicLineage(alias, 1) != null);
+
+    const Filter = struct {
+        fn matches(_: *const anyopaque, _: Allocator, _: []const Datum) !bool {
+            return error.UnexpectedBackendCall;
+        }
+    };
+    var guarded = alias.*;
+    guarded.security_barrier = true;
+    try std.testing.expect(binding.rowPreservingScan(&guarded) == null);
+    try std.testing.expect(binding.scanColumn(&guarded, 1) == null);
+    try std.testing.expect(owner.engine.publicLineage(&guarded, 1) == null);
+    try std.testing.expect(owner.engine.columnStatistics(&guarded, 1) == null);
+    try std.testing.expect(owner.engine.buildInput(&guarded).input.upper == null);
+    var filtered = source.*;
+    filtered.row_filter = .{ .ptr = &fixture, .matches = Filter.matches };
+    guarded = alias.*;
+    guarded.operation.query.source = &filtered;
+    try std.testing.expect(binding.rowPreservingScan(&guarded) == null);
+    try std.testing.expect(binding.scanColumn(&guarded, 1) == null);
+    try std.testing.expect(owner.engine.publicLineage(&guarded, 1) == null);
+    try std.testing.expect(owner.engine.columnStatistics(&guarded, 1) == null);
+    guarded = alias.*;
+    guarded.operation.query.statement.distinct = &.{};
+    try std.testing.expect(binding.rowPreservingScan(&guarded) == null);
+    try std.testing.expect(binding.scanColumn(&guarded, 1) == null);
+    try std.testing.expect(owner.engine.publicLineage(&guarded, 1) == null);
+    try std.testing.expect(owner.engine.columnStatistics(&guarded, 1) == null);
+}
+
+test "SQL managed nested build costs distinguish physical bounds from residual estimates" {
+    const a = std.testing.allocator;
+    var fixture: MixedJoinFixture = .{};
+    fixture.inputs[0] = .{ .count = 1, .upper = 1, .estimate = null };
+    fixture.inputs[1] = .{ .count = 1, .upper = 1, .estimate = null };
+    fixture.inputs[2].estimate = 1;
+    var compiled = try @import("compiler.zig").compile(a, "SELECT x.v,y.v,z.v FROM reports x JOIN codes y ON x.k=y.k JOIN codes z ON y.v=z.v", .{});
+    defer compiled.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const bound = try describe.bind(arena.allocator(), fixture.backend(), &compiled, &.{});
+    const owner = try Source(@import("runtime.zig").Context).create(.{ .alloc = a, .arena = arena.allocator(), .backend = fixture.backend(), .binding = bound, .parameters = &.{}, .limits = .{} });
+    defer owner.close();
+    const iterator = owner.iterator.?;
+    const join = iterator.node.operation.join;
+    const nested = owner.engine.buildInput(join.left);
+    try std.testing.expect(nested.input.protection.managed);
+    try std.testing.expectEqual(1, nested.input.protection.private_cells);
+    try std.testing.expect(nested.width >= 48 + 3 * 32);
+    try std.testing.expectEqual(@as(?u64, 1), nested.input.upper);
+    try std.testing.expect(iterator.flipped_join);
+    var alias = join.left.operation.join.left.*;
+    const renamed = try arena.allocator().dupe(binding.Column, alias.columns);
+    renamed[0].name = "alias";
+    renamed[0].managed_private = false;
+    alias.columns = renamed;
+    try std.testing.expect(owner.engine.publicLineage(&alias, 0) == null);
+    try std.testing.expect(owner.engine.publicLineage(&alias, 1) != null);
+    // Without the source bounds, an estimate of one row does not justify
+    // preferring the wider private build over a public input of equal size.
+    for (fixture.cursors[0..2]) |*cursor| {
+        cursor.row_upper_bound = null;
+        cursor.estimated_rows = 1;
+    }
+    const soft = owner.engine.buildInput(join.left);
+    try std.testing.expectEqual(@as(?u64, null), soft.input.upper);
+    try std.testing.expectEqual(@as(?u64, 1), soft.input.rows);
+    try std.testing.expect(!try owner.engine.preferLeftBuild(join));
 }
 
 test "SQL derived projection errors preserve valid prefixes before invalid text casts" {
@@ -5611,6 +6054,30 @@ test "transparent graph relations forward order requests and certificates throug
         fn close(_: *anyopaque) void {}
         fn checkpoint(_: *anyopaque) !void {}
     };
+    {
+        var fixture: Fixture = .{ .certify = true };
+        const backend: catalog.Backend = .{ .ptr = &fixture, .vtable = &.{ .resolve = Fixture.resolve, .resolve_graph = Fixture.graph, .supports_scan_order = true, .scan = SetTestBackend.scan, .open_scan = Fixture.open, .mutate = SetTestBackend.mutate, .checkpoint = Fixture.checkpoint } };
+        var compiled = try @import("compiler.zig").compile(std.testing.allocator, "SELECT d.s FROM (SELECT g.score AS s FROM GRAPH_TABLE(g MATCH (n IS D) COLUMNS(n.score AS score)) g) d WHERE d.s IS NOT NULL", .{});
+        defer compiled.deinit();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const bound = try describe.bind(a, backend, &compiled, &.{});
+        var relation = bound.relation.?.*;
+        const transparent = try outerGraphScans(a, &relation, bound.scalars.predicate);
+        try std.testing.expectEqual(1, transparent[0].request.graph_predicates.len);
+        var alias = relation.root.*;
+        relation.root = &alias;
+        alias.security_barrier = true;
+        const blocked = try outerGraphScans(a, &relation, bound.scalars.predicate);
+        try std.testing.expectEqual(0, blocked[0].request.graph_predicates.len);
+        alias.security_barrier = false;
+        var source = alias.operation.query.source.*;
+        source.security_barrier = true;
+        alias.operation.query.source = &source;
+        const nested = try outerGraphScans(a, &relation, bound.scalars.predicate);
+        try std.testing.expectEqual(0, nested[0].request.graph_predicates.len);
+    }
     for ([_][]const u8{
         "SELECT g.score FROM GRAPH_TABLE(g MATCH (n IS D) COLUMNS(n.score AS score)) g ORDER BY g.score DESC LIMIT 5",
         "SELECT g.score FROM GRAPH_TABLE(g MATCH (n IS D) COLUMNS(n.score AS score)) g WHERE g.score>=0 ORDER BY g.score DESC LIMIT 5",

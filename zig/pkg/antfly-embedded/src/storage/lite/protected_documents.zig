@@ -67,6 +67,7 @@ const ColumnSchema = column_schema;
 pub const column_values = @import("protected_column_values.zig");
 
 pub const definition = @import("protected_table_definition.zig");
+pub const document_filter = @import("protected_document_filter.zig");
 pub const Policy = definition.Policy;
 
 const key_policy = @import("../../common/primary_key_policy.zig");
@@ -520,6 +521,19 @@ const State = struct {
     };
 
     pub fn admit(self: *State, token: []const u8, access: roles.Access, decrypt: bool) !Grant {
+        var verified = try self.admitVerified(token, access, decrypt, false);
+        defer verified.proof.deinit();
+        return verified.grant;
+    }
+
+    const VerifiedGrant = struct {
+        grant: Grant,
+        proof: std.json.Parsed(roles.Payload),
+    };
+
+    // Keep the signed selection alive only for an owner projecting its point
+    // reply. No borrowed paths or principal data escape in a retained Grant.
+    fn admitVerified(self: *State, token: []const u8, access: roles.Access, decrypt: bool, project_document: bool) !VerifiedGrant {
         const p = self.config.policy;
         const now = @divFloor(@import("antfly_platform").time.realtimeNs(), std.time.ns_per_s);
         var scope = p.principalScope(access);
@@ -528,11 +542,12 @@ const State = struct {
             if (scope.catalog_epoch < p.catalog_epoch) return error.Forbidden;
         }
         var proof = try roles.verify(self.alloc, self.config.grant_secret orelse self.config.signing_secret, self.config.issuer, scope, @intCast(now), token);
-        defer proof.deinit();
+        errdefer proof.deinit();
         const user = proof.value;
         if (user.purpose != .ordinary or user.policy_principal != null or user.setting_principal != null)
             return error.Forbidden;
-        if (user.document_projection.len != 0 and (self.column_schema != null or !decrypt)) return error.Forbidden;
+        if (user.document_projection.len != 0 and (self.column_schema != null or (!decrypt and !project_document))) return error.Forbidden;
+        if (user.document_filter_json != null and (self.column_schema != null or !project_document)) return error.Forbidden;
         if (user.sql_projection != null and (self.column_schema == null or !decrypt)) return error.Forbidden;
         const grants = if (self.column_schema != null) user.sql_roles else user.roles;
         if (!hasRole(grants, if (access == .write) p.write_role else p.read_role)) return error.Forbidden;
@@ -552,8 +567,8 @@ const State = struct {
                 if (!selected.subsetOf(fields)) return error.Forbidden;
                 fields = selected;
             }
-            // A public-only projection still requires decrypt authority.
-            // Intersect before revealDocument can open any field envelope.
+            // An explicit decrypt request still requires decrypt authority
+            // even when its signed projection selects only public fields.
             if (user.document_projection.len != 0) {
                 for (p.paths(), 0..) |path, i| {
                     if (!user.selectsDocumentPath(path)) fields.unset(i);
@@ -576,7 +591,7 @@ const State = struct {
             .principal_instance = user.managed_principal_instance,
         };
         try grant.check(self);
-        return grant;
+        return .{ .grant = grant, .proof = proof };
     }
 
     fn commitGranted(self: *State, grant: Grant, request: db_types.BatchRequest) !void {
@@ -2615,25 +2630,56 @@ pub const Table = opaque {
     pub fn get(self: *Table, a: A, token: []const u8, row: []const u8, decrypt: bool) !?record.SecretBytes {
         const s = self.state();
         const grant = try s.admit(token, .read, decrypt);
-        try checkRow(row);
-        const stored = (try s.connection.db.get(a, row)) orelse return null;
-        defer a.free(stored);
-        return try revealDocument(s, a, grant, row, stored);
+        return readDocument(s, a, grant, row, null, &.{}, null);
     }
 
     pub fn getVersioned(self: *Table, a: A, token: []const u8, row: []const u8, decrypt: bool, version: *u64) !?record.SecretBytes {
         const s = self.state();
         const grant = try s.admit(token, .read, decrypt);
+        return readDocument(s, a, grant, row, version, &.{}, null);
+    }
+
+    /// Managed HTTP reads project public siblings at the file owner. Embedded
+    /// reads use the signed selection only to limit private field decryption.
+    pub fn getProjectedVersioned(self: *Table, a: A, token: []const u8, row: []const u8, decrypt: bool, version: *u64) !?record.SecretBytes {
+        const s = self.state();
+        var verified = try s.admitVerified(token, .read, decrypt, true);
+        defer verified.proof.deinit();
+        const filter = if (verified.proof.value.document_filter_json) |json|
+            document_filter.Plan.bind(a, json, s.config.policy) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.Forbidden,
+            }
+        else
+            null;
+        return readDocument(s, a, verified.grant, row, version, verified.proof.value.document_projection, filter);
+    }
+
+    fn readDocument(s: *State, a: A, grant: State.Grant, row: []const u8, version: ?*u64, fields: []const []const u8, filter: ?document_filter.Plan) !?record.SecretBytes {
         try checkRow(row);
-        var saved = (try s.connection.db.lookup(a, row, .{ .include_all_fields = true, .include_primary_digest = true })) orelse return null;
+        if (filter != null and version == null) return error.Forbidden;
+        // The primary lookup evaluates the bound public operands before it
+        // copies a matching row from the snapshot that supplies its version.
+        const result: ?db_types.LookupResult = if (version != null)
+            try s.connection.db.lookup(a, row, .{
+                .include_all_fields = true,
+                .include_primary_version = true,
+                .credential_filter_json = if (filter) |plan| plan.json else "",
+            })
+        else if (try s.connection.db.get(a, row)) |json| .{ .json = json } else null;
+        var saved = result orelse {
+            // A missing key also conveys information. Revalidate after I/O.
+            try grant.check(s);
+            return null;
+        };
         defer saved.deinit(a);
-        const observed = saved.version orelse return error.CorruptInput;
-        const output = try revealDocument(s, a, grant, row, saved.json);
-        version.* = observed;
+        if (version != null and saved.version == null) return error.CorruptInput;
+        const output = try revealDocument(s, a, grant, row, saved.json, fields);
+        if (version) |out| out.* = saved.version.?;
         return output;
     }
 
-    fn revealDocument(s: *State, a: A, grant: State.Grant, row: []const u8, stored: []const u8) !record.SecretBytes {
+    fn revealDocument(s: *State, a: A, grant: State.Grant, row: []const u8, stored: []const u8, fields: []const []const u8) !record.SecretBytes {
         var parsed = try parseDocument(a, stored, 2 * max_document, s.config.policy.nested());
         defer parsed.deinit();
         var revealed: [max_protected_fields]record.SecretBytes = undefined;
@@ -2654,7 +2700,12 @@ pub const Table = opaque {
                 _ = located.parent.orderedRemove(located.leaf);
             }
         }
-        var output: record.SecretBytes = .{ .bytes = try std.json.Stringify.valueAlloc(a, parsed.value, .{}) };
+        // Borrow selected scalars while the parsed document and individually
+        // wiped plaintext buffers are still live. Serialize only the result.
+        const query = @import("../db/document_query.zig");
+        var view = if (fields.len == 0) parsed.value else try query.projectLookupView(a, parsed.value, .{ .fields = fields, .include_all_fields = false });
+        defer if (fields.len != 0) query.deinitProjectionView(a, &view);
+        var output: record.SecretBytes = .{ .bytes = try std.json.Stringify.valueAlloc(a, view, .{}) };
         errdefer output.deinit(a);
         try grant.check(s);
         return output;
@@ -3581,6 +3632,8 @@ pub const ColumnTable = opaque {
         const Scan = @import("../../sql/catalog.zig").Scan;
         pub const Condition = ReaderValues.Condition;
         pub const max_public_keys = Scan.max_managed_primary_keys;
+        pub const Candidates = Scan.ManagedCandidates;
+        public_candidates: ?Candidates = null,
 
         lower: ?ReaderValues.PrimaryBound = null,
         upper: ?ReaderValues.PrimaryBound = null,
@@ -3646,11 +3699,20 @@ pub const ColumnTable = opaque {
             selected.set(ordinal);
         }
         if (!selected.subsetOf(grant.decrypted_fields)) return error.Forbidden;
+        var candidates = if (options.public_candidates) |order| blk: {
+            if (options.public_primary_keys.len != 0 or selected.count() == 0 or !order.valid()) return error.InvalidArgument;
+            const kind = schema.columns.get(order.column) orelse return error.InvalidArgument;
+            if (kind == .blob) return error.Forbidden;
+            if (kind != .integer and kind != .boolean) return error.InvalidArgument;
+            break :blk try @import("managed_candidates.zig").Selection.init(s.alloc, order);
+        } else null;
+        errdefer if (candidates) |*selection| selection.deinit(s.alloc);
         var projected: [ColumnSchema.max_columns][]const u8 = undefined;
         const cursor = try s.alloc.create(RangeCursor.Cursor);
         errdefer s.alloc.destroy(cursor);
         var read = try s.connection.db.beginRelationalRows(s.alloc, .{
             .fields = projectedFields(s, selected, &projected),
+            .typed_page_fields = if (candidates) |order| &.{order.column} else null,
             .primary_lower = options.lower,
             .primary_upper = options.upper,
             .conditions = options.conditions,
@@ -3668,6 +3730,7 @@ pub const ColumnTable = opaque {
             .selected = selected,
             .revision = grant.revision,
             .epoch = grant.epoch,
+            .candidates = candidates,
             .keys = try RangeOptions.copyPublicKeys(s.alloc, options.public_primary_keys),
         };
         return @ptrCast(cursor);
@@ -3684,8 +3747,38 @@ pub const ColumnTable = opaque {
             revision: u64,
             epoch: u64,
             keys: []const []const u8,
+            candidates: ?@import("managed_candidates.zig").Selection,
             next_key: usize = 0,
             failed: bool = false,
+
+            // Advance by at most one native page per authorization check.
+            // Only public scores and row identities survive a page boundary.
+            fn selectPage(c: *Cursor, a: A, budget: Budget) !bool {
+                const selection = &c.candidates.?;
+                // The caller's row goal bounds hydrated output. This phase
+                // emits no rows. Scan one bounded page of public scores per
+                // grant check, retaining the record, byte and time limits.
+                var scores = budget;
+                scores.rows = @min(budget.records, 1024);
+                var page = try c.reader.nextTypedPage(a, c.state.io, scores);
+                defer page.deinit();
+                for (page.rows) |row| {
+                    try c.state.io.checkCancel();
+                    try checkRow(row.key);
+                    if (c.state.config.replica != null and row.version == 0) return error.CorruptInput;
+                    const typed = row.typed orelse return error.CorruptInput;
+                    if (typed != .object) return error.CorruptInput;
+                    const value = typed.object.get(selection.column) orelse return error.CorruptInput;
+                    const score: i64 = switch (c.state.column_schema.?.columns.get(selection.column) orelse return error.CorruptInput) {
+                        .integer => if (value == .integer) value.integer else return error.CorruptInput,
+                        .boolean => if (value == .bool) @intFromBool(value.bool) else return error.CorruptInput,
+                        else => return error.CorruptInput,
+                    };
+                    try selection.observe(row.key, row.version, score);
+                }
+                if (!page.more) selection.seal();
+                return page.more or selection.count != 0;
+            }
 
             // Point hydration uses the same pinned primary reader as the
             // contiguous path. Its bounds, TTL and public predicates run
@@ -3696,20 +3789,25 @@ pub const ColumnTable = opaque {
                 var arena = std.heap.ArenaAllocator.init(a);
                 errdefer arena.deinit();
                 const owned = arena.allocator();
-                const rows = try owned.alloc(RelationalRows.Row, @min(c.keys.len - c.next_key, budget.rows));
+                const key_count = if (c.candidates) |selection| selection.count else c.keys.len;
+                const rows = try owned.alloc(RelationalRows.Row, @min(key_count - c.next_key, budget.rows));
                 var count: usize = 0;
                 var bytes: usize = 0;
                 var examined: usize = 0;
                 const target = if (budget.target_bytes == 0) budget.output_bytes else budget.target_bytes;
-                while (c.next_key < c.keys.len and count < rows.len and examined < budget.records) : (c.next_key += 1) {
+                while (c.next_key < key_count and count < rows.len and examined < budget.records) : (c.next_key += 1) {
                     if (examined != 0 and (bytes >= target or time.monotonicNs() - started >= budget.time_ns)) break;
                     try c.state.io.checkCancel();
                     var scratch = std.heap.ArenaAllocator.init(a);
                     defer scratch.deinit();
                     const temp = scratch.allocator();
-                    const key = c.keys[c.next_key];
+                    const key = if (c.candidates) |selection| selection.keyAt(c.next_key) else c.keys[c.next_key];
                     examined += 1;
-                    const row = try c.reader.lookupTypedRow(temp, key) orelse continue;
+                    const row = try c.reader.lookupTypedRow(temp, key) orelse {
+                        if (c.candidates != null) return error.InvalidProtectedRangeCursor;
+                        continue;
+                    };
+                    if (c.candidates) |selection| try selection.requireVersion(c.next_key, row.version);
                     if (!std.mem.eql(u8, row.key, key)) return error.CorruptInput;
                     const json = try std.json.Stringify.valueAlloc(temp, row.typed orelse return error.CorruptInput, .{});
                     const size = key.len + json.len;
@@ -3727,7 +3825,7 @@ pub const ColumnTable = opaque {
                     count += 1;
                     bytes += size;
                 }
-                return .{ .arena = arena, .rows = rows[0..count], .more = c.next_key < c.keys.len, .records_examined = examined, .primary_lookups = examined, .output_bytes = bytes };
+                return .{ .arena = arena, .rows = rows[0..count], .more = c.next_key < key_count, .records_examined = examined, .primary_lookups = examined, .output_bytes = bytes };
             }
         };
 
@@ -3764,6 +3862,7 @@ pub const ColumnTable = opaque {
         pub fn close(self: *RangeCursor) void {
             const c = self.inner();
             c.reader.deinit();
+            if (c.candidates) |*selection| selection.deinit(c.state.alloc);
             RangeOptions.freePublicKeys(c.state.alloc, c.keys);
             c.state.alloc.destroy(c);
         }
@@ -3782,7 +3881,12 @@ pub const ColumnTable = opaque {
             // Once the native page advances, a failure in authorization or
             // decryption makes this cursor terminal rather than skipping rows.
             errdefer c.failed = true;
-            var native = if (c.keys.len != 0) try c.sparsePage(a, budget) else try c.reader.nextPage(a, s.io, budget);
+            if (c.candidates != null and !c.candidates.?.sealed) {
+                const more = try c.selectPage(a, budget);
+                try grant.check(s);
+                return .{ .rows = &.{}, .more = more };
+            }
+            var native = if (c.keys.len != 0 or c.candidates != null) try c.sparsePage(a, budget) else try c.reader.nextPage(a, s.io, budget);
             defer native.deinit();
             try grant.check(s);
             var field_key: ?*const record.DataKey = if (decrypt and native.rows.len != 0) try s.readKey(grant) else null;
@@ -4415,6 +4519,90 @@ test "protected Lite documents encrypt the actual document field and enforce sco
             restricted.roles = &.{"reader"};
             const denied = try roles.sign(scratch, signing, cfg.issuer, restricted, read_scope, now);
             try std.testing.expectError(error.Forbidden, reports.get(a, denied, "row", true));
+            {
+                var owner_version: u64 = 0;
+                var nested = (try reports.getProjectedVersioned(a, selected, "row", true, &owner_version)).?;
+                defer nested.deinit(a);
+                try std.testing.expectEqual(observed_version, owner_version);
+                try std.testing.expectEqualStrings(limited.bytes, nested.bytes);
+                try std.testing.expectError(error.Forbidden, reports.getProjectedVersioned(a, denied, "row", true, &owner_version));
+                try std.testing.expectError(error.Forbidden, reports.getVersioned(a, denied, "row", false, &owner_version));
+
+                // A signed public projection never confers decrypt authority,
+                // even if the caller flips the flag after grant issuance.
+                restricted.document_projection = &.{ "account", "account" };
+                const only_private = try roles.sign(scratch, signing, cfg.issuer, restricted, read_scope, now);
+                var empty = (try reports.getProjectedVersioned(a, only_private, "row", false, &owner_version)).?;
+                defer empty.deinit(a);
+                try std.testing.expectEqualStrings("{}", empty.bytes);
+                try std.testing.expectError(error.Forbidden, reports.getProjectedVersioned(a, only_private, "row", true, &owner_version));
+                try std.testing.expectEqual(observed_version, owner_version);
+
+                // Without a field provider, a decrypting reader can still
+                // select public leaves. Private siblings must stay unopened.
+                const state = reports.state();
+                const provider = state.config.field_keys;
+                state.config.field_keys = null;
+                defer state.config.field_keys = provider;
+                restricted = projected;
+                restricted.document_projection = &.{ "patient.visits", "patient.visits" };
+                const visits = try roles.sign(scratch, signing, cfg.issuer, restricted, read_scope, now);
+                var plain = (try reports.getProjectedVersioned(a, visits, "row", true, &owner_version)).?;
+                defer plain.deinit(a);
+                try std.testing.expectEqualStrings("{\"patient\":{\"visits\":2}}", plain.bytes);
+                try std.testing.expectError(error.ProtectedFieldKeyRequired, reports.getProjectedVersioned(a, selected, "row", true, &owner_version));
+                try std.testing.expectEqual(observed_version, owner_version);
+
+                // The filter uses a public sibling omitted from the projection.
+                // Nonmatches need no key and must not publish the row version.
+                restricted.document_projection = &.{"account"};
+                for ([_][]const u8{
+                    "{\"term\":{\"patient.visits\":3}}",
+                    "{\"term\":{\"patient.visits\":\"2\"}}",
+                    "{\"term\":{\"absent\":true}}",
+                }) |nonmatch| {
+                    restricted.document_filter_json = nonmatch;
+                    const filtered = try roles.sign(scratch, signing, cfg.issuer, restricted, read_scope, now);
+                    owner_version = 0;
+                    try std.testing.expect((try reports.getProjectedVersioned(a, filtered, "row", true, &owner_version)) == null);
+                    try std.testing.expectEqual(@as(u64, 0), owner_version);
+                    // No non-projecting entry point may drop a signed filter.
+                    try std.testing.expectError(error.Forbidden, reports.get(a, filtered, "row", true));
+                    try std.testing.expectError(error.Forbidden, reports.getVersioned(a, filtered, "row", true, &owner_version));
+                }
+                restricted.document_filter_json = "{\"term\":{\"path\":\"patient.visits\",\"value\":2}}";
+                const match = try roles.sign(scratch, signing, cfg.issuer, restricted, read_scope, now);
+                try std.testing.expectError(error.ProtectedFieldKeyRequired, reports.getProjectedVersioned(a, match, "row", true, &owner_version));
+                try std.testing.expectEqual(@as(u64, 0), owner_version);
+            }
+            restricted = projected;
+            restricted.document_projection = &.{};
+            restricted.document_filter_json = "{\"term\":{\"path\":\"patient.visits\",\"value\":2}}";
+            const matching = try roles.sign(scratch, signing, cfg.issuer, restricted, read_scope, now);
+            var all_fields = (try reports.getProjectedVersioned(a, matching, "row", true, &observed_version)).?;
+            defer all_fields.deinit(a);
+            try std.testing.expectEqualStrings(input, all_fields.bytes);
+            for ([_][]const u8{
+                "{\"term\":{\"patient\":\"x\"}}",
+                "{\"term\":{\"patient.notes\":\"x\"}}",
+                "{\"term\":{\"account.part\":\"x\"}}",
+                "{\"conjuncts\":[{\"term\":{\"absent\":true}},{\"term\":{\"account\":1}}]}",
+                "{\"term\":{\"path\":\"account\",\"path\":\"patient.visits\",\"value\":2}}",
+            }) |forbidden| {
+                restricted.document_filter_json = forbidden;
+                const proof = try roles.sign(scratch, signing, cfg.issuer, restricted, read_scope, now);
+                try std.testing.expectError(error.Forbidden, reports.getProjectedVersioned(a, proof, "missing", true, &observed_version));
+                try std.testing.expectError(error.Forbidden, reports.getProjectedVersioned(a, proof, "row", true, &observed_version));
+            }
+            {
+                const state = reports.state();
+                const grant = try state.admit(doctor, .read, true);
+                const nonmatch = try document_filter.Plan.bind(a, "{\"term\":{\"patient.visits\":3}}", multi.policy);
+                revision.store(9, .release);
+                defer revision.store(8, .release);
+                try std.testing.expectError(error.Forbidden, Table.readDocument(state, a, grant, "row", &observed_version, &.{}, nonmatch));
+                try std.testing.expectError(error.Forbidden, reports.getProjectedVersioned(a, matching, "row", true, &observed_version));
+            }
             restricted = projected;
             restricted.document_projection = &.{"-patient"};
             const account_only = try roles.sign(scratch, signing, cfg.issuer, restricted, read_scope, now);
@@ -4457,6 +4645,15 @@ test "protected Lite documents encrypt the actual document field and enforce sco
             var account = (try reports.get(a, account_only, "row", true)).?;
             defer account.deinit(a);
             try std.testing.expectEqualStrings("{\"patient\":{\"visits\":3},\"account\":\"updated-account\"}", account.bytes);
+            var full_version: u64 = 0;
+            var versioned = (try reports.getVersioned(a, account_only, "row", true, &full_version)).?;
+            defer versioned.deinit(a);
+            try std.testing.expectEqualStrings(account.bytes, versioned.bytes);
+            var narrowed = (try reports.getProjectedVersioned(a, account_only, "row", true, &observed_version)).?;
+            defer narrowed.deinit(a);
+            try std.testing.expectEqualStrings("{\"account\":\"updated-account\"}", narrowed.bytes);
+            try std.testing.expectEqual(full_version, observed_version);
+            try std.testing.expectError(error.AuthenticationFailed, reports.getProjectedVersioned(a, selected, "row", true, &observed_version));
             try std.testing.expectError(error.AuthenticationFailed, reports.get(a, selected, "row", true));
             try std.testing.expectError(error.AuthenticationFailed, reports.get(a, doctor, "row", true));
         }
@@ -4603,7 +4800,15 @@ test "protected Lite documents encrypt the actual document field and enforce sco
         try std.testing.expectError(error.AuthenticationFailed, table.get(a, decrypt, "two", true));
         try table.delete(put, "two");
         try std.testing.expect((try table.get(a, decrypt, "two", true)) == null);
+        // Replay the admitted read across a revision change between admission
+        // and the miss. Neither variant can report absence or set a version.
+        const before_revoke = try table.state().admit(decrypt, .read, true);
+        var absent_version: u64 = 77;
+        try std.testing.expect((try table.getVersioned(a, decrypt, "two", true, &absent_version)) == null);
         revision.store(9, .release);
+        try std.testing.expectError(error.Forbidden, Table.readDocument(table.state(), a, before_revoke, "two", null, &.{}, null));
+        try std.testing.expectError(error.Forbidden, Table.readDocument(table.state(), a, before_revoke, "two", &absent_version, &.{"name"}, null));
+        try std.testing.expectEqual(@as(u64, 77), absent_version);
         try std.testing.expectError(error.Forbidden, table.get(a, decrypt, "one", true));
         revision.store(8, .release);
     }
@@ -4838,6 +5043,33 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
 
             const state = owner.table().state();
             const underlying = &state.connection.db;
+            {
+                // The scoring page must not copy private ciphertext either.
+                // Its projection is an owned subset of the lookup projection.
+                try std.testing.expectError(error.InvalidRelationalRowsRequest, underlying.beginRelationalRows(a, .{
+                    .fields = &.{"visits"},
+                    .typed_page_fields = &.{"notes"},
+                }));
+                try std.testing.expectError(error.InvalidRelationalRowsRequest, underlying.beginRelationalRows(a, .{
+                    .fields = &.{ "visits", "notes" },
+                    .typed_page_fields = &.{ "visits", "visits" },
+                }));
+                var scoring_field = "visits".*;
+                var narrow = try underlying.beginRelationalRows(a, .{
+                    .fields = &.{ "notes", "visits" },
+                    .typed_page_fields = &.{&scoring_field},
+                });
+                defer narrow.deinit();
+                @memset(&scoring_field, 0);
+                var scores = try narrow.nextTypedPage(a, state.io, .{ .time_ns = std.time.ns_per_s });
+                defer scores.deinit();
+                try std.testing.expectEqual(@as(usize, 1), scores.rows.len);
+                const score = scores.rows[0].typed.?.object;
+                try std.testing.expect(score.count() == 1 and score.get("visits").?.integer == 3);
+                const fetched = (try narrow.lookupTypedRow(scratch, scores.rows[0].key)).?;
+                try std.testing.expectEqual(scores.rows[0].version, fetched.version);
+                try std.testing.expect(fetched.typed.?.object.get("notes") != null);
+            }
             const raw = (try underlying.get(a, "first")).?;
             defer a.free(raw);
             var stored = try parseDocument(a, raw, max_document, false);
@@ -4911,12 +5143,49 @@ test "protected Lite relational columns and public indexes enforce live SQL gran
                 defer missing.deinit(a);
                 try std.testing.expect(missing.rows.len == 0 and !missing.more);
             }
+            try owner.insert(author, "upper", "{\"visits\":42}", payload);
+            {
+                // A public top-K scan must never open the malformed losing
+                // envelope. Fetch the winner from this exact snapshot even
+                // after a concurrent write changes the public ordering.
+                const options: ColumnTable.RangeOptions = .{
+                    .private_columns = multi.policy.fields,
+                    .public_candidates = .{ .column = "visits", .descending = true, .count = 1 },
+                };
+                try std.testing.expectError(error.Forbidden, owner.openRange(doctor, options));
+                try std.testing.expectError(error.Forbidden, owner.openRange(both, .{
+                    .private_columns = multi.policy.fields,
+                    .public_candidates = .{ .column = "notes", .descending = false, .count = 1 },
+                }));
+                const ranked = try owner.openRange(both, options);
+                defer ranked.close();
+                {
+                    var first = try ranked.next(a, both, .{ .rows = 1, .records = 1 });
+                    defer first.deinit(a);
+                    try std.testing.expect(first.more and first.rows.len == 0);
+                    try std.testing.expect(!ranked.inner().candidates.?.sealed);
+                }
+                for (0..5) |_| {
+                    if (ranked.inner().candidates.?.sealed) break;
+                    var decision = try ranked.next(a, both, .{ .rows = 1 });
+                    defer decision.deinit(a);
+                    try std.testing.expect(decision.more and decision.rows.len == 0);
+                } else return error.TestExpectedEqual;
+                try std.testing.expectError(error.Forbidden, ranked.next(a, reader, .{}));
+                try owner.put(author, "upper", "{\"visits\":0}", payload);
+                var winner = try ranked.next(a, both, .{ .time_ns = std.time.ns_per_s });
+                defer winner.deinit(a);
+                try std.testing.expect(!winner.more and winner.rows.len == 1);
+                try std.testing.expectEqualStrings("upper", winner.rows[0].key);
+                try std.testing.expectEqualStrings("{\"visits\":42}", winner.rows[0].row.public_json);
+                try std.testing.expectEqualSlices(u8, payload, winner.rows[0].row.private_value.?.bytes);
+            }
+            try owner.put(author, "upper", "{\"visits\":42}", payload);
             try underlying.batch(.{ .writes = &.{.{ .key = "first", .value = raw }}, .sync_level = .write });
 
             try owner.insert(author, "below", "{\"visits\":30}", payload);
             try owner.insert(author, "second", "{\"visits\":31}", payload);
             try owner.insert(author, "third", "{\"visits\":0}", payload);
-            try owner.insert(author, "upper", "{\"visits\":42}", payload);
             try std.testing.expectError(error.Forbidden, owner.openRange(doctor, .{ .private_columns = &.{"notes"} }));
             try std.testing.expectError(error.Forbidden, owner.openRange(both, .{
                 .conditions = &.{.{ .column = "notes", .op = .is_null }},

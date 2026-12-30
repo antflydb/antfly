@@ -88,7 +88,7 @@ pub const Graph = struct {
         if (depth >= 128) return error.SqlProgramLimitExceeded;
         // Without an explicit leakproof-expression proof, no caller predicate
         // or dynamic join filter may cross a security-barrier view.
-        if (node.security_barrier or node.row_filter != null) return null;
+        if (node.restrictsPushdown()) return null;
         const ordinal = columnOrdinal(node.columns, name) orelse return null;
         const result: ?Lineage = switch (node.operation) {
             .scan => |scan| .{ .scan = scan.index, .column = scan.source_columns[ordinal] },
@@ -219,16 +219,41 @@ pub fn prepareGraph(a: A, root: *const Node, scans: []const catalog.StatementSca
 /// All facts are prepared before opening any physical cursor. No bound program
 /// or shared scan is mutated, and the complete logical predicate is retained.
 pub fn prepareScans(output: A, temporary: A, backend: catalog.Backend, bound: *const @import("describe.zig").BoundStatement, parameters: []const std.json.Value) ![]const catalog.StatementScan {
+    return (try preparePlan(output, temporary, backend, bound, parameters)).scans;
+}
+
+/// Ephemeral access evidence. An exact filter refers only to the owned
+/// invocation which bound it. Neither a plan-cache hit nor a second alias
+/// can transfer this property to a different set of conditions.
+pub const PreparedPlan = struct {
+    scans: []const catalog.StatementScan,
+    exact_conditions: []const catalog.Condition = &.{},
+
+    pub fn covers(self: PreparedPlan, conditions: []const catalog.Condition) bool {
+        return conditions.len != 0 and conditions.len == self.exact_conditions.len and
+            self.exact_conditions.ptr == conditions.ptr;
+    }
+};
+
+pub fn preparePlan(output: A, temporary: A, backend: catalog.Backend, bound: *const @import("describe.zig").BoundStatement, parameters: []const std.json.Value) !PreparedPlan {
     const relation = bound.relation orelse return error.InvalidSqlBackendResponse;
-    if (!backend.supports_expression_access_hints or !eligible(relation.scans)) return relation.scans;
+    if (!backend.supports_expression_access_hints or !eligible(relation.scans)) return .{ .scans = relation.scans };
     const Budget = @import("memory_budget.zig");
     var memory: Budget = .{ .backing = temporary, .limit = @min(4 * 1024 * 1024, if (Budget.headroom(temporary)) |available| available / 4 else 4 * 1024 * 1024) };
     var arena = std.heap.ArenaAllocator.init(memory.allocator());
     defer arena.deinit();
     var state: State = .{ .a = arena.allocator(), .backing = temporary, .backend = backend, .relation = relation, .parameters = parameters, .graph = undefined };
-    return state.run(output, bound) catch |err| {
-        if (err == error.OutOfMemory and !state.publishing and memory.isExhausted()) return relation.scans;
+    const scans = state.run(output, bound) catch |err| {
+        if (err == error.OutOfMemory and !state.publishing and memory.isExhausted()) return .{ .scans = relation.scans };
         return err;
+    };
+    return .{
+        .scans = scans,
+        .exact_conditions = if (scans.len == 1 and state.exact_leaf_count != 0 and
+            state.exact_leaf_count == scans[0].request.conditions.len)
+            scans[0].request.conditions
+        else
+            &.{},
     };
 }
 
@@ -240,6 +265,7 @@ const State = struct {
     parameters: []const std.json.Value,
     graph: *const Graph,
     publishing: bool = false,
+    exact_leaf_count: usize = 0,
     conditions: [64]std.ArrayList(catalog.Condition) = @splat(.empty),
     hints: [64]std.ArrayList(@import("../storage/relational_index.zig").ExpressionEqualityHint) = @splat(.empty),
     primary_keys: [64]?[]const u8 = @splat(null),
@@ -407,7 +433,7 @@ const State = struct {
             self.bindJoinBounds(own, own);
         }
         for (self.graph.entries, 0..) |entry, owner| {
-            if (entry.node.operation != .join or entry.node.security_barrier or entry.node.row_filter != null) continue;
+            if (entry.node.operation != .join or entry.node.restrictsPushdown()) continue;
             const join = entry.node.operation.join;
             if (join.correlation or join.membership != null or join.condition == null) continue;
             if (join.kind == .full or join.kind == .cross) continue;
@@ -529,7 +555,7 @@ const State = struct {
         var ordinal: usize = op.column;
         var parent = owner;
         while (true) {
-            if (source.security_barrier or source.row_filter != null) return null;
+            if (source.restrictsPushdown()) return null;
             const index = self.graph.nodeIndex(source) orelse return null;
             if (!self.graph.dominates(parent, index)) return null;
             if (source.operation == .scan) break;
@@ -621,6 +647,12 @@ const State = struct {
                 .checkpoint = checkpoint,
                 .clock_values = self.backend.clock_values,
             });
+            if (owner == null and on == null and self.relation.scans.len == 1 and
+                facts.complete_public_conditions and scan.request.conditions.len == 0 and
+                self.conditions[index].items.len == 0)
+            {
+                self.exact_leaf_count = facts.conditions.len;
+            }
             if (self.primary_keys[index] == null) self.primary_keys[index] = facts.primary_key;
             for (facts.conditions) |condition| if (self.conditions[index].items.len < 256) try self.conditions[index].append(self.a, condition);
             for (facts.equalities) |hint| if (self.hints[index].items.len < 256) try self.hints[index].append(self.a, hint);

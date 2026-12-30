@@ -1492,6 +1492,10 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "SQL pgwire mixed prepared statements",
             "SQL pgwire warm catalog probe",
             "SQL pgwire credential snapshot",
+            "managed coordinator retries only definitely unsubmitted writes",
+            "managed relational range stream",
+            "httpx managed replica rotation requires an admin",
+            "HTTP managed public document lookup and batch",
         },
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
@@ -4197,6 +4201,21 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     b.step("lite-bounded-reader-test", "Verify segment scratch reuse and stored search result ownership")
         .dependOn(&addFilteredTestRunArtifact(b, lite_reader_tests).step);
+    const protected_lite_tests = b.addTest(.{
+        .root_module = lite_native_test_mod,
+        .filters = &.{
+            "protected Lite documents encrypt the actual document field",
+            "protected Lite relational columns and public indexes",
+            "protected Lite plaintext migration verifies every row",
+            "managed document term binding",
+            "managed public candidate selection",
+        },
+        .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+    });
+    const protected_lite_run = addCuratedTestRunArtifact(b, protected_lite_tests, protected_lite_tests.filters);
+    protected_lite_run.addArg("--require-no-skips");
+    b.step("lite-protected-rows-test", "Verify protected document predicates, column projections and private migration")
+        .dependOn(&protected_lite_run.step);
     const lite_storage_tests = b.addTest(.{
         .root_module = lite_native_test_mod,
         .filters = &.{"storage.lite."},

@@ -21,6 +21,7 @@ const std = @import("std");
 
 pub const ttl_seconds: i64 = 30;
 pub const maximum_token_bytes: usize = 16 * 1024;
+pub const maximum_document_filter_bytes: usize = 2048;
 // Each nonempty JSON string needs two quotes, one byte and a separator.
 // Bound general role closures by the proof envelope. SQL role instances
 // have a separate bound for the fixed-size alias validation bitmap.
@@ -178,6 +179,7 @@ pub const PinnedRoles = struct {
     /// Casbin role strings cannot manufacture these typed claims.
     sql_roles: []const []const u8 = &.{},
     document_projection: []const []const u8 = &.{},
+    document_filter_json: ?[]const u8 = null,
     /// Bit i selects private column i in the signed policy generation.
     sql_projection: ?u16 = null,
     managed_principal_instance: ?[16]u8 = null,
@@ -195,6 +197,7 @@ pub const Payload = struct {
     /// Casbin role strings cannot manufacture these typed claims.
     sql_roles: []const []const u8 = &.{},
     document_projection: []const []const u8 = &.{},
+    document_filter_json: ?[]const u8 = null,
     /// Bit i selects private column i in the signed policy generation.
     sql_projection: ?u16 = null,
     managed_principal_instance: ?[16]u8 = null,
@@ -238,11 +241,16 @@ pub const Payload = struct {
     pub fn jsonStringify(self: Payload, writer: anytype) !void {
         // A managed grant must bind both its tenant and its projection.
         // Never let a narrower wire layout discard either claim.
-        if (self.tenant_id != null and (self.document_projection.len != 0 or self.sql_projection != null or self.managed_principal_instance != null)) {
+        if (self.document_filter_json != null or
+            (self.tenant_id != null and (self.document_projection.len != 0 or self.sql_projection != null or self.managed_principal_instance != null)))
+        {
             try writer.beginObject();
             inline for (comptime std.meta.fieldNames(Payload)) |name| {
-                try writer.objectField(name);
-                try writer.write(@field(self, name));
+                // Unfiltered grants retain their existing representation.
+                if (!std.mem.eql(u8, name, "document_filter_json") or self.document_filter_json != null) {
+                    try writer.objectField(name);
+                    try writer.write(@field(self, name));
+                }
             }
             return writer.endObject();
         }
@@ -423,6 +431,7 @@ pub fn sign(
         .tenant_id = pinned.tenant_id,
         .roles = pinned.roles,
         .document_projection = pinned.document_projection,
+        .document_filter_json = pinned.document_filter_json,
         .sql_projection = pinned.sql_projection,
         .sql_roles = pinned.sql_roles,
         .managed_principal_instance = pinned.managed_principal_instance,
@@ -521,7 +530,7 @@ fn requireScope(value: Payload, scope: Scope, now_seconds: i64) !void {
         value.expires < now_seconds or value.expires > now_seconds +| ttl_seconds)
         return error.Forbidden;
     for (value.roles) |role| if (!validName(role)) return error.Forbidden;
-    if ((value.document_projection.len != 0 or value.sql_projection != null) and value.purpose != .ordinary) return error.Forbidden;
+    if ((value.document_projection.len != 0 or value.document_filter_json != null or value.sql_projection != null) and value.purpose != .ordinary) return error.Forbidden;
     if (!validManagedProjection(value, scope)) return error.Forbidden;
     if (!validRoleClaims(value.roles, value.sql_roles)) return error.Forbidden;
     if (value.managed_principal_instance) |instance| {
@@ -536,14 +545,18 @@ fn requireScope(value: Payload, scope: Scope, now_seconds: i64) !void {
 }
 
 fn validManagedProjection(claims: anytype, scope: Scope) bool {
-    if (claims.document_projection.len == 0 and claims.sql_projection == null) return true;
+    if (claims.document_projection.len == 0 and claims.document_filter_json == null and claims.sql_projection == null) return true;
     if (scope.managed_table == null or scope.partition != null or scope.access != .read or
         scope.purpose != .ordinary or claims.managed_principal_instance != null or
         claims.policy_principal != null or claims.setting_principal != null) return false;
     if (claims.sql_projection) |mask|
-        return mask != 0 and claims.sql_roles.len != 0 and claims.document_projection.len == 0;
+        return mask != 0 and claims.sql_roles.len != 0 and claims.document_projection.len == 0 and claims.document_filter_json == null;
     if (claims.sql_roles.len != 0) return false;
     var remaining: usize = maximum_token_bytes;
+    if (claims.document_filter_json) |filter| {
+        if (filter.len == 0 or filter.len > maximum_document_filter_bytes or !std.unicode.utf8ValidateSlice(filter)) return false;
+        remaining -= filter.len;
+    }
     for (claims.document_projection) |field| {
         if (field.len >= remaining or !std.unicode.utf8ValidateSlice(field)) return false;
         remaining -= field.len + 1;
@@ -795,6 +808,7 @@ test "managed grants retain signed tenant and document or SQL projection togethe
     var scope: Scope = .{ .table_id = 7, .table = "records", .database = "main", .policy_generation = 1, .catalog_epoch = 4, .managed_table = .{ .policy_id = @splat(1), .namespace = "public", .physical_name = "table:7" } };
     for ([_]PinnedRoles{
         .{ .principal = "alice", .tenant_id = "north", .roles = &.{"reader"}, .auth_revision = 1, .document_projection = &.{ "profile.*", "-profile.private" } },
+        .{ .principal = "alice", .tenant_id = "north", .roles = &.{"reader"}, .auth_revision = 1, .document_projection = &.{"name"}, .document_filter_json = "{\"term\":{\"age\":37}}" },
         .{ .principal = "alice", .tenant_id = "north", .roles = &.{alias}, .sql_roles = &.{instance}, .auth_revision = 1, .sql_projection = 1 },
         .{ .principal = "alice", .tenant_id = "north", .roles = &.{alias}, .sql_roles = &.{instance}, .auth_revision = 1, .managed_principal_instance = @splat(4) },
     }) |claims| {
@@ -805,9 +819,24 @@ test "managed grants retain signed tenant and document or SQL projection togethe
         defer verified.deinit();
         try std.testing.expectEqualStrings("north", verified.value.tenant_id.?);
         try std.testing.expectEqualDeep(claims.document_projection, verified.value.document_projection);
+        try std.testing.expectEqualDeep(claims.document_filter_json, verified.value.document_filter_json);
         try std.testing.expectEqual(claims.sql_projection, verified.value.sql_projection);
         try std.testing.expectEqualDeep(claims.managed_principal_instance, verified.value.managed_principal_instance);
     }
+    var claims: PinnedRoles = .{ .principal = "alice", .roles = &.{"reader"}, .auth_revision = 1, .document_filter_json = "{\"term\":{\"age\":37}}" };
+    scope.access = .write;
+    try std.testing.expectError(error.InvalidRowPolicyPrincipal, sign(a, key, "cluster", claims, scope, 100));
+    scope.access = .read;
+    claims.document_filter_json = "";
+    try std.testing.expectError(error.InvalidRowPolicyPrincipal, sign(a, key, "cluster", claims, scope, 100));
+    const oversized: [maximum_document_filter_bytes + 1]u8 = @splat(' ');
+    claims.document_filter_json = &oversized;
+    try std.testing.expectError(error.InvalidRowPolicyPrincipal, sign(a, key, "cluster", claims, scope, 100));
+    claims.document_filter_json = "{\"term\":{\"age\":37}}";
+    claims.roles = &.{alias};
+    claims.sql_roles = &.{instance};
+    claims.sql_projection = 1;
+    try std.testing.expectError(error.InvalidRowPolicyPrincipal, sign(a, key, "cluster", claims, scope, 100));
 }
 
 test "role proofs admit wide mapped closures within the wire budget" {

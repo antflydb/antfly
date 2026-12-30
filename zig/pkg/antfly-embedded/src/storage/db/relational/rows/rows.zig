@@ -104,6 +104,7 @@ pub const Reader = struct {
     owned_lower: []const u8,
     owned_upper: []const u8,
     fields: []const []const u8,
+    typed_page_fields: ?[]const []const u8 = null,
     now_ns: u64,
     authenticated: bool,
     include_primary_digest: bool,
@@ -163,6 +164,7 @@ pub const Reader = struct {
         arena: std.heap.ArenaAllocator,
         view: registry.SchemaView,
         projection: codec.OrdinalProjectionPlan,
+        typed_page_projection: ?codec.OrdinalProjectionPlan,
         conditions: []predicates.Source,
 
         fn destroy(self: *SourceBinding, alloc: Allocator) void {
@@ -210,6 +212,25 @@ pub const Reader = struct {
             for (fields[0..i]) |prior| if (std.mem.eql(u8, field, prior)) return error.InvalidRelationalRowsRequest;
             copy.* = try owned.dupe(u8, field);
         }
+        // A page can omit a requested column but cannot expand authority.
+        // Borrow the owned names, never the invoking statement's buffers.
+        const typed_page_fields: ?[]const []const u8 = if (request.typed_page_fields) |names| blk: {
+            if (names.len > fields.len or request.index != null or request.auto_index or
+                request.cypher_projection_json.len != 0 or request.cypher_presence_fields.len != 0)
+                return error.InvalidRelationalRowsRequest;
+            const subset = try owned.alloc([]const u8, names.len);
+            var included: std.StaticBitSet(256) = .empty;
+            for (names, subset) |name, *entry| {
+                for (fields, 0..) |field, i| {
+                    if (!std.mem.eql(u8, name, field)) continue;
+                    if (included.isSet(i)) return error.InvalidRelationalRowsRequest;
+                    included.set(i);
+                    entry.* = field;
+                    break;
+                } else return error.InvalidRelationalRowsRequest;
+            }
+            break :blk subset;
+        } else null;
         const range_raw = read.get(range_state.range_key) catch |err| switch (err) {
             error.NotFound => &(@as([8]u8, @splat(0))),
             else => return err,
@@ -481,6 +502,7 @@ pub const Reader = struct {
             .owned_lower = if (scoped and selected_index != null) primary_lower else owned_lower,
             .owned_upper = if (scoped and selected_index != null) primary_upper else owned_upper,
             .fields = fields,
+            .typed_page_fields = typed_page_fields,
             .cypher_presence_fields = presence,
             .cypher_projection = projection,
             .now_ns = now_ns,
@@ -710,6 +732,12 @@ pub const Reader = struct {
             const selected = try codec.OrdinalProjectionPlan.init(alloc, source.tableSchema().*, source.physicalLayout(), self.fields);
             binding.view = source;
             binding.projection = selected;
+            // Bind the narrow projection to each historical row layout,
+            // in the same snapshot-local cache as the full projection.
+            binding.typed_page_projection = if (self.typed_page_fields) |names|
+                try codec.OrdinalProjectionPlan.init(alloc, source.tableSchema().*, source.physicalLayout(), names)
+            else
+                null;
             binding.conditions = source_conditions;
             const bytes = binding.arena.queryCapacity();
             self.evictSourceBinding(self.bindings.len - 1);
@@ -1081,6 +1109,8 @@ pub const Reader = struct {
 
     fn nextPageFormat(self: *Reader, alloc: Allocator, io: ?std.Io, budget: Budget, typed_output: bool, validation: ?*ValidationVisit, visitor: ?Types.types.ScanVisitor) !Page {
         try budget.validate();
+        if (self.typed_page_fields != null and (!typed_output or budget.native_cells or validation != null or visitor != null))
+            return error.InvalidRelationalRowsRequest;
         var arena = std.heap.ArenaAllocator.init(alloc);
         errdefer arena.deinit();
         var result = Page{ .arena = undefined, .rows = &.{}, .more = false, .records_examined = 0, .output_bytes = 0 };
@@ -1239,7 +1269,12 @@ pub const Reader = struct {
                             try row.projectSqlDatumsAlloc(page, projection)
                         else
                             try row.projectSqlDatumsMappedAlloc(page, projection, native_layout);
-                        const typed_projection = if (typed_output and !native) try row.projectSqlTypedAlloc(page, projection) else null;
+                        const typed_projection = if (typed_output and !native) blk: {
+                            // rowView keeps the current source at the front of
+                            // the binding cache, including after a cache hit.
+                            const page_plan = if (self.typed_page_fields != null) self.bindings[0].?.typed_page_projection.? else projection;
+                            break :blk try row.projectSqlTypedAlloc(page, page_plan);
+                        } else null;
                         const typed = if (typed_projection) |projected| projected.value else null;
                         const json = if (typed_output) "" else if (self.cypher_presence_fields.len == 0 and self.cypher_projection.len == 0) try row.projectAlloc(temporary, projection) else projected: {
                             var context: Source.streamed_projection.Context = .{ .scratch = temporary, .property_projection = self.cypher_projection, .value = .{ .row = .{ .plan = .{ .base = projection, .arena = .init(temporary) }, .row = row } } };
