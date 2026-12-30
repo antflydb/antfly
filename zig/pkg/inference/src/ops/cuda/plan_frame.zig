@@ -388,6 +388,9 @@ pub fn beginFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegmentF
     self.plan_frame.frame_key = frame.key;
     self.plan_frame.step = step;
     if (relaunchable) startLog(self, frame, step != null, settled) catch dropLog(self);
+    // No CUDA step entry reads a batched step's other lanes' words: their
+    // calls would bake their lanes' values in.
+    if (step) |current| if (current.lane_count > 1) breakStepFor(self, "batched step lanes");
     return true;
 }
 

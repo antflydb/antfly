@@ -17063,6 +17063,65 @@ test "CUDA step row words serve only a one-row step's own row, and step values n
     try plan_frame_mod.rehearse(ctx, null);
 }
 
+test "CUDA cache row write of a several-row step's first row writes that row" {
+    var compute = CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;
+    defer compute.deinit();
+    const ctx: *anyopaque = &compute;
+    const cb = compute.computeBackend();
+    const cols = 4;
+    const zeros: [16 * cols]f32 = @splat(0);
+    const ones = [_]f32{ 1, 2, 3, 4 };
+    for ([_]usize{ 9, 11 }) |length| {
+        const cache = try cb.fromFloat32Shape(&zeros, &.{ 16, cols });
+        defer cb.free(cache);
+        const values = try cb.fromFloat32Shape(&ones, &.{ 1, cols });
+        defer cb.free(values);
+        // A one-row step from row 8, then a three-row step's first row.
+        try plan_frame_mod.rehearse(ctx, .{ .position = 8, .length = length });
+        try cacheWriteOp(ctx, cache, values, 8, 1, cols);
+        try plan_frame_mod.rehearse(ctx, null);
+        const got = try cb.toFloat32(cache, std.testing.allocator);
+        defer std.testing.allocator.free(got);
+        for (0..16) |row| {
+            const none: [cols]f32 = @splat(0);
+            const want: []const f32 = if (row == 8) &ones else &none;
+            try std.testing.expectEqualSlices(f32, want, got[row * cols ..][0..cols]);
+        }
+    }
+}
+
+test "CUDA step frames break on a row view at a step's row and on batched lanes" {
+    var compute = CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;
+    defer compute.deinit();
+    const ctx: *anyopaque = &compute;
+    const cb = compute.computeBackend();
+    const values: [16 * 4]f32 = @splat(0);
+    const source = try cb.fromFloat32Shape(&values, &.{ 16, 4 });
+    defer cb.free(source);
+    const inputs = [_]CT{source};
+    const dying = [_]bool{false};
+    var lanes_step: ops.ComputeBackend.PlanStep = .{ .position = 8, .length = 9, .lane_count = 2 };
+    lanes_step.lanes[0] = .{ .position = 8, .length = 9, .window_start = 0 };
+    lanes_step.lanes[1] = .{ .position = 20, .length = 21, .window_start = 0 };
+    const Case = struct { step: ops.ComputeBackend.PlanStep, start: usize, broken: bool };
+    for ([_]Case{
+        .{ .step = .{ .position = 8, .length = 9 }, .start = 0, .broken = false },
+        .{ .step = .{ .position = 8, .length = 9 }, .start = 8, .broken = true },
+        .{ .step = lanes_step, .start = 0, .broken = true },
+    }, 0..) |case, index| {
+        const frame: ops.ComputeBackend.PlanSegmentFrame = .{ .key = 0x51ce0 + index, .relaunchable = true, .step = case.step, .inputs = &inputs, .dying = &dying };
+        if (!try plan_frame_mod.beginFrame(ctx, &frame)) return error.SkipZigTest;
+        const view = try sliceRows2DOp(ctx, source, case.start, 1, 4);
+        defer cb.free(view);
+        const broken = if (compute.plan_frame.log) |log| log.broken else {
+            plan_frame_mod.submitFrame(ctx, null) catch {};
+            return error.SkipZigTest;
+        };
+        plan_frame_mod.submitFrame(ctx, null) catch {};
+        try std.testing.expectEqual(case.broken, broken);
+    }
+}
+
 test "a CUDA plan frame whose capture misses a cuBLASLt plan fails, and captures once the plan is cached" {
     var compute = CudaCompute.testing.init(std.testing.allocator) catch return error.SkipZigTest;
     defer compute.deinit();
@@ -24557,6 +24616,10 @@ pub fn sliceRows2DOp(
     cols: usize,
 ) anyerror!CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    // A view's first row is its address: one at a step's own row would be
+    // baked into the frame. (A view of a cache's live rows from row 0 keeps
+    // its address; its consumers read the length from the step's words.)
+    if (start_row != 0 and plan_frame_mod.stepTakes(self, start_row)) plan_frame_mod.breakStepFor(self, "row view at a step value");
     const input_tensor = tensorFromCt(input);
     try ensureF32(input_tensor);
     if (cols == 0) return error.InvalidShape;
