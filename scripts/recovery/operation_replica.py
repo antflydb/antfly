@@ -605,14 +605,17 @@ class StagedTableRestoreAdapter(ABC):
         ctx.check()
         return row
 
+    def check_limits(self, *, max_bytes, max_rows, **_):
+        require(
+            self.spec["archive_size"] <= max_bytes and self.spec["shards"] <= max_rows,
+            "replica operation exceeds limits",
+        )
+
     @contextmanager
     def admit(self, ctx, data):
         require(plan_digest(self, ctx) == self.approved, "replica plan changed")
+        self.check_limits(max_bytes=ctx.max_bytes, max_rows=ctx.max_rows)
         spec = self.spec
-        require(
-            spec["archive_size"] <= ctx.max_bytes and spec["shards"] <= ctx.max_rows,
-            "replica operation exceeds limits",
-        )
         pins = []
         self.seen = None
         if ctx.phase != "cancel":

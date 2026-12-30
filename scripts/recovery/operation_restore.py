@@ -423,6 +423,9 @@ class RestoreAdapter:
             "invalid restore paths",
         )
 
+    def check_limits(self, *, max_bytes, **_):
+        _require(self.spec["archive_size"] <= max_bytes, "archive exceeds byte limit")
+
     def describe(self):
         return {
             "scope": "managed-directory:" + digest(str(self.target)),
@@ -441,7 +444,7 @@ class RestoreAdapter:
     def _authority(self, ctx):
         ctx.check()
         spec = self.spec
-        _require(spec["archive_size"] <= ctx.max_bytes, "archive exceeds byte limit")
+        self.check_limits(max_bytes=ctx.max_bytes)
         cli_pins = pin_executable(spec["antfly"])
         observed = list(cli_pins)
         for name in ("checks", "options"):

@@ -240,6 +240,10 @@ def test_lost_reply_and_replacement_resume_one_job_then_require_cold_primary(
         )
 
 
+def test_primary_budget_checked_before_claim(case):
+    replicated.check_staging_limits(case)
+
+
 def test_pause_resume_and_cancel_preserve_staging(case):
     h = case
     advance_to(h.turn, "verify")

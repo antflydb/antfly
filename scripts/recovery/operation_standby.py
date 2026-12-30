@@ -306,14 +306,17 @@ def private_workspace(ctx, spec):
         os.close(directory_fd)
 
 
+def _require_limits(spec, memory_bytes, max_bytes):
+    require(memory_bytes >= 64 << 20, "insufficient standby recovery memory")
+    require(spec["total_bytes"] <= max_bytes, "standby seed exceeds byte limit")
+
+
 class _Admission:
     def __init__(self, ctx, spec, scratch):
         self.observed = []
         self.scratch = scratch
         self.spec = spec
-        require(
-            ctx.memory_bytes >= 64 * 1024**2, "insufficient standby recovery memory"
-        )
+        _require_limits(spec, ctx.memory_bytes, ctx.max_bytes)
         scratch_pin = scratch_identity(spec["scratch"], private=True)
         self.observed.append(scratch_pin)
         private_device = scratch_pin[1].device
@@ -560,6 +563,9 @@ class StandbyRecoveryAdapter:
                 and path.parent.parent.name == node,
                 "standby journal role changed",
             )
+
+    def check_limits(self, *, memory_bytes, max_bytes, **_):
+        _require_limits(self.spec, memory_bytes, max_bytes)
 
     def describe(self):
         return dict(

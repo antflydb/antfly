@@ -219,12 +219,16 @@ def rewrap_command(binary, path, owner, current, successor):
     ]
 
 
-def verify(binary, path, owner, keyring, allowed_ids, *, deadline=None):
+def verify(
+    binary, path, owner, keyring, allowed_ids, *, deadline=None, memory_bytes=None
+):
     result = run_command(
         verification_command(binary, path, owner, keyring),
         stdin=subprocess.DEVNULL,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL if memory_bytes is not None else subprocess.PIPE,
         deadline=deadline,
+        memory_bytes=memory_bytes,
         timeout=30,
         check=True,
     )
@@ -235,9 +239,27 @@ def verify(binary, path, owner, keyring, allowed_ids, *, deadline=None):
 
 
 def verified_successor(
-    binary, path, owner, current, successor, old, new, before, *, deadline=None
+    binary,
+    path,
+    owner,
+    current,
+    successor,
+    old,
+    new,
+    before,
+    *,
+    deadline=None,
+    memory_bytes=None,
 ):
-    row = verify(binary, path, owner, successor, (new["id"],), deadline=deadline)
+    row = verify(
+        binary,
+        path,
+        owner,
+        successor,
+        (new["id"],),
+        deadline=deadline,
+        memory_bytes=memory_bytes,
+    )
     EnvelopeDependency.directory_rotation(
         before,
         row,
@@ -249,8 +271,10 @@ def verified_successor(
     denied = run_command(
         verification_command(binary, path, owner, current),
         stdin=subprocess.DEVNULL,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         deadline=deadline,
+        memory_bytes=memory_bytes,
         timeout=30,
         check=False,
     )
@@ -263,7 +287,9 @@ def rewrap(binary, path, owner, current, successor, *, deadline=None):
     run_command(
         rewrap_command(binary, path, owner, current, successor),
         stdin=subprocess.DEVNULL,
-        capture_output=True,
+        # Only the subsequent authenticated reopen is evidence.
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
         deadline=deadline,
         timeout=60,
         check=True,
@@ -329,7 +355,15 @@ def storage_controls(path, pins, *, require_logged=False):
 
 
 def authenticate_controls(
-    binary, path, owner, ring, envelope_digest, controls, *, deadline=None
+    binary,
+    path,
+    owner,
+    ring,
+    envelope_digest,
+    controls,
+    *,
+    deadline=None,
+    memory_bytes=None,
 ):
     for kind, (source, digest) in controls.items():
         verify_directory_control(
@@ -342,6 +376,7 @@ def authenticate_controls(
             digest,
             envelope_digest,
             deadline=deadline,
+            memory_bytes=memory_bytes,
         )
 
 
@@ -359,6 +394,7 @@ def inspect_rotation(
     *,
     after_write=False,
     deadline=None,
+    memory_bytes=None,
 ):
     """Recover progress from an authenticated predecessor or successor on disk."""
     _, digest = pin_inventory_file(path / "directory.key", generation, {})
@@ -366,16 +402,40 @@ def inspect_rotation(
     if pending:
         require(not after_write, "rewrap left predecessor in place")
         ring = current
-        row = verify(binary, path, owner, current, (old["id"],), deadline=deadline)
+        row = verify(
+            binary,
+            path,
+            owner,
+            current,
+            (old["id"],),
+            deadline=deadline,
+            memory_bytes=memory_bytes,
+        )
         require(before is None or row == before, "predecessor receipt changed")
     else:
         ring = successor
         row = verified_successor(
-            binary, path, owner, current, successor, old, new, before, deadline=deadline
+            binary,
+            path,
+            owner,
+            current,
+            successor,
+            old,
+            new,
+            before,
+            deadline=deadline,
+            memory_bytes=memory_bytes,
         )
     require(row["sha256"] == digest, "directory receipt differs from disk")
     authenticate_controls(
-        binary, path, owner, ring, digest, controls, deadline=deadline
+        binary,
+        path,
+        owner,
+        ring,
+        digest,
+        controls,
+        deadline=deadline,
+        memory_bytes=memory_bytes,
     )
     if not pending and not after_write:
         # The previous native writer may have exited between rename and

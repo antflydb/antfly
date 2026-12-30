@@ -273,6 +273,7 @@ def operation(voter, tmp_path):
     return SimpleNamespace(
         voter=voter,
         plan=plan,
+        document=document,
         args=args,
         cluster=cluster,
         run=run,
@@ -515,11 +516,50 @@ def test_real_observer_rejects_wrong_stopped_process_and_wrong_secret(operation)
     assert not op.voter.writes
 
 
+@pytest.mark.parametrize("limit", ["memory_bytes", "max_bytes"])
+def test_cli_bounds_stopped_plan_before_decoding(operation, limit):
+    op = operation
+    approved = op.voter.plan.read_bytes()
+    cutoff = op.plan["limits"]["memory_bytes"] // 32
+    if limit == "max_bytes":
+        cutoff = op.plan["limits"]["max_bytes"] = len(approved)
+    assert len(approved) <= cutoff
+
+    def preview(raw):
+        op.voter.plan.write_bytes(raw)
+        op.plan["spec"]["plan_sha256"] = hashlib.sha256(raw).hexdigest()
+        op.document.write_text(json.dumps(op.plan))
+        return encryption_operation.run(["plan", *op.args])
+
+    exact = approved.ljust(cutoff)
+    assert preview(exact)["plan"]["estimated"]["plan_bytes"] == cutoff
+    # A size failure must precede parsing the invalid trailing byte.
+    with pytest.raises(ValueError, match="recovery metadata too large"):
+        preview(exact + b"!")
+    assert not list((op.mailbox.parent / "state").iterdir())
+    assert not op.voter.writes
+
+
+def test_stopped_voter_reports_inherit_the_turn_budget(operation):
+    operation.plan["limits"]["memory_bytes"] = budget = 5 << 20
+    assert not operation.voter.reports
+    for _ in range(3):
+        operation.run()
+    assert operation.voter.writes
+    assert operation.voter.reports == {
+        ("verify-directory-key", budget, subprocess.DEVNULL),
+        ("verify-directory-key", budget, subprocess.PIPE),
+        ("verify-directory-manifest", budget, subprocess.DEVNULL),
+    }
+
+
 def test_deadline_and_byte_limits(operation):
     op = operation
     op.plan["limits"]["max_bytes"] = 1
-    with pytest.raises(operations.OperationFailed):
-        op.run()
+    for action in ("plan", "advance"):
+        with pytest.raises(ValueError, match="voter inventory exceeds budget"):
+            op.run(action)
+    assert not list((op.mailbox.parent / "state").iterdir())
     assert not op.voter.writes
 
 
@@ -699,6 +739,11 @@ def test_account_dependencies_survive_resume(operation, monkeypatch, independent
         if result["finished"]:
             break
     assert result["phase"] == "complete"
+    assert (
+        "verify-auth-store",
+        op.plan["limits"]["memory_bytes"],
+        subprocess.DEVNULL,
+    ) in voter.reports
     assert voter.writes == voter.paths + ([] if independent else [auth])
     assert (auth / "directory.key").read_bytes()[-1] == (2 if independent else 1)
 
@@ -1162,7 +1207,7 @@ def test_rejoin_observation_limit_is_budgeted_before_stopped_writes(
     op = operation
     adapter = controller.VoterRewrapAdapter(op.cluster.backend, op.plan["spec"])
     monkeypatch.setattr(controller, "_MAX_INPUT", adapter.budget.observation - 1)
-    with pytest.raises(operations.OperationFailed) as failed:
+    with pytest.raises(ValueError, match="voter inventory exceeds budget"):
         operations.run(
             op.plan,
             op.mailbox.parent / "state" / (op.plan["operation_id"] + ".json"),
@@ -1170,5 +1215,5 @@ def test_rejoin_observation_limit_is_budgeted_before_stopped_writes(
             adapter=adapter,
             action="advance",
         )
-    assert "voter inventory exceeds budget" in str(failed.value.__cause__)
+    assert not list((op.mailbox.parent / "state").iterdir())
     assert not op.voter.writes

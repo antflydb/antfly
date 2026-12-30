@@ -292,7 +292,7 @@ class AuthMount:
         )
 
     def verify_independent(
-        self, binary, rings, pins, *, family="catalog", deadline=None
+        self, binary, rings, pins, *, family="catalog", deadline=None, memory_bytes=None
     ):
         """Exclude both rotation generations without using the separate auth key."""
         self.check_publication(pins)
@@ -304,9 +304,11 @@ class AuthMount:
             result = run_command(
                 verification_command(binary, self.root, self.owner, ring),
                 stdin=subprocess.DEVNULL,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 timeout=30,
                 deadline=deadline,
+                memory_bytes=memory_bytes,
                 check=False,
             )
             require(
@@ -322,7 +324,7 @@ class AuthMount:
         # a positive receipt and cold recovery under the independent key.
         return digest
 
-    def verify(self, binary, ring, receipt, *, deadline=None):
+    def verify(self, binary, ring, receipt, *, deadline=None, memory_bytes=None):
         # Verify the actual users and policies using the same owner derivation
         # as the host. A matching wrapping key alone cannot prove this.
         result = run_command(
@@ -330,8 +332,10 @@ class AuthMount:
             check=True,
             timeout=60,
             deadline=deadline,
+            memory_bytes=memory_bytes,
             stdin=subprocess.DEVNULL,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL if memory_bytes is not None else subprocess.PIPE,
         )
         report = json.loads(result.stdout, object_pairs_hook=unique_fields)
         if (

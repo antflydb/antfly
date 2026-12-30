@@ -40,12 +40,24 @@ optional multi-store verification described below. Adapters use these budgets
 for batches, probes, files and working buffers. Budget native process memory
 and temporary disk separately.
 
+Run `plan` before starting a new operation. The controller rejects limits
+that cannot cover declared inputs before it creates a checkpoint. For example,
+replicated restores must fit the archive and shard count, and managed replica
+rotation must fit all voters and a 16 KiB observation. A restore cohort must
+accommodate every member's archive and at least one probe per member.
+Increase an insufficient limit before submitting a new plan. Each turn still
+checks actual sizes, expansion, probe counts and live admission.
+
 For a worker invoked through the controller's
 [bounded native report reader](../../scripts/recovery/native.py), reserve
 one thirty-second of `memory_bytes` for the encoded result, up to 16 MiB.
 The reader stops an oversized report before decoding JSON. The remaining
 space covers decoded objects and other controller work. This limit applies
-to a single report. It does not set an operating system limit on the worker.
+to a single report. During stopped-voter rewrap, a rejection check shares
+one allowance between standard output and standard error. It must return
+the expected diagnostic and no standard output. The controller discards
+the writer's output and authenticates the replacement by reopening it.
+These bounds do not set an operating system limit on the worker.
 A worker may have reached its durable write before its report failed.
 Inspect the checkpoint and retry with the same operation ID.
 
@@ -219,7 +231,11 @@ If a volume, provider or keyring becomes unavailable, the CLI can read
 approved plan and controller secret. A pause takes effect between durable
 turns. Resume clears that flag. Neither control starts a worker. Every
 subsequent change to the underlying data requires fresh adapter admission.
-Completed operations still require their applicable evidence checks.
+Once cancellation finishes, `status`, `cancel` and `advance` can return the
+same authenticated `cancelled` receipt after storage is detached. Keep the
+approved plan, controller secret and checkpoint. A retry of unfinished cleanup
+still needs its original storage. Completed recovery and retirement operations
+still require their applicable evidence checks.
 The 256 KiB checkpoint budget reserves space for retry, pause and dispatch
 metadata so these controls remain available as evidence accumulates.
 

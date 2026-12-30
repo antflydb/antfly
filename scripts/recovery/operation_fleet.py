@@ -159,16 +159,10 @@ class FleetAdapter:
             )
             if self.operation == "rotate":
                 require(
-                    key == adapter.plan["operation_id"]
-                    and adapter.plan["max_rows"] <= limits["max_rows"],
-                    "rotation operation or row limit changed",
+                    key == adapter.plan["operation_id"], "rotation operation changed"
                 )
             spec = adapter.spec
             if self.restoring:
-                require(
-                    spec["archive_size"] <= limits["max_bytes"],
-                    "archive exceeds byte limit",
-                )
                 pin = _Destination(adapter, occupied)
             else:
                 subjects.add((adapter.table, adapter.plan.get("scope")))
@@ -248,14 +242,26 @@ class FleetAdapter:
         if group:
             yield tuple(group)
 
+    def check_limits(self, *, max_rows, max_bytes, **_):
+        # Every managed member needs a nonempty generation. Each restored
+        # member also requires at least one probe and its full archive.
+        if self.restoring:
+            require(
+                len(self.order) <= max_rows, "restore probes exceed fleet row budget"
+            )
+        require(
+            self.minimum_bytes() <= max_bytes, "cold barrier exceeds fleet byte budget"
+        )
+
+    def minimum_bytes(self):
+        if not self.restoring:
+            return len(self.order)
+        return sum(p["estimated"]["archive_bytes"] for p in self.plans.values())
+
     def describe(self):
         work = dict(members=len(self.order))
         if self.restoring:
-            work.update(
-                archive_bytes=sum(
-                    p["estimated"]["archive_bytes"] for p in self.plans.values()
-                )
-            )
+            work.update(archive_bytes=self.minimum_bytes())
         else:
             work.update(tables=len(self.order))
         if self.limits["concurrency"] > 1:

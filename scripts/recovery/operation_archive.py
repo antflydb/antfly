@@ -161,6 +161,12 @@ class ArchiveAdapter:
             "expected a dedicated archive destination",
         )
 
+    def check_limits(self, *, max_bytes, **_):
+        require(
+            self.spec["archive_size"] <= min(max_bytes, 64 << 30),
+            "archive exceeds byte limit",
+        )
+
     def describe(self):
         return dict(
             scope="portable-archive:" + digest(str(self.target)),
@@ -191,11 +197,10 @@ class ArchiveAdapter:
             )
             binary = pin_executable(self.paths["antfly"])
             source = pin_file(self.paths["archive"])
+            self.check_limits(max_bytes=ctx.max_bytes)
             require(
                 _file(self.paths["archive"]) == source[0][1]
-                and source[0][1][2]
-                == self.spec["archive_size"]
-                <= min(ctx.max_bytes, 64 << 30),
+                and source[0][1][2] == self.spec["archive_size"],
                 "archive generation changed or too large",
             )
             if not data:

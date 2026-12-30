@@ -304,6 +304,34 @@ def test_single_job_lost_submission_poll_and_cold_rejoin(case):
         )
 
 
+def check_staging_limits(case):
+    spec = case.plan["spec"]
+    limits = case.plan["limits"]
+
+    def reject():
+        for action in ("plan", "advance", "cancel"):
+            with pytest.raises(ValueError, match="replica operation exceeds limits"):
+                case.turn(action)
+            assert not case.checkpoint.exists() and not case.requests and not case.jobs
+
+    # The isolated standby seed always has one shard and also reserves
+    # rows for the enrolled recovery probes.
+    if case.plan["backend"] != "hot_standby":
+        spec["shards"] = limits["max_rows"] + 1
+        reject()
+    limits["max_rows"] = max(spec["shards"], spec["destination"].get("probe_count", 0))
+    limits["max_bytes"] = spec["archive_size"] - 1
+    reject()
+    limits["max_bytes"] = spec["archive_size"]
+    assert case.turn("plan")["phase"] == "plan"
+    assert case.turn("cancel")["phase"] == "cancelled"
+    assert not case.requests and not case.jobs
+
+
+def test_replica_budget_checked_before_claim(case):
+    check_staging_limits(case)
+
+
 def _lose_stage(case, monkeypatch):
     advance_to(case.turn, "execute")
     original = operations.Cursor.save

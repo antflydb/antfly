@@ -281,6 +281,24 @@ def test_migration_retries_expired_admission_with_fresh_window(
     assert h.limits == [dict(timeout_ms=5000, max_batch_bytes=1 << 20)]
 
 
+def test_managed_rotation_checks_batch_size_before_open(staged_copy):
+    h = staged_copy
+    inner = rotation()
+    spec = dict(h.plan["spec"], plan=inner)
+    plan = dict(
+        h.plan, operation="rotate", operation_id=inner["operation_id"], spec=spec
+    )
+    adapter = Rotate(spec, h.source.with_suffix(".json"))
+    with pytest.raises(ValueError, match="rotation exceeds row limit"):
+        operations.describe(plan, adapter)
+    plan["limits"]["max_rows"] = inner["max_rows"]
+    assert (
+        operations.describe(plan, adapter)["estimated"]["rows_per_turn"]
+        == inner["max_rows"]
+    )
+    assert not h.calls
+
+
 def test_rotation_copy_verification_and_publication_share_one_deadline(
     staged_copy, monkeypatch
 ):

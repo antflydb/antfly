@@ -387,6 +387,7 @@ def rotate_locked(args, root, fd, pins, auth=None):
     # same root lock as discovery, each replacement and the final receipt.
     check_current = getattr(args, "check_current", None)
     deadline = getattr(args, "deadline", None)
+    memory_bytes = getattr(args, "memory_bytes", None)
     if check_current is not None:
         check_current()
     cli = pin_executable(args.antfly)
@@ -502,6 +503,7 @@ def rotate_locked(args, root, fd, pins, auth=None):
                 pins,
                 family="data",
                 deadline=deadline,
+                memory_bytes=memory_bytes,
             )
             independent = verify(
                 args.antfly,
@@ -510,6 +512,7 @@ def rotate_locked(args, root, fd, pins, auth=None):
                 args.auth_keyring,
                 (auth_ring["id"],),
                 deadline=deadline,
+                memory_bytes=memory_bytes,
             )
             require(
                 independent["sha256"] == digest, "changed independent auth envelope"
@@ -522,8 +525,15 @@ def rotate_locked(args, root, fd, pins, auth=None):
                 digest,
                 controls[auth.root],
                 deadline=deadline,
+                memory_bytes=memory_bytes,
             )
-            auth.verify(args.antfly, args.auth_keyring, independent, deadline=deadline)
+            auth.verify(
+                args.antfly,
+                args.auth_keyring,
+                independent,
+                deadline=deadline,
+                memory_bytes=memory_bytes,
+            )
             spec["independent_auth"] = dict(
                 keyring=auth_ring,
                 profile=args.auth_profile,
@@ -545,6 +555,7 @@ def rotate_locked(args, root, fd, pins, auth=None):
                 args.retained_keyring,
                 retained_ids,
                 deadline=deadline,
+                memory_bytes=memory_bytes,
             )
             require(row["sha256"] == digest, "retained receipt differs from disk")
             retained[path] = row
@@ -560,6 +571,7 @@ def rotate_locked(args, root, fd, pins, auth=None):
                     digest,
                     controls[path],
                     deadline=deadline,
+                    memory_bytes=memory_bytes,
                 )
                 retained_controls[str(path.relative_to(root))] = {
                     kind: pin for kind, (_, pin) in controls[path].items()
@@ -655,6 +667,7 @@ def rotate_locked(args, root, fd, pins, auth=None):
             before[name] if args.plan is not None else None,
             after_write=after_write,
             deadline=deadline,
+            memory_bytes=memory_bytes,
         )
         if name == "auth":
             auth.verify(
@@ -662,6 +675,7 @@ def rotate_locked(args, root, fd, pins, auth=None):
                 args.current if needs_rewrap else args.successor,
                 row,
                 deadline=deadline,
+                memory_bytes=memory_bytes,
             )
         if needs_rewrap:
             pending.append(name)
@@ -777,6 +791,7 @@ def run(
     check_current=None,
     admit_batch=None,
     deadline=None,
+    memory_bytes=None,
     plan_limit=None,
     locked_root=None,
 ):
@@ -826,6 +841,7 @@ def run(
     args.check_current = check_current
     args.admit_batch = admit_batch
     args.deadline = deadline
+    args.memory_bytes = memory_bytes
     args.plan_limit = plan_limit
     require(
         (args.plan is None) == (args.expect_plan_sha256 is None)

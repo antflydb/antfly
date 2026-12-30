@@ -63,13 +63,17 @@ def _bounded_report(
     limit = min(16 << 20, memory_bytes // 32)
     if (
         options.get("stdout") != subprocess.PIPE
-        or options.get("stderr") != subprocess.DEVNULL
+        or options.get("stderr") not in (subprocess.DEVNULL, subprocess.PIPE)
         or options.get("stdin") not in (None, subprocess.DEVNULL)
     ):
         raise ValueError("expected a private native report")
     pending = memoryview(input or b"")
     options["stdin"] = subprocess.PIPE if pending else subprocess.DEVNULL
     output = bytearray()
+    # A verified negative probe must inspect *both* streams. Drain them
+    # concurrently and charge their combined size to one private budget.
+    diagnostic = bytearray() if options["stderr"] == subprocess.PIPE else None
+    available = limit
     cutoff = time.monotonic() + timeout
 
     def remaining():
@@ -83,7 +87,9 @@ def _bounded_report(
         subprocess.Popen(command, bufsize=0, **options) as worker,
     ):
         try:
-            pipes.register(worker.stdout, selectors.EVENT_READ)
+            pipes.register(worker.stdout, selectors.EVENT_READ, output)
+            if diagnostic is not None:
+                pipes.register(worker.stderr, selectors.EVENT_READ, diagnostic)
             if pending:
                 os.set_blocking(worker.stdin.fileno(), False)
                 pipes.register(worker.stdin, selectors.EVENT_WRITE)
@@ -102,13 +108,14 @@ def _bounded_report(
                             pipes.unregister(key.fd)
                             worker.stdin.close()
                     else:
-                        block = os.read(key.fd, min(65536, limit + 1 - len(output)))
+                        block = os.read(key.fd, min(65536, available + 1))
                         if not block:
                             pipes.unregister(key.fd)
-                        elif len(output) + len(block) > limit:
+                        elif len(block) > available:
                             raise ValueError("native report exceeds memory budget")
                         else:
-                            output.extend(block)
+                            key.data.extend(block)
+                            available -= len(block)
             status = worker.wait(timeout=remaining())
             remaining()
         except BaseException:
@@ -117,7 +124,9 @@ def _bounded_report(
             raise
     if check and status:
         raise subprocess.CalledProcessError(status, command)
-    return subprocess.CompletedProcess(command, status, stdout=output)
+    return subprocess.CompletedProcess(
+        command, status, stdout=output, stderr=diagnostic
+    )
 
 
 def run_command(command, *, deadline, timeout=None, memory_bytes=None, **options):
@@ -185,7 +194,17 @@ def native_report(
 
 
 def verify_directory_control(
-    binary, path, envelope, owner, ring, kind, digest, envelope_digest, *, deadline=None
+    binary,
+    path,
+    envelope,
+    owner,
+    ring,
+    kind,
+    digest,
+    envelope_digest,
+    *,
+    deadline=None,
+    memory_bytes=None,
 ):
     """Authenticate a direct directory control against its exact pinned envelope."""
     report = native_report(
@@ -203,6 +222,7 @@ def verify_directory_control(
         ],
         30,
         deadline=deadline,
+        memory_bytes=memory_bytes,
     )
     validate_directory_control(report, kind, digest, envelope_digest)
 

@@ -250,6 +250,20 @@ def test_lost_post_and_rejoin_on_independent_controller_turns(case):
         assert private not in json.dumps(result)
 
 
+@pytest.mark.parametrize("limit", ["max_rows", "max_bytes"])
+def test_rotation_budget_checked_before_claim(case, limit):
+    bounds = {"max_rows": len(case.target["voters"]), "max_bytes": rotation._LIMIT}
+    case.plan["limits"].update(bounds)
+    case.plan["limits"][limit] -= 1
+    for action in ("plan", "advance", "cancel"):
+        with pytest.raises(ValueError, match="managed cohort exceeds plan"):
+            case.turn(action)
+        assert not case.checkpoint.exists() and not case.calls
+    case.plan["limits"][limit] += 1
+    assert case.turn("plan")["phase"] == "plan" and not case.calls
+    assert case.turn("cancel")["evidence"]["cancel"]["submitted"] is False
+
+
 def test_cancel_before_admission_does_not_need_server(case, monkeypatch):
     assert advance_to(case.turn, "publish")
     assert case.turn("pause")["paused"]

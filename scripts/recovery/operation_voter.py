@@ -874,6 +874,7 @@ class StoppedPlan:
             check_current=ctx.check,
             admit_batch=admit_batch,
             deadline=ctx.deadline,
+            memory_bytes=ctx.memory_bytes,
             plan_limit=self.size,
             locked_root=locked_root,
         )
@@ -905,7 +906,7 @@ class VoterRewrapAdapter:
 
     operation = "rewrap"
 
-    def __init__(self, backend, spec, *, observe=None):
+    def __init__(self, backend, spec, *, observe=None, limits=None):
         required = {
             "antfly",
             "root",
@@ -1046,7 +1047,10 @@ class VoterRewrapAdapter:
         self.groups = sorted(
             map(int, groups.keys() | (private["owners"].keys() if private else set()))
         )
-        self.stopped = StoppedPlan(backend, spec)
+        # The CLI constructs the adapter before describing the operation.
+        # Bound the pinned plan before reading or decoding its store list.
+        limit = None if limits is None else self._plan_limit(**limits)
+        self.stopped = StoppedPlan(backend, spec, limit=limit)
         require(
             self.stopped.root_id == self.root_id and self.stopped.groups == self.groups,
             "stopped plan differs from approved voter",
@@ -1071,13 +1075,22 @@ class VoterRewrapAdapter:
             ),
         )
 
-    @contextmanager
-    def admit(self, ctx, data):
+    @staticmethod
+    def _plan_limit(*, max_bytes, memory_bytes, **_):
+        require(_id(max_bytes) and _id(memory_bytes), "invalid voter inventory limit")
+        return min(max_bytes, memory_bytes // 32)
+
+    def check_limits(self, *, max_bytes, memory_bytes, **_):
         require(
-            self.stopped.size <= min(ctx.max_bytes, ctx.memory_bytes // 32)
-            and self.budget.observation <= min(_MAX_INPUT, ctx.memory_bytes // 32),
+            self.stopped.size
+            <= self._plan_limit(max_bytes=max_bytes, memory_bytes=memory_bytes)
+            and self.budget.observation <= min(_MAX_INPUT, memory_bytes // 32),
             "voter inventory exceeds budget",
         )
+
+    @contextmanager
+    def admit(self, ctx, data):
+        self.check_limits(max_bytes=ctx.max_bytes, memory_bytes=ctx.memory_bytes)
         yield _Admission(self, ctx, data)
 
     def _rejoin_inputs(self):

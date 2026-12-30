@@ -30,6 +30,58 @@ def _worker(source):
     return [sys.executable, "-IB", "-c", "import sys, os, time\n" + source]
 
 
+def _probe(source, *, budget=4 << 20, seconds=5):
+    return native.run_command(
+        _worker(source),
+        deadline=time.monotonic() + seconds,
+        memory_bytes=budget,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize("stdout,stderr", [(0, 131073), (131073, 0), (65536, 65537)])
+def test_probe_bounds_both_streams_as_one_report(stdout, stderr):
+    source = (
+        f"sys.stderr.buffer.write(b's' * {stderr})\n"
+        f"sys.stdout.buffer.write(b'o' * {stdout})"
+    )
+    with pytest.raises(ValueError, match="native report exceeds memory budget"):
+        _probe(source)
+
+
+def test_probe_drains_private_diagnostics_and_obeys_deadline():
+    source = """
+sys.stderr.buffer.write(b's' * 65536)
+sys.stderr.flush()
+sys.stdout.buffer.write(b'o' * 65536)
+sys.exit(1)
+"""
+    report = _probe(source)
+    assert report.returncode == 1
+    assert report.stdout == b"o" * 65536 and report.stderr == b"s" * 65536
+    with pytest.raises(TimeoutError):
+        _probe("sys.stdout.close(); time.sleep(5)", seconds=0.2)
+
+
+def test_probe_does_not_confuse_foreign_output_with_a_key_rejection():
+    source = (
+        'print("antfly storage: key (error.Unavailable)", file=sys.stderr)\nsys.exit(1)'
+    )
+    denied = _probe(source)
+    assert denied.returncode == 1
+    drills.verify_denial_diagnostic(
+        denied.stdout, denied.stderr, "storage", "Unavailable"
+    )
+    other = _probe('print("unexpected")\n' + source)
+    with pytest.raises(drills.VerificationError, match="expected recovery rejection"):
+        drills.verify_denial_diagnostic(
+            other.stdout, other.stderr, "storage", "Unavailable"
+        )
+
+
 def test_report_drains_stdout_while_sending_a_large_request(tmp_path):
     request = b"a" * (512 << 10)
     source = """

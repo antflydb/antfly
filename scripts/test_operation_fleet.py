@@ -776,6 +776,31 @@ def test_fleet_rejects_invalid_member_before_admission(fleet, change):
     assert not fleet.calls
 
 
+def test_cancelled_fleet_receipt_survives_volume_removal(fleet):
+    advance_to(fleet, "execute")
+    assert fleet("cancel")["phase"] == "cancel"
+    cancelled = fleet("cancel")
+    assert cancelled["finished"] and cancelled["phase"] == "cancelled"
+    assert set(cancelled["evidence"]["cancel"]["receipts"]) == set(fleet.keys)
+    calls = list(fleet.calls)
+    original = fleet.stores[1].root
+    original.rename(original.with_name("detached"))
+    # A lost final reply is replayable without reopening the stores, but
+    # still requires the same plan, journal authority and expected revision.
+    for action in ("status", "cancel", "advance"):
+        assert fleet(action, "--if-match", cancelled["checkpoint_sha256"]) == cancelled
+    with pytest.raises(ValueError, match="changed since preview"):
+        fleet("cancel", "--if-match", "a" * 64)
+    fleet.plan["limits"]["max_bytes"] -= 1
+    with pytest.raises(ValueError, match="plan changed"):
+        fleet("cancel")
+    fleet.plan["limits"]["max_bytes"] += 1
+    fleet.key.write_bytes(os.urandom(32))
+    with pytest.raises(ValueError, match="unauthenticated"):
+        fleet("status")
+    assert fleet.calls == calls
+
+
 def test_authenticated_controls_survive_a_missing_fleet_volume(fleet):
     advance_to(fleet, "execute")
     observed = fleet()
@@ -1653,14 +1678,11 @@ def test_restore_reserves_the_whole_cold_barrier_before_import(
         pytest.fail("insufficient whole-cohort budget before archive scan")
 
     monkeypatch.setattr(restore.drills, "recovery_cli", unexpected)
-    with pytest.raises(operations.OperationFailed) as caught:
-        turn("advance", "--max-turns", "4")
-    assert caught.value.report["phase"] == "validate"
-    assert "fleet" in str(caught.value.__cause__)
-    assert not turn.worker.attempts
+    for action in ("plan", "advance"):
+        with pytest.raises(ValueError, match="fleet"):
+            turn(action)
+    assert not list(turn.state.iterdir()) and not turn.worker.attempts
     assert all(not list(p.parent.glob(".antfly-restore-*")) for p in turn.targets)
-    assert turn("cancel")["phase"] == "cancel"
-    assert turn("cancel")["phase"] == "cancelled"
 
 
 @pytest.mark.parametrize("fault", ["expansion", "growth", "none"])

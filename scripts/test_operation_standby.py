@@ -410,10 +410,16 @@ def test_omit_or_replace_archive_does_not_credit_recovery(scenario, change):
             path.hardlink_to(scenario.stage)
         else:
             path.symlink_to(scenario.stage)
-    elif change == "memory":
-        scenario.plan["limits"]["memory_bytes"] = 4 * 1024**2
     else:
-        scenario.plan["limits"]["max_bytes"] = 16
+        if change == "memory":
+            scenario.plan["limits"]["memory_bytes"] = 4 * 1024**2
+        else:
+            scenario.plan["limits"]["max_bytes"] = scenario.fields["total_bytes"] - 1
+        for action in ("plan", "advance"):
+            with pytest.raises(ValueError, match="standby"):
+                scenario.run(action)
+        assert not scenario.commands and not list(scenario.scratch.iterdir())
+        return
     with pytest.raises(operations.OperationFailed) as failure:
         scenario.run(turns=6)
     assert "publish" not in failure.value.report["evidence"]

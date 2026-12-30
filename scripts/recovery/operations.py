@@ -174,6 +174,11 @@ def describe(plan, adapter):
         and _number(limits["concurrency"], 1, width),
         "invalid maintenance limits",
     )
+    # Reject a request that cannot fit even its declared inputs before
+    # claiming a durable turn. Mutable inputs still need live admission.
+    check_limits = getattr(adapter, "check_limits", None)
+    if check_limits is not None:
+        check_limits(**limits)
     info = adapter.describe()
     require(
         type(info) is dict
@@ -760,14 +765,19 @@ def run(
     def resolve_plan(saved):
         nonlocal adapter
         if adapter is None:
-            if (
-                action in ("status", "pause", "resume")
-                and saved is not None
-                and saved.get("phase") not in TERMINAL
+            if saved is not None and (
+                (
+                    action in ("status", "pause", "resume")
+                    and saved.get("phase") not in TERMINAL
+                )
+                or (
+                    saved.get("phase") == "cancelled"
+                    and action in ("status", "advance", "cancel")
+                )
             ):
-                # Controllers may lose access to a volume, keyring or observer
-                # between turns. Only the authenticated, unfinished slot can
-                # supply its own description. No adapter work is admitted.
+                # An observer or mount can disappear between turns or after
+                # cleanup. The authenticated slot can serve journal controls
+                # and replay a final cancellation without any adapter work.
                 approved = saved.get("plan")
                 require(
                     type(approved) is dict
@@ -785,7 +795,7 @@ def run(
                     "operation plan changed",
                 )
                 return approved
-            # New slots, terminal evidence, cancellation and every advance
+            # New slots, completed recovery evidence and any remaining work
             # require the current adapter and its full admission checks.
             adapter = adapter_factory()
         description = describe(request, adapter)

@@ -688,6 +688,9 @@ class Migration(ManagedAdapter):
 
 
 class Rotate(ManagedAdapter):
+    def check_limits(self, *, max_rows, **_):
+        require(self.plan["max_rows"] <= max_rows, "rotation exceeds row limit")
+
     def _step(self, ctx, progress, *, seal=False, publish=False):
         plan = self.plan
         with self.opened(ctx, progress) as (db, secret, pin, check, _):

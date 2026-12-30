@@ -387,8 +387,14 @@ def test_no_ambiguous_input_can_trigger_native_write(case, fault):
         h.out.chmod(0o755)
     h.successor_keyring.write_text(json.dumps(ring))
     h.spec["successor_keyring_sha256"] = _sha(h.successor_keyring)
-    with pytest.raises(operations.OperationFailed):
-        h.until("complete")
+    if fault == "input_limit":
+        for action in ("plan", "advance"):
+            with pytest.raises(ValueError, match="archive exceeds byte limit"):
+                h.turn(action)
+        assert not h.slot.exists() and not h.calls
+    else:
+        with pytest.raises(operations.OperationFailed):
+            h.until("complete")
     assert h.mutations == []
     assert h.archive.read_bytes() == b"authenticated original"
 

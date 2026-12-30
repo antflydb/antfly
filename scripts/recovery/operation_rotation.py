@@ -617,14 +617,18 @@ class ManagedReplicaRotationAdapter:
         if self.submitting:
             require(time.monotonic() - self.started < 10, "stale rotation admission")
 
+    def check_limits(self, *, max_bytes, max_rows, **_):
+        require(
+            max_bytes >= _LIMIT and max_rows >= len(self.target["voters"]),
+            "managed cohort exceeds plan",
+        )
+
     @contextmanager
     def admit(self, ctx, data):
         require(
-            plan_digest(self, ctx) == self.approved
-            and ctx.max_bytes >= _LIMIT
-            and ctx.max_rows >= len(self.target["voters"]),
-            "managed cohort exceeds plan",
+            plan_digest(self, ctx) == self.approved, "managed rotation plan changed"
         )
+        self.check_limits(max_bytes=ctx.max_bytes, max_rows=ctx.max_rows)
         self.identity = digest(self.target)
         if ctx.phase == "cancel":
             # There has never been a native POST. A change to the cluster

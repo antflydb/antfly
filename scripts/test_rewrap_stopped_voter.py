@@ -27,6 +27,7 @@ from types import SimpleNamespace
 
 import pytest
 import rewrap_stopped_voter as rotate
+from recovery import native as runner
 
 
 @pytest.fixture(params=["raft", "quepaxa"])
@@ -207,7 +208,16 @@ def voter(tmp_path, monkeypatch, request):
         )
         return SimpleNamespace(stdout=json.dumps(row))
 
+    reports = set()
+
+    def bounded(command, *, memory_bytes, **options):
+        # All storage receipts use the same fixture. Popen is reserved
+        # for the detached copy audit, which holds an independent lease.
+        reports.add((command[2], memory_bytes, options["stderr"]))
+        return subprocess.run(command, **options)
+
     monkeypatch.setattr(rotate.subprocess, "run", native)
+    monkeypatch.setattr(runner, "_bounded_report", bounded)
     plan = tmp_path / "plan.json"
     plan.write_text(json.dumps(rotate.run(common)))
     command = [
@@ -222,6 +232,7 @@ def voter(tmp_path, monkeypatch, request):
         plan=plan,
         rings=rings,
         writes=writes,
+        reports=reports,
         command=command,
         root=root,
         store_controls=store_controls,

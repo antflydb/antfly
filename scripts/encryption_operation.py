@@ -96,7 +96,7 @@ def _rotation(plan, _checkpoint):
 def _voter(plan, _checkpoint):
     from recovery.operation_voter import VoterRewrapAdapter
 
-    return VoterRewrapAdapter(plan["backend"], plan["spec"])
+    return VoterRewrapAdapter(plan["backend"], plan["spec"], limits=plan["limits"])
 
 
 def _retirement(plan, _checkpoint):
