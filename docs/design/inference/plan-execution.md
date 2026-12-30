@@ -18695,6 +18695,82 @@ Tests: filtered `Qwen3-VL`, `LightOnOCR3`, `Qwen 3.5 vision rewrites`,
   (resident ed6f11b4 served against cf13cd4e under qualification on CUDA;
   9a441b04 against 169bde37 on Metal). This was also true before.
 
+## EmbeddingGemma 2 text on CUDA plans against the resident engine, 2026-12-30
+
+Follows "EmbeddingGemma 2 text on plans". The CUDA compact entries
+(`embeddingHeadPrepare`, `maskedMeanSegments`, `maskedMeanBatch`,
+`embeddingModelLinear`, d0daca8cd5 from plan-2106-eg2text) were not yet
+on plan-2106 and are now on this branch. The planned ops forward was then
+run on the GB10 for the first time.
+
+### What failed, verified cause, fix
+
+- Every cohort failed with `UnsupportedTensorType`
+  (`ANTFLY_INFERENCE_CUDA_DEBUG_TENSOR_TYPES=1`: expected f32, actual bf16,
+  shape 12288x512). Cause: CUDA `sliceRows2D` took F32 only, and the
+  encoder slices each layer's rows out of the BF16
+  `per_layer_model_projection`. Fix: `sliceRows2D` views dense F16 and BF16
+  rows too.
+- Cohorts without padding (any batch-1 text) failed with
+  `EmbeddingGemma2OperationUnavailable`. They took the dense forward, which
+  CUDA has no entries for. Fix: on CUDA they run the compact forward, as
+  padded cohorts do.
+- 8,192 x 2 (14,336 active rows) is above the compact forward's 8,192-row
+  bound (`InvalidEmbeddingInputLength`). The resident engine runs it as one
+  cohort. The serving switch below runs such cohorts per item.
+
+### Correctness and time (GB10, exclusive priority lane, `embedding_gemma2 embed --compare --repeat 7`, medians of passes 1 to 6)
+
+The resident engine (`runEmbeddingGemma2`, non-plan) against the planned
+ops forward, with PyTorch 2.14 (transformers 5.25.1) on the same token
+ids (`reference_ids.py`). Item `i` of a padded cohort keeps
+`N - i*N/(2B)` tokens.
+
+| cohort | resident (ms) | planned (ms) | planned, settled passes (ms) | PyTorch f32 / bf16 (ms) | cosine to PyTorch f32: resident / planned |
+|---|---|---|---|---|---|
+| 16 x 1 | 5.4 | 6.6 | 4.1 | 10.2 / 12.2 | 0.999966 / 0.999996 |
+| 16 x 8 | 4.9 | 6.7 | 4.5 to 5.1 | 14.1 / 14.0 | 0.999942 / 0.999992 |
+| 16 x 32 | 7.0 | 10.6 | 7.0 | 27.7 / 16.6 | 0.999927 / 0.999991 |
+| 128 x 8 | 12.1 | 18.4 | 11.8 | 47.5 / 24.6 | 0.999986 / 0.999998 |
+| 128 x 32 | 47.5 | 89.9 | 60.1 | 205 / 113 | 0.999986 / 0.999998 |
+| 512 x 1 | 11.3 | 14.7 | 9.2 | 30.4 / 17.3 | 0.999997 / 0.999999 |
+| 512 x 8 | 67.9 | 94.3 | 62.5 | 219 / 121 | 0.999995 / 0.999999 |
+| 2,048 x 1 | 62.0 | 62.3 | 40.6 | 146 / 73 | 0.999995 / 0.999999 |
+| 2,048 x 4 | 244 | 228 | 151 | 633 / 350 | 0.999995 / 0.999999 |
+| 8,192 x 1 | 611 | 373 | 250 | 1,258 / 631 | 0.999994 / 0.999999 |
+
+The planned rows are closer to PyTorch f32 than the resident engine's at
+every size. Against each other, cosine is at least 0.99993 and the largest
+difference is 1.7e-3 at 16 tokens. That is outside the 1e-3 bound of the
+CUDA mixed-cohort test, which compares with the resident engine; the
+PyTorch comparison above is the better arbiter. Peak process RSS is 700 to
+726 MiB in both arms. PyTorch allocates 1.5 to 4.3 GB on the device.
+
+Planned times are bimodal, in the same pass order at every size. Passes 1,
+5 and 6 are the "settled" column. Passes 2 to 4 are about twice as slow
+(2,048 x 1: 44.9, 86.1, 80.3, 79.6, 40.7, 40.6 ms). The resident engine is
+flat. Settled, the planned forward is faster than the resident engine
+everywhere except 128 x 32 (60.1 against 47.5 ms) and level at 16 x 32. The
+CUDA plan memory/replay owner is diagnosing the slow passes (re-recording
+and executable updates before the frame verifies, not confirmed).
+
+### Not done
+
+- The serving switch is on `plan-2106-nonplan-b-eg2switch` (1e02c17a27,
+  WIP). It moves CUDA text onto the ops forward in four places: the
+  embedding pipeline (cohorts over 8,192 active rows per item), the
+  session's token-id resident text embedding, `gemmarilla_service` and the
+  dev CLI's eager arm. It is held for two reasons: the slow passes, and the
+  plan key, which includes the active row count, so served cohorts often
+  meet a new plan. Plan-2106-qwen3-rerank's shared entry outcomes
+  (5172b6cddc, `Options.share_entry_outcomes`) remove the per-shape entry
+  asks and their segment breaks, and are the next thing to try with it.
+- The 128 x 32 gap.
+- The resident engine stays for media. Projected image, audio and video
+  rows (`inputs_embeds`, `runResidentEmbeddingEncoder`) still run
+  `runEmbeddingGemma2`, as do the vision tower entries the Gemma 4 tower
+  agent is moving.
+
 ## Not done
 
 - **Gemma 4 multimodal and short requests on Metal** (see Gemma 4 on
