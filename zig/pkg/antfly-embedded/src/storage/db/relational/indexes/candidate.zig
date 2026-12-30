@@ -1744,6 +1744,9 @@ fn testCancellationIntent(comptime Backend: type, comptime prior_phase: enum { a
                     self.inner.close();
                 }
 
+                pub fn setUpperBound(self: *Cursor, upper: ?[]const u8) void {
+                    self.inner.setUpperBound(upper);
+                }
                 pub fn seekAtOrAfter(self: *Cursor, key: []const u8) @TypeOf(self.inner.seekAtOrAfter(key)) {
                     if (std.mem.startsWith(u8, key, gc.prefix)) return error.UnexpectedCancellationAdmissionScan;
                     return self.inner.seekAtOrAfter(key);
