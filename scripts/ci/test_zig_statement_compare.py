@@ -341,6 +341,30 @@ class ComparisonTests(unittest.TestCase):
             ):
                 self.assertIn(flag, command)
 
+    def test_native_trials_ignore_unrequested_test_runners_and_data_paths(self):
+        self.report = release_report
+        overrides = {
+            "PYTEST_ADDOPTS": "--count=3 -n auto",
+            "PYTEST_PLUGINS": "rerunfailures",
+            "PYTHONPATH": "other-worktree/zig/scripts",
+            "ANTFLY_STATEFUL_URL": "http://localhost:12341",
+        }
+        with (
+            patch.dict(compare.SIZES, release=(120000, 16, 100)),
+            patch.dict(compare.os.environ, overrides),
+        ):
+            self.invoke(
+                "isolated-env",
+                "--native-main",
+                "--size",
+                "release",
+                disabled=None,
+                expected=0,
+            )
+        self.assertEqual(len(self.launches), 4)
+        for env in self.launches:
+            self.assertFalse(overrides.keys() & env.keys())
+
     def test_native_main_rejects_incompatible_controls_and_duplicate_binaries(self):
         for disabled, args in (
             ("disabled", ()),

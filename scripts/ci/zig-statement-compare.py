@@ -930,7 +930,14 @@ def main():
     except subprocess.CalledProcessError:
         parser.error("Cannot verify the comparison revisions' common history")
     output.mkdir(parents=True, exist_ok=False)
-    env = {k: v for k, v in os.environ.items() if not k.startswith("ANTFLY_")}
+    # Each arm runs the same single fixture in this checkout. Inherited
+    # pytest options can repeat it, start workers or load another checkout.
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("ANTFLY_")
+        and k not in {"PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTHONPATH"}
+    }
     optimized = args.optimized or args.size == "release"
     node = platform.node()
     manifest = dict(
