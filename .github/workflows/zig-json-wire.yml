@@ -118,7 +118,7 @@ jobs:
           python3 - <<'PY'
           import sys,tempfile,shutil,statistics
           sys.path.insert(0,'tools')
-          from measure_json_wire import ROOT,previous_sources,measure,paired_samples,paired_change,run
+          from measure_json_wire import Path,ROOT,previous_sources,measure,paired_samples,paired_change,run
           exe=ROOT/'zig-out/bin/json-wire'
           (ROOT/'.zig-cache').mkdir(exist_ok=True)
           with tempfile.TemporaryDirectory(dir=ROOT/'.zig-cache',prefix='isolate-') as tmp:
