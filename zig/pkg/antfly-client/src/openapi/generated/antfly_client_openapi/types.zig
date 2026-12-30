@@ -2176,6 +2176,7 @@ pub const BackupMetadataUnavailableError = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -2191,9 +2192,9 @@ pub const BackupMetadataUnavailableError = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .metadata_capability_unavailable_error => .{ .metadata_capability_unavailable_error = try std.json.parseFromValueLeaky(MetadataCapabilityUnavailableError, allocator, source, options) },
-            .metadata_leader_unavailable_error => .{ .metadata_leader_unavailable_error = try std.json.parseFromValueLeaky(MetadataLeaderUnavailableError, allocator, source, options) },
-            .backup_decoder_unavailable_error => .{ .backup_decoder_unavailable_error = try std.json.parseFromValueLeaky(BackupDecoderUnavailableError, allocator, source, options) },
+            .metadata_capability_unavailable_error => .{ .metadata_capability_unavailable_error = try openApiReadValue(MetadataCapabilityUnavailableError, allocator, source, options) },
+            .metadata_leader_unavailable_error => .{ .metadata_leader_unavailable_error = try openApiReadValue(MetadataLeaderUnavailableError, allocator, source, options) },
+            .backup_decoder_unavailable_error => .{ .backup_decoder_unavailable_error = try openApiReadValue(BackupDecoderUnavailableError, allocator, source, options) },
         };
     }
 
@@ -5826,7 +5827,7 @@ pub const ContentPart = union(enum) {
     text_content_part: *TextContentPart,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
+        const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -5875,6 +5876,7 @@ pub const ContentPart = union(enum) {
         }
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -6575,6 +6577,7 @@ pub const CreateIndexRequest = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -6590,11 +6593,11 @@ pub const CreateIndexRequest = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .create_full_text_index_request => .{ .create_full_text_index_request = try std.json.parseFromValueLeaky(CreateFullTextIndexRequest, allocator, source, options) },
-            .create_embeddings_index_request => .{ .create_embeddings_index_request = try std.json.parseFromValueLeaky(CreateEmbeddingsIndexRequest, allocator, source, options) },
-            .create_graph_index_request => .{ .create_graph_index_request = try std.json.parseFromValueLeaky(CreateGraphIndexRequest, allocator, source, options) },
-            .create_algebraic_index_request => .{ .create_algebraic_index_request = try std.json.parseFromValueLeaky(CreateAlgebraicIndexRequest, allocator, source, options) },
-            .create_relational_index_request => .{ .create_relational_index_request = try std.json.parseFromValueLeaky(CreateRelationalIndexRequest, allocator, source, options) },
+            .create_full_text_index_request => .{ .create_full_text_index_request = try openApiReadValue(CreateFullTextIndexRequest, allocator, source, options) },
+            .create_embeddings_index_request => .{ .create_embeddings_index_request = try openApiReadValue(CreateEmbeddingsIndexRequest, allocator, source, options) },
+            .create_graph_index_request => .{ .create_graph_index_request = try openApiReadValue(CreateGraphIndexRequest, allocator, source, options) },
+            .create_algebraic_index_request => .{ .create_algebraic_index_request = try openApiReadValue(CreateAlgebraicIndexRequest, allocator, source, options) },
+            .create_relational_index_request => .{ .create_relational_index_request = try openApiReadValue(CreateRelationalIndexRequest, allocator, source, options) },
         };
     }
 
@@ -7552,6 +7555,7 @@ pub const CreatedIndex = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -7567,11 +7571,11 @@ pub const CreatedIndex = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .created_full_text_index => .{ .created_full_text_index = try std.json.parseFromValueLeaky(CreatedFullTextIndex, allocator, source, options) },
-            .created_embeddings_index => .{ .created_embeddings_index = try std.json.parseFromValueLeaky(CreatedEmbeddingsIndex, allocator, source, options) },
-            .created_graph_index => .{ .created_graph_index = try std.json.parseFromValueLeaky(CreatedGraphIndex, allocator, source, options) },
-            .created_algebraic_index => .{ .created_algebraic_index = try std.json.parseFromValueLeaky(CreatedAlgebraicIndex, allocator, source, options) },
-            .created_relational_index => .{ .created_relational_index = try std.json.parseFromValueLeaky(CreatedRelationalIndex, allocator, source, options) },
+            .created_full_text_index => .{ .created_full_text_index = try openApiReadValue(CreatedFullTextIndex, allocator, source, options) },
+            .created_embeddings_index => .{ .created_embeddings_index = try openApiReadValue(CreatedEmbeddingsIndex, allocator, source, options) },
+            .created_graph_index => .{ .created_graph_index = try openApiReadValue(CreatedGraphIndex, allocator, source, options) },
+            .created_algebraic_index => .{ .created_algebraic_index = try openApiReadValue(CreatedAlgebraicIndex, allocator, source, options) },
+            .created_relational_index => .{ .created_relational_index = try openApiReadValue(CreatedRelationalIndex, allocator, source, options) },
         };
     }
 
@@ -8899,7 +8903,7 @@ pub const DecisionRequest = union(enum) {
     inference_decide_request: *InferenceDecideRequest,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
+        const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -8920,6 +8924,7 @@ pub const DecisionRequest = union(enum) {
         return false;
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -15219,7 +15224,7 @@ pub const ExtractionInputRequest = union(enum) {
     extraction_request: *ExtractionRequest,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
+        const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -15240,6 +15245,7 @@ pub const ExtractionInputRequest = union(enum) {
         return false;
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -17315,7 +17321,7 @@ pub const GeneratedDecideQuestion = union(enum) {
     generated_score_decision_question: *GeneratedScoreDecisionQuestion,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
+        const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -17364,6 +17370,7 @@ pub const GeneratedDecideQuestion = union(enum) {
         }
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -19003,7 +19010,7 @@ pub const GraphCountAggregate = union(enum) {
     graph_alias_count_aggregate: *GraphAliasCountAggregate,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
+        const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -19024,6 +19031,7 @@ pub const GraphCountAggregate = union(enum) {
         return false;
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -19169,7 +19177,7 @@ pub const GraphDocumentFilter = union(enum) {
     graph_document_term_range_filter: *GraphDocumentTermRangeFilter,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
+        const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -19185,6 +19193,7 @@ pub const GraphDocumentFilter = union(enum) {
         return false;
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -20653,7 +20662,7 @@ pub const GraphNodeSelector = union(enum) {
     graph_key_node_selector: *GraphKeyNodeSelector,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
+        const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -20669,6 +20678,7 @@ pub const GraphNodeSelector = union(enum) {
         return false;
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -20985,7 +20995,7 @@ pub const GraphQuery = union(enum) {
     graph_traverse_query: *GraphTraverseQuery,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
+        const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -21001,6 +21011,7 @@ pub const GraphQuery = union(enum) {
         return false;
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -21235,6 +21246,7 @@ pub const GraphQueryUnprocessableError = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -21250,12 +21262,12 @@ pub const GraphQueryUnprocessableError = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .graph_distinct_budget_exceeded_error => .{ .graph_distinct_budget_exceeded_error = try std.json.parseFromValueLeaky(GraphDistinctBudgetExceededError, allocator, source, options) },
-            .graph_work_budget_exceeded_error => .{ .graph_work_budget_exceeded_error = try std.json.parseFromValueLeaky(GraphWorkBudgetExceededError, allocator, source, options) },
-            .graph_path_weight_domain_error => .{ .graph_path_weight_domain_error = try std.json.parseFromValueLeaky(GraphPathWeightDomainError, allocator, source, options) },
-            .graph_anchor_filter_requires_index_error => .{ .graph_anchor_filter_requires_index_error = try std.json.parseFromValueLeaky(GraphAnchorFilterRequiresIndexError, allocator, source, options) },
-            .graph_query_unsupported_error => .{ .graph_query_unsupported_error = try std.json.parseFromValueLeaky(GraphQueryUnsupportedError, allocator, source, options) },
-            .graph_match_operation_limit_exceeded_error => .{ .graph_match_operation_limit_exceeded_error = try std.json.parseFromValueLeaky(GraphMatchOperationLimitExceededError, allocator, source, options) },
+            .graph_distinct_budget_exceeded_error => .{ .graph_distinct_budget_exceeded_error = try openApiReadValue(GraphDistinctBudgetExceededError, allocator, source, options) },
+            .graph_work_budget_exceeded_error => .{ .graph_work_budget_exceeded_error = try openApiReadValue(GraphWorkBudgetExceededError, allocator, source, options) },
+            .graph_path_weight_domain_error => .{ .graph_path_weight_domain_error = try openApiReadValue(GraphPathWeightDomainError, allocator, source, options) },
+            .graph_anchor_filter_requires_index_error => .{ .graph_anchor_filter_requires_index_error = try openApiReadValue(GraphAnchorFilterRequiresIndexError, allocator, source, options) },
+            .graph_query_unsupported_error => .{ .graph_query_unsupported_error = try openApiReadValue(GraphQueryUnsupportedError, allocator, source, options) },
+            .graph_match_operation_limit_exceeded_error => .{ .graph_match_operation_limit_exceeded_error = try openApiReadValue(GraphMatchOperationLimitExceededError, allocator, source, options) },
         };
     }
 
@@ -21629,6 +21641,7 @@ pub const GraphResult = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -21644,10 +21657,10 @@ pub const GraphResult = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .graph_bindings_result => .{ .graph_bindings_result = try std.json.parseFromValueLeaky(GraphBindingsResult, allocator, source, options) },
-            .graph_aggregates_result => .{ .graph_aggregates_result = try std.json.parseFromValueLeaky(GraphAggregatesResult, allocator, source, options) },
-            .graph_nodes_result => .{ .graph_nodes_result = try std.json.parseFromValueLeaky(GraphNodesResult, allocator, source, options) },
-            .graph_paths_result => .{ .graph_paths_result = try std.json.parseFromValueLeaky(GraphPathsResult, allocator, source, options) },
+            .graph_bindings_result => .{ .graph_bindings_result = try openApiReadValue(GraphBindingsResult, allocator, source, options) },
+            .graph_aggregates_result => .{ .graph_aggregates_result = try openApiReadValue(GraphAggregatesResult, allocator, source, options) },
+            .graph_nodes_result => .{ .graph_nodes_result = try openApiReadValue(GraphNodesResult, allocator, source, options) },
+            .graph_paths_result => .{ .graph_paths_result = try openApiReadValue(GraphPathsResult, allocator, source, options) },
         };
     }
 
@@ -21754,7 +21767,7 @@ pub const GraphReturn = union(enum) {
     graph_aggregates_return: *GraphAggregatesReturn,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
+        const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -21770,6 +21783,7 @@ pub const GraphReturn = union(enum) {
         return false;
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -21973,7 +21987,7 @@ pub const GraphWhereExpression = union(enum) {
     graph_where_not_exists: *GraphWhereNotExists,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
+        const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -21989,6 +22003,7 @@ pub const GraphWhereExpression = union(enum) {
         return false;
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -23165,6 +23180,7 @@ pub const IndexEmbedderConfig = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -23180,15 +23196,15 @@ pub const IndexEmbedderConfig = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .cloudflare_embedder_config => .{ .cloudflare_embedder_config = try std.json.parseFromValueLeaky(CloudflareEmbedderConfig, allocator, source, options) },
-            .ollama_embedder_config => .{ .ollama_embedder_config = try std.json.parseFromValueLeaky(OllamaEmbedderConfig, allocator, source, options) },
-            .open_ai_embedder_config => .{ .open_ai_embedder_config = try std.json.parseFromValueLeaky(OpenAIEmbedderConfig, allocator, source, options) },
-            .open_router_embedder_config => .{ .open_router_embedder_config = try std.json.parseFromValueLeaky(OpenRouterEmbedderConfig, allocator, source, options) },
-            .bedrock_embedder_config => .{ .bedrock_embedder_config = try std.json.parseFromValueLeaky(BedrockEmbedderConfig, allocator, source, options) },
-            .cohere_embedder_config => .{ .cohere_embedder_config = try std.json.parseFromValueLeaky(CohereEmbedderConfig, allocator, source, options) },
-            .google_embedder_config => .{ .google_embedder_config = try std.json.parseFromValueLeaky(GoogleEmbedderConfig, allocator, source, options) },
-            .vertex_embedder_config => .{ .vertex_embedder_config = try std.json.parseFromValueLeaky(VertexEmbedderConfig, allocator, source, options) },
-            .antfly_embedder_config => .{ .antfly_embedder_config = try std.json.parseFromValueLeaky(AntflyEmbedderConfig, allocator, source, options) },
+            .cloudflare_embedder_config => .{ .cloudflare_embedder_config = try openApiReadValue(CloudflareEmbedderConfig, allocator, source, options) },
+            .ollama_embedder_config => .{ .ollama_embedder_config = try openApiReadValue(OllamaEmbedderConfig, allocator, source, options) },
+            .open_ai_embedder_config => .{ .open_ai_embedder_config = try openApiReadValue(OpenAIEmbedderConfig, allocator, source, options) },
+            .open_router_embedder_config => .{ .open_router_embedder_config = try openApiReadValue(OpenRouterEmbedderConfig, allocator, source, options) },
+            .bedrock_embedder_config => .{ .bedrock_embedder_config = try openApiReadValue(BedrockEmbedderConfig, allocator, source, options) },
+            .cohere_embedder_config => .{ .cohere_embedder_config = try openApiReadValue(CohereEmbedderConfig, allocator, source, options) },
+            .google_embedder_config => .{ .google_embedder_config = try openApiReadValue(GoogleEmbedderConfig, allocator, source, options) },
+            .vertex_embedder_config => .{ .vertex_embedder_config = try openApiReadValue(VertexEmbedderConfig, allocator, source, options) },
+            .antfly_embedder_config => .{ .antfly_embedder_config = try openApiReadValue(AntflyEmbedderConfig, allocator, source, options) },
         };
     }
 
@@ -23790,6 +23806,7 @@ pub const IndexStats = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -23805,11 +23822,11 @@ pub const IndexStats = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .full_text_index_stats => .{ .full_text_index_stats = try std.json.parseFromValueLeaky(FullTextIndexStats, allocator, source, options) },
-            .embeddings_index_stats => .{ .embeddings_index_stats = try std.json.parseFromValueLeaky(EmbeddingsIndexStats, allocator, source, options) },
-            .graph_index_stats => .{ .graph_index_stats = try std.json.parseFromValueLeaky(GraphIndexStats, allocator, source, options) },
-            .algebraic_index_stats => .{ .algebraic_index_stats = try std.json.parseFromValueLeaky(AlgebraicIndexStats, allocator, source, options) },
-            .relational_index_stats => .{ .relational_index_stats = try std.json.parseFromValueLeaky(RelationalIndexStats, allocator, source, options) },
+            .full_text_index_stats => .{ .full_text_index_stats = try openApiReadValue(FullTextIndexStats, allocator, source, options) },
+            .embeddings_index_stats => .{ .embeddings_index_stats = try openApiReadValue(EmbeddingsIndexStats, allocator, source, options) },
+            .graph_index_stats => .{ .graph_index_stats = try openApiReadValue(GraphIndexStats, allocator, source, options) },
+            .algebraic_index_stats => .{ .algebraic_index_stats = try openApiReadValue(AlgebraicIndexStats, allocator, source, options) },
+            .relational_index_stats => .{ .relational_index_stats = try openApiReadValue(RelationalIndexStats, allocator, source, options) },
         };
     }
 
@@ -24483,7 +24500,7 @@ pub const InferenceChunkContentPart = union(enum) {
     text_content_part: *TextContentPart,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
+        const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -24531,6 +24548,7 @@ pub const InferenceChunkContentPart = union(enum) {
         }
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -24683,7 +24701,7 @@ pub const InferenceChunkOperationResponse = union(enum) {
     inference_chunk_response: *InferenceChunkResponse,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
+        const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -24730,6 +24748,7 @@ pub const InferenceChunkOperationResponse = union(enum) {
         }
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -25156,7 +25175,7 @@ pub const InferenceDecideAnswer = union(enum) {
     generated_score_answer: *GeneratedScoreAnswer,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
+        const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -25177,6 +25196,7 @@ pub const InferenceDecideAnswer = union(enum) {
         return false;
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -25375,7 +25395,7 @@ pub const InferenceDecideQuestion = union(enum) {
     predicate_decision_question: *PredicateDecisionQuestion,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
+        const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -25424,6 +25444,7 @@ pub const InferenceDecideQuestion = union(enum) {
         }
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -38270,7 +38291,7 @@ pub const Query = union(enum) {
     similar_query: *SimilarQuery,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
+        const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -38286,6 +38307,7 @@ pub const Query = union(enum) {
         return false;
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -38739,6 +38761,7 @@ pub const QueryConflictError = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -38754,10 +38777,10 @@ pub const QueryConflictError = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .hierarchy_cursor_stale_error => .{ .hierarchy_cursor_stale_error = try std.json.parseFromValueLeaky(HierarchyCursorStaleError, allocator, source, options) },
-            .retained_query_snapshot_unavailable_error => .{ .retained_query_snapshot_unavailable_error = try std.json.parseFromValueLeaky(RetainedQuerySnapshotUnavailableError, allocator, source, options) },
-            .topology_changed_error => .{ .topology_changed_error = try std.json.parseFromValueLeaky(TopologyChangedError, allocator, source, options) },
-            .document_artifact_publication_failed_error => .{ .document_artifact_publication_failed_error = try std.json.parseFromValueLeaky(DocumentArtifactPublicationFailedError, allocator, source, options) },
+            .hierarchy_cursor_stale_error => .{ .hierarchy_cursor_stale_error = try openApiReadValue(HierarchyCursorStaleError, allocator, source, options) },
+            .retained_query_snapshot_unavailable_error => .{ .retained_query_snapshot_unavailable_error = try openApiReadValue(RetainedQuerySnapshotUnavailableError, allocator, source, options) },
+            .topology_changed_error => .{ .topology_changed_error = try openApiReadValue(TopologyChangedError, allocator, source, options) },
+            .document_artifact_publication_failed_error => .{ .document_artifact_publication_failed_error = try openApiReadValue(DocumentArtifactPublicationFailedError, allocator, source, options) },
         };
     }
 
@@ -39884,7 +39907,7 @@ pub const QueryUnprocessableError = union(enum) {
     query_filter_error: *QueryFilterError,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
+        const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -39905,6 +39928,7 @@ pub const QueryUnprocessableError = union(enum) {
         return false;
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -48123,7 +48147,7 @@ pub const SqlSettingMutationRequest = union(enum) {
     sql_setting_mutation_put: *SqlSettingMutationPut,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
+        const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -48139,6 +48163,7 @@ pub const SqlSettingMutationRequest = union(enum) {
         return false;
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -48517,6 +48542,7 @@ pub const TableBackupConflictError = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -48532,9 +48558,9 @@ pub const TableBackupConflictError = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .backup_already_exists_conflict => .{ .backup_already_exists_conflict = try std.json.parseFromValueLeaky(BackupAlreadyExistsConflict, allocator, source, options) },
-            .table_catalog_changed_conflict => .{ .table_catalog_changed_conflict = try std.json.parseFromValueLeaky(TableCatalogChangedConflict, allocator, source, options) },
-            .backup_outcome_ambiguous_conflict => .{ .backup_outcome_ambiguous_conflict = try std.json.parseFromValueLeaky(BackupOutcomeAmbiguousConflict, allocator, source, options) },
+            .backup_already_exists_conflict => .{ .backup_already_exists_conflict = try openApiReadValue(BackupAlreadyExistsConflict, allocator, source, options) },
+            .table_catalog_changed_conflict => .{ .table_catalog_changed_conflict = try openApiReadValue(TableCatalogChangedConflict, allocator, source, options) },
+            .backup_outcome_ambiguous_conflict => .{ .backup_outcome_ambiguous_conflict = try openApiReadValue(BackupOutcomeAmbiguousConflict, allocator, source, options) },
         };
     }
 
@@ -52368,6 +52394,7 @@ pub const WebSearchProviderConfig = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -52383,13 +52410,13 @@ pub const WebSearchProviderConfig = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .exa_search_config => .{ .exa_search_config = try std.json.parseFromValueLeaky(ExaSearchConfig, allocator, source, options) },
-            .serper_search_config => .{ .serper_search_config = try std.json.parseFromValueLeaky(SerperSearchConfig, allocator, source, options) },
-            .tavily_search_config => .{ .tavily_search_config = try std.json.parseFromValueLeaky(TavilySearchConfig, allocator, source, options) },
-            .brave_search_config => .{ .brave_search_config = try std.json.parseFromValueLeaky(BraveSearchConfig, allocator, source, options) },
-            .you_search_config => .{ .you_search_config = try std.json.parseFromValueLeaky(YouSearchConfig, allocator, source, options) },
-            .linkup_search_config => .{ .linkup_search_config = try std.json.parseFromValueLeaky(LinkupSearchConfig, allocator, source, options) },
-            .vertex_search_config => .{ .vertex_search_config = try std.json.parseFromValueLeaky(VertexSearchConfig, allocator, source, options) },
+            .exa_search_config => .{ .exa_search_config = try openApiReadValue(ExaSearchConfig, allocator, source, options) },
+            .serper_search_config => .{ .serper_search_config = try openApiReadValue(SerperSearchConfig, allocator, source, options) },
+            .tavily_search_config => .{ .tavily_search_config = try openApiReadValue(TavilySearchConfig, allocator, source, options) },
+            .brave_search_config => .{ .brave_search_config = try openApiReadValue(BraveSearchConfig, allocator, source, options) },
+            .you_search_config => .{ .you_search_config = try openApiReadValue(YouSearchConfig, allocator, source, options) },
+            .linkup_search_config => .{ .linkup_search_config = try openApiReadValue(LinkupSearchConfig, allocator, source, options) },
+            .vertex_search_config => .{ .vertex_search_config = try openApiReadValue(VertexSearchConfig, allocator, source, options) },
         };
     }
 
@@ -52614,7 +52641,7 @@ pub const OpenApiUpdateSchemaResponse202 = union(enum) {
     committed_mutation_outcome: *CommittedMutationOutcome,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
+        const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -52630,6 +52657,7 @@ pub const OpenApiUpdateSchemaResponse202 = union(enum) {
         return false;
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -52685,7 +52713,7 @@ pub const OpenApiPatchSchemaResponse202 = union(enum) {
     committed_mutation_outcome: *CommittedMutationOutcome,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
+        const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -52701,6 +52729,7 @@ pub const OpenApiPatchSchemaResponse202 = union(enum) {
         return false;
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -52783,7 +52812,7 @@ pub fn OpenApiOptionalNullable(comptime T: type) type {
 
         pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
             if (source == .null) return .null_value;
-            return .{ .value = try std.json.parseFromValueLeaky(T, allocator, source, options) };
+            return .{ .value = try openApiReadValue(T, allocator, source, options) };
         }
 
         pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -52936,6 +52965,51 @@ fn openApiParseObject(comptime T: type, comptime openapi_fields: anytype, alloca
     return result;
 }
 
+// All generated value readers share the same dispatch, including union
+// alternatives. Preserve std.json's optional and tuple semantics.
+inline fn openApiReadValue(comptime T: type, allocator: std.mem.Allocator, value: std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError!T {
+    const optional = @typeInfo(T) == .optional;
+    if (optional and value == .null) return null;
+    const Child = if (optional) @typeInfo(T).optional.child else T;
+    const custom = switch (@typeInfo(Child)) {
+        .@"struct" => |info| !info.is_tuple and std.meta.hasFn(Child, "jsonParseFromValue"),
+        .@"union", .@"enum" => std.meta.hasFn(Child, "jsonParseFromValue"),
+        else => false,
+    };
+    if (custom) return try Child.jsonParseFromValue(allocator, value, options);
+    if (comptime @typeInfo(Child) == .@"struct") {
+        const info = @typeInfo(Child).@"struct";
+        if (comptime !info.is_tuple and info.layout == .auto and !custom and @sizeOf(Child) != 0) {
+            const fields = comptime blk: {
+                var result: [info.field_names.len]struct { []const u8, []const u8, bool } = undefined;
+                for (info.field_names, 0..) |name, i| result[i] = .{ name, name, false };
+                break :blk result;
+            };
+            return try openApiParseObjectFromValue(Child, fields, allocator, value, options);
+        }
+    }
+    if (comptime @typeInfo(Child) == .pointer) {
+        const ptr = @typeInfo(Child).pointer;
+        const E = ptr.child;
+        if (comptime ptr.size == .slice and ptr.sentinel() == null and E != u8 and @sizeOf(E) != 0) {
+            if (value != .array) return error.UnexpectedToken;
+            const items = value.array.items;
+            const data = try openApiValueArray(.of(E), @sizeOf(E), OpenApiValueField.reader(E), allocator, items, options);
+            return @as([*]E, @ptrCast(data.ptr))[0..items.len];
+        }
+    }
+    return try std.json.innerParseFromValue(Child, allocator, value, options);
+}
+
+// Allocate once and share the element loop across slices with equal alignment.
+noinline fn openApiValueArray(comptime alignment: std.mem.Alignment, stride: usize, read: @FieldType(OpenApiValueField, "read"), allocator: std.mem.Allocator, items: []const std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError![]align(alignment.toByteUnits()) u8 {
+    const len = std.math.mul(usize, stride, items.len) catch return error.OutOfMemory;
+    const bytes = try allocator.alignedAlloc(u8, alignment, len);
+    errdefer allocator.free(bytes);
+    for (items, 0..) |item, i| try read(bytes.ptr + i * stride, allocator, item, options);
+    return bytes;
+}
+
 const OpenApiValueField = struct {
     name: []const u8,
     offset: usize,
@@ -52945,21 +53019,7 @@ const OpenApiValueField = struct {
     fn reader(comptime Field: type) @FieldType(OpenApiValueField, "read") {
         return struct {
             fn read(dest: [*]u8, allocator: std.mem.Allocator, value: std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError!void {
-                // Elide the optional wrapper and delegate custom types directly
-                // to the same hook used by innerParseFromValue.
-                const optional = @typeInfo(Field) == .optional;
-                const Child = if (optional) @typeInfo(Field).optional.child else Field;
-                const custom = switch (@typeInfo(Child)) {
-                    .@"struct" => |info| !info.is_tuple and std.meta.hasFn(Child, "jsonParseFromValue"),
-                    .@"union", .@"enum" => std.meta.hasFn(Child, "jsonParseFromValue"),
-                    else => false,
-                };
-                const parsed: Field = if (optional and value == .null)
-                    null
-                else if (custom)
-                    try Child.jsonParseFromValue(allocator, value, options)
-                else
-                    try std.json.innerParseFromValue(Child, allocator, value, options);
+                const parsed = try openApiReadValue(Field, allocator, value, options);
                 if (@sizeOf(Field) != 0) {
                     const field: *Field = @ptrCast(@alignCast(dest));
                     field.* = parsed;

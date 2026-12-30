@@ -45,7 +45,9 @@ pub fn build(b: *std.Build) void {
     // A small owned response fixture exercises the real client wrapper without
     // a network listener or a dependency on the application's HTTP runtime.
     const generate_fixture = b.addRunArtifact(exe);
-    generate_fixture.addArgs(&.{ "--spec", "test/fixtures/multi-success.json", "--output" });
+    generate_fixture.addArg("--spec");
+    generate_fixture.addFileArg2(b.path("test/fixtures/multi-success.json"), .{ .make_absolute = true });
+    generate_fixture.addArg("--output");
     const fixture = generate_fixture.addOutputDirectoryArg2("multi-success", .{ .make_absolute = true });
     generate_fixture.addArgs(&.{ "--package", "multi_success", "--generate", "types,client,server" });
     const http_fixture = b.createModule(.{
@@ -98,7 +100,9 @@ pub fn build(b: *std.Build) void {
     // Required camelCase/hyphenated properties must keep their JSON names even
     // when no optional/null field would otherwise require custom JSON methods.
     const wire_fixture = b.addRunArtifact(exe);
-    wire_fixture.addArgs(&.{ "--spec", "test/fixtures/required-wire-names.json", "--output" });
+    wire_fixture.addArg("--spec");
+    wire_fixture.addFileArg2(b.path("test/fixtures/required-wire-names.json"), .{ .make_absolute = true });
+    wire_fixture.addArg("--output");
     const wire_directory = wire_fixture.addOutputDirectoryArg2("wire-names", .{ .make_absolute = true });
     wire_fixture.addArgs(&.{ "--package", "wire_names", "--generate", "types" });
     const wire_tests = b.addTest(.{

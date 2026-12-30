@@ -1107,7 +1107,7 @@ test "record decoder frees partial collections and reused scanner stack on alloc
 
 test "vector decimals agree bit for bit with standard float parsing" {
     const input =
-        \\{"values":[-0,0.0,-0.00000,1.000001,-12.31,0.1234567,9999999,16777217,1e-20,-0.00000000001,"0.25"],"fixed":[-0.0625,1.4e-10]}
+        \\{"values":[-0,0.0,-0.00000,1.000001,-12.31,0.1234567,9999999,1234567.8,10.00001,0.000001,16777217,1e-20,-0.00000000001,"0.25"],"fixed":[-0.0625,1.4e-10]}
     ;
     inline for (.{ f32, f64 }) |F| {
         const T = struct { values: []const F, fixed: [2]F };
@@ -1178,4 +1178,50 @@ test "empty and unknown-only records restore nested typed defaults" {
     try std.testing.expectEqualDeep(T{}, result.value[0]);
     try std.testing.expectEqualDeep(T{}, result.value[1]);
     try std.testing.expectEqualDeep(T{ .child = null, .name = null }, result.value[2]);
+}
+
+test "dynamic record fields own object keys, strings and exact number tokens" {
+    const T = struct { data: std.json.Value, done: bool };
+    const a = std.testing.allocator;
+    var input = "{\"data\":[{\"a\":\"x\",\"\\u0061\":\"y\",\"b\":[1.20e3,true,null]}],\"done\":true}".*;
+    try std.testing.expectError(error.DuplicateField, openApi.parseFromSlice(T, a, &input, .{}));
+    const first = try openApi.parseFromSlice(T, a, &input, .{ .duplicate_field_behavior = .use_first, .parse_numbers = false });
+    defer first.deinit();
+    const last = try openApi.parseFromSlice(T, a, &input, .{ .duplicate_field_behavior = .use_last });
+    defer last.deinit();
+    @memset(&input, 0);
+    const obj = first.value.data.array.items[0].object;
+    try std.testing.expect(first.value.done);
+    try std.testing.expectEqualStrings("x", obj.get("a").?.string);
+    try std.testing.expectEqualStrings("y", last.value.data.array.items[0].object.get("a").?.string);
+    try std.testing.expectEqualStrings("1.20e3", obj.get("b").?.array.items[0].number_string);
+    try std.testing.expectError(error.ValueTooLong, openApi.parseFromSlice(T, a,
+        \\{"data":{"oversize":1},"done":true}
+    , .{ .max_value_len = 5 }));
+    const nested = "{\"data\":" ++ @as([64]u8, @splat('[')) ++ "1" ++ @as([64]u8, @splat(']')) ++ ",\"done\":true}";
+    const deep = try openApi.parseFromSlice(T, a, nested, .{});
+    defer deep.deinit();
+    try std.testing.expect(deep.value.done);
+}
+
+test "value-based OpenAPI unions consume exactly one subtree and preserve parse options" {
+    const Choice = union(enum) {
+        number: []const u8,
+        pub const openApiValueUnion = true;
+        pub fn jsonParseFromValue(_: Allocator, tree: Value, options: ParseOptions) std.json.ParseFromValueError!@This() {
+            if (tree != .object or options.parse_numbers) return error.UnexpectedToken;
+            const item = tree.object.get("number") orelse return error.MissingField;
+            if (item != .number_string) return error.UnexpectedToken;
+            return .{ .number = item.number_string };
+        }
+    };
+    const Row = struct { choice: Choice, after: bool };
+    const raw =
+        \\{"choice":{"number":1.25e+5},"after":true}
+    ;
+    const parsed = try openApi.parseFromSlice(Row, std.testing.allocator, raw, .{ .parse_numbers = false });
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("1.25e+5", parsed.value.choice.number);
+    try std.testing.expect(parsed.value.after);
+    try std.testing.expectError(error.UnexpectedToken, openApi.parseFromSlice(Row, std.testing.allocator, raw, .{}));
 }

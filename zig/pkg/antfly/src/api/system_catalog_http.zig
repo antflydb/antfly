@@ -16,6 +16,7 @@
 //! System catalog response shapes. Authentication and scoped authorization are
 //! performed by the public handler before these operations are invoked.
 const std = @import("std");
+const ant_json = @import("antfly-json");
 const domain = @import("antfly_local_sources").system_catalog_domain;
 const routes = @import("../system_catalog/routes.zig");
 const operation = @import("antfly_local_sources").api_operation;
@@ -212,13 +213,13 @@ fn tablespaceValue(alloc: std.mem.Allocator, resource: domain.Resource) !Tablesp
 }
 
 fn graphValue(a: std.mem.Allocator, state: ?domain.State, resource: domain.Resource) !std.json.Value {
-    var definition = try std.json.parseFromSliceLeaky(std.json.Value, a, resource.source_json, .{});
+    var definition = try ant_json.parseFromSliceLeaky(ant_json.Value, a, resource.source_json, .{});
     if (state) |current| {
         const graph = try @import("cypher").catalog.parseDefinition(a, resource.name, resource.id, resource.graph_revision, resource.source_json);
         const labels = definition.object.getPtr("labels") orelse return error.InvalidCatalogRecord;
         if (resource.graph_tables.len == graph.labels.len) for (graph.labels, resource.graph_tables, labels.array.items) |fallback, binding, *label| {
             const target = try domain.graphLabelTarget(current, binding, fallback);
-            const value: std.json.Value = if (std.mem.eql(u8, target.database, domain.default_database_name) and std.mem.eql(u8, target.namespace, domain.default_namespace_name)) .{ .string = target.table } else try std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, target, .{}), .{});
+            const value: std.json.Value = if (std.mem.eql(u8, target.database, domain.default_database_name) and std.mem.eql(u8, target.namespace, domain.default_namespace_name)) .{ .string = target.table } else try ant_json.parseFromSliceLeaky(ant_json.Value, a, try std.json.Stringify.valueAlloc(a, target, .{}), .{});
             try label.object.put(a, "table", value);
         };
     }
@@ -307,6 +308,6 @@ test "system catalog mutation preserves non-admission proof without marking read
 }
 
 fn sourceValue(a: std.mem.Allocator, resource: domain.Resource) !std.json.Value {
-    const source = try std.json.parseFromSliceLeaky(std.json.Value, a, resource.source_json, .{});
-    return std.json.parseFromSliceLeaky(std.json.Value, a, try std.json.Stringify.valueAlloc(a, .{ .source_id = resource.id, .name = resource.name, .source = source }, .{}), .{});
+    const source = try ant_json.parseFromSliceLeaky(ant_json.Value, a, resource.source_json, .{});
+    return ant_json.parseFromSliceLeaky(ant_json.Value, a, try std.json.Stringify.valueAlloc(a, .{ .source_id = resource.id, .name = resource.name, .source = source }, .{}), .{});
 }

@@ -96,6 +96,7 @@ pub const Annotation = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -111,10 +112,10 @@ pub const Annotation = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .file_citation_body => .{ .file_citation_body = try std.json.parseFromValueLeaky(FileCitationBody, allocator, source, options) },
-            .url_citation_body => .{ .url_citation_body = try std.json.parseFromValueLeaky(UrlCitationBody, allocator, source, options) },
-            .container_file_citation_body => .{ .container_file_citation_body = try std.json.parseFromValueLeaky(ContainerFileCitationBody, allocator, source, options) },
-            .file_path => .{ .file_path = try std.json.parseFromValueLeaky(FilePath, allocator, source, options) },
+            .file_citation_body => .{ .file_citation_body = try openApiReadValue(FileCitationBody, allocator, source, options) },
+            .url_citation_body => .{ .url_citation_body = try openApiReadValue(UrlCitationBody, allocator, source, options) },
+            .container_file_citation_body => .{ .container_file_citation_body = try openApiReadValue(ContainerFileCitationBody, allocator, source, options) },
+            .file_path => .{ .file_path = try openApiReadValue(FilePath, allocator, source, options) },
         };
     }
 
@@ -168,6 +169,7 @@ pub const AnswerResource = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -183,10 +185,10 @@ pub const AnswerResource = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .answer_resource_predicate => .{ .answer_resource_predicate = try std.json.parseFromValueLeaky(AnswerResourcePredicate, allocator, source, options) },
-            .answer_resource_choice => .{ .answer_resource_choice = try std.json.parseFromValueLeaky(AnswerResourceChoice, allocator, source, options) },
-            .answer_resource_score => .{ .answer_resource_score = try std.json.parseFromValueLeaky(AnswerResourceScore, allocator, source, options) },
-            .answer_resource_refusal => .{ .answer_resource_refusal = try std.json.parseFromValueLeaky(AnswerResourceRefusal, allocator, source, options) },
+            .answer_resource_predicate => .{ .answer_resource_predicate = try openApiReadValue(AnswerResourcePredicate, allocator, source, options) },
+            .answer_resource_choice => .{ .answer_resource_choice = try openApiReadValue(AnswerResourceChoice, allocator, source, options) },
+            .answer_resource_score => .{ .answer_resource_score = try openApiReadValue(AnswerResourceScore, allocator, source, options) },
+            .answer_resource_refusal => .{ .answer_resource_refusal = try openApiReadValue(AnswerResourceRefusal, allocator, source, options) },
         };
     }
 
@@ -565,6 +567,7 @@ pub const ApplyPatchOperationParam = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -580,9 +583,9 @@ pub const ApplyPatchOperationParam = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .apply_patch_create_file_operation_param => .{ .apply_patch_create_file_operation_param = try std.json.parseFromValueLeaky(ApplyPatchCreateFileOperationParam, allocator, source, options) },
-            .apply_patch_delete_file_operation_param => .{ .apply_patch_delete_file_operation_param = try std.json.parseFromValueLeaky(ApplyPatchDeleteFileOperationParam, allocator, source, options) },
-            .apply_patch_update_file_operation_param => .{ .apply_patch_update_file_operation_param = try std.json.parseFromValueLeaky(ApplyPatchUpdateFileOperationParam, allocator, source, options) },
+            .apply_patch_create_file_operation_param => .{ .apply_patch_create_file_operation_param = try openApiReadValue(ApplyPatchCreateFileOperationParam, allocator, source, options) },
+            .apply_patch_delete_file_operation_param => .{ .apply_patch_delete_file_operation_param = try openApiReadValue(ApplyPatchDeleteFileOperationParam, allocator, source, options) },
+            .apply_patch_update_file_operation_param => .{ .apply_patch_update_file_operation_param = try openApiReadValue(ApplyPatchUpdateFileOperationParam, allocator, source, options) },
         };
     }
 
@@ -2356,6 +2359,7 @@ pub const ChatCompletionRequestAssistantMessageContentPart = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -2371,8 +2375,8 @@ pub const ChatCompletionRequestAssistantMessageContentPart = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .chat_completion_request_message_content_part_text => .{ .chat_completion_request_message_content_part_text = try std.json.parseFromValueLeaky(ChatCompletionRequestMessageContentPartText, allocator, source, options) },
-            .chat_completion_request_message_content_part_refusal => .{ .chat_completion_request_message_content_part_refusal = try std.json.parseFromValueLeaky(ChatCompletionRequestMessageContentPartRefusal, allocator, source, options) },
+            .chat_completion_request_message_content_part_text => .{ .chat_completion_request_message_content_part_text = try openApiReadValue(ChatCompletionRequestMessageContentPartText, allocator, source, options) },
+            .chat_completion_request_message_content_part_refusal => .{ .chat_completion_request_message_content_part_refusal = try openApiReadValue(ChatCompletionRequestMessageContentPartRefusal, allocator, source, options) },
         };
     }
 
@@ -2466,6 +2470,7 @@ pub const ChatCompletionRequestMessage = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -2481,12 +2486,12 @@ pub const ChatCompletionRequestMessage = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .chat_completion_request_developer_message => .{ .chat_completion_request_developer_message = try std.json.parseFromValueLeaky(ChatCompletionRequestDeveloperMessage, allocator, source, options) },
-            .chat_completion_request_system_message => .{ .chat_completion_request_system_message = try std.json.parseFromValueLeaky(ChatCompletionRequestSystemMessage, allocator, source, options) },
-            .chat_completion_request_user_message => .{ .chat_completion_request_user_message = try std.json.parseFromValueLeaky(ChatCompletionRequestUserMessage, allocator, source, options) },
-            .chat_completion_request_assistant_message => .{ .chat_completion_request_assistant_message = try std.json.parseFromValueLeaky(ChatCompletionRequestAssistantMessage, allocator, source, options) },
-            .chat_completion_request_tool_message => .{ .chat_completion_request_tool_message = try std.json.parseFromValueLeaky(ChatCompletionRequestToolMessage, allocator, source, options) },
-            .chat_completion_request_function_message => .{ .chat_completion_request_function_message = try std.json.parseFromValueLeaky(ChatCompletionRequestFunctionMessage, allocator, source, options) },
+            .chat_completion_request_developer_message => .{ .chat_completion_request_developer_message = try openApiReadValue(ChatCompletionRequestDeveloperMessage, allocator, source, options) },
+            .chat_completion_request_system_message => .{ .chat_completion_request_system_message = try openApiReadValue(ChatCompletionRequestSystemMessage, allocator, source, options) },
+            .chat_completion_request_user_message => .{ .chat_completion_request_user_message = try openApiReadValue(ChatCompletionRequestUserMessage, allocator, source, options) },
+            .chat_completion_request_assistant_message => .{ .chat_completion_request_assistant_message = try openApiReadValue(ChatCompletionRequestAssistantMessage, allocator, source, options) },
+            .chat_completion_request_tool_message => .{ .chat_completion_request_tool_message = try openApiReadValue(ChatCompletionRequestToolMessage, allocator, source, options) },
+            .chat_completion_request_function_message => .{ .chat_completion_request_function_message = try openApiReadValue(ChatCompletionRequestFunctionMessage, allocator, source, options) },
         };
     }
 
@@ -2571,7 +2576,7 @@ pub const ChatCompletionRequestSystemMessageContentPart = union(enum) {
     chat_completion_request_message_content_part_text: *ChatCompletionRequestMessageContentPartText,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
+        const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -2617,6 +2622,7 @@ pub const ChatCompletionRequestSystemMessageContentPart = union(enum) {
         }
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -2658,7 +2664,7 @@ pub const ChatCompletionRequestToolMessageContentPart = union(enum) {
     chat_completion_request_message_content_part_text: *ChatCompletionRequestMessageContentPartText,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
+        const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -2704,6 +2710,7 @@ pub const ChatCompletionRequestToolMessageContentPart = union(enum) {
         }
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -2768,7 +2775,7 @@ pub const ChatCompletionRequestUserMessageContentPart = union(enum) {
     chat_completion_request_message_content_part_text: *ChatCompletionRequestMessageContentPartText,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
+        const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -2817,6 +2824,7 @@ pub const ChatCompletionRequestUserMessageContentPart = union(enum) {
         }
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -3206,6 +3214,7 @@ pub const ChunkingStrategyRequestParam = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -3221,8 +3230,8 @@ pub const ChunkingStrategyRequestParam = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .auto_chunking_strategy_request_param => .{ .auto_chunking_strategy_request_param = try std.json.parseFromValueLeaky(AutoChunkingStrategyRequestParam, allocator, source, options) },
-            .static_chunking_strategy_request_param => .{ .static_chunking_strategy_request_param = try std.json.parseFromValueLeaky(StaticChunkingStrategyRequestParam, allocator, source, options) },
+            .auto_chunking_strategy_request_param => .{ .auto_chunking_strategy_request_param = try openApiReadValue(AutoChunkingStrategyRequestParam, allocator, source, options) },
+            .static_chunking_strategy_request_param => .{ .static_chunking_strategy_request_param = try openApiReadValue(StaticChunkingStrategyRequestParam, allocator, source, options) },
         };
     }
 
@@ -3659,6 +3668,7 @@ pub const ComputerAction = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -3674,15 +3684,15 @@ pub const ComputerAction = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .click_param => .{ .click_param = try std.json.parseFromValueLeaky(ClickParam, allocator, source, options) },
-            .double_click_action => .{ .double_click_action = try std.json.parseFromValueLeaky(DoubleClickAction, allocator, source, options) },
-            .drag_param => .{ .drag_param = try std.json.parseFromValueLeaky(DragParam, allocator, source, options) },
-            .key_press_action => .{ .key_press_action = try std.json.parseFromValueLeaky(KeyPressAction, allocator, source, options) },
-            .move_param => .{ .move_param = try std.json.parseFromValueLeaky(MoveParam, allocator, source, options) },
-            .screenshot_param => .{ .screenshot_param = try std.json.parseFromValueLeaky(ScreenshotParam, allocator, source, options) },
-            .scroll_param => .{ .scroll_param = try std.json.parseFromValueLeaky(ScrollParam, allocator, source, options) },
-            .type_param => .{ .type_param = try std.json.parseFromValueLeaky(TypeParam, allocator, source, options) },
-            .wait_param => .{ .wait_param = try std.json.parseFromValueLeaky(WaitParam, allocator, source, options) },
+            .click_param => .{ .click_param = try openApiReadValue(ClickParam, allocator, source, options) },
+            .double_click_action => .{ .double_click_action = try openApiReadValue(DoubleClickAction, allocator, source, options) },
+            .drag_param => .{ .drag_param = try openApiReadValue(DragParam, allocator, source, options) },
+            .key_press_action => .{ .key_press_action = try openApiReadValue(KeyPressAction, allocator, source, options) },
+            .move_param => .{ .move_param = try openApiReadValue(MoveParam, allocator, source, options) },
+            .screenshot_param => .{ .screenshot_param = try openApiReadValue(ScreenshotParam, allocator, source, options) },
+            .scroll_param => .{ .scroll_param = try openApiReadValue(ScrollParam, allocator, source, options) },
+            .type_param => .{ .type_param = try openApiReadValue(TypeParam, allocator, source, options) },
+            .wait_param => .{ .wait_param = try openApiReadValue(WaitParam, allocator, source, options) },
         };
     }
 
@@ -4265,7 +4275,7 @@ pub const Content = union(enum) {
     refusal_content: *RefusalContent,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
+        const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -4316,6 +4326,7 @@ pub const Content = union(enum) {
         }
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -4509,6 +4520,7 @@ pub const ConversationItem = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -4524,31 +4536,31 @@ pub const ConversationItem = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .message => .{ .message = try std.json.parseFromValueLeaky(Message, allocator, source, options) },
-            .function_tool_call_resource => .{ .function_tool_call_resource = try std.json.parseFromValueLeaky(FunctionToolCallResource, allocator, source, options) },
-            .function_tool_call_output_resource => .{ .function_tool_call_output_resource = try std.json.parseFromValueLeaky(FunctionToolCallOutputResource, allocator, source, options) },
-            .file_search_tool_call => .{ .file_search_tool_call = try std.json.parseFromValueLeaky(FileSearchToolCall, allocator, source, options) },
-            .web_search_tool_call => .{ .web_search_tool_call = try std.json.parseFromValueLeaky(WebSearchToolCall, allocator, source, options) },
-            .image_gen_tool_call => .{ .image_gen_tool_call = try std.json.parseFromValueLeaky(ImageGenToolCall, allocator, source, options) },
-            .computer_tool_call => .{ .computer_tool_call = try std.json.parseFromValueLeaky(ComputerToolCall, allocator, source, options) },
-            .computer_tool_call_output_resource => .{ .computer_tool_call_output_resource = try std.json.parseFromValueLeaky(ComputerToolCallOutputResource, allocator, source, options) },
-            .tool_search_call => .{ .tool_search_call = try std.json.parseFromValueLeaky(ToolSearchCall, allocator, source, options) },
-            .tool_search_output => .{ .tool_search_output = try std.json.parseFromValueLeaky(ToolSearchOutput, allocator, source, options) },
-            .reasoning_item => .{ .reasoning_item = try std.json.parseFromValueLeaky(ReasoningItem, allocator, source, options) },
-            .compaction_body => .{ .compaction_body = try std.json.parseFromValueLeaky(CompactionBody, allocator, source, options) },
-            .code_interpreter_tool_call => .{ .code_interpreter_tool_call = try std.json.parseFromValueLeaky(CodeInterpreterToolCall, allocator, source, options) },
-            .local_shell_tool_call => .{ .local_shell_tool_call = try std.json.parseFromValueLeaky(LocalShellToolCall, allocator, source, options) },
-            .local_shell_tool_call_output => .{ .local_shell_tool_call_output = try std.json.parseFromValueLeaky(LocalShellToolCallOutput, allocator, source, options) },
-            .function_shell_call => .{ .function_shell_call = try std.json.parseFromValueLeaky(FunctionShellCall, allocator, source, options) },
-            .function_shell_call_output => .{ .function_shell_call_output = try std.json.parseFromValueLeaky(FunctionShellCallOutput, allocator, source, options) },
-            .apply_patch_tool_call => .{ .apply_patch_tool_call = try std.json.parseFromValueLeaky(ApplyPatchToolCall, allocator, source, options) },
-            .apply_patch_tool_call_output => .{ .apply_patch_tool_call_output = try std.json.parseFromValueLeaky(ApplyPatchToolCallOutput, allocator, source, options) },
-            .mcp_list_tools => .{ .mcp_list_tools = try std.json.parseFromValueLeaky(MCPListTools, allocator, source, options) },
-            .mcp_approval_request => .{ .mcp_approval_request = try std.json.parseFromValueLeaky(MCPApprovalRequest, allocator, source, options) },
-            .mcp_approval_response_resource => .{ .mcp_approval_response_resource = try std.json.parseFromValueLeaky(MCPApprovalResponseResource, allocator, source, options) },
-            .mcp_tool_call => .{ .mcp_tool_call = try std.json.parseFromValueLeaky(MCPToolCall, allocator, source, options) },
-            .custom_tool_call => .{ .custom_tool_call = try std.json.parseFromValueLeaky(CustomToolCall, allocator, source, options) },
-            .custom_tool_call_output => .{ .custom_tool_call_output = try std.json.parseFromValueLeaky(CustomToolCallOutput, allocator, source, options) },
+            .message => .{ .message = try openApiReadValue(Message, allocator, source, options) },
+            .function_tool_call_resource => .{ .function_tool_call_resource = try openApiReadValue(FunctionToolCallResource, allocator, source, options) },
+            .function_tool_call_output_resource => .{ .function_tool_call_output_resource = try openApiReadValue(FunctionToolCallOutputResource, allocator, source, options) },
+            .file_search_tool_call => .{ .file_search_tool_call = try openApiReadValue(FileSearchToolCall, allocator, source, options) },
+            .web_search_tool_call => .{ .web_search_tool_call = try openApiReadValue(WebSearchToolCall, allocator, source, options) },
+            .image_gen_tool_call => .{ .image_gen_tool_call = try openApiReadValue(ImageGenToolCall, allocator, source, options) },
+            .computer_tool_call => .{ .computer_tool_call = try openApiReadValue(ComputerToolCall, allocator, source, options) },
+            .computer_tool_call_output_resource => .{ .computer_tool_call_output_resource = try openApiReadValue(ComputerToolCallOutputResource, allocator, source, options) },
+            .tool_search_call => .{ .tool_search_call = try openApiReadValue(ToolSearchCall, allocator, source, options) },
+            .tool_search_output => .{ .tool_search_output = try openApiReadValue(ToolSearchOutput, allocator, source, options) },
+            .reasoning_item => .{ .reasoning_item = try openApiReadValue(ReasoningItem, allocator, source, options) },
+            .compaction_body => .{ .compaction_body = try openApiReadValue(CompactionBody, allocator, source, options) },
+            .code_interpreter_tool_call => .{ .code_interpreter_tool_call = try openApiReadValue(CodeInterpreterToolCall, allocator, source, options) },
+            .local_shell_tool_call => .{ .local_shell_tool_call = try openApiReadValue(LocalShellToolCall, allocator, source, options) },
+            .local_shell_tool_call_output => .{ .local_shell_tool_call_output = try openApiReadValue(LocalShellToolCallOutput, allocator, source, options) },
+            .function_shell_call => .{ .function_shell_call = try openApiReadValue(FunctionShellCall, allocator, source, options) },
+            .function_shell_call_output => .{ .function_shell_call_output = try openApiReadValue(FunctionShellCallOutput, allocator, source, options) },
+            .apply_patch_tool_call => .{ .apply_patch_tool_call = try openApiReadValue(ApplyPatchToolCall, allocator, source, options) },
+            .apply_patch_tool_call_output => .{ .apply_patch_tool_call_output = try openApiReadValue(ApplyPatchToolCallOutput, allocator, source, options) },
+            .mcp_list_tools => .{ .mcp_list_tools = try openApiReadValue(MCPListTools, allocator, source, options) },
+            .mcp_approval_request => .{ .mcp_approval_request = try openApiReadValue(MCPApprovalRequest, allocator, source, options) },
+            .mcp_approval_response_resource => .{ .mcp_approval_response_resource = try openApiReadValue(MCPApprovalResponseResource, allocator, source, options) },
+            .mcp_tool_call => .{ .mcp_tool_call = try openApiReadValue(MCPToolCall, allocator, source, options) },
+            .custom_tool_call => .{ .custom_tool_call = try openApiReadValue(CustomToolCall, allocator, source, options) },
+            .custom_tool_call_output => .{ .custom_tool_call_output = try openApiReadValue(CustomToolCallOutput, allocator, source, options) },
         };
     }
 
@@ -9708,6 +9720,7 @@ pub const FunctionAndCustomToolCallOutput = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -9723,9 +9736,9 @@ pub const FunctionAndCustomToolCallOutput = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .input_text_content => .{ .input_text_content = try std.json.parseFromValueLeaky(InputTextContent, allocator, source, options) },
-            .input_image_content => .{ .input_image_content = try std.json.parseFromValueLeaky(InputImageContent, allocator, source, options) },
-            .input_file_content => .{ .input_file_content = try std.json.parseFromValueLeaky(InputFileContent, allocator, source, options) },
+            .input_text_content => .{ .input_text_content = try openApiReadValue(InputTextContent, allocator, source, options) },
+            .input_image_content => .{ .input_image_content = try openApiReadValue(InputImageContent, allocator, source, options) },
+            .input_file_content => .{ .input_file_content = try openApiReadValue(InputFileContent, allocator, source, options) },
         };
     }
 
@@ -10208,6 +10221,7 @@ pub const FunctionShellCallOutputOutcomeParam = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -10223,8 +10237,8 @@ pub const FunctionShellCallOutputOutcomeParam = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .function_shell_call_output_timeout_outcome_param => .{ .function_shell_call_output_timeout_outcome_param = try std.json.parseFromValueLeaky(FunctionShellCallOutputTimeoutOutcomeParam, allocator, source, options) },
-            .function_shell_call_output_exit_outcome_param => .{ .function_shell_call_output_exit_outcome_param = try std.json.parseFromValueLeaky(FunctionShellCallOutputExitOutcomeParam, allocator, source, options) },
+            .function_shell_call_output_timeout_outcome_param => .{ .function_shell_call_output_timeout_outcome_param = try openApiReadValue(FunctionShellCallOutputTimeoutOutcomeParam, allocator, source, options) },
+            .function_shell_call_output_exit_outcome_param => .{ .function_shell_call_output_exit_outcome_param = try openApiReadValue(FunctionShellCallOutputExitOutcomeParam, allocator, source, options) },
         };
     }
 
@@ -11385,6 +11399,7 @@ pub const InputContent = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -11400,9 +11415,9 @@ pub const InputContent = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .input_text_content => .{ .input_text_content = try std.json.parseFromValueLeaky(InputTextContent, allocator, source, options) },
-            .input_image_content => .{ .input_image_content = try std.json.parseFromValueLeaky(InputImageContent, allocator, source, options) },
-            .input_file_content => .{ .input_file_content = try std.json.parseFromValueLeaky(InputFileContent, allocator, source, options) },
+            .input_text_content => .{ .input_text_content = try openApiReadValue(InputTextContent, allocator, source, options) },
+            .input_image_content => .{ .input_image_content = try openApiReadValue(InputImageContent, allocator, source, options) },
+            .input_file_content => .{ .input_file_content = try openApiReadValue(InputFileContent, allocator, source, options) },
         };
     }
 
@@ -11605,6 +11620,7 @@ pub const InputItem = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -11620,9 +11636,9 @@ pub const InputItem = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .easy_input_message => .{ .easy_input_message = try std.json.parseFromValueLeaky(EasyInputMessage, allocator, source, options) },
-            .item => .{ .item = try std.json.parseFromValueLeaky(Item, allocator, source, options) },
-            .item_reference_param => .{ .item_reference_param = try std.json.parseFromValueLeaky(ItemReferenceParam, allocator, source, options) },
+            .easy_input_message => .{ .easy_input_message = try openApiReadValue(EasyInputMessage, allocator, source, options) },
+            .item => .{ .item = try openApiReadValue(Item, allocator, source, options) },
+            .item_reference_param => .{ .item_reference_param = try openApiReadValue(ItemReferenceParam, allocator, source, options) },
         };
     }
 
@@ -11968,6 +11984,7 @@ pub const Item = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -11976,39 +11993,39 @@ pub const Item = union(enum) {
     pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
         if (source != .object) return error.UnexpectedToken;
         const disc_val = source.object.get("type") orelse {
-            return .{ .input_message = try std.json.parseFromValueLeaky(InputMessage, allocator, source, options) };
+            return .{ .input_message = try openApiReadValue(InputMessage, allocator, source, options) };
         };
         const disc_str = switch (disc_val) {
             .string => |s| s,
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .input_message => .{ .input_message = try std.json.parseFromValueLeaky(InputMessage, allocator, source, options) },
-            .output_message => .{ .output_message = try std.json.parseFromValueLeaky(OutputMessage, allocator, source, options) },
-            .file_search_tool_call => .{ .file_search_tool_call = try std.json.parseFromValueLeaky(FileSearchToolCall, allocator, source, options) },
-            .computer_tool_call => .{ .computer_tool_call = try std.json.parseFromValueLeaky(ComputerToolCall, allocator, source, options) },
-            .computer_call_output_item_param => .{ .computer_call_output_item_param = try std.json.parseFromValueLeaky(ComputerCallOutputItemParam, allocator, source, options) },
-            .web_search_tool_call => .{ .web_search_tool_call = try std.json.parseFromValueLeaky(WebSearchToolCall, allocator, source, options) },
-            .function_tool_call => .{ .function_tool_call = try std.json.parseFromValueLeaky(FunctionToolCall, allocator, source, options) },
-            .function_call_output_item_param => .{ .function_call_output_item_param = try std.json.parseFromValueLeaky(FunctionCallOutputItemParam, allocator, source, options) },
-            .tool_search_call_item_param => .{ .tool_search_call_item_param = try std.json.parseFromValueLeaky(ToolSearchCallItemParam, allocator, source, options) },
-            .tool_search_output_item_param => .{ .tool_search_output_item_param = try std.json.parseFromValueLeaky(ToolSearchOutputItemParam, allocator, source, options) },
-            .reasoning_item => .{ .reasoning_item = try std.json.parseFromValueLeaky(ReasoningItem, allocator, source, options) },
-            .compaction_summary_item_param => .{ .compaction_summary_item_param = try std.json.parseFromValueLeaky(CompactionSummaryItemParam, allocator, source, options) },
-            .image_gen_tool_call => .{ .image_gen_tool_call = try std.json.parseFromValueLeaky(ImageGenToolCall, allocator, source, options) },
-            .code_interpreter_tool_call => .{ .code_interpreter_tool_call = try std.json.parseFromValueLeaky(CodeInterpreterToolCall, allocator, source, options) },
-            .local_shell_tool_call => .{ .local_shell_tool_call = try std.json.parseFromValueLeaky(LocalShellToolCall, allocator, source, options) },
-            .local_shell_tool_call_output => .{ .local_shell_tool_call_output = try std.json.parseFromValueLeaky(LocalShellToolCallOutput, allocator, source, options) },
-            .function_shell_call_item_param => .{ .function_shell_call_item_param = try std.json.parseFromValueLeaky(FunctionShellCallItemParam, allocator, source, options) },
-            .function_shell_call_output_item_param => .{ .function_shell_call_output_item_param = try std.json.parseFromValueLeaky(FunctionShellCallOutputItemParam, allocator, source, options) },
-            .apply_patch_tool_call_item_param => .{ .apply_patch_tool_call_item_param = try std.json.parseFromValueLeaky(ApplyPatchToolCallItemParam, allocator, source, options) },
-            .apply_patch_tool_call_output_item_param => .{ .apply_patch_tool_call_output_item_param = try std.json.parseFromValueLeaky(ApplyPatchToolCallOutputItemParam, allocator, source, options) },
-            .mcp_list_tools => .{ .mcp_list_tools = try std.json.parseFromValueLeaky(MCPListTools, allocator, source, options) },
-            .mcp_approval_request => .{ .mcp_approval_request = try std.json.parseFromValueLeaky(MCPApprovalRequest, allocator, source, options) },
-            .mcp_approval_response => .{ .mcp_approval_response = try std.json.parseFromValueLeaky(MCPApprovalResponse, allocator, source, options) },
-            .mcp_tool_call => .{ .mcp_tool_call = try std.json.parseFromValueLeaky(MCPToolCall, allocator, source, options) },
-            .custom_tool_call_output => .{ .custom_tool_call_output = try std.json.parseFromValueLeaky(CustomToolCallOutput, allocator, source, options) },
-            .custom_tool_call => .{ .custom_tool_call = try std.json.parseFromValueLeaky(CustomToolCall, allocator, source, options) },
+            .input_message => .{ .input_message = try openApiReadValue(InputMessage, allocator, source, options) },
+            .output_message => .{ .output_message = try openApiReadValue(OutputMessage, allocator, source, options) },
+            .file_search_tool_call => .{ .file_search_tool_call = try openApiReadValue(FileSearchToolCall, allocator, source, options) },
+            .computer_tool_call => .{ .computer_tool_call = try openApiReadValue(ComputerToolCall, allocator, source, options) },
+            .computer_call_output_item_param => .{ .computer_call_output_item_param = try openApiReadValue(ComputerCallOutputItemParam, allocator, source, options) },
+            .web_search_tool_call => .{ .web_search_tool_call = try openApiReadValue(WebSearchToolCall, allocator, source, options) },
+            .function_tool_call => .{ .function_tool_call = try openApiReadValue(FunctionToolCall, allocator, source, options) },
+            .function_call_output_item_param => .{ .function_call_output_item_param = try openApiReadValue(FunctionCallOutputItemParam, allocator, source, options) },
+            .tool_search_call_item_param => .{ .tool_search_call_item_param = try openApiReadValue(ToolSearchCallItemParam, allocator, source, options) },
+            .tool_search_output_item_param => .{ .tool_search_output_item_param = try openApiReadValue(ToolSearchOutputItemParam, allocator, source, options) },
+            .reasoning_item => .{ .reasoning_item = try openApiReadValue(ReasoningItem, allocator, source, options) },
+            .compaction_summary_item_param => .{ .compaction_summary_item_param = try openApiReadValue(CompactionSummaryItemParam, allocator, source, options) },
+            .image_gen_tool_call => .{ .image_gen_tool_call = try openApiReadValue(ImageGenToolCall, allocator, source, options) },
+            .code_interpreter_tool_call => .{ .code_interpreter_tool_call = try openApiReadValue(CodeInterpreterToolCall, allocator, source, options) },
+            .local_shell_tool_call => .{ .local_shell_tool_call = try openApiReadValue(LocalShellToolCall, allocator, source, options) },
+            .local_shell_tool_call_output => .{ .local_shell_tool_call_output = try openApiReadValue(LocalShellToolCallOutput, allocator, source, options) },
+            .function_shell_call_item_param => .{ .function_shell_call_item_param = try openApiReadValue(FunctionShellCallItemParam, allocator, source, options) },
+            .function_shell_call_output_item_param => .{ .function_shell_call_output_item_param = try openApiReadValue(FunctionShellCallOutputItemParam, allocator, source, options) },
+            .apply_patch_tool_call_item_param => .{ .apply_patch_tool_call_item_param = try openApiReadValue(ApplyPatchToolCallItemParam, allocator, source, options) },
+            .apply_patch_tool_call_output_item_param => .{ .apply_patch_tool_call_output_item_param = try openApiReadValue(ApplyPatchToolCallOutputItemParam, allocator, source, options) },
+            .mcp_list_tools => .{ .mcp_list_tools = try openApiReadValue(MCPListTools, allocator, source, options) },
+            .mcp_approval_request => .{ .mcp_approval_request = try openApiReadValue(MCPApprovalRequest, allocator, source, options) },
+            .mcp_approval_response => .{ .mcp_approval_response = try openApiReadValue(MCPApprovalResponse, allocator, source, options) },
+            .mcp_tool_call => .{ .mcp_tool_call = try openApiReadValue(MCPToolCall, allocator, source, options) },
+            .custom_tool_call_output => .{ .custom_tool_call_output = try openApiReadValue(CustomToolCallOutput, allocator, source, options) },
+            .custom_tool_call => .{ .custom_tool_call = try openApiReadValue(CustomToolCall, allocator, source, options) },
         };
     }
 
@@ -12147,6 +12164,7 @@ pub const ItemField = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -12162,31 +12180,31 @@ pub const ItemField = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .message => .{ .message = try std.json.parseFromValueLeaky(Message, allocator, source, options) },
-            .function_tool_call => .{ .function_tool_call = try std.json.parseFromValueLeaky(FunctionToolCall, allocator, source, options) },
-            .tool_search_call => .{ .tool_search_call = try std.json.parseFromValueLeaky(ToolSearchCall, allocator, source, options) },
-            .tool_search_output => .{ .tool_search_output = try std.json.parseFromValueLeaky(ToolSearchOutput, allocator, source, options) },
-            .function_tool_call_output => .{ .function_tool_call_output = try std.json.parseFromValueLeaky(FunctionToolCallOutput, allocator, source, options) },
-            .file_search_tool_call => .{ .file_search_tool_call = try std.json.parseFromValueLeaky(FileSearchToolCall, allocator, source, options) },
-            .web_search_tool_call => .{ .web_search_tool_call = try std.json.parseFromValueLeaky(WebSearchToolCall, allocator, source, options) },
-            .image_gen_tool_call => .{ .image_gen_tool_call = try std.json.parseFromValueLeaky(ImageGenToolCall, allocator, source, options) },
-            .computer_tool_call => .{ .computer_tool_call = try std.json.parseFromValueLeaky(ComputerToolCall, allocator, source, options) },
-            .computer_tool_call_output_resource => .{ .computer_tool_call_output_resource = try std.json.parseFromValueLeaky(ComputerToolCallOutputResource, allocator, source, options) },
-            .reasoning_item => .{ .reasoning_item = try std.json.parseFromValueLeaky(ReasoningItem, allocator, source, options) },
-            .compaction_body => .{ .compaction_body = try std.json.parseFromValueLeaky(CompactionBody, allocator, source, options) },
-            .code_interpreter_tool_call => .{ .code_interpreter_tool_call = try std.json.parseFromValueLeaky(CodeInterpreterToolCall, allocator, source, options) },
-            .local_shell_tool_call => .{ .local_shell_tool_call = try std.json.parseFromValueLeaky(LocalShellToolCall, allocator, source, options) },
-            .local_shell_tool_call_output => .{ .local_shell_tool_call_output = try std.json.parseFromValueLeaky(LocalShellToolCallOutput, allocator, source, options) },
-            .function_shell_call => .{ .function_shell_call = try std.json.parseFromValueLeaky(FunctionShellCall, allocator, source, options) },
-            .function_shell_call_output => .{ .function_shell_call_output = try std.json.parseFromValueLeaky(FunctionShellCallOutput, allocator, source, options) },
-            .apply_patch_tool_call => .{ .apply_patch_tool_call = try std.json.parseFromValueLeaky(ApplyPatchToolCall, allocator, source, options) },
-            .apply_patch_tool_call_output => .{ .apply_patch_tool_call_output = try std.json.parseFromValueLeaky(ApplyPatchToolCallOutput, allocator, source, options) },
-            .mcp_list_tools => .{ .mcp_list_tools = try std.json.parseFromValueLeaky(MCPListTools, allocator, source, options) },
-            .mcp_approval_request => .{ .mcp_approval_request = try std.json.parseFromValueLeaky(MCPApprovalRequest, allocator, source, options) },
-            .mcp_approval_response_resource => .{ .mcp_approval_response_resource = try std.json.parseFromValueLeaky(MCPApprovalResponseResource, allocator, source, options) },
-            .mcp_tool_call => .{ .mcp_tool_call = try std.json.parseFromValueLeaky(MCPToolCall, allocator, source, options) },
-            .custom_tool_call => .{ .custom_tool_call = try std.json.parseFromValueLeaky(CustomToolCall, allocator, source, options) },
-            .custom_tool_call_output => .{ .custom_tool_call_output = try std.json.parseFromValueLeaky(CustomToolCallOutput, allocator, source, options) },
+            .message => .{ .message = try openApiReadValue(Message, allocator, source, options) },
+            .function_tool_call => .{ .function_tool_call = try openApiReadValue(FunctionToolCall, allocator, source, options) },
+            .tool_search_call => .{ .tool_search_call = try openApiReadValue(ToolSearchCall, allocator, source, options) },
+            .tool_search_output => .{ .tool_search_output = try openApiReadValue(ToolSearchOutput, allocator, source, options) },
+            .function_tool_call_output => .{ .function_tool_call_output = try openApiReadValue(FunctionToolCallOutput, allocator, source, options) },
+            .file_search_tool_call => .{ .file_search_tool_call = try openApiReadValue(FileSearchToolCall, allocator, source, options) },
+            .web_search_tool_call => .{ .web_search_tool_call = try openApiReadValue(WebSearchToolCall, allocator, source, options) },
+            .image_gen_tool_call => .{ .image_gen_tool_call = try openApiReadValue(ImageGenToolCall, allocator, source, options) },
+            .computer_tool_call => .{ .computer_tool_call = try openApiReadValue(ComputerToolCall, allocator, source, options) },
+            .computer_tool_call_output_resource => .{ .computer_tool_call_output_resource = try openApiReadValue(ComputerToolCallOutputResource, allocator, source, options) },
+            .reasoning_item => .{ .reasoning_item = try openApiReadValue(ReasoningItem, allocator, source, options) },
+            .compaction_body => .{ .compaction_body = try openApiReadValue(CompactionBody, allocator, source, options) },
+            .code_interpreter_tool_call => .{ .code_interpreter_tool_call = try openApiReadValue(CodeInterpreterToolCall, allocator, source, options) },
+            .local_shell_tool_call => .{ .local_shell_tool_call = try openApiReadValue(LocalShellToolCall, allocator, source, options) },
+            .local_shell_tool_call_output => .{ .local_shell_tool_call_output = try openApiReadValue(LocalShellToolCallOutput, allocator, source, options) },
+            .function_shell_call => .{ .function_shell_call = try openApiReadValue(FunctionShellCall, allocator, source, options) },
+            .function_shell_call_output => .{ .function_shell_call_output = try openApiReadValue(FunctionShellCallOutput, allocator, source, options) },
+            .apply_patch_tool_call => .{ .apply_patch_tool_call = try openApiReadValue(ApplyPatchToolCall, allocator, source, options) },
+            .apply_patch_tool_call_output => .{ .apply_patch_tool_call_output = try openApiReadValue(ApplyPatchToolCallOutput, allocator, source, options) },
+            .mcp_list_tools => .{ .mcp_list_tools = try openApiReadValue(MCPListTools, allocator, source, options) },
+            .mcp_approval_request => .{ .mcp_approval_request = try openApiReadValue(MCPApprovalRequest, allocator, source, options) },
+            .mcp_approval_response_resource => .{ .mcp_approval_response_resource = try openApiReadValue(MCPApprovalResponseResource, allocator, source, options) },
+            .mcp_tool_call => .{ .mcp_tool_call = try openApiReadValue(MCPToolCall, allocator, source, options) },
+            .custom_tool_call => .{ .custom_tool_call = try openApiReadValue(CustomToolCall, allocator, source, options) },
+            .custom_tool_call_output => .{ .custom_tool_call_output = try openApiReadValue(CustomToolCallOutput, allocator, source, options) },
         };
     }
 
@@ -12359,6 +12377,7 @@ pub const ItemResource = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -12374,32 +12393,32 @@ pub const ItemResource = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .input_message_resource => .{ .input_message_resource = try std.json.parseFromValueLeaky(InputMessageResource, allocator, source, options) },
-            .output_message => .{ .output_message = try std.json.parseFromValueLeaky(OutputMessage, allocator, source, options) },
-            .file_search_tool_call => .{ .file_search_tool_call = try std.json.parseFromValueLeaky(FileSearchToolCall, allocator, source, options) },
-            .computer_tool_call => .{ .computer_tool_call = try std.json.parseFromValueLeaky(ComputerToolCall, allocator, source, options) },
-            .computer_tool_call_output_resource => .{ .computer_tool_call_output_resource = try std.json.parseFromValueLeaky(ComputerToolCallOutputResource, allocator, source, options) },
-            .web_search_tool_call => .{ .web_search_tool_call = try std.json.parseFromValueLeaky(WebSearchToolCall, allocator, source, options) },
-            .function_tool_call_resource => .{ .function_tool_call_resource = try std.json.parseFromValueLeaky(FunctionToolCallResource, allocator, source, options) },
-            .function_tool_call_output_resource => .{ .function_tool_call_output_resource = try std.json.parseFromValueLeaky(FunctionToolCallOutputResource, allocator, source, options) },
-            .tool_search_call => .{ .tool_search_call = try std.json.parseFromValueLeaky(ToolSearchCall, allocator, source, options) },
-            .tool_search_output => .{ .tool_search_output = try std.json.parseFromValueLeaky(ToolSearchOutput, allocator, source, options) },
-            .reasoning_item => .{ .reasoning_item = try std.json.parseFromValueLeaky(ReasoningItem, allocator, source, options) },
-            .compaction_body => .{ .compaction_body = try std.json.parseFromValueLeaky(CompactionBody, allocator, source, options) },
-            .image_gen_tool_call => .{ .image_gen_tool_call = try std.json.parseFromValueLeaky(ImageGenToolCall, allocator, source, options) },
-            .code_interpreter_tool_call => .{ .code_interpreter_tool_call = try std.json.parseFromValueLeaky(CodeInterpreterToolCall, allocator, source, options) },
-            .local_shell_tool_call => .{ .local_shell_tool_call = try std.json.parseFromValueLeaky(LocalShellToolCall, allocator, source, options) },
-            .local_shell_tool_call_output => .{ .local_shell_tool_call_output = try std.json.parseFromValueLeaky(LocalShellToolCallOutput, allocator, source, options) },
-            .function_shell_call => .{ .function_shell_call = try std.json.parseFromValueLeaky(FunctionShellCall, allocator, source, options) },
-            .function_shell_call_output => .{ .function_shell_call_output = try std.json.parseFromValueLeaky(FunctionShellCallOutput, allocator, source, options) },
-            .apply_patch_tool_call => .{ .apply_patch_tool_call = try std.json.parseFromValueLeaky(ApplyPatchToolCall, allocator, source, options) },
-            .apply_patch_tool_call_output => .{ .apply_patch_tool_call_output = try std.json.parseFromValueLeaky(ApplyPatchToolCallOutput, allocator, source, options) },
-            .mcp_list_tools => .{ .mcp_list_tools = try std.json.parseFromValueLeaky(MCPListTools, allocator, source, options) },
-            .mcp_approval_request => .{ .mcp_approval_request = try std.json.parseFromValueLeaky(MCPApprovalRequest, allocator, source, options) },
-            .mcp_approval_response_resource => .{ .mcp_approval_response_resource = try std.json.parseFromValueLeaky(MCPApprovalResponseResource, allocator, source, options) },
-            .mcp_tool_call => .{ .mcp_tool_call = try std.json.parseFromValueLeaky(MCPToolCall, allocator, source, options) },
-            .custom_tool_call_resource => .{ .custom_tool_call_resource = try std.json.parseFromValueLeaky(CustomToolCallResource, allocator, source, options) },
-            .custom_tool_call_output_resource => .{ .custom_tool_call_output_resource = try std.json.parseFromValueLeaky(CustomToolCallOutputResource, allocator, source, options) },
+            .input_message_resource => .{ .input_message_resource = try openApiReadValue(InputMessageResource, allocator, source, options) },
+            .output_message => .{ .output_message = try openApiReadValue(OutputMessage, allocator, source, options) },
+            .file_search_tool_call => .{ .file_search_tool_call = try openApiReadValue(FileSearchToolCall, allocator, source, options) },
+            .computer_tool_call => .{ .computer_tool_call = try openApiReadValue(ComputerToolCall, allocator, source, options) },
+            .computer_tool_call_output_resource => .{ .computer_tool_call_output_resource = try openApiReadValue(ComputerToolCallOutputResource, allocator, source, options) },
+            .web_search_tool_call => .{ .web_search_tool_call = try openApiReadValue(WebSearchToolCall, allocator, source, options) },
+            .function_tool_call_resource => .{ .function_tool_call_resource = try openApiReadValue(FunctionToolCallResource, allocator, source, options) },
+            .function_tool_call_output_resource => .{ .function_tool_call_output_resource = try openApiReadValue(FunctionToolCallOutputResource, allocator, source, options) },
+            .tool_search_call => .{ .tool_search_call = try openApiReadValue(ToolSearchCall, allocator, source, options) },
+            .tool_search_output => .{ .tool_search_output = try openApiReadValue(ToolSearchOutput, allocator, source, options) },
+            .reasoning_item => .{ .reasoning_item = try openApiReadValue(ReasoningItem, allocator, source, options) },
+            .compaction_body => .{ .compaction_body = try openApiReadValue(CompactionBody, allocator, source, options) },
+            .image_gen_tool_call => .{ .image_gen_tool_call = try openApiReadValue(ImageGenToolCall, allocator, source, options) },
+            .code_interpreter_tool_call => .{ .code_interpreter_tool_call = try openApiReadValue(CodeInterpreterToolCall, allocator, source, options) },
+            .local_shell_tool_call => .{ .local_shell_tool_call = try openApiReadValue(LocalShellToolCall, allocator, source, options) },
+            .local_shell_tool_call_output => .{ .local_shell_tool_call_output = try openApiReadValue(LocalShellToolCallOutput, allocator, source, options) },
+            .function_shell_call => .{ .function_shell_call = try openApiReadValue(FunctionShellCall, allocator, source, options) },
+            .function_shell_call_output => .{ .function_shell_call_output = try openApiReadValue(FunctionShellCallOutput, allocator, source, options) },
+            .apply_patch_tool_call => .{ .apply_patch_tool_call = try openApiReadValue(ApplyPatchToolCall, allocator, source, options) },
+            .apply_patch_tool_call_output => .{ .apply_patch_tool_call_output = try openApiReadValue(ApplyPatchToolCallOutput, allocator, source, options) },
+            .mcp_list_tools => .{ .mcp_list_tools = try openApiReadValue(MCPListTools, allocator, source, options) },
+            .mcp_approval_request => .{ .mcp_approval_request = try openApiReadValue(MCPApprovalRequest, allocator, source, options) },
+            .mcp_approval_response_resource => .{ .mcp_approval_response_resource = try openApiReadValue(MCPApprovalResponseResource, allocator, source, options) },
+            .mcp_tool_call => .{ .mcp_tool_call = try openApiReadValue(MCPToolCall, allocator, source, options) },
+            .custom_tool_call_resource => .{ .custom_tool_call_resource = try openApiReadValue(CustomToolCallResource, allocator, source, options) },
+            .custom_tool_call_output_resource => .{ .custom_tool_call_output_resource = try openApiReadValue(CustomToolCallOutputResource, allocator, source, options) },
         };
     }
 
@@ -13966,6 +13985,7 @@ pub const OutputContent = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -13981,9 +14001,9 @@ pub const OutputContent = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .output_text_content => .{ .output_text_content = try std.json.parseFromValueLeaky(OutputTextContent, allocator, source, options) },
-            .refusal_content => .{ .refusal_content = try std.json.parseFromValueLeaky(RefusalContent, allocator, source, options) },
-            .reasoning_text_content => .{ .reasoning_text_content = try std.json.parseFromValueLeaky(ReasoningTextContent, allocator, source, options) },
+            .output_text_content => .{ .output_text_content = try openApiReadValue(OutputTextContent, allocator, source, options) },
+            .refusal_content => .{ .refusal_content = try openApiReadValue(RefusalContent, allocator, source, options) },
+            .reasoning_text_content => .{ .reasoning_text_content = try openApiReadValue(ReasoningTextContent, allocator, source, options) },
         };
     }
 
@@ -14098,6 +14118,7 @@ pub const OutputItem = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -14113,31 +14134,31 @@ pub const OutputItem = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .output_message => .{ .output_message = try std.json.parseFromValueLeaky(OutputMessage, allocator, source, options) },
-            .file_search_tool_call => .{ .file_search_tool_call = try std.json.parseFromValueLeaky(FileSearchToolCall, allocator, source, options) },
-            .function_tool_call => .{ .function_tool_call = try std.json.parseFromValueLeaky(FunctionToolCall, allocator, source, options) },
-            .function_tool_call_output_resource => .{ .function_tool_call_output_resource = try std.json.parseFromValueLeaky(FunctionToolCallOutputResource, allocator, source, options) },
-            .web_search_tool_call => .{ .web_search_tool_call = try std.json.parseFromValueLeaky(WebSearchToolCall, allocator, source, options) },
-            .computer_tool_call => .{ .computer_tool_call = try std.json.parseFromValueLeaky(ComputerToolCall, allocator, source, options) },
-            .computer_tool_call_output_resource => .{ .computer_tool_call_output_resource = try std.json.parseFromValueLeaky(ComputerToolCallOutputResource, allocator, source, options) },
-            .reasoning_item => .{ .reasoning_item = try std.json.parseFromValueLeaky(ReasoningItem, allocator, source, options) },
-            .tool_search_call => .{ .tool_search_call = try std.json.parseFromValueLeaky(ToolSearchCall, allocator, source, options) },
-            .tool_search_output => .{ .tool_search_output = try std.json.parseFromValueLeaky(ToolSearchOutput, allocator, source, options) },
-            .compaction_body => .{ .compaction_body = try std.json.parseFromValueLeaky(CompactionBody, allocator, source, options) },
-            .image_gen_tool_call => .{ .image_gen_tool_call = try std.json.parseFromValueLeaky(ImageGenToolCall, allocator, source, options) },
-            .code_interpreter_tool_call => .{ .code_interpreter_tool_call = try std.json.parseFromValueLeaky(CodeInterpreterToolCall, allocator, source, options) },
-            .local_shell_tool_call => .{ .local_shell_tool_call = try std.json.parseFromValueLeaky(LocalShellToolCall, allocator, source, options) },
-            .local_shell_tool_call_output => .{ .local_shell_tool_call_output = try std.json.parseFromValueLeaky(LocalShellToolCallOutput, allocator, source, options) },
-            .function_shell_call => .{ .function_shell_call = try std.json.parseFromValueLeaky(FunctionShellCall, allocator, source, options) },
-            .function_shell_call_output => .{ .function_shell_call_output = try std.json.parseFromValueLeaky(FunctionShellCallOutput, allocator, source, options) },
-            .apply_patch_tool_call => .{ .apply_patch_tool_call = try std.json.parseFromValueLeaky(ApplyPatchToolCall, allocator, source, options) },
-            .apply_patch_tool_call_output => .{ .apply_patch_tool_call_output = try std.json.parseFromValueLeaky(ApplyPatchToolCallOutput, allocator, source, options) },
-            .mcp_tool_call => .{ .mcp_tool_call = try std.json.parseFromValueLeaky(MCPToolCall, allocator, source, options) },
-            .mcp_list_tools => .{ .mcp_list_tools = try std.json.parseFromValueLeaky(MCPListTools, allocator, source, options) },
-            .mcp_approval_request => .{ .mcp_approval_request = try std.json.parseFromValueLeaky(MCPApprovalRequest, allocator, source, options) },
-            .mcp_approval_response_resource => .{ .mcp_approval_response_resource = try std.json.parseFromValueLeaky(MCPApprovalResponseResource, allocator, source, options) },
-            .custom_tool_call => .{ .custom_tool_call = try std.json.parseFromValueLeaky(CustomToolCall, allocator, source, options) },
-            .custom_tool_call_output_resource => .{ .custom_tool_call_output_resource = try std.json.parseFromValueLeaky(CustomToolCallOutputResource, allocator, source, options) },
+            .output_message => .{ .output_message = try openApiReadValue(OutputMessage, allocator, source, options) },
+            .file_search_tool_call => .{ .file_search_tool_call = try openApiReadValue(FileSearchToolCall, allocator, source, options) },
+            .function_tool_call => .{ .function_tool_call = try openApiReadValue(FunctionToolCall, allocator, source, options) },
+            .function_tool_call_output_resource => .{ .function_tool_call_output_resource = try openApiReadValue(FunctionToolCallOutputResource, allocator, source, options) },
+            .web_search_tool_call => .{ .web_search_tool_call = try openApiReadValue(WebSearchToolCall, allocator, source, options) },
+            .computer_tool_call => .{ .computer_tool_call = try openApiReadValue(ComputerToolCall, allocator, source, options) },
+            .computer_tool_call_output_resource => .{ .computer_tool_call_output_resource = try openApiReadValue(ComputerToolCallOutputResource, allocator, source, options) },
+            .reasoning_item => .{ .reasoning_item = try openApiReadValue(ReasoningItem, allocator, source, options) },
+            .tool_search_call => .{ .tool_search_call = try openApiReadValue(ToolSearchCall, allocator, source, options) },
+            .tool_search_output => .{ .tool_search_output = try openApiReadValue(ToolSearchOutput, allocator, source, options) },
+            .compaction_body => .{ .compaction_body = try openApiReadValue(CompactionBody, allocator, source, options) },
+            .image_gen_tool_call => .{ .image_gen_tool_call = try openApiReadValue(ImageGenToolCall, allocator, source, options) },
+            .code_interpreter_tool_call => .{ .code_interpreter_tool_call = try openApiReadValue(CodeInterpreterToolCall, allocator, source, options) },
+            .local_shell_tool_call => .{ .local_shell_tool_call = try openApiReadValue(LocalShellToolCall, allocator, source, options) },
+            .local_shell_tool_call_output => .{ .local_shell_tool_call_output = try openApiReadValue(LocalShellToolCallOutput, allocator, source, options) },
+            .function_shell_call => .{ .function_shell_call = try openApiReadValue(FunctionShellCall, allocator, source, options) },
+            .function_shell_call_output => .{ .function_shell_call_output = try openApiReadValue(FunctionShellCallOutput, allocator, source, options) },
+            .apply_patch_tool_call => .{ .apply_patch_tool_call = try openApiReadValue(ApplyPatchToolCall, allocator, source, options) },
+            .apply_patch_tool_call_output => .{ .apply_patch_tool_call_output = try openApiReadValue(ApplyPatchToolCallOutput, allocator, source, options) },
+            .mcp_tool_call => .{ .mcp_tool_call = try openApiReadValue(MCPToolCall, allocator, source, options) },
+            .mcp_list_tools => .{ .mcp_list_tools = try openApiReadValue(MCPListTools, allocator, source, options) },
+            .mcp_approval_request => .{ .mcp_approval_request = try openApiReadValue(MCPApprovalRequest, allocator, source, options) },
+            .mcp_approval_response_resource => .{ .mcp_approval_response_resource = try openApiReadValue(MCPApprovalResponseResource, allocator, source, options) },
+            .custom_tool_call => .{ .custom_tool_call = try openApiReadValue(CustomToolCall, allocator, source, options) },
+            .custom_tool_call_output_resource => .{ .custom_tool_call_output_resource = try openApiReadValue(CustomToolCallOutputResource, allocator, source, options) },
         };
     }
 
@@ -14242,6 +14263,7 @@ pub const OutputMessageContent = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -14257,8 +14279,8 @@ pub const OutputMessageContent = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .output_text_content => .{ .output_text_content = try std.json.parseFromValueLeaky(OutputTextContent, allocator, source, options) },
-            .refusal_content => .{ .refusal_content = try std.json.parseFromValueLeaky(RefusalContent, allocator, source, options) },
+            .output_text_content => .{ .output_text_content = try openApiReadValue(OutputTextContent, allocator, source, options) },
+            .refusal_content => .{ .refusal_content = try openApiReadValue(RefusalContent, allocator, source, options) },
         };
     }
 
@@ -14746,6 +14768,7 @@ pub const QuestionParam = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -14761,9 +14784,9 @@ pub const QuestionParam = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .question_param_predicate => .{ .question_param_predicate = try std.json.parseFromValueLeaky(QuestionParamPredicate, allocator, source, options) },
-            .question_param_choice => .{ .question_param_choice = try std.json.parseFromValueLeaky(QuestionParamChoice, allocator, source, options) },
-            .question_param_score => .{ .question_param_score = try std.json.parseFromValueLeaky(QuestionParamScore, allocator, source, options) },
+            .question_param_predicate => .{ .question_param_predicate = try openApiReadValue(QuestionParamPredicate, allocator, source, options) },
+            .question_param_choice => .{ .question_param_choice = try openApiReadValue(QuestionParamChoice, allocator, source, options) },
+            .question_param_score => .{ .question_param_score = try openApiReadValue(QuestionParamScore, allocator, source, options) },
         };
     }
 
@@ -20805,7 +20828,7 @@ pub const TextResponseFormatConfiguration = union(enum) {
     response_format_text: *ResponseFormatText,
 
     fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {
-        const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {
+        const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
@@ -20853,6 +20876,7 @@ pub const TextResponseFormatConfiguration = union(enum) {
         }
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -20969,6 +20993,7 @@ pub const ThreadItem = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -20984,12 +21009,12 @@ pub const ThreadItem = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .user_message_item => .{ .user_message_item = try std.json.parseFromValueLeaky(UserMessageItem, allocator, source, options) },
-            .assistant_message_item => .{ .assistant_message_item = try std.json.parseFromValueLeaky(AssistantMessageItem, allocator, source, options) },
-            .widget_message_item => .{ .widget_message_item = try std.json.parseFromValueLeaky(WidgetMessageItem, allocator, source, options) },
-            .client_tool_call_item => .{ .client_tool_call_item = try std.json.parseFromValueLeaky(ClientToolCallItem, allocator, source, options) },
-            .task_item => .{ .task_item = try std.json.parseFromValueLeaky(TaskItem, allocator, source, options) },
-            .task_group_item => .{ .task_group_item = try std.json.parseFromValueLeaky(TaskGroupItem, allocator, source, options) },
+            .user_message_item => .{ .user_message_item = try openApiReadValue(UserMessageItem, allocator, source, options) },
+            .assistant_message_item => .{ .assistant_message_item = try openApiReadValue(AssistantMessageItem, allocator, source, options) },
+            .widget_message_item => .{ .widget_message_item = try openApiReadValue(WidgetMessageItem, allocator, source, options) },
+            .client_tool_call_item => .{ .client_tool_call_item = try openApiReadValue(ClientToolCallItem, allocator, source, options) },
+            .task_item => .{ .task_item = try openApiReadValue(TaskItem, allocator, source, options) },
+            .task_group_item => .{ .task_group_item = try openApiReadValue(TaskGroupItem, allocator, source, options) },
         };
     }
 
@@ -21182,6 +21207,7 @@ pub const Tool = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -21197,21 +21223,21 @@ pub const Tool = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .function_tool => .{ .function_tool = try std.json.parseFromValueLeaky(FunctionTool, allocator, source, options) },
-            .file_search_tool => .{ .file_search_tool = try std.json.parseFromValueLeaky(FileSearchTool, allocator, source, options) },
-            .computer_tool => .{ .computer_tool = try std.json.parseFromValueLeaky(ComputerTool, allocator, source, options) },
-            .computer_use_preview_tool => .{ .computer_use_preview_tool = try std.json.parseFromValueLeaky(ComputerUsePreviewTool, allocator, source, options) },
-            .web_search_tool => .{ .web_search_tool = try std.json.parseFromValueLeaky(WebSearchTool, allocator, source, options) },
-            .mcp_tool => .{ .mcp_tool = try std.json.parseFromValueLeaky(MCPTool, allocator, source, options) },
-            .code_interpreter_tool => .{ .code_interpreter_tool = try std.json.parseFromValueLeaky(CodeInterpreterTool, allocator, source, options) },
-            .image_gen_tool => .{ .image_gen_tool = try std.json.parseFromValueLeaky(ImageGenTool, allocator, source, options) },
-            .local_shell_tool_param => .{ .local_shell_tool_param = try std.json.parseFromValueLeaky(LocalShellToolParam, allocator, source, options) },
-            .function_shell_tool_param => .{ .function_shell_tool_param = try std.json.parseFromValueLeaky(FunctionShellToolParam, allocator, source, options) },
-            .custom_tool_param => .{ .custom_tool_param = try std.json.parseFromValueLeaky(CustomToolParam, allocator, source, options) },
-            .namespace_tool_param => .{ .namespace_tool_param = try std.json.parseFromValueLeaky(NamespaceToolParam, allocator, source, options) },
-            .tool_search_tool_param => .{ .tool_search_tool_param = try std.json.parseFromValueLeaky(ToolSearchToolParam, allocator, source, options) },
-            .web_search_preview_tool => .{ .web_search_preview_tool = try std.json.parseFromValueLeaky(WebSearchPreviewTool, allocator, source, options) },
-            .apply_patch_tool_param => .{ .apply_patch_tool_param = try std.json.parseFromValueLeaky(ApplyPatchToolParam, allocator, source, options) },
+            .function_tool => .{ .function_tool = try openApiReadValue(FunctionTool, allocator, source, options) },
+            .file_search_tool => .{ .file_search_tool = try openApiReadValue(FileSearchTool, allocator, source, options) },
+            .computer_tool => .{ .computer_tool = try openApiReadValue(ComputerTool, allocator, source, options) },
+            .computer_use_preview_tool => .{ .computer_use_preview_tool = try openApiReadValue(ComputerUsePreviewTool, allocator, source, options) },
+            .web_search_tool => .{ .web_search_tool = try openApiReadValue(WebSearchTool, allocator, source, options) },
+            .mcp_tool => .{ .mcp_tool = try openApiReadValue(MCPTool, allocator, source, options) },
+            .code_interpreter_tool => .{ .code_interpreter_tool = try openApiReadValue(CodeInterpreterTool, allocator, source, options) },
+            .image_gen_tool => .{ .image_gen_tool = try openApiReadValue(ImageGenTool, allocator, source, options) },
+            .local_shell_tool_param => .{ .local_shell_tool_param = try openApiReadValue(LocalShellToolParam, allocator, source, options) },
+            .function_shell_tool_param => .{ .function_shell_tool_param = try openApiReadValue(FunctionShellToolParam, allocator, source, options) },
+            .custom_tool_param => .{ .custom_tool_param = try openApiReadValue(CustomToolParam, allocator, source, options) },
+            .namespace_tool_param => .{ .namespace_tool_param = try openApiReadValue(NamespaceToolParam, allocator, source, options) },
+            .tool_search_tool_param => .{ .tool_search_tool_param = try openApiReadValue(ToolSearchToolParam, allocator, source, options) },
+            .web_search_preview_tool => .{ .web_search_preview_tool = try openApiReadValue(WebSearchPreviewTool, allocator, source, options) },
+            .apply_patch_tool_param => .{ .apply_patch_tool_param = try openApiReadValue(ApplyPatchToolParam, allocator, source, options) },
         };
     }
 
@@ -23763,7 +23789,7 @@ pub fn OpenApiOptionalNullable(comptime T: type) type {
 
         pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
             if (source == .null) return .null_value;
-            return .{ .value = try std.json.parseFromValueLeaky(T, allocator, source, options) };
+            return .{ .value = try openApiReadValue(T, allocator, source, options) };
         }
 
         pub fn jsonStringify(self: @This(), jw: anytype) !void {
@@ -23916,6 +23942,51 @@ fn openApiParseObject(comptime T: type, comptime openapi_fields: anytype, alloca
     return result;
 }
 
+// All generated value readers share the same dispatch, including union
+// alternatives. Preserve std.json's optional and tuple semantics.
+inline fn openApiReadValue(comptime T: type, allocator: std.mem.Allocator, value: std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError!T {
+    const optional = @typeInfo(T) == .optional;
+    if (optional and value == .null) return null;
+    const Child = if (optional) @typeInfo(T).optional.child else T;
+    const custom = switch (@typeInfo(Child)) {
+        .@"struct" => |info| !info.is_tuple and std.meta.hasFn(Child, "jsonParseFromValue"),
+        .@"union", .@"enum" => std.meta.hasFn(Child, "jsonParseFromValue"),
+        else => false,
+    };
+    if (custom) return try Child.jsonParseFromValue(allocator, value, options);
+    if (comptime @typeInfo(Child) == .@"struct") {
+        const info = @typeInfo(Child).@"struct";
+        if (comptime !info.is_tuple and info.layout == .auto and !custom and @sizeOf(Child) != 0) {
+            const fields = comptime blk: {
+                var result: [info.field_names.len]struct { []const u8, []const u8, bool } = undefined;
+                for (info.field_names, 0..) |name, i| result[i] = .{ name, name, false };
+                break :blk result;
+            };
+            return try openApiParseObjectFromValue(Child, fields, allocator, value, options);
+        }
+    }
+    if (comptime @typeInfo(Child) == .pointer) {
+        const ptr = @typeInfo(Child).pointer;
+        const E = ptr.child;
+        if (comptime ptr.size == .slice and ptr.sentinel() == null and E != u8 and @sizeOf(E) != 0) {
+            if (value != .array) return error.UnexpectedToken;
+            const items = value.array.items;
+            const data = try openApiValueArray(.of(E), @sizeOf(E), OpenApiValueField.reader(E), allocator, items, options);
+            return @as([*]E, @ptrCast(data.ptr))[0..items.len];
+        }
+    }
+    return try std.json.innerParseFromValue(Child, allocator, value, options);
+}
+
+// Allocate once and share the element loop across slices with equal alignment.
+noinline fn openApiValueArray(comptime alignment: std.mem.Alignment, stride: usize, read: @FieldType(OpenApiValueField, "read"), allocator: std.mem.Allocator, items: []const std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError![]align(alignment.toByteUnits()) u8 {
+    const len = std.math.mul(usize, stride, items.len) catch return error.OutOfMemory;
+    const bytes = try allocator.alignedAlloc(u8, alignment, len);
+    errdefer allocator.free(bytes);
+    for (items, 0..) |item, i| try read(bytes.ptr + i * stride, allocator, item, options);
+    return bytes;
+}
+
 const OpenApiValueField = struct {
     name: []const u8,
     offset: usize,
@@ -23925,21 +23996,7 @@ const OpenApiValueField = struct {
     fn reader(comptime Field: type) @FieldType(OpenApiValueField, "read") {
         return struct {
             fn read(dest: [*]u8, allocator: std.mem.Allocator, value: std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError!void {
-                // Elide the optional wrapper and delegate custom types directly
-                // to the same hook used by innerParseFromValue.
-                const optional = @typeInfo(Field) == .optional;
-                const Child = if (optional) @typeInfo(Field).optional.child else Field;
-                const custom = switch (@typeInfo(Child)) {
-                    .@"struct" => |info| !info.is_tuple and std.meta.hasFn(Child, "jsonParseFromValue"),
-                    .@"union", .@"enum" => std.meta.hasFn(Child, "jsonParseFromValue"),
-                    else => false,
-                };
-                const parsed: Field = if (optional and value == .null)
-                    null
-                else if (custom)
-                    try Child.jsonParseFromValue(allocator, value, options)
-                else
-                    try std.json.innerParseFromValue(Child, allocator, value, options);
+                const parsed = try openApiReadValue(Field, allocator, value, options);
                 if (@sizeOf(Field) != 0) {
                     const field: *Field = @ptrCast(@alignCast(dest));
                     field.* = parsed;

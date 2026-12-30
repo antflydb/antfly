@@ -33,12 +33,12 @@ noinline fn openApiUrl(allocator: std.mem.Allocator, base: []const u8, path: []c
     return output.toOwnedSlice();
 }
 
-const OpenApiBody = union(enum) { empty, failure: ?[]const u8, json: []const u8 };
+const OpenApiBody = struct { json: ?[]const u8 = null, failure: ?[]const u8 = null };
 
 // JSON borrows the response until decoding finishes. Error bodies outlive it.
 noinline fn openApiBody(allocator: std.mem.Allocator, resp: *httpx.Response) !OpenApiBody {
     if (!resp.ok()) return .{ .failure = if (resp.body != null) try resp.takeBodyAlloc(allocator) else null };
-    if (resp.status.code == 204 or resp.status.code == 205) return .empty;
+    if (resp.status.code == 204 or resp.status.code == 205) return .{};
     return .{ .json = resp.body orelse return error.InvalidApiResponse };
 }
 
@@ -68,10 +68,9 @@ pub fn ApiResponse(comptime T: type) type {
 
         pub fn fromResponse(allocator: std.mem.Allocator, resp: *httpx.Response) !@This() {
             defer resp.deinit();
-            const body = if (resp.status.code == 200) resp.body orelse return error.InvalidApiResponse else switch (try openApiBody(allocator, resp)) {
-                .empty => return .{ .status_code = resp.status.code, .allocator = allocator },
-                .failure => |bytes| return .{ .status_code = resp.status.code, .err_body = bytes, .allocator = allocator },
-                .json => |bytes| bytes,
+            const body = if (resp.status.code == 200) resp.body orelse return error.InvalidApiResponse else blk: {
+                const other = try openApiBody(allocator, resp);
+                break :blk other.json orelse return .{ .status_code = resp.status.code, .err_body = other.failure, .allocator = allocator };
             };
             const parse_result = if (comptime @typeInfo(T) == .@"union" and @hasDecl(T, "parseResponse")) T.parseResponse(allocator, resp.status.code, body) else std.json.parseFromSlice(T, allocator, body, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
             return .{ .status_code = resp.status.code, .allocator = allocator, .data = parse_result catch |err| {

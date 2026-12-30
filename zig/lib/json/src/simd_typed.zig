@@ -14,12 +14,17 @@
 // limitations under the License.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const raw_json = @import("raw.zig");
 const strings = @import("simd_string.zig");
 const simd_stage1 = @import("simd_stage1.zig");
 
 const Allocator = std.mem.Allocator;
 const json = std.json;
+
+// The x86_64 ReleaseFast handler probes favor a separate decoder and
+// slice equality. On arm64 the optimizer does better with the direct call.
+const x86_fast = builtin.target.cpu.arch == .x86_64 and builtin.mode == .fast;
 
 /// Generated OpenAPI objects retain std.json-compatible `jsonParse` methods
 /// for fallback targets while publishing field metadata that this parser can
@@ -156,7 +161,7 @@ pub noinline fn decodeOwnedRecord(layout: *const record.Layout, dest: [*]u8, all
     errdefer allocator.destroy(arena);
     arena.* = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
-    try decodeRecord(layout, dest, arena.allocator(), input, options);
+    try @call(if (x86_fast) .never_inline else .auto, decodeRecord, .{ layout, dest, arena.allocator(), input, options });
     return arena;
 }
 
@@ -462,7 +467,14 @@ pub const Parser = struct {
             '"' => return .{ .string = try self.parseStringAlloc() },
             't', 'f' => return .{ .bool = try self.parseBool() },
             'n' => return if (self.consumeNull()) .null else error.UnexpectedToken,
-            '[', '{' => return self.customValue(json.Value),
+            '[', '{' => {
+                // Keep the common shallow case on this cursor. Hand very deep
+                // subtrees to the iterative scanner to bound stack usage.
+                if (self.record_depth >= 32) return self.customValue(json.Value);
+                self.record_depth += 1;
+                defer self.record_depth -= 1;
+                return self.dynamicContainer();
+            },
             else => {
                 const number = try self.parseNumberLikeSlice();
                 if (!self.options.parse_numbers) return .{ .number_string = try self.allocator.dupe(u8, number) };
@@ -473,8 +485,45 @@ pub const Parser = struct {
         }
     }
 
+    fn dynamicContainer(self: *Parser) json.ParseError(json.Scanner)!json.Value {
+        const is_array = self.input[self.pos] == '[';
+        const end: u8 = if (is_array) ']' else '}';
+        self.pos += 1;
+        self.skipWhitespace();
+        var result: json.Value = if (is_array) .{ .array = json.Array.init(self.allocator) } else .{ .object = .empty };
+        if (self.consume(end)) return result;
+        while (true) {
+            if (is_array) {
+                try result.array.append(try self.dynamic());
+            } else {
+                // Value owns its strings even when the enclosing record borrows.
+                const name = try self.key();
+                const key_bytes = switch (name) {
+                    .allocated => |bytes| bytes,
+                    .direct => |bytes| try self.allocator.dupe(u8, bytes),
+                };
+                // The scanner validates discarded duplicate values as well.
+                const value = try self.dynamic();
+                const entry = try result.object.getOrPut(self.allocator, key_bytes);
+                if (entry.found_existing and self.options.duplicate_field_behavior == .@"error") return error.DuplicateField;
+                if (!entry.found_existing or self.options.duplicate_field_behavior == .use_last) entry.value_ptr.* = value;
+            }
+            self.skipWhitespace();
+            if (self.consume(end)) return result;
+            if (!self.consume(',')) return error.SyntaxError;
+            self.skipWhitespace();
+        }
+    }
+
     pub fn readNested(self: *Parser, comptime T: type) json.ParseError(json.Scanner)!T {
         if (T == json.Value) return self.dynamic();
+        // Only generated unions with a value-based scanner hook opt in.
+        if (comptime @typeInfo(T) == .@"union" and @hasDecl(T, "openApiValueUnion") and T.openApiValueUnion) {
+            var options = self.options;
+            options.allocate = self.allocate_strings;
+            options.max_value_len = self.max_value_len;
+            return T.jsonParseFromValue(self.allocator, try self.dynamic(), options);
+        }
         if (comptime mapValue(T)) |V| return self.readMap(V);
         if (comptime @typeInfo(T) == .pointer and record.collection(T)) {
             const Child = @typeInfo(T).pointer.child;
@@ -868,30 +917,42 @@ pub const Parser = struct {
         }
     }
 
-    // A validated decimal of at most seven digits has an exactly representable
-    // numerator and power of ten in both f32 and f64. Round only the division.
+    // Validate and accumulate short decimals in the same pass. Up to seven
+    // digits fit exactly in both f32 and f64, including the power of ten.
+    // Leave the cursor untouched for quoted, long or exponential numbers.
     fn vectorNumber(self: *Parser, comptime T: type) json.ParseError(json.Scanner)!T {
-        if (self.atEnd() or self.input[self.pos] == '"') return self.parseFloat(T);
-        const token = try self.parseNumberLikeSlice();
-        const negative = token[0] == '-';
-        const digits = token[@intFromBool(negative)..];
-        if (digits.len <= 8) fast: {
-            var numerator: u32 = 0;
-            var denominator: u32 = 1;
-            var fractional = false;
-            for (digits) |c| {
-                if (c == '.') {
-                    fractional = true;
-                } else if (std.ascii.isDigit(c)) {
-                    numerator = numerator * 10 + (c - '0');
-                    if (fractional) denominator *= 10;
-                } else break :fast;
+        const src = self.input[self.pos..];
+        if (src.len == 0) return error.UnexpectedEndOfInput;
+        const negative = src[0] == '-';
+        const first: usize = @intFromBool(negative);
+        if (first >= src.len or !std.ascii.isDigit(src[first])) return self.parseFloat(T);
+        var i = first + 1;
+        var numerator: u32 = src[first] - '0';
+        if (numerator != 0) {
+            while (i < src.len and std.ascii.isDigit(src[i])) : (i += 1) {
+                if (i - first == 7) return self.parseFloat(T);
+                numerator = numerator * 10 + (src[i] - '0');
             }
-            if (digits.len == 8 and !fractional) break :fast;
-            const value = @as(T, @floatFromInt(numerator)) / @as(T, @floatFromInt(denominator));
-            return if (negative) -value else value;
         }
-        return std.fmt.parseFloat(T, token);
+        var denominator: u32 = 1;
+        if (i < src.len and src[i] == '.') {
+            i += 1;
+            const fraction = i;
+            while (i < src.len and std.ascii.isDigit(src[i])) : (i += 1) {
+                if (i - first == 8) return self.parseFloat(T);
+                numerator = numerator * 10 + (src[i] - '0');
+                denominator *= 10;
+            }
+            if (i == fraction) return error.UnexpectedToken;
+        }
+        if (i < src.len) switch (src[i]) {
+            ',', ']', ' ', '\n', '\r', '\t' => {},
+            else => return self.parseFloat(T),
+        };
+        if (i > self.max_value_len) return error.ValueTooLong;
+        self.pos += i;
+        const value = @as(T, @floatFromInt(numerator)) / @as(T, @floatFromInt(denominator));
+        return if (negative) -value else value;
     }
 
     fn parseSlice(self: *Parser, comptime T: type, comptime Child: type, comptime nested: bool) json.ParseError(json.Scanner)!T {
@@ -1169,7 +1230,8 @@ pub const Parser = struct {
 
     fn startsWith(self: *const Parser, comptime needle: []const u8) bool {
         if (self.pos + needle.len > self.input.len) return false;
-        // Compare null, true or false with a single fixed-width load.
+        if (x86_fast) return std.mem.eql(u8, self.input[self.pos .. self.pos + needle.len], needle);
+        // Compare the complete null, true or false literal at its known width.
         const Word = @Int(.unsigned, needle.len * 8);
         const input = self.input[self.pos..][0..needle.len];
         return std.mem.readInt(Word, input, .little) == comptime std.mem.readInt(Word, needle[0..needle.len], .little);

@@ -7,6 +7,19 @@
   "paths": {},
   "components": {
     "schemas": {
+      "Point": {
+        "type": "object",
+        "properties": {"x": {"type": "integer"}, "y": {"type": "integer"}},
+        "required": ["x", "y"]
+      },
+      "PointBatch": {
+        "type": "object",
+        "properties": {
+          "dataPoints": {"type": "array", "items": {"$ref": "#/components/schemas/Point"}},
+          "annotations": {"type": "array", "items": {"$ref": "#/components/schemas/SharedFields"}}
+        },
+        "required": ["dataPoints"]
+      },
       "SharedFields": {
         "type": "object",
         "properties": {

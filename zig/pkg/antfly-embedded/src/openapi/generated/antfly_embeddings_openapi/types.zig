@@ -535,6 +535,7 @@ pub const IndexEmbedderConfig = union(enum) {
         };
     }
 
+    pub const openApiValueUnion = true;
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
         const value = try std.json.innerParse(std.json.Value, allocator, source, options);
         return try jsonParseFromValue(allocator, value, options);
@@ -550,15 +551,15 @@ pub const IndexEmbedderConfig = union(enum) {
             else => return error.UnexpectedToken,
         };
         return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {
-            .cloudflare_embedder_config => .{ .cloudflare_embedder_config = try std.json.parseFromValueLeaky(CloudflareEmbedderConfig, allocator, source, options) },
-            .ollama_embedder_config => .{ .ollama_embedder_config = try std.json.parseFromValueLeaky(OllamaEmbedderConfig, allocator, source, options) },
-            .open_ai_embedder_config => .{ .open_ai_embedder_config = try std.json.parseFromValueLeaky(OpenAIEmbedderConfig, allocator, source, options) },
-            .open_router_embedder_config => .{ .open_router_embedder_config = try std.json.parseFromValueLeaky(OpenRouterEmbedderConfig, allocator, source, options) },
-            .bedrock_embedder_config => .{ .bedrock_embedder_config = try std.json.parseFromValueLeaky(BedrockEmbedderConfig, allocator, source, options) },
-            .cohere_embedder_config => .{ .cohere_embedder_config = try std.json.parseFromValueLeaky(CohereEmbedderConfig, allocator, source, options) },
-            .google_embedder_config => .{ .google_embedder_config = try std.json.parseFromValueLeaky(GoogleEmbedderConfig, allocator, source, options) },
-            .vertex_embedder_config => .{ .vertex_embedder_config = try std.json.parseFromValueLeaky(VertexEmbedderConfig, allocator, source, options) },
-            .antfly_embedder_config => .{ .antfly_embedder_config = try std.json.parseFromValueLeaky(AntflyEmbedderConfig, allocator, source, options) },
+            .cloudflare_embedder_config => .{ .cloudflare_embedder_config = try openApiReadValue(CloudflareEmbedderConfig, allocator, source, options) },
+            .ollama_embedder_config => .{ .ollama_embedder_config = try openApiReadValue(OllamaEmbedderConfig, allocator, source, options) },
+            .open_ai_embedder_config => .{ .open_ai_embedder_config = try openApiReadValue(OpenAIEmbedderConfig, allocator, source, options) },
+            .open_router_embedder_config => .{ .open_router_embedder_config = try openApiReadValue(OpenRouterEmbedderConfig, allocator, source, options) },
+            .bedrock_embedder_config => .{ .bedrock_embedder_config = try openApiReadValue(BedrockEmbedderConfig, allocator, source, options) },
+            .cohere_embedder_config => .{ .cohere_embedder_config = try openApiReadValue(CohereEmbedderConfig, allocator, source, options) },
+            .google_embedder_config => .{ .google_embedder_config = try openApiReadValue(GoogleEmbedderConfig, allocator, source, options) },
+            .vertex_embedder_config => .{ .vertex_embedder_config = try openApiReadValue(VertexEmbedderConfig, allocator, source, options) },
+            .antfly_embedder_config => .{ .antfly_embedder_config = try openApiReadValue(AntflyEmbedderConfig, allocator, source, options) },
         };
     }
 
@@ -863,6 +864,51 @@ fn openApiParseObject(comptime T: type, comptime openapi_fields: anytype, alloca
     return result;
 }
 
+// All generated value readers share the same dispatch, including union
+// alternatives. Preserve std.json's optional and tuple semantics.
+inline fn openApiReadValue(comptime T: type, allocator: std.mem.Allocator, value: std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError!T {
+    const optional = @typeInfo(T) == .optional;
+    if (optional and value == .null) return null;
+    const Child = if (optional) @typeInfo(T).optional.child else T;
+    const custom = switch (@typeInfo(Child)) {
+        .@"struct" => |info| !info.is_tuple and std.meta.hasFn(Child, "jsonParseFromValue"),
+        .@"union", .@"enum" => std.meta.hasFn(Child, "jsonParseFromValue"),
+        else => false,
+    };
+    if (custom) return try Child.jsonParseFromValue(allocator, value, options);
+    if (comptime @typeInfo(Child) == .@"struct") {
+        const info = @typeInfo(Child).@"struct";
+        if (comptime !info.is_tuple and info.layout == .auto and !custom and @sizeOf(Child) != 0) {
+            const fields = comptime blk: {
+                var result: [info.field_names.len]struct { []const u8, []const u8, bool } = undefined;
+                for (info.field_names, 0..) |name, i| result[i] = .{ name, name, false };
+                break :blk result;
+            };
+            return try openApiParseObjectFromValue(Child, fields, allocator, value, options);
+        }
+    }
+    if (comptime @typeInfo(Child) == .pointer) {
+        const ptr = @typeInfo(Child).pointer;
+        const E = ptr.child;
+        if (comptime ptr.size == .slice and ptr.sentinel() == null and E != u8 and @sizeOf(E) != 0) {
+            if (value != .array) return error.UnexpectedToken;
+            const items = value.array.items;
+            const data = try openApiValueArray(.of(E), @sizeOf(E), OpenApiValueField.reader(E), allocator, items, options);
+            return @as([*]E, @ptrCast(data.ptr))[0..items.len];
+        }
+    }
+    return try std.json.innerParseFromValue(Child, allocator, value, options);
+}
+
+// Allocate once and share the element loop across slices with equal alignment.
+noinline fn openApiValueArray(comptime alignment: std.mem.Alignment, stride: usize, read: @FieldType(OpenApiValueField, "read"), allocator: std.mem.Allocator, items: []const std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError![]align(alignment.toByteUnits()) u8 {
+    const len = std.math.mul(usize, stride, items.len) catch return error.OutOfMemory;
+    const bytes = try allocator.alignedAlloc(u8, alignment, len);
+    errdefer allocator.free(bytes);
+    for (items, 0..) |item, i| try read(bytes.ptr + i * stride, allocator, item, options);
+    return bytes;
+}
+
 const OpenApiValueField = struct {
     name: []const u8,
     offset: usize,
@@ -872,21 +918,7 @@ const OpenApiValueField = struct {
     fn reader(comptime Field: type) @FieldType(OpenApiValueField, "read") {
         return struct {
             fn read(dest: [*]u8, allocator: std.mem.Allocator, value: std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError!void {
-                // Elide the optional wrapper and delegate custom types directly
-                // to the same hook used by innerParseFromValue.
-                const optional = @typeInfo(Field) == .optional;
-                const Child = if (optional) @typeInfo(Field).optional.child else Field;
-                const custom = switch (@typeInfo(Child)) {
-                    .@"struct" => |info| !info.is_tuple and std.meta.hasFn(Child, "jsonParseFromValue"),
-                    .@"union", .@"enum" => std.meta.hasFn(Child, "jsonParseFromValue"),
-                    else => false,
-                };
-                const parsed: Field = if (optional and value == .null)
-                    null
-                else if (custom)
-                    try Child.jsonParseFromValue(allocator, value, options)
-                else
-                    try std.json.innerParseFromValue(Child, allocator, value, options);
+                const parsed = try openApiReadValue(Field, allocator, value, options);
                 if (@sizeOf(Field) != 0) {
                     const field: *Field = @ptrCast(@alignCast(dest));
                     field.* = parsed;

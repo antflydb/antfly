@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const ant_json = @import("antfly-json");
 const join_planning = @import("join_planning.zig");
 const RouteBudget = @import("table_router.zig").RouteBudget;
 const CancellationToken = @import("antfly_cancellation").CancellationToken;
@@ -640,7 +641,7 @@ pub fn combineFilterQueryWithRowFilterJson(
     existing_filter_query: anytype,
     row_filter_json: []const u8,
 ) !std.json.Value {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, row_filter_json, .{}) catch return error.InvalidQueryRequest;
+    var parsed = ant_json.parseFromSlice(ant_json.Value, alloc, row_filter_json, .{}) catch return error.InvalidQueryRequest;
     defer parsed.deinit();
     const Optional = @TypeOf(existing_filter_query);
     const Child = @typeInfo(Optional).optional.child;
@@ -649,7 +650,7 @@ pub fn combineFilterQueryWithRowFilterJson(
     }
     if (existing_filter_query) |raw| {
         if (comptime @hasField(Child, "bytes")) {
-            const existing = std.json.parseFromSlice(std.json.Value, alloc, raw.bytes, .{}) catch return error.InvalidQueryRequest;
+            const existing = ant_json.parseFromSlice(ant_json.Value, alloc, raw.bytes, .{}) catch return error.InvalidQueryRequest;
             defer existing.deinit();
             return try combineFilterQueryValues(alloc, existing.value, parsed.value);
         }
@@ -4640,7 +4641,7 @@ fn executeRightJoinLookupQuery(
         defer lookup.deinit(alloc);
         try ctx.ensureExecutionDeadline();
 
-        var stored = std.json.parseFromSlice(std.json.Value, alloc, lookup.json, .{}) catch return error.InternalFailure;
+        var stored = ant_json.parseFromSlice(ant_json.Value, alloc, lookup.json, .{}) catch return error.InternalFailure;
         defer stored.deinit();
 
         var hit_obj = std.json.ObjectMap.empty;
@@ -5128,7 +5129,7 @@ fn executeRightJoinQueryParsedAlloc(
     defer alloc.free(right_json);
 
     try ctx.ensureExecutionDeadline();
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, right_json, .{}) catch return error.InternalFailure;
+    var parsed = ant_json.parseFromSlice(ant_json.Value, alloc, right_json, .{}) catch return error.InternalFailure;
     errdefer parsed.deinit();
     try ctx.ensureExecutionDeadline();
     return parsed;
@@ -5330,7 +5331,7 @@ fn supportedJoinFiltersFromOpenApi(
     var scratch = std.heap.ArenaAllocator.init(alloc);
     defer scratch.deinit();
     const a = scratch.allocator();
-    const legacy = if (value.filter_query) |query| try std.json.parseFromSliceLeaky(std.json.Value, a, query.bytes, .{}) else null;
+    const legacy = if (value.filter_query) |query| try ant_json.parseFromSliceLeaky(ant_json.Value, a, query.bytes, .{}) else null;
     const structured = if (value.query) |query| try query_contract.joinMembershipFilter(a, query) else null;
     var filter_query: ?std.json.Value = if (structured) |filter|
         try combineFilterQueryValues(alloc, legacy, filter)
@@ -5357,7 +5358,7 @@ pub fn rewriteJoinedBaseQueryBodyAlloc(
     // intentionally distinguishes those states (notably for graph_queries).
     // Mutate the admitted JSON envelope so every unrelated presence bit is
     // preserved exactly.
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    var parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, body, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidQueryRequest;
 
@@ -6544,7 +6545,7 @@ fn buildSupportedJoinClauseValue(
         try read.validate(join.right_table);
         const encoded = try std.json.Stringify.valueAlloc(alloc, read, .{});
         defer alloc.free(encoded);
-        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, encoded, .{});
+        const parsed = try ant_json.parseFromSlice(ant_json.Value, alloc, encoded, .{});
         defer parsed.deinit();
         try putOwnedJsonField(alloc, &join_obj, "worker_read", try cloneJsonValue(alloc, parsed.value));
     } else {
@@ -7220,7 +7221,7 @@ fn readGroupJson(ctx: JoinContext, alloc: std.mem.Allocator, source: table_reads
     var response = (try ctx.checkedWorkerReply(alloc, source.queryGroupLocal(alloc, group_id, table, req.*, .read_index))) orelse return null;
     defer response.deinit(alloc);
     if (req.identity_read_generation == null) req.identity_read_generation = response.identity_read_generation;
-    return std.json.parseFromSlice(std.json.Value, alloc, response.json, .{}) catch error.InternalFailure;
+    return ant_json.parseFromSlice(ant_json.Value, alloc, response.json, .{}) catch error.InternalFailure;
 }
 
 fn appendGroupLocalJoinHits(

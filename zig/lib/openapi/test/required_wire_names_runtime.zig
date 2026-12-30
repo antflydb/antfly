@@ -123,3 +123,25 @@ test "generated scanner handles escaped keys and validates discarded duplicates"
         \\{"toolUseId":"first","toolUseId":false}
     , .{ .duplicate_field_behavior = .use_first }));
 }
+
+test "shared value arrays validate plain and custom records and unwind partial allocations" {
+    const Check = struct {
+        fn run(a: std.mem.Allocator) !void {
+            const tree = try std.json.parseFromSlice(std.json.Value, a,
+                \\{"dataPoints":[{"x":1,"y":2},{"x":3,"y":4}],"annotations":[{"toolUseId":"id","values":["a","b"]}]}
+            , .{});
+            defer tree.deinit();
+            const batch = try std.json.parseFromValue(types.PointBatch, a, tree.value, .{});
+            defer batch.deinit();
+            try std.testing.expectEqual(4, batch.value.data_points[1].y);
+            try std.testing.expectEqualStrings("b", batch.value.annotations.?[0].values[1]);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Check.run, .{});
+    const a = std.testing.allocator;
+    const invalid = try std.json.parseFromSlice(std.json.Value, a,
+        \\{"dataPoints":[{"x":1,"y":2},{"x":3}]}
+    , .{});
+    defer invalid.deinit();
+    try std.testing.expectError(error.MissingField, std.json.parseFromValue(types.PointBatch, a, invalid.value, .{}));
+}

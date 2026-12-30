@@ -44,6 +44,7 @@ pub const TypeGenerator = struct {
     optional_nullable_type_name: ?[]const u8 = null,
     uses_optional_nullable: bool = false,
     uses_presence_aware_object: bool = false,
+    uses_value_reader: bool = false,
     uses_shared_writer: bool = false,
     type_names_initialized: bool = false,
 
@@ -113,7 +114,7 @@ pub const TypeGenerator = struct {
             try self.w.raw(@embedFile("object_writer.zig.txt"));
             try self.w.blank();
         }
-        if (self.uses_presence_aware_object) {
+        if (self.uses_presence_aware_object or self.uses_optional_nullable or self.uses_value_reader) {
             try self.emitPresenceAwareObjectHelpers();
             try self.w.blank();
         }
@@ -167,7 +168,7 @@ pub const TypeGenerator = struct {
         try self.w.line("pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {{", .{});
         self.w.indent();
         try self.w.line("if (source == .null) return .null_value;", .{});
-        try self.w.line("return .{{ .value = try std.json.parseFromValueLeaky(T, allocator, source, options) }};", .{});
+        try self.w.line("return .{{ .value = try openApiReadValue(T, allocator, source, options) }};", .{});
         self.w.dedent();
         try self.w.line("}}", .{});
         try self.w.blank();
@@ -189,8 +190,10 @@ pub const TypeGenerator = struct {
     }
 
     fn emitPresenceAwareObjectHelpers(self: *TypeGenerator) !void {
-        try self.w.raw(@embedFile("object_reader.zig.txt"));
-        try self.w.blank();
+        if (self.uses_presence_aware_object) {
+            try self.w.raw(@embedFile("object_reader.zig.txt"));
+            try self.w.blank();
+        }
         try self.w.raw(@embedFile("object_value_reader.zig.txt"));
         try self.w.blank();
 
@@ -1237,6 +1240,7 @@ pub const TypeGenerator = struct {
 
             try self.w.blank();
 
+            try self.w.line("pub const openApiValueUnion = true;", .{});
             try self.w.line("pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {{", .{});
             self.w.indent();
             try self.w.line("const value = try std.json.innerParse(std.json.Value, allocator, source, options);", .{});
@@ -1246,13 +1250,14 @@ pub const TypeGenerator = struct {
 
             try self.w.blank();
 
+            self.uses_value_reader = true;
             try self.w.line("pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {{", .{});
             self.w.indent();
             try self.w.line("if (source != .object) return error.UnexpectedToken;", .{});
             try self.w.line("const disc_val = source.object.get(\"{s}\") orelse {{", .{disc.property_name});
             self.w.indent();
             if (fallback_variant) |fallback| {
-                try self.w.line("return .{{ .{s} = try std.json.parseFromValueLeaky({s}, allocator, source, options) }};", .{ fallback.field, fallback.zig_type });
+                try self.w.line("return .{{ .{s} = try openApiReadValue({s}, allocator, source, options) }};", .{ fallback.field, fallback.zig_type });
             } else {
                 try self.w.line("return error.MissingField;", .{});
             }
@@ -1269,7 +1274,7 @@ pub const TypeGenerator = struct {
             try self.w.line("return switch (variant_tags.get(disc_str) orelse return error.UnexpectedToken) {{", .{});
             self.w.indent();
             for (variants.items) |v| {
-                try self.w.line(".{s} => .{{ .{s} = try std.json.parseFromValueLeaky({s}, allocator, source, options) }},", .{ v.field, v.field, v.zig_type });
+                try self.w.line(".{s} => .{{ .{s} = try openApiReadValue({s}, allocator, source, options) }},", .{ v.field, v.field, v.zig_type });
             }
             self.w.dedent();
             try self.w.line("}};", .{});
@@ -1517,7 +1522,7 @@ pub const TypeGenerator = struct {
 
         try self.w.line("fn parseStructuralVariant(comptime T: type, allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !?*T {{", .{});
         self.w.indent();
-        try self.w.line("const parsed = std.json.parseFromValueLeaky(T, allocator, source, options) catch |err| switch (err) {{", .{});
+        try self.w.line("const parsed = openApiReadValue(T, allocator, source, options) catch |err| switch (err) {{", .{});
         self.w.indent();
         try self.w.line("error.OutOfMemory => return err,", .{});
         try self.w.line("else => return null,", .{});
@@ -1603,6 +1608,7 @@ pub const TypeGenerator = struct {
                 try self.w.blank();
             }
 
+            try self.w.line("pub const openApiValueUnion = true;", .{});
             try self.w.line("pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {{", .{});
             self.w.indent();
             try self.w.line("const value = try std.json.innerParse(std.json.Value, allocator, source, options);", .{});
@@ -1612,6 +1618,7 @@ pub const TypeGenerator = struct {
 
             try self.w.blank();
 
+            self.uses_value_reader = true;
             try self.w.line("pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {{", .{});
             self.w.indent();
             try self.w.line("if (source != .object) return error.UnexpectedToken;", .{});
@@ -2600,7 +2607,7 @@ test "discriminated union emits raw fast path and one optional-discriminator fal
     try std.testing.expect(std.mem.indexOf(u8, output, "const DiscriminatorProbe = union(enum)") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "kind: DiscriminatorProbe = .missing") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, ".legacy = try std.json.parseFromSliceLeaky(Legacy") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, ".legacy = try std.json.parseFromValueLeaky(Legacy") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, ".legacy = try openApiReadValue(Legacy") != null);
 }
 
 test "undiscriminated recursive oneOf generates structural union" {
