@@ -2382,7 +2382,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     };
     const provider_default_filters = &.{ "audio runtime", "bearer auth header cache provider defaults" };
     const common_secrets_filters = &.{ "common.secrets.test.", "file secret store", "bearer auth header cache", "remote content runtime", "secret contract", "secret record" };
-    const lib_common_default_filters = [_][]const u8{ "provider registry", "std http listener", "std http executor", "threaded connector", "health server", "runtime lifecycle" };
+    const lib_common_default_filters = [_][]const u8{ "provider registry", "std http listener", "std http executor", "threaded connector", "health server", "runtime lifecycle", "common.string_pointer_map.", "common.stable_sort." };
     const lib_common_runtime_filters = selectTestFilters(b, &lib_common_default_filters);
     const lib_common_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
@@ -10792,7 +10792,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.result_collectors.",
             "storage.db.materialized_sources.",
             "storage.db.graph_restore_materialization.",
-            "storage.db.string_pointer_map.",
             "storage.db.status_projection.",
             "storage.db.document_collectors.",
             "storage.db.graph_endpoint_resolutions.",
