@@ -2292,7 +2292,9 @@ pub fn servesConfig(config: gpt_mod.Config) bool {
     if (platform.env.getenv("ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR") != null) return platform.env.getenvBool("ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR");
     return switch (config.family) {
         // DeepSeek V4 never reaches here: `supportsSession` declines it.
-        .gemma, .qwen3_vl => true,
+        // Qwen3-VL-2B decodes at 38 tok/s here and 221 on the pipeline's
+        // planned steps (Q4_K_M, M4 Max), with the same 128 tokens.
+        .gemma => true,
         else => false,
     };
 }
