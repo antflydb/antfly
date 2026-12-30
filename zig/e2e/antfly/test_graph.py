@@ -1387,7 +1387,7 @@ def test_hosted_dag_source_rejects_stale_activation_fences(
             for group in groups
         ]
         assert len(rosters) == 2 and rosters[0].isdisjoint(rosters[1]), rosters
-        _seed_cluster_docs_when_writable(
+        seed = _seed_cluster_docs_when_writable(
             cluster, session, table, {"0:root": {}, "z:child": {"parents": "0:root"}}
         )
         base = f"{cluster.data_api_urls[0]}/tables/{table}"
@@ -1403,14 +1403,26 @@ def test_hosted_dag_source_rejects_stale_activation_fences(
         )
         assert response.status_code == 201, (response.text, cluster.debug_logs())
 
+        last_index = None
+
         def queryable():
+            nonlocal last_index
             response = session.get(f"{base}/indexes/links", timeout=5)
+            last_index = (response.status_code, response.text[:4096])
             if response.status_code in (404, 503):
                 return None
             response.raise_for_status()
             return ready_index_status(response.json(), until="queryable")
 
-        assert wait_until(queryable, timeout_s=90), cluster.debug_logs()
+        assert wait_until(queryable, timeout_s=90), (
+            last_index,
+            seed,
+            rosters,
+            owner_link_fault.unknown_attempt,
+            owner_link_fault.stale_acquire,
+            owner_link_fault.failed_responses()[-8:],
+            cluster.debug_logs(),
+        )
         assert owner_link_fault.unknown_attempt == (409, "GraphConstraintNotReady")
         assert owner_link_fault.stale_acquire == (409, "GraphConstraintRevisionChanged")
 

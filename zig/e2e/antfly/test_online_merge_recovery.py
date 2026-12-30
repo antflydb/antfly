@@ -2028,6 +2028,7 @@ class DagActivationFenceProbe(OwnerLinkFault):
     def __init__(self, window):
         super().__init__(window)
         self.acquires = {}
+        self.probed = set()
         self.unknown_attempt = None
         self.stale_acquire = None
 
@@ -2042,15 +2043,20 @@ class DagActivationFenceProbe(OwnerLinkFault):
         attempt = tuple(command["fence"]["activation"])
         key = (path, attempt)
         if before and action == "acquire":
-            with self.lock:
-                if key in self.acquires:
-                    return
-                self.acquires[key] = body
             # The real request supplies the receiver, route and source cut.
             # Only the attempt identity changes, so admission can distinguish
             # an absent authority record from an invalid route.
             other = list(attempt)
             other[0] ^= 1
+            with self.lock:
+                if key in self.probed:
+                    return
+                # A placement follower may relay either request through a
+                # second proxy. Flipping the synthetic attempt again would
+                # submit a valid acquire before the real one. Keep both keys
+                # marked even after release consumes the saved body.
+                self.probed.update((key, (path, tuple(other))))
+                self.acquires[key] = body
             probe = {
                 "sync_level": "write",
                 "_merge_checkpoint": {"kind": "dag_source_fence_v1"},
@@ -2071,6 +2077,43 @@ class DagActivationFenceProbe(OwnerLinkFault):
                 with send(acquire) as response:
                     with self.lock:
                         self.stale_acquire = (response.status_code, response.text)
+
+
+def test_dag_activation_probe_does_not_probe_its_own_forwarded_requests():
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    fault = DagActivationFenceProbe("dag_activation_source_fences")
+    path = "/internal/groups/7/batch-routed-v1"
+    original = [1] * 32
+    seen = []
+
+    def payload(action):
+        return json.dumps(
+            {"_dag_source_fence": {"action": action, "fence": {"activation": original}}}
+        ).encode()
+
+    def relay(body):
+        routed = parse_owner_control(body, path)
+        attempt = routed["_dag_source_fence"]["fence"]["activation"]
+        seen.append(attempt)
+        # A follower sends the same request through another voter proxy.
+        fault.probe(routed, body, relay, before=True)
+        code = (
+            "GraphConstraintRevisionChanged"
+            if attempt == original
+            else "GraphConstraintNotReady"
+        )
+        return nullcontext(SimpleNamespace(status_code=409, text=code))
+
+    acquire, release = payload("acquire"), payload("release")
+    fault.probe(parse_owner_control(acquire, path), acquire, relay, before=True)
+    assert seen == [[0, *original[1:]]]
+    fault.probe(parse_owner_control(release, path), release, relay, before=False)
+    assert seen == [[0, *original[1:]], original]
+    assert not fault.acquires
+    assert fault.unknown_attempt == (409, "GraphConstraintNotReady")
+    assert fault.stale_acquire == (409, "GraphConstraintRevisionChanged")
 
 
 class BackupReplyFault(OwnerLinkFault):
