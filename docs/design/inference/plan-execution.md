@@ -18808,7 +18808,12 @@ plus planned decode, "whole-model" is the non-plan compiled route):
 
 bin6 ran on stinkbug, bin7 on wolfspider: two interleaved rounds at 4k and
 18k, one at 124k.
-PENDINGN5
+Five more interleaved rounds on bin7 (medians, ms; ids identical): E2B 18k
+2966 against 3036; E4B 4k 1825 against 1810; E4B 18k 9322 against 9295.
+E4B was 0.3–0.8% behind. Three interleaved 18k pairs with the Q4_0
+pair-activation mm kernel on E4B's gated FFN shape (2560 → 10240) gave
+9261/9255/9265 against 9539/9313/9307 without it, with the same ids, so
+0e78580016 makes it E4B's default as it is E2B's.
 
 Decode is unchanged by this work: E2B 4k 139.0/144.3 against
 144.1/143.6 tok/s, E4B 18k 81.2/81.3 against 80.9/77.8.
