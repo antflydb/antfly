@@ -411,9 +411,14 @@ fn foldedRoundForward(
     errdefer for (out.choice_tokens) |token| if (token) |t| plan.inner.free(t);
 
     // Drafts: each queries the newest token's position over the rows
-    // before it.
+    // before it, the rows the target has written (`read_rows`); the newest
+    // token's own row is the verify's first write. Reading `start + 1` rows
+    // took that unwritten (or rejected) row, which a window ring cannot
+    // serve (`RingKvRequiresPagedAttention`) and full history served from a
+    // host gather.
     var draft_view = cache.*;
     draft_view.positions = start - 1;
+    draft_view.read_rows = start;
     const draft_ctx = gpt_arch.DecodeContext{ .total_sequence_len = start + 1, .query_sequence_len = 1, .kv_sequence_len = start + 1, .plain_kv = &draft_view };
     var chain: CT = if (activation_in) |seed| try plan.adoptAs(seed, activation_role) else undefined;
     var owns_chain = false;
