@@ -77,16 +77,6 @@ fn captureParamTraceIndex(ctx: *context_mod.CudaContext) ?usize {
     return index;
 }
 
-// Kept switchable so the shape-specialized encoder prefill path can be
-// validated directly against the generic implementation on a given GPU.
-fn bertPrefillAttentionEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_BERT_PREFILL_ATTENTION", true);
-}
-
-fn bertPrefillAttentionQueryTilingEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_BERT_PREFILL_ATTENTION_Q8", true);
-}
-
 const BertPrefillAttentionMode = enum {
     generic,
     exact,
@@ -103,10 +93,6 @@ fn parseBertPrefillAttentionMode(value: []const u8) ?BertPrefillAttentionMode {
 // `exact` is the production default (16 query rows per block); `exact_q8`
 // takes 8, `generic` the dense rows.
 fn bertPrefillAttentionMode() BertPrefillAttentionMode {
-    if (!bertPrefillAttentionEnabled()) return .generic;
-    if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_BERT_PREFILL_ATTENTION_MODE")) |value| {
-        return parseBertPrefillAttentionMode(value) orelse .exact;
-    }
     return .exact;
 }
 
@@ -8646,7 +8632,7 @@ pub const KernelModule = struct {
         const exact_shape = !causal and !has_mask and bias_mode == 0 and head_major and seq_len == 256 and head_dim == 64;
         if (attention_mode == .exact and exact_shape and self.attention_exact_query_tile16_f32_d64 != null) {
             try self.launchExactAttention(comptime attention_unmasked.exactQueryTile(16), self.attention_exact_query_tile16_f32_d64, ctx, dst, q, k, v, batch, num_heads);
-        } else if (attention_mode != .generic and bertPrefillAttentionQueryTilingEnabled() and exact_shape and self.attention_exact_query_tile8_f32_d64 != null) {
+        } else if (attention_mode != .generic and exact_shape and self.attention_exact_query_tile8_f32_d64 != null) {
             try self.launchExactAttention(comptime attention_unmasked.exactQueryTile(8), self.attention_exact_query_tile8_f32_d64, ctx, dst, q, k, v, batch, num_heads);
         } else if (attention_mode != .generic and exact_shape and self.attention_exact_rows_f32_d64 != null) {
             try self.launchExactAttention(attention_unmasked.exact_rows, self.attention_exact_rows_f32_d64, ctx, dst, q, k, v, batch, num_heads);

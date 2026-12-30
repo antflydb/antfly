@@ -367,19 +367,12 @@ pub fn main(init: std.process.Init) !void {
         profile.deinit();
     }
 
-    const attention_validation: ?AttentionValidation = if (opts.validate_specialized_attention) blk: {
-        // Metal keeps one BERT prefill attention route; only CUDA has a
-        // generic arm to compare against.
-        if (opts.backend != .cuda) return error.SpecializedAttentionRequiresCuda;
-        if (opts.seq_len != 256) return error.SpecializedAttentionRequiresSequence256;
-        try setSpecializedAttention(opts.backend, false);
-        const generic = try pipeline.embedTokenized(input_ids, attention_mask, opts.batch, opts.seq_len);
-        defer freeEmbeddings(allocator, generic);
-        try setSpecializedAttention(opts.backend, true);
-        const specialized = try pipeline.embedTokenized(input_ids, attention_mask, opts.batch, opts.seq_len);
-        defer freeEmbeddings(allocator, specialized);
-        break :blk compareEmbeddings(generic, specialized);
-    } else null;
+    // Each backend keeps one BERT prefill attention route, so there is no
+    // generic arm left to validate the specialized one against.
+    const attention_validation: ?AttentionValidation = if (opts.validate_specialized_attention)
+        return error.SpecializedAttentionUnavailable
+    else
+        null;
 
     var debug_backend = try session_factory.getComputeBackend(model.session, allocator);
     defer debug_backend.deinit();
@@ -595,14 +588,6 @@ fn ensureBackendAvailable(backend: BackendChoice) !void {
         native_backend_guard.printFailure(failure);
         return native_backend_guard.raise(failure);
     }
-}
-
-fn setSpecializedAttention(backend: BackendChoice, enabled: bool) !void {
-    const result = switch (backend) {
-        .cuda => setenv("ANTFLY_INFERENCE_CUDA_BERT_PREFILL_ATTENTION", if (enabled) "1" else "0", 1),
-        .native, .metal => return error.SpecializedAttentionRequiresCuda,
-    };
-    if (result != 0) return error.EnvironmentMutationFailed;
 }
 
 fn compareEmbeddings(reference: []const []const f32, candidate: []const []const f32) AttentionValidation {

@@ -1616,7 +1616,7 @@ fn enableFirstTokenTrace() bool {
 }
 
 fn firstTokenTopKTraceCount() usize {
-    return platform.env.getenvUsize("ANTFLY_INFERENCE_GENERATE_FIRST_TOKEN_TOP_K") orelse 0;
+    return 0;
 }
 
 fn enableGemma4MtpDebug() bool {

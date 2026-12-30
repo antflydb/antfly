@@ -7006,7 +7006,7 @@ test "embeddinggemma2 CUDA original grouped Stage output escrow preserves instru
     var audio_observation = @import("../execution/runtime_observation.zig").Scope.init();
     defer audio_observation.deinit();
     const audio_before = try AudioWitness.read(session, control);
-    const qualify_source_grouped = width > 1 and audio_before.source_bf16 and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_SOURCE_GROUPED_GEMM");
+    const qualify_source_grouped = width > 1 and audio_before.source_bf16 and false;
     stage = "prepare first audio cohort";
     const first_audio = try embedAudios(a, session, hf.tokenizer(), clips, options, session.execution_gate, control, null);
     defer {

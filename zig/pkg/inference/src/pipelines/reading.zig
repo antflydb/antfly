@@ -590,7 +590,7 @@ pub const ReadingPipeline = struct {
 
     fn florenceIncrementalRetryEligible(self: *ReadingPipeline, err: anyerror) bool {
         if (session_factory.getFlorenceConfig(self.vision_encoder) == null or nativeFlorenceReadBatchSize() <= 1) return false;
-        return (FlorenceDecoder.AdmissionPolicy{ .cache_disabled = florenceKvCacheDisabled() }).canRetryIncrementally(self.vision_encoder.backend(), err);
+        return (FlorenceDecoder.AdmissionPolicy{ .cache_disabled = false }).canRetryIncrementally(self.vision_encoder.backend(), err);
     }
 
     fn readBatchNativeFlorenceChunked(self: *ReadingPipeline, image_datas: []const []const u8) ![]ReadResult {
@@ -706,8 +706,8 @@ pub const ReadingPipeline = struct {
             .prompt_length = prompt_i32.len,
             .max_length = self.config.max_length,
         }, .{
-            .cache_disabled = florenceKvCacheDisabled(),
-            .prefer_cuda_incremental = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_INCREMENTAL_ADMISSION"),
+            .cache_disabled = false,
+            .prefer_cuda_incremental = false,
         });
         run_permit = admitted.permit;
         const incremental_admission = admitted.storage == .incremental;
@@ -753,7 +753,7 @@ pub const ReadingPipeline = struct {
 
         const decode_start = nowNs();
         const backend = self.vision_encoder.backend();
-        if ((backend == .native or backend == .cuda or backend == .metal) and !florenceKvCacheDisabled()) {
+        if ((backend == .native or backend == .cuda or backend == .metal)) {
             last_read_telemetry.resident_decoder = true;
             last_read_telemetry.kv_cache = true;
             last_read_telemetry.cuda_graph_replay = false;
@@ -1283,7 +1283,7 @@ pub const ReadingPipeline = struct {
             .full_prefix,
         ));
 
-        if (backend == .native and !florenceKvCacheDisabled() and self.config.max_length > 0) {
+        if (backend == .native and self.config.max_length > 0) {
             var source = session_mod.PreparedSource{};
             defer source.deinit();
             const rows = try florence_arch.encoderSequenceLength(florence_cfg, prompt_i64.len);
@@ -1396,10 +1396,10 @@ pub const ReadingPipeline = struct {
         // Incremental KV-cache decode is default-on for every native Florence
         // compute backend; ANTFLY_INFERENCE_FLORENCE_DISABLE_KV_CACHE is the
         // explicit full-prefix kill switch.
-        if (!florenceKvCacheDisabled()) {
+        {
             last_read_telemetry.kv_cache = true;
             last_read_telemetry.cuda_graph_replay = false;
-            last_read_telemetry.cuda_graph_fallback_reason = if (florenceCudaGraphEnabled()) null else "florence_graph_disabled";
+            last_read_telemetry.cuda_graph_fallback_reason = "florence_graph_disabled";
             const decode_start = nowNs();
             if (prepared) |program| {
                 var decoder = PreparedFlorenceDecoder{
@@ -1540,7 +1540,7 @@ pub const ReadingPipeline = struct {
 
             const best_id = blk: {
                 defer recordCachedDecoderHeadEvents(decoder.head_events);
-                break :blk try decoder.selectScalar(suppress_tokens, fused_lm_head_allowed, florenceCudaGraphEnabled());
+                break :blk try decoder.selectScalar(suppress_tokens, fused_lm_head_allowed, false);
             };
             allocator.free(suppress_tokens);
             suppress_tokens_live = false;
@@ -1779,10 +1779,6 @@ fn readProfileEnabled() bool {
     return platform.env.getenvBool("ANTFLY_INFERENCE_READ_PROFILE");
 }
 
-fn florenceKvCacheDisabled() bool {
-    return platform.env.getenvBool("ANTFLY_INFERENCE_FLORENCE_DISABLE_KV_CACHE");
-}
-
 fn florenceDebugStats() bool {
     return platform.env.getenvBool("ANTFLY_INFERENCE_FLORENCE_DEBUG_STATS");
 }
@@ -1832,10 +1828,6 @@ fn logTopLogits(label: []const u8, step: usize, logits: []const f32) void {
     std.log.info("florence-debug {s} step={d}: top=[{d}:{d:.4}, {d}:{d:.4}, {d}:{d:.4}]", .{
         label, step, top_ids[0], top_vals[0], top_ids[1], top_vals[1], top_ids[2], top_vals[2],
     });
-}
-
-fn florenceCudaGraphEnabled() bool {
-    return platform.env.getenvBool("ANTFLY_INFERENCE_FLORENCE_CUDA_GRAPH");
 }
 
 fn recordCachedDecoderHeadEvents(events: FlorenceDecoder.HeadEvents) void {

@@ -3198,20 +3198,7 @@ fn encoderBlock(
 
     const fc1_start = nowNs();
     const fc1_weights = try encoderLinearWeights(cb, layer, "fc1", buf);
-    if (comptime build_options.enable_cuda) {
-        if (cb.kind() == .cuda and platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_BART_FFN")) {
-            errdefer cb.free(attn_normed);
-            const second = try encoderLinearWeights(cb, layer, "fc2", buf);
-            const nw = try encoderLayerWeight(cb, layer, "final_layer_norm.weight", buf);
-            const nb = try encoderLayerWeight(cb, layer, "final_layer_norm.bias", buf);
-            if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.florenceBartFfn(cb, attn_normed, .{ fc1_weights.weight, fc1_weights.bias, second.weight, second.bias, nw, nb }, total, d_model, ffn_dim)) |fused| {
-                errdefer cb.free(fused);
-                if (profile) logFlorenceProfileStep("enc_fused_ffn", layer, fc1_start);
-                cb.free(attn_normed);
-                return fused;
-            }
-        }
-    }
+    if (comptime build_options.enable_cuda) {}
     const fc1 = try cb.linear(attn_normed, fc1_weights.weight, fc1_weights.bias, total, d_model, ffn_dim);
     defer cb.free(fc1);
     const activated = try florenceExactGelu(cb, fc1);
@@ -3271,19 +3258,7 @@ fn decoderBlockSelfOnly(
     cb.free(attn_res);
 
     const fc1_weights = try decoderLinearWeights(cb, layer, "fc1", buf);
-    if (comptime build_options.enable_cuda) {
-        if (cb.kind() == .cuda and platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_BART_FFN")) {
-            errdefer cb.free(attn_normed);
-            const second = try decoderLinearWeights(cb, layer, "fc2", buf);
-            const nw = try decoderLayerWeight(cb, layer, "final_layer_norm.weight", buf);
-            const nb = try decoderLayerWeight(cb, layer, "final_layer_norm.bias", buf);
-            if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.florenceBartFfn(cb, attn_normed, .{ fc1_weights.weight, fc1_weights.bias, second.weight, second.bias, nw, nb }, total, d_model, ffn_dim)) |fused| {
-                errdefer cb.free(fused);
-                cb.free(attn_normed);
-                return fused;
-            }
-        }
-    }
+    if (comptime build_options.enable_cuda) {}
     const fc1 = try cb.linear(attn_normed, fc1_weights.weight, fc1_weights.bias, total, d_model, ffn_dim);
     defer cb.free(fc1);
     const activated = try florenceExactGelu(cb, fc1);
@@ -3404,19 +3379,7 @@ fn decoderBlockWithOptionalCrossCache(
     cb.free(cross_res);
 
     const fc1_weights = try decoderLinearWeights(cb, layer, "fc1", buf);
-    if (comptime build_options.enable_cuda) {
-        if (cb.kind() == .cuda and platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_BART_FFN")) {
-            errdefer cb.free(cross_normed);
-            const second = try decoderLinearWeights(cb, layer, "fc2", buf);
-            const nw = try decoderLayerWeight(cb, layer, "final_layer_norm.weight", buf);
-            const nb = try decoderLayerWeight(cb, layer, "final_layer_norm.bias", buf);
-            if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.florenceBartFfn(cb, cross_normed, .{ fc1_weights.weight, fc1_weights.bias, second.weight, second.bias, nw, nb }, dec_total, d_model, ffn_dim)) |fused| {
-                errdefer cb.free(fused);
-                cb.free(cross_normed);
-                return fused;
-            }
-        }
-    }
+    if (comptime build_options.enable_cuda) {}
     const fc1 = try cb.linear(cross_normed, fc1_weights.weight, fc1_weights.bias, dec_total, d_model, ffn_dim);
     defer cb.free(fc1);
     const activated = try florenceExactGelu(cb, fc1);
@@ -3546,20 +3509,7 @@ fn decoderBlockIncrementalCached(
     profile_stage_start = try profileFlorenceDecoderStageFrameBoundary(cb, "decoder_cross", layer, profile_stage_start);
 
     const fc1_weights = try decoderStepLinearWeights(cb, layer, "fc1", buf, held, "fc1");
-    if (comptime build_options.enable_cuda) {
-        if (cb.kind() == .cuda and platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_BART_FFN")) {
-            const second = try decoderStepLinearWeights(cb, layer, "fc2", buf, held, "fc2");
-            const nw = try decoderLayerWeight(cb, layer, "final_layer_norm.weight", buf);
-            const nb = try decoderLayerWeight(cb, layer, "final_layer_norm.bias", buf);
-            if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.florenceBartFfn(cb, cross_normed, .{ fc1_weights.weight, fc1_weights.bias, second.weight, second.bias, nw, nb }, batch, d_model, ffn_dim)) |fused| {
-                errdefer stepRelease(cb, assigned, fused);
-                _ = try profileFlorenceDecoderStageFrameBoundary(cb, "decoder_ffn", layer, profile_stage_start);
-                stepRelease(cb, assigned, cross_normed);
-                cross_normed_live = false;
-                return fused;
-            }
-        }
-    }
+    if (comptime build_options.enable_cuda) {}
     const fc1 = try stepLinear(cb, assigned, cross_normed, fc1_weights.weight, fc1_weights.bias, batch, d_model, ffn_dim);
     defer stepRelease(cb, assigned, fc1);
     const activated = if (assigned) |schedule| try schedule.execute(&.{fc1}, null) else try florenceExactGelu(cb, fc1);
@@ -3747,8 +3697,6 @@ fn compactSelfCacheRows(
     d_model: usize,
 ) !CT {
     if (batch == 1) return cb.sliceRows2D(allocator, slab, 0, active_len, d_model);
-    if (build_options.enable_cuda and cb.kind() == .cuda and platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_PACKED_SELF_KV"))
-        return compactSelfCacheRowsDevice(cb, slab, batch, capacity, active_len, d_model);
 
     var acc: ?CT = null;
     var acc_rows: usize = 0;

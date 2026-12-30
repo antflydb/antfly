@@ -42,11 +42,11 @@ const cuda_compute = @import("cuda_compute.zig");
 const CudaCompute = cuda_compute.CudaCompute;
 
 pub fn requested() bool {
-    return platform.env.getenvBool("ANTFLY_CUDA_VENDOR_ATTENTION");
+    return false;
 }
 
 fn minRows() usize {
-    return platform.env.getenvUsize("ANTFLY_CUDA_VENDOR_ATTENTION_MIN_ROWS") orelse 128;
+    return 128;
 }
 
 /// The valid key count of each sequence into `lengths` when `mask` is

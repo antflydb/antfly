@@ -125,10 +125,7 @@ fn debertaMaterializedWorkspaceLayoutForShape(batch: usize, seq_len: usize, num_
 }
 
 fn cudaDebertaMaterializedWorkspaceLimitBytes() usize {
-    return if (platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_DEBERTA_MATERIALIZED_WORKSPACE_MB")) |mb|
-        std.math.mul(usize, mb, 1024 * 1024) catch 0
-    else
-        default_deberta_materialized_workspace_limit_bytes;
+    return default_deberta_materialized_workspace_limit_bytes;
 }
 
 fn debertaMaterializedAutoTarget(compute_major: i32, compute_minor: i32) bool {
@@ -254,10 +251,7 @@ fn debertaFusedF32Default(qualified_span_fp32: bool, major: i32, minor: i32) boo
 }
 
 fn cudaDebertaFusedAttentionEnabled(self: *const CudaCompute) bool {
-    return platform.env.getenvBoolDefault(
-        "ANTFLY_CUDA_DEBERTA_FUSED_ATTENTION",
-        debertaFusedF32Default(self.qualified_span_fp32, self.ctx.info.compute_major, self.ctx.info.compute_minor),
-    );
+    return (debertaFusedF32Default(self.qualified_span_fp32, self.ctx.info.compute_major, self.ctx.info.compute_minor));
 }
 
 const CudaDebertaAttentionMode = enum {
@@ -276,10 +270,6 @@ fn parseCudaDebertaAttentionMode(value: []const u8) ?CudaDebertaAttentionMode {
     if (std.ascii.eqlIgnoreCase(value, "generated") or std.ascii.eqlIgnoreCase(value, "generated-tc") or std.ascii.eqlIgnoreCase(value, "tc")) return .generated_tc;
     return null;
 }
-
-const CudaDebertaInvalidModeWarning = struct {
-    var emitted = std.atomic.Value(bool).init(false);
-};
 
 fn debertaAttentionExecutionMode(qualified_span_fp32: bool, qualified_decide_fp32: bool, requested: CudaDebertaAttentionMode) CudaDebertaAttentionMode {
     return if (qualified_span_fp32 or qualified_decide_fp32) .fused_f32 else requested;
@@ -308,21 +298,7 @@ test "qualified FP32 attention policy cannot be overridden by reduced precision 
 }
 
 fn cudaDebertaAttentionMode() CudaDebertaAttentionMode {
-    if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_DEBERTA_ATTENTION_MODE")) |value| {
-        if (parseCudaDebertaAttentionMode(value)) |mode| return mode;
-        if (!CudaDebertaInvalidModeWarning.emitted.swap(true, .monotonic)) {
-            std.log.warn("ignoring invalid ANTFLY_INFERENCE_CUDA_DEBERTA_ATTENTION_MODE='{s}'; using auto", .{value});
-        }
-    }
     return .auto;
-}
-
-/// The generated tensor-core encoder route stays opt-in until its external
-/// Fastino evidence is checked in. This avoids silently trading model quality
-/// for a locally faster schedule while keeping the production auto policy
-/// explicit and testable.
-fn cudaDebertaGeneratedTcAutoEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_CUDA_DEBERTA_GENERATED_TC_AUTO", false);
 }
 
 const CudaDebertaGeneratedTcVariant = enum { auto, m32, m16 };
@@ -334,17 +310,7 @@ fn parseCudaDebertaGeneratedTcVariant(value: []const u8) ?CudaDebertaGeneratedTc
     return null;
 }
 
-const CudaDebertaInvalidVariantWarning = struct {
-    var emitted = std.atomic.Value(bool).init(false);
-};
-
 fn cudaDebertaGeneratedTcVariant() CudaDebertaGeneratedTcVariant {
-    if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_DEBERTA_GENERATED_TC_VARIANT")) |value| {
-        if (parseCudaDebertaGeneratedTcVariant(value)) |variant| return variant;
-        if (!CudaDebertaInvalidVariantWarning.emitted.swap(true, .monotonic)) {
-            std.log.warn("ignoring invalid ANTFLY_INFERENCE_CUDA_DEBERTA_GENERATED_TC_VARIANT='{s}'; using auto", .{value});
-        }
-    }
     return .auto;
 }
 
@@ -436,7 +402,7 @@ pub fn debertaDisentangledAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: C
             return output.intoTensor();
         }
     }
-    if ((attention_mode == .generated_tc or (attention_mode == .auto and cudaDebertaGeneratedTcAutoEnabled())) and seq_len <= 256 and head_dim == 64) {
+    if ((attention_mode == .generated_tc) and seq_len <= 256 and head_dim == 64) {
         const requested_variant = cudaDebertaGeneratedTcVariant();
         const launched_m32 = if (requested_variant != .m16)
             self.kernels.launchDebertaAttentionTcF16(

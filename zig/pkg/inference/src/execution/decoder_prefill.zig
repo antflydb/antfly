@@ -1523,7 +1523,7 @@ pub const Runtime = struct {
                 try self.state.reserveFreshCudaKvCapacity(capacity, limit);
                 std.log.info("cuda_prefill_kv_reservation prompt_tokens={d} capacity_tokens={d}", .{ request.prompt_tokens, capacity });
             } else if (request.generated_tokens > 0 and decoder_storage.cudaWindowConfig(config) and
-                !decoder_storage.slidingTrimForced())
+                true)
             {
                 // Admission budgets a global layer once at the request's
                 // length; growing it by doubling keeps every retired plane

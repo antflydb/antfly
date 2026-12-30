@@ -95,7 +95,7 @@ pub fn cudaWindowConfig(config: Config) bool {
 /// history, zero when the model or the process setting rules it out.
 pub fn cudaWindowRows(config: Config) usize {
     if (comptime !@import("build_options").enable_cuda) return 0;
-    return if (cudaWindowConfig(config) and !slidingTrimForced()) @intCast(config.sliding_window) else 0;
+    return if (cudaWindowConfig(config)) @intCast(config.sliding_window) else 0;
 }
 
 /// Whether a request of `prompt_rows` and `output_rows` may replay its decode
@@ -123,7 +123,7 @@ pub fn cudaWindowEligible(config: Config, request: Request, dtype: pool.KvDType)
     if (comptime !@import("build_options").enable_cuda) return false;
     return dtype == .f16 and cudaWindowConfig(config) and
         !request.prompt_cache and !request.compaction and !request.speculationReadsHistory() and
-        !slidingTrimForced();
+        true;
 }
 
 /// Task policy supplies request eligibility; execution owns the physical choice.
@@ -196,13 +196,9 @@ pub const Request = struct {
 /// rows a planned frame has not run yet, and a pipelined step writes one row
 /// past the host's block table). The CLI and the dev CLI both take it.
 pub fn generationPoolPlan(backend: pool.BackendKind, dtype: pool.KvDType, config: *const Config) pool.KvPoolConfig {
-    var plan = poolPlan(backend, dtype, config, .{ .force_sliding_trim = slidingTrimForced() });
+    var plan = poolPlan(backend, dtype, config, .{ .force_sliding_trim = false });
     if (backend == .metal and @import("decoder_routes.zig").prefersPreparedMediaRuntime(config.*, dtype)) plan.store_cpu_bytes = false;
     return plan;
-}
-
-pub fn slidingTrimForced() bool {
-    return @import("antfly_platform").env.getenvBoolDefault("ANTFLY_INFERENCE_KV_SLIDING_TRIM", false);
 }
 
 pub fn ringRequestEligible(request: Request, sampled_qualified: bool) bool {
@@ -226,7 +222,6 @@ pub fn splitRingRequestEligible(config: Config, request: Request, sampled_qualif
         (!sampled_or_grammar or config.num_local_experts == 0) and
         !@import("../architectures/gemma4_runtime.zig").wholeFramePrefillExplicitlyDisabled() and
         ringRequestEligible(request, sampled_qualified) and
-        !slidingTrimForced() and
         @import("../backends/metal_kv_storage.zig").MetalKvStorage.splitSwaKvRingEnabled();
 }
 
@@ -244,7 +239,6 @@ pub fn routeCapacityPolicy(route: Route, config: Config, request: Request, dtype
 
 test "a CUDA request that owns its KV alone keeps a sliding layer's window, whatever its sampling" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
-    if (slidingTrimForced()) return error.SkipZigTest;
     const config = Config{
         .family = .gemma,
         .hidden_size = 1536,

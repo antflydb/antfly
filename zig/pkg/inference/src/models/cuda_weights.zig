@@ -502,24 +502,22 @@ fn resolveSeq2seqPolicy(architecture: ArchConfig, initial: seq2seq_policy.Seq2se
     // GEMV, F16 tensor-core encoder attention and a half cross cache) unless
     // a switch says otherwise: `ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F16=0` (or the
     // older `ANTFLY_CUDA_WHISPER_F16_WEIGHTS=0`) keeps every stage F32.
-    if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F16") == null) {
+    {
         const enabled = if (platform.env.getenv("ANTFLY_CUDA_WHISPER_F16_WEIGHTS") != null)
             platform.env.getenvBool("ANTFLY_CUDA_WHISPER_F16_WEIGHTS")
         else
             whisperReducedByDefault(architecture.whisper);
         policy.projections = if (enabled) .f16 else .f32;
         policy.residual_sum = enabled;
-        if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_IM2COL") == null) policy.im2col = enabled;
+        policy.im2col = enabled;
         policy.projection_schedule = if (enabled) .rowpair_epilogue else .legacy;
         policy.cross_kv = if (enabled) .f16 else .f32;
         policy.cross_schedule = if (enabled) .split_kv_128 else .legacy;
         policy.encoder_attention = if (enabled) .f16 else .f32;
     }
-    if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_CUDNN") == null and
-        platform.env.getenv("ANTFLY_CUDA_WHISPER_CUDNN") != null)
-    {
+    if (platform.env.getenv("ANTFLY_CUDA_WHISPER_CUDNN") != null) {
         policy.vendor_attention = platform.env.getenvBool("ANTFLY_CUDA_WHISPER_CUDNN");
-        if (policy.vendor_attention and platform.env.getenv("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F16") == null)
+        if (policy.vendor_attention)
             policy.encoder_attention = .f16;
     }
     return policy;
@@ -1074,11 +1072,11 @@ pub fn prepareWithOptions(
     if (cuda_compute.gliner.boundary_inference) std.log.info("gliner_boundary_cuda_arithmetic tensor_core_attention={any} tf32_projections={any}", .{ cuda_compute.gliner.tensor_core_boundary_attention, cuda_compute.tf32_projections });
     cuda_compute.gliner.q8_f16_mirrors = cuda_compute.qualified_decide_q8 or (cuda_compute.gliner.encoder_attention and
         host_weights_owner.decision_identity != null and !host_weights_owner.decision_identity.?.inventory.all_f32 and
-        platform.env.getenvBool("ANTFLY_CUDA_GLINER_1B_Q8_F16_MIRRORS"));
+        false);
     cuda_compute.gliner.q8_f16_attention = cuda_compute.gliner.q8_f16_mirrors and
-        platform.env.getenvBoolDefault("ANTFLY_CUDA_GLINER_1B_Q8_F16_ATTENTION", true);
-    cuda_compute.laya_optimizations = (cuda_profile == .laya or cuda_profile == .gliner25_modern_bert) and platform.env.getenvBoolDefault("ANTFLY_CUDA_LAYA_OPTIMIZATIONS", true);
-    cuda_compute.laya_fusion = cuda_compute.laya_optimizations and platform.env.getenvBoolDefault("ANTFLY_CUDA_LAYA_FUSION", true);
+        true;
+    cuda_compute.laya_optimizations = (cuda_profile == .laya or cuda_profile == .gliner25_modern_bert);
+    cuda_compute.laya_fusion = cuda_compute.laya_optimizations;
     if (a4b_inference != null and !cuda_compute.kernels.hasGemma4A4BResidentQ4_0Primitives()) {
         return error.A4bCudaKernelUnavailable;
     }
@@ -1631,8 +1629,8 @@ test "A4B decode attention is partitioned by key range on the GB10 unless it is 
 
 test "CUDA Whisper takes the reduced seq2seq route unless a switch keeps F32" {
     try built.skipUnlessPayload(.whisper);
-    if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F16") != null or platform.env.getenv("ANTFLY_CUDA_WHISPER_F16_WEIGHTS") != null or
-        platform.env.getenv("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_IM2COL") != null) return error.SkipZigTest;
+    if (platform.env.getenv("ANTFLY_CUDA_WHISPER_F16_WEIGHTS") != null or
+        false) return error.SkipZigTest;
     const Config = @import("whisper.zig").Config;
     const cfg = Config{ .d_model = 384, .encoder_layers = 4, .decoder_layers = 4, .encoder_attention_heads = 6, .decoder_attention_heads = 6, .encoder_ffn_dim = 1536, .decoder_ffn_dim = 1536 };
     const policy = resolveSeq2seqPolicy(.{ .whisper = cfg }, .{});

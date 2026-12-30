@@ -865,7 +865,7 @@ pub fn configureGemma4Dense(self: *CudaCompute, qualified: bool, e4b: bool) !voi
     // algorithm in every layer. Retain a bounded larger set without
     // evicting descriptors that a captured/asynchronous caller may borrow.
     if (self.cublaslt) |*blas| try blas.setPlanCacheCapacity(
-        platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_CUBLASLT_PLAN_CACHE_ENTRIES") orelse 1024,
+        1024,
     );
     self.tuned_route_gates.q4_0_cublas_prefill = true;
     // The qualified 80-token audio prompt benefits below the general
@@ -2350,8 +2350,6 @@ test "Gemma4 CUDA varied prompt GEMM plans remain bounded and reusable" {
     try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var setting = try TestEnvGuard.captureAndClear(a, "ANTFLY_INFERENCE_CUDA_CUBLASLT_PLAN_CACHE_ENTRIES");
-    defer setting.restore(a);
     var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
     defer compute.deinit();
     if (compute.ctx.info.compute_major != 8 or compute.ctx.info.compute_minor != 9 or compute.cublaslt == null) return error.SkipZigTest;
@@ -2402,14 +2400,6 @@ test "Gemma4 CUDA varied prompt GEMM plans remain bounded and reusable" {
             if (pass == 2) try std.testing.expectEqual(hits_before + 12, blas.plan_cache_hits);
         }
     }
-    _ = setenv("ANTFLY_INFERENCE_CUDA_CUBLASLT_PLAN_CACHE_ENTRIES", "128", 1);
-    try compute.configureGemma4Dense(true, true);
-    try std.testing.expectEqual(@as(usize, 128), blas.plan_cache_capacity);
-    _ = setenv("ANTFLY_INFERENCE_CUDA_CUBLASLT_PLAN_CACHE_ENTRIES", "0", 1);
-    try std.testing.expectError(error.CublasLtUnsupported, compute.configureGemma4Dense(true, true));
-    _ = setenv("ANTFLY_INFERENCE_CUDA_CUBLASLT_PLAN_CACHE_ENTRIES", "4097", 1);
-    try std.testing.expectError(error.CublasLtUnsupported, compute.configureGemma4Dense(true, true));
-    try std.testing.expectEqual(@as(usize, 128), blas.plan_cache_capacity);
 }
 
 test "Gemma4 CUDA projector qualification shares GB10 weights without enabling SM89 serving routes" {

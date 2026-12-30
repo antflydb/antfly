@@ -164,7 +164,7 @@ fn optionalFlag(comptime name: [:0]const u8) ?bool {
     return env.getenvBoolDefault(name, false);
 }
 pub fn configured() Policy {
-    var result = automatic(env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_AUTOMATIC", true), .{
+    var result = automatic(true, .{
         .global_gemm = optionalFlag("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_GLOBAL_GEMM"),
         .extended_flash = optionalFlag("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_EXTENDED_FLASH"),
         .packed_projections = optionalFlag("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_PACKED_PROJECTIONS"),
@@ -172,18 +172,18 @@ pub fn configured() Policy {
         .fused_backbone = optionalFlag("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_FUSED_BACKBONE"),
     });
     const experimental = Policy{
-        .source_convolution = if (env.getenvBool("ANTFLY_INFERENCE_CUDA_BF16_CONVOLUTION_GRAPH")) .backend_graph else .legacy,
+        .source_convolution = .legacy,
         .source_bias_workspace = if (env.getenvBool("ANTFLY_INFERENCE_CUDA_SOURCE_BIAS_WORKSPACE_1MIB")) .source_1mib else .funded_capacity,
         .audio_arithmetic = if (@import("../../libraries.zig").Policy.current() == .off) .full_f32 else .source_bf16,
         .matmul_arithmetic = if (@import("../../libraries.zig").Policy.current() == .off) .full_f32 else .bf16_reduced,
         .audio_conv_gemm = env.getenvBool("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_AUDIO_CONV_GEMM"),
         .audio_conv_bf16 = env.getenvBool("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_AUDIO_CONV_BF16"),
         .audio_graph = env.getenvBool("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_AUDIO_GRAPH"),
-        .source_grouped_gemm = env.getenvBool("ANTFLY_INFERENCE_CUDA_SOURCE_GROUPED_GEMM"),
+        .source_grouped_gemm = false,
         .audio_frontend_fused = env.getenvBool("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_AUDIO_FRONTEND_FUSED"),
         .audio_fft = env.getenvBool("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_AUDIO_FFT"),
         .spatial_pool = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_SPATIAL_POOL", false),
-        .tuned_gemm = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_TUNED_GEMM", false),
+        .tuned_gemm = false,
         // GB10, images of 896 and 5,600 pixels: 124 -> 72 ms and 324 -> 272 ms,
         // 145 MiB less device memory, and cosine to PyTorch F32 0.99980 and
         // 0.99953 (PyTorch BF16's own: 0.99978 and 0.99949).
@@ -191,9 +191,9 @@ pub fn configured() Policy {
         .prefix_rf_q64_k64 = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_BF16_PREFIX_ATTENTION", true),
         .prefix_rf_required = env.getenvBool("ANTFLY_INFERENCE_CUDA_BF16_PREFIX_ATTENTION"),
         .native_vision = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_NATIVE_VISION", false),
-        .media_batch = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_MEDIA_BATCH", false),
+        .media_batch = false,
         .fused_vision = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_FUSED_VISION", false),
-        .image_batch = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_IMAGE_BATCH", false),
+        .image_batch = false,
     };
     inline for (@typeInfo(Policy).@"struct".field_names) |name| {
         if (comptime !std.mem.eql(u8, name, "automatic_bits")) {

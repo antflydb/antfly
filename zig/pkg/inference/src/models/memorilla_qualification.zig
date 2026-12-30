@@ -68,11 +68,6 @@ pub const question_recipe = "python-strip-unicode-v1;no-empty;no-memory-token";
 /// Apply only to the versioned Memorilla profiles. Ordinary CUDA models keep
 /// their operator-selected diagnostic and reduced-precision routes.
 pub const forbidden_cuda_flags = [_][*:0]const u8{
-    "ANTFLY_CUDA_ALLOW_HOST_ATTENTION_FALLBACK",
-    "ANTFLY_CUDA_FORCE_HOST_GQA_ATTENTION",
-    "ANTFLY_CUDA_CROSS_BACKEND_COPY_SYNC",
-    "ANTFLY_CUDA_ALLOW_PLANNED_FALLBACK",
-    "ANTFLY_CUDA_FORCE_EVAL_SYNC",
     "ANTFLY_GEMMA4_MTP_PROFILE_SYNC",
 };
 

@@ -38157,10 +38157,7 @@ fn gqaPagedAttentionDirect(
     const sink_scores = try attentionSinkScores(attention.attention_sink, num_heads);
     const output = try self.allocator.alloc(f32, q_seq_len * H_q);
     errdefer self.allocator.free(output);
-    const prefer_tiled = if (platform.env.getenv("ANTFLY_INFERENCE_NATIVE_TILED_PAGED_PREFILL")) |value|
-        platform.env.truthy(value)
-    else
-        self.data.prefer_tiled_paged_prefill or (native_aarch64_dotprod and q_seq_len >= 512 and num_heads == 8 and num_kv_heads == 2 and head_dim == 256);
+    const prefer_tiled = self.data.prefer_tiled_paged_prefill or (native_aarch64_dotprod and q_seq_len >= 512 and num_heads == 8 and num_kv_heads == 2 and head_dim == 256);
     const tiled = bias == null and sink_scores == null and prefer_tiled and
         try tryGqaTiledPagedPrefill(self, pool, block_ids, layer_index, Q, attention, num_heads, num_kv_heads, head_dim, output);
     if (!tiled and attention.query_sequence_len == 1 and attention.kv_sequence_len >= 256 and self.io != null and
@@ -41913,7 +41910,7 @@ fn segmentAttentionOp(ctx: *anyopaque, q: CT, k: CT, v: CT, request: *const ops.
     const q_values = try getDataChecked(q);
     const k_values = try getDataChecked(k);
     const v_values = try getDataChecked(v);
-    const short = if (!self.cache_embeddinggemma2_bf16_weights and !platform.env.getenvBool("ANTFLY_INFERENCE_DISABLE_SHORT_SEGMENT_ATTENTION"))
+    const short = if (!self.cache_embeddinggemma2_bf16_weights)
         try @import("short_segment_attention.zig").execute(self.allocator, self.io, q_values, k_values, v_values, request)
     else
         null;

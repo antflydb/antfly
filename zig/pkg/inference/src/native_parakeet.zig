@@ -505,7 +505,7 @@ pub const Model = struct {
             weight_bytes += ref.byte_len;
         }
         store.resident_weight_estimate_bytes = weight_bytes;
-        const vendor = platform.env.getenvBoolDefault("ANTFLY_PARAKEET_TDT_VENDOR_F32", false);
+        const vendor = false;
         const cb = try compute_factory.createMetal(allocator, store, null, io, .{}, .{ .require_f32_linears = true, .prefer_vendor_batched_f32 = vendor });
         const compute: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         compute.upload_f32_inputs = true;
@@ -531,8 +531,6 @@ pub const Model = struct {
         const initialized = platform.time.monotonicNs();
         compute.wide_f32_vendor = true;
         compute.fused_residual_layer_norm = true;
-        if (platform.env.getenv("ANTFLY_INFERENCE_CUDA_CUBLASLT_WORKSPACE_MB") == null and
-            platform.env.getenv("ANTFLY_CUDA_CUBLASLT_WORKSPACE_MB") == null)
         {
             compute.runtime_policy.workspace_bytes = 32 << 20;
         }
@@ -544,7 +542,7 @@ pub const Model = struct {
         // (graphs off: 10.2 and 10.0 s, memory flat; plan-execution.md,
         // "Parakeet's TDT decode in F16"). `ANTFLY_PARAKEET_CUDA_GRAPHS=1`
         // captures them (1 to 6% faster up to 10 min).
-        compute.plan_frame.graphs = platform.env.getenvBoolDefault("ANTFLY_PARAKEET_CUDA_GRAPHS", false);
+        compute.plan_frame.graphs = false;
         const configured = platform.time.monotonicNs();
         var weight_bytes: usize = 0;
         for (names) |name| {
@@ -1212,7 +1210,7 @@ pub const Model = struct {
     fn runDecodeBatch(self: *Model, control: ?parakeet_arch.ExecutionControl) !void {
         const decoder = &self.device_decoder.?;
         if (self.decoder_lane != null) {
-            const limit = (platform.env.getenvUsize("ANTFLY_PARAKEET_TDT_GATHER_MS") orelse 1000) * std.time.ns_per_ms;
+            const limit = (1000) * std.time.ns_per_ms;
             const start = platform.time.monotonicNs();
             while (true) {
                 const busy = self.encoders_busy.load(.acquire);

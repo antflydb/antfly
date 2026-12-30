@@ -124,15 +124,14 @@ pub const Policy = struct {
     split_attention_chunk: ?usize = null,
 
     pub fn resolve() Policy {
-        const seq2seq_f16 = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F16", false);
-        const workspace_mb = env.getenvUsize("ANTFLY_INFERENCE_CUDA_CUBLASLT_WORKSPACE_MB") orelse
-            env.getenvUsize("ANTFLY_CUDA_CUBLASLT_WORKSPACE_MB") orelse 0;
+        const seq2seq_f16 = false;
+        const workspace_mb = (env.getenvUsize("ANTFLY_CUDA_CUBLASLT_WORKSPACE_MB") orelse 0);
         var seq2seq: Seq2seq = if (seq2seq_f16) .reduced() else .{};
-        seq2seq.im2col = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_IM2COL", seq2seq.im2col);
-        seq2seq.vendor_attention = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_CUDNN", seq2seq.vendor_attention);
-        seq2seq.f32_rowpair = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F32_ROWPAIR", seq2seq.f32_rowpair);
-        seq2seq.flash_attention = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_FLASH_ATTENTION", seq2seq.flash_attention);
-        seq2seq.kv_reuse = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_KV_REUSE", seq2seq.kv_reuse);
+        seq2seq.im2col = seq2seq.im2col;
+        seq2seq.vendor_attention = seq2seq.vendor_attention;
+        seq2seq.f32_rowpair = seq2seq.f32_rowpair;
+        seq2seq.flash_attention = seq2seq.flash_attention;
+        seq2seq.kv_reuse = seq2seq.kv_reuse;
         return .{
             .seq2seq = seq2seq,
             .temp_cache_mb = env.getenvUsize("ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB"),

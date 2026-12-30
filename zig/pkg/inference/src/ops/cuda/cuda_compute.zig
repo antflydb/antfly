@@ -3962,7 +3962,7 @@ pub const CudaCompute = struct {
         return self.supportsRaggedRecurrent() and self.lighton.attention_enabled and
             self.lighton.batched_kv_write_enabled and self.lighton.fused_gdn_decode_enabled and
             self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and
-            @import("paged_attention_bf16.zig").packetSupported(self.ctx.info.compute_major, self.ctx.info.driver_version) and !cudaForceHostGqaAttention();
+            @import("paged_attention_bf16.zig").packetSupported(self.ctx.info.compute_major, self.ctx.info.driver_version);
     }
 
     pub fn verifiedPairAttentionAvailable(cb: *const ops.ComputeBackend, storage: *kv_storage_runtime.KvStorageRuntime) bool {
@@ -6897,9 +6897,9 @@ pub const CudaCompute = struct {
         );
         var cublaslt = initCublasLtIfAvailable(allocator, &ctx);
         errdefer if (cublaslt) |*blas| blas.deinit();
-        if (profile == .lightonocr3) if (cublaslt) |*blas| try blas.setPlanCacheCapacity(platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_CUBLASLT_PLAN_CACHE_ENTRIES") orelse 1024);
+        if (profile == .lightonocr3) if (cublaslt) |*blas| try blas.setPlanCacheCapacity(1024);
         if (cublaslt) |*blas| blas.florence_canonical_f16_decode = profile == .florence2 and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1 and
-            platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_CANONICAL_DECODE_GEMM");
+            false;
         if (cublaslt) |*blas| blas.lighton_projection_profile = if (profile == .lightonocr3 and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1) .sm121 else .off;
         if (cublaslt_bf16_tuning_profile != .off and cublaslt == null) {
             // An explicit env request fails closed; the promoted SM89 default
@@ -6931,9 +6931,7 @@ pub const CudaCompute = struct {
             ),
             else => false,
         } else false;
-        if (cublaslt != null and cudaCublasLtWarmupEnabled() and
-            (encoder_bf16_prefill_default))
-        {
+        if (cublaslt != null and (encoder_bf16_prefill_default)) {
             warmupCublasLtBf16(&cublaslt.?, &ctx);
         }
         const tuned_route_gates = CudaTunedRouteGates.defaultsForDevice(
@@ -6946,7 +6944,7 @@ pub const CudaCompute = struct {
         );
         if (profile) |value| logKernelJitCompletion(jit_config, value, scope, load_context, &kernels);
         if (profile == .florence2) if (cublaslt) |*blas| {
-            blas.attention_plan_cache_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_CHANNEL_PLAN_CACHE");
+            blas.attention_plan_cache_enabled = false;
         };
         // Actual source vision warms immutable full/tail vendor plans before
         // capture. Reuse the existing bounded library-owned cache; no numerical
@@ -7978,10 +7976,9 @@ pub const CudaCompute = struct {
             .florence2 => self.kernels.hasFlorence2Primitives(),
             .gemma4 => self.kernels.hasQuantMatmulMvpPrimitives() and
                 self.kernels.hasBf16WeightPrimitives() and
-                (self.kernels.hasGemma4DecoderPrimitives() or cudaAllowHostAttentionFallback()),
+                (self.kernels.hasGemma4DecoderPrimitives()),
             .gemma4_training => self.kernels.hasGemma4TrainingPrimitives() and
                 cudaCublasLtEnabled() and
-                cudaFrozenBf16InputGradientCublasLtEnabled() and
                 self.ctx.info.compute_major >= 8 and
                 self.cublaslt != null,
             .embedding_gemma2 => self.ctx.info.compute_major >= 8 and self.cublaslt != null,
@@ -11160,14 +11157,7 @@ pub fn cudaShouldKeepGemma4PleF16(self: *const CudaCompute, name: []const u8, te
 }
 
 pub fn cudaCublasLtEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_CUBLASLT", true);
-}
-
-fn cudaFrozenBf16InputGradientCublasLtEnabled() bool {
-    return platform.env.getenvBoolDefault(
-        "ANTFLY_INFERENCE_CUDA_FROZEN_BF16_DX_CUBLASLT",
-        true,
-    );
+    return true;
 }
 
 /// FP16 dense residency is an all-or-nothing route. If either the runtime
@@ -11283,10 +11273,6 @@ fn initCublasLtIfAvailable(allocator: std.mem.Allocator, ctx: *context_mod.CudaC
     if (!cudaCublasLtEnabled()) return null;
     if (ctx.info.compute_major < 8) return null;
     return cublaslt_mod.CublasLt.openWithAllocator(allocator, ctx) catch null;
-}
-
-fn cudaCublasLtWarmupEnabled() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_CUBLASLT_WARMUP", true);
 }
 
 // cuBLASLt loads its kernel libraries lazily on the first BF16 matmul
@@ -11521,11 +11507,6 @@ pub fn f32ToBf16BitsRoundNearestEven(value: f32) u16 {
     const lsb = (bits >> 16) & 1;
     const rounded = bits +% (0x7fff + lsb);
     return @intCast(rounded >> 16);
-}
-
-fn cudaGlinerSpanQ4KernelsEnabled() bool {
-    if (platform.env.getenvBool("ANTFLY_CUDA_DISABLE_GLINER_SPAN_Q4_KERNELS")) return false;
-    return platform.env.getenvBoolDefault("ANTFLY_CUDA_ENABLE_GLINER_SPAN_Q4_KERNELS", true);
 }
 
 fn cudaDispatchStatsEnabled() bool {
@@ -11849,8 +11830,7 @@ fn q4KMin(scales: []const u8, sub: usize) u8 {
 }
 
 fn useGlinerSpanQ4Kernel(self: *const CudaCompute, rows: usize, in_dim: usize, out_dim: usize) bool {
-    return cudaGlinerSpanQ4KernelsEnabled() and
-        self.kernels.hasGlinerSpanQ4KPrimitives() and
+    return self.kernels.hasGlinerSpanQ4KPrimitives() and
         structured_encoder_binding.spanQ4ProjectionShape(rows, in_dim, out_dim);
 }
 
@@ -12031,7 +12011,7 @@ fn beginRequestUsing(ctx: *anyopaque, current: CacheCleanup) anyerror!void {
     self.gemma4.request_replay_disabled = false;
     self.gemma4.request_a4b_replay = false;
     if (self.temp_slot_config.autoplan_enabled or
-        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_SERVER_REQUEST_GRAPH_RESET", false))
+        false)
     {
         // A server reuses CudaCompute across requests, unlike the CLI benchmark.
         // Start each request's pinned-temp capture schedule from a fresh
@@ -14236,7 +14216,6 @@ pub fn runCublasLtBf16Matmul(self: *CudaCompute, dst: buffer_mod.DeviceBuffer, i
     return true;
 }
 fn runCublasLtBf16InputGradient(self: *CudaCompute, dst: buffer_mod.DeviceBuffer, grad_output_bf16: buffer_mod.DeviceBuffer, weight_bf16: buffer_mod.DeviceBuffer, workspace: buffer_mod.DeviceBuffer, rows: usize, in_dim: usize, out_dim: usize) !bool {
-    if (!cudaFrozenBf16InputGradientCublasLtEnabled()) return false;
     var projection = try prepareBf16Projection(self, dst, grad_output_bf16, weight_bf16, workspace, rows, in_dim, out_dim, true) orelse return error.CublasLtUnsupported;
     defer projection.deinit();
     try projection.submit(self);
@@ -14253,7 +14232,6 @@ fn tryCublasLtBf16InputGradient(
     in_dim: usize,
     out_dim: usize,
 ) !bool {
-    if (!cudaFrozenBf16InputGradientCublasLtEnabled()) return false;
     const physical_rows = rows;
     const activation = try acquireBf16ActivationForCublasLt(self, grad_output, rows, out_dim, physical_rows) orelse return false;
     const workspace = cublasLtWorkspace(self);
@@ -14503,7 +14481,6 @@ fn tryGliner25F32BiasLinear(self: *CudaCompute, dst: buffer_mod.DeviceBuffer, in
     if ((!self.qualified_decide_fp32 and !self.gliner.boundary_inference) or !cudaCublasLtEnabled() or
         self.ctx.info.compute_major != 8 or self.ctx.info.compute_minor != 9 or
         self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
-        platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_DISABLE_GLINER_FP32_BIAS") or
         rows < 128 or rows > 4096 or (in_dim != 768 and in_dim != 1024) or
         (out_dim != in_dim and out_dim != 4 * in_dim)) return false;
     const blas = &(self.cublaslt orelse return false);
@@ -20681,14 +20658,7 @@ fn copyPeerSpan(self: *CudaCompute, src_self: *CudaCompute, device: buffer_mod.D
     } else {
         self.stats.cross_backend_copies += 1;
         self.stats.cross_backend_copy_bytes += span.len;
-        if (cudaForceCrossBackendCopySync()) {
-            self.stats.cross_backend_sync_fallbacks += 1;
-            try synchronizeAndDrainDeferredDeviceFrees(src_self);
-            errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
-            try copyFromDeviceTracked(self, device, span, span.len);
-            // The source can be reused on its own stream as soon as we return.
-            try synchronizeAndDrainDeferredDeviceFrees(self);
-        } else {
+        {
             const source_ready = try src_self.ctx.createStreamEvent();
             defer src_self.ctx.destroyEvent(source_ready);
             const copy_done = try self.ctx.createStreamEvent();
@@ -24355,7 +24325,7 @@ test "verified pair capability declines before reader admission on unqualified d
     for ([_][2]i32{ .{ 8, 0 }, .{ 8, 9 }, .{ 12, 0 }, .{ 12, 1 } }) |sm| {
         compute.ctx.info.compute_major = sm[0];
         compute.ctx.info.compute_minor = sm[1];
-        try std.testing.expectEqual(sm[0] == 12 and sm[1] == 1 and !cudaForceHostGqaAttention(), compute.supportsVerifiedGreedyPair());
+        try std.testing.expectEqual(sm[0] == 12 and sm[1] == 1, compute.supportsVerifiedGreedyPair());
     }
     compute.ctx.info.driver_version = 12090;
     try std.testing.expect(!compute.supportsVerifiedGreedyPair());
@@ -24452,17 +24422,8 @@ test "CUDA primitive gather widens BF16 tables to F32 activations" {
     try std.testing.expectError(error.UnsupportedTensorType, primitiveGatherInputRoute(&tensor));
 }
 
-fn cudaAllowPlannedFallback() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_CUDA_ALLOW_PLANNED_FALLBACK", false);
-}
-
 fn cudaForceEvalSync() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_CUDA_FORCE_EVAL_SYNC", false) or
-        platform.env.getenvBoolDefault("ANTFLY_GEMMA4_MTP_PROFILE_SYNC", false);
-}
-
-fn cudaForceCrossBackendCopySync() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_CUDA_CROSS_BACKEND_COPY_SYNC", false);
+    return platform.env.getenvBoolDefault("ANTFLY_GEMMA4_MTP_PROFILE_SYNC", false);
 }
 
 fn recordQuantKernelCompilerPlan(
@@ -24485,7 +24446,7 @@ fn recordQuantMatmulPlan(
             self.stats.quant_ops.add(plan.operator);
             recordQuantKernelCompilerPlan(self, plan, epilogue);
             if (plan.format != quantPlanFormatForTensor(weight_tensor)) return error.CudaPlanFormatMismatch;
-            if (plan.operator == .fallback and !cudaAllowPlannedFallback()) return error.CudaPlannedFallbackDisabled;
+            if (plan.operator == .fallback) return error.CudaPlannedFallbackDisabled;
         },
         else => {},
     }
@@ -31959,18 +31920,6 @@ pub fn sdpaLaunch(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, mask: ?[]const 
         q_tensor.shape.len == 2 and q_tensor.shape[0] == seq_len and q_tensor.shape[1] == hidden)
         return self.fullAttentionD128F32(q_ct, k_ct, v_ct, seq_len, num_heads);
 
-    if (!head_major and self.capability_profile == .florence2 and self.florence.f16_weights_enabled and
-        platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_CUDNN") and
-        batch <= 64 and (num_heads == 8 or num_heads == 12 or num_heads == 16) and head_dim == 64 and seq_len <= 1024 and bias_mode == 0 and
-        !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active)
-    {
-        const all_valid = if (mask) |values| valid: {
-            for (values[0..token_count]) |value| if (value != 1) break :valid false;
-            break :valid true;
-        } else true;
-        if (all_valid) if (try tryReducedVisionCudnn(self, q_tensor, k_tensor, v_tensor, batch, seq_len, num_heads, head_dim)) |result| return result;
-    }
-
     const shape = try dupeShape(self.allocator, q_tensor.shape);
     errdefer self.allocator.free(shape);
     var device = try allocDeviceBuffer(self, count * @sizeOf(f32));
@@ -32834,14 +32783,6 @@ fn causalSelfAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, attn_bias_
     return output.intoTensor();
 }
 
-fn cudaAllowHostAttentionFallback() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_CUDA_ALLOW_HOST_ATTENTION_FALLBACK", false);
-}
-
-fn cudaForceHostGqaAttention() bool {
-    return platform.env.getenvBoolDefault("ANTFLY_CUDA_FORCE_HOST_GQA_ATTENTION", false);
-}
-
 fn usizeSliceToU32(allocator: std.mem.Allocator, values: []const usize) ![]u32 {
     const out = try allocator.alloc(u32, values.len);
     errdefer allocator.free(out);
@@ -33158,26 +33099,6 @@ fn gqaDenseAttention(
     const bias_tensor: ?*CudaTensor = if (attn_bias_ct) |bct| tensorFromCt(bct) else null;
     const bias_mode = try biasModeFor(bias_tensor, batch, num_heads, q_seq_len, kv_seq_len);
     const bias_buffer = if (bias_tensor) |bt| bt.buffer else buffer_mod.DeviceBuffer{};
-    if (cudaForceHostGqaAttention()) {
-        if (profileRequiresDeviceAttention(self.capability_profile, self.strict_f32_weights)) return error.CudaHostAttentionForbidden;
-        return gqaDenseAttentionHostFallback(
-            self,
-            q_tensor,
-            k_tensor,
-            v_tensor,
-            bias_tensor,
-            attn_or_mask,
-            sliding_window,
-            batch,
-            q_seq_len,
-            kv_seq_len,
-            query_position_offset,
-            kv_position_offset,
-            num_heads,
-            num_kv_heads,
-            head_dim,
-        );
-    }
 
     const mask_device = if (attn_or_mask) |mask| try uploadTempU8(self, mask) else buffer_mod.DeviceBuffer{};
     const mask_len = if (attn_or_mask) |mask| mask.len else 0;
@@ -33221,25 +33142,6 @@ fn gqaDenseAttention(
         .mask_len = mask_len,
         .bias_mode = bias_mode,
     }, step_scalars) catch |err| {
-        if (err == error.CudaKernelUnavailable and !profileRequiresDeviceAttention(self.capability_profile, self.strict_f32_weights) and cudaAllowHostAttentionFallback()) {
-            return gqaDenseAttentionHostFallback(
-                self,
-                q_tensor,
-                k_tensor,
-                v_tensor,
-                bias_tensor,
-                attn_or_mask,
-                sliding_window,
-                batch,
-                q_seq_len,
-                kv_seq_len,
-                query_position_offset,
-                kv_position_offset,
-                num_heads,
-                num_kv_heads,
-                head_dim,
-            );
-        }
         return err;
     };
     noteGqaAttentionLaunch(self, attention_launch, head_dim, q_seq_len);
@@ -33604,7 +33506,7 @@ fn gqaPagedAttentionInto(
     // bounded decode replay does; others take the wide decode kernel.
     const plan_bank = plan_frame_mod.stepAttentionScalars(self, attention.kv_sequence_len, attention.total_sequence_len);
     const step_split = plan_bank != null and plain_step_shape and (native_warp_decode or a4b_warp_decode) and
-        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_PLAN_STEP_SPLIT_ATTENTION", true);
+        true;
     const step_scalars: ?buffer_mod.DeviceBuffer = if (plan_bank) |bank|
         if (step_split)
             null
@@ -33907,8 +33809,7 @@ pub fn validatePackedQueryOperands(q: CT, k: CT, v: CT, total: usize, q_width: u
 pub fn supportsTerminalPagedQueries(cb: *const ops.ComputeBackend, views: []const ops.KvBatchView, layer: usize, heads: usize, kv_heads: usize, dim: usize) bool {
     if (comptime !cuda_enabled) return false;
     const self = CudaCompute.denseDecoderCompute(cb) orelse return false;
-    if (self.bounded_decode_graph.active or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or cudaForceHostGqaAttention() or
-        dim != 256 or !((heads == 8 and kv_heads == 2) or (heads == 16 and kv_heads == 4))) return false;
+    if (self.bounded_decode_graph.active or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or dim != 256 or !((heads == 8 and kv_heads == 2) or (heads == 16 and kv_heads == 4))) return false;
     for (views) |view| {
         const storage = view.kv_storage orelse return false;
         const hook = storage.device_write_hook orelse return false;
@@ -34445,8 +34346,7 @@ fn tryPagedDenseInto(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT, attention
     if ((attention.mode != .paged_decode and attention.mode != .paged_prefill) or attention.query_sequence_len != 1 or
         attention.total_sequence_len == 0 or attention.kv_sequence_len != attention.total_sequence_len or attention.kv_position_offset != 0 or
         attention.sliding_window != 0 or attention.attn_or_mask != null or attention.kv_batch != null or attention.attention_sink.hasMetadata() or
-        self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or cudaDebugDecodeScalarsReady(self) or cudaForceHostGqaAttention() or
-        self.kernels.gqa_attention_f32 == null or self.ctx.driver.fns.cuStreamIsCapturing == null) return false;
+        self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or cudaDebugDecodeScalarsReady(self) or self.kernels.gqa_attention_f32 == null or self.ctx.driver.fns.cuStreamIsCapturing == null) return false;
     if (try self.ctx.streamCaptureActive()) return false;
     const storage = attention.kv_storage orelse return false;
     const kv = attention.kv_cache orelse return false;
@@ -34939,7 +34839,7 @@ pub fn tryGliner25GemmAttention(self: *CudaCompute, output: buffer_mod.DeviceBuf
 pub fn gliner25CompactAttentionAvailable(self: *const CudaCompute) bool {
     return self.kernels.gliner25_attention_softmax_f32 != null and
         !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active and
-        !platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_DISABLE_GLINER_FP32_ATTENTION");
+        true;
 }
 
 pub fn compactDebertaRelativeProjectionEnabled(ctx: *anyopaque, sequence: usize) bool {
@@ -35060,26 +34960,11 @@ fn windowedSelfAttention(
     };
     defer freeTensor(ctx, qkv);
     const attn: CT = attention: {
-        if (self.capability_profile == .florence2 and self.florence.fused_attention_inputs_enabled and
-            self.florence.f16_weights_enabled and platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_CUDNN") and
-            window_count <= 65535 and window_area == 144 and dim / num_heads == 32 and
-            !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active)
-        {
-            const packed_input = tensorFromCt(qkv);
-            if (try tryReducedVisionCudnnInput(self, packed_input, packed_input, packed_input, packed_input, null, window_count, window_area, num_heads, dim / num_heads, false)) |result| break :attention result;
-        }
         const split = try splitLastDim3(ctx, qkv, rows, dim);
         defer freeTensor(ctx, split.first);
         defer freeTensor(ctx, split.second);
         defer freeTensor(ctx, split.third);
 
-        if (self.capability_profile == .florence2 and self.florence.f16_weights_enabled and
-            platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_CUDNN") and
-            window_count <= 65535 and window_area == 144 and dim / num_heads == 32 and
-            !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active)
-        {
-            if (try tryReducedVisionCudnn(self, tensorFromCt(split.first), tensorFromCt(split.second), tensorFromCt(split.third), window_count, window_area, num_heads, dim / num_heads)) |result| break :attention result;
-        }
         const attn_shape = try allocShape2(self.allocator, rows, dim);
         errdefer self.allocator.free(attn_shape);
         var attn_device = try allocDeviceBuffer(self, packed_count * @sizeOf(f32));
@@ -35332,22 +35217,6 @@ fn conv2d(
     var output = try OwnedF32Output.alloc(self, &.{ @as(i64, @intCast(batch)), @as(i64, @intCast(out_channels)), @as(i64, @intCast(out_h)), @as(i64, @intCast(out_w)) }, out_count);
     defer output.deinit();
     const device = output.buffer;
-    if (self.capability_profile == .florence2 and self.florence.f16_weights_enabled and
-        platform.env.getenvBool("ANTFLY_CUDA_ENABLE_FLORENCE_CUDNN_CONV") and groups == 1 and
-        kernel_h == kernel_w and stride_h == stride_w and padding_h == padding_w and
-        !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active)
-    {
-        if (try tryFlorenceCudnnConv(self, device, input_tensor, weight_tensor, bias_tensor, .{
-            .batch = batch,
-            .inputs = in_channels,
-            .outputs = out_channels,
-            .height = height,
-            .width = width,
-            .kernel = kernel_h,
-            .stride = stride_h,
-            .padding = padding_h,
-        })) return output.intoTensor();
-    }
     if (self.capability_profile == .embedding_gemma2 and (self.embedding_gemma2.policy.audio_conv_gemm or self.embedding_gemma2.policy.audio_conv_bf16) and groups == 1 and kernel_h == 3 and kernel_w == 3 and stride_h == 2 and stride_w == 2 and padding_h == 1 and padding_w == 1 and batch <= 65535) {
         const bf16 = self.embedding_gemma2.policy.audio_conv_bf16 and cuda_artifact.hasBf16WmmaCodeFor(self.ctx.info.compute_major, self.ctx.info.compute_minor);
         try (try self.encoderMultimodalModule()).launchAudioConv(&self.ctx, device, input_tensor.buffer, weight_tensor.buffer, bias_tensor.buffer, batch, in_channels, out_channels, height, width, bf16);
@@ -35377,9 +35246,6 @@ fn rope(ctx: *anyopaque, input: CT, seq_len: usize, head_dim: usize, rope_dim: u
     defer if (rope_profile_scope) |*scope| scope.end();
     const launch_result = ropeInto(self, device, input_tensor, request);
     launch_result catch |err| {
-        if (err == error.CudaKernelUnavailable and !profileRequiresDeviceAttention(self.capability_profile, self.strict_f32_weights) and cudaAllowHostAttentionFallback()) {
-            return ropeHostFallback(self, input_tensor, seq_len, head_dim, rope_dim, theta, freq_scale, position_offset, consecutive_pairs);
-        }
         return err;
     };
     return output.intoTensor();
@@ -35658,9 +35524,6 @@ fn ropePerItem(ctx: *anyopaque, input: CT, batch: usize, max_seq_len: usize, hea
     var rope_profile_scope = beginPrefillProfile(self, .rope, row_count);
     defer if (rope_profile_scope) |*scope| scope.end();
     self.kernels.launchRopePerItemF32(&self.ctx, device, input_tensor.buffer, params_device.first, params_device.second, batch, max_seq_len, num_heads, head_dim, rope_dim, theta, freq_scale, consecutive_pairs) catch |err| {
-        if (err == error.CudaKernelUnavailable and !profileRequiresDeviceAttention(self.capability_profile, self.strict_f32_weights) and cudaAllowHostAttentionFallback()) {
-            return ropePerItemHostFallback(self, input_tensor, batch, max_seq_len, head_dim, rope_dim, theta, freq_scale, query_lengths, position_offsets, consecutive_pairs);
-        }
         return err;
     };
     self.stats.launch_rope += 1;
@@ -51101,13 +50964,9 @@ test "CUDA peer copy verifies the provider and fences logical bytes before sourc
     var shadow = from;
     shadow.vtable = &table;
     try std.testing.expect((try to.copyTensorFromBackend(&shadow, &view)) == null);
-    const key = "ANTFLY_CUDA_CROSS_BACKEND_COPY_SYNC";
-    var env = try TestEnvGuard.captureAndClear(a, key);
-    defer env.restore(a);
     destination.temp_slot_config.configured_period = 1;
     const seq = destination.temp_trace_seq;
-    for ([_]bool{ false, true }, [_]f32{ 7, -3 }) |sync, value| {
-        if (setenv(key, if (sync) "1" else "0", 1) != 0) return error.TestEnvironmentUnavailable;
+    for ([_]bool{false}, [_]f32{7}) |sync, value| {
         try origin.kernels.launchFillF32(&origin.ctx, view.buffer, 4, value);
         const before = destination.stats.cross_backend_copy_bytes;
         const syncs = destination.ctx.stats.stream_syncs;
@@ -54718,20 +54577,7 @@ test "complete CUDA ModelProgram span packed bias owns exact output banks throug
     defer if (budget) |*value| value.deinit();
     const compute = shared.ctx.cuda;
     const cb = shared.computeBackend();
-    const Env = struct {
-        extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
-        extern "c" fn unsetenv([*:0]const u8) c_int;
-    };
-    const disabled_flag = "ANTFLY_CUDA_DISABLE_GLINER_SPAN_Q4_KERNELS";
-    const old_disabled = if (platform.env.getenv(disabled_flag)) |value| try a.dupeSentinel(u8, value, 0) else null;
-    defer if (old_disabled) |value| a.free(value);
-    defer if (old_disabled) |value| {
-        _ = Env.setenv(disabled_flag, value.ptr, 1);
-    } else {
-        _ = Env.unsetenv(disabled_flag);
-    };
-    try std.testing.expectEqual(@as(c_int, 0), Env.setenv(disabled_flag, "0", 1));
-    if (!cudaGlinerSpanQ4KernelsEnabled() or !compute.kernels.hasGlinerSpanQ4KPrimitives()) return error.SkipZigTest;
+    if (!compute.kernels.hasGlinerSpanQ4KPrimitives()) return error.SkipZigTest;
     const rows = 3;
     const width = 768;
     const columns = 3072;
@@ -54836,14 +54682,6 @@ test "complete CUDA ModelProgram span packed bias owns exact output banks throug
         return error.ExpectedHeldSpanBankRefusal;
     } else |err| try std.testing.expect(err == error.UnpreparedPhysicalStorageReservation or err == error.PhysicalFrameUnavailable or err == error.QueueFull);
     try std.testing.expectEqualDeep(before, compute.ctx.device_allocations.snapshot());
-    try std.testing.expectEqual(@as(c_int, 0), Env.setenv(disabled_flag, "1", 1));
-    {
-        var metadata = try @import("../../execution/backend_operation.zig").enter(cb, &program.graph, null, .metadata);
-        defer metadata.deinitChecked() catch unreachable;
-        try std.testing.expectError(error.PreparedKernelBindingChanged, selected.validate(.{ .inputs = &.{ .{ .imported_host = .{ .logical = program.graph.node(input_node).output_shape, .target = .cuda, .owned_ingress = true } }, facts[0].value, facts[1].value }, .output = owner.slot }));
-    }
-    try std.testing.expectEqualDeep(before, compute.ctx.device_allocations.snapshot());
-    try std.testing.expectEqual(@as(c_int, 0), Env.setenv(disabled_flag, "0", 1));
     routes.releaseWithCleanup(budget.?.cleanup());
     routes_live = false;
     executable.deinitWithCleanup(budget.?.cleanup());
@@ -64252,9 +64090,6 @@ test "CUDA projector declines optional workspace during context capture" {
     compute.ctx.info.compute_major = 8;
     compute.ctx.debug_graph_capture_active = true;
     compute.cublaslt = @as(cublaslt_mod.CublasLt, undefined);
-    const allocator = std.testing.allocator;
-    var enabled = try TestEnvGuard.captureAndClear(allocator, "ANTFLY_INFERENCE_CUDA_CUBLASLT");
-    defer enabled.restore(allocator);
 
     // Overflow would be the first result if the receiver tried to size scratch.
     const input: CudaTensor = .{ .buffer = .{}, .shape = &.{}, .elem_count = 0, .dtype = .f32 };
