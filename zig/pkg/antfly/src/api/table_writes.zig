@@ -37025,6 +37025,8 @@ fn consumerTests() type {
             }, .references = &.{} };
             for ([_]distributed_txn.TableCommitRequest{
                 .{ .table_name = "docs", .bound_catalog_incarnation = @splat(1) },
+                .{ .table_name = "docs", .source_producer = .legacy_cdc },
+                .{ .table_name = "docs", .source_producer = .scoped_source },
                 .{ .table_name = "docs", .document_revision_handoffs = &.{handoff} },
                 .{ .table_name = "docs", .row_policy_principal_proof = "retained-proof" },
                 protected,
