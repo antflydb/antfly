@@ -20,7 +20,8 @@ const Allocator = std.mem.Allocator;
 /// pointer types. Optimized builds keep typed storage for LLVM specialization.
 /// Iteration returns copies, never writable slots into the underlying map.
 pub fn StringPointerMap(comptime T: type) type {
-    const Storage = std.StringHashMapUnmanaged(if (@import("builtin").mode == .debug) *anyopaque else *T);
+    const Pointer = if (@import("builtin").mode == .debug) *anyopaque else *T;
+    const Storage = std.StringHashMapUnmanaged(Pointer);
     return struct {
         const Self = @This();
         pub const empty: Self = .{};
@@ -56,6 +57,33 @@ pub fn StringPointerMap(comptime T: type) type {
         }
 
         const Entry = struct { key: []const u8, value: *T };
+
+        pub inline fn getEntry(self: *const Self, key: []const u8) ?Entry {
+            const entry = self.storage.getEntryAdapted(key, std.hash_map.StringContext{}) orelse return null;
+            return .{ .key = entry.key_ptr.*, .value = @ptrCast(@alignCast(entry.value_ptr.*)) };
+        }
+
+        // As with std.HashMap, initialize a new slot before reading it and
+        // discard the slot before any operation that could invalidate it.
+        const Slot = struct {
+            key_ptr: *[]const u8,
+            value_ptr: *Pointer,
+            found_existing: bool,
+
+            pub inline fn value(slot: *const Slot) *T {
+                return @ptrCast(@alignCast(slot.value_ptr.*));
+            }
+
+            pub inline fn set(slot: *const Slot, ptr: *T) void {
+                slot.value_ptr.* = ptr;
+            }
+        };
+
+        pub inline fn getOrPut(self: *Self, alloc: Allocator, key: []const u8) !Slot {
+            const slot = try self.storage.getOrPutContextAdapted(alloc, key, std.hash_map.StringContext{}, .{});
+            if (!slot.found_existing) slot.key_ptr.* = key;
+            return .{ .key_ptr = slot.key_ptr, .value_ptr = slot.value_ptr, .found_existing = slot.found_existing };
+        }
 
         pub inline fn fetchRemove(self: *Self, key: []const u8) ?Entry {
             const old = self.storage.fetchRemoveAdapted(key, std.hash_map.StringContext{}) orelse return null;
@@ -107,4 +135,29 @@ test "string pointer map preserves borrowed values through growth and reuse" {
     try std.testing.expect(!map.contains(&keys[0]));
     try map.put(std.testing.failing_allocator, &keys[1], &values[1]);
     try std.testing.expectEqual(1, map.count());
+}
+
+test "string pointer map slots retain canonical keys and support replacing values" {
+    const a = std.testing.allocator;
+    const Item = struct { id: u64 };
+    var items = [_]Item{ .{ .id = 1 }, .{ .id = 2 } };
+    var map: StringPointerMap(Item) = .empty;
+    defer map.deinit(a);
+    var key = "key".*;
+    try std.testing.expectError(error.OutOfMemory, map.getOrPut(std.testing.failing_allocator, "key"));
+    try std.testing.expectEqual(0, map.count());
+    const first = try map.getOrPut(a, "key");
+    try std.testing.expect(!first.found_existing);
+    try std.testing.expectEqualStrings("key", first.key_ptr.*);
+    first.key_ptr.* = &key;
+    first.set(&items[0]);
+    const again = try map.getOrPut(a, "key");
+    try std.testing.expect(again.found_existing);
+    try std.testing.expect(again.value() == &items[0]);
+    again.set(&items[1]);
+    const entry = map.getEntry("key").?;
+    try std.testing.expect(entry.key.ptr == key[0..].ptr);
+    try std.testing.expect(entry.value == &items[1]);
+    try std.testing.expect(map.remove("key"));
+    try std.testing.expect(map.getEntry("key") == null);
 }
