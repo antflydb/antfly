@@ -483,7 +483,7 @@ pub const TableHost = struct {
         split_destination: *const fn (*anyopaque, std.mem.Allocator, types.BatchRequest, operation.RequestContext, WorkToken) anyerror!u64,
         split_topology_read_barrier: *const fn (*anyopaque, placement.SplitReservation, types.CancellationToken) anyerror!void,
         split_median_key: *const fn (*anyopaque, std.mem.Allocator, u64) anyerror!?[]u8,
-        attest_split_cutover: *const fn (*anyopaque, std.mem.Allocator, split_cutover.Request, transition_state.SplitTransitionRecord, TableStorageSettings, placement.Genesis.Member, signing.State, *const signing.PqIdentity, operation.RequestContext, ?Activation.Split.Delivery) anyerror!split_cutover.Observation,
+        attest_split_cutover: *const fn (*anyopaque, std.mem.Allocator, split_cutover.Request, transition_state.SplitTransitionRecord, TableStorageSettings, placement.Genesis.Member, signing.State, *const signing.PqIdentity, operation.RequestContext, ?Activation.Split.Delivery.Checked) anyerror!split_cutover.Observation,
         restore_control: *const fn (*anyopaque, std.mem.Allocator, []const u8, ?RestoreMutation, OwnerDescriptor, operation.RequestContext) anyerror!u64,
         return_source_control: ?*const fn (*anyopaque, std.mem.Allocator, []const u8, return_source.Membership, return_source.Command, operation.RequestContext) anyerror![]u8 = null,
         active: usize = 0,
@@ -1301,7 +1301,7 @@ pub const TableHost = struct {
         return entry.attest_split_cutover(entry.work.ptr, a, request, record, storage, member, root, pq, context, null);
     }
 
-    pub fn attestStatementSplitCutover(self: *TableHost, a: std.mem.Allocator, request: split_cutover.Request, record: transition_state.SplitTransitionRecord, storage: TableStorageSettings, member: placement.Genesis.Member, root: signing.State, pq: *const signing.PqIdentity, context: operation.RequestContext, delivery: Activation.Split.Delivery) !split_cutover.Observation {
+    pub fn attestStatementSplitCutover(self: *TableHost, a: std.mem.Allocator, request: split_cutover.Request, record: transition_state.SplitTransitionRecord, storage: TableStorageSettings, member: placement.Genesis.Member, root: signing.State, pq: *const signing.PqIdentity, context: operation.RequestContext, delivery: Activation.Split.Delivery.Checked) !split_cutover.Observation {
         const entry = (try self.acquire(request.group())) orelse return error.TableNotMounted;
         defer self.release(entry);
         return entry.attest_split_cutover(entry.work.ptr, a, request, record, storage, member, root, pq, context, delivery);
@@ -1986,14 +1986,14 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 fence.role != (if (is_source) Topology.Role.split_source else .split_destination)) return error.TopologyChanged;
         }
 
-        fn attestSplitCutover(ptr: *anyopaque, a: std.mem.Allocator, request: split_cutover.Request, record: transition_state.SplitTransitionRecord, storage: TableStorageSettings, member: placement.Genesis.Member, root: signing.State, pq: *const signing.PqIdentity, context: operation.RequestContext, delivery: ?Activation.Split.Delivery) !split_cutover.Observation {
+        fn attestSplitCutover(ptr: *anyopaque, a: std.mem.Allocator, request: split_cutover.Request, record: transition_state.SplitTransitionRecord, storage: TableStorageSettings, member: placement.Genesis.Member, root: signing.State, pq: *const signing.PqIdentity, context: operation.RequestContext, delivery: ?Activation.Split.Delivery.Checked) !split_cutover.Observation {
             if (comptime !linked_storage) return error.StorageKernelOwnerUnavailable;
             const self: *Self = @ptrCast(@alignCast(ptr));
             const cfg = self.peer.log.config;
             const binding = self.binding;
             const scope = request.scope;
             try request.validate();
-            try checkSplitCutoverGrant(record.phase, request.expected_cut, request.statement_decision, if (delivery) |grant| grant.decision else null);
+            try checkSplitCutoverGrant(record.phase, request.expected_cut, request.statement_decision, if (delivery) |grant| grant.delivery.decision else null);
             if (cfg.node != member.node_id or cfg.group != request.group() or cfg.epoch != scope.epochFor(request.role) or
                 binding.metadata_group != scope.metadata_group or !std.meta.eql(binding.metadata_incarnation, scope.metadata_incarnation) or
                 binding.table_id != scope.table_id or record.table_contract.table_id != scope.table_id or
@@ -2084,7 +2084,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         // Reload the command from the metadata decision and the durable
         // route. A checkpoint at the requested index alone does not prove
         // which operation was chosen. Do owner I/O outside the peer lock.
-        fn requireInstalledSplitCutover(self: *Self, a: std.mem.Allocator, request: split_cutover.Request, row: transition_state.SplitTransitionRecord, storage: TableStorageSettings, member: placement.Genesis.Member, delivery: Activation.Split.Delivery, quorum: ConsensusWait, context: operation.RequestContext) !void {
+        fn requireInstalledSplitCutover(self: *Self, a: std.mem.Allocator, request: split_cutover.Request, row: transition_state.SplitTransitionRecord, storage: TableStorageSettings, member: placement.Genesis.Member, opened: Activation.Split.Delivery.Checked, quorum: ConsensusWait, context: operation.RequestContext) !void {
             const platform = try context.platformDeadline();
             try platform.ensureActive();
             const deadline = platform.deadline_ns orelse return error.InvalidTableTransitionFence;
@@ -2094,7 +2094,10 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             const scope = request.scope;
             const group = request.group();
             const expected = request.expected_cut orelse return error.InvalidQuePaxaSplitCutover;
-            const opened = try Activation.Split.Decision.readPrepared(temp, delivery.decision);
+            // The grant and its decoded plan are borrowed from the same
+            // checked authority response for the duration of this request.
+            // Recheck installed state and the exact command before signing.
+            const delivery = opened.delivery;
             const decision = opened.decision;
             const plan = opened.plan;
             if (plan.next.metadata_group != scope.metadata_group or plan.next.table != scope.table_id or
