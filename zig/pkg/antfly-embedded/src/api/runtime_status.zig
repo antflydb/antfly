@@ -93,6 +93,8 @@ pub const LocalTableRuntimeStatus = struct {
     disk_bytes_known: bool = false,
     created_at_millis: u64 = 0,
     stats: db_mod.types.DBStats,
+    // Residency hint only. A receipt's own LSN determines its durability.
+    replication_outbox_pending: bool = false,
     lsm_storage_stats: ?LsmStorageStats = null,
     source_vectors: ?@import("../storage/artifact_payload.zig").Stats = null,
 

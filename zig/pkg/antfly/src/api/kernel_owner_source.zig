@@ -7581,11 +7581,9 @@ pub const ProvisionedKernelOwnerSource = struct {
             true;
 
         // A transient startup inspection normally gives the cold owner back
-        // immediately. Managed enrichment and index catch-up are different:
-        // their retry scheduler lives inside that owner, so retiring it here
-        // strands durable work until an unrelated foreground request happens
-        // to reopen the group. Keep only owners with observed background debt;
-        // idle groups preserve the bounded transient-open contract.
+        // immediately. Replication, enrichment and index catch-up own retry
+        // work inside that owner. Closing it can strand the work or leave the
+        // group unavailable while teardown joins a pending standby wait.
         if (retain_for_background_work) {
             lease.retain();
         } else if (lease.finishIdleInspection(staged_result != null and whole_configured)) {
@@ -7623,6 +7621,7 @@ pub const ProvisionedKernelOwnerSource = struct {
     }
 
     fn runtimeStatusNeedsResidentOwner(status: runtime_status.LocalTableRuntimeStatus) bool {
+        if (status.replication_outbox_pending) return true;
         const enrichment = status.stats.enrichment;
         if (enrichment.retrying or
             enrichment.target_sequence > enrichment.applied_sequence or
@@ -22452,6 +22451,16 @@ test "owner recovery bulk callback preserves bounded identities and uncertain st
     try std.testing.expectEqual(abi.Status.invalid_argument, acknowledge(config.callback_ctx, &txn, .fromSlice("owner"), &participants, 65));
     try std.testing.expectEqual(abi.Status.invalid_argument, acknowledge(config.callback_ctx, &txn, .fromSlice("owner"), null, 2));
     try std.testing.expectEqual(@as(usize, 4), recorder.calls);
+}
+
+test "source owner retains pending replication through startup inspection" {
+    const idle: runtime_status.LocalTableRuntimeStatus = .{ .group_id = 7, .stats = .{} };
+    try std.testing.expect(!ProvisionedKernelOwnerSource.runtimeStatusNeedsResidentOwner(idle));
+    var waiting = idle;
+    waiting.replication_outbox_pending = true;
+    var observed = try waiting.clone(std.testing.allocator);
+    defer observed.deinit(std.testing.allocator);
+    try std.testing.expect(ProvisionedKernelOwnerSource.runtimeStatusNeedsResidentOwner(observed));
 }
 
 test "source owner retains producer completion debt after replay catches up" {
