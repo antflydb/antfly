@@ -176,6 +176,7 @@ fn restoredNativeGenerationId(index_name: []const u8, config_hash: u64, restore_
     return if (value == 0) 1 else value;
 }
 const index_generation_manifest = @import("../derived/index_generation_manifest.zig");
+const index_repair_state = @import("../derived/index_repair_state.zig");
 
 fn checkRepairCancelled(cancel_check: ?types.RepairCancelCheck) !void {
     if (cancel_check) |check| {
@@ -1652,6 +1653,8 @@ pub const IndexManager = struct {
     artifact_projection_root: u128 = 0,
     /// 0 = idle, 1 = queued/running, 2 = rerun requested while active.
     repair_cleanup_state: std.atomic.Value(u8) = .init(0),
+    /// Borrowed from the DB until its cleanup lane has drained.
+    repair_cleanup_checkpoint: ?index_repair_state.Location = null,
     /// Durable generated-artifact cleanup uses the same single-flight shape,
     /// but runs in bounded pages so it cannot monopolize structural locks.
     artifact_cleanup_state: std.atomic.Value(u8) = .init(0),
@@ -18251,21 +18254,15 @@ pub const IndexManager = struct {
             try entry.index.retireLegacyLsmArtifactsAfterCatalogFence();
         }
 
-        // Once no durable repair intent protects rollback, canonical roots
-        // selected through a pointer contain only stale generation data plus
-        // the pointer file. Prune that stale data before collecting orphaned
-        // shadow roots.
-        for (self.text_indexes.items) |entry| self.cleanupCanonicalRootAfterPointer(entry.config.name);
-        for (self.dense_indexes.items) |entry| self.cleanupCanonicalRootAfterPointer(entry.config.name);
-        for (self.sparse_indexes.items) |entry| self.cleanupCanonicalRootAfterPointer(entry.config.name);
-        for (self.graph_indexes.items) |entry| self.cleanupCanonicalRootAfterPointer(entry.config.name);
-        for (self.algebraic_indexes.items) |entry| {
-            if (try self.cleanupCanonicalAlgebraicGenerationAfterPointerPage(entry.config.name)) return true;
-        }
-        for (self.status_only_index_configs) |cfg| switch (cfg.kind) {
-            .algebraic => if (try self.cleanupCanonicalAlgebraicGenerationAfterPointerPage(cfg.name)) return true,
-            else => self.cleanupCanonicalRootAfterPointer(cfg.name),
-        };
+        // A scheduled cleanup can execute after another repair installed
+        // its pointer and before it retired the rollback anchor. Inspect
+        // the live checkpoint at execution, including on a reopened owner.
+        var repairs = try self.repairCleanupState();
+        defer if (repairs) |*state| state.deinit(self.alloc);
+        var canonical: std.ArrayListUnmanaged(*const types.IndexConfig) = .empty;
+        defer canonical.deinit(self.alloc);
+        var orphans: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer orphans.deinit(self.alloc);
 
         var active_roots = std.StringHashMapUnmanaged(void).empty;
         defer {
@@ -18284,7 +18281,16 @@ pub const IndexManager = struct {
         // marker protects the pre-pointer window and the pointer protects the
         // post-publication window.
         try self.collectPublishedRepairShadowRoots(&active_roots);
-        try self.collectActiveRepairShadowRoots(&active_roots);
+        try self.collectActiveRepairShadowRoots(&active_roots, &canonical);
+        if (repairs) |state| for (state.entries.items) |entry| {
+            const intent = entry.intent;
+            for ([_]?[]const u8{ intent.candidate_relative_path, intent.previous_active_relative_path }) |path| {
+                const relative = path orelse continue;
+                // Paths were validated by the repair decoder.
+                const root = relative[0..std.mem.indexOfScalar(u8, relative, '/').?];
+                try self.keepRepairShadowRoot(&active_roots, root);
+            }
+        };
         if (builtin.is_test) {
             if (test_repair_shadow_cleanup_after_pointer_snapshot) |hook| try hook.callback(hook.context);
         }
@@ -18314,6 +18320,33 @@ pub const IndexManager = struct {
             // marker-clear order makes one of these two checks protect every
             // live generation.
             if (try self.publishedRepairShadowRootSelected(io, name)) continue;
+            try orphans.append(self.alloc, name);
+        }
+        if (canonical.items.len == 0 and orphans.items.len == 0) return false;
+
+        // Pointer installation and rollback both require a durable intent
+        // first. Retry the page if a cooperating owner advanced its checkpoint
+        // during discovery. Never hold the checkpoint lock over deletion.
+        if (self.repair_cleanup_checkpoint != null) {
+            var current = try self.repairCleanupState();
+            defer if (current) |*state| state.deinit(self.alloc);
+            if ((current == null) != (repairs == null)) return true;
+            if (current) |state| {
+                if (!state.identity.eql(repairs.?.identity) or state.control_revision != repairs.?.control_revision) return true;
+            }
+        }
+        for (canonical.items) |cfg| {
+            if (repairs) |state| if (state.findIndex(cfg.name)) |i| {
+                const intent = state.entries.items[i].intent;
+                if (intent.previous_pointer_captured and intent.previous_active_relative_path == null) continue;
+            };
+            if (cfg.kind == .algebraic) {
+                if (try self.cleanupCanonicalAlgebraicGenerationAfterPointerPage(cfg.name)) return true;
+            } else self.cleanupCanonicalRootAfterPointer(cfg.name);
+        }
+        for (orphans.items) |name| {
+            const path = try std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ self.base_path, name });
+            defer self.alloc.free(path);
             if (try self.cleanupAlgebraicNamespacesInRepairRootPage(io, path, name)) return true;
             try self.deleteIndexDirUsingIoIfPresentFallible(path);
         }
@@ -27778,13 +27811,30 @@ pub const IndexManager = struct {
         return try self.alloc.dupe(u8, relative);
     }
 
-    fn collectActiveRepairShadowRoots(self: *IndexManager, active_roots: *std.StringHashMapUnmanaged(void)) !void {
-        for (self.text_indexes.items) |entry| try self.collectActiveRepairShadowRoot(active_roots, entry.config.name);
-        for (self.dense_indexes.items) |entry| try self.collectActiveRepairShadowRoot(active_roots, entry.config.name);
-        for (self.sparse_indexes.items) |entry| try self.collectActiveRepairShadowRoot(active_roots, entry.config.name);
-        for (self.graph_indexes.items) |entry| try self.collectActiveRepairShadowRoot(active_roots, entry.config.name);
-        for (self.algebraic_indexes.items) |entry| try self.collectActiveRepairShadowRoot(active_roots, entry.config.name);
-        for (self.status_only_index_configs) |cfg| try self.collectActiveRepairShadowRoot(active_roots, cfg.name);
+    fn repairCleanupState(self: *IndexManager) !?index_repair_state.State {
+        const location = self.repair_cleanup_checkpoint orelse return null;
+        return index_repair_state.loadAt(self.alloc, location) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+    }
+
+    fn keepRepairShadowRoot(self: *IndexManager, active_roots: *std.StringHashMapUnmanaged(void), root: []const u8) !void {
+        if (active_roots.contains(root)) return;
+        const owned = try self.alloc.dupe(u8, root);
+        errdefer self.alloc.free(owned);
+        try active_roots.put(self.alloc, owned, {});
+    }
+
+    fn collectActiveRepairShadowRoots(
+        self: *IndexManager,
+        active_roots: *std.StringHashMapUnmanaged(void),
+        canonical: *std.ArrayListUnmanaged(*const types.IndexConfig),
+    ) !void {
+        inline for (.{ self.text_indexes.items, self.dense_indexes.items, self.sparse_indexes.items, self.graph_indexes.items, self.algebraic_indexes.items }) |indexes| {
+            for (indexes) |*entry| try self.collectActiveRepairShadowRoot(active_roots, canonical, &entry.config);
+        }
+        for (self.status_only_index_configs) |*cfg| try self.collectActiveRepairShadowRoot(active_roots, canonical, cfg);
     }
 
     /// Collect generation roots named by durable canonical pointers without
@@ -27816,8 +27866,7 @@ pub const IndexManager = struct {
             defer self.alloc.free(relative);
             const separator = std.mem.indexOfScalar(u8, relative, '/') orelse continue;
             const root = relative[0..separator];
-            if (active_roots.contains(root)) continue;
-            try active_roots.put(self.alloc, try self.alloc.dupe(u8, root), {});
+            try self.keepRepairShadowRoot(active_roots, root);
         }
     }
 
@@ -27886,8 +27935,10 @@ pub const IndexManager = struct {
     fn collectActiveRepairShadowRoot(
         self: *IndexManager,
         active_roots: *std.StringHashMapUnmanaged(void),
-        index_name: []const u8,
+        canonical: *std.ArrayListUnmanaged(*const types.IndexConfig),
+        cfg: *const types.IndexConfig,
     ) !void {
+        const index_name = cfg.name;
         const canonical_path = try self.indexPath(index_name);
         defer self.alloc.free(canonical_path);
         const relative = (self.readActiveIndexRootPointer(canonical_path, index_name) catch |err| switch (err) {
@@ -27898,10 +27949,8 @@ pub const IndexManager = struct {
             else => return err,
         }) orelse return;
         defer self.alloc.free(relative);
-        var iter = std.mem.splitScalar(u8, relative, '/');
-        const root = iter.next() orelse return;
-        if (active_roots.contains(root)) return;
-        try active_roots.put(self.alloc, try self.alloc.dupe(u8, root), {});
+        try canonical.append(self.alloc, cfg);
+        try self.keepRepairShadowRoot(active_roots, relative[0..std.mem.indexOfScalar(u8, relative, '/').?]);
     }
 
     fn deleteIndexRootForName(self: *const IndexManager, name: []const u8, canonical_path: []const u8) void {
@@ -45766,6 +45815,40 @@ test "repair shadow cleanup revalidates a pointer published after inventory" {
     _ = try cleaner.cleanupInactiveRepairShadowRootsPage();
     try std.Io.Dir.cwd().access(std.testing.io, sentinel_path, .{});
     try std.testing.expect(try cleaner.publishedRepairShadowRootSelected(std.testing.io, root_name));
+}
+
+test "repair shadow cleanup rechecks the rollback inventory before collecting an orphan" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(base);
+    const path = try index_repair_state.checkpointPathAlloc(alloc, base);
+    defer alloc.free(path);
+    const orphan = try std.fs.path.join(alloc, &.{ base, ".repair-shadow-unclaimed" });
+    defer alloc.free(orphan);
+    try fs_paths.createDirPathPortable(std.testing.io, orphan);
+    var manager = try IndexManager.init(alloc, base);
+    defer manager.deinit();
+    manager.repair_cleanup_checkpoint = .nativeWithIo(path, std.testing.io);
+    const Restart = struct {
+        location: index_repair_state.Location,
+
+        fn run(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var state = try index_repair_state.loadOrCreateAt(std.testing.allocator, self.location, 1);
+            defer state.deinit(std.testing.allocator);
+        }
+    };
+    {
+        var restart: Restart = .{ .location = manager.repair_cleanup_checkpoint.? };
+        test_repair_shadow_cleanup_after_pointer_snapshot = .{ .context = &restart, .callback = Restart.run };
+        defer test_repair_shadow_cleanup_after_pointer_snapshot = null;
+        try std.testing.expect(try manager.cleanupInactiveRepairShadowRootsPage());
+        try std.Io.Dir.cwd().access(std.testing.io, orphan, .{});
+    }
+    try std.testing.expect(!try manager.cleanupInactiveRepairShadowRootsPage());
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, orphan, .{}));
 }
 
 test "repair shadow cleanup isolates malformed pointer ownership" {

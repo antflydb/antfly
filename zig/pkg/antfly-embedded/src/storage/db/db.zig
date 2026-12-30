@@ -6466,6 +6466,7 @@ pub const DB = struct {
         // second retirement scheduling another pass.
         async_resources.index_manager.artifact_cleanup_lane = self.backend_runtime.durable_jobs;
         async_resources.index_manager.artifact_cleanup_owner_id = self.repair_cleanup_owner_id;
+        async_resources.index_manager.repair_cleanup_checkpoint = async_resources.index_repair_checkpoint;
         self.async_context.* = .{
             .publication_root_generation = self.core.root_generation,
             .alloc = self.runtime_alloc,
@@ -6487,6 +6488,9 @@ pub const DB = struct {
             .visibility_observer = .{},
             .text_merge_runtime = null,
         };
+        // Bind before any producer can request retirement, including a
+        // recovered repair on a DB without background index workers.
+        self.core.store.setExtraConsumerProgressProvider(self.async_context, local_mutation.extraConsumerMinAppliedSequenceCallback);
         self.core.index_manager.setRelationalBaseRows(self.async_context.relational_base_rows);
         // The async context outlives every index and tracks the attached
         // enrichment runtime, so it is the re-embedder's stable context.
@@ -27596,9 +27600,9 @@ pub const DB = struct {
             // the apply fence. A successor may publish a newer generation
             // before its final certification survives a crash.
             var previous_graph: ?index_repair_state.GraphPredecessor = null;
-            if (cfg.kind == .graph and previous_active_pointer != null and self.core.index_manager.graphIndex(cfg.name) != null) {
+            if (cfg.kind == .graph and self.core.index_manager.graphIndex(cfg.name) != null) {
                 const prior = try self.core.loadProjectionCheckpoint(alloc, cfg.name);
-                if (prior.status == .clean and prior.generation != 0 and prior.config_hash == types.indexConfigHash(cfg) and prior.applied_sequence <= final_target) {
+                if (prior.status == .clean and prior.config_hash == types.indexConfigHash(cfg) and prior.applied_sequence <= reached_target) {
                     previous_graph = .{ .generation = prior.generation, .applied_sequence = prior.applied_sequence };
                 }
             }

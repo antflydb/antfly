@@ -369,9 +369,16 @@ pub const State = struct {
         var minimum: ?u64 = null;
         for (self.entries.items) |entry| {
             const pin = entry.pin orelse continue;
-            // Zero is the conservative provisional pin: retain everything.
-            if (pin.retain_after_sequence == 0) return 0;
-            minimum = if (minimum) |value| @min(value, pin.retain_after_sequence) else pin.retain_after_sequence;
+            // A build snapshot can be newer than the still-recoverable
+            // previous graph. Keep its replay suffix until retirement or
+            // until rollback restores its own progress. Never change the
+            // snapshot floor used to validate a resumed build.
+            const floor = if (entry.intent.previous_graph) |previous|
+                @min(pin.retain_after_sequence, previous.applied_sequence)
+            else
+                pin.retain_after_sequence;
+            if (floor == 0) return 0;
+            minimum = if (minimum) |value| @min(value, floor) else floor;
         }
         return minimum;
     }
@@ -734,8 +741,8 @@ fn validateEntry(entry: Entry) !void {
         try validateCandidateRelativePath(intent.index_name, path);
     }
     if (intent.previous_graph) |prior| {
-        if (intent.kind != .graph or intent.previous_active_relative_path == null or
-            intent.candidate_relative_path == null or prior.generation == 0 or
+        if (intent.kind != .graph or !intent.previous_pointer_captured or
+            intent.candidate_relative_path == null or entry.pin == null or
             intent.config_hash == 0 or prior.applied_sequence > intent.candidate_applied_sequence)
             return error.InvalidIndexRepairState;
     }
