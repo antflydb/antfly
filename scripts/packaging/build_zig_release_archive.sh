@@ -18,7 +18,7 @@ set -euo pipefail
 
 usage() {
   cat >&2 <<'EOF'
-usage: build_zig_release_archive.sh --version VERSION --target TARGET --archive-name NAME --out-dir DIR [--product server|embedded] [--apple-providers auto|true|false] [--apple-bridge-dir DIR] [--metal true|false] [--system-blas true|false] [--optimize MODE] [--strip true|false] [--jobs N] [--memory-overrides NAME=SIZE,...]
+usage: build_zig_release_archive.sh --version VERSION --target TARGET --archive-name NAME --out-dir DIR [--source-root DIR] [--product server|embedded] [--apple-providers auto|true|false] [--apple-bridge-dir DIR] [--metal true|false] [--system-blas true|false] [--optimize MODE] [--strip true] [--jobs N] [--memory-overrides NAME=SIZE,...]
 
 Builds the native Antfly Zig runtime and writes a release archive whose root
 contains:
@@ -32,6 +32,7 @@ EOF
 }
 
 product=server
+source_root=
 version=
 target=
 archive_name=
@@ -47,6 +48,10 @@ memory_overrides=
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --source-root)
+      source_root="${2:?missing --source-root value}"
+      shift 2
+      ;;
     --product)
       product="${2:?missing --product value}"
       shift 2
@@ -136,14 +141,10 @@ case "$optimize" in
     ;;
 esac
 
-case "$strip" in
-  true|false) ;;
-  *)
-    usage
-    echo "--strip must be true or false, got: $strip" >&2
-    exit 2
-    ;;
-esac
+if [ "$strip" != true ]; then
+  echo "Release archives require --strip true. Use zig build directly for debug binaries." >&2
+  exit 2
+fi
 
 if [ "$apple_providers" = auto ]; then
   case "$target" in *macos*) apple_providers=true ;; *) apple_providers=false ;; esac
@@ -179,7 +180,9 @@ case "$target" in
     ;;
 esac
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# Release workflows run this script from the pinned controller checkout.
+# Build code, assets and the reproducible timestamp belong to the source.
+repo_root="$(cd "${source_root:-$(dirname "${BASH_SOURCE[0]}")/../..}" && pwd)"
 source_date_epoch="${SOURCE_DATE_EPOCH:-$(git -C "$repo_root" show -s --format=%ct HEAD)}"
 if ! [[ "$source_date_epoch" =~ ^[0-9]+$ ]]; then
   echo "SOURCE_DATE_EPOCH must be a non-negative integer, got: $source_date_epoch" >&2
@@ -328,17 +331,29 @@ run_zig_build_steps_with_retry() {
   return "$status"
 }
 
+# Always use the shipping link for private maps. Only an explicitly selected
+# historical source checkout may predate the map option. If just one of the
+# option or helper is missing, fail instead of silently changing build profiles.
+server_map=
+if [ "$product" = server ] && [ -n "${ANTFLY_RELEASE_SYMBOLS_DIR:-}" ]; then
+  if [ -z "$source_root" ] || [ -f "$repo_root/zig/tools/server_link_map.py" ] ||
+     grep -Fq '"server-link-map"' "$repo_root/zig/build.zig"; then
+    server_map="$prefix/antfly.map"
+  fi
+fi
+
 (
   cd "$repo_root/zig"
   if [ "$product" = embedded ]; then
     run_zig_build_steps_with_retry archive libantfly
+  elif [ -n "$server_map" ]; then
+    run_zig_build_steps_with_retry archive -Dserver-link-map=true antfly libantfly
   elif [ -n "${ANTFLY_RELEASE_SYMBOLS_DIR:-}" ]; then
-    # Link the server once. Keep the ordinary strip policy on the other
-    # products so their artifacts still match the standalone builds.
+    # Historical tag replay only. Preserve the exact binary before stripping.
     strip=false run_zig_build_steps_with_retry symbols antfly
-    run_zig_build_steps_with_retry archive libantfly grep
+    run_zig_build_steps_with_retry archive libantfly
   else
-    run_zig_build_steps_with_retry archive antfly libantfly grep
+    run_zig_build_steps_with_retry archive antfly libantfly
   fi
 )
 
@@ -351,12 +366,10 @@ if [ "$product" = server ]; then
   test -x "$prefix/bin/antfly"
   if [ -n "${ANTFLY_RELEASE_SYMBOLS_DIR:-}" ]; then
     bash "$(dirname "${BASH_SOURCE[0]}")/stage_server_symbols.sh" \
-      "$target" "$prefix/bin/antfly" "$stage/antfly" "$ANTFLY_RELEASE_SYMBOLS_DIR" "$strip"
+      "$target" "$prefix/bin/antfly" "$stage/antfly" "$ANTFLY_RELEASE_SYMBOLS_DIR" "$strip" "$server_map"
   else
     cp "$prefix/bin/antfly" "$stage/antfly"
   fi
-  test -x "$prefix/bin/antfly-grep"
-  cp "$prefix/bin/antfly-grep" "$stage/antfly-grep"
 fi
 if [ "$apple_providers" = true ] && [ ! -f "$prefix/lib/libantfly-apple.dylib" ]; then
   echo "missing native Apple bridge: $prefix/lib/libantfly-apple.dylib" >&2
@@ -398,7 +411,6 @@ python3 "$repo_root/scripts/packaging/create_reproducible_tar.py" \
   --mtime "$source_date_epoch"
 tar -tzf "$out_dir/$archive_name" > "$work_root/archive-contents.txt"
 if [ "$product" = server ]; then
-  grep -Fx "./antfly-grep" "$work_root/archive-contents.txt" >/dev/null
   grep -Fx "./antfly" "$work_root/archive-contents.txt" >/dev/null
 fi
 
@@ -406,8 +418,8 @@ if [ "$product" = embedded ] && grep -Eq '^\./(antfly|antfly-lite|antfly-inferen
   echo "Library archive unexpectedly contains a CLI executable" >&2
   exit 1
 fi
-if [ "$product" = embedded ] && grep -Eq '^\./(antfly-grep|completions/antfly-grep[^/]*|share/antfly-grep(/|$)|share/man/man1/antfly-grep\.1)' "$work_root/archive-contents.txt"; then
-  echo "Library archive unexpectedly contains grep" >&2
+if grep -Eq '^\./((bin/)?(grepaf|antfly-grep)(\.exe)?$|completions/(grepaf|antfly-grep)[^/]*|share/(grepaf|antfly-grep)(/|$)|share/man/man1/(grepaf|antfly-grep)\.1)' "$work_root/archive-contents.txt"; then
+  echo "Grep belongs to its independent release" >&2
   exit 1
 fi
 grep -Fx "./include/antfly.h" "$work_root/archive-contents.txt" >/dev/null

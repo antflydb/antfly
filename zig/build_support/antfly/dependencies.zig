@@ -1291,7 +1291,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
     // Independently measured on the Linux release runner, not inherited from
     // native Apple Silicon's SDK 27 profile.
     const darwin_cross_release_memory = optimize == .fast and inference_optimize == .fast and
-        !sanitize_thread and link_libc and
+        strip and !sanitize_thread and link_libc and
         lmdb_backend == .zig and !lmdb_evented_async_io and !with_tla and
         std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0") and
         b.graph.host.result.os.tag == .linux and b.graph.host.result.cpu.arch == .x86_64 and
@@ -1373,7 +1373,7 @@ pub fn create(b: *std.Build, comptime asking_build_zig: type) ?Shared {
         .shared_inference_core = shared_inference_core,
         .darwin_release_memory = darwin_release_memory,
         .darwin_shared_storage_sdk27 = darwin_shared_storage_sdk27,
-        .darwin_cross_release_memory = if (!darwin_cross_release_memory) .unmeasured else if (strip) .stripped else .symbols,
+        .darwin_cross_release_memory = darwin_cross_release_memory,
         .sanitize_thread = sanitize_thread,
         .build_info = build_info,
 
