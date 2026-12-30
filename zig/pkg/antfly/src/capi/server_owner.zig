@@ -11331,7 +11331,16 @@ fn prepareNativeStorageSnapshotWithContext(request: *const kernel_owner_abi.Snap
         defer if (incoming) |cut| cut.deinit();
         var documents = try state.documentRangeOwned(alloc, request.group_id);
         defer documents.deinit(alloc);
+        const statement_route = @import("../data/statement_route.zig");
+        var installed = if (incoming) |cut| try statement_route.decode(alloc, request.group_id, cut.route) else null;
+        defer if (installed) |*record| record.deinit();
         const receipt: snapshot_receiver.Receipt = .{
+            .statement = if (incoming) |cut| .{
+                .lineage = cut.lineage,
+                .position = cut.effect,
+                .seal = cut.seal,
+                .bounds = installed.?.value.bounds,
+            } else null,
             .group_id = request.group_id,
             .namespace = namespace,
             .applied_index = request.expected_applied_index,
@@ -11345,9 +11354,6 @@ fn prepareNativeStorageSnapshotWithContext(request: *const kernel_owner_abi.Snap
             .streamed => |transfer| try snapshot_receiver.prepareStream(alloc, io, transfer.reader, receipt, &preparation, &staged, managed, .none),
         };
         errdefer db.close();
-        const statement_route = @import("../data/statement_route.zig");
-        var installed = if (incoming) |cut| try statement_route.decode(alloc, request.group_id, cut.route) else null;
-        defer if (installed) |*record| record.deinit();
         try statement_route.verifyPrimary(if (installed) |*record| &record.value else null, request.group_id, expected.through_index, &db);
     }
     {

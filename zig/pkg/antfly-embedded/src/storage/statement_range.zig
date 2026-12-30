@@ -671,6 +671,49 @@ pub const Binding = struct {
     }
 };
 
+/// A same-group native checkpoint keeps its logical timeline and installs a
+/// fresh local root. The receiver derives source from the verified primary
+/// origin and cut independently from the ordered projection.
+pub const NativeMount = struct {
+    source: Binding,
+    cut: Cut,
+    cancellation: @import("antfly_cancellation").CancellationToken = .none,
+
+    pub const Cut = struct {
+        lineage: Id,
+        position: ReceiptPosition,
+        seal: ?SourceSeal,
+        bounds: [32]u8,
+    };
+
+    /// Only the private receiver generation may make this transition. The
+    /// donor must still own the exact installed effect, including its seal.
+    pub fn stageHead(self: NativeMount, txn: *@import("docstore.zig").DocStore.Txn, mounted: Binding) !void {
+        if (!self.source.namespace.eql(mounted.namespace) or self.source.root == mounted.root)
+            return error.InvalidTimelineOwner;
+        if (self.cut.seal) |seal| if (!std.meta.eql(self.cut.bounds, seal.bounds)) return error.InvalidTimelineOwner;
+        const donor = self.source.domain() orelse return error.InvalidTimelineOwner;
+        const destination = mounted.domain() orelse return error.InvalidTimelineOwner;
+        const receipt = try @import("db/apply_receipts.zig").readOrderedApplyReceiptTxn(txn) orelse return error.InvalidTimelinePosition;
+        if (!std.meta.eql(receipt, self.cut.position)) return error.InvalidTimelinePosition;
+        const bytes = (try raw(txn, &state_key)) orelse return error.MissingTimelineBaseline;
+        const held = try checkReceipt(try decodeHead(bytes, null), receipt);
+        if (!std.meta.eql(held.entry.owner.lineage, self.cut.lineage) or
+            !std.meta.eql(held.entry.owner.incarnation, donor) or
+            !std.meta.eql(held.seal, self.cut.seal)) return error.InvalidTimelineOwner;
+
+        // Keep all visibility clocks, debts and the original authenticated
+        // seal or successor extension. Only the current physical domain moves.
+        var storage: [State.successor_size]u8 = undefined;
+        const rebound = storage[0..bytes.len];
+        @memcpy(rebound, bytes);
+        rebound[20..36].* = destination;
+        const body = rebound[0 .. rebound.len - 8];
+        std.mem.writeInt(u64, rebound[body.len..][0..8], std.hash.XxHash64.hash(0, body), .big);
+        try txn.put(&state_key, rebound);
+    }
+};
+
 pub fn rootDomain(root: u128) ?Id {
     if (root == 0) return null;
     var input: [16]u8 = undefined;

@@ -742,6 +742,10 @@ const Retirement = struct {
         if (ordinal >= names.len) return error.InvalidTimelineDecision;
         const state = try ParticipantState.read(alloc, read, owner, id, names[ordinal]);
         defer state.deinit(alloc);
+        return try encodeTerminal(alloc, id, owner, state);
+    }
+
+    fn encodeTerminal(alloc: Allocator, id: TxnId, owner: RecoveryOwner, state: ParticipantState) ![]u8 {
         if (!state.retired) return error.IncompleteDelivery;
         const roster = try encodeParticipantList(alloc, state.members);
         defer alloc.free(roster);
@@ -750,7 +754,7 @@ const Retirement = struct {
         @memcpy(buf[48..64], &owner.incarnation);
         std.mem.writeInt(u64, buf[64..72], state.timestamp, .big);
         std.mem.writeInt(u128, buf[72..88], if (state.logical) |at| @backingInt(at) else 0, .big);
-        std.mem.writeInt(u32, buf[88..92], ordinal, .big);
+        std.mem.writeInt(u32, buf[88..92], state.ordinal, .big);
         @memcpy(buf[92..], roster);
         buf[0..32].* = digest(id, buf[32..]);
         return buf;
@@ -761,6 +765,10 @@ const Retirement = struct {
             error.NotFound => return error.TxnNotFound,
             else => return err,
         };
+        return decode(alloc, buf, owner, id, destination, alternate);
+    }
+
+    fn decode(alloc: Allocator, buf: []const u8, owner: RecoveryOwner, id: TxnId, destination: ?[]const u8, alternate: ?[]const u8) !ParticipantState {
         if (buf.len < 96 or !std.meta.eql(buf[0..32].*, digest(id, buf[32..])) or
             std.mem.readInt(u32, buf[92..96], .little) > 64) return error.InvalidTimelineRecord;
         if (!std.meta.eql(buf[32..48].*, owner.lineage) or !std.meta.eql(buf[48..64].*, owner.incarnation))
@@ -771,7 +779,8 @@ const Retirement = struct {
         if (timestamp == 0 or logical == std.math.maxInt(u128) or ordinal == 0) return error.InvalidTimelineRecord;
         const names = try decodeParticipantList(alloc, buf[92..]);
         errdefer freeParticipantList(alloc, names);
-        const index = (try ParticipantState.findDestination(names, destination, alternate)) orelse return error.InvalidTimelineOwner;
+        const target = destination orelse if (ordinal < names.len) names[ordinal] else return error.InvalidTimelineRecord;
+        const index = (try ParticipantState.findDestination(names, target, alternate)) orelse return error.InvalidTimelineOwner;
         if (index != ordinal) return error.InvalidTimelineOwner;
         return .{
             .phase = if (logical == 0) .aborted else .committed,
@@ -784,6 +793,54 @@ const Retirement = struct {
         };
     }
 };
+
+/// Only the receiving voter may change a local owner in a verified native
+/// cut. Never expose a partially converted tree after a failed page.
+pub fn remountNativeTimeline(store: *DocStore, staged: *const @import("db/generation_lifecycle.zig").StagedGeneration, path: []const u8, mount: range_visibility.NativeMount, binding: range_visibility.Binding) !void {
+    try staged.validatePath(path);
+    if (staged.sealed or staged.published) return error.InvalidGenerationTransition;
+    try mount.cancellation.check();
+    {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        try mount.stageHead(&txn, binding);
+        try mount.cancellation.check();
+        try txn.commit();
+    }
+    try remountNativeRetirements(store, mount, binding);
+}
+
+/// Only compacted participant receipts embed a local owner. Validate the
+/// complete donor record before changing that field and its checksum.
+fn remountNativeRetirements(store: *DocStore, mount: range_visibility.NativeMount, binding: range_visibility.Binding) !void {
+    const donor: RecoveryOwner = .{
+        .lineage = mount.cut.lineage,
+        .incarnation = mount.source.domain() orelse return error.InvalidTimelineOwner,
+    };
+    const domain = binding.domain() orelse return error.InvalidTimelineOwner;
+    var after: ?[retirement_prefix.len + 16]u8 = null;
+    var writes: [128]docstore.KVPair = undefined;
+    while (true) {
+        try mount.cancellation.check();
+        const page = try store.scanPrefixPageBytes(store.alloc, retirement_prefix, if (after) |*key| key else null, writes.len, 1024 * 1024);
+        defer DocStore.freeResults(store.alloc, page.entries);
+        if (page.entries.len == 0) return;
+        for (page.entries, 0..) |item, i| {
+            if (item.key.len != retirement_prefix.len + 16) return error.InvalidTimelineRecord;
+            const id = item.key[retirement_prefix.len..][0..16].*;
+            const state = try Retirement.decode(store.alloc, item.value, donor, id, null, null);
+            defer state.deinit(store.alloc);
+            item.value[48..64].* = domain;
+            item.value[0..32].* = Retirement.digest(id, item.value[32..]);
+            writes[i] = .{ .key = item.key, .value = item.value };
+        }
+        try mount.cancellation.check();
+        try store.putBatch(writes[0..page.entries.len], &.{});
+        try mount.cancellation.check();
+        if (page.entries.len < writes.len and !page.byte_limited) return;
+        after = page.entries[page.entries.len - 1].key[0 .. retirement_prefix.len + 16].*;
+    }
+}
 
 /// The ordered owner holds its apply fence. Only a re-read of the
 /// authenticated, fully retired coordinator can authorize forgetting a
@@ -11075,6 +11132,97 @@ test "docstore statement timeline abort recovers before prepare without consumin
     try std.testing.expect(outcome.logical == null);
     try std.testing.expectEqual(T.tick(3), try range_visibility.reservation(&read, other));
     try std.testing.expectEqual(@as(u64, 4), (try visibility_receipts.readOrderedApplyReceiptTxn(&read)).?.index);
+}
+
+test "docstore statement timeline native mount verifies the donor and moves sealed receipts across pages" {
+    const a = std.testing.allocator;
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    const base = try temp.dir.realPathFileAlloc(std.testing.io, ".", a);
+    defer a.free(base);
+    const path = try std.fs.path.join(a, &.{ base, "voter" });
+    defer a.free(path);
+    var preparation = try @import("db/generation_lifecycle.zig").beginProcessPreparationWithIo(path, std.testing.io);
+    defer preparation.deinit();
+    var staged = try preparation.beginStaging();
+    defer staged.deinit();
+    var store = try DocStore.open(a, staged.staging_path_z, .{});
+    defer store.close();
+
+    const before: range_visibility.Binding = .{ .root = 44, .namespace = .{ .table_id = 7, .shard_id = 8, .range_id = 9 } };
+    const after: range_visibility.Binding = .{ .root = 55, .namespace = before.namespace };
+    const donor: RecoveryOwner = .{ .lineage = @splat(11), .incarnation = before.domain().? };
+    const receiver: RecoveryOwner = .{ .lineage = donor.lineage, .incarnation = after.domain().? };
+    const seal: range_visibility.SourceSeal = .{ .plan = @splat(8), .bounds = @splat(9) };
+    const mount: range_visibility.NativeMount = .{
+        .source = before,
+        .cut = .{ .lineage = donor.lineage, .position = .{ .term = 7, .index = 3 }, .seal = seal, .bounds = seal.bounds },
+    };
+    {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        _ = try visibility_receipts.stageVisibility(&txn, .{ .owner = donor, .term = 6, .index = 1, .predecessor = 0 }, .{ .baseline = VisibilityTime.tick(4) });
+        try txn.commit();
+    }
+    {
+        var txn = try store.beginWriteTxn();
+        errdefer txn.abort();
+        _ = try visibility_receipts.stageSeal(&txn, .{ .owner = donor, .term = 7, .index = 3, .predecessor = 1 }, 6, .freeze, seal);
+        const names = try encodeParticipantList(a, &.{ "A", "B" });
+        defer a.free(names);
+        const terminal: ParticipantState = .{
+            .phase = .aborted,
+            .members = try decodeParticipantList(a, names),
+            .ordinal = 1,
+            .timestamp = 200,
+            .logical = null,
+            .certified = false,
+            .retired = true,
+        };
+        defer terminal.deinit(a);
+        for (1..131) |i| {
+            const id: TxnId = @splat(@intCast(i));
+            const encoded = try Retirement.encodeTerminal(a, id, donor, terminal);
+            defer a.free(encoded);
+            try txn.put(&makeSidecarKey(retirement_prefix, id), encoded);
+        }
+        try txn.commit();
+    }
+
+    var bad = mount;
+    var stop = std.atomic.Value(bool).init(true);
+    bad.cancellation = .fromAtomic(&stop);
+    try std.testing.expectError(error.Canceled, remountNativeTimeline(&store, &staged, staged.path(), bad, after));
+    bad = mount;
+    bad.source.root += 1;
+    try std.testing.expectError(error.InvalidTimelineOwner, remountNativeTimeline(&store, &staged, staged.path(), bad, after));
+    var wrong_namespace = after;
+    wrong_namespace.namespace.range_id += 1;
+    try std.testing.expectError(error.InvalidTimelineOwner, remountNativeTimeline(&store, &staged, staged.path(), mount, wrong_namespace));
+    bad = mount;
+    bad.cut.lineage[0] ^= 1;
+    try std.testing.expectError(error.InvalidTimelineOwner, remountNativeTimeline(&store, &staged, staged.path(), bad, after));
+    bad = mount;
+    bad.cut.seal = null;
+    try std.testing.expectError(error.InvalidTimelineOwner, remountNativeTimeline(&store, &staged, staged.path(), bad, after));
+    bad = mount;
+    bad.cut.position.index += 1;
+    try std.testing.expectError(error.InvalidTimelinePosition, remountNativeTimeline(&store, &staged, staged.path(), bad, after));
+    try std.testing.expectError(error.InvalidGenerationTransition, remountNativeTimeline(&store, &staged, path, mount, after));
+    try remountNativeTimeline(&store, &staged, staged.path(), mount, after);
+
+    var read = try store.beginReadTxn();
+    defer read.abort();
+    const progress = try range_visibility.Progress.load(&read, receiver);
+    try std.testing.expectEqualDeep(mount.cut.seal, progress.seal);
+    try std.testing.expectEqualDeep(mount.cut.position, progress.position);
+    for ([_]u8{ 1, 128, 129, 130 }) |i| {
+        const id: TxnId = @splat(i);
+        try std.testing.expectError(error.InvalidTimelineOwner, ParticipantState.read(a, &read, donor, id, "B"));
+        const held = try ParticipantState.read(a, &read, receiver, id, "B");
+        defer held.deinit(a);
+        try std.testing.expect(held.retired and held.phase == .aborted and held.timestamp == 200);
+    }
 }
 
 test "docstore statement timeline lost follower release survives GC and restart until coordinator retirement" {

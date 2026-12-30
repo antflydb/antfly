@@ -1452,6 +1452,19 @@ test "relational index system native Raft snapshot rebuilds protected LEANN bind
     const original = source.core.index_manager.denseIndex("profiles").?.index.leann.?;
     try std.testing.expectEqual(@as(u64, count), original.liveCount());
     try std.testing.expect(original.graphCovers(original.coverageTarget().?));
+    // A follower restarts with an independent physical root. Its committed
+    // statement head must survive the same protected transfer as the index.
+    const time = local.storage_statement_timeline.Time;
+    const bounds = local.storage_statement_read_fence.RankedRead.rangeDigest(source.getRange().start, source.getRange().end);
+    const installed = try source.applyOrderedTimelineBaseline(.{
+        .owner = .{ .lineage = @splat(17), .incarnation = source.statementBinding().domain().? },
+        .term = 1,
+        .index = position + 1,
+        .predecessor = position,
+    }, time.tick(8), bounds);
+    position += 2;
+    try source.applyOrderedTimelineClose(.{ .term = 1, .index = position }, installed.progress.owner, time.tick(19));
+    const donor = (try source.probeMountedTimeline(installed.progress.owner.lineage, bounds)).?.progress;
     var capture = try adapter.captureSnapshot(&source, 22, position);
     defer capture.deinit();
     capture.activated_protocol = transfer.activated_protocol;
@@ -1476,6 +1489,7 @@ test "relational index system native Raft snapshot rebuilds protected LEANN bind
             .range_end = range.end,
             .root_generation = 3,
             .replicated_leann = replicated,
+            .statement = .{ .lineage = donor.owner.lineage, .position = donor.position, .seal = donor.seal, .bounds = bounds },
         };
         {
             var preparation = try receiver.beginPreparation(a, io, path, transfer);
@@ -1496,6 +1510,11 @@ test "relational index system native Raft snapshot rebuilds protected LEANN bind
         for (0..2) |restart| {
             var voter = try DB.open(a, path, opts);
             defer voter.close();
+            var mounted = donor;
+            mounted.owner.incarnation = voter.statementBinding().domain().?;
+            try std.testing.expect(!std.meta.eql(donor.owner, mounted.owner));
+            try std.testing.expectEqualDeep(mounted, (try voter.probeMountedTimeline(donor.owner.lineage, bounds)).?.progress);
+            try std.testing.expect(try voter.orderedMutationAlreadyApplied(donor.position));
             const index = voter.core.index_manager.denseIndex("profiles").?.index;
             const graph = index.leann.?;
             try std.testing.expectEqual(replicated, graph.isReplicated());

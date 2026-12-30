@@ -33754,10 +33754,10 @@ pub const DB = struct {
 
     fn restoreSnapshotTo(alloc: Allocator, snapshot_root: []const u8, path: []const u8, opts: OpenOptions) !void {
         try restoreSnapshotStoreTo(alloc, snapshot_root, path, opts, null, null, .none, null, .historical_table, null);
-        try finishSnapshotRuntimeRepair(alloc, path, opts);
+        try finishSnapshotRuntimeRepair(alloc, path, opts, null);
     }
 
-    fn finishSnapshotRuntimeRepair(alloc: Allocator, path: []const u8, opts: OpenOptions) !void {
+    fn finishSnapshotRuntimeRepair(alloc: Allocator, path: []const u8, opts: OpenOptions, statement: ?apply_receipts.visibility.NativeMount) !void {
         // Graph reverse indexes are derived from stored outgoing edge keys, so
         // restore them after the logical store and derived log are rehydrated.
         // This temporary owner reconstructs an unpublished destination. It
@@ -33765,6 +33765,15 @@ pub const DB = struct {
         // captures that this synchronous repair owns.
         var restored = try DB.open(alloc, path, opts.forSnapshotRepair());
         defer restored.close();
+        if (statement) |mount| {
+            // Only a verified native generation can remount the same ordered
+            // history. An interrupted repair discards the entire private tree.
+            const staged = opts.staged_generation orelse return error.InvalidGenerationTransition;
+            const active = restored.getRange();
+            if (!std.meta.eql(mount.cut.bounds, @import("../statement_read_fence.zig").RankedRead.rangeDigest(active.start, active.end)))
+                return error.InvalidTimelineOwner;
+            try transactions_mod.remountNativeTimeline(restored.core.store, staged, path, mount, restored.statementBinding());
+        }
         _ = try restored.rebuildDenseIndexesForTargetCoverage(alloc);
         _ = try restored.rebuildSparseIndexesForTargetCoverage(alloc);
         try restored.rebuildGraphIndexesForTargetCoverage(alloc);
@@ -33781,7 +33790,7 @@ pub const DB = struct {
         receipt: ?OrderedApplyReceipt,
         root_generation: u64,
     ) !void {
-        return repairVerifiedPrimarySnapshotWithKeys(alloc, staged, namespace, receipt, root_generation, null, false);
+        return repairVerifiedPrimarySnapshotWithKeys(alloc, staged, namespace, receipt, root_generation, null, false, null);
     }
 
     pub fn repairVerifiedPrimarySnapshotWithKeys(
@@ -33792,8 +33801,9 @@ pub const DB = struct {
         root_generation: u64,
         keys: ?@import("native_raft_snapshot_contract.zig").ManagedCutKeys,
         replicated_leann: bool,
+        statement: ?apply_receipts.visibility.NativeMount,
     ) !void {
-        if (comptime storage_engine.enabled) return storage_engine.call("repairVerifiedPrimarySnapshotWithKeys", .{ alloc, staged, namespace, receipt, root_generation, keys, replicated_leann });
+        if (comptime storage_engine.enabled) return storage_engine.call("repairVerifiedPrimarySnapshotWithKeys", .{ alloc, staged, namespace, receipt, root_generation, keys, replicated_leann, statement });
         try staged.validatePath(staged.path());
         var options: OpenOptions = .{
             .staged_generation = staged,
@@ -33815,7 +33825,10 @@ pub const DB = struct {
             options.frozen_directory_key = managed.frozen;
             options.change_journal_directory_key = managed.change_journal;
         }
-        try finishSnapshotRuntimeRepair(alloc, staged.path(), options);
+        if (statement) |mount| {
+            if (!std.meta.eql(mount.cut.position, receipt orelse return error.InvalidTimelinePosition)) return error.InvalidTimelinePosition;
+        }
+        try finishSnapshotRuntimeRepair(alloc, staged.path(), options, statement);
         // Prove a fresh owner can use the files, not merely the rebuilding
         // owner's transient in-memory structures.
         var verify = try DB.open(alloc, staged.path(), options);
@@ -33879,7 +33892,7 @@ pub const DB = struct {
         var native_generation = try native_backup.validateAndMaterializeWithCancellation(alloc, io, snapshot_root, path, .none);
         defer if (native_generation) |*generation| generation.deinit();
         try restoreSnapshotStoreTo(alloc, snapshot_root, path, staged_opts, null, io, .none, if (native_generation) |*generation| generation.value() else null, .{ .identity_preserving = expected_namespace }, null);
-        try finishSnapshotRuntimeRepair(alloc, path, staged_opts);
+        try finishSnapshotRuntimeRepair(alloc, path, staged_opts, null);
     }
 
     pub fn requireRestoreRepositorySchema(self: *DB, alloc: Allocator, expected: [32]u8) !void {
