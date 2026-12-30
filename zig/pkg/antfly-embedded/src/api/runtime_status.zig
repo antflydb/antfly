@@ -1380,6 +1380,7 @@ pub const TableRuntimeSnapshotCache = struct {
             self.invalidateTableStateLocked(table_name, state);
             return false;
         };
+        const previous_acks = authority.handoff_groups.count();
         authority.expected_handoff_groups.clearRetainingCapacity();
         for (group_ids) |group_id| {
             if (authority.expected_handoff_groups.contains(group_id)) continue;
@@ -1395,6 +1396,16 @@ pub const TableRuntimeSnapshotCache = struct {
         while (failed.next()) |entry| {
             if (!authority.expected_handoff_groups.contains(entry.key_ptr.*))
                 authority.terminal_failures.removeByPtr(entry.key_ptr);
+        }
+        // The same owner can recapture a different placement after an
+        // error. Preserve acknowledgements in the intersection, but never
+        // carry a completed handoff across an added or removed group.
+        const retained = authority.handoff_groups.count();
+        if (authority.target_authority_handed_off and
+            (retained != previous_acks or retained != authority.expected_handoff_groups.count()))
+        {
+            authority.target_authority_handed_off = false;
+            markTargetObservationStaleLocked(state, index_name);
         }
         _ = self.advanceTargetedIndexAuthorityLocked(state);
         self.syncReadViewAuthorityLocked(table_name, state);
@@ -3848,6 +3859,7 @@ pub const TableRuntimeSnapshotCache = struct {
             for (status.stats.indexes) |*item| {
                 const authority = state.index_authorities.get(item.name) orelse continue;
                 if (!authority.target_authority_handed_off or
+                    (authority.handoff_topology_bound and !authority.expected_handoff_groups.contains(status.group_id)) or
                     !targetAuthorityAcceptsIdentity(authority, item.*)) continue;
                 item.runtime_observation_stale = false;
                 // Exact identity acceptance and query admission are separate
