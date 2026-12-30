@@ -554,6 +554,15 @@ the CLI. Linux x86_64 hosts targeting macOS ARM64 reserve 35, 33 and
 and leaves 12 GiB for peaks and other processes. The SDK-specific
 stripped profile continues to use its own measurements.
 
+In [v0.3.13-rc.8](https://github.com/antflydb/antfly/actions/runs/52684445443/job/163049300556),
+the unstripped Linux x86_64 to macOS ARM64 serverless compiler reached
+10,750,623,744 bytes. The largest inference summary from RC.2 through RC.7
+was `23G`. Zig 0.17 truncates decimal GB, so budget from 24,000,000,000 bytes.
+Adding 10% and rounding up to 128 MiB gives 11.125 GiB for serverless and
+24.625 GiB for the SDK 26.1 Metal/Accelerate inference core. These can run
+together within 35.75 GiB. Distributed, serverless and CLI can also overlap
+within 34.125 GiB. Other unstripped Darwin SDKs retain 26 GiB for inference.
+
 The unstripped native Apple Silicon Zig 0.17.0 ReleaseFast API owner reached
 27,085,701,120 bytes during the logical-input commitment qualification
 (`5eaa13cb68`). Its default macOS reservation is 28 GiB, providing over 10%

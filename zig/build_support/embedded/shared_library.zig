@@ -20,10 +20,18 @@ const Arm64GnuRelease = @import("../compile_memory.zig").Arm64GnuRelease;
 /// Executor owners and provider archives must share the internal Zig callback ABI.
 pub const llvmBackend = @import("source_owner.zig").llvmBackend;
 
-pub fn inferenceCompileMaxRss(os: std.Target.Os.Tag, shared: bool, measured_darwin: bool, measured_cross: bool) u64 {
+pub const DarwinCrossProfile = enum { unmeasured, stripped, symbols };
+
+pub fn inferenceCompileMaxRss(os: std.Target.Os.Tag, shared: bool, measured_darwin: bool, cross: DarwinCrossProfile) u64 {
     const gib = 1024 * 1024 * 1024;
-    // Linux -> macOS SDK 26.1: 11G rounded MaxRSS, plus a GiB and 10%.
-    if (os == .macos and shared and measured_cross) return 14 * gib;
+    if (os == .macos and shared) switch (cross) {
+        // Linux -> macOS SDK 26.1. The symbol and stripped builds compile
+        // different archives. Keep their measurements independent.
+        .stripped => return 14 * gib,
+        // MaxRSS:23G means <24 decimal GB. Add 10% and round up to 128 MiB.
+        .symbols => return 24 * gib + 5 * gib / 8,
+        .unmeasured => {},
+    };
     // Native SDK 26.6.2 / Zig 0.17 cold fast build: 24,912,183,296 bytes.
     // Keep more than 10% margin on unqualified native Darwin SDKs.
     if (os == .macos and shared) return (if (measured_darwin) @as(u64, 12) else 26) * gib;
@@ -96,12 +104,12 @@ test "native ARM64 GNU release archives use the same defaults for both products"
 
 test "qualified inference core keeps peak margin and fits beside API compilation" {
     const gib = 1024 * 1024 * 1024;
-    const claim = inferenceCompileMaxRss(.macos, true, true, false);
+    const claim = inferenceCompileMaxRss(.macos, true, true, .unmeasured);
     // Fresh merged-main MaxRSS 9G upper bound, plus at least 25%.
     try std.testing.expect(claim >= 9 * gib + 9 * gib / 4);
     try std.testing.expect(claim + 14 * gib <= 28 * gib);
-    try std.testing.expect(inferenceCompileMaxRss(.macos, true, false, false) + 14 * gib > 28 * gib);
-    try std.testing.expectEqual(12 * gib, inferenceCompileMaxRss(.linux, true, false, false));
+    try std.testing.expect(inferenceCompileMaxRss(.macos, true, false, .unmeasured) + 14 * gib > 28 * gib);
+    try std.testing.expectEqual(12 * gib, inferenceCompileMaxRss(.linux, true, false, .unmeasured));
 }
 
 pub fn storageCompileMaxRss(os: std.Target.Os.Tag, measured_sdk27: bool, measured_darwin: bool, measured_cross: bool) u64 {
@@ -195,16 +203,16 @@ test "native Linux Debug provider claims cover archive peaks and fit the heavy r
 test "cross Darwin provider claims retain peak margins and admit storage with inference" {
     const gib = 1024 * 1024 * 1024;
     const storage = storageCompileMaxRss(.macos, false, false, true);
-    const inference = inferenceCompileMaxRss(.macos, true, false, true);
+    const inference = inferenceCompileMaxRss(.macos, true, false, .stripped);
     try std.testing.expect(storage >= 14 * gib + 14 * gib / 10);
     try std.testing.expect(inference >= 12 * gib + 12 * gib / 10);
     try std.testing.expect(storage + inference <= 32 * gib);
     try std.testing.expectEqual(24 * gib, storageCompileMaxRss(.macos, false, false, false));
     const native_peak: u64 = 24_912_183_296;
-    const native_inference = inferenceCompileMaxRss(.macos, true, false, false);
+    const native_inference = inferenceCompileMaxRss(.macos, true, false, .unmeasured);
     try std.testing.expect(native_inference >= native_peak + native_peak / 10);
     try std.testing.expect(native_inference <= 28 * gib);
-    try std.testing.expectEqual(12 * gib, inferenceCompileMaxRss(.linux, true, false, true));
+    try std.testing.expectEqual(12 * gib, inferenceCompileMaxRss(.linux, true, false, .stripped));
     try std.testing.expectEqual(16 * gib, storageCompileMaxRss(.linux, false, false, true));
 }
 

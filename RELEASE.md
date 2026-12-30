@@ -655,8 +655,25 @@ It downloads the writer using a pinned SHA-256 and retains its fixtures and
 logs as release artifacts. The [server upgrade guide](docs/reference/v03-server-upgrade.md)
 covers additional patch releases, standby seed activation and managed indexes.
 
-All archive targets use the bounded runner's detected memory budget (80% of the
-container limit by default), including Linux on the larger release builders.
+The bounded runner uses `ANTFLY_ZIG_MAX_RSS` when set. The release pools
+set a 36 GiB scheduling budget on 48 GiB runners. Elsewhere the default
+is 80% of the detected memory limit. Zig also checks each compiler's peak
+against its individual reservation. Zig 0.17 can print `failure` and
+`exceeding the declared upper bound` even when the compiler succeeds.
+Check the final build summary and exit status before restarting a release.
+Investigate overruns even on a green build because the scheduler can admit
+too many compilers. See [compiler memory](zig/COMPILATION.md) for the
+measurements and overlap tests.
+
+For an individual compiler overrun before sealing, check that the tagged
+source supports `-Dmemory-overrides` via `zig/build_support/compile_memory.zig`.
+The schema 7 controller can pass a reviewed `--memory-overrides` list
+to `scripts/packaging/build_zig_release_archive.sh`. Scope the change to
+the affected version, target and product in the pinned controller on
+`main`, then rerun the original **Release request**. Keep the same tag.
+Older tags without that build option require a source fix and a new RC.
+Update the source defaults for subsequent releases.
+
 Project objects share the checkout's `.zig-cache/release` across server, embedded,
 and standalone inference builds. Product install/staging directories are still
 reset before assembly; the shared cache is retained and Zig invalidates entries

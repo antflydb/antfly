@@ -85,6 +85,9 @@ pub fn runtimeCompileMaxRss(unit: RuntimeLibraryUnit, profile: CompileMemoryProf
             if (native_gnu and unit == .api_kernel) return 20 * gib;
             if (profile.target.os.tag == .macos and profile.target.cpu.arch == .aarch64) {
                 if (unit == .api_kernel) return 35 * gib;
+                // RC.8 run 52684445443: 10,750,623,744 bytes. Use a
+                // 10% margin rounded up to 128 MiB to retain inference overlap.
+                if (unit == .serverless) return 11 * gib + gib / 8;
                 if (unit == .cli) return 5 * gib;
             }
         }
@@ -759,6 +762,7 @@ test "Linux cross Darwin release claims cover peaks and preserve useful overlap"
         other.strip = false;
         try std.testing.expectEqual(switch (unit) {
             .api_kernel => 35 * gib,
+            .serverless => 11 * gib + gib / 8,
             .cli => 5 * gib,
             else => conservative,
         }, runtimeCompileMaxRss(unit, other));
