@@ -2279,25 +2279,28 @@ pub fn supportsSession(session: backends.Session) bool {
 /// (Llama, Mistral, Phi, Qwen3 text and the rest) take its generic layer
 /// path, which the generation pipeline's planned decode beats: Qwen3-0.6B
 /// decodes at 8 tok/s through the executor and 187 (BF16) to 336 (Q4_K_M)
-/// through the pipeline, with the same tokens. Gemma 4 E2B is the other way
-/// round, 139 tok/s here against 130 through the pipeline's decoder.
+/// through the pipeline, with the same tokens.
 /// Qwen 3.5 (LightOnOCR-3-0.8B) decodes at 124 tok/s here and 144 through
 /// the pipeline (153 on its planned step), with the same 256 tokens.
 /// `ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR=1` keeps the executor for all,
 /// `=0` for none.
-pub fn servesFamily(family: gpt_mod.ModelFamily) bool {
+/// Gemma 4 E2B and E4B (the dense shared-KV layouts) are not among them:
+/// the pipeline's planned prefill and decode match or beat the executor
+/// there with the same tokens and less memory.
+pub fn servesConfig(config: gpt_mod.Config) bool {
     if (platform.env.getenv("ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR") != null) return platform.env.getenvBool("ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR");
-    return switch (family) {
+    if (config.metalE2bSharedKvPrefillDonorLayers() != null or config.sharedKvPrefillDonorLayers() != null) return false;
+    return switch (config.family) {
         .gemma, .qwen3_vl, .deepseek_v4 => true,
         else => false,
     };
 }
 
 /// Whether a session decodes through the live executor: one it supports, of
-/// a family it is tuned for. The CLI and the server choose the same way.
+/// a model it is tuned for. The CLI and the server choose the same way.
 pub fn liveExecutorServes(session: backends.Session) bool {
     const gpt_config = session_factory.getGptConfig(session) orelse return false;
-    return supportsSession(session) and servesFamily(gpt_config.family);
+    return supportsSession(session) and servesConfig(gpt_config);
 }
 
 fn prewarmEmbeddingWeight(cb: *const ops.ComputeBackend, gpt_config: gpt_mod.Config) !void {
@@ -3084,6 +3087,28 @@ test "greedy fallback consumes one KV append from a declined pipelined step" {
     try std.testing.expectEqual(@as(usize, 871), context.currentTokenCount());
     try std.testing.expect(context.pipelined_kv_advanced_for == null);
     try std.testing.expectError(error.InvalidDecodePosition, context.beginGreedyDecodeStep(870, .paged_decode));
+}
+
+test "the live executor leaves Gemma 4 E4B text to the pipeline's planned route and keeps other Gemma models" {
+    if (platform.env.getenv("ANTFLY_METAL_LIVE_WHOLE_MODEL_EXECUTOR") != null) return error.SkipZigTest;
+    var config = gpt_mod.Config{
+        .family = .gemma,
+        .hidden_size = 2560,
+        .num_hidden_layers = 42,
+        .num_kv_shared_layers = 18,
+        .num_attention_heads = 8,
+        .num_key_value_heads = 2,
+        .attention_head_dim = 256,
+        .global_head_dim = 512,
+        .position_encoding = .rope,
+        .sliding_window = 512,
+        .sliding_window_pattern = 6,
+    };
+    try std.testing.expect(!servesConfig(config));
+    config.num_kv_shared_layers = 0;
+    try std.testing.expect(servesConfig(config));
+    config.family = .qwen3;
+    try std.testing.expect(!servesConfig(config));
 }
 
 test "metal executor preserves mixed Gemma global KV history" {

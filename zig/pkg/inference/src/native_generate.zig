@@ -338,6 +338,8 @@ pub const GenerationRoute = struct {
         prompt_cache_enabled: bool = false,
         speculation_requested: bool = false,
         has_draft: bool = false,
+        /// Images, audio or video in the request.
+        media: bool = false,
     };
 
     pub fn select(session: backends.Session, gpt_config: gpt_mod.Config, request: Request) GenerationRoute {
@@ -350,7 +352,10 @@ pub const GenerationRoute = struct {
             platform.env.getenv("ANTFLY_METAL_TEACHER_FORCE_TOKEN_IDS") == null and
             @import("execution/decoder_routes.zig").prefersPreparedMediaRuntime(gpt_config, request.cache_dtype orelse session_factory.recommendedKvDTypeForSession(session, .metal)) and graph_mod.metal_executor.supportsSession(session) and !forcePrefillHostLogits() and
             !request.prompt_cache_enabled and !request.speculation_requested and !request.has_draft and
-            (request.backend == .auto or request.backend == .metal);
+            (request.backend == .auto or request.backend == .metal) and
+            // A text request of a model the live executor leaves to the
+            // pipeline (Gemma 4 E2B and E4B) takes its planned prefill and decode.
+            (request.media or graph_mod.metal_executor.servesConfig(gpt_config));
         const explicit_partition_backend = blk: {
             const requested = native_backend_choice.compiledPartitionBackendForMode(
                 request.backend,
@@ -765,6 +770,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         .prompt_cache_enabled = config.prompt_cache_enabled,
         .speculation_requested = config.speculation_requested,
         .has_draft = effective_draft_model != null,
+        .media = opts.video_path != null or opts.image_count != 0 or opts.audio_count != 0,
     });
     const automatic_prepared_runtime = route.automatic_prepared_runtime;
     const explicit_partition_backend = route.explicit_partition_backend;
@@ -6463,17 +6469,11 @@ fn liveWholeModelExecutorRequested(
     opts: *const Options,
     gpt_config: gpt_mod.Config,
 ) bool {
-    if (!liveWholeModelExecutorServesFamily(gpt_config.family)) return false;
+    if (!graph_mod.metal_executor.servesConfig(gpt_config)) return false;
     return liveWholeModelExecutorRequestedForPreparedA4b(
         opts,
         gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config),
     );
-}
-
-/// The live executor's families (`metal_executor.servesFamily`), shared
-/// with the server's choice.
-fn liveWholeModelExecutorServesFamily(family: gpt_mod.ModelFamily) bool {
-    return graph_mod.metal_executor.servesFamily(family);
 }
 
 fn liveWholeModelFirstGreedyToken(
