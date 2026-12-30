@@ -1020,9 +1020,10 @@ pub const ProjectorStore = struct {
     /// for the source tower until that is deleted.
     sandwich_tower: bool = true,
     /// Run the audio encoder's layers and output projection as one planned
-    /// forward over the ops. `false` is the dev CLI's `--tower source`
-    /// qualification arm until the source route is deleted.
-    planned_audio: bool = true,
+    /// forward over the ops; null takes the backend's default
+    /// (`plannedAudioDefault`). The dev CLI sets it for its `--tower`
+    /// qualification arms.
+    planned_audio: ?bool = null,
     /// Soft tokens an image may take (one of `image_token_budgets`); a model
     /// sets it from its processor's `max_soft_tokens`. Video frames keep
     /// `video_tokens_per_frame`.
@@ -2759,7 +2760,7 @@ fn encodeAudioFeatureCohortResidentWithinStorage(cb: *const ComputeBackend, allo
     // runtime submits once instead of committing and waiting after every
     // op. The frame is owned only here; a caller that already composes one
     // keeps it.
-    const planned_audio = if (store.owner) |owner| owner.planned_audio and store.gguf != null and !cohort else false;
+    const planned_audio = if (store.owner) |owner| (owner.planned_audio orelse plannedAudioDefault(cb.kind())) and store.gguf != null and !cohort else false;
     var frame = try Submission.beginIfNeeded(cb, !cohort and cb.kind() == .metal and gemma4AudioEncoderFrameEnabled());
     errdefer frame.deinitChecked() catch platform.inference_process_supervisor.restartWorker();
 
@@ -14849,6 +14850,25 @@ fn sandwichTowerSelected(store: *const ProjectorWeights, cfg: Config) bool {
     if (!owner.sandwich_tower) return false;
     return store.gguf != null and !store.huggingface and !store.diffusionSource() and !store.metalDiffusionSource() and
         !cfg.embedding_gemma2_f32_attention and !cfg.require_prepared_vision and !cfg.direct_unified;
+}
+
+/// Whether a backend runs the Gemma 4 audio encoder planned by default.
+/// CUDA keeps the captured projector-audio route until a planned forward
+/// relaunches its recorded graph: the plan re-records it every request, as
+/// a frame relaunches only with every input at its recorded address (E2B
+/// 63 tokens on a GB10: planned 31.7 ms against 22.5 ms captured, the same
+/// rows). Metal is at parity planned (15.4 against 15.6 ms).
+fn plannedAudioDefault(kind: ops.BackendKind) bool {
+    return kind != .cuda;
+}
+
+test "the Gemma 4 audio encoder is planned by default on Metal and native, captured on CUDA" {
+    try built_architectures.skipUnless(.gpt);
+    try std.testing.expect(plannedAudioDefault(.metal));
+    try std.testing.expect(plannedAudioDefault(.native));
+    try std.testing.expect(!plannedAudioDefault(.cuda));
+    // A store takes the backend's default unless a caller chose an arm.
+    try std.testing.expect(@FieldType(ProjectorStore, "planned_audio") == ?bool);
 }
 
 /// Plans of the audio encoder's layers, one per clip length.
