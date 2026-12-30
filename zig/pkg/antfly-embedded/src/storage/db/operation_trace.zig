@@ -1166,9 +1166,10 @@ pub fn availabilityCause(comptime UnavailableReason: type, status: u16, body: []
         if (std.mem.startsWith(u8, body, "{\"code\":\"" ++ name ++ "\",") or
             std.mem.eql(u8, body, "{\"error\":\"" ++ name ++ "\"}")) return name;
     }
-    // Public stateless batches put status before the two error fields.
-    // Match those fixed fields only, never user-controlled message text.
+    // Single-table writes return a short code and retry flag. Stateless
+    // batches put the abort status before the two matching error fields.
     inline for (.{ "transaction_precommit_aborted", "graph_constraint_capacity", "graph_constraint_not_ready" }) |name| {
+        if (std.mem.eql(u8, body, "{\"code\":\"" ++ name ++ "\",\"retryable\":true}")) return name;
         if (std.mem.startsWith(u8, body, "{\"status\":\"aborted\",\"error\":\"" ++ name ++ "\",\"code\":\"" ++ name ++ "\",")) return name;
     }
     if (availability_messages.get(body)) |cause| return cause;
@@ -1182,6 +1183,9 @@ pub fn observeResponse(comptime UnavailableReason: type, surface: enum { direct,
 }
 
 test "execution separates queue diagnostics from redacted availability causes" {
+    try std.testing.expectEqualStrings("graph_constraint_not_ready", availabilityCause(enum { index_rebuilding }, 503, "{\"code\":\"graph_constraint_not_ready\",\"retryable\":true}"));
+    try std.testing.expectEqualStrings("graph_constraint_capacity", availabilityCause(enum { index_rebuilding }, 503, "{\"code\":\"graph_constraint_capacity\",\"retryable\":true}"));
+    try std.testing.expectEqualStrings("unclassified_unavailable", availabilityCause(enum { index_rebuilding }, 503, "{\"code\":\"graph_constraint_not_ready_private\",\"retryable\":true}"));
     try std.testing.expectEqualStrings("transaction_precommit_aborted", availabilityCause(enum { index_rebuilding }, 503, "{\"status\":\"aborted\",\"error\":\"transaction_precommit_aborted\",\"code\":\"transaction_precommit_aborted\",\"message\":\"private\"}"));
     try std.testing.expectEqualStrings("unclassified_unavailable", availabilityCause(enum { index_rebuilding }, 503, "{\"status\":\"aborted\",\"error\":\"transaction_precommit_aborted\",\"code\":\"private\",\"message\":\"private\"}"));
     try std.testing.expectEqualStrings("catalog_validation_unavailable", availabilityCause(enum { index_rebuilding }, 503, "catalog validation unavailable"));

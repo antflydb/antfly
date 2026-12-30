@@ -23,6 +23,7 @@ const storage_db = @import("antfly_source_root").antfly_sources.selected_db;
 test {
     _ = @import("api/table_catalog.zig").consumer_tests;
     _ = @import("api/distributed_join.zig");
+    _ = @import("api/read_operational_errors.zig");
     _ = @import("api/distributed_graph_retrievers.zig").ConsumerTests;
     _ = @import("api/distributed_reachable.zig").ConsumerTests;
     _ = @import("api/fanout_memory_benchmark.zig");
