@@ -46289,6 +46289,29 @@ test "db DAG catalog activation accepts only the promoted receiver and physical 
     const recovered = try manager.activeIndexSelectionForConfig(cfg);
     defer alloc.free(recovered.path);
     try std.testing.expectEqualStrings(target, recovered.path);
+
+    // A well-formed pointer alone is not proof of a successor. Lose the
+    // intended successor before the checkpoint moves, then restore A.
+    const next_relative = ".repair-shadow-10/indexes/taxonomy";
+    try manager.writeActiveIndexRootPointer(canonical, next_relative);
+    while (try manager.cleanupInactiveRepairShadowRootsPage()) {}
+    try manager.writeActiveIndexRootPointer(canonical, relative);
+    const original = try manager.activeIndexSelectionForConfig(cfg);
+    defer alloc.free(original.path);
+    try std.testing.expectEqualStrings(target, original.path);
+
+    // A completed replacement can release the old directory even when the
+    // logical policy is unchanged and the original binding is still on disk.
+    const next_target = try std.fs.path.join(alloc, &.{ root, next_relative });
+    defer alloc.free(next_target);
+    try write(context, alloc, next_target, 10, cfg.name, checkpoint.config_hash, 18, .legacy_lsm);
+    try manager.writeActiveIndexRootPointer(canonical, next_relative);
+    try apply_state.saveProjectionCheckpoint(&store, cfg.name, successor);
+    while (try manager.cleanupInactiveRepairShadowRootsPage()) {}
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, target, .{}));
+    const replaced = try manager.activeIndexSelectionForConfig(cfg);
+    defer alloc.free(replaced.path);
+    try std.testing.expectEqualStrings(next_target, replaced.path);
 }
 
 test "native pointer validation rejects interrupted activation and preserves legacy generations" {
