@@ -125,18 +125,28 @@ pub fn commitPlannedMutation(
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
-    var authority: ?Registry = if (registry_available) .{
+    // A plain identified document write may be authorized by a trusted
+    // principal with no SQL user incarnation. Its receipt still has to be
+    // checked against earlier graph reservations, including removed indexes.
+    // Only bind a registry actor when the request actually has graph work.
+    const recovery = @import("sql/recovery/authorization_recovery.zig");
+    var authority: ?Registry = if (registry_available and external) .{
         .server = server,
         .context = context,
         .database_id = 1,
-        .actor = try @import("sql/recovery/authorization_recovery.zig").actor(server, user),
+        .actor = try recovery.actor(server, user),
     } else null;
     const reservation: ?Reservation = if (context.batch_identity) |key| ordered: {
-        const observed: ?struct { request: registry.GraphRequest, incarnation: [16]u8 } = if (authority) |*source| lookup: {
+        var probe: Registry = .{ .server = server, .context = context, .database_id = 1 };
+        const observed: ?struct { request: registry.GraphRequest, incarnation: [16]u8 } = if (registry_available) lookup: {
+            const source = if (authority) |*active| active else &probe;
             const doc = try local.api_local_table_writes.identifyDocument(scratch, tables, sync, key);
             const identity: registry.GraphRequest = .{ .shard_group = key.group, .request_id = key.id, .fingerprint = doc.receipt.digest };
             const cut = source.snapshot(scratch, .{ .graph_request = identity.operationId() }) catch |err| return if (external) err else error.CommitDecisionUnknown;
-            if (try resumeIdentifiedGraph(source, scratch, identity, cut)) |outcome| return outcome;
+            if (cut.graph_receipt != null or cut.records.len != 0) {
+                if (!external) source.actor = try recovery.actor(server, user);
+                return try resumeIdentifiedGraph(source, scratch, identity, cut) orelse error.CommitDecisionUnknown;
+            }
             break :lookup .{ .request = identity, .incarnation = cut.incarnation };
         } else null;
         const result = writer.orderIdentified(scratch, tables, context, plan.intent()) catch |err| {
@@ -147,6 +157,10 @@ pub fn commitPlannedMutation(
             .complete => |outcome| return outcome,
             .reserved => |table_id| {
                 const prior = observed orelse return error.CommitDecisionUnknown;
+                if (!external) {
+                    probe.actor = try recovery.actor(server, user);
+                    authority = probe;
+                }
                 break :ordered .{ .request = prior.request, .incarnation = prior.incarnation, .table_id = table_id, .name = tables[0].table_name };
             },
         }

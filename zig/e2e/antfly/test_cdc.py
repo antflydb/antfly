@@ -4674,11 +4674,24 @@ def _exercise_changefeed_pressure(
                 if headers is None:
                     return reconcile(error)
             else:
-                if response.status_code not in (503, 504):
+                if (
+                    response.status_code == 409
+                    and headers is not None
+                    and response.text != "write outcome unknown"
+                ):
+                    # The public identified-write route distinguishes a lost
+                    # result from an idempotency or transaction conflict.
+                    problem = response.json()
+                    if (
+                        problem.get("code") != "transaction_outcome_unknown"
+                        or problem.get("retryable") is not True
+                    ):
+                        break
+                elif response.status_code not in (503, 504):
                     break
                 if headers is None:
                     return reconcile(response.text)
-            # A generic gateway failure is ambiguous. Check this row's
+            # An ambiguous write can already be durable. Check this row's
             # marker first and retry only with the original shard identity.
             if _pressure_row_observation(client, table, index, 5) is None:
                 return True
