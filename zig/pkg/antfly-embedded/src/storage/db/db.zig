@@ -21596,6 +21596,7 @@ pub const DB = struct {
         replace_candidate_path: bool = false,
         previous_pointer_captured: ?bool = null,
         previous_active_relative_path: ?[]const u8 = null,
+        previous_graph: ?index_repair_state.GraphPredecessor = null,
         replace_previous_active_path: bool = false,
         candidate_applied_sequence: ?u64 = null,
         build_floor_sequence: ?u64 = null,
@@ -21851,12 +21852,14 @@ pub const DB = struct {
         if (update.replace_candidate_path) {
             if (entry.intent.candidate_relative_path) |value| alloc.free(value);
             entry.intent.candidate_relative_path = replacement_candidate_path;
+            entry.intent.previous_graph = null;
             replacement_candidate_path_owned = false;
         }
         if (update.previous_pointer_captured) |value| entry.intent.previous_pointer_captured = value;
         if (update.replace_previous_active_path) {
             if (entry.intent.previous_active_relative_path) |value| alloc.free(value);
             entry.intent.previous_active_relative_path = replacement_previous_active_path;
+            entry.intent.previous_graph = update.previous_graph;
             replacement_previous_active_path_owned = false;
         }
         if (update.candidate_applied_sequence) |value| entry.intent.candidate_applied_sequence = value;
@@ -23446,6 +23449,8 @@ pub const DB = struct {
             defer structural_guard.deinit();
             try self.lockApplyForPortableRuntime();
             defer self.core.unlockApply();
+            if (entry.intent.root_generation != self.core.root_generation or
+                entry.intent.group_id != self.localRepairGroupId()) return error.RepairOwnershipLost;
 
             const active_pointer = try self.core.index_manager.capturePublishedIndexRootPointerForRecovery(
                 entry.intent.index_name,
@@ -23490,12 +23495,12 @@ pub const DB = struct {
                     entry.intent.index_name,
                     entry.intent.repair_id,
                 );
-                try self.updateIndexRepairIntent(alloc, repair_id, .{
+                try self.updateIndexRepairIntentWithBindingEffect(alloc, repair_id, .{
                     .phase = .rolling_back,
                     .next_retry_at_ms = 0,
                     .last_error = if (rollback_certification_failure) |failure| failure.reason() else null,
                     .replace_last_error = true,
-                });
+                }, .retain, entry.intent.revision);
                 checkpointed = true;
             }
             if (candidate_active) {
@@ -23514,6 +23519,26 @@ pub const DB = struct {
                         candidate,
                         entry.intent.previous_active_relative_path,
                     );
+                }
+            }
+            // The durable rollback decision and the exact pointer have
+            // both been verified. Restore the predecessor's projection
+            // before its normal READY validation, also after a crash
+            // between pointer restoration and checkpoint restoration.
+            if (entry.intent.previous_graph) |prior| {
+                const current = try self.core.loadProjectionCheckpoint(alloc, entry.intent.index_name);
+                if (current.config_hash != entry.intent.config_hash or current.generation < prior.generation or
+                    current.applied_sequence < prior.applied_sequence) return error.IndexRepairConfigurationChanged;
+                // Even a crash between saving the applied sequence and
+                // publishing the generation can leave the cursor ahead.
+                if (current.generation != prior.generation or current.applied_sequence != prior.applied_sequence) {
+                    self.retirePendingProgressLocked(entry.intent.index_name);
+                    try self.core.saveProjectionCheckpoint(entry.intent.index_name, .{
+                        .generation = prior.generation,
+                        .applied_sequence = prior.applied_sequence,
+                        .status = .clean,
+                        .config_hash = entry.intent.config_hash,
+                    });
                 }
             }
         }
@@ -27566,14 +27591,27 @@ pub const DB = struct {
         const previous_active_pointer = try self.core.index_manager.captureActiveIndexRootPointer(cfg.name);
         defer if (previous_active_pointer) |value| self.core.index_manager.alloc.free(value);
         try self.ensureRepairActivationDeadline(activation_deadline_ns);
-        if (durable_repair_id) |repair_id| try self.updateIndexRepairIntent(alloc, repair_id, .{
-            .phase = .activating,
-            .candidate_applied_sequence = reached_target,
-            .target_sequence = final_target,
-            .previous_pointer_captured = true,
-            .previous_active_relative_path = previous_active_pointer,
-            .replace_previous_active_path = true,
-        });
+        if (durable_repair_id) |repair_id| {
+            // Pin the previous root and its actual cursor together under
+            // the apply fence. A successor may publish a newer generation
+            // before its final certification survives a crash.
+            var previous_graph: ?index_repair_state.GraphPredecessor = null;
+            if (cfg.kind == .graph and previous_active_pointer != null and self.core.index_manager.graphIndex(cfg.name) != null) {
+                const prior = try self.core.loadProjectionCheckpoint(alloc, cfg.name);
+                if (prior.status == .clean and prior.generation != 0 and prior.config_hash == types.indexConfigHash(cfg) and prior.applied_sequence <= final_target) {
+                    previous_graph = .{ .generation = prior.generation, .applied_sequence = prior.applied_sequence };
+                }
+            }
+            try self.updateIndexRepairIntent(alloc, repair_id, .{
+                .phase = .activating,
+                .candidate_applied_sequence = reached_target,
+                .target_sequence = final_target,
+                .previous_pointer_captured = true,
+                .previous_active_relative_path = previous_active_pointer,
+                .previous_graph = previous_graph,
+                .replace_previous_active_path = true,
+            });
+        }
         try self.ensureRepairActivationDeadline(activation_deadline_ns);
 
         // Final replay may advance beyond the preliminary ready marker. Make
@@ -221612,6 +221650,7 @@ fn testDagFieldActivation(origin: enum { empty, populated, promotion, repaired }
                 return error.TestCrashAfterCleanCheckpoint;
             }
         };
+        const predecessor = try db.core.loadProjectionCheckpoint(alloc, cfg.name);
         var hook: u8 = 0;
         db.shadow_index_repair_hook = .{ .ptr = &hook, .after_snapshot_build = Crash.snapshot, .after_clean_checkpoint = Crash.checkpoint };
         try std.testing.expectError(error.TestCrashAfterCleanCheckpoint, db.repairArtifactIssuesWithRequest(alloc, .{
@@ -221628,6 +221667,10 @@ fn testDagFieldActivation(origin: enum { empty, populated, promotion, repaired }
             defer interrupted.deinit(alloc);
             try std.testing.expectEqual(.validating, interrupted.intent.phase);
             try std.testing.expectEqualStrings(pointer, interrupted.intent.previous_active_relative_path.?);
+            const prior = interrupted.intent.previous_graph orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(predecessor.applied_sequence, prior.applied_sequence);
+            try std.testing.expectEqual(predecessor.generation, prior.generation);
+            try std.testing.expect((try db.core.loadProjectionCheckpoint(alloc, cfg.name)).generation > prior.generation);
             const manager = db.core.index_manager;
             const path = try manager.activeIndexPath(cfg.name);
             defer alloc.free(path);
@@ -221648,6 +221691,9 @@ fn testDagFieldActivation(origin: enum { empty, populated, promotion, repaired }
         const previous = (try db.core.index_manager.captureActiveIndexRootPointer(cfg.name)) orelse return error.TestUnexpectedResult;
         defer alloc.free(previous);
         try std.testing.expectEqualStrings(pointer, previous);
+        const restored = try db.core.loadProjectionCheckpoint(alloc, cfg.name);
+        try std.testing.expectEqual(predecessor.applied_sequence, restored.applied_sequence);
+        try std.testing.expectEqual(predecessor.generation, restored.generation);
         try std.testing.expect(db.core.index_manager.failedIndexLoadSnapshot(cfg.name) == null);
         try std.testing.expect(db.core.graphIndex(cfg.name) != null);
         db.close();

@@ -40,7 +40,11 @@ const magic = "AFIDXRP1";
 // admission. It deliberately does not overload the shadow candidate's build
 // cursor: source replay precedes candidate creation and has a different crash
 // boundary.
-const format_version: u32 = 13;
+// A graph replacement can publish a new checkpoint before the old root
+// ceases to be a rollback target. Emit v14 only while a repair needs this
+// anchor. Checkpoints without it keep their existing v13 representation.
+const format_version: u32 = 14;
+const base_format_version: u32 = 13;
 const max_file_bytes: usize = 16 * 1024 * 1024;
 pub const max_sealed_bytes = max_file_bytes + frame.overhead;
 const max_entries: usize = 65_536;
@@ -181,6 +185,13 @@ pub const ReplicaIdentity = struct {
     }
 };
 
+/// The clean projection belonging to the captured predecessor pointer.
+/// Counts and completion certificates never transfer across a rollback.
+pub const GraphPredecessor = struct {
+    generation: u64,
+    applied_sequence: u64,
+};
+
 pub const IndexRepairIntent = struct {
     version: u8 = 1,
     repair_id: u128,
@@ -210,6 +221,7 @@ pub const IndexRepairIntent = struct {
     /// captured null pointer means the canonical index root was active.
     previous_pointer_captured: bool = false,
     previous_active_relative_path: ?[]u8 = null,
+    previous_graph: ?GraphPredecessor = null,
     detected_sequence: u64,
     build_floor_sequence: u64 = 0,
     build_source_guard: ?@import("../artifact_source_gap.zig").Guard = null,
@@ -721,6 +733,12 @@ fn validateEntry(entry: Entry) !void {
         if (!intent.previous_pointer_captured) return error.InvalidIndexRepairState;
         try validateCandidateRelativePath(intent.index_name, path);
     }
+    if (intent.previous_graph) |prior| {
+        if (intent.kind != .graph or intent.previous_active_relative_path == null or
+            intent.candidate_relative_path == null or prior.generation == 0 or
+            intent.config_hash == 0 or prior.applied_sequence > intent.candidate_applied_sequence)
+            return error.InvalidIndexRepairState;
+    }
     if (intent.last_error) |value| if (value.len > max_error_bytes) return error.InvalidIndexRepairState;
     if (intent.build_resume_key) |value| {
         if (value.len == 0 or value.len > max_build_resume_key_bytes or
@@ -834,7 +852,10 @@ fn encode(alloc: Allocator, state: *const State) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);
     try out.appendSlice(alloc, magic);
-    try appendInt(alloc, &out, u32, format_version);
+    const version = for (state.entries.items) |entry| {
+        if (entry.intent.previous_graph != null) break format_version;
+    } else base_format_version;
+    try appendInt(alloc, &out, u32, version);
     try appendInt(alloc, &out, u128, state.identity.db_identity);
     try appendInt(alloc, &out, u128, state.identity.replica_id);
     try appendInt(alloc, &out, u64, state.identity.root_generation);
@@ -863,6 +884,13 @@ fn encode(alloc: Allocator, state: *const State) ![]u8 {
         try appendOptionalString(alloc, &out, intent.candidate_relative_path, max_candidate_path_bytes);
         try appendInt(alloc, &out, u8, @intFromBool(intent.previous_pointer_captured));
         try appendOptionalString(alloc, &out, intent.previous_active_relative_path, max_candidate_path_bytes);
+        if (version >= 14) {
+            try appendInt(alloc, &out, u8, @intFromBool(intent.previous_graph != null));
+            if (intent.previous_graph) |previous| {
+                try appendInt(alloc, &out, u64, previous.generation);
+                try appendInt(alloc, &out, u64, previous.applied_sequence);
+            }
+        }
         try appendInt(alloc, &out, u64, intent.detected_sequence);
         try appendInt(alloc, &out, u64, intent.build_floor_sequence);
         try appendOptionalString(alloc, &out, intent.build_resume_key, max_build_resume_key_bytes);
@@ -951,6 +979,16 @@ fn decode(alloc: Allocator, raw: []const u8) !State {
         if (previous_pointer_captured > 1) return error.InvalidIndexRepairState;
         intent.previous_pointer_captured = previous_pointer_captured == 1;
         intent.previous_active_relative_path = try readOptionalString(alloc, raw[0..payload_end], &pos, max_candidate_path_bytes);
+        if (decoded_format_version >= 14) {
+            intent.previous_graph = switch (try readInt(raw[0..payload_end], &pos, u8)) {
+                0 => null,
+                1 => .{
+                    .generation = try readInt(raw[0..payload_end], &pos, u64),
+                    .applied_sequence = try readInt(raw[0..payload_end], &pos, u64),
+                },
+                else => return error.InvalidIndexRepairState,
+            };
+        }
         intent.detected_sequence = try readInt(raw[0..payload_end], &pos, u64);
         intent.build_floor_sequence = try readInt(raw[0..payload_end], &pos, u64);
         intent.build_resume_key = try readOptionalString(alloc, raw[0..payload_end], &pos, max_build_resume_key_bytes);
@@ -1093,6 +1131,43 @@ fn testEntry(alloc: Allocator, identity: ReplicaIdentity, phase: Phase) !Entry {
             .retain_after_sequence = 0,
         },
     };
+}
+
+test "index repair state preserves the graph rollback cursor only during a replacement" {
+    const alloc = std.testing.allocator;
+    const identity = try newReplicaIdentity(alloc, 1);
+    var state = State{ .identity = identity, .control_revision = 1 };
+    defer state.deinit(alloc);
+    try state.entries.append(alloc, try testEntry(alloc, identity, .validating));
+    const intent = &state.entries.items[0].intent;
+    intent.control_revision = 1;
+    intent.kind = .graph;
+    intent.previous_pointer_captured = true;
+    intent.previous_active_relative_path = try alloc.dupe(u8, ".repair-shadow-80/indexes/dense_idx");
+    intent.candidate_applied_sequence = 12;
+    const base = try encode(alloc, &state);
+    defer alloc.free(base);
+    try std.testing.expectEqual(13, std.mem.readInt(u32, base[magic.len..][0..4], .little));
+    var earlier = try decode(alloc, base);
+    defer earlier.deinit(alloc);
+    try std.testing.expect(earlier.entries.items[0].intent.previous_graph == null);
+    intent.previous_graph = .{ .generation = 3, .applied_sequence = 11 };
+    const saved = try encode(alloc, &state);
+    defer alloc.free(saved);
+    var reopened = try decode(alloc, saved);
+    defer reopened.deinit(alloc);
+    try std.testing.expectEqualDeep(intent.previous_graph, reopened.entries.items[0].intent.previous_graph);
+
+    intent.previous_graph.?.applied_sequence = 13;
+    try std.testing.expectError(error.InvalidIndexRepairState, encode(alloc, &state));
+    intent.previous_graph.?.applied_sequence = 11;
+    intent.kind = .dense_vector;
+    try std.testing.expectError(error.InvalidIndexRepairState, encode(alloc, &state));
+    intent.previous_graph = null;
+    intent.kind = .graph;
+    const cleared = try encode(alloc, &state);
+    defer alloc.free(cleared);
+    try std.testing.expectEqualSlices(u8, base, cleared);
 }
 
 test "index repair state reads inherited v7 and v12 checkpoints" {
