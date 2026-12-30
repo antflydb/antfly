@@ -3771,6 +3771,20 @@ def record_client_partition(missed, row, client_ns, delivery_ns):
             missed[key + "_at_least_half_client"] += int(2 * value >= client_ns)
 
 
+# Preserve only numeric, validated clocks. Keep the same row order as
+# read_samples_ns so a wide admission spread can be attributed to a single
+# reader, including early progress notifications and timer overshoot.
+ALIGNMENT_CLOCKS = (
+    "backoff",
+    "requested",
+    "overrun",
+    "paced",
+    "register",
+    "park",
+    "release",
+)
+
+
 class NativePhases:
     """One reader and route. No worker clocks are added to wall time."""
 
@@ -3788,7 +3802,16 @@ class NativePhases:
         self.slow_admission = Counter()
         self.client_misses = defaultdict(Counter)
 
-    def observe(self, result, elapsed_ns, shards, *, forced=None, delivery_ns=None):
+    def observe(
+        self,
+        result,
+        elapsed_ns,
+        shards,
+        *,
+        forced=None,
+        delivery_ns=None,
+        wait_clocks=None,
+    ):
         self.samples += 1
         row = execution_timings(result)
         coverage = temporal_coverage(result, shards)
@@ -3848,6 +3871,9 @@ class NativePhases:
                 )
         if not complete:
             return
+        if wait_clocks is not None:
+            for name in ALIGNMENT_CLOCKS:
+                wait_clocks[name] = row.get(f"admission_alignment_{name}_ns")
         # Count each request once. A retry may include alignment, so
         # separate the joint population before comparing tail latencies.
         attempts = row.get("admission_attempts")
@@ -4533,7 +4559,9 @@ def test_progress_wait_clocks_are_nested_and_optional():
     admission = dict(elapsed_ns=30_000_000, alignment_backoff_ns=25_000_000)
     stats = dict(shards=2, worker_calls=2, execution_ns=1, admission=admission)
     result = {"profile": {"execution_stats": stats}}
-    assert phases.observe(result, 31_000_000, 2) == 30_000_000
+    waits = {}
+    assert phases.observe(result, 31_000_000, 2, wait_clocks=waits) == 30_000_000
+    assert waits["backoff"] == 25_000_000 and waits["paced"] is None
     admission.update(
         alignment_requested_ns=32_000_000,
         alignment_overrun_ns=2_000_000,
@@ -4542,7 +4570,12 @@ def test_progress_wait_clocks_are_nested_and_optional():
         alignment_release_ns=1_000_000,
         alignment_paced_ns=8_000_000,
     )
-    assert phases.observe(result, 31_000_000, 2) == 30_000_000
+    assert phases.observe(result, 31_000_000, 2, wait_clocks=waits) == 30_000_000
+    assert waits == {key: admission[f"alignment_{key}_ns"] for key in ALIGNMENT_CLOCKS}
+    assert waits["register"] == 0
+    absent = {}
+    assert phases.observe({}, 31_000_000, 2, wait_clocks=absent) is None
+    assert absent == {}
     report = phases.report()
     clocks = report["milliseconds"]
     assert clocks["admission_alignment_backoff"]["samples"] == 2
@@ -6721,6 +6754,7 @@ def test_hourly_comparison(stateful_api):
         times, outcomes, routes = defaultdict(Counter), Counter(), Counter()
         completions = []
         admissions = []
+        alignment = []
         phases = defaultdict(NativePhases)
         with requests.Session() as client:
             client.auth = api.s.auth
@@ -6777,6 +6811,7 @@ def test_hourly_comparison(stateful_api):
                     (started, finished, slot, key if status == "ok" else None)
                 )
                 admission_ns = None
+                waits = {}
                 if status == "ok":
                     admission_ns = phases[key].observe(
                         sample[0],
@@ -6784,12 +6819,14 @@ def test_hourly_comparison(stateful_api):
                         shards,
                         forced=exact,
                         delivery_ns=delivered - started,
+                        wait_clocks=waits,
                     )
                 admissions.append(admission_ns)
+                alignment.append(waits)
                 times[key][duration_bin_us(elapsed_ns)] += 1
                 outcomes[status] += 1
         reader_window.record_reader(completions)
-        return times, outcomes, routes, completions, phases, admissions
+        return times, outcomes, routes, completions, phases, admissions, alignment
 
     host_activity = HostActivity(api._server)
     sampler_ns = []
@@ -6948,7 +6985,9 @@ def test_hourly_comparison(stateful_api):
     )
     logged_queries = LoggedQueries()
     for i, future in enumerate(futures):
-        times, counts, routes, completions, phases, admissions = future.result()
+        times, counts, routes, completions, phases, admissions, alignment = (
+            future.result()
+        )
         kind = "forced" if i == 3 and reader_mode == "mixed" else "normal"
         admission_samples[kind].update(ns for ns in admissions if ns is not None)
         stream = reader_stream(
@@ -6976,12 +7015,13 @@ def test_hourly_comparison(stateful_api):
         for key, measurements in phases.items():
             by_route[kind + "/" + key].merge(measurements)
             native.merge(measurements)
-        for event, observed, delivered, statement, changed in zip(
+        for event, observed, delivered, statement, changed, waits in zip(
             completions,
             admissions,
             deliveries[i],
             statement_ids[i],
             advanced_rows[i],
+            alignment,
             strict=True,
         ):
             started, finished, slot, key = event
@@ -6998,6 +7038,8 @@ def test_hourly_comparison(stateful_api):
                     started - (clock[0] + (slot - 1) * period)
                 )
             samples["admission"].append(observed)
+            for name in ALIGNMENT_CLOCKS:
+                samples.setdefault(f"alignment_{name}", []).append(waits.get(name))
             samples["delivery"].append(
                 None if delivered is None else delivered - started
             )
