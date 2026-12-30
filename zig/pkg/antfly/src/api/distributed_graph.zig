@@ -13135,6 +13135,10 @@ fn catalogGraphIndexNeedsCanonicalEdgeReads(
     var lookup = (try indexes_api.lookupSingleIndexConfig(alloc, table.indexes_json, index_name)) orelse return false;
     defer lookup.deinit();
     if (indexes_api.inferIndexType(index_name, lookup.config) != .graph or lookup.config != .object) return false;
+    // A legacy neighbors search cannot bind the graph projection to a
+    // published primary. Use the same owner-pinned edge pages as sourced
+    // indexes, with admission and target hydration on the coordinator.
+    if (table.statement_timeline != null) return true;
     const config = lookup.config.object;
     if (config.contains("ttl") or config.contains("ttl_duration") or
         config.contains("source") or config.contains("sources") or config.contains("artifact")) return true;
@@ -13178,6 +13182,13 @@ test "graph edge reads distinguish direct and contributor indexes" {
             .name = "sharded",
             .placement_role = "data",
             .indexes_json = indexes_json,
+        }, .{
+            .table_id = 9,
+            .name = "published",
+            .placement_role = "data",
+            .indexes_json = indexes_json,
+            .requires_statement_timeline = true,
+            .statement_timeline = .{ .lineage = @splat(0x17), .activation_epoch = 5 },
         } };
         const ranges = [_]metadata_table_manager.RangeRecord{
             .{ .group_id = 11, .range_id = 101, .table_id = 7, .start_key = "", .end_key = null },
@@ -13210,6 +13221,8 @@ test "graph edge reads distinguish direct and contributor indexes" {
         try std.testing.expect(try catalogTableHasGraphIndex(alloc, catalog, name, "direct"));
         try std.testing.expect(!try catalogGraphIndexNeedsCanonicalEdgeReads(alloc, catalog, name, "direct"));
     }
+    try std.testing.expect(try catalogGraphIndexNeedsCanonicalEdgeReads(alloc, catalog, "published", "direct"));
+    try std.testing.expect(!try catalogGraphIndexNeedsCanonicalEdgeReads(alloc, catalog, "published", "missing"));
     try std.testing.expect(!try catalogTableHasGraphIndex(alloc, catalog, "docs", "missing"));
     for ([_][]const u8{ "ttl_graph", "sourced", "field_graph" }) |name|
         try std.testing.expect(try catalogGraphIndexNeedsCanonicalEdgeReads(alloc, catalog, "docs", name));

@@ -241,7 +241,9 @@ pub fn executeStorageKernelGraphEdges(
     };
     try checkQueryDeadline(control_req);
     try local_graph.validateGraphEdgesTensorAccessPath(alloc, req);
-    var result = try db.graphEdgesForInternalRead(alloc, req);
+    var controlled = req;
+    controlled.execution_deadline_ns = control_req.execution_deadline_ns;
+    var result = try db.graphEdgesForInternalRead(alloc, controlled);
     errdefer result.deinit(alloc);
     try checkQueryDeadline(control_req);
     try raw_graph.check();

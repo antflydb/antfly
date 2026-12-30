@@ -224,6 +224,37 @@ fn parseSpecialFieldSelection(fields: []const []const u8) SpecialFieldSelection 
     return special;
 }
 
+// Empty denotes a wildcard. Use the same selector when binding the
+// audience and when checking a worker's final projection before fanout.
+pub fn projectedProducer(loaded: SpecialFieldSelection, field: []const u8) ?[]const u8 {
+    // Storage loads the entire synthetic collection before projecting the
+    // combined document. A sibling "*" can therefore widen a named read.
+    // Match document_query's tokenization, including empty path segments.
+    var parts = std.mem.tokenizeScalar(u8, field, '.');
+    const root = parts.next() orelse return null;
+    const generated = std.mem.eql(u8, root, "*") or
+        (loaded.all_artifacts and std.mem.eql(u8, root, "_artifacts")) or
+        (loaded.all_chunks and std.mem.eql(u8, root, "_chunks")) or
+        (loaded.all_embeddings and std.mem.eql(u8, root, "_embeddings"));
+    if (!generated) return null;
+    const name = parts.next() orelse return "";
+    return if (std.mem.indexOfScalar(u8, name, '*') != null) "" else name;
+}
+
+pub fn requireProjectionAudience(fields: []const []const u8, audience: types.RecordedContextAudience) !void {
+    try audience.validate();
+    if (audience.all_artifacts) return;
+    const loaded = parseSpecialFieldSelection(fields);
+    if (!loaded.any()) return;
+    for (fields) |field| {
+        const name = projectedProducer(loaded, field) orelse continue;
+        if (name.len == 0) return error.Forbidden;
+        for (audience.artifacts) |granted| {
+            if (std.mem.eql(u8, granted, name)) break;
+        } else return error.Forbidden;
+    }
+}
+
 pub fn buildFieldSelectionPlan(fields: []const []const u8, include_all_fields: bool) FieldSelectionPlan {
     return .{
         .projection = .{

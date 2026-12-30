@@ -1748,6 +1748,37 @@ pub const GraphIndex = struct {
             if (self.reads.incoming) |*read| result.reads.incoming = try read.forkRead();
             return result;
         }
+        fn requireDirection(self: *const @This(), direction: EdgeDirection) !void {
+            if (self.direction != .both and self.direction != direction) return error.InvalidQueryRequest;
+        }
+
+        /// Each expansion owns its cursors. Fork the pinned transactions
+        /// without resampling the index or the statement's TTL clock.
+        pub fn scanAt(self: *@This(), key: []const u8, kinds: []const []const u8, direction: EdgeDirection, now_ns: u64) !NativeEdgeScan {
+            try self.requireDirection(direction);
+            const child = try self.fork();
+            var scan = self.index.nativeEdgeScanAt(key, kinds, direction, now_ns);
+            scan.outgoing = child.reads.outgoing;
+            scan.incoming = child.reads.incoming;
+            scan.started = true;
+            return scan;
+        }
+
+        pub fn collectAt(self: *@This(), alloc: Allocator, key: []const u8, kind: []const u8, direction: EdgeDirection, now_ns: u64) ![]Edge {
+            try self.requireDirection(direction);
+            return self.index.collectEdgesInRead(alloc, key, kind, direction, now_ns, &self.reads);
+        }
+
+        pub fn boundedAt(self: *@This(), alloc: Allocator, key: []const u8, kinds: []const []const u8, direction: EdgeDirection, count: usize, bytes: usize, now_ns: u64) ![]Edge {
+            try self.requireDirection(direction);
+            return (try self.index.getEdgesByTypesBoundedInRead(alloc, key, kinds, direction, count, bytes, @import("work_budget.zig").default_max_explored_edges, now_ns, null, &self.reads)).edges;
+        }
+
+        pub fn hasIncomingEdgesManyAllocBoundedAt(self: *@This(), alloc: Allocator, keys: []const []const u8, now_ns: u64, max_scanned_rows: usize) !IncomingProbeResult {
+            try self.requireDirection(.in);
+            const txn = if (self.reads.incoming) |*read| read else return error.InvalidQueryRequest;
+            return self.index.probeIncomingInRead(txn, alloc, keys, now_ns, max_scanned_rows);
+        }
         pub fn getPage(self: *@This(), alloc: Allocator, key: []const u8, edge_types: []const []const u8, cursor: ?EdgeScanCursor, limits: EdgePageLimits, now_ns: u64, scanned_out: ?*usize) !EdgePage {
             return self.index.getEdgesByTypesPageInRead(alloc, key, edge_types, self.direction, cursor, limits, now_ns, scanned_out, &self.reads, true);
         }
@@ -8956,6 +8987,10 @@ pub const GraphIndex = struct {
     fn collectEdges(self: *GraphIndex, alloc: Allocator, key: []const u8, edge_type: []const u8, direction: EdgeDirection, now_ns: ?u64) ![]Edge {
         var reads = try self.beginReadEdgeTxns(direction);
         defer reads.deinit();
+        return self.collectEdgesInRead(alloc, key, edge_type, direction, now_ns, &reads);
+    }
+
+    fn collectEdgesInRead(self: *GraphIndex, alloc: Allocator, key: []const u8, edge_type: []const u8, direction: EdgeDirection, now_ns: ?u64, reads: *OwnershipReads) ![]Edge {
         var results = std.ArrayListUnmanaged(Edge).empty;
         errdefer {
             for (results.items) |e| freeEdge(alloc, e);
@@ -10351,6 +10386,12 @@ pub const GraphIndex = struct {
         now_ns: u64,
         max_scanned_rows: usize,
     ) !IncomingProbeResult {
+        var txn = try self.beginReadReverseTxn();
+        defer txn.abort();
+        return self.probeIncomingInRead(&txn, alloc, keys, now_ns, max_scanned_rows);
+    }
+
+    fn probeIncomingInRead(self: *GraphIndex, txn: *backend_erased.ReadTxn, alloc: Allocator, keys: []const []const u8, now_ns: u64, max_scanned_rows: usize) !IncomingProbeResult {
         var scanned_rows: usize = 0;
         var budget = SelectionBudget{ .rows = &scanned_rows, .limit = max_scanned_rows };
         const result = try alloc.alloc(bool, keys.len);
@@ -10361,8 +10402,6 @@ pub const GraphIndex = struct {
         @memset(result, false);
         if (keys.len == 0) return .{ .has_incoming = result, .has_physical_incoming = physical, .scanned_rows = 0 };
 
-        var txn = try self.beginReadReverseTxn();
-        defer txn.abort();
         var cursor = try txn.openCursor();
         defer cursor.close();
 
@@ -10381,7 +10420,7 @@ pub const GraphIndex = struct {
                 if (self.ttl_duration_ns != 0) {
                     var parsed = (try parseMetricReverseEdgeKeyView(alloc, edge.key, self.index_name)) orelse continue;
                     defer parsed.deinit(alloc);
-                    const live = try self.liveEdgeSelectionInTxnAlloc(alloc, &txn, now_ns, parsed.source.bytes, parsed.edge_type.bytes, parsed.target.bytes, edge.value, parsed.edge_id.bytes, parsed.owner_document.bytes, .presence, &budget);
+                    const live = try self.liveEdgeSelectionInTxnAlloc(alloc, txn, now_ns, parsed.source.bytes, parsed.edge_type.bytes, parsed.target.bytes, edge.value, parsed.edge_id.bytes, parsed.owner_document.bytes, .presence, &budget);
                     if (live == null) continue;
                 }
                 result[i] = true;

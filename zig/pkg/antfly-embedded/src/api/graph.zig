@@ -709,14 +709,27 @@ pub fn graphEdgesRequestFromJson(alloc: std.mem.Allocator, input: GraphEdgesRequ
 // Capacity exhaustion returns a complete prefix and charges the unsuccessful
 // key's scans too; the coordinator can continue with a single-key read.
 pub fn readGraphEdgesRequest(alloc: std.mem.Allocator, index: *graph_mod.GraphIndex, req: GraphEdgesRequest, now_ns: u64) !GraphEdgesResponse {
+    // A failed local context acquisition is known to have scanned no edges.
+    if (req.physical_scan_observation) |observed| observed.* = 0;
+    var read = if (req.allow_partial_keys) try index.beginEdgeReadContextWithProof(req.direction) else try index.beginEdgeReadContext(req.direction);
+    defer read.deinit();
+    return readGraphEdgesInContext(alloc, &read, req, now_ns);
+}
+
+/// The admitting owner has already paired both directions with its primary
+/// checkpoint. Single keys, batched keys and continuations use that same cut.
+pub fn readGraphEdgesInContext(alloc: std.mem.Allocator, read_context: *graph_mod.GraphIndex.EdgeReadContext, req: GraphEdgesRequest, now_ns: u64) !GraphEdgesResponse {
     var scanned: usize = 0;
     defer if (req.physical_scan_observation) |observed| {
         observed.* = scanned;
     };
     try validateGraphEdgesReadLimits(req.max_edges, req.max_owned_bytes, req.max_scanned_rows);
+    if (read_context.direction != req.direction) return error.InvalidQueryRequest;
     if (req.resume_cursor != null and (req.keys.len != 1 or !req.allow_partial_keys)) return error.InvalidQueryRequest;
     if (req.keys.len == 0) {
-        const result = try index.getEdgesByTypesBoundedWithStatsAtCounted(alloc, req.key, req.edge_types, req.direction, req.max_edges, req.max_owned_bytes, req.max_scanned_rows, now_ns, &scanned);
+        if (req.cancellation) |token| try token.check();
+        if (req.execution_deadline_ns) |deadline| if (platform_time.monotonicNs() >= deadline) return error.Timeout;
+        const result = try read_context.getBounded(alloc, req.key, req.edge_types, req.max_edges, req.max_owned_bytes, req.max_scanned_rows, now_ns, &scanned);
         return .{ .edges = result.edges, .scanned_rows = @intCast(result.scanned_rows) };
     }
     if (req.keys.len > 64 or !std.mem.eql(u8, req.key, req.keys[0])) return error.InvalidQueryRequest;
@@ -736,8 +749,6 @@ pub fn readGraphEdgesRequest(alloc: std.mem.Allocator, index: *graph_mod.GraphIn
     try scans.ensureTotalCapacity(alloc, req.keys.len);
     offsets.appendAssumeCapacity(0);
     var owned_bytes: usize = 0;
-    var read_context = if (req.allow_partial_keys) try index.beginEdgeReadContextWithProof(req.direction) else try index.beginEdgeReadContext(req.direction);
-    defer read_context.deinit();
     if (req.resume_cursor) |cursor| try read_context.validateContinuation(cursor);
     const partial_supported = req.allow_partial_keys and read_context.read_generation != null;
     var partial_key: ?u32 = null;

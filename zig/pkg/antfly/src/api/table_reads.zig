@@ -3440,14 +3440,7 @@ pub const BoundTableReadSource = struct {
         if (!std.mem.eql(u8, self.table_name, table_name)) return null;
         if (req.topology_epoch != 0) return error.TopologyChanged;
         try distributed_graph.validateGraphEdgesTensorAccessPath(alloc, req);
-        if (req.artifact_scope != null) return try scopedGraphEdges(alloc, self.db, req);
-        var raw_graph = try self.db.beginRawGraphReadLease();
-        defer raw_graph.release();
-        const graph_entry = self.db.core.graphIndex(req.index_name) orelse return error.IndexNotFound;
-        var result = try @import("antfly_local_sources").api_local_graph.readGraphEdgesRequest(alloc, &graph_entry.index, req, if (req.ttl_now_ns != 0) req.ttl_now_ns else platform_time.realtimeNs());
-        errdefer result.deinit(alloc);
-        try raw_graph.check();
-        return result;
+        return try scopedGraphEdges(alloc, self.db, req);
     }
 };
 
@@ -15513,7 +15506,24 @@ fn graphCoordinatorBaseRequest(req: db_mod.types.SearchRequest) db_mod.types.Sea
         },
         else => {},
     };
-    if (!graphRequestHasRetrievalLane(req)) base.query = .{ .match_none = {} };
+    if (!graphRequestHasRetrievalLane(req)) {
+        base.query = .{ .match_none = {} };
+        if (req.graph_retrievers.len == 0 and req.graph_metric_queries.len == 0 and req.graph_metric_rerank == null) {
+            // Only the generation crosses this boundary. Asking for stored
+            // rows would turn this no-hit read into a candidate hydration
+            // request, which the published ranked reader cannot certify.
+            base.include_stored = false;
+            base.include_all_fields = false;
+            base.fields = &.{};
+            // The traversal runs on the original coordinator request at the
+            // captured generation. Keep its callbacks and TTL there, off
+            // both the local reader and the prepared remote routing header.
+            base.graph_ttl_now_ns = 0;
+            base.graph_query_diagnostic_sink = null;
+            base.graph_table_read_authorizer = null;
+            base.derived_release = null;
+        }
+    }
     return base;
 }
 
@@ -17466,13 +17476,10 @@ fn executeProvisionedGraphExpandAttempt(
 ) !distributed_graph.GraphExpandResponse {
     const ctx: *ProvisionedGraphWorkerContext = @ptrCast(@alignCast(ptr));
     const self = ctx.source;
-    var gate_request: ?ProvisionedConsistencyRequest = null;
-    var gate_req: db_mod.types.SearchRequest = undefined;
-    if (req.frontier.len > 0) {
-        gate_req = try distributed_graph.frontierItemToSearchRequest(alloc, req, req.frontier[0]);
-        defer distributed_graph.freeExpandSearchRequest(alloc, gate_req);
-        gate_request = .{ .search = gate_req };
-    }
+    // Consistency admission borrows the frontier keys and graph plan.
+    const gate_req = if (req.frontier.len > 0) try distributed_graph.frontierItemToSearchRequest(alloc, req, req.frontier[0]) else null;
+    defer if (gate_req) |search| distributed_graph.freeExpandSearchRequest(alloc, search);
+    const gate_request: ?ProvisionedConsistencyRequest = if (gate_req) |search| .{ .search = search } else null;
     var read_activity = try self.prepareKnownGroupRead(alloc, group_id, table_name, gate_request, consistency, .general, req.topology_epoch);
     defer if (read_activity) |*activity| activity.deinit();
     var db_owner = try provisionedLocalQueryDbOwner(
@@ -17765,14 +17772,7 @@ fn executeProvisionedGraphGetEdgesAttempt(
     );
     defer db_owner.deinit();
     _ = try currentIdentityReadGenerationForDb(req.identity_read_generation, db_owner.db());
-    if (req.artifact_scope != null) return try scopedGraphEdges(alloc, db_owner.db(), req);
-    var raw_graph = try db_owner.db().beginRawGraphReadLease();
-    defer raw_graph.release();
-    const graph_entry = db_owner.db().core.graphIndex(req.index_name) orelse return error.IndexNotFound;
-    var result = try @import("antfly_local_sources").api_local_graph.readGraphEdgesRequest(alloc, &graph_entry.index, req, if (req.ttl_now_ns != 0) req.ttl_now_ns else platform_time.realtimeNs());
-    errdefer result.deinit(alloc);
-    try raw_graph.check();
-    return result;
+    return try scopedGraphEdges(alloc, db_owner.db(), req);
 }
 
 fn executeHostedGraphGetEdges(
@@ -17826,14 +17826,7 @@ fn graphGetEdgesLocal(
     const reads = raft_mod.FeatureDBReads.init(group_id, read_safety_barrier);
     try reads.reads.prepareLookupWithConsistency(group_id, req.key, .{}, consistency);
 
-    if (req.artifact_scope != null) return try scopedGraphEdges(alloc, &db, req);
-    var raw_graph = try db.beginRawGraphReadLease();
-    defer raw_graph.release();
-    const graph_entry = db.core.graphIndex(req.index_name) orelse return error.IndexNotFound;
-    var result = try @import("antfly_local_sources").api_local_graph.readGraphEdgesRequest(alloc, &graph_entry.index, req, if (req.ttl_now_ns != 0) req.ttl_now_ns else platform_time.realtimeNs());
-    errdefer result.deinit(alloc);
-    try raw_graph.check();
-    return result;
+    return try scopedGraphEdges(alloc, &db, req);
 }
 
 fn lookupLocal(
@@ -36879,6 +36872,68 @@ pub const implementation_tests = implementationTests();
 fn implementationTests() type {
     if (!(builtin.is_test and !control_only_storage_sources)) return struct {};
     const Suite = struct {
+        test "retained read client search cohort obtains a published generation for an authorized graph-only traversal" {
+            const alloc = std.testing.allocator;
+            var directory = try TestDirectory.initFast("graph-generation");
+            defer directory.cleanup();
+            var db = try db_mod.DB.open(alloc, directory.path(), .{ .start_index_workers = false, .start_optional_runtimes = false });
+            defer db.close();
+            try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
+            try db.batch(.{ .writes = &.{.{ .key = "order-a", .value = "{\"body\":\"shipment\"}" }}, .sync_level = .write });
+            try db.runUntilIdle();
+
+            var public = try query_contract.parsePublicQueryRequest(alloc, null, "orders",
+                \\{"fields":["body"],"graph_queries":{"walk":{"index":"links","traverse":{
+                \\ "start":{"keys":["order-a"]},"edge_types":["cites"],"max_depth":1,"include_documents":true,"fields":["title"]}}}}
+            );
+            defer public.deinit(alloc);
+            const Gate = struct {
+                allowed: bool = true,
+                fn deny(_: ?*const anyopaque, _: std.mem.Allocator, _: []const u8) !db_mod.types.GraphTableReadAuthorization {
+                    return .{ .allowed = false };
+                }
+                fn check(ptr: *anyopaque) !void {
+                    const gate: *@This() = @ptrCast(@alignCast(ptr));
+                    if (!gate.allowed) return error.Forbidden;
+                }
+            };
+            const diagnostic = @import("graph_query_diagnostic.zig");
+            var storage: diagnostic.Storage = .{};
+            const binding = diagnostic.bind(&storage);
+            defer binding.deinit();
+            var gate = Gate{};
+            var req = graphTimedSearchRequest(public.req, null);
+            req.graph_query_diagnostic_sink = diagnostic.sink();
+            req.graph_table_read_authorizer = .{ .ctx = null, .authorize_table = Gate.deny };
+            req.derived_release = db_mod.types.SearchRequest.DerivedRelease.init(&gate, Gate.check);
+            try std.testing.expect(requiresDistributedGraphCoordinator(1, req));
+            const shard = distributedSearchShardRequest(graphCoordinatorBaseRequest(req), &.{}, false);
+            try std.testing.expect(shard.query == .match_none and shard.graph_ttl_now_ns == 0);
+            try std.testing.expect(!shard.include_stored and shard.document_authority_mode == .none);
+            try std.testing.expect(shard.graph_query_diagnostic_sink == null and shard.graph_table_read_authorizer == null and shard.derived_release == null);
+            const encoded = try encodeQueryRequest(alloc, shard);
+            defer alloc.free(encoded);
+            var remote = try query_contract.parseQueryRequest(alloc, null, "orders", encoded);
+            defer remote.deinit(alloc);
+            for ([_]db_mod.types.SearchRequest{ shard, remote.req }) |owner| {
+                try std.testing.expect(!owner.include_stored and owner.document_authority_mode == .none);
+                // Require the ranked statement reader even without a cluster
+                // timeline. A legacy fallback must never make this test pass.
+                var pinned = owner;
+                pinned.read_mode = .published;
+                var page = try db.searchWithCapturedRequest(alloc, pinned);
+                defer page.result.deinit();
+                try std.testing.expectEqual(0, page.result.hits.len);
+                const traversal = requestWithResultIdentityGeneration(req, page.result);
+                try std.testing.expect(traversal.identity_read_generation != null);
+                try std.testing.expect(traversal.graph_ttl_now_ns != 0 and traversal.graph_query_diagnostic_sink != null);
+                try std.testing.expectEqualStrings("body", traversal.fields[0]);
+                try std.testing.expect(!(try traversal.graph_table_read_authorizer.?.authorize(alloc, "grants")).allowed);
+                gate.allowed = false;
+                try std.testing.expectError(error.Forbidden, traversal.derived_release.?.revalidate());
+            }
+        }
+
         test "hosted mixed algebraic fallback releases finished results and preserves terminal shard errors" {
             const Fixture = struct {
                 catalog: table_catalog.CatalogSource = undefined,

@@ -237,36 +237,10 @@ pub fn deferredMatchFields(a: Allocator, request: db.SearchRequest, entry: db.Na
     return fields.keys();
 }
 
-// Empty denotes a wildcard. Use the same selector when binding the
-// audience and when checking a worker's final projection before fanout.
-fn projectedProducer(loaded: SpecialFields, field: []const u8) ?[]const u8 {
-    // Storage loads the entire synthetic collection before projecting the
-    // combined document. A sibling "*" can therefore widen a named read.
-    // Match document_query's tokenization, including empty path segments.
-    var parts = std.mem.tokenizeScalar(u8, field, '.');
-    const root = parts.next() orelse return null;
-    const generated = same(root, "*") or
-        (loaded.all_artifacts and same(root, "_artifacts")) or
-        (loaded.all_chunks and same(root, "_chunks")) or
-        (loaded.all_embeddings and same(root, "_embeddings"));
-    if (!generated) return null;
-    const name = parts.next() orelse return "";
-    return if (std.mem.indexOfScalar(u8, name, '*') != null) "" else name;
-}
-
-pub fn requireProjectionAudience(fields: []const []const u8, audience: db.RecordedContextAudience) !void {
-    try audience.validate();
-    if (audience.all_artifacts) return;
-    const loaded = generatedSelection(fields);
-    if (!loaded.any()) return;
-    for (fields) |field| {
-        const name = projectedProducer(loaded, field) orelse continue;
-        if (name.len == 0) return error.Forbidden;
-        for (audience.artifacts) |granted| {
-            if (same(granted, name)) break;
-        } else return error.Forbidden;
-    }
-}
+// Admission, retained owners and cross-table hydration must interpret
+// positive selectors and wildcard siblings identically.
+const projectedProducer = local.storage_db_query_projection.projectedProducer;
+pub const requireProjectionAudience = local.storage_db_query_projection.requireProjectionAudience;
 
 const GeneratedProjections = struct {
     roots: *std.StringArrayHashMapUnmanaged(void),

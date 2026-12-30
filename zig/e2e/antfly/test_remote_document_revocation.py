@@ -48,6 +48,49 @@ from test_context_sources_auth import (
 from test_managed_raft_upgrade import record_traffic
 
 
+def _retained_row_ids(body):
+    """Read the ordered row identities before the ARP2 column blocks."""
+    # api/retained_read_page.zig writes a dictionary, cursor and row headers
+    # ahead of its typed columns. A control response is never an empty page.
+    offset = 0
+
+    def take(size):
+        nonlocal offset
+        end = offset + size
+        assert end <= len(body)
+        part = body[offset:end]
+        offset = end
+        return part
+
+    def number():
+        return int.from_bytes(take(4), "little")
+
+    def optional_blob():
+        size = number()
+        if size != 0xFFFFFFFF:
+            take(size)
+
+    assert take(4) == b"ARP\x02"
+    take(8)  # sequence
+    count, columns = number(), number()
+    for _ in range(columns):
+        take(number())
+    optional_blob()  # continuation key
+    ids = []
+    for _ in range(count):
+        ids.append(take(number()).decode("utf-8"))
+        take(12)  # row version and schema version
+        digest = take(1)[0]
+        assert digest in (0, 1, 2, 3)
+        if digest in (1, 2):
+            take(32)
+        if digest == 2:
+            take(8)
+        optional_blob()  # document
+        take(columns)  # column presence
+    return ids
+
+
 class _RemoteReads:
     """Change the gateway's own grant once an owner request is on the wire."""
 
@@ -55,12 +98,24 @@ class _RemoteReads:
         self.lock = threading.Lock()
         self.pending = None
         self.traffic = {}
+        # The recording proxy handles both halves of a single HTTP exchange
+        # on the same thread. Classify a retained reply by its request.
+        self.exchange = threading.local()
+        self.observed = set()
 
     def observe(self, index, path, body, *, reply_status=None):
+        if reply_status is None:
+            self.exchange.operation = (
+                json.loads(body)["operation"]
+                if path.endswith("/retained-read")
+                else None
+            )
         with self.lock:
             if self.pending is None:
                 return False
             match, change, done, expected_reply = self.pending
+            if self.exchange.operation is not None:
+                self.observed.add((self.exchange.operation, reply_status or 0))
             if reply_status != expected_reply or not match(path, body):
                 return False
             self.pending = None
@@ -76,6 +131,7 @@ class _RemoteReads:
     def observe_during(self, match, change, read, *, reply_status=None):
         done = Future()
         with self.lock:
+            self.observed.clear()
             self.pending = (match, change, done, reply_status)
         try:
             response = read()
@@ -91,7 +147,11 @@ class _RemoteReads:
         response, done = self.observe_during(
             match, change, read, reply_status=owner_status if at_reply else None
         )
-        assert done.done(), ("no intercepted owner read", response.status_code)
+        assert done.done(), (
+            "no intercepted owner read",
+            response.status_code,
+            sorted(self.observed),
+        )
         index, path = done.result()
         # Prove an owner actually completed the lookup or page. A proxy
         # rejection or an unrelated failed RPC is not revocation evidence.
@@ -342,10 +402,12 @@ def test_remote_document_grant_revocation(
         ):
             if not path.startswith(prefix):
                 return False
+            retained = path.endswith("/retained-read")
+            search = retained and reads.exchange.operation == "ranked_search"
             if embedding:
                 # The compact worker and full query routes both return hits.
                 # A candidate ID without its projected vector is insufficient.
-                if not path.endswith(("/query", "/vector-worker")):
+                if not search and not path.endswith(("/query", "/vector-worker")):
                     return False
                 return projected_winner(json.loads(body)["responses"][0], owner_rows)
             if graph:
@@ -366,14 +428,19 @@ def test_remote_document_grant_revocation(
             if at_reply:
                 # Hold the completed owner result, including an empty right
                 # projection. A dispatch alone cannot prove late revocation.
-                if not path.endswith("/query"):
+                if projected and retained and reads.exchange.operation == "next":
+                    return sorted(_retained_row_ids(body)) == sorted(owner_rows)
+                if not (search or path.endswith("/query")):
                     return False
                 page = json.loads(body)["responses"][0]
                 return sorted(h["_id"] for h in page["hits"]["hits"]) == sorted(
                     owner_rows
                 )
             if joining:
-                return path.endswith("/query") and bool(body)
+                return bool(body) and (
+                    path.endswith("/query")
+                    or (retained and reads.exchange.operation == "next")
+                )
             if key is None:
                 if not path.endswith("/documents"):
                     return False
@@ -424,7 +491,7 @@ def test_remote_document_grant_revocation(
             )
 
         def allowed(response, *, owner_rows=sources):
-            assert response.status_code == expected, response.text
+            assert response.status_code == expected, (surface, response.status_code)
             if filtered:
                 assert hidden["title"] not in response.text
             if embedding:
@@ -641,10 +708,13 @@ def test_remote_document_grant_revocation(
             if graph and path.startswith("/internal/v1/groups/") and "/tables/" in path:
                 # The graph source and its targets can have different owners.
                 return (
-                    "/graph-" in path or path.endswith("/query") or "/document" in path
+                    "/graph-" in path
+                    or path.endswith(("/query", "/retained-read"))
+                    or "/document" in path
                 )
             return path.startswith(prefix) and (
-                "/document" in path or path.endswith(("/query", "/vector-worker"))
+                "/document" in path
+                or path.endswith(("/query", "/vector-worker", "/retained-read"))
             )
 
         retry, dispatched = reads.observe_during(
