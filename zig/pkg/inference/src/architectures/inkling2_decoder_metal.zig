@@ -237,8 +237,6 @@ pub const Decoder = struct {
     /// whether the weights come from the released checkpoint or a GGUF:
     /// without them a 256-row prompt chunk spends three quarters of its GPU
     /// time in the scalar grouped expert projection.
-    /// ANTFLY_METAL_DENSE_BF16_MATRIX and ANTFLY_METAL_ROUTED_EXPERT_MMA roll
-    /// them back.
     pub fn useServingSchedules(self: *Decoder) void {
         self.setTunedSchedules(metal.appleSimdgroupDeviceDefault());
     }
@@ -327,13 +325,8 @@ pub fn preferredPrefillRows() u32 {
 }
 
 pub fn preferredPromptBatchRows(prompt_tokens: usize) u32 {
-    const rows = preferredPrefillRows();
-    // Wider batches amortize routed projections at medium lengths.
-    // Keep the smaller batch where global attention dominates.
-    if (rows == grouped_prefill_chunk_rows and prompt_tokens >= attention.RequestWorkspace.max_rows and prompt_tokens <= 16_384 and
-        @import("antfly_platform").env.getenvBool("ANTFLY_METAL_ROUTED_EXPERT_MMA"))
-        return attention.RequestWorkspace.max_rows;
-    return rows;
+    _ = prompt_tokens;
+    return preferredPrefillRows();
 }
 
 pub fn preferredReductionRows(batch_rows: u32) u32 {
