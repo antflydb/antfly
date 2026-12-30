@@ -443,6 +443,17 @@ func inspectPublication(ctx context.Context, client *http.Client, tableURL, stat
 	return scanPublication(ctx, client, tableURL, state, concurrency, pipeline, checkIndexes, audit, available, baseline, nil)
 }
 
+// All workers and both journal scans share one credential. Continuing after
+// a 401 cannot verify more records and can lock out the operator. A 403 may
+// be record-specific, so leave it on the normal diagnostic path.
+func qualificationUnauthorized(err error) bool {
+	if err == nil {
+		return false
+	}
+	var response *corpusHTTPError
+	return errors.As(err, &response) && response.StatusCode == http.StatusUnauthorized
+}
+
 func scanPublication(ctx context.Context, client *http.Client, tableURL, state string, concurrency int, pipeline corpusPipeline, checkIndexes, audit bool, available bool, baseline string, queue *json.Encoder) (q extractionQualification, resultErr error) {
 	started := time.Now()
 	if pipeline.units == correctedUnits {
@@ -455,7 +466,12 @@ func scanPublication(ctx context.Context, client *http.Client, tableURL, state s
 		baseline = corpusUnits
 	}
 	q = extractionQualification{Baseline: baseline, UnitsArtifact: pipeline.units, At: started.UTC().Format(time.RFC3339), Concurrency: concurrency}
-	defer func() { q.Seconds = time.Since(started).Seconds() }()
+	defer func() {
+		q.Seconds = time.Since(started).Seconds()
+		if qualificationUnauthorized(resultErr) {
+			resultErr = errors.New("qualification stopped on HTTP 401. Refresh the Antfly credential and rerun the scan. Discard any incomplete review queue")
+		}
+	}()
 	if concurrency < 1 || concurrency > 32 {
 		return q, fmt.Errorf("concurrency must be between 1 and 32")
 	}
@@ -552,6 +568,9 @@ func scanPublication(ctx context.Context, client *http.Client, tableURL, state s
 				issues = &window
 			}
 			result, err := scanRecordWithHeads(workerCtx, client, tableURL, record, profile, pipeline.units, nil, available, baseline, issues, heads)
+			if qualificationUnauthorized(err) {
+				return err // errgroup cancels the other in-flight reads.
+			}
 			counts.Lock()
 			if queue != nil || collect {
 				if err != nil {

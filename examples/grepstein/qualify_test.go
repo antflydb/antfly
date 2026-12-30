@@ -527,6 +527,56 @@ func TestV3QualificationCollectsEveryIndependentRecordBeforeRefusingCutover(t *t
 	}
 }
 
+func TestQualificationStopsOnSharedCredentialExpiry(t *testing.T) {
+	t.Setenv("GREPSTEIN_REVIEW_TABLE", "decisions")
+	t.Setenv("GREPSTEIN_COLLECTIONS", testExplorerCollections)
+	t.Setenv("ANTFLY_API_KEY", "reader")
+	state := t.TempDir()
+	hash := strings.Repeat("a", 64)
+	var records []corpusRecord
+	for i := range 24 {
+		records = append(records, corpusRecord{ID: fmt.Sprintf("source-%d", i), Document: map[string]any{
+			"url":     "gs://originals/objects/sha256/" + hash + ".pdf?generation=123",
+			"version": hash + ":123", "metadata": map[string]any{"page_start": 1, "page_end": 1},
+		}})
+	}
+	writeAppendState(t, state, records, corpusConfig{Profile: "pdf"})
+	for _, tc := range []struct {
+		name                string
+		concurrency, status int
+	}{
+		{"expired", 1, http.StatusUnauthorized},
+		{"parallel", 4, http.StatusUnauthorized},
+		{"record denied", 1, http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reads atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/tables/decisions/documents" {
+					return
+				}
+				reads.Add(1)
+				http.Error(w, "private diagnostic", tc.status)
+			}))
+			defer server.Close()
+			queue := filepath.Join(t.TempDir(), "queue.jsonl")
+			err := qualifyCmd([]string{"--url", server.URL, "--state", state, "--table", "pdf_table", "--pipeline", "v3_preserved", "--compare-to", "v1", "--coverage", "available", "--concurrency", fmt.Sprint(tc.concurrency), "--review-queue", queue})
+			raw, readErr := os.ReadFile(queue)
+			if err == nil || readErr != nil || strings.Contains(err.Error(), "private diagnostic") || strings.Contains(string(raw), "private diagnostic") {
+				t.Fatalf("unexpected diagnostic: %v %v %s", err, readErr, raw)
+			}
+			n := int(reads.Load())
+			if tc.status == http.StatusUnauthorized {
+				if n < 1 || n > tc.concurrency || len(raw) != 0 || !strings.Contains(err.Error(), "401") {
+					t.Fatalf("expired credential: %d reads, queue %q, error %v", n, raw, err)
+				}
+			} else if n != len(records) || strings.Count(string(raw), "unverified_record\"") != n || !strings.Contains(string(raw), "\"end\":true") {
+				t.Fatalf("record-specific denial: %d reads, queue %q, error %v", n, raw, err)
+			}
+		})
+	}
+}
+
 func TestLiteralReviewQueueIsPrivateAndCannotQualify(t *testing.T) {
 	t.Setenv("GREPSTEIN_REVIEW_TABLE", "decisions")
 	t.Setenv("ANTFLY_API_KEY", "reader")
