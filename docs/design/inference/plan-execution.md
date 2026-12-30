@@ -20657,6 +20657,28 @@ What the table shows:
   gives the old fully eager route's ids (844b0b8c).
 - Gemma 4 E2B/E4B media ids are unchanged on pf-bin17.
 
+Warm servers on stinkbug: pf-bin19 through `antfly-inference-dev run`
+against `llama-server` 0da2b84 with the bundle's GGUF and mmproj, two
+interleaved rounds, ranges after warm-up. llama.cpp makes 644 prompt tokens
+of the image request.
+
+| | ours (plan) | llama.cpp |
+|---|---|---|
+| text TTFT, about 253 tokens | 101.4–102.5 ms | 79.7–80.1 ms (prompt) |
+| image TTFT | 559–561 ms | 481–482 ms (prompt) |
+| image request, 128 tokens | 1166–1177 ms | 1204–1217 ms (177 tok/s) |
+| RSS | 1.3 GB | 2.85 GB |
+
+What the table shows:
+- Decode is ahead, so a 128-token image request finishes first, on less
+  than half the memory.
+- Time to first token trails: by 27% on text prefill, where Qwen3-VL runs
+  Qwen3's planned prefill, and by 15% on images, where the Qwen3-VL tower
+  belongs to the shared vision encoder block.
+- Video is not supported for Qwen3-VL on any of our routes: the
+  `clip_qwen3vl_image` projector path takes images only. There is no video
+  route to move.
+
 **Deleted on this branch.** For Gemma 4 E2B and E4B on Metal:
 - the live whole-model executor (`metal_executor.supportsSession` declines
   them);
