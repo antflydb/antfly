@@ -79,7 +79,7 @@ fn valueRecord(comptime T: type) bool {
     return switch (@typeInfo(T)) {
         .optional => |o| valueRecord(o.child),
         .pointer => |p| p.size == .slice and valueRecord(p.child),
-        .@"struct" => |info| info.field_names.len >= 5 and plain(T) and !std.meta.hasFn(T, "jsonParseFromValue"),
+        .@"struct" => |info| info.field_names.len >= 8 and plain(T) and !std.meta.hasFn(T, "jsonParseFromValue"),
         else => false,
     };
 }
@@ -323,7 +323,7 @@ const ScannerInput = Input(*json.Scanner);
 pub const innerParseFromValue = Input(json.Value).parse;
 pub const parseFromValueLeaky = innerParseFromValue;
 
-pub fn parseFromValue(comptime T: type, a: Allocator, source: json.Value, opts: json.ParseOptions) json.ParseFromValueError!json.Parsed(T) {
+pub inline fn parseFromValue(comptime T: type, a: Allocator, source: json.Value, opts: json.ParseOptions) json.ParseFromValueError!json.Parsed(T) {
     if (comptime !valueRecord(T) and !valueUnion(T)) return json.parseFromValue(T, a, source, opts);
     const arena = try a.create(std.heap.ArenaAllocator);
     errdefer a.destroy(arena);
@@ -767,7 +767,7 @@ test "wide internal records track required and duplicate fields beyond the first
 }
 
 test "stream, token and tree readers agree on tagged records and empty payloads" {
-    const Row = struct { name: []const u8, count: u64 = 7, enabled: bool = true, generation: u64 = 1, note: ?[]const u8 = null };
+    const Row = struct { name: []const u8, count: u64 = 7, enabled: bool = true, generation: u64 = 1, note: ?[]const u8 = null, epoch: u64 = 0, size: u64 = 0, archived: bool = false };
     const Item = union(enum) { row: Row, empty, rows: []const Row };
     const a = std.testing.allocator;
     for ([_][]const u8{

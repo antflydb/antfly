@@ -191,6 +191,10 @@ pub fn main() !void {
         try measureCollection(Change, .tree, "value-record",
             \\{"update":{"name":"table","id":42,"revision":12,"field":"title","child":{"key":"item","id":19},"enabled":true}}
         );
+        const Version = struct { name: []const u8, id: u64, revision: i64, field: ?[]const u8, enabled: bool, generation: u64, epoch: u64, archived: bool };
+        try measureCollection(Version, .tree, "value-wide",
+            \\{"name":"table","id":42,"revision":12,"field":"title","enabled":true,"generation":32,"epoch":7,"archived":false}
+        );
         return;
     }
     if (@import("options").structures) return @import("structures.zig").run(nowNs);

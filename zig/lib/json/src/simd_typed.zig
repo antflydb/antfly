@@ -245,27 +245,26 @@ pub const Parser = struct {
         return @call(.always_inline, scanKey, .{ self, limit });
     }
 
+    // The first quote, escape or control ends the unescaped prefix.
+    inline fn keyPrefix(prefix: *const [16]u8) u5 {
+        const V = @Vector(16, u8);
+        const bytes: V = prefix.*;
+        const quotes: u16 = @bitCast(bytes == @as(V, @splat('"')));
+        const escapes: u16 = @bitCast(bytes == @as(V, @splat('\\')));
+        const controls: u16 = @bitCast(bytes < @as(V, @splat(0x20)));
+        return @ctz(quotes | escapes | controls);
+    }
+
     fn scanKey(self: *Parser, limit: usize) json.ParseError(json.Scanner)!ParsedString {
         if (self.atEnd()) return error.UnexpectedEndOfInput;
         if (self.input[self.pos] != '"') return error.UnexpectedToken;
-        if ((builtin.mode == .fast or debug_vector_keys) and builtin.target.cpu.arch.endian() == .little) {
-            if (try self.shortKey(limit)) |name| return name;
-        }
-        if (builtin.mode == .debug and !debug_vector_keys) return @call(.always_inline, slowKey, .{ self, limit });
-        return self.slowKey(limit);
-    }
-
-    inline fn shortKey(self: *Parser, limit: usize) json.ParseError(json.Scanner)!?ParsedString {
         // Short unescaped keys, including dynamic map keys, can consume the
         // colon in the same pass. Indexed readers must advance quote_cursor.
-        if (self.quote_offsets.len == 0 and self.input.len - self.pos >= 18) {
+        if ((builtin.mode == .fast or debug_vector_keys) and builtin.target.cpu.arch.endian() == .little and
+            self.quote_offsets.len == 0 and self.input.len - self.pos >= 18)
+        {
             const start = self.pos + 1;
-            const V = @Vector(16, u8);
-            const bytes: V = self.input[start..][0..16].*;
-            const quotes: u16 = @bitCast(bytes == @as(V, @splat('"')));
-            const escapes: u16 = @bitCast(bytes == @as(V, @splat('\\')));
-            const controls: u16 = @bitCast(bytes < @as(V, @splat(0x20)));
-            const len = @ctz(quotes | escapes | controls);
+            const len = keyPrefix(self.input[start..][0..16]);
             const end = start + len;
             if (len < 16 and self.input[end] == '"' and self.input[end + 1] == ':') {
                 if (len > limit) return error.ValueTooLong;
@@ -274,7 +273,8 @@ pub const Parser = struct {
                 return .{ .direct = self.input[start..end] };
             }
         }
-        return null;
+        if (builtin.mode == .debug and !debug_vector_keys) return @call(.always_inline, slowKey, .{ self, limit });
+        return self.slowKey(limit);
     }
 
     fn slowKey(self: *Parser, limit: usize) json.ParseError(json.Scanner)!ParsedString {
@@ -364,7 +364,18 @@ pub const Parser = struct {
 
     inline fn skipKey(self: *Parser) json.ParseError(json.Scanner)!void {
         if (self.atEnd() or self.input[self.pos] != '"') return error.SyntaxError;
-        if (x86_fast and try self.shortKey(self.max_value_len) != null) return;
+        // skipUnknown has no structural index and sets the length limit to
+        // the full input. Avoid constructing a ParsedString for ignored keys.
+        if (x86_fast and self.quote_offsets.len == 0 and self.input.len - self.pos >= 18) {
+            const start = self.pos + 1;
+            const len = keyPrefix(self.input[start..][0..16]);
+            const end = start + len;
+            if (len < 16 and self.input[end] == '"' and self.input[end + 1] == ':') {
+                self.pos = end + 2;
+                self.skipWhitespace();
+                return;
+            }
+        }
         try self.skipString();
         if (!self.consume(':')) {
             self.skipWhitespace();
