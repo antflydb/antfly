@@ -21208,9 +21208,15 @@ operation. These requirements do not prove a drill succeeded or supply
 missing key versions, ciphers or envelope evidence. Backup clearance
 still requires separate evidence of restore, cold reopen and data checks.
 
-Versions 6 and 7 join every global and regional Compute Engine snapshot,
-EBS snapshot and AWS Backup recovery point to a separate local retirement
-audit of the restored directory stores. The dependency manifest links each
+For versions 4 through 9, the approved [volume map](../docs/reference/s3-storage.md#map-live-and-retained-volumes)
+must cover each audited Compute Engine disk and EBS volume. A live volume
+requires a fresh voter recovery read for every assigned store. A detached
+or retained volume requires an isolated cold restore in version 6 or later.
+The operator supplies the attachment and restore provenance.
+
+Versions 6 through 9 join every retained disk or volume, global and
+regional Compute Engine snapshot, EBS snapshot and AWS Backup recovery
+point to a separate local retirement audit of the restored directory stores. The dependency manifest links each
 restored scope to the exact provider resource and recovery report digest.
 Compute Engine receipts pin the project, resource path, immutable ID and
 audited Cloud KMS name. Each restore must occur after the provider

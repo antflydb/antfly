@@ -8900,6 +8900,8 @@ def make_rolling_plan(voter_plan, cloud=None):
         plan["scopes"] = [
             scope for scope in plan["scopes"] if scope["id"] in ("local", cloud)
         ]
+        if cloud == "local":
+            plan["voter_recovery"].pop("volume_uses", None)
     plan["fleet_retiring_keys"] = sorted(
         {key for scope in plan["scopes"] for key in scope["retiring_keys"]}
     )
@@ -9179,25 +9181,62 @@ def test_rolling_tenant_only_backup_requires_drill(rolling_plan, tmp_path, segme
     assert reconcile(resume_from=checkpoint)["status"] == evidence.CLEAR
 
 
-def test_rolling_compute_snapshot_requires_drill_but_live_disks_do_not(
-    voter_plan, compute_plan
-):
+def _live_compute_volumes(plan, reports):
+    report = reports["compute"]
+    plan["voter_recovery"]["volume_uses"] = [
+        dict(
+            scope_id="compute",
+            source=dict(
+                project=report["project"], resource=disk["resource"], id=disk["id"]
+            ),
+            use="live",
+            local_scope_id="local",
+            stores=["live-" + disk["id"]],
+        )
+        for disk in report["copies"]
+        if "/disks/" in disk["resource"]
+    ]
+
+
+def test_rolling_compute_requires_drill_or_live_voter_store(voter_plan, compute_plan):
     _, reports, _, inventory, publish, _ = compute_plan
-    _, _, _, reconcile = make_rolling_plan(voter_plan, "compute")
+    plan, _, _, reconcile = make_rolling_plan(voter_plan, "compute")
     publish()
     assert_missing_rolling_drill(reconcile, "snapshot_recovery")
     del inventory["copies"][2:], reports["compute"]["copies"][2:]
     publish()
+    assert_missing_rolling_drill(reconcile, "volume_uses")
+    _live_compute_volumes(plan, reports)
     result = reconcile()
     assert result["status"] == evidence.CLEAR, result
+    retained = plan["voter_recovery"]["volume_uses"][1]
+    del retained["stores"]
+    retained["use"] = "retained"
+    assert_missing_rolling_drill(reconcile, "snapshot_recovery")
+
+
+def test_rolling_compute_disks_require_fresh_voter_recovery(voter_plan, compute_plan):
+    _, reports, _, inventory, publish, _ = compute_plan
+    plan, _, document, reconcile = make_rolling_plan(voter_plan, "compute")
+    del inventory["copies"][2:], reports["compute"]["copies"][2:]
+    _live_compute_volumes(plan, reports)
+    # The disk audit postdates the first store's successful cold read.
+    # Later recoveries on different voters cannot stand in for that read.
+    reports["compute"]["completed_at"] = document["voters"][1]["recovered_at"]
+    publish()
+    assert_missing_rolling_drill(reconcile, "predates its volume audit")
+    reports["compute"]["completed_at"] = document["voters"][0]["recovered_at"]
+    publish()
+    assert reconcile()["status"] == evidence.CLEAR
 
 
 def test_rolling_compute_requires_snapshot_coverage_for_each_regional_disk(
     voter_plan, compute_plan, tmp_path
 ):
     _, reports, entry, inventory, publish, _ = compute_plan
-    _, _, _, reconcile = make_rolling_plan(voter_plan, "compute")
+    plan, _, _, reconcile = make_rolling_plan(voter_plan, "compute")
     del inventory["copies"][2:], reports["compute"]["copies"][2:]
+    _live_compute_volumes(plan, reports)
     output = tmp_path / "progress"
 
     def approve(regions):
@@ -9226,6 +9265,12 @@ def test_rolling_compute_requires_snapshot_coverage_for_each_regional_disk(
         reconcile(resume_from=output, dependency_manifest=True)["status"]
         == evidence.CLEAR
     )
+    first, second = plan["voter_recovery"]["volume_uses"]
+    first["stores"], second["stores"] = second["stores"], first["stores"]
+    with pytest.raises(ValueError, match="rotation plan, audit or checkpoint changed"):
+        reconcile(resume_from=output, rotation_progress=True)
+    with pytest.raises(ValueError, match="matching completed checkpoint"):
+        reconcile(resume_from=output)
 
 
 def local_rolling_summary(summary, version):
@@ -11745,6 +11790,7 @@ def mixed_snapshots(snapshot_plan, compute_plan, tmp_path):
     _, _, _, _, publish, _ = compute_plan
     publish()
     compute = reports["compute"]
+    _live_compute_volumes(plan, reports)
     for i, copy in enumerate(compute["copies"][2:], 2):
         receipts["copies"].append(
             restored_snapshot(
@@ -11766,6 +11812,153 @@ def mixed_snapshots(snapshot_plan, compute_plan, tmp_path):
         return evidence.reconcile(write(), lambda: now, dependency_manifest=True)
 
     return plan, reports, receipts["copies"], reconcile
+
+
+@pytest.fixture
+def detached_volumes(mixed_snapshots, tmp_path):
+    plan, reports, receipts, reconcile = mixed_snapshots
+    _handoff_ebs_volume(tmp_path, plan, reports, {"copies": receipts})
+    uses = plan["voter_recovery"]["volume_uses"]
+    # Keep one live GCP disk. Reopen the second disk and the EBS volume
+    # against their own local audits alongside the four snapshot restores.
+    disk = uses.pop()
+    ebs = reports["ebs"]["volumes"][0]
+    for scope, source, keys in (
+        (
+            "compute",
+            disk["source"],
+            dict(kms_key_name=reports["compute"]["copies"][1]["kms_key_name"]),
+        ),
+        (
+            "ebs",
+            dict(volume_id=ebs["volume_id"]),
+            dict(kms_key_arn=ebs["kms_key_arn"], associated_kms_key_arns=[]),
+        ),
+    ):
+        row = restored_snapshot(
+            plan,
+            reports,
+            tmp_path,
+            len(receipts),
+            "detached-" + scope,
+            scope,
+            source,
+            **keys,
+        )
+        receipts.append(row)
+        uses.append(
+            dict(
+                scope_id=scope,
+                source=deepcopy(source),
+                use="retained",
+                local_scope_id=row["local_scope_id"],
+            )
+        )
+    return plan, reports, receipts, reconcile
+
+
+def test_retained_volumes_need_independent_recovery_and_keep_inner_keys(
+    detached_volumes,
+):
+    plan, reports, receipts, reconcile = detached_volumes
+    result = reconcile()
+    assert result["status"] == evidence.CLEAR, result
+    assert result["fleet"]["snapshot_recovery"]["copy_count"] == 6
+    assert (
+        result["dependency_manifest"]["volume_uses"]
+        == plan["voter_recovery"]["volume_uses"]
+    )
+    scopes = manifest_scopes(result)
+    for row in receipts[-2:]:
+        local = row["local_scope_id"]
+        assert scopes[local]["restored_from"]["resource"] == row["source"]
+        assert scopes[local]["resources"][0]["directory_use"] == "retained"
+        reports[local]["copies"][0].update(wrapping_key_id="old", status="requires_key")
+        reports[local]["status"] = evidence.DEPENDENCY
+    result = reconcile()
+    assert result["status"] == evidence.DEPENDENCY
+    assert result["fleet"]["snapshot_recovery"]["status"] == "verified"
+    key = next(k for k in result["fleet"]["keys"] if k["key"] == "old")
+    assert {r["scope_id"] for r in key["dependencies"]} == {
+        r["local_scope_id"] for r in receipts[-2:]
+    }
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing_register",
+        "omitted_disk",
+        "duplicate_source",
+        "changed_id",
+        "reused_store",
+        "retained_as_live",
+        "reused_mount",
+        "swapped_mounts",
+        "missing_recovery",
+        "duplicate_recovery",
+        "snapshot_as_volume",
+        "volume_as_snapshot",
+        "changed_key",
+        "failed_read",
+        "no_cold_reopen",
+    ],
+)
+def test_volume_omissions_and_reused_evidence_block_retirement(detached_volumes, fault):
+    plan, _, receipts, reconcile = detached_volumes
+    voter = plan["voter_recovery"]
+    uses = voter["volume_uses"]
+    live, disk, volume = uses
+    if fault == "missing_register":
+        del voter["volume_uses"]
+    elif fault == "omitted_disk":
+        uses.remove(disk)
+    elif fault == "duplicate_source":
+        disk["source"] = live["source"]
+    elif fault == "changed_id":
+        disk["source"]["id"] = "9"
+    elif fault == "reused_store":
+        disk.update(use="live", local_scope_id="local", stores=live["stores"])
+        receipts.pop(-2)
+    elif fault == "retained_as_live":
+        volume.update(use="live", stores=["primary"])
+        receipts.pop()
+    elif fault == "reused_mount":
+        volume["local_scope_id"] = disk["local_scope_id"]
+    elif fault == "swapped_mounts":
+        volume["local_scope_id"], disk["local_scope_id"] = (
+            disk["local_scope_id"],
+            volume["local_scope_id"],
+        )
+    elif fault == "missing_recovery":
+        receipts.pop()
+    elif fault == "duplicate_recovery":
+        receipts[-2] = receipts[-1]
+    elif fault == "snapshot_as_volume":
+        receipts[0]["source"] = {"volume_id": receipts[0]["source"]["snapshot_id"]}
+    elif fault == "volume_as_snapshot":
+        receipts[-1]["source"] = {"snapshot_id": volume["source"]["volume_id"]}
+    elif fault == "changed_key":
+        receipts[-2]["kms_key_name"] = None
+    elif fault == "failed_read":
+        receipts[-2]["data_verified"] = False
+    elif fault == "no_cold_reopen":
+        receipts[-1]["cold_reopen"] = False
+    result = reconcile()
+    assert result["status"] == evidence.UNVERIFIED, result
+    assert all(k["status"] == evidence.UNVERIFIED for k in result["fleet"]["keys"])
+    assert "dependency_manifest" not in result
+
+
+def test_detached_volume_cannot_replace_immutable_standby_snapshot(detached_volumes):
+    _, reports, receipts, _ = detached_volumes
+    for row in receipts[-2:]:
+        with pytest.raises(ValueError, match="immutable snapshot"):
+            list(
+                snapshot_audit.snapshot_identities(
+                    reports[row["scope_id"]], row["source"]
+                )
+            )
 
 
 def test_compute_and_aws_snapshot_recovery_preserves_inner_keys(mixed_snapshots):
@@ -16409,6 +16602,15 @@ def test_retirement_across_mounted_handoff(
         row["inventory_sha256"] = scope["inventory_sha256"]
         _describe_retained_lite(audits[row["source"]["ref"]], row["lite_scan"])
     _handoff_ebs_volume(tmp_path, plan, reports, snapshot_plan[2])
+    plan["voter_recovery"]["volume_uses"].append(
+        dict(
+            scope_id="ebs",
+            source={"volume_id": reports["ebs"]["volumes"][0]["volume_id"]},
+            use="live",
+            local_scope_id="local",
+            stores=["live-3"],
+        )
+    )
     publish()
     plan["require_audit_pins"] = True
     for entry in plan["scopes"]:

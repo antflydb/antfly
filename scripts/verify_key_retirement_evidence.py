@@ -44,6 +44,14 @@ including its session and change-journal envelopes.
 Version 4 also reconciles cold recovery of the planned live directory stores
 against an independently pinned operator report. List every other retained
 directory_key under voter_recovery.retained_directories by scope ID.
+In versions 4 through 9, classify every Compute Engine disk and EBS volume
+under voter_recovery.volume_uses. Each entry binds scope_id and source
+({project, resource, id} or {volume_id}) to a local_scope_id. For use "live"
+list the voter store references under stores and provide fresh post-audit
+voter reads for each store. For use "retained" supply
+a dedicated restored local scope and a matching snapshot_recovery receipt
+in version 6 or later. Plans without voter recovery audit provider keys only
+for these resources and cannot establish recovery of their contents.
 For a fully retired QuePaxa donor scope, pin its approved native return
 digests under voter_recovery.retained_quepaxa_returns by scope ID. Require
 the independent replica envelope register, require_audit_pins and native key
@@ -244,6 +252,7 @@ from recovery.snapshots import (
     SnapshotPaths,
     check_mounts,
     check_shared_contents,
+    match_volume_uses,
     retained_copy_identity,
     retained_path_bindings,
     snapshot_entries,
@@ -800,7 +809,9 @@ def read_plan(raw, base):
             for probe in native_probes(recovery).values():
                 probe["report"] = str((base / probe["report"]).absolute())
         if name == "voter_recovery" and isinstance(recovery, dict):
-            fields.update({"retained_directories", "rolling"} & recovery.keys())
+            fields.update(
+                {"retained_directories", "rolling", "volume_uses"} & recovery.keys()
+            )
             if retained_return.FIELD in recovery:
                 fields.add(retained_return.FIELD)
                 retained_return.validate_pins(recovery, plan["scopes"])
@@ -2419,6 +2430,7 @@ def match_voter_recovery(
     *,
     mounted_checkpoints=None,
     check_restart_inventory=None,
+    volume_audits=None,
 ):
     """Join each operator observation to an independently audited live envelope."""
     if hashlib.sha256(raw).hexdigest() != recovery["sha256"]:
@@ -2581,6 +2593,13 @@ def match_voter_recovery(
             or row["stores"].keys() != member["stores"].keys()
         ):
             raise ValueError("incomplete or stale voter recovery")
+        if row is not None and volume_audits:
+            recovered = timestamp(row["recovered_at"])
+            if any(
+                volume_audits.get((scope, ref), recovered) > recovered
+                for ref in member["stores"]
+            ):
+                raise ValueError("voter recovery predates its volume audit")
         # Even a pending voter must have an audited, successor-only store.
         used, unknown = retiring.application(member["stores"].values())
         if used or unknown:
@@ -3230,12 +3249,15 @@ def recovery_rows(recovery, raw):
     return recovery_document(recovery, raw)[1]
 
 
-def match_snapshot_recovery(recovery, raw, reports, retained, now, *, generations=None):
-    """Join each snapshot restore to the independent envelope audit of its mounted copy."""
+def match_snapshot_recovery(
+    recovery, raw, reports, retained, now, *, volumes, generations=None
+):
+    """Join each restored snapshot or detached volume to its mounted copy's audit."""
     rows = recovery_rows(recovery, raw)
     if not isinstance(retained, dict):
         raise TypeError("invalid retained directories")
     required = snapshot_inventory(reports)
+    required.update((identity, keys) for identity, (keys, _) in volumes.items())
     if not required or len(required) != len(rows):
         raise ValueError("snapshot recovery coverage differs from audited inventory")
 
@@ -3271,6 +3293,7 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now, *, generation
         error = "missing, reused or stale restored directory audit"
         if (
             local in used
+            or (identity in volumes and local != volumes[identity][1])
             or local_entry["audit"] != LOCAL
             or row["local_inventory_sha256"] != local_entry["inventory_sha256"]
             or not timestamp(audit["completed_at"]) <= restored <= recovered <= now
@@ -3286,8 +3309,13 @@ def match_snapshot_recovery(recovery, raw, reports, retained, now, *, generation
             or stores.keys() != string_set(retained.get(local, []))
         ):
             raise ValueError("incomplete retained snapshot envelope coverage")
-        for provider_id in snapshot_identities(audit, row["source"]):
-            restored_copies.setdefault(provider_id, []).append(local_audit["copies"])
+        # Detached disks retain dependencies but cannot vouch for an
+        # immutable snapshot, including either side of a standby pair.
+        if identity not in volumes:
+            for provider_id in snapshot_identities(audit, row["source"]):
+                restored_copies.setdefault(provider_id, []).append(
+                    local_audit["copies"]
+                )
         # Standby recovery needs this provenance even without manifest export.
         scan.restored_from = {
             "scope_id": row["scope_id"],
@@ -4130,6 +4158,7 @@ def reconcile(
     def observe_standby(path):
         return roster.observe_file(path, recovery_sources)
 
+    volumes = None
     for name, recovery in recoveries.items():
         check_approval()
         try:
@@ -4168,6 +4197,9 @@ def reconcile(
                 else:
                     if "rolling" in recovery:
                         require_rolling_drills(reports, recoveries)
+                    live_volumes, volumes = match_volume_uses(reports, recovery)
+                    if volumes and "snapshot_recovery" not in recoveries:
+                        raise ValueError("retained volumes require snapshot_recovery")
                     check_inventory = None
                     if recovery.get("verify_restart_files"):
 
@@ -4205,9 +4237,10 @@ def reconcile(
                         resume_from is not None,
                         mounted_checkpoints=mounted_checkpoints,
                         check_restart_inventory=check_inventory,
+                        volume_audits=live_volumes,
                     )
             elif name == "snapshot_recovery":
-                if any(
+                if volumes is None or any(
                     entry["audit"] in (LOCAL, EBS, VAULTS, GCP_DISK)
                     and results[entry["id"]]["status"] == UNVERIFIED
                     for entry in entries
@@ -4221,6 +4254,7 @@ def reconcile(
                     reports,
                     recoveries["voter_recovery"].get("retained_directories", {}),
                     verification_time(),
+                    volumes=volumes,
                     generations=mounts,
                 )
             else:
@@ -4350,6 +4384,8 @@ def reconcile(
                 for identity, (entry, _, scan) in reports.items()
             ],
         }
+        if "volume_uses" in recoveries.get("voter_recovery", {}):
+            manifest["volume_uses"] = recoveries["voter_recovery"]["volume_uses"]
         if "snapshot_scopes" in recoveries.get("standby_recovery", {}):
             manifest["standby_copies"] = fleet_result["standby_recovery"]["copies"]
         manifest["key_index"] = key_reference_index(manifest["scopes"])

@@ -95,6 +95,7 @@ from recovery.evidence import (
     hash_generation,
     inherited_journal_marker,
     string_set,
+    timestamp,
 )
 
 GCP_DISK = "gcp-disk-retirement"
@@ -115,12 +116,23 @@ def backup_point_identity(owner, arn):
     return VAULTS, arn
 
 
+def _compute_collection(copy):
+    # A region name can itself be "disks" or "snapshots".
+    return copy["resource"].rpartition("/")[0].rpartition("/")[2]
+
+
 def snapshot_identities(report, source):
     """Bind immutable provider identities across independent restore audits."""
     if report["audit"] == GCP_DISK:
+        if _compute_collection(source) != "snapshots":
+            raise ValueError(
+                "a Compute Engine disk cannot attest an immutable snapshot"
+            )
         yield GCP_DISK, report["project"], source["resource"], source["id"]
         return
     if report["audit"] == EBS:
+        if "volume_id" in source:
+            raise ValueError("an EBS volume cannot attest an immutable snapshot")
         yield EBS, report["region"], report["account_id"], source["snapshot_id"]
         return
     yield backup_point_identity(report["account_id"], source["recovery_point_arn"])
@@ -150,7 +162,7 @@ def snapshot_entries(reports):
                     )
         elif entry["audit"] == GCP_DISK:
             for copy in audit["copies"]:
-                if "/snapshots/" in copy["resource"]:
+                if _compute_collection(copy) == "snapshots":
                     yield (
                         (scope, audit["project"], copy["resource"], copy["id"]),
                         (
@@ -164,31 +176,94 @@ def snapshot_inventory(reports):
     return dict(snapshot_entries(reports))
 
 
+def _volume_entries(reports):
+    for scope, (entry, audit, _) in reports.items():
+        if entry["audit"] == EBS:
+            for volume in audit["volumes"]:
+                identity = scope, "volume_id", volume["volume_id"]
+                yield identity, (volume["kms_key_arn"], [])
+        elif entry["audit"] == GCP_DISK:
+            for disk in audit["copies"]:
+                if _compute_collection(disk) == "disks":
+                    identity = scope, audit["project"], disk["resource"], disk["id"]
+                    yield identity, (disk["kms_key_name"], [])
+
+
+def _recovery_source(mode, row):
+    """Use the same provider identity in the approved plan and the cold-read receipt."""
+    scope, source = row["scope_id"], row["source"]
+    if not isinstance(source, dict):
+        raise ValueError("invalid snapshot or volume source")
+    if mode == GCP_DISK and source.keys() == {"project", "resource", "id"}:
+        return scope, source["project"], source["resource"], source["id"]
+    if mode == EBS and source.keys() == {"snapshot_id"}:
+        return scope, source["snapshot_id"]
+    if mode == EBS and source.keys() == {"volume_id"}:
+        return scope, "volume_id", source["volume_id"]
+    if mode == VAULTS and source.keys() == {"vault_arn", "recovery_point_arn"}:
+        return scope, source["vault_arn"], source["recovery_point_arn"]
+    raise ValueError("invalid snapshot or volume source")
+
+
+def match_volume_uses(reports, recovery):
+    """Join every audited disk to live voter stores or one isolated cold restore.
+
+    The trusted voter plan supplies the attachment map. Provider KMS metadata
+    alone cannot distinguish a detached generation from a serving volume.
+    """
+    remaining = dict(_volume_entries(reports))
+    if not remaining and "volume_uses" not in recovery:
+        return {}, {}
+    uses = recovery.get("volume_uses")
+    if not isinstance(uses, list) or not uses or len(uses) != len(remaining):
+        raise ValueError("volume_uses must cover every audited disk and volume")
+    unclaimed = {
+        (voter["scope_id"], ref)
+        for voter in recovery["roster"]
+        for ref in voter["stores"]
+    }
+    live = {}
+    retained = recovery.get("retained_directories", {})
+    destinations = set()
+    restores = {}
+    for row in uses:
+        fields = {"scope_id", "source", "use", "local_scope_id"}
+        if not isinstance(row, dict) or row.keys() - {"stores"} != fields:
+            raise ValueError("invalid volume use")
+        local = row["local_scope_id"]
+        entry, audit, _ = reports[row["scope_id"]]
+        identity = _recovery_source(entry["audit"], row)
+        if identity not in remaining:
+            raise ValueError("duplicate or unaudited disk or volume")
+        keys = remaining.pop(identity)
+        if row["use"] == "live":
+            stores = {(local, ref) for ref in string_set(row.get("stores"))}
+            if not stores or not stores <= unclaimed:
+                raise ValueError("missing or reused live voter store for volume")
+            unclaimed.difference_update(stores)
+            live.update(dict.fromkeys(stores, timestamp(audit["completed_at"])))
+        elif (
+            row["use"] == "retained"
+            and "stores" not in row
+            and local in retained
+            and local not in destinations
+        ):
+            destinations.add(local)
+            restores[identity] = (keys, local)
+        else:
+            raise ValueError("invalid volume use or reused retained volume scope")
+    return live, restores
+
+
 def snapshot_observation(mode, row, fields):
     """Parse the provider-specific fields of a pinned restore receipt."""
-    source = row["source"]
-    scope = row["scope_id"]
-    if not isinstance(source, dict):
-        raise ValueError("invalid snapshot recovery observation")
+    identity = _recovery_source(mode, row)
     if mode == GCP_DISK:
-        if row.keys() != fields | {"kms_key_name"} or source.keys() != {
-            "project",
-            "resource",
-            "id",
-        }:
+        if row.keys() != fields | {"kms_key_name"}:
             raise ValueError("invalid Compute Engine snapshot observation")
-        return (scope, source["project"], source["resource"], source["id"]), (
-            row["kms_key_name"],
-            [],
-        )
+        return identity, (row["kms_key_name"], [])
     if row.keys() != fields | {"kms_key_arn", "associated_kms_key_arns"}:
         raise ValueError("invalid snapshot recovery observation")
-    if mode == EBS and source.keys() == {"snapshot_id"}:
-        identity = scope, source["snapshot_id"]
-    elif mode == VAULTS and source.keys() == {"vault_arn", "recovery_point_arn"}:
-        identity = scope, source["vault_arn"], source["recovery_point_arn"]
-    else:
-        raise ValueError("invalid snapshot source")
     return identity, (
         row["kms_key_arn"],
         sorted(string_set(row["associated_kms_key_arns"])),

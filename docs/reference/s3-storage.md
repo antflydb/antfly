@@ -971,8 +971,10 @@ IDs. It compares each reported key with all Cloud KMS retirement targets,
 including keys selected only in other projects or GCS scopes. A possible
 project ID versus project number alias blocks clearance. An instant snapshot
 or a missing snapshot scope also blocks clearance. This scope only verifies
-metadata. Versions 6 and 7 also require a separate restore receipt and
-mounted directory audit for every listed global and regional snapshot.
+metadata. In versions 4 through 9, [map each volume](#map-live-and-retained-volumes)
+to its recovery evidence. Versions 6 through 9 also require a separate
+restore receipt and mounted directory audit for every listed global and
+regional snapshot.
 
 For a version 3 through 9 local scope with destroyed copies, include
 `destruction_records` relative to the plan and pin the registry digest
@@ -1730,7 +1732,8 @@ remain unchanged throughout the drill.
 
 Include this report even when the local audit lists only directory keys. A verified empty tenant root,
 confirmed local destructions and empty cloud prefixes require no backup
-drill. Live disks and volumes alone require no snapshot drill. The verifier
+drill. Live volumes need a voter recovery check for each store. A detached
+volume needs its own restore and cold read. The verifier
 checks only the scopes in the trusted inventory. Reconcile that inventory
 with the deployment before approving it.
 
@@ -2311,8 +2314,54 @@ EBS, AWS Backup, Raft generations and individual
 directory artifacts remain in the dependency audit and require separate recovery drills. Version 5
 does not require individual restore receipts for those resources.
 
-Use **version 6** for Compute Engine snapshots, EBS snapshots or AWS
-Backup recovery points containing Antfly directory stores. A fleet may
+#### Map live and retained volumes
+
+If a version 4 through 9 plan audits Compute Engine disks or EBS volumes,
+include `volume_uses` inside `voter_recovery`. List each audited volume
+exactly once. The operator supplies the attachment map from the approved
+inventory. A provider key ID alone cannot establish which voter, if any,
+still serves a disk.
+
+```json
+{
+  "volume_uses": [
+    {
+      "scope_id": "compute",
+      "source": {
+        "project": "example-project",
+        "resource": "zones/us-central1-a/disks/voter-a",
+        "id": "1234567890123456789"
+      },
+      "use": "live",
+      "local_scope_id": "cluster-a",
+      "stores": ["voter-a-data", "voter-a-journal"]
+    },
+    {
+      "scope_id": "ebs",
+      "source": {"volume_id": "vol-0123456789abcdef0"},
+      "use": "retained",
+      "local_scope_id": "cold-volume-1"
+    }
+  ]
+}
+```
+
+- For `live`, copy store references from the voter roster. Bind each
+  store to only one volume in that local scope. The recovery timestamp
+  must be at or after the volume audit. Keep the map pinned across rolling
+  retries.
+- For `retained`, omit `stores` and use version 6 or later. Register a
+  separate restore location under `voter_recovery.retained_directories`
+  and supply a `snapshot_recovery` receipt for this exact source and scope.
+  For EBS use the audited volume KMS ARN and an empty associated-key list.
+  The receipt cannot also attest to a standby snapshot. A missing or
+  duplicate volume entry blocks retirement.
+
+#### Verify snapshot and volume restores
+
+Use **version 6** for retained disks and volumes, Compute Engine
+snapshots, EBS snapshots or AWS Backup recovery points containing
+Antfly directory stores. A fleet may
 use either provider or both. Keep the version 5 fields
 and add a separate top-level pin for the snapshot report.
 
@@ -2487,7 +2536,8 @@ identity only. The operator must still verify the provider volume,
 attachment and snapshot provenance, including any storage shared beneath
 the filesystem.
 
-Versions 6 and 7 require at least one snapshot or recovery point. If there are
+Versions 6 through 9 require at least one snapshot, retained volume or
+recovery point. If there are
 no local backup payloads or S3 versions, pin an empty `copies` array in
 the separate backup report. In that case `fleet.backup_recovery.status`
 is `not_applicable`. Check `fleet.snapshot_recovery` for the verified
