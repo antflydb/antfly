@@ -2338,7 +2338,7 @@ test "parakeet biased device TDT decoder gives the host step loop's tokens, rewi
     defer reference.deinit();
     var pcm_list: std.ArrayListUnmanaged(f32) = .empty;
     defer pcm_list.deinit(a);
-    for (0..3) |_| {
+    for (0..8) |_| {
         inline for (.{ "aac-lc-speech-en.m4a.reference.wav", "aac-lc-music.m4a.reference.wav" }) |name| {
             const bytes = try c_file.readFile(a, "src/testdata/video/codecs/" ++ name);
             defer a.free(bytes);
@@ -2360,7 +2360,11 @@ test "parakeet biased device TDT decoder gives the host step loop's tokens, rewi
                 // with a dictionary of the recording's words, the recording
                 // with the noisiest hearing's; each also has near spellings
                 // of its own words.
-                const clean = pcm_list.items;
+                const rate: usize = reference.config.sampling_rate;
+                const clean = pcm_list.items[0 .. 24 * rate];
+                // And a 60 s window (the CLI's longest), with the noisiest
+                // hearing's words.
+                const long = pcm_list.items[0 .. 60 * rate];
                 var power: f64 = 0;
                 for (clean) |x| power += x * x;
                 const rms: f32 = @floatCast(@sqrt(power / @as(f64, @floatFromInt(clean.len))));
@@ -2376,7 +2380,7 @@ test "parakeet biased device TDT decoder gives the host step loop's tokens, rewi
                         y.* = x + level * rms * (@as(f32, @floatFromInt(seed >> 8)) / 16777216.0 - 0.5);
                     }
                 }
-                const pieces = [_][]const f32{ clean, noisy[0], noisy[1], noisy[2] };
+                const pieces = [_][]const f32{ clean, noisy[0], noisy[1], noisy[2], long };
                 var encodings: [pieces.len]Model.Encoded = undefined;
                 var dictionaries: [pieces.len][]i32 = undefined;
                 var expectations: [pieces.len][]parakeet_arch.Token = undefined;
@@ -2405,7 +2409,7 @@ test "parakeet biased device TDT decoder gives the host step loop's tokens, rewi
                 var edited: usize = 0;
                 for (pieces, 0..) |_, i| {
                     const plain = plains[i];
-                    dictionaries[i] = try editingDictionary(a, &reference, model_dir, plains[if (i == 0) pieces.len - 1 else 0], plain);
+                    dictionaries[i] = try editingDictionary(a, &reference, model_dir, plains[if (i == 0 or i == 4) 3 else 0], plain);
                     var host_timing: parakeet_arch.Timing = .{};
                     expectations[i] = hostStepLoop(&reference, a, encodings[i], &host_timing, .{ .dictionary_sequences = dictionaries[i] }) catch |err| {
                         a.free(dictionaries[i]);
@@ -2464,7 +2468,8 @@ test "parakeet device TDT decoder gives the host step loop's tokens" {
     defer reference.deinit();
     var pcm_list: std.ArrayListUnmanaged(f32) = .empty;
     defer pcm_list.deinit(a);
-    for (0..3) |_| {
+    // 64 s, so one window is the CLI's longest (60 s).
+    for (0..8) |_| {
         inline for (.{ "aac-lc-speech-en.m4a.reference.wav", "aac-lc-music.m4a.reference.wav" }) |name| {
             const bytes = try c_file.readFile(a, "src/testdata/video/codecs/" ++ name);
             defer a.free(bytes);
@@ -2482,8 +2487,9 @@ test "parakeet device TDT decoder gives the host step loop's tokens" {
             var model = loaded;
             defer model.deinit();
             if (model.device_decoder) |*device| {
-                // A full window, a short one and one that ends mid-word.
-                const ranges = [_][2]usize{ .{ 0, 30 * rate }, .{ 3 * rate, 7 * rate }, .{ 10 * rate, 21 * rate + 3333 } };
+                // A served window, a short one, one that ends mid-word and a
+                // 60 s one.
+                const ranges = [_][2]usize{ .{ 0, 30 * rate }, .{ 3 * rate, 7 * rate }, .{ 10 * rate, 21 * rate + 3333 }, .{ 0, 60 * rate } };
                 var encodings: [ranges.len]Model.Encoded = undefined;
                 var expectations: [ranges.len][]parakeet_arch.Token = undefined;
                 var made: usize = 0;

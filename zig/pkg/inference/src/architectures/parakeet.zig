@@ -571,7 +571,6 @@ fn encodeSequencesClocked(cb: *const ComputeBackend, allocator: std.mem.Allocato
     if (cache) |value| if (!try value.reserve(cb, t, config.num_hidden_layers, d)) {
         cache = null;
     };
-    if (cache == null and lengths.len > 1) return error.UnsupportedOperation;
     errdefer if (cache) |value| value.rollback(cb);
     var positions = Positions{ .cache = cache, .t = t, .dim = d };
     defer positions.deinit(cb);
@@ -617,9 +616,14 @@ const Positions = struct {
     dim: usize,
     table: ?CT = null,
     command_frame: ?*bool = null,
+    /// Without a cache, one layer's projection over `t` frames, which a
+    /// shorter sequence of a batch reads the center of (`layer`'s).
+    uncached: ?CT = null,
+    uncached_layer: usize = 0,
 
     fn deinit(self: *Positions, cb: *const ComputeBackend) void {
         if (self.table) |table| cb.free(table);
+        if (self.uncached) |value| cb.free(value);
     }
 
     fn ensureTable(self: *Positions, cb: *const ComputeBackend, allocator: std.mem.Allocator) !void {
@@ -637,8 +641,22 @@ const Positions = struct {
     /// The projection for a sequence of `t` frames, at most `self.t` (a
     /// shorter one needs the cache: the center of its table).
     fn projectedFor(self: *Positions, cb: *const ComputeBackend, allocator: std.mem.Allocator, w: *Weights, layer: usize, t: usize) !PositionProjection {
-        if (t != self.t and self.cache == null) return error.UnsupportedOperation;
+        if (t > self.t) return error.InvalidInputShape;
         if (self.cache) |cache| if (try cache.rows(cb, layer, t, self.dim)) |cached| return cached;
+        if (self.cache == null) {
+            // Without a cache (a batch longer than the cache holds), each
+            // sequence reads the center of the layer's projection over the
+            // longest, as the cache would serve it.
+            if (self.uncached == null or self.uncached_layer != layer) {
+                if (self.uncached) |old| cb.free(old);
+                self.uncached = null;
+                try self.ensureTable(cb, allocator);
+                self.uncached = try w.linear(self.table.?, 2 * self.t - 1, self.dim, self.dim, false, "encoder.layers.{d}.self_attn.relative_k_proj", .{layer});
+                self.uncached_layer = layer;
+            }
+            if (t == self.t) return .{ .tensor = self.uncached.?, .owned = false };
+            return .{ .tensor = try cb.sliceRows2D(allocator, self.uncached.?, self.t - t, 2 * t - 1, self.dim), .owned = true };
+        }
         try self.ensureTable(cb, allocator);
         const frames = if (self.cache) |cache| cache.frames else self.t;
         const r = try w.linear(self.table.?, 2 * frames - 1, self.dim, self.dim, false, "encoder.layers.{d}.self_attn.relative_k_proj", .{layer});
