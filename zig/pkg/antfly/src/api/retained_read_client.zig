@@ -1637,15 +1637,23 @@ fn consumerTests() type {
             const now = time.monotonicNs();
             client.deadline_ns = now + 10 * std.time.ns_per_s;
             const request_deadline = client.deadline_ns;
-            client.token = try lifetime.insert(Fixture.scope, client.connection, now, now + std.time.ns_per_s, .{ .ptr = &fixture, .close = Fixture.release, .kind = .snapshot });
-            const original = client.token;
+            var expiring: Fixture = .{ .registry_owner = &lifetime };
+            const failed = try lifetime.insert(Fixture.scope, client.connection, now, now + std.time.ns_per_s, .{ .ptr = &expiring, .close = Fixture.release, .kind = .snapshot });
             const owner: @import("retained_read_owner.zig").Owner = .{ .registry = &lifetime, .source = .{ .ptr = &fixture, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined } } };
             try std.testing.expectError(error.InvalidRetainedReadToken, rpc.execute(a, owner, Fixture.scope, "rows", .{ .operation = .renew_snapshot, .schema_version = 5 }));
-            try std.testing.expectError(error.RetainedReadScopeChanged, rpc.execute(a, owner, Fixture.scope, "rows", .{ .operation = .renew_snapshot, .schema_version = 5, .token = original, .connection = 0 }));
+            try std.testing.expectError(error.RetainedReadScopeChanged, rpc.execute(a, owner, Fixture.scope, "rows", .{ .operation = .renew_snapshot, .schema_version = 5, .token = failed, .connection = 0 }));
             // Failure to allocate the acknowledgement cannot mutate retention.
             var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-            try std.testing.expectError(error.OutOfMemory, rpc.execute(failing.allocator(), owner, Fixture.scope, "rows", .{ .operation = .renew_snapshot, .schema_version = 5, .token = original, .connection = client.connection, .lease_ms = rpc.max_lease_ms }));
-            try std.testing.expectError(error.RetainedReadExpired, lifetime.borrow(original, Fixture.scope, .snapshot, now + std.time.ns_per_s));
+            try std.testing.expectError(error.OutOfMemory, rpc.execute(failing.allocator(), owner, Fixture.scope, "rows", .{ .operation = .renew_snapshot, .schema_version = 5, .token = failed, .connection = client.connection, .lease_ms = rpc.max_lease_ms }));
+            try std.testing.expectError(error.RetainedReadExpired, lifetime.borrow(failed, Fixture.scope, .snapshot, now + std.time.ns_per_s));
+            try std.testing.expectEqual(1, expiring.closed);
+            try std.testing.expectError(error.RetainedReadNotFound, lifetime.borrow(failed, Fixture.scope, .snapshot, now));
+
+            // Expiry revokes the handle permanently. Use a live snapshot for
+            // the cancellation and lost acknowledgement checks below.
+            client.token = try lifetime.insert(Fixture.scope, client.connection, now, now + std.time.ns_per_s, .{ .ptr = &fixture, .close = Fixture.release, .kind = .snapshot });
+            const original = client.token;
+            try std.testing.expect(!std.meta.eql(failed, original));
             try std.testing.expectError(error.InvalidRetainedReadLease, client.renewSnapshot(0));
             try std.testing.expectError(error.InvalidRetainedReadLease, client.renewSnapshot(rpc.max_lease_ms + 1));
             try std.testing.expectEqual(0, fixture.calls);
