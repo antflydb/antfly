@@ -19,6 +19,11 @@
 Fully retired native return donors require --require-key-descriptors. An
 otherwise clear local audit emits voter_recovery_required and exits 2 until
 the fleet verifier joins it to independent live Raft recovery evidence.
+
+Set --timeout-seconds to bound the complete inventory, including staging,
+all native workers and final coverage checks. The standalone default is
+five minutes for preflight plus one --timeout allowance. --max-bytes caps
+the aggregate selected input, with each retained path counted once.
 """
 
 from __future__ import annotations
@@ -60,6 +65,7 @@ from recovery.authority import (
     load_recovery_profiles,
     managed_inputs,
     pin_executable,
+    read_bytes,
 )
 from recovery.evidence import (
     VerificationError,
@@ -131,7 +137,9 @@ from recovery.key_dependency import (
     RAFT_COHORT_ROLES as RAFT_COHORT_ROLES,
 )
 from recovery import (
+    lifecycle,
     managed_generations,
+    operation_control,
     quepaxa_siblings,
     raft_transfer,
     retained_return,
@@ -301,6 +309,7 @@ def verify_directory_checkpoint(
             info = path.lstat()
             if not stat.S_ISREG(info.st_mode):
                 return {"status": "unverified", "reason": "invalid_source_type"}
+            operation_control.reserve_input(args, path, info.st_size)
             total += info.st_size
             if args.max_input_bytes is not None and total > args.max_input_bytes:
                 return {"status": "unverified", "reason": "input_limit_exceeded"}
@@ -421,6 +430,8 @@ def verify_directory_artifact(
         initial, key_stat = source.lstat(), envelope.lstat()
         if not stat.S_ISREG(initial.st_mode) or not stat.S_ISREG(key_stat.st_mode):
             return {"status": "unverified", "reason": "invalid_source_type"}
+        operation_control.reserve_input(args, source, initial.st_size)
+        operation_control.reserve_input(args, envelope, key_stat.st_size)
         if (
             args.max_input_bytes is not None
             and initial.st_size + key_stat.st_size > args.max_input_bytes
@@ -446,6 +457,7 @@ def verify_directory_artifact(
                     or "authority_sha256" not in copy
                 ):
                     raise ValueError("unlisted posting authority")
+                operation_control.reserve_input(args, marker, info.st_size)
                 observed.append((marker, file_generation(info)))
         command = [
             args.antfly,
@@ -619,6 +631,7 @@ def verify_native_return_bundle(
         if profile_generation is not None:
             observed.append(profile_generation)
         files, pin = pin_bundle(source, args.max_input_bytes)
+        operation_control.reserve_input(args, source, pin[1].size)
         if files != copy["files"]:
             return {"status": "unverified", "reason": "digest_mismatch"}
         observed.append(pin)
@@ -703,6 +716,10 @@ def verify_raft_retention_artifact(
             observed.extend(
                 recovery_generation(source / name) for name in RAFT_CAPTURE_FILES
             )
+            for member, generation in observed[1:]:
+                operation_control.reserve_input(args, member, generation[2])
+        else:
+            operation_control.reserve_input(args, source, initial.st_size)
         observed.extend(
             recovery_generation(path) for path in dict.fromkeys(recovery_paths)
         )
@@ -821,7 +838,13 @@ def verify_physical_generation(
     if wants_cipher:
         command.extend(RAFT_DIRECTORY_SCANS.values())
     try:
-        observed = physical_generations(source, ordinary=ordinary)
+        observed = physical_generations(
+            source,
+            ordinary=ordinary,
+            visit_file=lambda path, size: operation_control.reserve_input(
+                args, path, size
+            ),
+        )
         observed.extend(recovery_generation(path) for path in recovery_paths)
         if (
             profile_generation is not None
@@ -893,6 +916,7 @@ def verify_native_primary_archive(copy, args, source, verified_sources):
         if not stat.S_ISREG(initial.st_mode):
             return {"status": "unverified", "reason": "invalid_source_type"}
         size = initial.st_size
+        operation_control.reserve_input(args, source, size)
         if args.max_input_bytes is not None and size > args.max_input_bytes:
             return {"status": "unverified", "reason": "input_limit_exceeded"}
         observed = [
@@ -1023,6 +1047,7 @@ def verify_cache_key(copy, args, root, keyring, profile_generation, verified_sou
         info = marker.lstat()
         if not stat.S_ISREG(info.st_mode):
             raise ValueError("invalid cache marker")
+        operation_control.reserve_input(args, marker, info.st_size)
         if args.max_input_bytes is not None and info.st_size > args.max_input_bytes:
             return {"status": "unverified", "reason": "input_limit_exceeded"}
         observed = [(marker, file_generation(info)), recovery_generation(ring)]
@@ -1224,7 +1249,8 @@ def pin_recovery_authorities(copies, args, cli_pins=()):
 def verify_with_deadline(copy, args, verified_sources, blob_reports):
     # Subprocess timeouts alone exclude staging, receipt decoding, generation
     # checks and cleanup. Apply the per-copy limit to every format at dispatch.
-    deadline = time.monotonic() + args.timeout
+    operation_control.check()
+    deadline = verification_deadline(args, time.monotonic())
     pins = args.authority_pins[copy["ref"]]
     if pins is None:
         return {"status": "unverified", "reason": "invalid_recovery_configuration"}
@@ -1240,6 +1266,7 @@ def verify_with_deadline(copy, args, verified_sources, blob_reports):
         bounded = copy_options(args)
         bounded.copy_deadline = deadline
         result = verify(copy, bounded, verified_sources, blob_reports)
+        operation_control.check()
         try:
             stable = current_generations(pins)
         except OSError:
@@ -1390,6 +1417,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
         initial = source_path.stat()
         if not stat.S_ISREG(initial.st_mode):
             return {"status": "unverified", "reason": "invalid_source_type"}
+        operation_control.reserve_input(args, source_path, initial.st_size)
         if args.max_input_bytes is not None and initial.st_size > args.max_input_bytes:
             return {"status": "unverified", "reason": "input_limit_exceeded"}
         deadline = verification_deadline(args, time.monotonic())
@@ -1435,6 +1463,9 @@ def verify(copy, args, verified_sources, blob_reports=None):
                     "reason": "unexpected_history_envelopes",
                 }
             observed.extend(generations.items())
+            for member, generation in generations.items():
+                if member.is_file():
+                    operation_control.reserve_input(args, member, generation[2])
             if (
                 args.max_input_bytes is not None
                 and sum(generation[2] for generation in generations.values())
@@ -1451,6 +1482,7 @@ def verify(copy, args, verified_sources, blob_reports=None):
         if journal_digest is not None:
             marker = inherited_journal_marker(source_path.absolute())
             generation = file_generation(marker.lstat())
+            operation_control.reserve_input(args, marker, generation[2])
             independent = marker.with_name("directory.key")
             if (
                 marker.resolve(strict=True) != marker
@@ -2294,6 +2326,8 @@ def main(argv=None):
         default=[],
         help="require evidence for each directory.key and ordinary encrypted Raft voter snapshot in a stopped or immutable root",
     )
+    lifecycle.add_timeout_argument(parser)
+    operation_control.add_limits(parser, worker=True)
     args = parser.parse_args(argv)
     if any(
         limit is not None and limit <= 0
@@ -2304,13 +2338,53 @@ def main(argv=None):
         parser.error("supply nonempty key IDs and a positive timeout")
     if not args.retiring_keys and not args.retiring_archive_ciphers:
         parser.error("supply a retiring key or archive cipher")
+    try:
+        deadline = lifecycle.operation_deadline(args)
+        if (
+            deadline is None
+            and operation_control.current() is None
+            and not hasattr(args, "controller_deadline")
+        ):
+            # Allow a full copy scan after the common preflight window.
+            # An enclosing controller already set the absolute deadline.
+            deadline = (
+                time.monotonic() + operation_control.DEFAULT_SECONDS + args.timeout
+            )
+        with operation_control.offline(
+            args, deadline=deadline, disposable_readers=True
+        ) as budget:
+            if budget.max_bytes != operation_control.MAX_BYTES:
+                args.inventory_inputs = operation_control.InventoryInputs(budget)
+                args.max_input_bytes = budget.limit("max_bytes", args.max_input_bytes)
+                args.max_expanded_bytes = budget.limit(
+                    "max_bytes", args.max_expanded_bytes
+                )
+            result = _audit(args, parser)
+            if type(result) is not int:
+                code, report = result
+                encoded = operation_control.encode_report(
+                    report,
+                    limit=budget.memory_bytes // 16
+                    if hasattr(args, "controller_deadline")
+                    else None,
+                )
+    except (InterruptedError, ValueError, VerificationError) as exc:
+        print(json.dumps({"status": "unverified", "reason": str(exc)}))
+        return 2
+    if type(result) is int:
+        return result
+    print(encoded)
+    return code
+
+
+def _audit(args, parser):
     retiring_keys = list(dict.fromkeys(args.retiring_keys))
     args.retiring_keys = frozenset(retiring_keys)
     args.retirement_targets = RetirementTargets(args.retiring_keys)
     started_at = audit_timestamp()
     try:
-        inventory_generation = recovery_generation(args.inventory.absolute())
-        raw = inventory_generation[0].read_bytes()
+        inventory_pins = pin_file(args.inventory)
+        raw = read_bytes(inventory_pins)
         mount_pins = {}
         retained_returns = {}
         copies = inventory(
@@ -2524,7 +2598,7 @@ def main(argv=None):
         statuses.add("unverified")
         report["reason"] = reason
     try:
-        stable_inventory = current_generations([inventory_generation]) and all(
+        stable_inventory = current_generations(inventory_pins) and all(
             file_generation(path.lstat()) == pin for path, pin in mount_pins.items()
         )
     except OSError:
@@ -2557,12 +2631,12 @@ def main(argv=None):
         completed_at=audit_timestamp(),
         status=status,
     )
-    print(json.dumps(report, sort_keys=True))
-    return (
+    code = (
         2
         if status in ("unverified", retained_return.PENDING)
         else int(has_dependencies)
     )
+    return code, report
 
 
 if __name__ == "__main__":

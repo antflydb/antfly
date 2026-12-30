@@ -200,6 +200,17 @@ def run_command(
         # their lease and hard deadline without a report pipe.
         if options.get("stdout") == subprocess.PIPE:
             memory_bytes = budget.limit("memory_bytes", memory_bytes)
+            if read_check is not None:
+                # A generation or grant callback adds to the shared stop
+                # condition. It cannot turn off controller cancellation.
+                check_source = read_check
+
+                def read_check():
+                    budget.check()
+                    check_source()
+
+            elif budget.disposable_readers:
+                read_check = budget.check
     if deadline is None:
         if timeout is None:
             raise ValueError("native command requires a time limit")

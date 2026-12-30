@@ -50,7 +50,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     __package__ = "recovery"
 
-from . import drills
+from . import drills, operation_control
 from .archives import (
     managed_table_inventory,
     valid_archive_size,
@@ -70,7 +70,6 @@ from .evidence import (
     file_generation,
     hash_generation,
     remaining_seconds,
-    unique_fields,
 )
 from .generations import (
     MAX_ROOT_FILES,
@@ -240,15 +239,18 @@ def _release_markers(ctx, directory, signed):
 def _cold_read(database, operator_path):
     # No native handle, decrypted cache or key provider survives the import.
     import antfly_embedded as af
-    from managed_restore_worker import check_directory_access, verify_restored_tables
-
-    options, tables, ordinary, checks = json.load(
-        sys.stdin, object_pairs_hook=unique_fields
+    from managed_restore_worker import (
+        check_directory_access,
+        read_restore_request,
+        verify_restored_tables,
     )
+
+    options, tables, ordinary, checks = read_restore_request()
     operator = read_bytes(pin_file(operator_path), limit=4096)
     _require(len(operator) >= 32, "invalid restore authority")
     mount = dict(storage=af.Storage.DIRECTORY, **checks["mount"])
     pins = check_directory_access(af, database, mount)
+    operation_control.check()
     with af.open(database, mode=af.OpenMode.READONLY, **mount) as db:
         db.configure_protected_tables(options, signing_secret=operator)
         _require(
@@ -256,6 +258,7 @@ def _cold_read(database, operator_path):
             "restored table inventory differs",
         )
         for name in ordinary:
+            operation_control.check()
             with db.open_table(name):
                 pass
         report = verify_restored_tables(db, tables, operator, checks["probes"])
@@ -667,15 +670,26 @@ class RestoreAdapter:
         self._stage(ctx, data)
         return Step(data)
 
-    def _run(self, ctx, data, inputs, command, scratch):
+    def _run(self, ctx, data, inputs, command, scratch, *, read_only):
         self._check(ctx, data, inputs)
         try:
             report = native_report(
-                [sys.executable, "-B", *command],
+                [
+                    sys.executable,
+                    "-B",
+                    *command,
+                    *operation_control.worker_arguments(ctx),
+                ],
                 remaining_seconds(ctx.deadline),
+                deadline=ctx.deadline,
                 request=inputs.request,
                 scratch=scratch,
                 memory_bytes=ctx.memory_bytes,
+                # A disposable cold reader can stop while a grant changes.
+                # Leave a writing worker under its lease until it has closed.
+                read_check=(lambda: self._check(ctx, data, inputs))
+                if read_only
+                else None,
             )
         except subprocess.TimeoutExpired:
             raise TimeoutError("managed restore deadline exceeded") from None
@@ -716,6 +730,7 @@ class RestoreAdapter:
                 self.spec["archive_sha256"],
             ],
             attempt,
+            read_only=False,
         )
         with (
             _directory(attempt, data["attempt_id"]) as fd,
@@ -756,6 +771,7 @@ class RestoreAdapter:
             inputs,
             [Path(__file__).resolve(), database, inputs.operator],
             attempt,
+            read_only=True,
         )
         _require(data["proof"] == proof, "cold restore proof changed")
         tree, leases = _snapshot(ctx, database)
@@ -952,4 +968,9 @@ class RestoreAdapter:
 
 
 if __name__ == "__main__":
-    print(json.dumps(_cold_read(Path(sys.argv[1]), sys.argv[2])))
+    with operation_control.worker_turn(sys.argv[3:]) as budget:
+        report = operation_control.encode_report(
+            _cold_read(Path(sys.argv[1]), sys.argv[2]),
+            limit=min(16 << 20, budget.memory_bytes // 32),
+        )
+    print(report)

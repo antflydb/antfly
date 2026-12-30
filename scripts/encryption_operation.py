@@ -24,8 +24,6 @@ cloud client or background job is started by this command.
 import argparse
 import json
 import math
-import os
-import select
 import sys
 import time
 from collections.abc import Callable
@@ -33,7 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from managed_lifecycle import read_secret
-from recovery import operations
+from recovery import operation_control, operations
 from recovery.authority import pin_file, read_bytes
 from recovery.evidence import remaining_seconds, unique_fields
 from recovery.generations import current_generations
@@ -237,29 +235,18 @@ class _Parser(argparse.ArgumentParser):
 
 def _streamed_plan(descriptor, deadline, check_interrupted=lambda: None):
     """Read one bounded plan from a private pipe under the invocation deadline."""
-    require(not os.isatty(descriptor), "expected non-interactive plan input")
-    poll = select.poll()
-    poll.register(descriptor, select.POLLIN)
-    data = bytearray()
-    while True:
-        # Drain a final partial write before accepting EOF. A producer which
-        # still holds the pipe open must not outlive the controller deadline.
-        # Python retries poll when a signal handler returns normally. Give
-        # a blocked producer a bounded interval between cancellation checks.
-        check_interrupted()
-        timeout = math.ceil(min(remaining_seconds(deadline), 0.25) * 1000)
-        if not poll.poll(timeout):
-            continue
-        check_interrupted()
-        remaining_seconds(deadline)
-        chunk = os.read(descriptor, min(65536, _MAX_PLAN_BYTES + 1 - len(data)))
-        if not chunk:
-            return data
-        data.extend(chunk)
-        require(len(data) <= _MAX_PLAN_BYTES, "plan exceeds size limit")
+    return operation_control.read_stream(
+        descriptor,
+        deadline,
+        operation_control.metadata_limit(_MAX_PLAN_BYTES),
+        oversized="plan exceeds size limit",
+        check_current=check_interrupted,
+    )
 
 
-def run(argv=None, *, check_interrupted=lambda: None):
+def run(
+    argv=None, *, check_interrupted=operation_control.check_interrupted, encoded=False
+):
     parser = _Parser(description=__doc__)
     parser.add_argument("action", choices=(*operations.ACTIONS, "capabilities"))
     parser.add_argument("--plan", type=Path, help="plan file, or - for a private pipe")
@@ -278,7 +265,10 @@ def run(argv=None, *, check_interrupted=lambda: None):
     args = parser.parse_args(argv)
     check_interrupted()
     if args.action == "capabilities":
-        return capabilities()
+        report = capabilities()
+        return (
+            json.dumps(report, sort_keys=True, allow_nan=False) if encoded else report
+        )
     if None in (args.plan, args.state_dir, args.controller_secret_file):
         parser.error("--plan, --state-dir and --controller-secret-file are required")
     require(
@@ -291,6 +281,8 @@ def run(argv=None, *, check_interrupted=lambda: None):
         "invalid turn limit",
     )
     deadline = time.monotonic() + args.timeout_seconds
+    if budget := operation_control.current():
+        deadline = budget.limit("deadline", deadline)
     operator_pin = pin_file(args.controller_secret_file)
     # The plan is a snapshot at EOF. Every retry must still match the
     # canonical digest in the authenticated operation journal.
@@ -305,6 +297,22 @@ def run(argv=None, *, check_interrupted=lambda: None):
     plan = json.loads(raw, object_pairs_hook=unique_fields)
     del raw
     operations.validate_plan(plan)
+    with operation_control.admitted(deadline, plan["limits"]):
+        # The wire limit includes padding. The in-memory control allowance
+        # applies to the canonical document after the input buffer is gone.
+        for _ in operation_control.report_chunks(
+            plan,
+            operation_control.metadata_limit(_MAX_PLAN_BYTES),
+            separators=(",", ":"),
+        ):
+            pass
+        report = _dispatch(
+            args, plan, plan_pin, operator_pin, deadline, check_interrupted
+        )
+        return operation_control.encode_report(report) if encoded else report
+
+
+def _dispatch(args, plan, plan_pin, operator_pin, deadline, check_interrupted):
     operator = read_secret(args.controller_secret_file)
     path = args.state_dir / (plan["operation_id"] + ".json")
 
@@ -357,7 +365,7 @@ def run(argv=None, *, check_interrupted=lambda: None):
 def main(argv=None):
     with _interrupt_checks() as check:
         try:
-            report = run(argv, check_interrupted=check)
+            report = run(argv, check_interrupted=check, encoded=True)
         except operations.OperationFailed as failure:
             print(json.dumps(failure.report, sort_keys=True, allow_nan=False))
             return 1
@@ -368,7 +376,7 @@ def main(argv=None):
             error = operations._error(exc)
             print(json.dumps(dict(version=1, error=error, finished=False)))
             return 1
-        print(json.dumps(report, sort_keys=True, allow_nan=False))
+        print(report)
         return 0
 
 

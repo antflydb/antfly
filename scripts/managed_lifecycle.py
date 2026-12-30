@@ -16,7 +16,6 @@
 """Inspect, verify or advance one offline managed store under a maintenance fence."""
 
 import argparse
-import json
 import os
 from pathlib import Path
 import stat
@@ -44,7 +43,7 @@ def read_secret(path):
         return secret
 
 
-def run(argv=None):
+def run(argv=None, *, encoded=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", required=True, type=Path)
     parser.add_argument("--options", required=True, type=Path)
@@ -118,7 +117,8 @@ def run(argv=None):
     with operation_control.offline(
         args, deadline=lifecycle.operation_deadline(args)
     ) as budget:
-        return _run(args, budget)
+        report = _run(args, budget)
+        return operation_control.encode_report(report) if encoded else report
 
 
 def _run(args, budget):
@@ -263,4 +263,4 @@ def _run(args, budget):
 
 
 if __name__ == "__main__":
-    print(json.dumps(run(), sort_keys=True))
+    print(run(encoded=True))

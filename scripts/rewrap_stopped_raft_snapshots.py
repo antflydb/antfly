@@ -289,7 +289,7 @@ def reconcile(args, root, fd):
     )
 
 
-def run(argv=None):
+def run(argv=None, *, encoded=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--antfly", required=True)
     parser.add_argument("--root", type=Path, required=True)
@@ -310,7 +310,7 @@ def run(argv=None):
     add_execution_limits(parser)
     args = parser.parse_args(argv)
     require(1 <= args.batch_size <= 128, "invalid snapshot batch size")
-    return run_locked(args, reconcile)
+    return run_locked(args, reconcile, encoded=encoded)
 
 
 if __name__ == "__main__":

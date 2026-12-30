@@ -313,7 +313,7 @@ def require_idle(path, generation, *, allow_payload=False):
         os.close(fd)
 
 
-def physical_generations(source, *, ordinary=False):
+def physical_generations(source, *, ordinary=False, visit_file=None):
     """Pin one stopped tree and verify the owner locks throughout its walk."""
     root_lock = source / REPLICA_ROOT_LOCK
     pending = [source]
@@ -344,6 +344,8 @@ def physical_generations(source, *, ordinary=False):
             raise ValueError("unexpected physical generation file type")
         elif path.name in OWNER_LOCKS:
             require_idle(path, file_generation(info))
+        if visit_file is not None and stat.S_ISREG(info.st_mode):
+            visit_file(path, info.st_size)
         observed.append((path, file_generation(info)))
     return observed
 

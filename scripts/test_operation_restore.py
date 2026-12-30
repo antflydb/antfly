@@ -27,7 +27,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from recovery import operation_restore as restore
+from recovery import operation_control, operation_restore as restore
 from recovery import operations
 from recovery.evidence import canonical_json_sha256 as digest
 from recovery.key_dependency import MANAGED_CIPHERS, primary_identity
@@ -363,18 +363,26 @@ def harness(tmp_path, monkeypatch):
         assert args[args.index("--max-input-bytes") + 1] == 7
         return SimpleNamespace(stdout=json.dumps(h.header), returncode=0)
 
-    def worker(command, timeout, *, request, scratch, memory_bytes):
+    def worker(
+        command, timeout, *, request, scratch, memory_bytes, deadline, read_check
+    ):
         assert 0 < timeout <= 30
         assert 0 < memory_bytes <= ctx.memory_bytes
         assert json.loads(request)[1] == ["docs"]
+        assert float(command[command.index("--controller-deadline") + 1]) == deadline
+        assert int(command[command.index("--memory-bytes") + 1]) == memory_bytes
+        assert int(command[command.index("--max-rows") + 1]) > 0
+        assert int(command[command.index("--max-bytes") + 1]) > 0
         if Path(command[2]).name == "managed_restore_worker.py":
-            assert command[-1] == spec["archive_sha256"]
+            assert read_check is None
+            assert command[7] == spec["archive_sha256"]
             h.attempts.append(scratch)
             root = scratch / "database"
             root.mkdir(mode=0o700)
             (root / "directory.key").write_bytes(b"sealed")
             (root / "wal").write_bytes(b"active")
         else:
+            read_check()
             h.opened.append(Path(command[3]))
         return h.proof
 
@@ -386,6 +394,60 @@ def harness(tmp_path, monkeypatch):
     monkeypatch.setattr(restore, "native_report", worker)
     h.run = lambda phases, data=None: _run(adapter, ctx, phases, data)
     return h
+
+
+def test_worker_inherits_exact_deadline_and_rejects_unbounded_input(
+    tmp_path, monkeypatch
+):
+    from managed_restore_worker import read_restore_request
+    from recovery.evidence import RecoveryDeadlineExceeded
+
+    ctx = Context()
+    ctx.max_rows = 1
+    ctx.memory_bytes = 4 << 20
+    with pytest.raises(ValueError, match="missing worker deadline"):
+        operation_control.worker_turn([])
+    with operation_control.worker_turn(
+        operation_control.worker_arguments(ctx)
+    ) as budget:
+        assert budget.deadline == ctx.deadline
+        assert budget.memory_bytes == ctx.memory_bytes
+        assert budget.max_rows == 1
+        assert budget.max_bytes == ctx.max_bytes
+        for raw, reason in (
+            (b" " * ((ctx.memory_bytes // 8) + 1), "memory budget"),
+            (b'[{}, [], [], {"probes":[{},{}]}]', "row budget"),
+        ):
+            with (tmp_path / "request").open("w+b") as stream:
+                stream.write(raw)
+                stream.seek(0)
+                monkeypatch.setattr(sys, "stdin", stream)
+                with pytest.raises(ValueError, match=reason):
+                    read_restore_request()
+    ctx.deadline = time.monotonic() - 1
+    with pytest.raises(RecoveryDeadlineExceeded):
+        with operation_control.worker_turn(operation_control.worker_arguments(ctx)):
+            pytest.fail("expired worker started a new turn")
+
+
+def test_worker_deadline_includes_wait_for_stdin_close(monkeypatch):
+    from managed_restore_worker import read_restore_request
+    from recovery.evidence import RecoveryDeadlineExceeded
+
+    ctx = Context()
+    reader, writer = os.pipe()
+    try:
+        with os.fdopen(reader, "rb") as stream:
+            monkeypatch.setattr(sys, "stdin", stream)
+            os.write(writer, b"[{}, [], []]")
+            ctx.deadline = time.monotonic() + 0.04
+            with pytest.raises(RecoveryDeadlineExceeded):
+                with operation_control.worker_turn(
+                    operation_control.worker_arguments(ctx)
+                ):
+                    read_restore_request()
+    finally:
+        os.close(writer)
 
 
 def test_restore_requires_distinct_controller_even_when_secret_copied(harness):

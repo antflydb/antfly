@@ -808,6 +808,7 @@ def run(
     memory_bytes=None,
     plan_limit=None,
     locked_root=None,
+    encoded=False,
 ):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--antfly", default="antfly")
@@ -865,7 +866,8 @@ def run(
         args.memory_bytes = budget.memory_bytes
         args.plan_limit = plan_limit
         require(args.max_envelopes <= budget.max_rows, "rotation exceeds row limit")
-        return _run(args, locked_root)
+        report = _run(args, locked_root)
+        return operation_control.encode_report(report) if encoded else report
 
 
 def _run(args, locked_root):
@@ -913,7 +915,7 @@ def _run(args, locked_root):
 
 if __name__ == "__main__":
     try:
-        print(json.dumps(run(), sort_keys=True, allow_nan=False))
+        print(run(encoded=True))
     except (
         OSError,
         VerificationError,

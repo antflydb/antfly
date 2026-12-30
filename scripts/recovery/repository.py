@@ -151,6 +151,7 @@ def verify_native_repository(copy, args, root, verified_sources, blob_reports):
             reader,
             size,
         ):
+            operation_control.reserve_input(args, manifest_path, size)
             if size > operation_control.metadata_limit(MAX_REPOSITORY_MANIFEST_BYTES):
                 return {"status": "unverified", "reason": "input_limit_exceeded"}
             encoded = reader.read(size)
@@ -203,6 +204,7 @@ def verify_native_repository(copy, args, root, verified_sources, blob_reports):
             info = path.stat()
             if not stat.S_ISREG(info.st_mode):
                 return {"status": "unverified", "reason": "invalid_source_type"}
+            operation_control.reserve_input(args, path, info.st_size)
             if args.max_input_bytes is not None and info.st_size > args.max_input_bytes:
                 return {"status": "unverified", "reason": "input_limit_exceeded"}
             if info.st_size != obj["logical_size_bytes"]:

@@ -470,7 +470,7 @@ def test_cannot_strip_or_replace_descriptor_with_null_under_version_pin(
     def cli(command, **kwargs):
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps(row))
 
-    monkeypatch.setattr(local.subprocess, "run", cli)
+    monkeypatch.setattr("recovery.native._bounded_report", cli)
     # Executable identity is pinned before the mocked subprocess is reached.
     binary = tmp_path / "antfly"
     binary.touch()

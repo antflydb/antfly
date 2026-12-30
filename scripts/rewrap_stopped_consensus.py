@@ -189,7 +189,7 @@ def rotate_locked(args, root, fd, shards, directories, check_locks):
     )
 
 
-def run(argv=None):
+def run(argv=None, *, encoded=False):
     parser = rotation_parser(__doc__, "data")
     parser.add_argument("--root-id", required=True)
     parser.add_argument(
@@ -200,7 +200,7 @@ def run(argv=None):
         action="append",
         required=True,
     )
-    return run_locked(parser.parse_args(argv), reconcile)
+    return run_locked(parser.parse_args(argv), reconcile, encoded=encoded)
 
 
 if __name__ == "__main__":

@@ -8353,6 +8353,30 @@ def test_snapshot_scope_rejects_nested_restore_root(snapshot_plan):
         check_mounts(scopes, {"restored-ebs", "restored-vaults"})
 
 
+@pytest.mark.parametrize("fault", [None, "other_restore", "shared"])
+def test_retained_archive_roots_cannot_borrow_a_restored_mount(
+    snapshot_plan, tmp_path, fault
+):
+    plan, _, _, publish, now = snapshot_plan
+    scopes = {s["id"]: s for s in plan["scopes"]}
+    # The last archive is gone. No member file remains to expose overlapping
+    # ownership, so the independently approved root must carry that boundary.
+    owner = "restored-vaults" if fault == "other_restore" else "restored-ebs"
+    root = tmp_path / owner / "archive"
+    root.mkdir(parents=True)
+    approval = {str(root): {"kind": "archives", "refs": []}}
+    scopes["restored-ebs"]["retained_roots"] = approval
+    if fault == "shared":
+        scopes["restored-vaults"]["retained_roots"] = approval
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    if fault is None:
+        assert result["status"] == evidence.CLEAR, result
+    else:
+        assert result["status"] == evidence.UNVERIFIED
+        assert "restored audit path" in result["fleet"]["snapshot_recovery"]["reason"]
+        assert "dependency_manifest" not in result
+
+
 def test_snapshot_drill_without_any_archive_payload(snapshot_plan):
     plan, reports, _, publish, now = snapshot_plan
     path = publish()
@@ -15977,6 +16001,7 @@ def _assert_standby_blocks_retirement(result):
 def standby_cli(standby_files, tmp_path, monkeypatch):
     import subprocess
     from pathlib import Path
+    from recovery import native
 
     document, _, checkpoint, archive = standby_files
     binary = tmp_path / "antfly"
@@ -16001,6 +16026,14 @@ def standby_cli(standby_files, tmp_path, monkeypatch):
         assert args[5] == document["copies"][0]["checkpoint_sha256"]
         return subprocess.CompletedProcess(args, 0, json.dumps(report).encode())
 
+    def bounded(args, **kwargs):
+        assert kwargs["report_limit"] == 4096
+        assert kwargs["stdout"] == subprocess.PIPE
+        assert kwargs["stderr"] == subprocess.DEVNULL
+        kwargs["read_check"]()
+        return subprocess.run(args, **kwargs)
+
+    monkeypatch.setattr(native, "_bounded_report", bounded)
     monkeypatch.setattr(subprocess, "run", verify)
     return binary, report
 

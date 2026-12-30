@@ -17,7 +17,6 @@
 
 import argparse
 import fcntl
-import json
 import os
 import stat
 from dataclasses import dataclass
@@ -349,7 +348,7 @@ def _admit_members(members, progress, *, cancel):
     return pins, receipts
 
 
-def run(argv=None, *, before_reclaim=None):
+def run(argv=None, *, before_reclaim=None, encoded=False):
     """Advance a fenced offline fleet or verify its saved progress.
 
     Operators can require a live quorum or lease check by supplying
@@ -403,7 +402,8 @@ def run(argv=None, *, before_reclaim=None):
     with operation_control.offline(
         args, deadline=lifecycle.operation_deadline(args)
     ) as budget:
-        return _run(args, budget, before_reclaim)
+        report = _run(args, budget, before_reclaim)
+        return operation_control.encode_report(report) if encoded else report
 
 
 def _run(args, budget, before_reclaim):
@@ -957,4 +957,4 @@ def _run(args, budget, before_reclaim):
 
 
 if __name__ == "__main__":
-    print(json.dumps(run(), sort_keys=True))
+    print(run(encoded=True))

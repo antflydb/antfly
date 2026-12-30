@@ -28,6 +28,8 @@ import verify_retained_backup_keys as retention
 from recovery import (
     artifact_roots,
     generations,
+    native,
+    operation_control,
     repository,
     index_controls,
     retained_bindings,
@@ -45,6 +47,21 @@ def verification_cli(tmp_path, monkeypatch):
     binary.write_text("#!/bin/sh\nexit 1\n")
     binary.chmod(0o700)
     monkeypatch.setenv("PATH", str(binary.parent), prepend=os.pathsep)
+    original = subprocess.run
+    bounded = native._bounded_report
+
+    def command(argv, **options):
+        if subprocess.run is original:
+            return bounded(argv, **options)
+        # Native receipt fixtures below supply their own process runner.
+        budget = operation_control.current()
+        assert 0 < options.pop("deadline") <= budget.deadline
+        assert 0 < options.pop("memory_bytes") <= budget.memory_bytes
+        if budget.disposable_readers:
+            options.pop("read_check")()
+        return subprocess.run(argv, **options)
+
+    monkeypatch.setattr(native, "_bounded_report", command)
     return binary
 
 
@@ -205,6 +222,33 @@ def native_audit_args(inventory, retiring):
         str(inventory.parent / "crypto"),
     ]
     return args if retiring is None else [*args, "--retiring-key", retiring]
+
+
+def test_native_audit_shares_input_limit_across_manifest_and_blobs(
+    native_inventory, capsys
+):
+    inventory, reports, calls, _ = native_inventory
+    args = native_audit_args(inventory, "other")
+    (manifest,) = (inventory.parent / "repo" / "manifests").iterdir()
+    total = manifest.stat().st_size + sum(path.stat().st_size for path in reports)
+    assert retention.main([*args, "--max-bytes", str(total - 1)]) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == "unverified"
+    assert "byte budget" in report["reason"]
+    assert [c[3] for c in calls] == ["verify-manifest", "verify"]
+    calls.clear()
+    assert retention.main([*args, "--max-bytes", str(total)]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "verified_clear"
+    assert len(calls) == 3
+    assert operation_control.current() is None
+
+
+def test_late_detached_worker_cannot_start_a_fresh_clock(native_inventory, capsys):
+    inventory, _, calls, _ = native_inventory
+    args = native_audit_args(inventory, "other")
+    assert retention.main([*args, "--controller-deadline", "0"]) == 2
+    assert "deadline" in json.loads(capsys.readouterr().out)["reason"]
+    assert not calls and operation_control.current() is None
 
 
 def test_native_audit_checks_pinned_manifest_limit_before_read(

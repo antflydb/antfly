@@ -341,7 +341,7 @@ def runtime_locks(locks, kind):
         check_locks()
 
 
-def run_locked(args, reconcile):
+def run_locked(args, reconcile, *, encoded=False):
     require(
         (args.plan is None) == (args.expect_plan_sha256 is None)
         and (args.plan or not args.advance),
@@ -354,7 +354,8 @@ def run_locked(args, reconcile):
             getattr(args, "batch_size", 1) <= budget.max_rows,
             "rotation exceeds row limit",
         )
-        return with_voter_root(args, reconcile)
+        report = with_voter_root(args, reconcile)
+        return operation_control.encode_report(report) if encoded else report
 
 
 @contextmanager
@@ -409,7 +410,7 @@ def add_execution_limits(parser):
 
 def main(run, family):
     try:
-        print(json.dumps(run(), sort_keys=True, allow_nan=False))
+        print(run(encoded=True))
     except (
         OSError,
         VerificationError,

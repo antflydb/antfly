@@ -52,7 +52,7 @@ from pathlib import Path
 
 import rewrap_stopped_voter
 
-from . import operations
+from . import operation_control, operations
 from . import replica_roster as roster
 from .authority import digest_pinned, pin_executable, pin_file, read_bytes
 from .evidence import (
@@ -198,7 +198,8 @@ def capture_voters(
 
     cancelled = cancelled_authority() if cancelled_authority else None
     snapshots = cluster.metadata_snapshots(
-        request_timeout_s=timeout, annotate_names=False
+        request_timeout_s=operation_control.request_timeout(timeout),
+        annotate_names=False,
     )
     nodes = list(map(int, processes["catalog"]))
     require(
@@ -233,7 +234,9 @@ def capture_voters(
             heartbeat[node][1] = min(heartbeat[node][1], counter)
 
     if backend == "raft":
-        statuses = cluster.metadata_statuses(request_timeout_s=timeout)
+        statuses = cluster.metadata_statuses(
+            request_timeout_s=operation_control.request_timeout(timeout)
+        )
         require(
             roster.raft_catalog_caught_up(statuses, nodes, incarnation, 1),
             "Raft catalog quorum unavailable",

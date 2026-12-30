@@ -17,6 +17,7 @@
 
 from pathlib import Path
 
+from . import operation_control
 from .authority import pin_file
 from .generations import current_generations, root_generation
 from .key_dependency import descriptor_fields
@@ -58,6 +59,7 @@ def authenticate_artifact_root(
         observed.append(profile_generation)
     limit = DEFAULT_ROOT_BYTES if args.max_input_bytes is None else args.max_input_bytes
     generation = artifact_generation(root, limit, independent=independent)
+    operation_control.reserve_input(args, root, generation.size)
     if expected_tree is not None and generation != expected_tree:
         raise RootVerificationError("source_changed")
     if not current_generations(authorities) or not current_generations(observed):

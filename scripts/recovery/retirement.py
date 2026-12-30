@@ -32,6 +32,7 @@ from recovery import (
     gcs_transport,
     managed,
     object_transport,
+    operation_control,
     quepaxa_siblings,
     raft_rotation,
     raft_transfer,
@@ -66,6 +67,7 @@ from recovery.ebs import ebs_retirement_inventory, validate_default_key
 from recovery.evidence import (
     audit_interval,
     RecoveryReceiptIndex,
+    VerificationError,
     archive_cipher_index,
     canonical_json_sha256,
     key_reference_index,
@@ -197,7 +199,6 @@ from recovery.snapshots import (
 )
 from recovery.standby import validate_pin as validate_standby_pin
 from recovery.standby import pin_standby_inputs, verify_standby
-from recovery.evidence import VerificationError
 from recovery.aws_inventory import (
     backup_vault_inventory,
     backup_point_bindings,
@@ -2752,11 +2753,50 @@ def match_voter_recovery(
     return result
 
 
+class EvidenceAllowance:
+    """Charge each file once before parsing any nested control documents.
+
+    Checkpoint bodies, verifier archives and the executable are streamed.
+    Other evidence may stay decoded through the final reconciliation.
+    """
+
+    def __init__(self, *, memory_bytes, max_bytes):
+        self.remaining = max_bytes
+        self.controls = min(memory_bytes // 12, max_bytes)
+
+    def reserve(self, size, *, streamed=False):
+        # The roster defers ordinary missing-file errors to individual
+        # scopes. Resource exhaustion must stop the entire reconciliation.
+        if size > self.remaining:
+            raise VerificationError("retirement scan exceeds byte budget")
+        if not streamed:
+            if size > self.controls:
+                raise VerificationError("retirement evidence exceeds memory budget")
+            self.controls -= size
+        self.remaining -= size
+
+    def read_plan(self, pins):
+        raw = read_bytes(pins, limit=self.controls)
+        self.reserve(len(raw))
+        return raw
+
+
 class EvidenceRoster:
     """Hold initial file identities without retaining every report in memory."""
 
-    def __init__(self, entries, recoveries, resume_from, *, antfly=None):
+    def __init__(
+        self,
+        entries,
+        recoveries,
+        resume_from,
+        *,
+        antfly=None,
+        allowance=None,
+        check_budget=operation_control.check,
+    ):
         self.files = {}
+        self.allowance = allowance
+        self.check_budget = check_budget
         for entry in entries:
             self.pin(entry["report"])
             if "inventory" in entry:
@@ -2783,7 +2823,7 @@ class EvidenceRoster:
                     standby,
                     read_bytes(self.observations(standby["path"])),
                     antfly,
-                    self.pin,
+                    partial(self.pin, streamed=True),
                 )
             except InterruptedError:
                 raise
@@ -2857,9 +2897,10 @@ class EvidenceRoster:
         for path in self.supplements(scope):
             self.pin(path)
 
-    def pin(self, path):
+    def pin(self, path, *, streamed=False):
         if path in self.files:
             return
+        self.check_budget()
         try:
             self.files[path] = pin_file(path)
         except InterruptedError:
@@ -2868,6 +2909,9 @@ class EvidenceRoster:
             # A missing document must stay missing for this run. Attribute the
             # error to its own scope so independent dependencies still surface.
             self.files[path] = str(error)
+        else:
+            if self.allowance is not None:
+                self.allowance.reserve(self.files[path][0][1][2], streamed=streamed)
 
     def observations(self, path):
         pins = self.files[path]
@@ -3302,9 +3346,18 @@ def match_snapshot_recovery(
 
 
 def check_local_mounts(reports, restored, result, generations, verify):
+    def ownership(entry, scan):
+        yield from scan.snapshot_paths.paths
+        # A declared archive directory is itself a verified mount. The
+        # last file can disappear without releasing the directory to a
+        # different restored volume or snapshot.
+        for path, approval in entry.get("retained_roots", {}).items():
+            if approval["kind"] == "archives":
+                yield Path(path)
+
     owners = check_mounts(
         (
-            (scope, entry["scope"], scan.snapshot_paths.paths)
+            (scope, entry["scope"], ownership(entry, scan))
             for scope, (entry, _, scan) in reports.items()
             if entry["audit"] == LOCAL
         ),
@@ -3709,15 +3762,25 @@ def reconcile(
     check_current=None,
     deadline=None,
     max_archive_bytes=None,
+    retain_check=None,
 ):
     """Reconcile one cut. The operator callback raises if approval lapses.
 
     Check between audit and recovery jobs and at the publication barriers.
     A cancelled invocation cannot acknowledge a new checkpoint. Resume from
     the last acknowledged cut and revalidate any uncertain publication.
+    A caller publishing its own receipt can retain the physical generation
+    check through its final sync without retaining the decoded inventories.
     """
     # A lifecycle turn may be shorter than the approved evidence window.
     # Its monotonic deadline also bounds individual native verification calls.
+    operation_control.check()
+    allowance = None
+    if budget := operation_control.current():
+        deadline = budget.limit("deadline", deadline)
+        allowance = EvidenceAllowance(
+            memory_bytes=budget.memory_bytes, max_bytes=budget.max_bytes
+        )
     if deadline is not None:
         remaining_seconds(deadline)
     if retry_checkpoint and checkpoint_out is None:
@@ -3725,7 +3788,7 @@ def reconcile(
     if checkpoint_out is not None and not rotation_progress:
         raise ValueError("--checkpoint-out requires --rotation-progress")
     plan_sources = pin_file(plan_path)
-    raw = read_bytes(plan_sources)
+    raw = allowance.read_plan(plan_sources) if allowance else read_bytes(plan_sources)
     plan_digest = hashlib.sha256(raw).hexdigest()
     if expect_plan_sha256 is not None and plan_digest != expect_plan_sha256:
         raise ValueError("unapproved retirement plan")
@@ -3734,12 +3797,17 @@ def reconcile(
         if not current_generations(plan_sources):
             raise ValueError("retirement plan changed during fleet reconciliation")
 
+    def check_budget():
+        operation_control.check_interrupted()
+        if deadline is not None:
+            remaining_seconds(deadline)
+
     def check_approval():
+        check_budget()
         if check_current is not None:
             check_current()
         require_plan()
-        if deadline is not None:
-            remaining_seconds(deadline)
+        check_budget()
 
     check_approval()
     entries, start, end, targets, fleet_ciphers, recoveries = read_plan(
@@ -3802,12 +3870,25 @@ def reconcile(
         remaining_seconds(approval_until)
         return approval_until
 
+    # Reconcile one evidence cut. In particular, a later scope cannot first
+    # select a new generation while an earlier scope is being verified.
+    roster = EvidenceRoster(
+        entries,
+        recoveries,
+        resume_from,
+        antfly=antfly,
+        allowance=allowance,
+        check_budget=check_budget,
+    )
+    if allowance is not None:
+        max_archive_bytes = (
+            allowance.remaining
+            if max_archive_bytes is None
+            else min(allowance.remaining, max_archive_bytes)
+        )
     archive_scan = retained_roots.ArchiveScan(
         admit_recovery, verify_mounts, max_archive_bytes
     )
-    # Reconcile one evidence cut. In particular, a later scope cannot first
-    # select a new generation while an earlier scope is being verified.
-    roster = EvidenceRoster(entries, recoveries, resume_from, antfly=antfly)
     results, reports, observed = {}, {}, {}
     index_archives = any("native_copy_checks" in entry for entry in entries)
     retiring = RetirementTargets(targets) if has_fleet else None
@@ -4375,14 +4456,33 @@ def reconcile(
         if fleet_ciphers:
             manifest["archive_cipher_index"] = archive_cipher_index(manifest["scopes"])
 
+    # Keep only mount metadata, not decoded evidence, in the delayed check.
+    # The control roster alone cannot detect a new archive member, changed
+    # restart cursor or remounted checkpoint after reconciliation returns.
+    inputs = [source for key in reports for source in observed[key]] + recovery_sources
+    mounted = (
+        mounts
+        if any("mounted_files" in fleet_result[name] for name in recoveries)
+        else None
+    )
+    cursor_error = "QuePaxa application checkpoint changed during fleet reconciliation"
+
     def check_generations():
-        if any("mounted_files" in fleet_result[name] for name in recoveries):
-            mounts.check()
-        if not current_generations(
-            [source for key in reports for source in observed[key]] + recovery_sources
-        ):
+        if mounted is not None:
+            mounted.check()
+        if not current_generations(inputs):
             raise ValueError("retirement evidence changed during fleet reconciliation")
         return not checkpoint_sources or current_generations(checkpoint_sources)
+
+    def check_publication():
+        check_budget()
+        if not check_generations():
+            raise ValueError(cursor_error)
+        require_plan()
+        remaining_seconds(
+            approval_until if approval_until is not None else initial_limit
+        )
+        check_budget()
 
     def check_evidence(*, failures=None):
         cursors_current = check_generations()
@@ -4401,14 +4501,11 @@ def reconcile(
         if approval_until is not None and monotonic() >= approval_until:
             raise ValueError("retirement evidence window expired")
         if not cursors_current:
-            reason = (
-                "QuePaxa application checkpoint changed during fleet reconciliation"
-            )
             if failures is None:
-                raise ValueError(reason)
+                raise ValueError(cursor_error)
             # A cursor race alone permits fresh sampling. Never hide a failed
             # audit or recovery behind that retryable classification.
-            failures.append({"check": "voter_recovery", "reason": reason})
+            failures.append({"check": "voter_recovery", "reason": cursor_error})
 
     if rotation_progress or resume_from is not None:
         # Never expose a clearance (even per key) from partial restart evidence.
@@ -4456,6 +4553,8 @@ def reconcile(
                     resume_from=resume_from,
                     check_current=check_evidence,
                 )
+            if retain_check is not None:
+                retain_check(check_publication)
             return progress
         # The ordinary verifier already required the entire roster and final
         # reads. Demand the exact completed checkpoint for this approval.
@@ -4464,6 +4563,8 @@ def reconcile(
                 "final verification requires the matching completed checkpoint"
             )
     check_evidence()
+    if retain_check is not None and status != UNVERIFIED:
+        retain_check(check_publication)
     return {
         "status": status,
         "plan_sha256": plan_digest,

@@ -37,10 +37,9 @@ import time
 from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
-from tempfile import TemporaryFile
 
 from . import envelope_rotation as rotation
-from . import operations
+from . import operation_control, operations
 from .authority import digest_pinned, pin_file, read_bytes
 from .evidence import canonical_json_sha256 as digest, remaining_seconds, unique_fields
 from .generations import current_generations, root_generation, scratch_identity
@@ -286,9 +285,15 @@ def capture_roles(cluster, *, offline=None, timeout=5):
             node.node_root, slot, cluster.seed_identity()
         )
         _launch(node, role, slot, cluster.primary.url, startup)
-        _unfenced(None, node.admin_get("/fence/current", request_timeout_s=timeout))
+
+        def read(route):
+            return node.admin_get(
+                route, request_timeout_s=operation_control.request_timeout(timeout)
+            )
+
+        _unfenced(None, read("/fence/current"))
         route = "/primary/status" if role == "primary" else "/status"
-        status = node.admin_get(route, request_timeout_s=timeout)
+        status = read(route)
         snapshot = status["snapshot"]
         require(
             status["schema_version"] == 1
@@ -325,7 +330,7 @@ def capture_roles(cluster, *, offline=None, timeout=5):
             _positive(lsn) and replica["received_lsn"] == replica["applied_lsn"] == lsn,
             "standby has not acknowledged the whole cut",
         )
-        _unfenced(None, node.admin_get("/fence/current", request_timeout_s=timeout))
+        _unfenced(None, read("/fence/current"))
         samples[role] = dict(
             activation=activation,
             node_id=node.node_id,
@@ -432,40 +437,33 @@ def _native_action(ctx, guard, command, *, deny=False):
     # The caller may lose the native acknowledgement after an atomic rename.
     # Only the next authenticated cold inspection can recover that outcome.
     remaining_seconds(ctx.deadline)
-    with (
-        TemporaryFile(dir=guard.scratch) as out,
-        TemporaryFile(dir=guard.scratch) as err,
-    ):
-        # A blocked scratch mount can outlive the observer's admission.
-        # Sample the serving peer after setup, just before replacing a key.
-        if deny:
-            ctx.check()
-        else:
-            ctx.before_dispatch(rows=1)
-        process = run_command(
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=out,
-            stderr=err,
-            cwd=guard.scratch,
-            env=dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(guard.scratch)),
-            deadline=ctx.deadline,
-            check=False,
+    scratch_identity(guard.scratch, private=True)
+    # Sample the serving peer after the mount probe. Never interrupt a
+    # live replacement on a stop request or retain its diagnostic output.
+    if deny:
+        ctx.check()
+    else:
+        ctx.before_dispatch(rows=1)
+    process = run_command(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE if deny else subprocess.DEVNULL,
+        stderr=subprocess.PIPE if deny else subprocess.DEVNULL,
+        cwd=guard.scratch,
+        env=dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(guard.scratch)),
+        deadline=ctx.deadline,
+        memory_bytes=ctx.memory_bytes if deny else None,
+        report_limit=min(64 * 1024, ctx.memory_bytes // 64) if deny else None,
+        read_check=ctx.check if deny else None,
+        check=False,
+    )
+    if deny:
+        require(process.returncode == 1, "wrong role key was not rejected")
+        rotation.verify_denial_diagnostic(
+            process.stdout, process.stderr, "storage", "Unavailable"
         )
-        if deny:
-            limit = min(64 * 1024, ctx.memory_bytes // 64)
-            require(
-                process.returncode == 1
-                and not os.fstat(out.fileno()).st_size
-                and os.fstat(err.fileno()).st_size <= limit,
-                "wrong role key was not rejected",
-            )
-            err.seek(0)
-            rotation.verify_denial_diagnostic(
-                b"", err.read(limit), "storage", "Unavailable"
-            )
-        else:
-            require(process.returncode == 0, "standby rewrap failed")
+    else:
+        require(process.returncode == 0, "standby rewrap failed")
 
 
 class _Admission:
@@ -477,7 +475,10 @@ class _Admission:
         self.plan = plan_digest(adapter, ctx)
         self.stopped = ctx.phase != "retire"
         spec = adapter.spec
-        self.observed = [scratch_identity(spec["scratch"], private=True)]
+        self.observed = [
+            scratch_identity(spec["scratch"], private=True),
+            scratch_identity(scratch, private=True),
+        ]
         self.residual = interrupted_scratch(ctx, scratch, self.observed)
         private = self.observed[0][1]
         executable = pin_file(spec["antfly"])

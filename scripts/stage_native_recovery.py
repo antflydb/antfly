@@ -59,6 +59,8 @@ def canonical(value):
 
 
 def receipt_bytes(report):
+    if operation_control.current() is not None:
+        return (operation_control.encode_report(report) + "\n").encode("ascii")
     return (json.dumps(report, sort_keys=True) + "\n").encode("ascii")
 
 
@@ -554,6 +556,7 @@ def main(argv=None):
             else 16 * MAX_REPOSITORY_MANIFEST_BYTES,
         ):
             report = stage(args)
+            receipt = receipt_bytes(report).decode("ascii")
     except (
         OSError,
         ValueError,
@@ -562,10 +565,11 @@ def main(argv=None):
         OverflowError,
         RecursionError,
         RecoveryDeadlineExceeded,
+        operation_control.ReportTooLarge,
     ):
         print("Native recovery staging unverified", file=sys.stderr)
         return 2
-    sys.stdout.write(receipt_bytes(report).decode("ascii"))
+    sys.stdout.write(receipt)
     return 3 if report["status"] == "pending" else 0
 
 
