@@ -6468,30 +6468,18 @@ fn liveWholeModelDeclineError(err: anyerror) bool {
     };
 }
 
-fn liveWholeModelExecutorRequestedForPreparedA4b(
-    opts: *const Options,
-    prepared_a4b: bool,
-) bool {
-    if (opts.pipeline_stage != null or envFlagEnabled("ANTFLY_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR")) return false;
-    const explicit_whole_model = opts.mode != null and opts.mode.? == .compiled and
-        opts.compiled_target != null and opts.compiled_target.? == .whole_model;
-    if (explicit_whole_model and !prepared_a4b) return false;
-    if (!explicit_whole_model and opts.backend != .metal) return false;
-    return switch (opts.backend) {
-        .auto, .native, .metal => true,
-        else => false,
-    };
-}
-
+/// The live executor serves a Metal text request of a model it is tuned for
+/// (`metal_executor.servesConfig`); an explicit compiled whole-model mode,
+/// a pipeline stage or `ANTFLY_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR=1`
+/// keeps a request off it.
 fn liveWholeModelExecutorRequested(
     opts: *const Options,
     gpt_config: gpt_mod.Config,
 ) bool {
     if (!graph_mod.metal_executor.servesConfig(gpt_config)) return false;
-    return liveWholeModelExecutorRequestedForPreparedA4b(
-        opts,
-        gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config),
-    );
+    if (opts.pipeline_stage != null or envFlagEnabled("ANTFLY_METAL_DISABLE_LIVE_WHOLE_MODEL_EXECUTOR")) return false;
+    if (opts.mode != null and opts.mode.? == .compiled and opts.compiled_target != null and opts.compiled_target.? == .whole_model) return false;
+    return opts.backend == .metal;
 }
 
 fn liveWholeModelFirstGreedyToken(
@@ -6641,22 +6629,7 @@ fn tryRunLiveWholeModelExecutorGenerate(
     // Passing the complete long-context prompt to prepare() would preplan and
     // reserve full-prompt Metal scratch before chunked execution begins.
     const admitted_chunk = liveWholeModelPrefillChunkSize(config, prompt_ids.len);
-    const requested_chunk = @min(prompt_tokens, metal_long_prefill_chunk);
-    const long_prefill_enabled = if (comptime build_options.enable_metal)
-        model.session.backend() == .metal and kv_dtype == .f16 and
-            admitted_chunk >= requested_chunk and qualifiesMetalLongPrefill(opts.*, prompt_tokens) and
-            gemma4_runtime.supportsPreparedA4bRuntimeConfig(gpt_config) and isPureGreedyConfig(config) and
-            @import("util/resident_experts.zig").fastPathFor(gpt_config.resident_experts) and metal_runtime.appleSimdgroupDeviceDefault() and
-            graph_mod.metal_executor.setGroupedFlashPrefill(&runtime_model, true)
-    else
-        false;
-    defer if (comptime build_options.enable_metal) {
-        if (long_prefill_enabled) _ = graph_mod.metal_executor.setGroupedFlashPrefill(&runtime_model, false);
-    };
-    const prefill_chunk_size = if (long_prefill_enabled) requested_chunk else admitted_chunk;
-    if (long_prefill_enabled and opts.print_timing) {
-        print("metal_a4b_long_prefill: enabled={d} admitted_chunk={d} effective_chunk={d}\n", .{ @intFromBool(long_prefill_enabled), admitted_chunk, prefill_chunk_size });
-    }
+    const prefill_chunk_size = admitted_chunk;
 
     var warmed_runtime_at = created_runtime_at;
     var runtime_prewarm_ms: u64 = 0;
@@ -6727,14 +6700,6 @@ fn tryRunLiveWholeModelExecutorGenerate(
     const use_sample_decode = use_runtime_token_decode and runtime_caps.supports_sample_decode and !use_greedy_decode;
     const prefer_prefill_greedy_token = prefillGreedyTokenEnabled() and use_greedy_decode;
     const allow_swa_ring = kv_capacity_policy == .split_swa_ring;
-    // The full-history planes are sized once for the prompt and the
-    // generation that follows, instead of growing a chunk at a time.
-    const kv_backing_capacity_hint = if (long_prefill_enabled and @import("util/resident_experts.zig").resident_decode_request and
-        prompt_ids.len > prefill_chunk_size and
-        platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_PREFILL_RESERVE_KV", true))
-        decoder_prefill.knownSequenceTokens(prompt_ids.len, configured_max_tokens)
-    else
-        0;
     const graph_stats_before_generate = graph_mod.executor_stats.snapshot();
     debugGenerateSetup("live prefill prompt_token_count={d}", .{prompt_ids.len});
     const prefill_started_at = std.Io.Timestamp.now(io, .awake);
@@ -6754,7 +6719,6 @@ fn tryRunLiveWholeModelExecutorGenerate(
                 .attention_mode = .paged_prefill,
                 .max_inflight_tokens = if (allow_swa_ring) runtime.tier.memory.generationMaxInflightTokens(prefill_chunk_size) else 0,
                 .allow_swa_ring = allow_swa_ring,
-                .kv_backing_capacity_hint = if (processed == 0) kv_backing_capacity_hint else 0,
                 .kv_only = chunk_end < prompt_ids.len,
                 .force_host_logits = forcePrefillHostLogits(),
                 .prefer_greedy_token = prefer_prefill_greedy_token and chunk_end == prompt_ids.len,
@@ -10126,7 +10090,7 @@ test "server model name strips local models dir prefix" {
     ) == null);
 }
 
-test "only explicit prepared A4B may route compiled whole model through live executor" {
+test "an explicit compiled whole-model mode keeps a request off the live executor" {
     const opts = Options{
         .model_dir = "/tmp/model",
         .prompt = "hello",
@@ -10134,8 +10098,7 @@ test "only explicit prepared A4B may route compiled whole model through live exe
         .mode = .compiled,
         .compiled_target = .whole_model,
     };
-    try std.testing.expect(!liveWholeModelExecutorRequestedForPreparedA4b(&opts, false));
-    try std.testing.expect(liveWholeModelExecutorRequestedForPreparedA4b(&opts, true));
+    try std.testing.expect(!liveWholeModelExecutorRequested(&opts, .{ .family = .gemma }));
 }
 
 test "live whole-model route uses the shared KV capacity policy" {
