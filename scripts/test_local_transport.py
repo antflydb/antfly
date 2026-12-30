@@ -886,7 +886,7 @@ def test_cluster_relay_requires_independent_proofs(tmp_path, key, fault):
         local.verify_results(path, matrix)
 
 
-def collected_ids(*selectors):
+def collected_ids(*selectors, directory=None):
     # Catch missing or renamed evidence before starting any voter. The
     # recovery CI environment does not install the E2E xdist scheduler.
     result = subprocess.run(
@@ -905,7 +905,7 @@ def collected_ids(*selectors):
             "no:e2e_scheduler",
             *selectors,
         ],
-        cwd=local.E2E,
+        cwd=directory or local.E2E,
         env={**os.environ, "PYTEST_ADDOPTS": "", "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"},
         stdout=subprocess.PIPE,
         text=True,
@@ -1447,6 +1447,25 @@ def test_released_roll_inventory_matches_pytest_collection(monkeypatch):
     assert cases == sorted(local.expected_cases(matrix))
     monkeypatch.setenv("ANTFLY_QUALIFY_MIXED_FORWARDING", "1")
     assert collected_ids(selector) == [name for name in cases if "[restarted-" in name]
+
+
+def test_released_embedded_inventory_matches_pytest_collection(monkeypatch):
+    for key in (
+        "ANTFLY_TEST_WHEEL_SITE",
+        "ANTFLY_SDK_NATIVE_REPORT_DIR",
+        "ANTFLY_SDK_PYTHON_SHARD",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    fixture, sources, _ = local.embedded_upgrade_inputs()
+    assert fixture[1] == local.EMBEDDED_FIXTURE_SHA256
+    assert "__init__.py" in sources
+    cases = collected_ids(
+        "--rootdir=.", "test_released_plaintext_upgrade.py", directory=local.EMBEDDED
+    )
+    assert len(cases) == 28
+    assert cases == sorted(
+        local.expected_cases(local.FOCUSED[local.EMBEDDED_UPGRADE_FOCUS])
+    )
 
 
 def test_released_restore_job_inventory_matches_pytest_collection():
@@ -2049,6 +2068,141 @@ def test_retirement_quorum_inventory_matches_collection():
     cases = collected_ids(selector)
     assert len(cases) == 2 and cases == sorted(local.RECLAIM_CASES)
     assert cases == sorted(local.expected_cases(local.FOCUSED[local.RECLAIM_FOCUS]))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "complete",
+        "selected",
+        "missing-library",
+        "wrong-fixture",
+        "replace-fixture",
+        "replace-sdk",
+        "replace-driver",
+        "replace-library",
+        "skipped",
+        "missing",
+        "extra",
+    ],
+)
+def test_released_embedded_upgrade_receipt(
+    tools, tmp_path, monkeypatch, capsys, change
+):
+    focus = local.EMBEDDED_UPGRADE_FOCUS
+    cases = sorted(local.expected_cases(local.FOCUSED[focus]))
+    selected = [name for name in cases if "restart_during_staging" in name]
+    assert len(selected) == 1
+    subset = change in ("selected", "skipped")
+    expected = selected if subset else cases
+    fixture = local.EMBEDDED / "data" / local.EMBEDDED_FIXTURE
+    tests = tmp_path / "tests"
+    (tests / "data").mkdir(parents=True)
+    export = tests / "data" / fixture.name
+    export.write_bytes(b"wrong" if change == "wrong-fixture" else fixture.read_bytes())
+    sdk = tmp_path / "src/antfly_embedded/__init__.py"
+    sdk.parent.mkdir(parents=True)
+    sdk.write_bytes(b"sdk")
+    driver = tests / "test_released_plaintext_upgrade.py"
+    for path in (driver, tests / "test_file_encryption.py", tests / "conftest.py"):
+        path.write_bytes(b"driver")
+    library = tmp_path / "libantfly"
+    library.write_bytes(b"library")
+    monkeypatch.setattr(local, "EMBEDDED", tests)
+    for key in ("ANTFLY_LIBRARY", "ANTFLY_SDK_PYTHON_SHARD", "ANTFLY_TEST_WHEEL_SITE"):
+        monkeypatch.setenv(key, "ambient")
+    calls = []
+
+    def run(command, *, cwd, env, **kwargs):
+        calls.append(command)
+        assert cwd == tests
+        assert command[-1] == (selected[0] if subset else driver.name)
+        assert env["ANTFLY_BIN"] == str(tools[0].resolve())
+        assert env["ANTFLY_LIBRARY"] == str(library.resolve())
+        assert env["ANTFLY_LITE_REQUIRE_LIBRARY"] == "1"
+        assert env["PYTHONPATH"] == str(sdk.parents[1])
+        assert (
+            "ANTFLY_TEST_WHEEL_SITE" not in env and "ANTFLY_SDK_PYTHON_SHARD" not in env
+        )
+        path = next(
+            Path(arg.split("=", 1)[1])
+            for arg in command
+            if arg.startswith("--junitxml=")
+        )
+        suite = results(path, expected[:-1] if change == "missing" else expected)
+        if change == "skipped":
+            ET.SubElement(suite.find("testcase"), "skipped")
+        elif change == "extra":
+            ET.SubElement(
+                suite, "testcase", classname=driver.stem, name="test_new_upgrade"
+            )
+        ET.ElementTree(suite).write(path)
+        if change.startswith("replace-"):
+            target = {
+                "replace-fixture": export,
+                "replace-sdk": sdk,
+                "replace-driver": driver,
+                "replace-library": library,
+            }[change]
+            replacement = target.with_suffix(".new")
+            replacement.write_bytes(target.read_bytes())
+            replacement.replace(target)
+
+    monkeypatch.setattr(local.subprocess, "run", run)
+    args = ["local_transport", "--focus", focus, "--binary", str(tools[0])]
+    if change != "missing-library":
+        args.extend(["--embedded-library", str(library)])
+    if subset:
+        args.extend(["--case", selected[0]])
+    monkeypatch.setattr(sys, "argv", args)
+    if change not in ("complete", "selected"):
+        with pytest.raises(SystemExit) as exc:
+            local.main()
+        assert exc.value.code == 1
+        output = capsys.readouterr()
+        assert output.out == ""
+        reason = {
+            "missing-library": "requires --embedded-library",
+            "wrong-fixture": "released plaintext fixture does not match",
+            "skipped": "required test did not pass",
+            "missing": "missing required tests",
+            "extra": "unexpected or repeated test",
+        }.get(change, "changed during qualification")
+        assert reason in output.err
+        assert len(calls) == (
+            0 if change in ("missing-library", "wrong-fixture") else 1
+        )
+        return
+    local.main()
+    report = json.loads(capsys.readouterr().out)
+    assert len(calls) == 1
+    assert report["embedded_upgrade"] == {
+        "fixture": fixture.name,
+        "binding": "python-source-tree",
+        "expected_cases": expected,
+    }
+    assert report["passed"] == expected
+    assert report["sha256"] == {
+        "antfly": hashlib.sha256(b"candidate").hexdigest(),
+        "embedded": hashlib.sha256(b"library").hexdigest(),
+        "plaintext_fixture": local.EMBEDDED_FIXTURE_SHA256,
+        "python_sdk_source": canonical_json_sha256(
+            {"__init__.py": hashlib.sha256(b"sdk").hexdigest()}
+        ),
+        "upgrade_driver": canonical_json_sha256(
+            {p.name: hashlib.sha256(b"driver").hexdigest() for p in tests.glob("*.py")}
+        ),
+    }
+    if change == "selected":
+        assert report["selection"] == {
+            "focus": focus,
+            "focus_case_count": 28,
+            "requested": selected,
+        }
+        assert report["scope"] == f"local-loopback/selected-cases/{focus}"
+    else:
+        assert "selection" not in report
+        assert report["scope"] == f"local-loopback/{focus}"
 
 
 @pytest.mark.parametrize("change", ["none", "missing", "ambient", "replaced"])

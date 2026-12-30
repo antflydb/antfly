@@ -316,6 +316,14 @@ RELEASE_VOLUME_FOCUSES = (
     TRANSFER_UPGRADE_FOCUS,
 )
 RELEASE_FOCUSES = (*RELEASE_VOLUME_FOCUSES, AUTH_UPGRADE_FOCUS, DIRECTORY_UPGRADE_FOCUS)
+# The embedded upgrade consumes a frozen export, not a separate writer binary.
+EMBEDDED_UPGRADE_FOCUS = "released-embedded-upgrade"
+EMBEDDED_FOCUSES = (RECLAIM_FOCUS, EMBEDDED_UPGRADE_FOCUS)
+EMBEDDED_FIXTURE = "plaintext-v0.3.10.zip"
+EMBEDDED_FIXTURE_SHA256 = (
+    "31b544e1dfbf93a81e5cd27950d0c77a0ffb6a99ea5d0ad1adae80119fe318f6"
+)
+EMBEDDED_SOURCES = ("directory", "lite-v7-export")
 PEER_FOCUS = "consensus-peer-tls"
 PEER_DISK_FOCUS = "encrypted-peer-recovery"
 TENANT_FOCUS = "encrypted-tenant-sdk"
@@ -689,6 +697,42 @@ TENANT_STORAGE_ROUTES = {
 FOCUSED = {
     **{focus: derived_matrix(backend) for focus, backend in DERIVED_BACKENDS.items()},
     VERIFIER_FOCUS: VERIFIER_ARCHIVE,
+    EMBEDDED_UPGRADE_FOCUS: {
+        "test_released_plaintext_upgrade": {
+            "test_released_lite_physical_rotation": tuple(
+                f"{action}-{source}"
+                for action in ("rewrap", "rekey")
+                for source in EMBEDDED_SOURCES
+            ),
+            "test_released_plaintext_upgrade": tuple(
+                f"{target}-{source}"
+                for target in ("lite", "directory")
+                for source in EMBEDDED_SOURCES
+            ),
+            "test_released_image_rejects_inconsistent_metadata": (
+                "short-key",
+                "short-counter",
+                "mixed",
+                "schema",
+            ),
+            "test_seal_released_lite_export_for_streamed_upgrade": (None,),
+            "test_released_directory_refuses_mixed_revision_export": (None,),
+            "test_released_revisions_survive_current_backup_roundtrip": (None,),
+            "test_released_cli_cutover_and_interrupted_rewrap": EMBEDDED_SOURCES,
+            "test_released_directory_restart_during_staging": (None,),
+            "test_released_cli_backup_during_partial_rotation": tuple(
+                f"{phase}-{source}"
+                for phase in (
+                    "original",
+                    "rewrap",
+                    "rekey",
+                    "rewrap-after-writer-exit",
+                    "rekey-after-writer-exit",
+                )
+                for source in EMBEDDED_SOURCES
+            ),
+        },
+    },
     DATA_ACCOUNT_FOCUS: {
         "test_data_auth_rotation": {
             "test_data_voter_account_rotation": ("raft", "quepaxa")
@@ -2769,10 +2813,36 @@ def fingerprint(path):
     return pins[-1][1], digest_pinned(pins)
 
 
+def embedded_upgrade_inputs():
+    """Identify the actual export, local Python binding and restore driver."""
+    package = EMBEDDED.parent / "src/antfly_embedded"
+    fixture = fingerprint(EMBEDDED / "data" / EMBEDDED_FIXTURE)
+    if fixture[1] != EMBEDDED_FIXTURE_SHA256:
+        raise ValueError("released plaintext fixture does not match its pinned SHA-256")
+    if not (package / "__init__.py").is_file():
+        raise ValueError("missing embedded Python source binding")
+    sources = {
+        path.relative_to(package).as_posix(): fingerprint(path)
+        for path in package.rglob("*.py")
+    }
+    driver = {
+        name: fingerprint(EMBEDDED / name)
+        for name in (
+            "conftest.py",
+            "test_file_encryption.py",
+            "test_released_plaintext_upgrade.py",
+        )
+    }
+    return fixture, sources, driver
+
+
 def run_suite(directory, matrix, env, *, selection=None):
     if selection is not None:
         # Only exact, enumerated pytest node IDs can reach the subprocess.
         selectors = sorted(selected_cases(matrix, selection))
+    elif matrix is FOCUSED[EMBEDDED_UPGRADE_FOCUS]:
+        # A new upgrade case must enter the inventory before it can pass.
+        selectors = [f"{module}.py" for module in matrix]
     else:
         selectors = [
             f"{module}.py::{test}" for module, tests in matrix.items() for test in tests
@@ -2927,9 +2997,9 @@ def qualify_focused(
         required = (("openssl", "ANTFLY_PQ_OPENSSL"),)
     elif openssl_library is not None:
         raise ValueError("unexpected --openssl-library for this focus")
-    if focus == RECLAIM_FOCUS:
+    if focus in EMBEDDED_FOCUSES:
         if embedded_library is None or not embedded_library.is_file():
-            raise ValueError("retirement quorum requires --embedded-library")
+            raise ValueError(f"{focus} requires --embedded-library")
         tools["embedded"] = embedded_library.resolve(strict=True)
     elif embedded_library is not None:
         raise ValueError("unexpected --embedded-library for this focus")
@@ -3003,7 +3073,7 @@ def qualify_focused(
         TENANT_VOLUME_FOCUS,
     ):
         env["ANTFLY_E2E_QUEPAXA"] = "1"
-    if focus == RECLAIM_FOCUS:
+    if focus in EMBEDDED_FOCUSES:
         env.update(
             ANTFLY_LIBRARY=str(tools["embedded"]),
             ANTFLY_LITE_REQUIRE_LIBRARY="1",
@@ -3023,16 +3093,42 @@ def qualify_focused(
             ANTFLY_RELEASED_RAFT_BIN=str(tools["released"]),
             ANTFLY_RELEASED_RAFT_SHA256=released_sha256,
         )
+    directory = E2E
+    inputs = None
+    if focus == EMBEDDED_UPGRADE_FOCUS:
+        directory = EMBEDDED
+        env.update(PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTHONNOUSERSITE="1")
+        inputs = embedded_upgrade_inputs()
     started = datetime.now(UTC)
     if selection is None:
-        cases, timings = run_suite(E2E, matrix, env)
+        cases, timings = run_suite(directory, matrix, env)
         scope = f"local-loopback/{focus}"
     else:
-        cases, timings = run_suite(E2E, matrix, env, selection=selection)
+        cases, timings = run_suite(directory, matrix, env, selection=selection)
         scope = f"local-loopback/selected-cases/{focus}"
     if client_binary is not None:
         scope += "/separate-client"
+    if inputs is not None and embedded_upgrade_inputs() != inputs:
+        raise ValueError(
+            "released embedded upgrade inputs changed during qualification"
+        )
     report = report_run(scope, tools, builds, started, cases, timings)
+    if inputs is not None:
+        fixture, sources, driver = inputs
+        report["sha256"].update(
+            plaintext_fixture=fixture[1],
+            python_sdk_source=canonical_json_sha256(
+                {name: pin[1] for name, pin in sources.items()}
+            ),
+            upgrade_driver=canonical_json_sha256(
+                {name: pin[1] for name, pin in driver.items()}
+            ),
+        )
+        report["embedded_upgrade"] = {
+            "fixture": EMBEDDED_FIXTURE,
+            "binding": "python-source-tree",
+            "expected_cases": sorted(selected_cases(matrix, selection)),
+        }
     if selection is not None:
         report["selection"] = {
             "focus": focus,
@@ -3167,7 +3263,7 @@ def main():
     parser.add_argument(
         "--embedded-library",
         type=Path,
-        help="Native Python SDK library for full KMS recovery or encrypted-retirement-quorum",
+        help="Native Python SDK library for full KMS recovery, encrypted-retirement-quorum or released-embedded-upgrade",
     )
     args = parser.parse_args()
     if (args.case or args.list_cases) and not args.focus:
@@ -3188,7 +3284,7 @@ def main():
                 (
                     args.proxy and args.focus not in PROXY_FOCUSES,
                     args.openssl_library and args.focus != SIGNED_NATIVE_FOCUS,
-                    args.embedded_library and args.focus != RECLAIM_FOCUS,
+                    args.embedded_library and args.focus not in EMBEDDED_FOCUSES,
                 )
             ):
                 parser.error("focused checks cannot qualify full-suite inputs")
@@ -3202,7 +3298,7 @@ def main():
                 }
             elif args.released is not None or args.released_sha256 is not None:
                 parser.error("unexpected released writer for this focus")
-            if args.focus == RECLAIM_FOCUS:
+            if args.focus in EMBEDDED_FOCUSES:
                 writer["embedded_library"] = args.embedded_library
             if args.focus == SIGNED_NATIVE_FOCUS:
                 writer["openssl_library"] = args.openssl_library
