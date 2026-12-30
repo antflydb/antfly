@@ -155,6 +155,10 @@ pub const PromptPrefixCache = struct {
     radix_edge_index: std.AutoHashMapUnmanaged(Hash, RadixNodeId) = .empty,
     radix_live_nodes: usize = 0,
     estimated_bytes: usize = 0,
+    /// The layers of a pool block that hold device KV (`setDeviceKvLayers`):
+    /// a model whose later layers read an earlier layer's KV (Gemma 4 E2B
+    /// and E4B) stores none for them. Null charges every packed layer.
+    device_kv_layers: ?u16 = null,
     tick: u64 = 0,
     hits: u64 = 0,
     misses: u64 = 0,
@@ -293,6 +297,14 @@ pub const PromptPrefixCache = struct {
     pub fn storagePtr(self: *PromptPrefixCache) ?*storage_runtime_mod.KvStorageRuntime {
         if (self.storage) |*storage| return storage;
         return null;
+    }
+
+    /// How many of a block's packed layers hold device KV, for the byte
+    /// estimate that budget eviction charges.
+    pub fn setDeviceKvLayers(self: *PromptPrefixCache, layers: u16) void {
+        spinLock(&self.mutex);
+        defer self.mutex.unlock();
+        self.device_kv_layers = layers;
     }
 
     pub fn pageSize(self: *const PromptPrefixCache) ?usize {
@@ -1154,13 +1166,12 @@ pub const PromptPrefixCache = struct {
                 kv_bytes += storage_block_count * storage_pool.bytesPerBlock();
             }
             if (storage.device_write_hook != null) {
-                // Device formats and allocator capacity vary by backend. Use
-                // f32 K+V per logical block as the accounting estimate.
+                // A device page holds the pool's K and V rows, in its dtype,
+                // for each layer that stores KV.
                 kv_bytes += storage_block_count *
-                    @as(usize, storage_pool.config.num_layers_packed) *
+                    @as(usize, self.device_kv_layers orelse storage_pool.config.num_layers_packed) *
                     @as(usize, storage_pool.config.page_size_tokens) *
-                    (storage_pool.config.keyValuesPerToken() + storage_pool.config.valueValuesPerToken()) *
-                    @sizeOf(f32);
+                    storage_pool.config.bytesPerTokenPair();
             }
         }
         return metadata_bytes + kv_bytes;
@@ -1730,6 +1741,53 @@ test "prompt cache estimates GPU host and device KV copies" {
     cache.configure(tighter);
     try std.testing.expectEqual(@as(usize, 0), cache.stats().live_entries);
     try std.testing.expectEqual(@as(usize, 0), cache.stats().live_bytes);
+}
+
+test "prompt cache keeps a 4k Gemma 4 E2B prompt within its default budget and hits it" {
+    const TestHook = struct {
+        fn write(_: *anyopaque, _: storage_runtime_mod.KvSuffixWrite, _: storage_runtime_mod.DeviceKvRef, _: storage_runtime_mod.DeviceKvRef) anyerror!void {}
+        pub fn deinit(_: *anyopaque, _: std.mem.Allocator) void {}
+        const vtable: storage_runtime_mod.DeviceWriteHook.VTable = .{ .writeLayerKvSuffix = write, .deinit = deinit };
+    };
+    const allocator = std.testing.allocator;
+    // E2B's Metal pool: f16 device-only KV, 35 packed layers of which the
+    // first 15 store KV, one KV head of up to 512 wide.
+    const pool_config = pool_mod.KvPoolConfig{
+        .backend = .metal,
+        .dtype = .f16,
+        .page_size_tokens = 16,
+        .num_layers_packed = 35,
+        .num_kv_heads = 1,
+        .head_dim = 512,
+        .store_cpu_bytes = false,
+    };
+    var cache = PromptPrefixCache.init(allocator);
+    defer cache.deinit();
+    cache.configure(.{ .enabled = true, .mode = .block_hash });
+    cache.setDeviceKvLayers(15);
+    const storage = (try cache.ensureStorage(pool_config)).?.storage;
+    var hook_context: u8 = 0;
+    storage.setDeviceWriteHook(.{ .ctx = &hook_context, .vtable = &TestHook.vtable });
+
+    const prompt_tokens = 4096;
+    const prompt = try allocator.alloc(i64, prompt_tokens + 32);
+    defer allocator.free(prompt);
+    for (prompt, 0..) |*token, index| token.* = @intCast(index + 1);
+    const sequence_id = try cache.manager.attachSequence(cache.pool_id.?);
+    try cache.manager.appendTokens(sequence_id, prompt_tokens);
+    try std.testing.expectEqual(sequence_id, try storage.attachSequence(storage.poolId()));
+    try storage.appendTokens(sequence_id, prompt_tokens);
+    try cache.storeFromSequence("gemma", prompt[0..prompt_tokens], sequence_id);
+    try cache.manager.releaseSequence(sequence_id);
+    try storage.releaseSequence(sequence_id);
+
+    // 256 blocks of 15 layers x 16 tokens x 2 KiB of f16 K+V: 120 MiB.
+    try std.testing.expectEqual(@as(usize, 256), cache.stats().block_hash_cached_blocks);
+    try std.testing.expectEqual(@as(u64, 0), cache.stats().block_hash_evictions);
+    const hit = (try cache.attachLongestPrefix("gemma", prompt, prompt.len - 16)).?;
+    try std.testing.expectEqual(@as(usize, prompt_tokens), hit.token_count);
+    try cache.manager.releaseSequence(hit.sequence_id);
+    try storage.releaseSequence(hit.sequence_id);
 }
 
 test "prompt cache block hash isolates namespaces" {

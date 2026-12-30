@@ -209,6 +209,18 @@ pub fn generationPoolPlan(backend: pool.BackendKind, dtype: pool.KvDType, config
     return plan;
 }
 
+/// A model's prompt-cache storage, charged for the layers that hold KV: a
+/// layer that reads an earlier layer's KV (Gemma 4's shared tail) stores
+/// none.
+pub fn ensurePromptCacheStorage(cache: *PrefixCache, config: pool.KvPoolConfig, model: *const Config) !?@import("../runtime/kv/prompt_cache.zig").StorageEnsureResult {
+    var stored: usize = 0;
+    for (0..model.num_hidden_layers) |layer| {
+        if (!model.layerSharesKv(layer)) stored += 1;
+    }
+    cache.setDeviceKvLayers(@intCast(@min(stored, config.num_layers_packed)));
+    return cache.ensureStorage(config);
+}
+
 pub fn slidingTrimForced() bool {
     return @import("antfly_platform").env.getenvBoolDefault("ANTFLY_INFERENCE_KV_SLIDING_TRIM", false);
 }
