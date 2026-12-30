@@ -3527,6 +3527,7 @@ test "db graph ttl HA retirement preserves different replay progress" {
         .{ .shared_edge = false, .ahead = false, .owner_expiration = true },
         .{ .shared_edge = false, .ahead = true, .delayed_source = true },
     }) |case| {
+        errdefer std.debug.print("graph TTL retirement replay case {any}\n", .{case});
         const alloc = std.testing.allocator;
         var primary_tmp = try TestDirectory.init("review-ttl-primary");
         defer primary_tmp.cleanup();
@@ -3627,20 +3628,24 @@ test "db graph ttl HA retirement preserves different replay progress" {
         } else {
             // Earlier source replay must finish before retirement is certified.
             const before_lsn = last_lsn.load(.acquire);
-            try std.testing.expect(!try expireGraphTtlCandidateContext(&ttl, candidate));
-            try std.testing.expectEqual(before_lsn, last_lsn.load(.acquire));
-            try primary.runUntilIdle();
+            // A primary without index workers catches up the source prefix
+            // inline, then rechecks the original contender. A changed
+            // revision must survive even when its deadline is identical.
+            try std.testing.expectEqual(!case.changed_revision, try expireGraphTtlCandidateContext(&ttl, candidate));
             if (case.changed_revision) {
+                try std.testing.expectEqual(before_lsn, last_lsn.load(.acquire));
                 try std.testing.expect(!try expireGraphTtlCandidateContext(&ttl, candidate));
+                try std.testing.expectEqual(before_lsn, last_lsn.load(.acquire));
                 const refreshed = try primary.core.store.scanPrefix(alloc, &internal_keys.graph_edge_expiration_index_prefix);
                 defer docstore_mod.DocStore.freeResults(alloc, refreshed);
                 try std.testing.expectEqual(@as(usize, 1), refreshed.len);
                 const current = (try graph_edge_ttl_expiration.decodeDue(refreshed[0].value)).source;
                 try std.testing.expectEqual(candidate.deadline_ns, current.deadline_ns);
                 try std.testing.expect(try expireGraphTtlCandidateContext(&ttl, current));
-            } else {
-                try std.testing.expect(try expireGraphTtlCandidateContext(&ttl, candidate));
             }
+            try std.testing.expectEqual(before_lsn + 1, last_lsn.load(.acquire));
+            try std.testing.expect(!try expireGraphTtlCandidateContext(&ttl, candidate));
+            try std.testing.expectEqual(before_lsn + 1, last_lsn.load(.acquire));
         }
         var expiration_record = (try stream.log.entryAt(alloc, last_lsn.load(.acquire))) orelse return error.TestUnexpectedResult;
         defer expiration_record.deinit(alloc);
