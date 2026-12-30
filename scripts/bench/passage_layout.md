@@ -2622,3 +2622,66 @@ advances at cycles 11, 22 and 33, counting completed cycles from one.
 Both reached zero tracked live and backing bytes at close. Memory varied
 with WAL debt, and the first run retained more after its third advance.
 These finite measurements do not establish a hard upper bound on RSS.
+
+## Retained search under file-cache pressure
+
+Use this Linux diagnostic to vary memory or read policy on one stopped,
+verified database copy. It bypasses HTTP, disables background indexing and
+uses a query-only DB open. It does not reproduce the live heap after a load.
+The worker times individual DB calls at effort 0.50. It checks every hit for
+an eligible document, rejects duplicate hit IDs, and compares the first 20
+distinct projected pages with an independently captured ordering. It hashes
+the full ordered sequence of hit IDs, scores and projections for comparisons
+across passes and processes. These checks complement API authorization tests.
+
+Build with `cd zig && zig build install-memory-cycle-bench -Doptimize=fast -Dstrip=true`.
+Use an isolated cgroup v2 container with its own memory limit, disabled
+swap and a verified read IOPS cap on the data device. Mount a **disposable**
+copy under `/snapshot` and create `/snapshot/.disposable-retained-probe`
+on that copy. Storage open can require write access even in query-only mode.
+Mount the input plan separately. Run as the file owner so Linux reports
+page residency. Keep the inputs, raw output and result hashes private.
+
+The plan is a JSON array. Each entry has a 768-number `vector`, a serialized
+DB filter in `filter` including the authorization predicate, an `eligible`
+array of allowed document prefixes, and 20 `expected` page strings of the
+form `prefix#page=number`. The fixture requires a `vec` index, one text
+index and a stored `page` field. Choose the shard root containing `indexes`.
+
+```sh
+ANTFLY_BENCH_DENSE_IO_DEVICE="$MAJOR_MINOR" python3 scripts/bench/passage_retained_pressure.py \
+  --binary "$BENCH" --root "$SHARD" --plan "$PLAN" --disposable --cold \
+  --queries 408 --passes 2 --stride 12 --idle 20 --iops 6000 > "$PRIVATE_RECEIPT"
+```
+
+Use a fresh process for each arm. With `--cold` the observer advises eviction
+only on fixture files, then rejects an initial residency above 1% in any
+tracked class. Compare receipts from the same copy and schedule.
+
+```sh
+PYTHONPATH=scripts/bench python3 - "$CONTROL" "$TREATMENT" <<'PY'
+import json, pathlib, sys
+from passage_retained_report import comparison
+print(json.dumps(comparison([json.loads(pathlib.Path(p).read_text()) for p in sys.argv[1:]])))
+PY
+```
+
+The observer samples file mappings between batches, outside search timing.
+It records first observations, returns after observed absence and evictions
+by file type. Vector files include metadata. Posting files include directories.
+These transitions are sampled lower bounds. They cannot assign physical
+requests to files. Use the cgroup device counters for physical operations
+and bytes. Interval counters include observer overhead, while request
+counters cover the DB call. Compare open and both passes together to detect
+costs shifted between phases.
+
+Use one switch at a time against the unmodified policy.
+
+* `ANTFLY_EXPERIMENT_RESIDENT_DIGEST_METADATA=1` retains bounded metadata for
+  eligible vector blocks.
+* `ANTFLY_EXPERIMENT_COMPACT_METADATA_READS=1` limits selected HBC directory reads.
+* `ANTFLY_EXPERIMENT_ADAPTIVE_POSTING_READS=1` plans selected posting reads according to density.
+* `ANTFLY_EXPERIMENT_VECTOR_OPEN_PLAN=1` keeps Linux point-read advice during
+  mapped native vector admission. It hints contiguous key runs and row index
+  windows under the shared checksum budget, without spanning vector arenas.
+  Index, key, manifest and on-demand payload checks still apply.
