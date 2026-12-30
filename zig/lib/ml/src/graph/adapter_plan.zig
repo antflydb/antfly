@@ -129,6 +129,16 @@ pub const Plan = struct {
         return self.storage[0..self.len];
     }
 
+    /// Evaluation uses exactly the forward prefix of the training schedule.
+    /// The readout owns score publication as well as the optional VJP seed.
+    pub fn execution(self: *const Plan, backward: bool) []const Node {
+        const nodes = self.steps();
+        if (!backward) for (nodes, 0..) |node, i| {
+            if (node.op == .readout_vjp) return nodes[0 .. i + 1];
+        };
+        return nodes;
+    }
+
     /// Borrow the model adapter's validated names for serialization.
     pub fn exportPlan(self: *const Plan, a: std.mem.Allocator, rank: u32, projections: []const Projection) ![]u8 {
         try self.validateBindings(a, rank, projections);
@@ -178,6 +188,8 @@ test "adapter planner keeps every required upstream path" {
     try expectOps(text, &.{ .decoder, .readout_vjp, .decoder_vjp });
     const vision = try Plan.compile(a, .multimodal, .{ .vision = true });
     try expectOps(vision, &.{ .vision, .decoder, .readout_vjp, .decoder_vjp, .vision_vjp });
+    try std.testing.expectEqual(3, vision.execution(false).len);
+    try std.testing.expectEqual(5, vision.execution(true).len);
     try std.testing.expect(!vision.targets.decoder);
     try std.testing.expectEqual(4, vision.steps()[0].last_use.?);
     try std.testing.expectEqual(3, vision.steps()[1].last_use.?);

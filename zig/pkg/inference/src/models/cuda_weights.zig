@@ -715,13 +715,36 @@ pub const DeferredEmbedding = struct {
     }
 };
 
+pub const VisionSchedule = enum {
+    auto,
+    wide,
+    replay,
+
+    pub fn compact(self: VisionSchedule, qualified: bool) !bool {
+        return switch (self) {
+            .auto => qualified,
+            .wide => false,
+            .replay => if (qualified) true else error.UnsupportedCudaCapability,
+        };
+    }
+};
+
+test "Decider BF16 schedules select compact storage only on qualified hardware" {
+    try std.testing.expect(try VisionSchedule.auto.compact(true));
+    try std.testing.expect(!try VisionSchedule.auto.compact(false));
+    try std.testing.expect(!try VisionSchedule.wide.compact(true));
+    try std.testing.expect(try VisionSchedule.replay.compact(true));
+    try std.testing.expectError(error.UnsupportedCudaCapability, VisionSchedule.replay.compact(false));
+}
+
 /// Construction-only policy resolved by load admission. Never retained as a
 /// pointer or re-read from mutable process policy after the session is built.
 pub const LoadOptions = struct {
+    deployment: backend_contracts.CudaDeployment = .{},
     load_control: ?@import("../execution_control.zig").InferenceExecutionControl = null,
     // Training chooses explicitly. Serving resolves its opt-in at load time.
     decider_nf4: ?bool = null,
-    decider_bf16_training: bool = false,
+    decider_bf16_training: ?VisionSchedule = null,
     frozen_embedding: ?*DeferredEmbedding = null,
     plane_host_admission: ?cuda_load_plan.PlaneHostAdmission = null,
     bf16_host_funded: bool = false,
@@ -1033,9 +1056,10 @@ pub fn prepareWithOptions(
     if (decider_nf4 and !model_manifest.decider_declared) return error.ExpectedDeciderModel;
     const decider_fp32 = model_manifest.decider_declared and platform.env.getenvBool("ANTFLY_DECIDER_CUDA_FP32");
     if (decider_nf4 and decider_fp32) return error.IncompatibleDeciderPrecision;
-    const multimodal_bf16 = model_manifest.decider_declared and !options.decider_bf16_training and
-        platform.env.getenvBool("ANTFLY_DECIDER_CUDA_MULTIMODAL_BF16");
-    const preserve_bf16 = options.decider_bf16_training or multimodal_bf16;
+    const bf16_training = options.decider_bf16_training != null;
+    const multimodal_bf16 = model_manifest.decider_declared and !bf16_training and
+        options.deployment.multimodal_bf16;
+    const preserve_bf16 = bf16_training or multimodal_bf16;
     cuda_compute.decider.multimodal_bf16 = multimodal_bf16;
     if (preserve_bf16 and (!model_manifest.decider_declared or decider_fp32 or decider_nf4 or cuda_compute.ctx.info.compute_major < 8)) return error.IncompatibleDeciderPrecision;
     cuda_compute.decider.cuda = model_manifest.decider_declared;
@@ -1053,8 +1077,7 @@ pub fn prepareWithOptions(
     cuda_compute.decider.vision_cudnn_default = !model_manifest.decider_declared;
     // The shared multimodal graph follows the training patch and
     // normalization schedule, including byte input statistics.
-    cuda_compute.decider.vision_byte_welford = multimodal_bf16 or options.decider_bf16_training and (platform.env.getenvBool("ANTFLY_DECIDER_CUDA_VISION_BYTE_WELFORD") or
-        platform.env.getenvBool("ANTFLY_CUDA_TRAINING_BF16_VISION"));
+    cuda_compute.decider.vision_byte_welford = if (options.decider_bf16_training) |schedule| try schedule.compact(gb10) else multimodal_bf16;
     if (model_manifest.memorilla_profile != null and
         (cuda_compute.kernels.gqa_prefill_profile != .automatic or
             cuda_compute.kernels.attention_match_repeat_scratch.ptr != 0)) return error.UnsupportedMemorillaCudaPolicy;
@@ -1144,7 +1167,7 @@ pub fn prepareWithOptions(
     var resident_uploads: std.ArrayListUnmanaged(CudaResidentUpload) = .empty;
     defer resident_uploads.deinit(allocator);
     var deferred: ?struct { key: []const u8, table: *const Tensor } = null;
-    const defer_embedding = options.decider_bf16_training and model_manifest.decider_declared and options.frozen_embedding != null;
+    const defer_embedding = bf16_training and model_manifest.decider_declared and options.frozen_embedding != null;
     if (defer_embedding and options.frozen_embedding.?.owner != null) return error.InvalidCudaState;
     var it = host_weights_owner.weights.resident_weights.iterator();
     while (it.next()) |entry| {
@@ -1188,7 +1211,7 @@ pub fn prepareWithOptions(
     }
     const packed_decider = model_manifest.decider_declared and !decider_nf4 and !decider_fp32 and
         cuda_compute.ctx.info.compute_major == 12 and cuda_compute.ctx.info.compute_minor == 1 and
-        try uploadPackedDeciderWeights(cuda_compute, resident_uploads.items, preserve_bf16, if (options.decider_bf16_training) profile_io else null);
+        try uploadPackedDeciderWeights(cuda_compute, resident_uploads.items, preserve_bf16, if (bf16_training) profile_io else null);
     if (packed_decider) std.log.info("inference_model_load backend=cuda phase=packed_dense_weights weights={d} bytes={d}", .{ resident_uploads.items.len, cuda_compute.packed_dense_weight_storage.len });
     const packed_q4_mirrors = if (!packed_decider and !model_manifest.decider_declared and
         (gliner_precision == .auto or gliner_precision == .fp32) and

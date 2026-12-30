@@ -564,21 +564,68 @@ pub const Request = struct {
         checkpoints: []CT,
         states: []DecoderLayer.Saved,
 
-        pub fn marker(pass: *const Pass, frame: *Frame, a: A, c: Model, index: usize) !struct { CT, CT } {
-            const last = try frame.own(try frame.d.cb.sliceRows2D(a, pass.hidden, index, 1, c.hidden_size));
-            const final = try frame.norm(last, pass.norm, null, null, c.hidden_size, c.norm_eps, c.norm_weight_offset);
-            return .{ last, final };
-        }
-
         pub fn deinit(pass: *Pass) void {
             for (pass.states) |*state| state.block.owner.deinit();
             pass.* = undefined;
         }
     };
 
-    /// Metadata lives in the caller's request arena. Tensor ownership stays
-    /// with tape except for explicitly retained cache entries and states.
-    pub fn forward(j: Request, a: A, tape: *Frame, ids: []const i64, tensors: []const Tensor, geometry: []const projector.Geometry, layout: plan.RequestPlan, retain: bool) !Pass {
+    const Prefix = struct { hidden: CT, pos: CT, images: []Image, merger_input: ?CT, visual_rows: usize };
+    pub const Input = struct {
+        ids: []const i64,
+        tensors: []const Tensor,
+        geometry: []const projector.Geometry,
+        layout: plan.RequestPlan,
+        markers: []const i64,
+    };
+
+    /// The adapter graph owns the forward and reverse order. The readout
+    /// binding selects features, scores or a supervised input cotangent.
+    pub fn execute(j: Request, a: A, tape: *Frame, schedule: *const graph.adapters.Plan, input: Input, backward: bool, readout: anytype) !void {
+        if (schedule.input != .multimodal or input.markers.len == 0) return error.InvalidTrainingGraph;
+        var previous: i64 = -1;
+        for (input.markers) |index| {
+            if (index <= previous or index >= input.ids.len) return error.InvalidDeciderReadoutIndex;
+            previous = index;
+        }
+        var prefix: ?Prefix = null;
+        var pass: ?Pass = null;
+        defer if (pass) |*p| p.deinit();
+        var dy: ?CT = null;
+        for (schedule.execution(backward)) |node| switch (node.op) {
+            .vision => prefix = try j.encode(a, tape, input.ids, input.tensors, input.geometry, input.layout, backward),
+            .decoder => pass = try j.decode(a, tape, input.ids.len, prefix orelse return error.InvalidTrainingGraph, backward),
+            .readout_vjp => {
+                var f = Frame{ .d = j.d };
+                defer f.deinit();
+                const c = j.c;
+                const h = c.hidden_size;
+                const cb = j.d.cb;
+                const p = pass orelse return error.InvalidTrainingGraph;
+                const last = try f.alloc(input.markers.len, h);
+                for (input.markers, 0..) |index, i| {
+                    if (!try cb.copyRows2D(j.a, last, i, p.hidden, @intCast(index), 1, h)) return error.UnsupportedResidentQwenVision;
+                }
+                const final = try f.norm(last, p.norm, null, null, h, c.norm_eps, c.norm_weight_offset);
+                const seed = try readout.apply(&f, final);
+                if (!backward) continue;
+                const grad = try f.norm(last, p.norm, null, seed orelse return error.InvalidTrainingGraph, h, c.norm_eps, c.norm_weight_offset);
+                dy = try tape.own((try cb.zeroTensor(input.ids.len, h)) orelse return error.UnsupportedOperation);
+                for (input.markers, 0..) |index, i| {
+                    if (!try cb.copyRows2D(j.a, dy.?, @intCast(index), grad, i, 1, h)) return error.UnsupportedResidentQwenVision;
+                }
+            },
+            .decoder_vjp => dy = try j.decoderVjp(tape, input.layout, &pass.?, dy orelse return error.InvalidTrainingGraph),
+            .vision_vjp => try j.visionVjp(tape, input.layout, &pass.?, dy orelse return error.InvalidTrainingGraph),
+        };
+        if (backward and j.d.projection_math == .bf16) for (j.adapters) |*adapter| {
+            var scope = Frame{ .d = j.d };
+            defer scope.deinit();
+            try adapter.finishRequest(&scope);
+        };
+    }
+
+    fn encode(j: Request, a: A, tape: *Frame, ids: []const i64, tensors: []const Tensor, geometry: []const projector.Geometry, layout: plan.RequestPlan, retain: bool) !Prefix {
         if (layout.tokenCount() != ids.len or layout.visual_spans.len != geometry.len or tensors.len != geometry.len or
             (j.frozen.len != 0 and (j.frozen.len != tensors.len or j.cache == null))) return error.InvalidInputShape;
         const cb = j.d.cb;
@@ -588,7 +635,7 @@ pub const Request = struct {
         const bf16 = j.d.projection_math == .bf16;
         const pos = try positions(tape, layout.mrope_positions);
         const embedding = j.embedding_rows orelse try tape.own(try gpt.getEmbeddingWeight(cb, c));
-        var hidden = try tape.own(try cb.embeddingLookup(embedding, ids, n, h));
+        const hidden = try tape.own(try cb.embeddingLookup(embedding, ids, n, h));
         const depth = c.vision_num_hidden_layers;
         const images = try a.alloc(Image, geometry.len);
         // Attention stays image-local. The merger is a single GEMM batch
@@ -656,6 +703,15 @@ pub const Request = struct {
             if (!retain) tape.release(input);
         }
 
+        return .{ .hidden = hidden, .pos = pos, .images = images, .merger_input = merger_input, .visual_rows = visual_rows };
+    }
+
+    fn decode(j: Request, a: A, tape: *Frame, n: usize, prefix: Prefix, retain: bool) !Pass {
+        const cb = j.d.cb;
+        const c = j.c;
+        const h = c.hidden_size;
+        var hidden = prefix.hidden;
+        const pos = prefix.pos;
         const visits: usize = c.num_hidden_layers;
         const checkpoints = try a.alloc(CT, if (retain) visits else 0);
         const delta_layout = j.d.deltaLayout(n, c.qwen35_linear_num_value_heads);
@@ -699,24 +755,7 @@ pub const Request = struct {
         }
         const w = try tape.own(try gpt.getModelWeight(cb, c, "model.norm.weight"));
 
-        return .{ .hidden = hidden, .norm = w, .pos = pos, .images = images, .merger_input = merger_input, .visual_rows = visual_rows, .checkpoints = checkpoints, .states = states };
-    }
-
-    /// The marker loss has already supplied the readout cotangent.
-    /// A vision-only adapter still needs the entire frozen decoder VJP.
-    pub fn backward(j: Request, tape: *Frame, layout: plan.RequestPlan, pass: *Pass, seed_hidden: CT, schedule: *const graph.adapters.Plan) !void {
-        var dy = seed_hidden;
-        for (schedule.steps()) |node| switch (node.op) {
-            .vision, .decoder, .readout_vjp => continue,
-            .decoder_vjp => dy = try j.decoderVjp(tape, layout, pass, dy),
-            .vision_vjp => try j.visionVjp(tape, layout, pass, dy),
-        };
-        const bf16 = j.d.projection_math == .bf16;
-        if (bf16) for (j.adapters) |*adapter| {
-            var scope = Frame{ .d = j.d };
-            defer scope.deinit();
-            try adapter.finishRequest(&scope);
-        };
+        return .{ .hidden = hidden, .norm = w, .pos = pos, .images = prefix.images, .merger_input = prefix.merger_input, .visual_rows = prefix.visual_rows, .checkpoints = checkpoints, .states = states };
     }
 
     fn decoderVjp(j: Request, tape: *Frame, layout: plan.RequestPlan, pass: *Pass, seed_hidden: CT) !CT {
@@ -807,7 +846,39 @@ pub const ImageBatch = struct {
     grids: []const plan.VisionGrid,
     geometry: []const projector.Geometry,
     images: []const Tensor,
+    project: bool,
 };
+
+const Output = struct {
+    a: A,
+    dest: []f32,
+    weight: ?CT,
+    rows: usize,
+    hidden: usize,
+
+    pub fn apply(out: Output, frame: *Frame, final: CT) !?CT {
+        const values = if (out.weight) |w| try frame.publish(try frame.dot(final, w, out.rows, out.hidden, out.dest.len / out.rows, false, true)) else final;
+        const host = try frame.d.cb.toFloat32(values, out.a);
+        defer out.a.free(host);
+        @memcpy(out.dest, host);
+        return null;
+    }
+};
+
+/// Serving and training must agree on the activation and projection
+/// boundaries. Only training records a tape for attention backward.
+pub fn configureBf16(d: *kernels.Device, c: Model, backward: bool) !void {
+    if (c.vision_num_attention_heads != 0) {
+        const dim = c.vision_hidden_size / c.vision_num_attention_heads;
+        if (dim != 64 and dim != 72) return error.UnsupportedVisionGeometry;
+    }
+    d.projection_math = .bf16;
+    d.bf16_decoder = true;
+    d.bf16_vision = true;
+    d.vision_sdpa = true;
+    d.enableOnlineAttention(c.headDim(), backward);
+    try @import("../ops/cuda/cuda_compute.zig").prepareBf16SourceOperations(d.cb);
+}
 
 /// Preserve the unpadded matrix shapes and per-request recurrence of the
 /// differentiable forward. Padding and neighbouring requests must never
@@ -816,20 +887,23 @@ pub fn featureRows(cb: *ops.ComputeBackend, a: A, c: Model, batch: ImageBatch) !
     if (batch.lengths.len == 0 or batch.markers.len == 0 or batch.markers.len % batch.lengths.len != 0 or
         batch.ids.len != batch.modes.len or batch.images.len != batch.grids.len or batch.images.len != batch.geometry.len)
         return error.InvalidInputShape;
-    const cuda = @import("../ops/cuda/cuda_compute.zig");
     var d = try kernels.Device.init(cb);
     defer d.deinit();
-    d.projection_math = .bf16;
-    d.bf16_decoder = true;
-    d.bf16_vision = true;
-    d.vision_sdpa = true;
-    d.enableOnlineAttention(c.headDim(), false);
-    try cuda.prepareBf16SourceOperations(cb);
+    try configureBf16(&d, c, false);
     try d.compute.enableResidentTrainingMath();
 
     const request = Request{ .a = a, .d = &d, .c = c };
+    const schedule = try graph.adapters.Plan.compile(a, .multimodal, .{ .vision = true });
+    const decider = @import("../models/decider.zig");
+    const weight = if (batch.project) blk: {
+        const base = try cb.getWeight(decider.readout_weight);
+        defer cb.free(base);
+        break :blk try cb.tryRoundBf16F32(base) orelse return error.UnsupportedDeciderBackend;
+    } else null;
+    defer if (weight) |w| cb.free(w);
     const h = c.hidden_size;
-    const result = try a.alloc(f32, try std.math.mul(usize, batch.markers.len, h));
+    const width = if (batch.project) decider.max_options else h;
+    const result = try a.alloc(f32, try std.math.mul(usize, batch.markers.len, width));
     errdefer a.free(result);
     const questions = batch.markers.len / batch.lengths.len;
     var start: usize = 0;
@@ -844,17 +918,14 @@ pub fn featureRows(cb: *ops.ComputeBackend, a: A, c: Model, batch: ImageBatch) !
             .max_images = batch.images.len,
             .max_visual_tokens = len,
         });
-        var pass = try request.forward(arena.allocator(), &tape, batch.ids[start..][0..len], batch.images, batch.geometry, layout, false);
-        defer pass.deinit();
-        for (row * questions..(row + 1) * questions) |index| {
-            if (batch.markers[index] < 0 or batch.markers[index] >= len) return error.InvalidDeciderReadoutIndex;
-            var frame = Frame{ .d = &d };
-            defer frame.deinit();
-            _, const final = try pass.marker(&frame, a, c, @intCast(batch.markers[index]));
-            const values = try cb.toFloat32(final, a);
-            defer a.free(values);
-            @memcpy(result[index * h ..][0..h], values);
-        }
+        const out = Output{ .a = a, .dest = result[row * questions * width ..][0 .. questions * width], .weight = weight, .rows = questions, .hidden = h };
+        try request.execute(arena.allocator(), &tape, &schedule, .{
+            .ids = batch.ids[start..][0..len],
+            .tensors = batch.images,
+            .geometry = batch.geometry,
+            .layout = layout,
+            .markers = batch.markers[row * questions ..][0..questions],
+        }, false, out);
         start += len;
     }
     if (start != batch.ids.len) return error.InvalidInputShape;

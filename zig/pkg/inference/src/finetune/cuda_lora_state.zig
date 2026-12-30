@@ -25,6 +25,120 @@ const writer = @import("safetensors_checkpoint.zig");
 pub const file_name = "training_state.safetensors";
 pub const Digest = [32]u8;
 pub const Hasher = std.crypto.hash.Blake3;
+
+/// Arithmetic inputs that can change the selected dense products even for
+/// identical weights and kernel schedules. The device ordinal is immaterial.
+pub const CudaMath = struct {
+    compute_major: i32,
+    compute_minor: i32,
+    cublaslt_version: ?usize,
+
+    pub fn init(info: @import("../ops/cuda/context.zig").DeviceInfo, version: ?usize) CudaMath {
+        return .{ .compute_major = info.compute_major, .compute_minor = info.compute_minor, .cublaslt_version = version };
+    }
+
+    pub fn bind(self: CudaMath, hash: *Hasher) void {
+        hashInt(hash, i32, self.compute_major);
+        hashInt(hash, i32, self.compute_minor);
+        hashInt(hash, u64, self.cublaslt_version orelse 0);
+    }
+};
+
+test "CUDA frozen vocabulary LoRA resume binds compute capability and cuBLASLt arithmetic" {
+    const original = CudaMath.init(.{ .compute_major = 12, .compute_minor = 1 }, 130101);
+    var hash = Hasher.init(.{});
+    original.bind(&hash);
+    for ([_]CudaMath{
+        CudaMath.init(.{ .compute_major = 12, .compute_minor = 1 }, 130110),
+        CudaMath.init(.{ .compute_major = 12, .compute_minor = 0 }, 130101),
+    }) |other| {
+        var changed = Hasher.init(.{});
+        other.bind(&changed);
+        try std.testing.expect(!std.mem.eql(u8, &finish(hash), &finish(changed)));
+    }
+}
+
+/// Bind optimizer slots to the complete frozen model. The release binding
+/// validates the index separately. Hash exactly the mappings used for compute,
+/// including untargeted modules and quantization scales, once per shard.
+pub const BaseShards = struct {
+    const Part = struct {
+        name: []const u8,
+        bytes: []const u8,
+        mapped: bool = false,
+        digest: Digest = undefined,
+
+        fn less(_: void, l: Part, r: Part) bool {
+            return std.mem.lessThan(u8, l.name, r.name);
+        }
+    };
+    parts: []Part,
+
+    pub fn resolve(a: std.mem.Allocator, reader: *safetensors.ShardedReader) !BaseShards {
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        defer seen.deinit(a);
+        var parts: std.ArrayList(Part) = .empty;
+        errdefer parts.deinit(a);
+        var it = reader.index.weight_map.iterator();
+        while (it.next()) |entry| {
+            const name = entry.value_ptr.*;
+            if ((try seen.getOrPut(a, name)).found_existing) continue;
+            const source = try reader.findTensorMeta(entry.key_ptr.*);
+            try parts.append(a, .{ .name = name, .bytes = source.reader.file_bytes, .mapped = source.reader.mmap_region != null });
+        }
+        if (parts.items.len == 0) return error.MissingBaseCheckpoint;
+        std.mem.sort(Part, parts.items, {}, Part.less);
+        return .{ .parts = try parts.toOwnedSlice(a) };
+    }
+
+    pub fn deinit(self: BaseShards, a: std.mem.Allocator) void {
+        a.free(self.parts);
+    }
+
+    const workers = 6;
+    fn scan(parts: []Part, lane: usize) void {
+        var i = lane;
+        while (i < parts.len) : (i += workers) {
+            const part = &parts[i];
+            // Tensor readers normally request sparse access. A full identity
+            // scan must restore readahead, especially on cold multi-GB shards.
+            var read = @import("../util/c_file.zig").MmapRegion.SequentialRead.begin(if (part.mapped) part.bytes else null, part.bytes);
+            defer read.deinit();
+            @import("../util/sha256.zig").Sha256.hash(part.bytes, &part.digest, .{});
+        }
+    }
+
+    pub fn compute(self: BaseShards, io: std.Io) Digest {
+        var tasks: [workers - 1]?std.Io.Future(void) = @splat(null);
+        for (&tasks, 1..) |*task, lane| {
+            if (lane >= self.parts.len) break;
+            task.* = io.concurrent(scan, .{ self.parts, lane }) catch null;
+            if (task.* == null) scan(self.parts, lane);
+        }
+        scan(self.parts, 0);
+        for (&tasks) |*task| if (task.*) |*t| t.await(io);
+        var h = Hasher.init(.{});
+        h.update("sharded-weights-sha256-v1");
+        for (self.parts) |part| {
+            hashInt(&h, u64, part.name.len);
+            h.update(part.name);
+            h.update(&part.digest);
+        }
+        return finish(h);
+    }
+};
+
+test "CUDA frozen vocabulary LoRA optimizer identity covers unadapted shards" {
+    var parts = [_]BaseShards.Part{
+        .{ .name = "decoder", .bytes = "base1" },
+        .{ .name = "vision", .bytes = "fixed" },
+    };
+    const base = BaseShards{ .parts = &parts };
+    const before = base.compute(std.testing.io);
+    try std.testing.expectEqual(before, base.compute(std.testing.io));
+    parts[0].bytes = "base2";
+    try std.testing.expect(!std.mem.eql(u8, &before, &base.compute(std.testing.io)));
+}
 const Context = @import("../ops/cuda/context.zig").CudaContext;
 const all_names = [_][]const u8{
     "attention.values", "attention.adam_m", "attention.adam_v",

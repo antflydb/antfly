@@ -54,20 +54,27 @@ and evaluation splits. To train the vision tower, set `"method": "lora"`
 and `"target": "vision"` in the job below. Select the last block or
 all blocks with `vision_layers` (`last` or `all`). Set `vision_precision`
 to `bf16` for BF16 projections and keep `vision_eval` at `training`.
-To reproduce the compact GB10 path, also set both flags in the
-trainer environment before launching the job.
+Choose the BF16 schedule in the same job using `vision_schedule`.
 
-```sh
-export ANTFLY_CUDA_TRAINING_BF16_DECODER=1
-export ANTFLY_CUDA_TRAINING_BF16_VISION=1
-```
+* `auto` (default) uses compact BF16 tapes on SM 12.1 (GB10) and
+  chunk-parallel recurrence for eligible sequences. Other devices
+  retain the wider tapes.
+* `wide` keeps FP32 tapes with BF16 projection math.
+* `replay` keeps compact BF16 tapes on SM 12.1 and uses tokenwise
+  recurrent replay. This can change the training trajectory.
 
-Check `bf16_decoder` and `bf16_vision` in `report.json`. The
+Check `vision_schedule`, `bf16_decoder` and `bf16_vision` in `report.json`. The
 `delta_tensor_backwards` counter records how many backward calls used
 the generated chunk-parallel schedule. The BF16 path is experimental.
 The optional `vision_cache_mib` budget holds frozen activations per GPU.
 The [GB10 qualification](../../../../../docs/design/inference/decider-bf16-qualification.md)
 covers recurrent gradients, held-out decisions and cache tradeoffs.
+
+To serve an image-conditioned checkpoint with the BF16 vision and decoder
+forward, set `ANTFLY_DECIDER_CUDA_MULTIMODAL_BF16=1` before starting the
+server. This option requires dense weights and conflicts with forced FP32
+and NF4. The server projects the decision markers on the GPU. Training
+uses the job settings independently of the server environment.
 
 ## Training and distillation
 

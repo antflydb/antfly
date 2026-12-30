@@ -515,6 +515,26 @@ pub fn chunkPlanningSnapshotWithControl(a: std.mem.Allocator, io: std.Io, manife
 
 const LoadedModel = Runtime;
 
+/// A classifier can inherit a chat template from its decoder backbone.
+/// Typed decisions render their own prompts. Only compile that template
+/// when the classifier also exposes a generative task.
+fn needsChatTemplate(man: *const manifest_mod.ModelManifest) bool {
+    if (man.model_type == .classifier and man.hasTask("decide") and
+        !man.hasTask("chat") and !man.hasTask("generate")) return false;
+    return man.model_type != .embedder and !man.isQwen3GenerativeReranker() and
+        !man.isInkling2() and !man.isQwen4();
+}
+
+test "decision classifiers skip inherited chat templates unless serving generation" {
+    var tasks = [_][]const u8{ "decide", "generate" };
+    var man = manifest_mod.ModelManifest{ .allocator = std.testing.allocator, .model_type = .classifier, .tasks = tasks[0..1] };
+    try std.testing.expect(!needsChatTemplate(&man));
+    man.tasks = &tasks;
+    try std.testing.expect(needsChatTemplate(&man));
+    tasks[1] = "chat";
+    try std.testing.expect(needsChatTemplate(&man));
+}
+
 pub const Runtime = struct {
     /// Consumes every asset even on failure. Backend/session lifetime is
     /// established before attaching worker-borrowed shared execution state.
@@ -556,17 +576,12 @@ pub const Runtime = struct {
             managed_whisper_prompt = .{ .cache = try whisper_prompt.PromptCache.init(allocator, model_dir, if (hf_tok) |ht| ht.tokenizer() else sp_tok.?.tokenizer()), .admission = null };
         }
 
-        // Embedding checkpoints can ship their decoder backbone's chat
-        // template, but embedding execution never uses it. Qwen rerankers use
-        // their explicit scoring templates. Inkling and Qwen4 render their own prompts.
         var chat_template_failed = false;
-        const needs_chat_template = man.model_type != .embedder and
-            !man.isQwen3TextReranker() and !man.isQwen3VlReranker() and !man.isInkling2() and !man.isQwen4();
         const chat_template_source: ?[]const u8 = if (man.isLightOnOcr3())
             @import("../readers/lightonocr3.zig").chat_template
         else
             man.chat_template;
-        var chat_tmpl: ?*ChatTemplate = if (if (needs_chat_template) chat_template_source else null) |ct_source| blk2: {
+        var chat_tmpl: ?*ChatTemplate = if (if (needsChatTemplate(&man)) chat_template_source else null) |ct_source| blk2: {
             const ct = allocator.create(ChatTemplate) catch {
                 chat_template_failed = true;
                 break :blk2 null;
@@ -2419,7 +2434,9 @@ test "primary model preparation loads without a serving registry and preserves i
     const ids = try model.hf_tok.?.tokenizer().encode(a, "hello");
     defer a.free(ids);
     try std.testing.expectEqualSlices(i32, &.{1}, ids);
-    try std.testing.expectEqualDeep(original, source);
+    // The manager borrows load-time state. Check pointer identity without
+    // recursively inspecting owned weights or OS runtime internals.
+    try std.testing.expectEqual(original, source);
     const Cancel = struct {
         fn check(_: ?*anyopaque) !void {
             return error.Cancelled;

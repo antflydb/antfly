@@ -42,6 +42,10 @@ const ComputeBackend = ops.ComputeBackend;
 const CT = ops.CT;
 
 pub const layers = 40;
+pub const ple_layer = 1;
+const attention_interval = 4;
+pub const attention_count = layers / attention_interval;
+pub const recurrent_count = layers - attention_count;
 pub const hidden = 2048;
 pub const streams = 4;
 pub const residual_width = streams * hidden;
@@ -72,15 +76,71 @@ const end_of_text: i64 = 248044;
 const mrope_sections: [3]u32 = .{ 11, 11, 10 };
 
 pub fn isAttentionLayer(layer: usize) bool {
-    return layer % 4 == 3;
+    return layer % attention_interval == attention_interval - 1;
 }
 
-fn attentionIndex(layer: usize) usize {
-    return layer / 4;
+/// Checkpoint bindings, resident replay and the differentiable tape all
+/// consume this schedule. A layer is the replay boundary. PLE updates the
+/// residual before that boundary and therefore runs only once.
+pub const DecoderLayer = struct {
+    index: usize,
+    attention: bool,
+    ple: bool,
+
+    /// The ops binding releases temporary tensors. The training tape owns
+    /// its rows through reverse execution and replays this same forward.
+    pub fn forward(layer: DecoderLayer, binding: anytype, input: anytype) !@TypeOf(input) {
+        var res = input;
+        inline for (.{ false, true }) |ffn| {
+            errdefer if (ffn) binding.retire(res);
+            const mixed, const inject = try binding.mixStreams(res, ffn);
+            defer binding.retire(mixed);
+            defer binding.retire(inject);
+            const update = if (ffn)
+                try binding.feedForward(mixed)
+            else if (layer.attention)
+                try binding.attend(mixed)
+            else
+                try binding.recur(mixed);
+            defer binding.retire(update);
+            const next = try binding.addUpdate(res, inject, update, ffn);
+            if (ffn) binding.retire(res);
+            res = next;
+        }
+        return res;
+    }
+};
+
+pub const decoder_layers = blk: {
+    var schedule: [layers]DecoderLayer = undefined;
+    for (&schedule, 0..) |*layer, i| layer.* = .{ .index = i, .attention = isAttentionLayer(i), .ple = i == ple_layer };
+    break :blk schedule;
+};
+
+/// Takes ownership of the broadcast embedding and returns the live residual.
+pub fn decoderStack(binding: anytype, input: anytype) !@TypeOf(input) {
+    var res = input;
+    errdefer binding.retire(res);
+    for (decoder_layers) |layer| {
+        errdefer std.log.err("Qwen4 decoder layer {d} failed", .{layer.index});
+        if (layer.ple) {
+            const enriched = try binding.addPle(layer, res);
+            binding.retire(res);
+            res = enriched;
+        }
+        const next = try binding.block(layer, res);
+        binding.retire(res);
+        res = next;
+    }
+    return res;
 }
 
-fn recurrentIndex(layer: usize) usize {
-    return layer - layer / 4;
+pub fn attentionIndex(layer: usize) usize {
+    return layer / attention_interval;
+}
+
+pub fn recurrentIndex(layer: usize) usize {
+    return layer - attentionIndex(layer);
 }
 
 /// The on-disk quantization of `per_layer_token_embd.weight` (the PLE
@@ -307,10 +367,10 @@ pub const Sequence = struct {
     allocator: std.mem.Allocator,
     capacity: usize,
     image: ?ImageOverlay = null,
-    k_cache: [layers / 4]CT,
-    v_cache: [layers / 4]CT,
-    conv: [layers - layers / 4][2]CT,
-    recurrent: [layers - layers / 4][2]CT,
+    k_cache: [attention_count]CT,
+    v_cache: [attention_count]CT,
+    conv: [recurrent_count][2]CT,
+    recurrent: [recurrent_count][2]CT,
     /// The PLE conv input of the last ten positions, row `p % 10`.
     ple_ring: CT,
     tokens: std.ArrayList(i64) = .empty,
@@ -1020,6 +1080,50 @@ const Step = struct {
         return logits;
     }
 
+    fn retire(self: *Step, x: CT) void {
+        self.cb.free(x);
+    }
+
+    fn addPle(self: *Step, _: DecoderLayer, res: CT) !CT {
+        return self.pleChunk(res);
+    }
+
+    fn block(self: *Step, layer: DecoderLayer, res: CT) !CT {
+        trace(self.cb, self.allocator, self.pos, "res", layer.index, res);
+        const next = try layer.forward(LayerOps{ .step = self, .index = layer.index }, res);
+        if (self.framed) self.cb.decoderRuntimeStreamFrame();
+        return next;
+    }
+
+    const LayerOps = struct {
+        step: *Step,
+        index: usize,
+
+        fn retire(b: LayerOps, x: CT) void {
+            b.step.cb.free(x);
+        }
+        fn mixStreams(b: LayerOps, res: CT, comptime ffn: bool) !struct { CT, CT } {
+            const stepper = b.step;
+            const norms = if (ffn) &stepper.constants.hc_ffn_norm else &stepper.constants.hc_attn_norm;
+            const result = try stepper.mix(b.index, if (ffn) "hc_ffn" else "hc_attn", res, norms[b.index]);
+            trace(stepper.cb, stepper.allocator, stepper.pos, if (ffn) "ffn_mixed" else "attn_mixed", b.index, result.mixed);
+            return .{ result.mixed, result.inject.? };
+        }
+        fn attend(b: LayerOps, x: CT) !CT {
+            return b.step.attention(b.index, x);
+        }
+        fn recur(b: LayerOps, x: CT) !CT {
+            return b.step.recurrent(b.index, x);
+        }
+        fn feedForward(b: LayerOps, x: CT) !CT {
+            return b.step.moe(b.index, x);
+        }
+        fn addUpdate(b: LayerOps, res: CT, inject: CT, update: CT, comptime ffn: bool) !CT {
+            trace(b.step.cb, b.step.allocator, b.step.pos, if (ffn) "moe_out" else "mixer_out", b.index, update);
+            return b.step.addStreams(res, update, inject);
+        }
+    };
+
     fn forward(self: *Step) !CT {
         errdefer std.log.err("qwen4 ops: step at {d} failed", .{self.pos});
         const ids = self.seq.tokens.items[self.pos..][0..self.rows];
@@ -1036,41 +1140,10 @@ const Step = struct {
                     return error.UnsupportedQwen4ImageOverlay;
             }
         }
-        var res = try self.broadcastStreams(embedded);
-        defer self.cb.free(res);
+        const broadcast = try self.broadcastStreams(embedded);
         trace(self.cb, self.allocator, self.pos, "embed", null, embedded);
-        for (0..layers) |layer| {
-            errdefer std.log.err("qwen4 ops: in layer {d}", .{layer});
-            if (layer == 1) {
-                const next = try self.pleChunk(res);
-                self.cb.free(res);
-                res = next;
-            }
-            trace(self.cb, self.allocator, self.pos, "res", layer, res);
-            const attn = try self.mix(layer, "hc_attn", res, self.constants.hc_attn_norm[layer]);
-            trace(self.cb, self.allocator, self.pos, "attn_mixed", layer, attn.mixed);
-            defer self.cb.free(attn.mixed);
-            defer self.cb.free(attn.inject.?);
-            const update = if (isAttentionLayer(layer)) try self.attention(layer, attn.mixed) else try self.recurrent(layer, attn.mixed);
-            defer self.cb.free(update);
-            trace(self.cb, self.allocator, self.pos, "mixer_out", layer, update);
-            const after_attn = try self.addStreams(res, update, attn.inject.?);
-            self.cb.free(res);
-            res = after_attn;
-            const ffn = try self.mix(layer, "hc_ffn", res, self.constants.hc_ffn_norm[layer]);
-            defer self.cb.free(ffn.mixed);
-            defer self.cb.free(ffn.inject.?);
-            trace(self.cb, self.allocator, self.pos, "ffn_mixed", layer, ffn.mixed);
-            const moe_out = try self.moe(layer, ffn.mixed);
-            defer self.cb.free(moe_out);
-            trace(self.cb, self.allocator, self.pos, "moe_out", layer, moe_out);
-            const after_ffn = try self.addStreams(res, moe_out, ffn.inject.?);
-            self.cb.free(res);
-            res = after_ffn;
-            // The device starts on each layer while the host encodes the
-            // next, instead of idling until the frame submits.
-            if (self.framed) self.cb.decoderRuntimeStreamFrame();
-        }
+        const res = try decoderStack(self, broadcast);
+        defer self.cb.free(res);
         // Flip the recurrent layers' ping-pong parity exactly once for this
         // call, however many rows it advanced `pos` by.
         self.seq.parity = 1 - self.seq.parity;
@@ -1243,12 +1316,20 @@ test "pleTableFormatFromTensorType accepts exactly the two known PLE encodings" 
 test "Qwen4 layer kinds and state indices" {
     try built_architectures.skipUnless(.qwen4);
     var attention: usize = 0;
-    for (0..layers) |layer| {
-        if (isAttentionLayer(layer)) {
-            try std.testing.expectEqual(attention, attentionIndex(layer));
+    var recurrent: usize = 0;
+    for (decoder_layers, 0..) |layer, i| {
+        try std.testing.expectEqual(i, layer.index);
+        try std.testing.expectEqual(i == 1, layer.ple);
+        try std.testing.expectEqual(i % 4 == 3, layer.attention);
+        if (layer.attention) {
+            try std.testing.expectEqual(attention, attentionIndex(i));
             attention += 1;
-        } else try std.testing.expect(recurrentIndex(layer) < layers - layers / 4);
+        } else {
+            try std.testing.expectEqual(recurrent, recurrentIndex(i));
+            recurrent += 1;
+        }
     }
+    try std.testing.expectEqual(recurrent_count, recurrent);
     try std.testing.expectEqual(@as(usize, 10), attention);
     try std.testing.expectEqual(@as(usize, 8192), conv_channels);
 }

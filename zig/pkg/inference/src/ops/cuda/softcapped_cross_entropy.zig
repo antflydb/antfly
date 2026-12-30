@@ -86,14 +86,23 @@ pub const Module = struct {
     /// F32 logits and mean VJP, F64 targets and per-row losses. Negative
     /// targets mask padding. The caller validates unit mass before upload.
     pub fn maskedDenseVjp(self: *Module, ctx: *Context, gradient: Buffer, losses: Buffer, logits: Buffer, targets: Buffer, rows: u32, width: u32, temperature: f64) !void {
+        return self.maskedBatch(ctx, gradient, losses, logits, targets, rows, width, temperature, null);
+    }
+
+    /// A microbatch contributes to a global mean. Publish the first maximum
+    /// after the loss plane and scale the F32 seed by the global row count.
+    pub fn maskedBatch(self: *Module, ctx: *Context, gradient: Buffer, losses: Buffer, logits: Buffer, targets: Buffer, rows: u32, width: u32, temperature: f64, global_rows: ?u32) !void {
         if (rows == 0 or rows > std.math.maxInt(i32) or width == 0 or width > std.math.maxInt(u32) - 32 or !std.math.isFinite(temperature) or temperature <= 0) return error.InvalidShape;
+        if (global_rows) |total| if (total < rows) return error.InvalidShape;
         const bytes = try std.math.mul(usize, @as(usize, rows) * width, 8);
-        try buffer.validateRegions(4, .{ logits, targets, gradient, losses }, .{ bytes / 2, bytes, bytes / 2, @as(usize, rows) * 8 }, .{ 4, 8, 4, 8 }, 2);
+        const report_bytes = @as(usize, rows) * @as(usize, if (global_rows == null) 8 else 16);
+        try buffer.validateRegions(4, .{ logits, targets, gradient, losses }, .{ bytes / 2, bytes, bytes / 2, report_bytes }, .{ 4, 8, 4, 8 }, 2);
         try self.program.init(ctx);
         var addresses = [_]u64{ gradient.ptr, losses.ptr, logits.ptr, targets.ptr };
         var columns = width;
         var scale = temperature;
-        var args = [_]?*anyopaque{ &addresses[0], &addresses[1], &addresses[2], &addresses[3], &columns, &scale };
+        var denominator = global_rows orelse 0;
+        var args = [_]?*anyopaque{ &addresses[0], &addresses[1], &addresses[2], &addresses[3], &columns, &scale, &denominator };
         try self.program.launch(ctx, .masked_vjp, rows, 1, 32, &args);
     }
 

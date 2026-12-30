@@ -24,6 +24,8 @@ const Buffer = @import("../ops/cuda/buffer.zig").DeviceBuffer;
 const Module = @import("../ops/cuda/softcapped_cross_entropy.zig").Module;
 const Hash = std.crypto.hash.sha2.Sha256;
 const A = std.mem.Allocator;
+const Frame = @import("../ops/cuda/bidirectional_delta_training.zig").Frame;
+const regions = @import("ml").graph.training.regions;
 
 pub const Label = struct {
     options: usize,
@@ -56,6 +58,89 @@ pub const Label = struct {
 };
 
 const Identity = struct { features: [32]u8, targets: [32]u8 };
+
+/// Frozen classifier over resident features. The same readout plan serves
+/// sparse vocabulary and masked dense labels. Only metrics cross the stream
+/// boundary, except when the caller explicitly requests a logit capture.
+pub const Frozen = struct {
+    compute: *cuda.CudaCompute,
+    cb: *const ops.ComputeBackend,
+    weights: ops.CT,
+    width: usize,
+    hidden: usize,
+    temperature: f64,
+    plans: [2]regions.Program(regions.Readout),
+    module: Module = .{},
+
+    pub fn init(a: A, cb: *const ops.ComputeBackend, weights: []const f32, hidden: usize, temperature: f64) !Frozen {
+        if (!cb.isDirect(.cuda)) return error.ExpectedCudaBackend;
+        if (hidden == 0 or weights.len % hidden != 0 or weights.len / hidden < 2 or weights.len > std.math.maxInt(i32) or !std.math.isFinite(temperature) or temperature <= 0) return error.InvalidShape;
+        const width = weights.len / hidden;
+        const plans = [2]regions.Program(regions.Readout){ try regions.frozenReadoutPlan(a, false), try regions.frozenReadout(a) };
+        return .{ .compute = @ptrCast(@alignCast(cb.ptr)), .cb = cb, .width = width, .hidden = hidden, .temperature = temperature, .plans = plans, .weights = try cb.fromFloat32Shape(weights, &.{ @intCast(width), @intCast(hidden) }) };
+    }
+
+    pub fn deinit(self: *Frozen) void {
+        self.module.deinit(&self.compute.ctx);
+        self.cb.free(self.weights);
+    }
+
+    pub const Result = struct {
+        losses: []const f64,
+        predictions: []const f64,
+        /// Borrowed from the caller's device frame.
+        dx: ?ops.CT,
+        pub fn deinit(self: Result, a: A) void {
+            a.free(self.losses.ptr[0 .. self.losses.len * 2]);
+        }
+    };
+
+    pub fn apply(self: *Frozen, a: A, frame: *Frame, x: ops.CT, labels: []const Label, denominator: usize, capture: ?[]f32) !Result {
+        const rows = labels.len;
+        const backward = denominator != 0;
+        if (frame.d.compute != self.compute or rows == 0 or rows > std.math.maxInt(i32) or denominator > std.math.maxInt(u32)) return error.InvalidShape;
+        if (backward and denominator < rows) return error.InvalidShape;
+        if (capture) |out| if (out.len != rows * self.width) return error.InvalidShape;
+        var width: usize = 0;
+        for (labels) |label| {
+            try label.validate(self.width);
+            width = @max(width, label.options);
+        }
+        const dense = try a.alloc(f64, rows * width);
+        defer a.free(dense);
+        for (labels, 0..) |label, i| try label.pack(dense[i * width ..][0..width]);
+        const report = try a.alloc(f64, rows * 2);
+        errdefer a.free(report);
+        const c = self.compute;
+        var targets = try cuda.allocDeviceBuffer(c, dense.len * 8);
+        defer cuda.releaseDeviceBuffer(c, &targets);
+        var metrics = try cuda.allocDeviceBuffer(c, report.len * 8);
+        defer cuda.releaseDeviceBuffer(c, &metrics);
+        try cuda.copyFromHostTracked(c, targets, std.mem.sliceAsBytes(dense));
+        const w = try frame.own(try self.cb.sliceRows2D(a, self.weights, 0, width, self.hidden));
+        var logits: ops.CT = undefined;
+        var seed: ops.CT = undefined;
+        var dx: ?ops.CT = null;
+        for (self.plans[@intFromBool(backward)].steps()) |step| switch (step.op) {
+            .frozen_projection => logits = try frame.publish(try frame.dot(x, w, rows, self.hidden, width, false, true)),
+            // The masked loss overwrites every lane, including padding.
+            .zeros_like => seed = try frame.alloc(rows, width),
+            .vocabulary_loss_vjp => try self.module.maskedBatch(&c.ctx, cuda.tensorFromCt(seed).buffer, metrics, cuda.tensorFromCt(logits).buffer, targets, @intCast(rows), @intCast(width), self.temperature, @intCast(if (backward) denominator else rows)),
+            .frozen_projection_vjp => dx = try frame.publish(try frame.dot(try frame.publish(seed), w, rows, width, self.hidden, false, false)),
+            else => return error.InvalidTrainingGraph,
+        };
+        if (capture) |out| {
+            const scores = try self.cb.toFloat32(logits, a);
+            defer a.free(scores);
+            for (labels, 0..) |label, i| @memcpy(out[i * self.width ..][0..label.options], scores[i * width ..][0..label.options]);
+        }
+        try cuda.copyToHostTrackedAndSync(c, metrics, std.mem.sliceAsBytes(report));
+        for (report[0..rows], report[rows..], labels) |loss, best, label| {
+            if (!std.math.isFinite(loss) or !(best >= 0 and best < @as(f64, @floatFromInt(label.options)))) return error.NonFiniteTrainingUpdate;
+        }
+        return .{ .losses = report[0..rows], .predictions = report[rows..], .dx = dx };
+    }
+};
 
 pub const Batch = struct {
     x: ops.CT,

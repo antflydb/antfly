@@ -1,15 +1,42 @@
 # Decider BF16 training on GB10
 
-The results here predate the upstream Decider migration. See the
-[training guide](../../../zig/pkg/inference/scripts/decider/DECIDER.md#images-and-vision-lora)
-for the BF16 job settings and environment variables.
+## Checks after the Decider migration
+
+We compared the CUDA readout and the automatic compact schedule with the
+previous compact trainer on the same GB10 and CUDA libraries. Both runs
+used BF16 vision LoRA on the final vision MLP output, rank 2, alpha 4,
+a learning rate of 0.0001 and hard labels. Seven questions across four
+states included text, one image and two images. Batches of three split
+a state across updates and left one question in the last batch of each
+epoch. Two epochs gave six optimizer updates.
+
+| Checkpoint | Identical tensor files | Largest step NLL difference | Tensor scans | Backward calls | Evaluation NLL before → after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Flash v1.2 | 9/9 | 9.63 × 10⁻¹⁷ | 384 | 96 | 0.000755 → 0.000768 |
+| 27B v1.2 | 9/9 | 4.61 × 10⁻¹⁷ | 480 | 96 | 0.000473 → 0.000454 |
+
+The files include initialization, all six step snapshots with gradients,
+the exported adapter and evaluation logits. Enabling the 896 MiB frozen
+cache on Flash also reproduced all nine files and reduced the scan count
+to 326. Both checkpoints answered both evaluation questions correctly
+before and after training. This small test measures numerical agreement.
+It cannot establish a quality improvement or a throughput change.
+
+The Flash FP32 control kept the same decisions. The CUDA projection
+changed the reduction order and step NLL differed by up to 3.74 × 10⁻⁹.
+With wide BF16 tapes, both cuDNN attention and native attention matched
+all nine files from their respective pre-change controls. They produced
+different trajectories from each other. For reproducible comparisons,
+match the attention backend and CUDA libraries.
+See the [training guide](../../../zig/pkg/inference/scripts/decider/DECIDER.md#images-and-vision-lora)
+for current settings. Measurements below predate the upstream migration.
 
 ## BF16 chunk-parallel delta training
 
 Compact BF16 decoder training on SM121 defaults to `DeltaTensor` for
 D128 scans of at least 64 rows within the 256 MiB workspace cap.
-Set `ANTFLY_CUDA_TRAINING_BF16_DELTA=0` for the earlier trajectory.
-The parent BF16 precision settings are unchanged. The generated
+Set `"vision_precision": "bf16"` and `"vision_schedule": "replay"`
+in the training job for the earlier trajectory. The generated
 schedule belongs to `recurrence.delta_chunk`.
 The existing Zig/Tile family renders both scans from a common template
 and emits the triangular, pair and gradient kernels into the standalone
@@ -124,8 +151,8 @@ kernel ownership and Tile Whisper checks also passed.
 
 ### Default dispatch and replay controls
 
-The Flash checks below used the ReleaseFast trainer with the delta
-variable unset. The split and four-epoch comparisons explicitly enabled
+The Flash checks below used the ReleaseFast trainer with automatic
+selection. The split and four-epoch comparisons explicitly enabled
 the same schedule on the cached side. The document pair used automatic
 selection on both sides. Step losses, development scores and all tensor
 files were identical within each pair.
@@ -136,7 +163,7 @@ files were identical within each pair.
 | Four epochs | 12 | 0 / 896 | 192 | 0 / 116 | 15 |
 | 16 RVL-CDIP pages | 1 | 0 / 896 | 384 | 224 / 384 | 1 |
 
-With `ANTFLY_CUDA_TRAINING_BF16_DELTA=0`, the split, pair, multi-image
+With tokenwise replay, the split, pair, multi-image
 and all-module controls executed zero tensor scans and reproduced all
 12 reference losses and 24 tensor files. The schedule changes arithmetic.
 For example, the split-request development NLL was 0.00075482 under
@@ -150,7 +177,7 @@ document jobs used 512 training pages, 128 validation pages, rank
 four and 32 updates. Entries give elapsed training time and peak
 NVML process memory. Caching trades memory for less recomputation.
 These runs used the tokenwise recurrent schedule. Set
-`ANTFLY_CUDA_TRAINING_BF16_DELTA=0` to select that schedule.
+`"vision_schedule": "replay"` in a BF16 job to select that schedule.
 
 | Workload | Native zero budget | Native cached | Fused PyTorch | Fused PyTorch checkpointed |
 | --- | ---: | ---: | ---: | ---: |

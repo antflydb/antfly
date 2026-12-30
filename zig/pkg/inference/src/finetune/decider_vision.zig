@@ -18,7 +18,6 @@
 //! cache retains frozen inputs at their published precision.
 const std = @import("std");
 const built_architectures = @import("../architectures/built.zig");
-const platform = @import("antfly_platform");
 const roundBf16 = @import("antfly_tile").fexpr.roundBf16Value;
 const graph = @import("ml").graph.training;
 const train = @import("decider_training.zig");
@@ -179,8 +178,34 @@ const TokenRows = struct {
     }
 };
 
+const Frozen = @import("cuda_masked_cross_entropy.zig").Frozen;
+const Supervision = struct {
+    classifier: *Frozen,
+    a: A,
+    rows: []const Row,
+    denominator: usize,
+    capture: ?[]f32,
+    metrics: train.Metrics = .{ .nll = 0, .correct = 0, .rows = 0 },
+
+    pub fn apply(s: *Supervision, frame: *Frame, features_ct: CT) !?CT {
+        const labels = try s.a.alloc(train.Label, s.rows.len);
+        for (labels, s.rows) |*l, row| l.* = row.label();
+        const result = try s.classifier.apply(s.a, frame, features_ct, labels, s.denominator, s.capture);
+        defer result.deinit(s.a);
+        for (s.rows, labels, result.losses, result.predictions) |r, label, nll, best| {
+            const loss = train.Metrics{ .rows = 1, .nll = nll, .correct = @intFromBool(label.target == @as(usize, @intFromFloat(best))) };
+            if (r.example.text_metrics.len != 0) r.example.text_metrics[r.marker] = loss;
+            s.metrics.rows += 1;
+            s.metrics.nll += nll;
+            s.metrics.correct += loss.correct;
+        }
+        return result.dx;
+    }
+};
+
 const Job = struct {
-    backward_plan: graph.adapters.Plan,
+    schedule: graph.adapters.Plan,
+    classifier: *Frozen,
     a: A,
     io: std.Io,
     d: *kernels.Device,
@@ -245,14 +270,11 @@ const Job = struct {
         if (capture == null and ex.media.count == 0) {
             if (frozenMetrics(rows)) |result| return result;
         }
-        const cb = j.d.cb;
         var tape = Frame{ .d = j.d };
         defer tape.deinit();
-        const bf16 = j.d.projection_math == .bf16;
         const backward = denominator > 0 and ex.media.count != 0;
         const n = ex.tokens.len;
         const c = j.c;
-        const h = c.hidden_size;
         const ids = try a.alloc(i64, n);
         try prompt.packRow(&j.head.config, ex.tokens, 0, ids, try a.alloc(i64, n));
         const markers = try a.alloc(i64, example.labels.len);
@@ -278,53 +300,18 @@ const Job = struct {
         };
         // Modality and marker positions above always use the original IDs.
         if (request.embedding_rows != null) try j.token_rows.?.remap(ids);
-        var pass = try request.forward(a, &tape, ids, ex.media.tensors, geometry, layout, backward);
-        defer pass.deinit();
-        var dy: CT = undefined;
-        if (backward) {
-            const zeros = try a.alloc(f32, n * h);
-            @memset(zeros, 0);
-            dy = try upload(&tape, zeros, n, h);
-        }
-        var m = train.Metrics{ .nll = 0, .correct = 0, .rows = rows.len };
-        // Scatter the final norm adjoints at distinct question markers before
-        // running one joint decoder VJP. Text-only decisions still count in
-        // the denominator, but have no path to the vision parameters.
-        for (rows, 0..) |r, index| {
-            var f = Frame{ .d = j.d };
-            defer f.deinit();
-            const readout: usize = @intCast(markers[r.marker]);
-            const last, const final = try pass.marker(&f, j.a, c, readout);
-            const values = try cb.toFloat32(final, j.a);
-            defer j.a.free(values);
-            const label = r.label();
-            var scores: [decider.max_options]f32 = undefined;
-            var seed: [decider.max_options]f32 = undefined;
-            try j.head.applyOptions(values, 1, label.options, scores[0..label.options]);
-            if (bf16) for (scores[0..label.options]) |*v| {
-                v.* = roundBf16(v.*);
-            };
-            if (capture) |logits| @memcpy(logits[index * decider.max_options ..][0..label.options], scores[0..label.options]);
-            const loss = try train.objective(scores[0..label.options], label.options, &.{label}, j.head.config.temperature, if (backward) seed[0..label.options] else null);
-            if (example.text_metrics.len != 0) example.text_metrics[r.marker] = loss;
-            m.nll += loss.nll;
-            m.correct += loss.correct;
-            if (!backward) continue;
-            const d = try j.a.alloc(f32, h);
-            defer j.a.free(d);
-            @memset(d, 0);
-            const denom: f32 = @floatFromInt(denominator);
-            for (seed[0..label.options], 0..) |s, i| for (d, j.head.readout[i * h ..][0..h]) |*v, weight| {
-                v.* += if (bf16) roundBf16(s / denom) * weight else s * weight / denom;
-            };
-            if (bf16) for (d) |*v| {
-                v.* = roundBf16(v.*);
-            };
-            const grad = try f.norm(last, pass.norm, null, try upload(&f, d, 1, h), h, c.norm_eps, c.norm_weight_offset);
-            if (!try cb.copyRows2D(j.a, dy, readout, grad, 0, 1, h)) return error.UnsupportedResidentQwenVision;
-        }
-        if (backward) try request.backward(&tape, layout, &pass, dy, &j.backward_plan);
-        return m;
+        const indices = try a.alloc(i64, rows.len);
+        for (rows, indices) |r, *index| index.* = markers[r.marker];
+        // A partial state still contributes to the mean of the entire update.
+        var supervision = Supervision{ .classifier = j.classifier, .a = a, .rows = rows, .denominator = if (backward) denominator else 0, .capture = capture };
+        try request.execute(a, &tape, &j.schedule, .{
+            .ids = ids,
+            .tensors = ex.media.tensors,
+            .geometry = geometry,
+            .layout = layout,
+            .markers = indices,
+        }, backward, &supervision);
+        return supervision.metrics;
     }
     /// Evaluate each complete state through the same packed forward as the
     /// teacher exporter. Never replace a resident weight or its derived caches.
@@ -541,20 +528,12 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
     var d = try kernels.Device.init(cb);
     defer d.deinit();
     d.projection_math = if (bf16) .bf16 else .f32;
-    d.decoder_autograd_order = bf16 and platform.env.getenvBool("ANTFLY_DECIDER_CUDA_DECODER_AUTOGRAD_ORDER");
-    d.bf16_decoder = bf16 and platform.env.getenvBool("ANTFLY_CUDA_TRAINING_BF16_DECODER");
     const info = d.compute.ctx.info;
-    d.compact_training = d.bf16_decoder and info.compute_major == 12 and info.compute_minor == 1;
-    d.tensor_delta = d.compact_training and platform.env.getenvBoolDefault("ANTFLY_CUDA_TRAINING_BF16_DELTA", true);
-    d.bf16_vision = bf16 and platform.env.getenvBool("ANTFLY_CUDA_TRAINING_BF16_VISION");
-    const online_backward = d.bf16_decoder or platform.env.getenvBool("ANTFLY_CUDA_TRAINING_ONLINE_BF16_BACKWARD");
-    if (online_backward or platform.env.getenvBool("ANTFLY_CUDA_TRAINING_ONLINE_BF16_ATTENTION"))
-        d.enableOnlineAttention(c.headDim(), online_backward);
-    if (d.bf16_vision) {
-        const dim = c.vision_hidden_size / c.vision_num_attention_heads;
-        if (dim != 64 and dim != 72) return error.UnsupportedVisionGeometry;
-        try cuda.prepareBf16SourceOperations(cb);
-        d.vision_sdpa = true;
+    const qualified = info.compute_major == 12 and info.compute_minor == 1;
+    if (bf16 and try cfg.vision_schedule.compact(qualified)) {
+        try shared.configureBf16(&d, c, true);
+        d.compact_training = true;
+        d.tensor_delta = cfg.vision_schedule != .replay;
     } else {
         d.vision_sdpa = bf16 and d.compute.decider.gb10_vision_attention and d.compute.decider.bf16_vision_hd64 and
             c.vision_hidden_size / c.vision_num_attention_heads == 64;
@@ -568,7 +547,9 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
     defer cache.owner.deinit();
     var lookup = if (embedding.table) |t| try TokenRows.init(tmp, t.shape, c.hidden_size) else null;
     defer if (lookup) |rows| if (rows.table) |table| cb.free(table);
-    const j = Job{ .backward_plan = try graph.adapters.Plan.compile(a, .multimodal, .{ .vision = true }), .token_rows = if (lookup) |*rows| rows else null, .a = a, .io = io, .d = &d, .c = c, .tok = tok, .session = session, .head = &training_head, .adapters = adapters, .first = first, .teacher_weight = cfg.teacher_weight, .cache = &cache };
+    var classifier = try Frozen.init(a, cb, training_head.readout, training_head.hidden_size, training_head.config.temperature);
+    defer classifier.deinit();
+    const j = Job{ .classifier = &classifier, .schedule = try graph.adapters.Plan.compile(a, .multimodal, .{ .vision = true }), .token_rows = if (lookup) |*rows| rows else null, .a = a, .io = io, .d = &d, .c = c, .tok = tok, .session = session, .head = &training_head, .adapters = adapters, .first = first, .teacher_weight = cfg.teacher_weight, .cache = &cache };
     var ids = train.Digests.init(tmp);
     const global = try j.load(tmp, cfg.train_file, &ids, cfg);
     const evaluation = try j.load(tmp, cfg.eval_file, &ids, null);
@@ -657,6 +638,7 @@ pub fn run(a: A, io: std.Io, cfg: train.Config, collective: ?*parallel.Group, se
         .final_train = final_train,
         .final_eval = final_eval,
         .vision_eval = cfg.vision_eval,
+        .vision_schedule = cfg.vision_schedule,
         .attention_kernel = if (d.bf16_vision) "cuda_hsd_flash_bf16_replay" else if (d.vision_sdpa) "cuda_vision_sdpa_f32_vjp" else "cuda_f32",
         .projection_math = d.projection_math,
         .vision_byte_welford = d.compute.decider.vision_byte_welford,
@@ -934,6 +916,62 @@ fn inner(f: *Frame, x: CT, y: CT) !f64 {
     var sum: f64 = 0;
     for (xs, ys) |u, v| sum += @as(f64, u) * v;
     return sum;
+}
+
+test "Decider CUDA frozen classifier masked rows match hard and soft objectives across partial updates" {
+    try built_architectures.skipUnless(.gpt);
+    const a = std.testing.allocator;
+    var device = try @import("../graph/resident_training_fixture.zig").CudaDevice.init(a);
+    defer device.deinit();
+    var cb = device.backend.computeBackend();
+    var d = try kernels.Device.init(&cb);
+    defer d.deinit();
+    const h = 8;
+    const width = 5;
+    const labels = [_]train.Label{
+        .{ .options = 2, .target = 1 },
+        .{ .options = 4, .target = 3, .distribution = &.{ 0.7, 0.2, 0.1, 0.0 } },
+        .{ .options = 3, .target = 0 },
+    };
+    var weights: [width * h]f32 = undefined;
+    for (&weights, 0..) |*w, i| w.* = @as(f32, @floatFromInt(i)) / 64;
+    var input: [labels.len * h]f32 = @splat(0);
+    input[0] = 1;
+    input[h + 1] = -2;
+    var classifier = try Frozen.init(a, &cb, &weights, h, 0.75);
+    defer classifier.deinit();
+    inline for (.{ false, true }) |bf16| {
+        d.projection_math = if (bf16) .bf16 else .f32;
+        var f = Frame{ .d = &d };
+        defer f.deinit();
+        const x = try upload(&f, &input, labels.len, h);
+        var capture: [labels.len * width]f32 = @splat(0);
+        const result = try classifier.apply(a, &f, x, &labels, 7, &capture);
+        defer result.deinit(a);
+        const dx = try cb.toFloat32(result.dx.?, a);
+        defer a.free(dx);
+        for (labels, 0..) |label, row| {
+            var scores: [width]f32 = @splat(0);
+            var seed: [width]f32 = undefined;
+            for (0..label.options) |i| {
+                for (0..h) |j| scores[i] += input[row * h + j] * weights[i * h + j];
+            }
+            try std.testing.expectEqualSlices(f32, &scores, capture[row * width ..][0..width]);
+            const loss = try train.objective(&scores, width, &.{label}, 0.75, &seed);
+            try std.testing.expectApproxEqAbs(loss.nll, result.losses[row], 1e-12);
+            try std.testing.expectEqual(@as(f64, @floatFromInt(std.mem.indexOfMax(f32, scores[0..label.options]))), result.predictions[row]);
+            for (0..h) |j| {
+                var expected: f32 = 0;
+                for (seed, 0..) |v, i| expected += (if (bf16) roundBf16(v / 7) else v / 7) * weights[i * h + j];
+                try std.testing.expectApproxEqAbs(if (bf16) roundBf16(expected) else expected, dx[row * h + j], 1e-7);
+            }
+        }
+        const eval = try classifier.apply(a, &f, x, &labels, 0, null);
+        defer eval.deinit(a);
+        try std.testing.expectEqualSlices(f64, result.losses, eval.losses);
+        try std.testing.expect(eval.dx == null);
+        try std.testing.expectError(error.InvalidShape, classifier.apply(a, &f, x, &labels, 1, null));
+    }
 }
 
 test "Decider CUDA online BF16 attention matches masked SDPA on grouped heads and a partial key tile" {
@@ -1938,7 +1976,7 @@ test "Decider CUDA BF16 serving keeps marker indices local to unpadded requests"
     var norm = try Tensor.initFloat32(a, "model.norm.weight", &.{h}, &@as([h]f32, @splat(1)));
     defer norm.deinit();
     try device.backend.insertWeightFromTensor(try a.dupe(u8, norm.name), &norm);
-    const rows = try shared.featureRows(&cb, a, c, .{
+    var batch = shared.ImageBatch{
         .ids = &.{ 0, 1, 2, 3, 0 },
         .lengths = &.{ 3, 2 },
         .markers = &.{ 1, 2, 0, 1 },
@@ -1946,7 +1984,22 @@ test "Decider CUDA BF16 serving keeps marker indices local to unpadded requests"
         .grids = &.{},
         .geometry = &.{},
         .images = &.{},
-    });
+        .project = false,
+    };
+    const rows = try shared.featureRows(&cb, a, c, batch);
     defer a.free(rows);
     for ([_]usize{ 1, 2, 3, 0 }, 0..) |token, i| try std.testing.expectEqualSlices(f32, table[token * h ..][0..h], rows[i * h ..][0..h]);
+    var weights: [decider.max_options * h]f32 = @splat(0);
+    weights[0] = 1.003;
+    weights[h + 1] = 1.004;
+    var head = try Tensor.initFloat32(a, decider.readout_weight, &.{ decider.max_options, h }, &weights);
+    defer head.deinit();
+    try device.backend.insertWeightFromTensor(try a.dupe(u8, decider.readout_weight), &head);
+    batch.project = true;
+    const logits = try shared.featureRows(&cb, a, c, batch);
+    defer a.free(logits);
+    for (0..4) |i| {
+        try std.testing.expectEqual(rows[i * h], logits[i * decider.max_options]);
+        try std.testing.expectEqual(rows[i * h + 1] * 1.0078125, logits[i * decider.max_options + 1]);
+    }
 }

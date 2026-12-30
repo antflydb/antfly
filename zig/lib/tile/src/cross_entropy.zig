@@ -178,7 +178,7 @@ pub const cuda_source =
     \\// Keep the log-sum-exp and target gap in double precision until the VJP store.
     \\extern "C" __global__ void antfly_masked_dense_cross_entropy_warp_f32(
     \\    float* gradient, double* losses, const float* logits, const double* targets,
-    \\    unsigned width, double temperature
+    \\    unsigned width, double temperature, unsigned global_rows
     \\) {
     \\    const size_t row = (size_t)blockIdx.x * width;
     \\    const unsigned lane = threadIdx.x;
@@ -200,11 +200,25 @@ pub const cuda_source =
     \\
 ++ masked.sums ++
     \\    if (lane == 0) losses[blockIdx.x] = gap / temperature + log(sum);
+    \\    // Microbatches report the first maximum for hard-label accuracy.
+    \\    // Soft supervision can disagree with the label, so the caller
+    \\    // compares this index with the class independently of the VJP.
+    \\    if (global_rows && lane == 0) {
+    \\        unsigned best = 0;
+    \\        while (best < width && !(targets[row + best] >= 0 && logits[row + best] == peak)) ++best;
+    \\        losses[gridDim.x + blockIdx.x] = best;
+    \\    }
     \\    for (unsigned i = lane; i < width; i += 32) {
     \\        const double target = targets[row + i];
     \\        const double x = logits[row + i];
-    \\        gradient[row + i] = target < 0 ? 0.f :
-    \\            (float)((exp((x - peak) / temperature) / sum - target) / (temperature * gridDim.x));
+    \\        if (target < 0) {
+    \\            gradient[row + i] = 0.f;
+    \\        } else {
+    \\            const double delta = exp((x - peak) / temperature) / sum - target;
+    \\            gradient[row + i] = global_rows ?
+    \\                (float)(delta / temperature) / (float)global_rows :
+    \\                (float)(delta / (temperature * gridDim.x));
+    \\        }
     \\    }
     \\}
     \\

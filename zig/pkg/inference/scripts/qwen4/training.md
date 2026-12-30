@@ -319,14 +319,23 @@ trainer="$PWD/zig-out/bin/antfly-inference-qwen4-train-cuda"
 Use fresh output directories. Each published adapter contains the
 PEFT config and weights, `plan.json`, `result.json` and a checksummed
 optimizer checkpoint. Resume uses a total step count. Keep the same
-training records, rank, scope, learning rate and base. The identity
-covers the plan, head and target projection bytes, tokenized training
-inputs, images and optimizer settings. It does not hash every frozen
-expert. Ordered tiles use a separate v7 optimizer identity. Resume v6
-packed runs with `--expert-schedule packed_tiles` and v6 grouped runs
-with `--expert-schedule grouped`. Switching schedules requires a fresh
-optimizer state. Adapter weights keep
-the same PEFT layout. In the earlier decoder test, resuming
+training records, rank, scope, learning rate, expert schedule and base.
+Live training hashes every indexed weight shard, including the frozen
+experts. The scan overlaps weight loading and runs once per launch.
+The optimizer identity also covers the plan, head, target projections,
+tokenized examples, image bytes, GPU compute capability, cuBLASLt version
+and optimizer settings. Check `base_shards_blake3` and `cuda_math` in
+`result.json` when moving between machines. Switching arithmetic,
+expert schedules or repacking the base requires fresh optimizer state. Checkpoints
+written before the full-base check cannot resume. Existing PEFT adapters
+retain their layout and can still be scored or merged.
+
+The trainer preflights the training and evaluation records before the first
+update. It retains the JSONL text and a digest per example. Image bytes,
+tokenization scratch and rotary positions are released after each example.
+Changing an image in place after preflight stops training on its next use.
+
+In the earlier decoder test, resuming
 after one step reproduced the uninterrupted two-step adapter byte for
 byte. A changed learning rate was rejected.
 

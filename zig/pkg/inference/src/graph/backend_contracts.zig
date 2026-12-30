@@ -30,6 +30,20 @@ const quant_matmul = @import("quant_matmul.zig");
 /// Tensors are freed by the backend that created them.
 pub const CT = *anyopaque;
 
+/// Immutable CUDA choices shared by admission, weight loading and replay.
+/// The draft vocabulary is part of the allocation and graph contract.
+pub const CudaDeployment = struct {
+    pub const Nvfp4 = struct {
+        pub const Table = enum { upload, lazy, prefault };
+        table: ?Table = .upload,
+        q8_dense: bool = false,
+        draft: enum { none, full, shortlist } = .none,
+    };
+    nvfp4: Nvfp4 = .{},
+    planned_gguf: bool = false,
+    multimodal_bf16: bool = false,
+};
+
 pub const BackendKind = enum {
     native,
     metal,

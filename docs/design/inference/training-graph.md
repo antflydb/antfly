@@ -40,11 +40,20 @@ publishes the suffix gradient at the selected precision. A missing vision
 adjoint fails before the executor touches any gradients.
 
 The [native Qwen4 executor](../../../zig/pkg/inference/src/finetune/qwen4_live.zig)
-binds the checkpoint, tokenizer, image layout and model topology. It
-follows the compiled region order for both forward and reverse calls.
-The Decider CUDA vision trainer also consumes this region plan. Even a
-vision-only update needs the decoder input gradient. The decoder can
-discard its saved states after transferring that gradient.
+binds checkpoint weights, tokens and the image layout. The ops forward
+and the native training tape call the same Qwen4 decoder block. The
+inference binding releases temporaries after use. The tape records them
+or replays the block for backward. Checkpoint binding, adapter selection
+and speculative decode share the layer and state indices.
+
+Qwen4 and Decider CUDA vision training use `adapters.Plan.execution`.
+Evaluation ends at the readout. Even a vision-only update needs the
+decoder input gradient. The decoder can discard its saved states after
+transferring that gradient. Decider gathers the marker rows, projects
+them and seeds the decoder on device. The masked loss normalizes by the
+total question count in the optimizer batch, including questions in
+other requests. Only per-question metrics and explicitly requested
+logits return to the host from the readout.
 
 Several lowerings share this contract.
 

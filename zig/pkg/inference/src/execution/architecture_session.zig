@@ -36,6 +36,7 @@ const Tensor = @import("../backends/tensor.zig").Tensor;
 const plan_mod = @import("../plan/root.zig");
 const TensorInfo = @import("../backends/tensor.zig").TensorInfo;
 const BackendType = @import("../backends/backends.zig").BackendType;
+const cudaDeploymentFromEnvironment = @import("../backends/backends.zig").cudaDeploymentFromEnvironment;
 const InferenceExecutionControl = @import("../execution_control.zig").InferenceExecutionControl;
 const incremental_observation = @import("invocation_observation.zig");
 const bert = @import("../models/bert.zig");
@@ -762,8 +763,8 @@ pub fn createDeciderTrainingSession(a: std.mem.Allocator, model_path: []const u8
     return createCudaSessionWithRequiredProfileAndOptions(a, model_path, null, .{}, .dynamic, null, null, .auto, null, .{ .decider_nf4 = nf4 });
 }
 
-pub fn createDeciderBf16TrainingSession(a: std.mem.Allocator, io: std.Io, model_path: []const u8, embedding: ?*cuda_weights.DeferredEmbedding) !Session {
-    return createCudaSessionWithRequiredProfileAndOptions(a, model_path, null, .{}, .dynamic, null, null, .auto, null, .{ .decider_nf4 = false, .decider_bf16_training = true, .frozen_embedding = embedding, .load_control = .{ .io = io, .request_owned = false } });
+pub fn createDeciderBf16TrainingSession(a: std.mem.Allocator, io: std.Io, model_path: []const u8, schedule: cuda_weights.VisionSchedule, embedding: ?*cuda_weights.DeferredEmbedding) !Session {
+    return createCudaSessionWithRequiredProfileAndOptions(a, model_path, null, .{}, .dynamic, null, null, .auto, null, .{ .decider_nf4 = false, .decider_bf16_training = schedule, .frozen_embedding = embedding, .load_control = .{ .io = io, .request_owned = false } });
 }
 
 pub const DeciderTailShape = struct { layer: u32, hidden: u32, intermediate: u32, eps: f32 };
@@ -873,6 +874,19 @@ pub fn createCudaSessionWithKernelJitAndLoadContextAndA4bRequest(
     );
 }
 
+/// The manager may open a path without a preloaded manifest. It still owns
+/// the options used to admit the model.
+pub fn createCudaSessionWithLoadOptions(
+    allocator: std.mem.Allocator,
+    model_path: []const u8,
+    config: kernel_jit.Config,
+    load_context: kernel_jit.LoadContext,
+    a4b_request: ?backend_contracts.A4bInferenceRequest,
+    options: CudaLoadOptions,
+) !Session {
+    return createCudaSessionWithRequiredProfileAndOptions(allocator, model_path, null, config, load_context, a4b_request, null, .auto, null, options);
+}
+
 pub fn createCudaSessionWithTaskOverrideAndKernelJit(
     allocator: std.mem.Allocator,
     model_path: []const u8,
@@ -941,7 +955,7 @@ fn createCudaSessionWithRequiredProfile(
     gliner_precision: GlinerCudaPrecision,
     selected_manifest: ?*const manifest_mod.ModelManifest,
 ) !Session {
-    return createCudaSessionWithRequiredProfileAndOptions(allocator, model_path, override, config, load_context, a4b_request, required_profile_override, gliner_precision, selected_manifest, .{});
+    return createCudaSessionWithRequiredProfileAndOptions(allocator, model_path, override, config, load_context, a4b_request, required_profile_override, gliner_precision, selected_manifest, .{ .deployment = cudaDeploymentFromEnvironment() });
 }
 
 fn createCudaSessionWithRequiredProfileAndOptions(
@@ -8613,16 +8627,9 @@ fn runDeciderReadout(
         if (comptime !built.has(.gpt)) return built.notBuilt(.gpt);
         break :blk try decider_decoder.jointLogits(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, batch, seq_len, readout_index, head.readout);
     } else blk: {
-        const hidden_rows = try deciderReadoutRows(self, cb, allocator, input_ids, attention_mask, shape, readout_index, images[0..image_count], false, null);
-        defer allocator.free(hidden_rows);
-        decider_mod.trace.mark("backbone forward");
-        const values = try allocator.alloc(f32, rows * decider_mod.max_options);
-        errdefer allocator.free(values);
-        if (image_count != 0 and decider_decoder.multimodalBf16(cb))
-            try head.applyBf16(hidden_rows, rows, values)
-        else
-            try head.apply(hidden_rows, rows, values);
-        break :blk values;
+        if (std.meta.activeTag(self.arch_config) != .gpt or cb.kind() != .cuda) return error.UnsupportedDeciderImages;
+        if (comptime !built.has(.gpt)) return built.notBuilt(.gpt);
+        break :blk try decider_decoder.imageRows(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, batch, readout_index, images[0..image_count], false, null, true);
     };
     errdefer allocator.free(logits);
     decider_mod.trace.mark("readout head");
@@ -8742,7 +8749,7 @@ fn deciderReadoutRows(self: *ArchSession, cb: *ops.ComputeBackend, allocator: st
     if (images.len > 0) {
         if (std.meta.activeTag(self.arch_config) != .gpt or cb.kind() != .cuda) return error.UnsupportedDeciderImages;
         if (comptime !built.has(.gpt)) return built.notBuilt(.gpt);
-        return decider_decoder.imageFeatureRows(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, shape[0], readout_index, images, last_ffn_input, projections);
+        return decider_decoder.imageRows(cb, allocator, self.arch_config.gpt, input_ids, attention_mask, shape[0], readout_index, images, last_ffn_input, projections, false);
     }
     switch (self.arch_config) {
         .gpt => |cfg| {
@@ -22870,7 +22877,7 @@ pub fn createSessionFromManifest(
     precision: ?GlinerCudaPrecision,
     allow_unqualified_precision: bool,
 ) !Session {
-    return createSessionFromManifestWithCudaOptions(allocator, model_path, manifest, backend, jit, load_context, a4b, precision, allow_unqualified_precision, .{});
+    return createSessionFromManifestWithCudaOptions(allocator, model_path, manifest, backend, jit, load_context, a4b, precision, allow_unqualified_precision, .{ .deployment = if (backend == .cuda) cudaDeploymentFromEnvironment() else .{} });
 }
 
 pub const CudaLoadOptions = cuda_weights.LoadOptions;
@@ -22904,7 +22911,7 @@ pub fn createSessionFromManifestWithCudaOptions(
         if (comptime !built.has(.qwen4)) return built.notBuilt(.qwen4);
         if (backend != .cuda or !manifest.hasQwen4CudaWeights() or jit.qualified_profile_path != null or a4b != null or precision != null) return error.UnsupportedBackend;
         if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
-        return @import("../architectures/qwen4_session.zig").Runtime.load(allocator, manifest);
+        return @import("../architectures/qwen4_session.zig").Runtime.load(allocator, manifest, cuda_options.deployment);
     }
     if (manifest.isInkling2()) {
         if (comptime !built.has(.inkling2)) return built.notBuilt(.inkling2);
@@ -23267,6 +23274,7 @@ test "Decider CUDA qualification admits the supported decoder geometry and rejec
 }
 
 test "Decider CUDA managed residency preserves the NF4 expansion reserve" {
+    try built.skipUnless(.gpt);
     if (comptime !build_options.enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var device = try @import("../graph/resident_training_fixture.zig").CudaDevice.init(a);

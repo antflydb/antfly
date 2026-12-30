@@ -52,6 +52,8 @@ pub const Config = struct {
     vision_eval: enum { training, inference } = .training,
     /// Opt in to BF16 projections and cotangents for joint vision LoRA.
     vision_precision: enum { default, bf16 } = .default,
+    /// The automatic BF16 plan selects compact tapes on qualified hardware.
+    vision_schedule: @import("../models/cuda_weights.zig").VisionSchedule = .auto,
     rank: u32 = 8,
     alpha: f32 = 16,
     epochs: u32 = 3,
@@ -71,6 +73,7 @@ pub const Config = struct {
         if (self.epochs == 0 or self.batch_size == 0 or !std.math.isFinite(rate) or rate <= 0 or self.output_dir.len == 0) return error.InvalidDeciderTrainingConfig;
         if (self.method != .readout and (self.rank == 0 or !std.math.isFinite(self.alpha) or self.alpha <= 0)) return error.InvalidDeciderAdapterConfig;
         if (self.target == .vision and self.method != .lora) return error.VisionTargetRequiresLora;
+        if (self.vision_precision != .bf16 and self.vision_schedule != .auto) return error.IncompatibleDeciderPrecision;
         if (self.vision_precision == .bf16) {
             if (self.target != .vision) return error.VisionSettingsRequireVisionTarget;
             // The serving session uses FP16 decoder projections. Evaluating
@@ -317,7 +320,7 @@ pub fn run(a: A, io: std.Io, cfg: Config) !void {
     var embedding = @import("../models/cuda_weights.zig").DeferredEmbedding{};
     defer embedding.deinit();
     var session = if (cfg.vision_precision == .bf16)
-        try factory.createDeciderBf16TrainingSession(a, io, cfg.model_dir, if (cfg.vision_eval == .training) &embedding else null)
+        try factory.createDeciderBf16TrainingSession(a, io, cfg.model_dir, cfg.vision_schedule, if (cfg.vision_eval == .training) &embedding else null)
     else
         try factory.createDeciderTrainingSession(a, cfg.model_dir, cfg.method == .qlora);
     defer session.close();
@@ -484,10 +487,15 @@ test "Decider CUDA rejects incompatible vision training settings before loading 
     cfg.target = .vision;
     cfg.method = .lora;
     try cfg.validate();
+    cfg.vision_schedule = .wide;
+    try std.testing.expectError(error.IncompatibleDeciderPrecision, cfg.validate());
     cfg.vision_precision = .bf16;
     try std.testing.expectError(error.IncompatibleDeciderPrecision, cfg.validate());
     cfg.vision_eval = .training;
     try cfg.validate();
+    cfg.vision_schedule = .replay;
+    try cfg.validate();
+    cfg.vision_schedule = .auto;
     cfg.target = .decision;
     try std.testing.expectError(error.VisionSettingsRequireVisionTarget, cfg.validate());
     cfg.vision_precision = .default;

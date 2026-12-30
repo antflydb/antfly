@@ -20,6 +20,7 @@ const A = std.mem.Allocator;
 const Tape = native.Tape;
 const Row = native.Row;
 const Bank = @import("adapter_bindings.zig").Bank;
+const decoder_ops = @import("../architectures/qwen4_ops.zig");
 const tokens = @import("../architectures/qwen4_graph.zig");
 const session = @import("../architectures/qwen4_session.zig");
 const vision = @import("../architectures/qwen4_vision.zig");
@@ -47,6 +48,17 @@ const Example = struct {
     labels: []const i32,
     angles: []const f32,
     visual: ?vision.PromptWithImage,
+
+    fn fingerprint(ex: Example) state.Digest {
+        var hash = state.Hasher.init(.{});
+        state.hashInt(&hash, u64, ex.ids.len);
+        hash.update(std.mem.sliceAsBytes(ex.ids));
+        state.hashInt(&hash, u64, ex.labels.len);
+        hash.update(std.mem.sliceAsBytes(ex.labels));
+        if (ex.visual) |v| hash.update(v.image_bytes);
+        return state.finish(hash);
+    }
+
     fn prepare(a: A, io: std.Io, tok: Tokenizer, line: []const u8, path: []const u8, images: bool, generating: bool) !Example {
         const r = try std.json.parseFromSliceLeaky(Record, a, line, .{});
         if (r.messages.len < @as(usize, if (generating) 1 else 2) or images != (r.image != null)) return error.InvalidTrainingConversation;
@@ -97,6 +109,61 @@ const Example = struct {
         return .{ .ids = ids, .labels = labels, .visual = visual, .angles = angles };
     }
 };
+
+/// Keep only the bounded manifest and a digest per row. Patch data, images,
+/// tokenization scratch and rotary tables belong to one invocation. Preflight
+/// both splits before the first update, then reject changed inputs on use.
+const Dataset = struct {
+    const Entry = struct { line: []const u8, digest: state.Digest };
+    io: std.Io,
+    tok: Tokenizer,
+    path: []const u8,
+    images: bool,
+    generating: bool,
+    entries: []const Entry,
+
+    fn open(a: A, scratch: A, io: std.Io, tok: Tokenizer, path: []const u8, images: bool, generating: bool) !Dataset {
+        const data = try Dir.cwd().readFileAlloc(io, path, a, .limited(64 << 20));
+        var lines = std.mem.tokenizeScalar(u8, data, '\n');
+        var count: usize = 0;
+        while (lines.next() != null) count += 1;
+        const entries = try a.alloc(Entry, count);
+        lines.reset();
+        for (entries) |*entry| {
+            var arena = std.heap.ArenaAllocator.init(scratch);
+            defer arena.deinit();
+            const line = lines.next().?;
+            const ex = try Example.prepare(arena.allocator(), io, tok, line, path, images, generating);
+            entry.* = .{ .line = line, .digest = ex.fingerprint() };
+        }
+        return .{ .io = io, .tok = tok, .path = path, .images = images, .generating = generating, .entries = entries };
+    }
+
+    fn get(ds: Dataset, a: A, index: usize) !Example {
+        const entry = ds.entries[index];
+        const ex = try Example.prepare(a, ds.io, ds.tok, entry.line, ds.path, ds.images, ds.generating);
+        if (!std.mem.eql(u8, &entry.digest, &ex.fingerprint())) return error.TrainingInputChanged;
+        return ex;
+    }
+};
+
+test "CUDA frozen vocabulary LoRA input identity covers same-size image and label edits" {
+    try @import("../architectures/built.zig").skipUnless(.qwen4);
+    var ex = Example{
+        .ids = &.{ 1, 2 },
+        .labels = &.{3},
+        .angles = &.{},
+        .visual = .{ .ids = &.{}, .image_bytes = "abc", .plan = undefined, .grid = undefined },
+    };
+    const before = ex.fingerprint();
+    ex.visual.?.image_bytes = "abd";
+    try std.testing.expect(!std.mem.eql(u8, &before, &ex.fingerprint()));
+    ex.visual.?.image_bytes = "abc";
+    try std.testing.expectEqual(before, ex.fingerprint());
+    ex.labels = &.{4};
+    try std.testing.expect(!std.mem.eql(u8, &before, &ex.fingerprint()));
+}
+
 const Block = struct {
     t: *Tape,
     bank: *Bank,
@@ -145,21 +212,59 @@ const Block = struct {
         base: []const u8,
         bank: *Bank,
         ex: Example,
-        index: usize,
+        layer: decoder_ops.DecoderLayer,
         pub fn forward(op: @This(), t: *Tape, input: Row) !Row {
             const layer = Block{ .t = t, .bank = op.bank, .base = op.base };
-            const ex = op.ex;
-            const i = op.index;
-            var res = input;
-            const att = try layer.child("attn_hyper_connection.");
-            const h, const normed = try att.mix(res);
-            const mixed = if (@import("../architectures/qwen4_ops.zig").isAttentionLayer(i)) try (try layer.child("self_attn.")).attention(h, ex) else try (try layer.child("linear_attn.")).recurrent(h);
-            res = try att.inject(res, normed, mixed);
-            const ffn = try layer.child("mlp_hyper_connection.");
-            const ff, const nf = try ffn.mix(res);
-            return ffn.inject(res, nf, try (try layer.child("mlp.")).moe(ff));
+            return op.layer.forward(LayerOps{
+                .layer = layer,
+                .att = try layer.child("attn_hyper_connection."),
+                .ffn = try layer.child("mlp_hyper_connection."),
+                .ex = op.ex,
+            }, input);
         }
     };
+
+    const LayerOps = struct {
+        layer: Block,
+        att: Block,
+        ffn: Block,
+        ex: Example,
+
+        pub fn retire(_: LayerOps, _: Row) void {}
+        pub fn mixStreams(b: LayerOps, res: Row, comptime ffn: bool) !struct { Row, Row } {
+            return (if (ffn) b.ffn else b.att).mix(res);
+        }
+        pub fn attend(b: LayerOps, x: Row) !Row {
+            return (try b.layer.child("self_attn.")).attention(x, b.ex);
+        }
+        pub fn recur(b: LayerOps, x: Row) !Row {
+            return (try b.layer.child("linear_attn.")).recurrent(x);
+        }
+        pub fn feedForward(b: LayerOps, x: Row) !Row {
+            return (try b.layer.child("mlp.")).moe(x);
+        }
+        pub fn addUpdate(b: LayerOps, res: Row, normalized: Row, update: Row, comptime ffn: bool) !Row {
+            return (if (ffn) b.ffn else b.att).inject(res, normalized, update);
+        }
+    };
+
+    const Stack = struct {
+        root: Block,
+        ex: Example,
+
+        pub fn retire(_: Stack, _: Row) void {}
+        fn layer(s: Stack, index: usize) !Block {
+            return s.root.child(try std.fmt.allocPrint(s.root.t.a, "layers.{d}.", .{index}));
+        }
+        pub fn addPle(s: Stack, spec: decoder_ops.DecoderLayer, res: Row) !Row {
+            return (try (try s.layer(spec.index)).child("ple.")).ple(res, s.ex.ids);
+        }
+        pub fn block(s: Stack, spec: decoder_ops.DecoderLayer, res: Row) !Row {
+            const b = try s.layer(spec.index);
+            return b.t.region(res, DecoderLayer{ .base = b.base, .bank = b.bank, .ex = s.ex, .layer = spec });
+        }
+    };
+
     fn image(m: Block, bytes: []const u8) !Row {
         const t = m.t;
         const a = t.a;
@@ -292,7 +397,6 @@ const Block = struct {
     }
     fn decoder(m: Block, ex: Example, visual: ?Row) !Row {
         const t = m.t;
-        const a = t.a;
         const embeds = try m.raw("embed_tokens.weight", 248320 * 2048 * 2);
         const inputs = try t.zeros(ex.ids.len * 2048);
         for (ex.ids, 0..) |token, i| {
@@ -306,13 +410,7 @@ const Block = struct {
             if (span.token_count * 2048 != img.n) return error.InvalidImageShape;
             try t.splice(img, x, span.token_offset * 2048);
         }
-        var res = try t.repeat(x, 8192, 2048);
-        for (0..40) |i| {
-            const layer = try m.child(try std.fmt.allocPrint(a, "layers.{d}.", .{i}));
-            errdefer std.log.err("decoder layer {d}", .{i});
-            if (i == 1) res = try (try layer.child("ple.")).ple(res, ex.ids);
-            res = try t.region(res, DecoderLayer{ .base = layer.base, .bank = m.bank, .ex = ex, .index = i });
-        }
+        const res = try decoder_ops.decoderStack(Stack{ .root = m, .ex = ex }, try t.repeat(x, decoder_ops.residual_width, decoder_ops.hidden));
         const rows = @max(1, ex.labels.len);
         const last = res.sub((ex.ids.len - rows) * 8192, rows * 8192);
         return (try (try m.child("hyper_connection_mixer.")).mix(last))[0];
@@ -329,7 +427,7 @@ fn execute(a: A, bank: *Bank, bound: plans.Bound, ex: Example, losses: ?*Buffer,
     var image: ?Row = null;
     var hidden: ?Row = null;
     var stats = Metrics{ .labels = ex.labels.len, .records = 1 };
-    for (bound.plan.steps()) |step| switch (step.op) {
+    for (bound.plan.execution(training)) |step| switch (step.op) {
         .vision => image = try (Block{ .t = &encoder, .bank = bank, .base = "model.visual." }).image(ex.visual.?.image_bytes),
         .decoder => hidden = try (Block{ .t = &trunk, .bank = bank, .base = "model.language_model." }).decoder(ex, image),
         .readout_vjp => {
@@ -372,8 +470,8 @@ fn execute(a: A, bank: *Bank, bound: plans.Bound, ex: Example, losses: ?*Buffer,
             if (!std.math.isFinite(stats.nll)) return error.NonfiniteLoss;
             stats.exact = @intFromBool(stats.correct == stats.labels);
         },
-        .decoder_vjp => if (training) try trunk.backward(),
-        .vision_vjp => if (training) try encoder.backward(),
+        .decoder_vjp => try trunk.backward(),
+        .vision_vjp => try encoder.backward(),
     };
     return stats;
 }
@@ -423,7 +521,8 @@ fn loadIdentity(io: std.Io, a: A, bank: *Bank, base: @import("qwen4_head.zig").H
         defer arena.deinit();
         defer bank.engine.finishInvocation();
         var tape = Tape{ .a = arena.allocator(), .e = bank.engine, .record = false };
-        for (0..40) |i| {
+        for (decoder_ops.decoder_layers) |spec| {
+            const i = spec.index;
             const block = Block{ .t = &tape, .bank = bank, .base = try std.fmt.allocPrint(tape.a, "model.language_model.layers.{d}.mlp.", .{i}) };
             _ = try block.expertBank();
         }
@@ -482,11 +581,14 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     defer man.deinit();
     const hf = try @import("inference_hf_tokenizer").HfTokenizer.loadFromDir(init.gpa, .cwd(), io, man.tokenizer_json_path orelse return error.MissingTokenizer);
     defer hf.deinitSelf();
-    const data = try Dir.cwd().readFileAlloc(io, data_path, a, .limited(64 << 20));
-    var lines = std.mem.tokenizeScalar(u8, data, '\n');
-    var examples: std.ArrayList(Example) = .empty;
-    while (lines.next()) |line| try examples.append(a, try Example.prepare(a, io, hf.tokenizer(), line, data_path, bound.plan.targets.vision, generating));
-    if (examples.items.len == 0) return error.EmptyTrainingBatch;
+    const tok = hf.tokenizer();
+    const examples = try Dataset.open(a, init.gpa, io, tok, data_path, bound.plan.targets.vision, generating);
+    if (examples.entries.len == 0) return error.EmptyTrainingBatch;
+    const validation = if (eval_path) |file| blk: {
+        const ds = try Dataset.open(a, init.gpa, io, tok, file, bound.plan.targets.vision, false);
+        if (ds.entries.len == 0) return error.EmptyEvaluationBatch;
+        break :blk ds;
+    } else null;
     var ctx = try @import("../ops/cuda/context.zig").CudaContext.initDefault();
     defer ctx.deinit();
     var blas = try @import("../ops/cuda/cublaslt.zig").CublasLt.open(&ctx);
@@ -507,30 +609,39 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     defer bank.deinit();
     if (generating and std.mem.eql(u8, output, "-")) {
         bank.params.clearRetainingCapacity();
-        return generate(init, &bank, bound, examples.items, hf.tokenizer(), limit);
+        return generate(init, &bank, bound, examples, limit);
     }
+    // Only optimizer state requires the complete frozen base. Resolve files on
+    // the reader's owning thread, then overlap hashing with expert uploads.
+    const shards = if (adapter == null) try state.BaseShards.resolve(init.gpa, base.shards) else null;
+    defer if (shards) |s| s.deinit(init.gpa);
+    var pending: ?std.Io.Future(state.Digest) = if (shards) |s| io.concurrent(state.BaseShards.compute, .{ s, io }) catch null else null;
+    defer if (pending) |*task| {
+        _ = task.await(io);
+    };
     // Materialize the identity before running a forward or mutating any optimizer state.
     const digest, const projections = try loadIdentity(io, init.gpa, &bank, base, bound);
-    const tok = hf.tokenizer();
     if (adapter) |meta| {
         if (!std.mem.eql(u8, meta.base_head_sha256, &digest)) return error.BaseHeadMismatch;
         if (!std.mem.eql(u8, meta.base_projection_sha256, &projections)) return error.BaseProjectionMismatch;
         try bank.read(io, output, false);
-        if (generating) return generate(init, &bank, bound, examples.items, tok, limit);
-        const report = try evaluate(init.gpa, &bank, bound, examples.items, tok);
+        if (generating) return generate(init, &bank, bound, examples, limit);
+        const report = try evaluate(init.gpa, &bank, bound, examples);
         const result = try std.json.Stringify.valueAlloc(a, report, .{});
         try std.Io.File.stdout().writeStreamingAll(io, result);
         return;
     }
     var stage = try @import("checkpoint_publication.zig").OwnedStagingDir.forNewOutput(init.gpa, io, output);
     defer stage.deinit();
-    var validation: std.ArrayList(Example) = .empty;
-    if (eval_path) |file| {
-        var eval = std.mem.tokenizeScalar(u8, try Dir.cwd().readFileAlloc(io, file, a, .limited(64 << 20)), '\n');
-        while (eval.next()) |line| try validation.append(a, try Example.prepare(a, io, tok, line, file, bound.plan.targets.vision, false));
-        if (validation.items.len == 0) return error.EmptyEvaluationBatch;
-    }
+    const frozen = if (pending) |*task| task.await(io) else shards.?.compute(io);
+    pending = null;
     var hash = state.Hasher.init(.{});
+    hash.update("full-base-v1");
+    hash.update(&frozen);
+    // The same expert schedule can select different dense products across
+    // cuBLASLt versions. A changed reduction order alters the next update.
+    const math = state.CudaMath.init(ctx.info, blas.version);
+    math.bind(&hash);
     hash.update(switch (e.expert_schedule) {
         .auto => unreachable,
         .ordered_tiles => "adapter-adamw-clip-1-ordered-v7",
@@ -541,24 +652,16 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     hash.update(&projections);
     hash.update(bound.json);
     state.hashInt(&hash, u32, @bitCast(rate));
-    for (examples.items) |ex| {
-        state.hashInt(&hash, u64, ex.ids.len);
-        hash.update(std.mem.sliceAsBytes(ex.ids));
-        state.hashInt(&hash, u64, ex.labels.len);
-        hash.update(std.mem.sliceAsBytes(ex.labels));
-        if (ex.visual) |v| {
-            state.hashInt(&hash, u64, v.image_bytes.len);
-            hash.update(v.image_bytes);
-        }
-    }
+    for (examples.entries) |entry| hash.update(&entry.digest);
     const identity = state.finish(hash);
     const completed = if (restart) |file| try bank.checkpoint(io, file, @intCast(steps), identity, true) else 0;
-    const before = try evaluate(init.gpa, &bank, bound, validation.items, tok);
+    const before = try evaluate(init.gpa, &bank, bound, validation);
     const update_window = try @import("cuda_training_window.zig").Window.begin(&ctx);
     for (completed..steps) |step| {
         var arena = std.heap.ArenaAllocator.init(init.gpa);
         defer arena.deinit();
-        var d = Step{ .a = arena.allocator(), .ex = examples.items[step % examples.items.len], .bank = &bank, .bound = bound, .step = step + 1, .lr = rate };
+        const ex = try examples.get(arena.allocator(), step % examples.entries.len);
+        var d = Step{ .a = arena.allocator(), .ex = ex, .bank = &bank, .bound = bound, .step = step + 1, .lr = rate };
         // Success drains the stream with the post-update metrics.
         errdefer bank.engine.finishInvocation();
         const r = try (Graph.Update{}).executeResident(&d);
@@ -566,7 +669,7 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     }
 
     try update_window.finish(&ctx, steps - completed);
-    const after = try evaluate(init.gpa, &bank, bound, validation.items, tok);
+    const after = try evaluate(init.gpa, &bank, bound, validation);
     const out = stage.path;
     try bank.download();
     try writer.save(a, try std.fs.path.join(a, &.{ out, "adapter_model.safetensors" }), bank.tensors);
@@ -576,17 +679,18 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     for (modules, bound.projections) |*dest, p| dest.* = p.module;
     const config = try std.json.Stringify.valueAlloc(a, .{ .base_model_name_or_path = path, .peft_type = "LORA", .task_type = "CAUSAL_LM", .r = rank, .lora_alpha = rank, .bias = "none", .lora_dropout = 0, .inference_mode = true, .target_modules = modules }, .{});
     inline for (.{ "adapter_config.json", "plan.json" }, .{ config, bound.json }) |file, bytes| try Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ out, file }), .data = bytes });
-    try @import("cuda_lora_checkpoint.zig").writeResult(a, io, out, .{ .scope = scope, .rank = rank, .base_head_sha256 = &digest, .base_projection_sha256 = &projections, .steps = steps, .resumed_from = completed, .activations = activations, .expert_schedule = e.expert_schedule, .learning_rate = rate, .parameters = bank.values.len, .active = bank.active_b, .active_a = bank.active_a, .cuda = e.metrics, .device_peak_bytes = ctx.device_allocations.snapshot().physical_peak, .before = before, .after = after, .reload_exact = true });
+    try @import("cuda_lora_checkpoint.zig").writeResult(a, io, out, .{ .scope = scope, .rank = rank, .base_head_sha256 = &digest, .base_projection_sha256 = &projections, .base_shards_blake3 = &std.fmt.bytesToHex(frozen, .lower), .cuda_math = math, .steps = steps, .resumed_from = completed, .activations = activations, .expert_schedule = e.expert_schedule, .learning_rate = rate, .parameters = bank.values.len, .active = bank.active_b, .active_a = bank.active_a, .cuda = e.metrics, .device_peak_bytes = ctx.device_allocations.snapshot().physical_peak, .before = before, .after = after, .reload_exact = true });
     try stage.publish(output);
 }
 const state = @import("cuda_lora_state.zig");
-fn evaluate(a: A, bank: *Bank, bound: plans.Bound, examples: []const Example, tok: Tokenizer) !?Metrics {
-    if (examples.len == 0) return null;
+fn evaluate(a: A, bank: *Bank, bound: plans.Bound, dataset: ?Dataset) !?Metrics {
+    const examples = dataset orelse return null;
     var total = Metrics{};
-    for (examples) |ex| {
+    for (0..examples.entries.len) |i| {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
-        const r = try execute(arena.allocator(), bank, bound, ex, null, tok, null);
+        const ex = try examples.get(arena.allocator(), i);
+        const r = try execute(arena.allocator(), bank, bound, ex, null, examples.tok, null);
         inline for (@typeInfo(Metrics).@"struct".field_names) |field| @field(total, field) += @field(r, field);
     }
     total.nll /= @as(f64, @floatFromInt(total.labels));
@@ -611,8 +715,11 @@ fn readAdapterMetadata(a: A, io: std.Io, dir: []const u8, bound: plans.Bound) !A
 
 // Greedy qualification path. Re-prefill each step so generation exercises
 // exactly the same plan, visual splice and position IDs as the loss.
-fn generate(init: std.process.Init, bank: *Bank, bound: plans.Bound, examples: []const Example, tok: Tokenizer, limit: usize) !void {
-    for (examples) |prompt| {
+fn generate(init: std.process.Init, bank: *Bank, bound: plans.Bound, examples: Dataset, limit: usize) !void {
+    for (0..examples.entries.len) |i| {
+        var row = std.heap.ArenaAllocator.init(init.gpa);
+        defer row.deinit();
+        const prompt = try examples.get(row.allocator(), i);
         if (prompt.ids.len + limit - 1 > 256) return error.TrainingPrefixTooLong;
         var ids: [257]i32 = undefined;
         @memcpy(ids[0..prompt.ids.len], prompt.ids);
@@ -636,7 +743,7 @@ fn generate(init: std.process.Init, bank: *Bank, bound: plans.Bound, examples: [
         var result = std.heap.ArenaAllocator.init(init.gpa);
         defer result.deinit();
         const a = result.allocator();
-        const content = if (reply.len == 0) "" else try tok.decode(a, reply);
+        const content = if (reply.len == 0) "" else try examples.tok.decode(a, reply);
         const json = try std.json.Stringify.valueAlloc(a, .{ .ids = reply, .text = content, .stop = stop }, .{});
         try std.Io.File.stdout().writeStreamingAll(init.io, json);
         try std.Io.File.stdout().writeStreamingAll(init.io, "\n");

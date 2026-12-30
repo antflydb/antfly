@@ -57,10 +57,6 @@ pub fn matchesRelease(a: std.mem.Allocator, man: *const Manifest) bool {
 pub const draft_attention_slot = 3;
 pub const draft_bytes = 256 * 3 * 2048 * 512 * 2 + (128 << 20);
 
-pub fn draftRequested() bool {
-    return @import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_CUDA_MTP");
-}
-
 pub const rows_per_shard = 1250028;
 const table_shards = 128;
 pub const table_rows = table_shards * rows_per_shard;
@@ -68,12 +64,7 @@ pub const table_bytes: usize = table_rows * 128;
 const Bank = @import("../ops/cuda/mapped_readonly_bank.zig").Bank;
 const process_budget = &@import("../ops/cuda/allocation_budget.zig").process_device_allocations;
 
-pub const TablePlacement = enum { upload, lazy, prefault };
-
-pub fn tablePlacement() !TablePlacement {
-    const raw = @import("antfly_platform").env.getenv("ANTFLY_QWEN4_CUDA_PLE") orelse return .upload;
-    return std.meta.stringToEnum(TablePlacement, raw) orelse error.InvalidTablePlacement;
-}
+const Options = @import("../graph/backend_contracts.zig").CudaDeployment.Nvfp4;
 
 pub fn mappedTableBudget() usize {
     // Independent page-aligned mappings can include partial pages at both ends.
@@ -471,14 +462,15 @@ const Loader = struct {
 };
 
 pub fn load(a: std.mem.Allocator, arena: std.mem.Allocator, man: *const Manifest, gpu: *Device) !Weights {
-    return loadDense(a, arena, man, gpu, false, false, null);
+    return loadDense(a, arena, man, gpu, .{}, null);
 }
 
-pub fn loadDense(a: std.mem.Allocator, arena: std.mem.Allocator, man: *const Manifest, gpu: *Device, q8_dense: bool, draft: bool, owner: ?*MappedTable) !Weights {
+pub fn loadDense(a: std.mem.Allocator, arena: std.mem.Allocator, man: *const Manifest, gpu: *Device, options: Options, owner: ?*MappedTable) !Weights {
     if (!matchesRelease(a, man)) return error.UnsupportedRelease;
     const reader = try st.ShardedReader.initAbsoluteWithOptions(a, man.safetensors_index_path.?, .{ .allow_e4m3fn = true });
     defer reader.deinit();
-    const placement = if (owner != null) try tablePlacement() else TablePlacement.upload;
+    const placement = options.table orelse return error.InvalidTablePlacement;
+    if (placement != .upload and owner == null) return error.InvalidTablePlacement;
     if (placement != .upload and !gpu.ctx.driver.supportsPageableWeightAddresses(gpu.ctx.device))
         return error.UnsupportedCudaCapability;
     var l: Loader = .{
@@ -486,19 +478,20 @@ pub fn loadDense(a: std.mem.Allocator, arena: std.mem.Allocator, man: *const Man
         .arena = arena,
         .reader = reader,
         .gpu = gpu,
-        .q8_dense = q8_dense,
+        .q8_dense = options.q8_dense,
         .mapped_table = if (placement != .upload) owner else null,
         .prefault = placement == .prefault,
     };
     try l.dense("token_embd.weight", "embed_tokens.weight", 248320, 2048);
     try l.dense("output.weight", "lm_head.weight", 248320, 2048);
     try l.mixer("output_hc", "hyper_connection_mixer");
-    for (0..40) |layer| {
+    for (@import("qwen4_ops.zig").decoder_layers) |spec| {
+        const layer = spec.index;
         l.layer = layer;
-        if (layer == 1) try l.ple();
+        if (spec.ple) try l.ple();
         try l.mixer("hc_attn", "attn_hyper_connection");
         try l.mixer("hc_ffn", "mlp_hyper_connection");
-        if (layer % 4 == 3) try l.attention() else try l.recurrent();
+        if (spec.attention) try l.attention() else try l.recurrent();
         try l.floats("ffn_gate_inp.weight", "mlp.gate.weight", &.{ 256, 2048 }, .identity, .natural);
         try l.floats("ffn_gate_inp_shexp.weight", "mlp.shared_expert_gate.weight", &.{ 1, 2048 }, .identity, .natural);
         inline for (.{ "gate", "up", "down" }, .{ 512, 512, 2048 }, .{ 2048, 2048, 512 }) |part, n, k| {
@@ -506,6 +499,6 @@ pub fn loadDense(a: std.mem.Allocator, arena: std.mem.Allocator, man: *const Man
             try l.experts(part, n, k);
         }
     }
-    if (draft) try l.loadDraft();
+    if (options.draft != .none) try l.loadDraft();
     return l.result;
 }

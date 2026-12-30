@@ -908,6 +908,11 @@ pub const ReadoutMode = enum { score, weights, features, joint };
 /// A frozen vocabulary projection still contributes an input VJP. Its
 /// additive logits are a zero binding, overwritten with the mean loss seed.
 pub fn frozenReadout(a: Allocator) !Program(Readout) {
+    return frozenReadoutPlan(a, true);
+}
+
+/// Evaluation retains the loss but does not seed the preceding decoder.
+pub fn frozenReadoutPlan(a: Allocator, backward: bool) !Program(Readout) {
     var r = Region(Readout){ .graph = Graph.init(a) };
     defer r.graph.deinit();
     try r.input(.x, matrix);
@@ -915,6 +920,7 @@ pub fn frozenReadout(a: Allocator) !Program(Readout) {
     try r.emit(.base, .frozen_projection, &.{ .x, .frozen }, matrix);
     try r.emit(.delta, .zeros_like, &.{.base}, matrix);
     try r.emit(.seed, .vocabulary_loss_vjp, &.{ .delta, .base, .labels, .policy }, bundle);
+    if (!backward) return r.compile(&.{.seed});
     try r.emit(.frozen_dx, .frozen_projection_vjp, &.{ .seed, .frozen }, matrix);
     const plan = try r.compile(&.{ .seed, .frozen_dx });
     try plan.requireOrder(&.{ .base, .delta, .seed, .frozen_dx });
@@ -925,6 +931,9 @@ test "frozen vocabulary VJP keeps the seed and omits all adapter products" {
     const plan = try frozenReadout(std.testing.allocator);
     try std.testing.expectEqual(4, plan.steps().len);
     try std.testing.expectEqual(Readout.frozen_dx, plan.steps()[3].dst);
+    const eval = try frozenReadoutPlan(std.testing.allocator, false);
+    try std.testing.expectEqual(3, eval.steps().len);
+    try std.testing.expectEqual(Readout.seed, eval.steps()[2].dst);
 }
 
 /// A loss node owns both scalar rows and dlogits, reusing the dead additive

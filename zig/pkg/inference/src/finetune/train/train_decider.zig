@@ -49,7 +49,7 @@ fn help() void {
         \\       antfly inference finetune train decider --teacher <decider-dir> <input.jsonl> <output-dir>
         \\Perplexity Decider takes text, image_paths or both and a questions array
         \\with target and/or teacher_probs. Flat Decider rows (instruction, options, target)
-        \\are accepted as one choice per row. The decider command remains available.
+        \\are accepted as one choice per row.
         \\The checkpoint selects the model and prompt format.
         \\Train the readout (default) or final feed-forward adapters (lora, qlora) on CUDA.
         \\Set target=vision and method=lora to train vision encoder adapters on native CUDA.
@@ -58,6 +58,8 @@ fn help() void {
         \\vision_train_metrics=false skips both full training-set scores, keeping validation and step losses.
         \\vision_eval=inference uses the CUDA inference path for Decider validation (default training).
         \\vision_precision=bf16 opts into experimental Decider vision LoRA with training evaluation.
+        \\vision_schedule=auto selects the qualified BF16 schedule. Use wide for FP32 tapes
+        \\or replay for compact BF16 tapes with recurrent replay on SM 12.1.
         \\vision_layers selects the last block (default) or all blocks. vision_modules lists
         \\the adapted projections: attn.qkv, attn.proj, mlp.linear_fc1, mlp.linear_fc2 (default),
         \\merger.linear_fc1 and merger.linear_fc2.

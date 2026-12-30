@@ -114,8 +114,6 @@ const commands = [_]Command{
     .{ .domain = "eval", .action = "run", .subject = "embeddinggemma2-retrieval", .adapter_argv0 = "eval-embeddinggemma2-retrieval", .main_fn = eval_embedding_gemma2_retrieval.main },
     .{ .domain = "dataset", .action = "prepare", .subject = "embeddinggemma2-lora", .adapter_argv0 = "prepare-embeddinggemma2-lora-inputs", .main_fn = prepare_embedding_gemma2_lora_inputs.main },
     .{ .domain = "adapter", .action = "merge", .subject = "decider", .adapter_argv0 = "merge-decider", .main_fn = merge_decider.main },
-    .{ .domain = "adapter", .action = "merge", .subject = "decider", .adapter_argv0 = "merge-decider", .main_fn = merge_decider.main },
-    .{ .domain = "train", .action = "run", .subject = "decider", .adapter_argv0 = "train-decider", .main_fn = train_decider.main },
     .{ .domain = "train", .action = "run", .subject = "decider", .adapter_argv0 = "train-decider", .main_fn = train_decider.main },
     .{ .domain = "train", .action = "run", .subject = "laya", .adapter_argv0 = "train-laya", .main_fn = train_laya.main },
     .{ .domain = "train", .action = "run", .subject = "gliner25", .adapter_argv0 = "train-gliner25", .main_fn = train_gliner25.main },
@@ -410,7 +408,6 @@ fn usage() void {
         \\examples:
         \\  antfly inference finetune train decider /tmp/decider-job.json
         \\  antfly inference finetune train decider --teacher <decider-dir> <input.jsonl> <output-dir>
-        \\  The decider name remains available for training and adapter merge.
         \\  antfly inference finetune train laya /tmp/laya-job.json
         \\  antfly inference finetune run /tmp/recipe.json
         \\  antfly inference finetune dataset generate gemma4-pilot /tmp/pilot.jsonl --count 1000 --split train

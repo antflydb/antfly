@@ -183,6 +183,7 @@ pub fn clampPhysicalMemoryLimitsWithProcessPolicy(backend: BackendType, limits: 
 /// The backend that determines a session's resource domain and interruption
 /// policy.
 pub const BackendRuntime = struct {
+    deployment: backend_contracts.CudaDeployment = .{},
     backend: BackendType,
     pjrt_memory_policy: ?session_factory.PjrtSessionOptions.MemoryPolicy = null,
 
@@ -323,6 +324,7 @@ pub const SessionManager = struct {
         return .{
             .allocator = allocator,
             .preferred_backends = configuredPreferredBackends(),
+            .cuda_load_options = .{ .deployment = cudaDeploymentFromEnvironment() },
             .execution_diagnostics = @import("../execution/diagnostic_policy.zig").Policy.fromEnvironment(),
             .required_backend = required.backend,
             .required_backend_invalid = required.invalid,
@@ -330,15 +332,9 @@ pub const SessionManager = struct {
     }
 
     pub fn initWithIo(allocator: std.mem.Allocator, io: std.Io) SessionManager {
-        const required = requiredBackendFromEnv();
-        return .{
-            .allocator = allocator,
-            .preferred_backends = configuredPreferredBackends(),
-            .execution_diagnostics = @import("../execution/diagnostic_policy.zig").Policy.fromEnvironment(),
-            .required_backend = required.backend,
-            .required_backend_invalid = required.invalid,
-            .io = io,
-        };
+        var manager = init(allocator);
+        manager.io = io;
+        return manager;
     }
 
     pub fn withPreferredBackends(
@@ -671,7 +667,7 @@ pub const SessionManager = struct {
                 else
                     session_factory.createCudaSessionWithGlinerPrecision(self.allocator, source.path, self.kernel_jit, self.kernel_jit_load_context, precision)
             else
-                session_factory.createCudaSessionWithKernelJitAndLoadContextAndA4bRequest(self.allocator, source.path, self.kernel_jit, self.kernel_jit_load_context, self.a4b_inference_request),
+                session_factory.createCudaSessionWithLoadOptions(self.allocator, source.path, self.kernel_jit, self.kernel_jit_load_context, self.a4b_inference_request, self.cuda_load_options),
             else => error.UnsupportedBackend,
         };
     }
@@ -748,9 +744,40 @@ pub const SessionManager = struct {
         self: *const SessionManager,
         backend: BackendType,
     ) !BackendRuntime {
-        return .{ .backend = backend, .pjrt_memory_policy = if (backend == .pjrt) self.pjrt_memory_policy else null };
+        return .{
+            .backend = backend,
+            .pjrt_memory_policy = if (backend == .pjrt) self.pjrt_memory_policy else null,
+            .deployment = if (backend == .cuda) self.cuda_load_options.deployment else .{},
+        };
     }
 };
+
+/// Capture the deployment settings once per manager or standalone session.
+/// Admission and execution receive the same value, including on worker copies.
+pub fn cudaDeploymentFromEnvironment() backend_contracts.CudaDeployment {
+    if (!build_options.enable_cuda) return .{};
+    const env = @import("antfly_platform").env;
+    const table = env.getenv("ANTFLY_QWEN4_CUDA_PLE") orelse "upload";
+    return .{
+        .nvfp4 = .{
+            .table = std.meta.stringToEnum(backend_contracts.CudaDeployment.Nvfp4.Table, table),
+            .q8_dense = env.getenvBool("ANTFLY_QWEN4_CUDA_Q8_DENSE"),
+            .draft = if (!env.getenvBool("ANTFLY_QWEN4_CUDA_MTP")) .none else if (env.getenvBool("ANTFLY_QWEN4_CUDA_MTP_SHORTLIST")) .shortlist else .full,
+        },
+        .planned_gguf = env.getenvBool("ANTFLY_QWEN4_PLANNED_DECODE"),
+        .multimodal_bf16 = env.getenvBool("ANTFLY_DECIDER_CUDA_MULTIMODAL_BF16"),
+    };
+}
+
+test "CUDA deployment options are snapshotted for admission" {
+    var manager = SessionManager{ .allocator = std.testing.allocator, .preferred_backends = &.{.cuda} };
+    manager.cuda_load_options.deployment.nvfp4 = .{ .draft = .shortlist, .table = .lazy };
+    const admitted = try manager.resolveBackendRuntime(.cuda);
+    manager.cuda_load_options.deployment = .{};
+    try std.testing.expect(admitted.deployment.nvfp4.draft == .shortlist);
+    try std.testing.expect(admitted.deployment.nvfp4.table == .lazy);
+    try std.testing.expectEqual(backend_contracts.CudaDeployment{}, (try manager.resolveBackendRuntime(.native)).deployment);
+}
 
 fn configuredPreferredBackends() []const BackendType {
     if (build_options.enable_wasm) return &.{.wasm};

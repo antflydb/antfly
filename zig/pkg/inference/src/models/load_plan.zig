@@ -1127,8 +1127,8 @@ pub fn estimateBaseModelLoadAdmission(
         const qwen = @import("../architectures/qwen4_graph.zig");
         if (!man.usesGgufWeights()) {
             if (!qwen.nvfp4.matchesRelease(man.allocator, &man)) return error.UnsupportedRelease;
-            const resident = std.math.cast(usize, qwen.nvfp4.resident_bytes + @as(usize, if (qwen.nvfp4.draftRequested()) qwen.nvfp4.draft_bytes else 0) + qwen.execution_streams * (qwen.nvfp4.dense_staging_bytes + @import("../ops/cuda/hybrid_decode.zig").workspace_bytes)) orelse return error.UnsupportedBackend;
-            const mapped = (try qwen.nvfp4.tablePlacement()) != .upload;
+            const resident = std.math.cast(usize, qwen.nvfp4.resident_bytes + @as(usize, if (backend_runtime.deployment.nvfp4.draft != .none) qwen.nvfp4.draft_bytes else 0) + qwen.execution_streams * (qwen.nvfp4.dense_staging_bytes + @import("../ops/cuda/hybrid_decode.zig").workspace_bytes)) orelse return error.UnsupportedBackend;
+            const mapped = (backend_runtime.deployment.nvfp4.table orelse return error.InvalidTablePlacement) != .upload;
             const host = if (mapped) qwen.nvfp4.mappedTableBudget() else 0;
             const backend_bytes = if (mapped) resident - qwen.nvfp4.table_bytes + 128 * @sizeOf(u64) else resident;
             const bank = qwen.nvfp4.bank_payload_bytes;

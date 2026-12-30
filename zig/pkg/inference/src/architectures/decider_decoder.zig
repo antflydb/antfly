@@ -100,7 +100,7 @@ pub fn jointLogits(cb: *const ComputeBackend, allocator: std.mem.Allocator, conf
 }
 
 /// All questions about the same state share one vision-tower result per image.
-pub fn imageFeatureRows(cb: *ComputeBackend, a: std.mem.Allocator, config: Config, ids: []const i64, mask: []const i64, batch: usize, readout_index: []const i64, images: []const Tensor, last_ffn_input: bool, projections: ?*const projector.ProjectionWeights) ![]f32 {
+pub fn imageRows(cb: *ComputeBackend, a: std.mem.Allocator, config: Config, ids: []const i64, mask: []const i64, batch: usize, readout_index: []const i64, images: []const Tensor, last_ffn_input: bool, projections: ?*const projector.ProjectionWeights, project: bool) ![]f32 {
     if (cb.kind() != .cuda or !config.hasQwen35VisionArchitectureContract()) return error.UnsupportedDeciderImages;
     if (images.len == 0 or images.len > image_names.len or ids.len == 0 or mask.len != ids.len or batch == 0 or ids.len % batch != 0)
         return error.InvalidInputShape;
@@ -128,6 +128,7 @@ pub fn imageFeatureRows(cb: *ComputeBackend, a: std.mem.Allocator, config: Confi
             .grids = grids[0..images.len],
             .geometry = geometries[0..images.len],
             .images = images,
+            .project = project,
         });
     }
     const span_starts = try a.alloc(usize, images.len * batch);
@@ -165,7 +166,7 @@ pub fn imageFeatureRows(cb: *ComputeBackend, a: std.mem.Allocator, config: Confi
             if (!try cb.copyRows2D(a, hidden, offset, projected, 0, geometry.tokenCount(), config.hidden_size)) return error.UnsupportedResidentQwenVision;
         }
     }
-    var forward = Forward{ .cb = cb, .allocator = a, .config = config, .plan = &plan, .initial_hidden = hidden, .last_ffn_input = last_ffn_input };
+    var forward = Forward{ .cb = cb, .allocator = a, .config = config, .plan = &plan, .initial_hidden = hidden, .last_ffn_input = last_ffn_input, .project = project };
     owns_hidden = false;
     return forward.run();
 }

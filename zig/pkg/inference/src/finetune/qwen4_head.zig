@@ -45,7 +45,7 @@ pub const Head = struct {
         var scan = @import("../util/c_file.zig").MmapRegion.SequentialRead.begin(self.reader.file_bytes, self.raw);
         defer scan.deinit();
         var sum: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(self.raw, &sum, .{});
+        @import("../util/sha256.zig").Sha256.hash(self.raw, &sum, .{});
         return std.fmt.bytesToHex(sum, .lower);
     }
 };

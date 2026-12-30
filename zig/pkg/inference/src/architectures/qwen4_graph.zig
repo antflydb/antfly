@@ -15,6 +15,7 @@
 
 //! Qwen4-35B-A3B release adapter and its prefill and decode CUDA graphs.
 const std = @import("std");
+const decoder = @import("qwen4_ops.zig");
 const fmt = @import("../gguf/format.zig");
 const meta = @import("../gguf/metadata.zig");
 const types = @import("../gguf/tensor_types.zig");
@@ -95,7 +96,7 @@ pub const expected_tensor_count: usize = 882;
 pub fn qualifiesRelease(parsed: *const fmt.File) bool {
     const v = meta.View.init(parsed);
     if (!std.mem.eql(u8, v.getString("general.architecture") orelse "", "qwen4exp")) return false;
-    if (v.getU64("qwen4exp.block_count") != 40 or v.getU64("qwen4exp.embedding_length") != 2048) return false;
+    if (v.getU64("qwen4exp.block_count") != decoder.layers or v.getU64("qwen4exp.embedding_length") != 2048) return false;
     if (v.getU64("qwen4exp.attention.indexer.top_k") != max_ctx or
         v.getU64("qwen4exp.attention.indexer.head_count") != 4 or
         v.getU64("qwen4exp.attention.indexer.key_length") != 128) return false;
@@ -335,7 +336,7 @@ pub fn Graph(comptime Gpu: type) type {
                         slotBytes(slot, rows, capacity);
                     scratch_bytes += std.mem.alignForward(usize, bytes, 256);
                 }
-                const state_bytes = if (fp8) stateBytes(0) + 10 * fp8LayerBytes(capacity) else stateBytes(capacity);
+                const state_bytes = if (fp8) stateBytes(0) + decoder.attention_count * fp8LayerBytes(capacity) else stateBytes(capacity);
                 return .{ .fp8 = fp8, .rows = rows, .capacity = capacity, .offsets = offsets, .scratch = scratch_bytes, .state = state_bytes, .id_bytes = id_bytes };
             }
             pub fn total(l: Layout) usize {
@@ -357,17 +358,17 @@ pub fn Graph(comptime Gpu: type) type {
         const replay_ple_bytes = execution_streams * 8192 * @sizeOf(f32);
         const replay_qkv_bytes = execution_streams * 12288 * @sizeOf(f32);
         const replay_layer_bytes = replay_qkv_bytes + execution_streams * 64 * @sizeOf(f32);
-        pub const replay_bytes = replay_ple_bytes + 30 * replay_layer_bytes;
+        pub const replay_bytes = replay_ple_bytes + decoder.recurrent_count * replay_layer_bytes;
 
         fn bindReplayLayer(d: *Decode, l: usize) void {
-            std.debug.assert(l < 40 and l % 4 != 3 and d.replay_inputs > d.slab);
-            const offset = d.replay_inputs - d.slab + replay_ple_bytes + (l - l / 4) * replay_layer_bytes;
+            std.debug.assert(l < decoder.layers and !decoder.isAttentionLayer(l) and d.replay_inputs > d.slab);
+            const offset = d.replay_inputs - d.slab + replay_ple_bytes + decoder.recurrentIndex(l) * replay_layer_bytes;
             d.offsets.set(.qkv, offset);
             d.offsets.set(.ba, offset + replay_qkv_bytes);
         }
 
         pub fn stateBytes(capacity: u32) usize {
-            return 30 * recurrent_bytes + 10 * kvBytes(capacity) + ple_bytes;
+            return decoder.recurrent_count * recurrent_bytes + decoder.attention_count * kvBytes(capacity) + ple_bytes;
         }
         pub fn kvBytes(capacity: u32) usize {
             return @as(usize, capacity) * 2 * 256 * @sizeOf(f16) * 2;
@@ -636,21 +637,21 @@ pub fn Graph(comptime Gpu: type) type {
             try d.kernel(if (d.preview_state) .dilated_conv_preview else .ple_conv, 32, 1, 256, &.{ d.buf(.res), d.buf(.ple), normalized, try d.weight(l, "ple_conv1d.weight"), d.states + stateBytes(if (d.external_kv != 0) 0 else d.capacity) - ple_bytes, d.pos, r });
         }
         fn state(d: *const Decode, l: usize) DevicePtr {
-            const attention_layers = l / 4;
+            const attention_layers = decoder.attentionIndex(l);
             if (d.external_kv != 0) {
-                if (l % 4 == 3) return d.external_kv + if (d.shared_kv) 0 else attention_layers * kvBytes(d.capacity);
-                return d.states + (l - attention_layers) * recurrent_bytes;
+                if (decoder.isAttentionLayer(l)) return d.external_kv + if (d.shared_kv) 0 else attention_layers * kvBytes(d.capacity);
+                return d.states + decoder.recurrentIndex(l) * recurrent_bytes;
             }
-            return d.states + (l - attention_layers) * recurrent_bytes + attention_layers * kvBytes(d.capacity);
+            return d.states + decoder.recurrentIndex(l) * recurrent_bytes + attention_layers * kvBytes(d.capacity);
         }
         fn projectAttentionInputs(d: *Decode, l: usize) !void {
             const m = d.buf(.mixed);
-            if (l % 4 == 3) {
+            if (decoder.isAttentionLayer(l)) {
                 try d.projectGroup(l, m, 2048, &.{ .{ "attn_q.weight", .qkv }, .{ "attn_k.weight", .key }, .{ "attn_v.weight", .value } });
             } else try d.projectGroup(l, m, 2048, &.{ .{ "attn_qkv_gate.weight", .qkv }, .{ "ssm_beta_alpha.weight", .ba } });
         }
         fn projectAttentionOutput(d: *Decode, l: usize) !void {
-            const weight_name = if (l % 4 == 3) "attn_output.weight" else "ssm_out.weight";
+            const weight_name = if (decoder.isAttentionLayer(l)) "attn_output.weight" else "ssm_out.weight";
             try d.proj(try d.mat(l, weight_name), d.buf(.core), d.buf(.update), 4096, d.r);
         }
         fn advanceRecurrentState(d: *Decode, l: usize) !void {
@@ -691,7 +692,7 @@ pub fn Graph(comptime Gpu: type) type {
             try d.kernel(.rotary, 2, r, 256, &.{ d.buf(.key), try d.weight(l, "attn_k_norm.weight"), 0, k, d.buf(.value), v, d.pos, 2, 256 });
             var history: AttentionHistory = .{ .k = k, .v = v, .pos = d.pos, .capacity = d.capacity };
             if (d.history_hooks) |hooks| {
-                if (try hooks.after_rotary(hooks.context, @intCast(l / 4), d.buf(.query), k, v, d.pos, r)) |selected| history = selected;
+                if (try hooks.after_rotary(hooks.context, @intCast(decoder.attentionIndex(l)), d.buf(.query), k, v, d.pos, r)) |selected| history = selected;
             }
             if (r > 128) {
                 try d.kernel(.repeat_kv_half, 4, r, 256, &.{ k, v, d.buf(.key), d.buf(.value) });
@@ -710,7 +711,7 @@ pub fn Graph(comptime Gpu: type) type {
         }
         fn retainedAttention(d: *Decode, l: usize, history_only: bool) !void {
             const rows = d.r;
-            const k = d.external_kv + (l / 4) * fp8LayerBytes(d.capacity);
+            const k = d.external_kv + decoder.attentionIndex(l) * fp8LayerBytes(d.capacity);
             const plane = @as(usize, d.capacity) * 2 * packed_kv_head_bytes;
             const v = k + plane;
             try d.kernel(.rotary, 2, rows, 256, &.{ d.buf(.key), try d.weight(l, "attn_k_norm.weight"), d.buf(.tmp), 0, 0, 0, d.pos, 2, 256 });
@@ -910,8 +911,9 @@ pub fn Graph(comptime Gpu: type) type {
             errdefer if (capturing) batch.gpu.abortCapture();
             const embedding = try batch.weight(null, "token_embd.weight");
             for (lanes) |*lane| try lane.kernel(if (lane.model.* == .modelopt) .embed_bf16 else .embed, 8, 1, 256, &.{ embedding, lane.tokens, lane.pos, lane.buf(.res) });
-            for (0..40) |l| {
-                if (l == 1) {
+            for (decoder.decoder_layers) |layer| {
+                const l = layer.index;
+                if (layer.ple) {
                     // The PLE projections use wider keys than self-attention.
                     for (lanes, members) |*lane, member| {
                         lane.offsets.set(.key, member.buf(.key));
@@ -920,7 +922,7 @@ pub fn Graph(comptime Gpu: type) type {
                     }
                 }
                 try batch.mix(l, "hc_attn", batch.buf(.res), count);
-                const global = l % 4 == 3;
+                const global = layer.attention;
                 try batch.projectAttentionInputs(l);
                 if (global) {
                     for (lanes, 0..) |*lane, i| {
@@ -956,9 +958,10 @@ pub fn Graph(comptime Gpu: type) type {
             errdefer if (capturing) block.gpu.abortCapture();
             block.preview_state = block.replay_inputs != 0;
             try block.embedStage(rows);
-            for (0..40) |l| {
+            for (decoder.decoder_layers) |layer| {
+                const l = layer.index;
                 if (block.replay_inputs != 0) {
-                    if (l % 4 == 3) block.offsets.set(.qkv, d.offsets.get(.qkv)) else block.bindReplayLayer(l);
+                    if (layer.attention) block.offsets.set(.qkv, d.offsets.get(.qkv)) else block.bindReplayLayer(l);
                 }
                 if (!try block.layerStage(@intCast(l), rows)) return error.InvalidStage;
             }
@@ -984,9 +987,10 @@ pub fn Graph(comptime Gpu: type) type {
             errdefer if (capturing) block.gpu.abortCapture();
             // Only PLE history matters here. Discard the residual update
             // in query scratch to preserve all the verified hidden rows.
-            try block.kernel(.ple_conv, 32, 1, 256, &.{ block.buf(.query), block.buf(.ple), block.replay_inputs, try block.weight(1, "ple_conv1d.weight"), block.states + stateBytes(0) - ple_bytes, block.pos, rows });
-            for (0..40) |l| {
-                if (l % 4 == 3) continue;
+            try block.kernel(.ple_conv, 32, 1, 256, &.{ block.buf(.query), block.buf(.ple), block.replay_inputs, try block.weight(decoder.ple_layer, "ple_conv1d.weight"), block.states + stateBytes(0) - ple_bytes, block.pos, rows });
+            for (decoder.decoder_layers) |layer| {
+                const l = layer.index;
+                if (layer.attention) continue;
                 block.bindReplayLayer(l);
                 try block.advanceRecurrentState(l);
             }
@@ -1082,18 +1086,18 @@ pub fn Graph(comptime Gpu: type) type {
 
         pub fn forward(d: *Decode, rows: u32) !void {
             try d.embedStage(rows);
-            for (0..40) |l| if (!try d.layerStage(@intCast(l), rows)) return;
+            for (decoder.decoder_layers) |layer| if (!try d.layerStage(@intCast(layer.index), rows)) return;
             try d.headStage(rows);
         }
 
         /// The stages of one forward, in order: the embedding (0), each
         /// layer (1 to 40), then the head and token selection (41). A
         /// single-row step through `stage` launches what `forward(1)` does.
-        pub const stages: u32 = 42;
+        pub const stages: u32 = decoder.layers + 2;
 
         pub fn stage(d: *Decode, index: u32) !void {
             if (index == 0) return d.embedStage(1);
-            if (index <= 40) {
+            if (index <= decoder.layers) {
                 if (!try d.layerStage(index - 1, 1)) return error.InvalidStage;
                 return;
             }
@@ -1130,11 +1134,13 @@ pub fn Graph(comptime Gpu: type) type {
         /// False where a prefill chunk that continues stops early.
         fn layerStage(d: *Decode, l: u32, rows: u32) !bool {
             d.r = rows;
-            if (l == 1) try d.ple(l);
+            const layer = decoder.decoder_layers[l];
+            const last = l + 1 == decoder.layers;
+            if (layer.ple) try d.ple(l);
             try d.dump(l, "res", d.buf(.res), 8192);
             try d.mix(l, "hc_attn", d.buf(.res), rows);
             try d.dump(l, "attn_mixed", d.buf(.mixed), 2048);
-            if (l == 39 and d.prefill_continues) {
+            if (last and d.prefill_continues) {
                 // Only retained FP8 prompts span multiple graphs. Later chunks
                 // read this layer's KV and pooled index, never its activations.
                 std.debug.assert(d.fp8);
@@ -1144,10 +1150,10 @@ pub fn Graph(comptime Gpu: type) type {
                 return false;
             }
             try d.projectAttentionInputs(l);
-            if (l % 4 == 3) try d.attentionState(l) else try d.recurrentState(l);
+            if (layer.attention) try d.attentionState(l) else try d.recurrentState(l);
             try d.projectAttentionOutput(l);
             try d.dump(l, "mixer_out", d.buf(.update), 2048);
-            const last_only = l == 39 and rows > 1 and !d.independent_rows;
+            const last_only = last and rows > 1 and !d.independent_rows;
             // MTP consumes one target residual per shifted input. Keep the
             // final token on its normal singleton reduction schedule.
             if (last_only and d.retain_hidden) {

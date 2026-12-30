@@ -33,10 +33,11 @@ const Bindings = struct {
     }
 
     fn decoder(self: *Bindings) !void {
-        for (0..40) |layer| {
+        for (@import("../architectures/qwen4_ops.zig").decoder_layers) |spec| {
+            const layer = spec.index;
             const prefix = try std.fmt.allocPrint(self.arena, "model.language_model.layers.{d}.", .{layer});
-            if (layer == 1) for ([_][]const u8{ "ple.key_proj", "ple.value_proj" }) |name| try self.add(.decoder, prefix, name);
-            const attention: []const []const u8 = if (layer % 4 == 3)
+            if (spec.ple) for ([_][]const u8{ "ple.key_proj", "ple.value_proj" }) |name| try self.add(.decoder, prefix, name);
+            const attention: []const []const u8 = if (spec.attention)
                 &.{ "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj" }
             else
                 &.{ "linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.in_proj_a", "linear_attn.in_proj_b", "linear_attn.out_proj" };
@@ -74,7 +75,7 @@ pub const Bound = struct {
         plan: []const u8,
         parts: []Part,
         pub fn compute(self: DigestInput) [64]u8 {
-            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            var hash = @import("../util/sha256.zig").Sha256.init(.{});
             hash.update(self.plan);
             for (self.parts) |part| {
                 var scan = @import("../util/c_file.zig").MmapRegion.SequentialRead.begin(part.file, part.raw);

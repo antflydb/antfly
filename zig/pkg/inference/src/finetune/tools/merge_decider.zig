@@ -38,7 +38,7 @@ fn help() void {
         \\usage: antfly inference finetune adapter merge decider <base> <adapter-dir> <output>
         \\Merge a Decider adapter run (report.json and adapter_model.safetensors)
         \\into a new standalone checkpoint directory on CPU. Output must not exist.
-        \\Use the original base model. The decider command remains available.
+        \\Use the original base model.
         \\
     , .{});
 }

@@ -70,6 +70,7 @@ pub const Runtime = struct {
     long_prefill_gate: std.atomic.Mutex,
     model: core.Model,
     mapped_table: core.nvfp4.MappedTable,
+    shortlist: bool = false,
     resident_bytes: usize,
 
     // A captured batch embeds every participant's device addresses. Use an
@@ -217,10 +218,6 @@ pub const Runtime = struct {
         }
     };
 
-    fn plannedDecodeRequested() bool {
-        return @import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_PLANNED_DECODE");
-    }
-
     const DecodeStep = struct {
         request: *RequestGraphs,
         prediction: u64,
@@ -231,7 +228,7 @@ pub const Runtime = struct {
         result: anyerror!i32 = error.IncompleteDecodeStep,
     };
 
-    pub fn load(allocator: std.mem.Allocator, manifest: *const Manifest) !backends.Session {
+    pub fn load(allocator: std.mem.Allocator, manifest: *const Manifest, deployment: @import("../graph/backend_contracts.zig").CudaDeployment) !backends.Session {
         const self = try allocator.create(Runtime);
         errdefer allocator.destroy(self);
         self.allocator = allocator;
@@ -245,6 +242,7 @@ pub const Runtime = struct {
             if (device.ctx.ctx != self.devices[0].ctx.ctx) return error.InvalidCudaState;
         }
         self.mapped_table = .{};
+        self.shortlist = deployment.nvfp4.draft == .shortlist;
         // Construction has no graph readers. Roll back partial maps while
         // the allocating context and its accounting ledger are still live.
         errdefer self.mapped_table.deinit(&self.devices[0]);
@@ -260,14 +258,14 @@ pub const Runtime = struct {
         self.model = if (manifest.usesGgufWeights())
             try core.Model.load(threaded.io(), allocator, self.arena.allocator(), manifest.gguf_path.?, &self.devices[0])
         else
-            .{ .modelopt = try core.nvfp4.loadDense(allocator, self.arena.allocator(), manifest, &self.devices[0], @import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_CUDA_Q8_DENSE"), core.nvfp4.draftRequested(), &self.mapped_table) };
+            .{ .modelopt = try core.nvfp4.loadDense(allocator, self.arena.allocator(), manifest, &self.devices[0], deployment.nvfp4, &self.mapped_table) };
         if (self.model == .modelopt and self.model.modelopt.needs_dense_staging) {
             for (&self.devices) |*device| {
                 device.dense_staging = try device.allocateWithPurpose(core.nvfp4.dense_staging_bytes, .command_workspace);
             }
         }
         self.planned = null;
-        if (plannedDecodeRequested() and manifest.usesGgufWeights()) self.planned = resident_plan.Planner.create(allocator, null) catch |err| blk: {
+        if (deployment.planned_gguf and manifest.usesGgufWeights()) self.planned = resident_plan.Planner.create(allocator, null) catch |err| blk: {
             std.log.warn("Qwen4 planned decode unavailable: {s}", .{@errorName(err)});
             break :blk null;
         };
@@ -626,7 +624,7 @@ pub const Pipeline = struct {
         const draft_workspace = std.mem.alignForward(u64, checkpoint.ptr + checkpoint.len, 256);
         if (mtp) {
             graph.replay_inputs = draft_workspace + 256 + Decode.kvBytes(layout.capacity);
-            if (@import("antfly_platform").env.getenvBool("ANTFLY_QWEN4_CUDA_MTP_SHORTLIST")) graph.draft_vocab = 65536;
+            if (self.resident.shortlist) graph.draft_vocab = 65536;
         }
         graph.dense_staging = gpu.dense_staging;
         if (cache) |*owner| graph.history_hooks = .{ .context = owner, .after_rotary = afterRotary };

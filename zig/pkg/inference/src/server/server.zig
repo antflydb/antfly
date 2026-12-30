@@ -19302,7 +19302,7 @@ pub const Node = struct {
             });
         }
         const qwen4_draft = build_options.enable_cuda and admission_manifest.isQwen4() and !admission_manifest.usesGgufWeights() and
-            @import("../architectures/qwen4_nvfp4.zig").draftRequested();
+            self.session_manager.cuda_load_options.deployment.nvfp4.draft != .none;
         const builtin_draft = (admission_manifest.isInkling2() or qwen4_draft) and requested_draft_model_name == null and
             (body.speculation_policy != null or body.speculative_k != null);
         var speculation = parseGenerateSpeculationOptions(

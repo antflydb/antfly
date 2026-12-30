@@ -22,6 +22,7 @@ const Loss = @import("ops/cuda/softcapped_cross_entropy.zig").Module;
 
 comptime {
     _ = @import("qwen4_train.zig");
+    _ = @import("finetune/qwen4_live.zig");
 }
 
 const hidden = 16;

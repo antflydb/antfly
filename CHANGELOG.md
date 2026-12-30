@@ -179,6 +179,13 @@ versioned notes.
   earlier release cannot resume from its saved training state on this release
   and has to restart. Finished and exported models are unaffected.
 
+- **Native CUDA fine-tuning** — Perplexity Decider v1.2 supports image
+  decisions and vision LoRA. BF16 vision training is experimental. Qwen4
+  supports decoder, vision and joint LoRA. Resuming a live Qwen4 run now
+  checks all base shards, training inputs, GPU compute capability and
+  cuBLASLt version. Start a new optimizer state for runs saved before these
+  checks. Exported adapters keep their existing format.
+
 - **GLiDE removed** — Fastino GLiDE support is removed: typed decisions, the
   CUDA, Metal and browser runtimes, the mail demo's local classification and
   GLiDE fine-tuning. Perplexity Decider v1.2 keeps the decision readout.
