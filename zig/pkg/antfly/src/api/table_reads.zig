@@ -6459,12 +6459,13 @@ pub const ProvisionedTableReadSource = struct {
                 provisionedConsistencyDeadline(self.catalog, request),
                 if (self.expected_route_fence) |fence| self.catalog.routeFenceDeadline(fence) else null,
             );
+            // The checkpoint can itself spend time renewing an authority lease.
+            try cancellation.check();
             var limit = timeout_ms;
             if (deadline) |end| {
                 const remaining = try read_admission_mod.remainingTimeoutMs(end, self.catalog.budget(end).nowNs());
                 limit = @min(remaining, limit orelse remaining);
             }
-            try cancellation.check();
             return barrier.wait(alloc, group_id, table_name, limit, cancellation);
         }
         return prepareProvisionedGroupConsistency(self.read_safety_barrier, group_id, request, consistency, false);
@@ -17287,7 +17288,9 @@ fn executeProvisionedGraphLocal(
     consistency: raft_mod.ReadConsistency,
 ) anyerror!?graphResponseType(@TypeOf(input)) {
     const request = try graphRequestBudgeted(input);
-    try self.ensureHotStandbyReadAllowed(consistency);
+    // A role check alone cannot distinguish two primary tenures. Hold the
+    // original generation proof through owner retries and response delivery.
+    const primary = if (self.hot_standby_read_gate) |ha| try ha.admitStatement(consistency) else null;
     var local: ?TableReadSource = if (control_only_storage_sources or self.local_read_source != null)
         try self.groupLocalSourceForGroup(alloc, group_id, table_name, table_router.catalogBudget(self.catalog, .fromRequest(request)), null)
     else
@@ -17316,9 +17319,11 @@ fn executeProvisionedGraphLocal(
         distributed_graph.freeExpandSearchRequest(alloc, gate.search);
 
     for (0..ProvisionedTableReadSource.topology_read_attempt_limit) |attempt| {
+        if (primary) |proof| try proof.validate();
         var result = executeProvisionedGraphAttempt(&admitted, alloc, group_id, table_name, req, consistency, budget, local, &gate) catch |err| switch (err) {
             error.ResidentDbRetryRequired => {
                 try budget.checkpoint();
+                if (primary) |proof| try proof.validate();
                 if (attempt + 1 == ProvisionedTableReadSource.topology_read_attempt_limit) return error.StorageReadTemporarilyUnavailable;
                 try self.prepareResidentGroupsForReadRetry(alloc, table_name, &.{group_id});
                 continue;
@@ -17327,6 +17332,7 @@ fn executeProvisionedGraphLocal(
         };
         errdefer if (result) |*owned| owned.deinit(alloc);
         try budget.checkpoint();
+        if (primary) |proof| try proof.validate();
         return result;
     }
     unreachable;
@@ -24724,6 +24730,36 @@ fn consumerTests() type {
                 .cancellation = db_mod.types.CancellationToken.fromAtomic(&active),
             }, .read_index));
             try std.testing.expectEqual(@as(usize, 5), barrier.waits);
+
+            const Promotion = struct {
+                state: @import("../storage/hot_standby/public_gate_state.zig").State = .{},
+                primary: @import("../replication/hot_standby/primary.zig").Primary = undefined,
+                calls: usize = 0,
+
+                fn promote(self: *@This()) void {
+                    self.state.beginPromotion();
+                    self.state.publishPrimary(&self.primary, false);
+                }
+                fn hydrate(raw: *anyopaque, a: std.mem.Allocator, _: metadata_api.CatalogRouteFence, _: u64, _: []const u8, _: distributed_graph.GraphHydrateRequest, _: raft_mod.ReadConsistency) !?distributed_graph.GraphHydrateResponse {
+                    const self: *@This() = @ptrCast(@alignCast(raw));
+                    self.calls += 1;
+                    self.promote();
+                    return .{ .has_incoming = try a.dupe(bool, &.{true}) };
+                }
+            };
+            var promotion = Promotion{};
+            promotion.promote();
+            _ = source.withHotStandbyReadGate(.{ .shared = &promotion.state });
+            _ = source.withLocalReadSource(.{ .ptr = &promotion, .vtable = &.{
+                .lookup = undefined,
+                .scan = undefined,
+                .query = undefined,
+                .graph_hydrate_group_local_routed = Promotion.hydrate,
+            } });
+            reads.route_fence.?.admission_cancellation = .none;
+            source.graph_read_barrier = null;
+            try std.testing.expectError(error.HAReadRequiresPrimary, reads.graphHydrateGroupLocal(alloc, 7001, "docs", .{ .keys = &.{} }, .read_index));
+            try std.testing.expectEqual(@as(usize, 1), promotion.calls);
         }
 
         test "provisioned searches and scans never weaken failed read index to stale" {
