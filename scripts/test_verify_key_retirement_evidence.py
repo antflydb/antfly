@@ -2241,6 +2241,75 @@ def test_same_envelope_requires_one_fleet_binding(inventories, tmp_path, changed
     assert all(key["status"] == evidence.UNVERIFIED for key in result["fleet"]["keys"])
 
 
+def test_referenced_envelope_requires_one_generation_per_inventory(
+    inventories, tmp_path
+):
+    plan, reports, write, now = inventories
+    scope = next(item for item in plan["scopes"] if item["id"] == "local")
+    inventory = tmp_path / scope["inventory"]
+    document = json.loads(inventory.read_bytes())
+    report = reports["local"]
+    key = report["copies"][0]
+    shared = dict(
+        ref="segment",
+        format="directory_wal_segment",
+        lane="main",
+        segment=9,
+        envelope_sha256=key["expected_sha256"],
+    )
+    item = dict(
+        **shared,
+        path="segment",
+        owner="node",
+        envelope=document["copies"][0]["path"],
+        sha256="da" * 32,
+    )
+    row = dict(
+        **shared,
+        expected_sha256=item["sha256"],
+        object_id=key["object_id"],
+        wrapping_key_id=key["wrapping_key_id"],
+        status="verified_other_key",
+        wal_cipher_counts={"aes256-gcm": 1},
+    )
+    document["copies"].append(item)
+    report["copies"].append(row)
+
+    def verify():
+        raw = json.dumps(document).encode()
+        inventory.write_bytes(raw)
+        scope["inventory_sha256"] = report["inventory_sha256"] = hashlib.sha256(
+            raw
+        ).hexdigest()
+        return evidence.reconcile(write(), lambda: now)
+
+    assert verify()["status"] == evidence.CLEAR
+    # Distinct pins are legitimate across rewraps, never within one audit.
+    item["envelope_sha256"] = row["envelope_sha256"] = "db" * 32
+    assert verify()["fleet"]["unverified_scopes"] == ["local"]
+
+
+def test_payload_reference_still_conflicts_with_a_destroyed_mount(tmp_path):
+    item = dict(
+        format="directory_wal_segment",
+        path="retained/segment",
+        envelope="before/directory.key",
+        sha256="01" * 32,
+    )
+    bindings = dict(
+        snapshot_audit.retained_path_bindings(
+            tmp_path, item, {"envelope_sha256": "02" * 32}, "03" * 32
+        )
+    )
+    missing = ("retained_absence", tmp_path / "before")
+    bindings[missing] = None
+    # The payload survived elsewhere, but its envelope did not.
+    assert set(evidence.inventory_walk_conflicts(bindings, set())) == {
+        missing,
+        ("retained_envelope", tmp_path / item["envelope"], "03" * 32),
+    }
+
+
 @pytest.mark.parametrize(
     "fmt,identity,details,change",
     [
@@ -4871,6 +4940,92 @@ def test_same_scope_native_archive_requires_consistent_group_keys(
     assert result["fleet"]["unverified_scopes"] == ["local"]
 
 
+def _retained_lite_scope(
+    inventories, tmp_path, name, path, token, *, retiring=False, mount=""
+):
+    plan, reports, _, _ = inventories
+    template = next(entry for entry in plan["scopes"] if entry["id"] == "local")
+    scope = dict(
+        deepcopy(template),
+        id=name,
+        inventory=os.path.join(mount, name + ".inventory.json"),
+        report=name + ".json",
+        scope={"directory_envelope_roots": [], "repository_roots": []},
+    )
+    scope.pop("destruction_records", None)
+    scope.pop("destruction_records_sha256", None)
+    item = {"ref": name, "format": "aflite", "path": str(path), "sha256": token * 32}
+    raw = json.dumps({"version": 1, "copies": [item]}).encode()
+    (tmp_path / mount).mkdir(exist_ok=True)
+    (tmp_path / scope["inventory"]).write_bytes(raw)
+    scope["inventory_sha256"] = hashlib.sha256(raw).hexdigest()
+    plan["scopes"].append(scope)
+    reports[name] = dict(
+        deepcopy(reports["local"]),
+        inventory_sha256=scope["inventory_sha256"],
+        status=evidence.DEPENDENCY if retiring else evidence.CLEAR,
+        directory_envelope_coverage=[],
+        copies=[
+            {
+                "ref": name,
+                "format": "aflite",
+                "expected_sha256": item["sha256"],
+                "status": "requires_key" if retiring else "verified_other_key",
+                "wrapping_key_id": "old" if retiring else "active",
+                "object_id": token * 16,
+                "documents": 1,
+                "envelope_cipher": "aes256-gcm",
+            }
+        ],
+    )
+    reports[name].pop("destruction_records_sha256", None)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("mode", ["agree", "separate", "changed", "still_needed"])
+def test_fleet_pins_local_generation_by_mount(inventories, tmp_path, reverse, mode):
+    plan, _, write, now = inventories
+    _retained_lite_scope(inventories, tmp_path, "first", "disk/copy.aflite", "65")
+    _retained_lite_scope(inventories, tmp_path, "mirror", "disk/./copy.aflite", "65")
+    detached = mode == "separate"
+    _retained_lite_scope(
+        inventories,
+        tmp_path,
+        "last",
+        "disk/copy.aflite" if detached else tmp_path / "disk/copy.aflite",
+        "65" if mode == "agree" else "66",
+        retiring=mode == "still_needed",
+        mount="detached" if detached else "",
+    )
+    if reverse:
+        plan["scopes"].reverse()
+    result = evidence.reconcile(write(), lambda: now, dependency_manifest=True)
+    if mode in ("separate", "agree"):
+        assert result["status"] == evidence.CLEAR, result
+        return
+    assert result["status"] == evidence.UNVERIFIED
+    assert set(result["fleet"]["unverified_scopes"]) == {"first", "mirror", "last"}
+    assert "dependency_manifest" not in result
+    assert all(row["status"] == evidence.UNVERIFIED for row in result["fleet"]["keys"])
+    if mode == "still_needed":
+        old = next(row for row in result["fleet"]["keys"] if row["key"] == "old")
+        assert any(row["scope_id"] == "last" for row in old["dependencies"])
+
+
+@pytest.mark.parametrize("path", ["aflite", "aflite/recovered.aflite"])
+def test_fleet_rejects_active_path_claimed_destroyed(
+    inventories, destroyed_fleet_copies, tmp_path, path
+):
+    _, _, write, _ = inventories
+    _retained_lite_scope(inventories, tmp_path, "survivor", path, "cd")
+    result = evidence.reconcile(
+        write(), lambda: datetime.now(UTC), dependency_manifest=True
+    )
+    assert result["status"] == evidence.UNVERIFIED
+    assert set(result["fleet"]["unverified_scopes"]) == {"local", "survivor"}
+    assert "dependency_manifest" not in result
+
+
 @pytest.mark.parametrize(
     "field", ["wrapping_key_id", "object_id", "envelope_cipher", "documents"]
 )
@@ -5618,6 +5773,13 @@ def test_checkpoint_reconciles_directory_envelope(inventories, tmp_path, change,
         row["wrapping_key_id"] = "replacement"
         row["envelope_cipher"] = "aes256-gcm"
         assert reconcile()["status"] == evidence.CLEAR
+        # Both generations can survive rewrap only at distinct locations.
+        # An index may retain the runs separately but share its envelope.
+        location = "envelope" if index else "path"
+        replacement = item[location]
+        item[location] = "directory.key" if index else "cut"
+        assert reconcile()["status"] == evidence.UNVERIFIED
+        item[location] = replacement
         for replica in copies[-2:]:
             replica.update(run_ids=[7, 3], run_cipher_counts={"aes256-gcm": 2})
 
@@ -6028,6 +6190,39 @@ def test_one_key_keeps_each_directory_repository_and_cloud_use(
     assert remaining["dependencies"] == [
         row for row in old["dependencies"] if row["scope_id"] != "gcs"
     ]
+
+
+@pytest.mark.parametrize("retained", [False, True])
+def test_fleet_checks_destroyed_blob_against_retained_manifests(
+    inventories, two_generation_repository, tmp_path, capsys, retained
+):
+    plan, reports, write, _ = inventories
+    scope, _, _, _, catalog, _ = two_generation_repository
+    cleanup = dict(
+        deepcopy(scope),
+        id="cleanup",
+        inventory="cleanup.inventory.json",
+        report="cleanup.json",
+        scope={"directory_envelope_roots": [], "repository_roots": []},
+    )
+    # Both retained manifests reference this catalog blob. No standalone
+    # copy of the blob exists in the repository inventory.
+    digest = catalog["content_sha256"] if retained else "c5" * 32
+    removed = {
+        "ref": "removed",
+        "format": "afe",
+        "path": f"repository/blobs/sha256/{digest}",
+        "sha256": digest,
+        "disposition": "destroyed",
+    }
+    reports["cleanup"], _, _ = _audit_cleanup(cleanup, [removed], tmp_path, capsys)
+    plan["scopes"].append(cleanup)
+    result = evidence.reconcile(write(), lambda: datetime.now(UTC))
+    if retained:
+        assert result["status"] == evidence.UNVERIFIED
+        assert set(result["fleet"]["unverified_scopes"]) == {"local", "cleanup"}
+    else:
+        assert result["status"] == evidence.CLEAR, result
 
 
 @pytest.mark.parametrize(
@@ -13125,6 +13320,70 @@ def test_replaced_s3_receipt_preserves_audited_versions(
     assert scope["archive_recovery_count"] == 1
 
 
+@pytest.mark.parametrize("boundary", ["pin", "cancel", "reader", "expiry", "decision"])
+def test_fleet_cancellation_stops_per_version(
+    pinned_s3_versions, inventories, tmp_path, monkeypatch, boundary
+):
+    from time import monotonic
+
+    plan, reports, write, now = inventories
+    _, _, _, publish = pinned_s3_versions
+    assert publish()["status"] == evidence.CLEAR
+    gcs, audit, source = live_gcs_generation(plan, reports, tmp_path, size=512)
+    pin_gcs_lite_recovery(tmp_path, gcs, audit, source)
+    path = write()
+    read = evidence.read_restore_receipt
+    pin_file = evidence.pin_file
+    attempted = []
+
+    def pin_receipt(source):
+        if boundary == "pin" and source.name == "drill-1.json":
+            raise InterruptedError("interrupted while admitting receipt")
+        return pin_file(source)
+
+    def restore(pin, report, *args):
+        attempted.append(report["audit"])
+        if boundary == "reader" and report["audit"] == evidence.GCS:
+            raise InterruptedError("stop reading GCS")
+        return read(pin, report, *args)
+
+    def check():
+        if boundary == "cancel" and attempted:
+            raise InterruptedError("stop before second S3 version")
+
+    def clock():
+        if boundary == "expiry" and attempted:
+            return evidence.timestamp(plan["valid_until"]) + timedelta(seconds=1)
+        return now
+
+    def elapsed():
+        # Advance only the monotonic clock, during final lease confirmation.
+        return monotonic() + (
+            600 if boundary == "decision" and len(attempted) == 3 else 0
+        )
+
+    monkeypatch.setattr(evidence, "read_restore_receipt", restore)
+    monkeypatch.setattr(evidence, "pin_file", pin_receipt)
+    monkeypatch.setattr(evidence, "monotonic", elapsed)
+    if boundary in ("expiry", "decision"):
+        with pytest.raises(ValueError, match="window expired"):
+            evidence.reconcile(path, clock, check_current=check)
+    else:
+        with pytest.raises(InterruptedError):
+            evidence.reconcile(path, clock, check_current=check)
+    if boundary == "pin":
+        assert attempted == []
+    elif boundary in ("reader", "decision"):
+        assert attempted == [evidence.S3, evidence.S3, evidence.GCS]
+    else:
+        assert attempted == [evidence.S3]
+    attempted.clear()
+    boundary = None
+    result = evidence.reconcile(path, clock, check_current=check)
+    assert result["status"] == evidence.CLEAR, result
+    assert attempted == [evidence.S3, evidence.S3, evidence.GCS]
+
+
 def test_fleet_pins_individual_restore_receipts_before_first_audit(
     pinned_s3_versions, tmp_path, monkeypatch
 ):
@@ -15292,6 +15551,7 @@ def standby_cli(standby_files, tmp_path, monkeypatch):
         assert Path(args[0]) == binary
         assert list(args[1:3]) == ["storage", "verify-checkpoint-verifiers"]
         assert Path(args[3]) == checkpoint and Path(args[4]) == archive
+        assert 0 < kwargs["timeout"] <= 300
         assert args[5] == document["copies"][0]["checkpoint_sha256"]
         return subprocess.CompletedProcess(args, 0, json.dumps(report).encode())
 
@@ -16604,17 +16864,20 @@ def test_standby_recovery_rechecks_files_before_clearance(
         )
 
 
-@pytest.mark.parametrize(
-    "change",
-    ["binary", "checkpoint", "archive", "unapproved_archive", "unapproved_checkpoint"],
-)
-def test_standby_rechecks_pending_pairs_before_dispatch(
-    standby_plan, standby_cli, monkeypatch, change
-):
-    import subprocess
+def test_standby_direct_cold_check_without_fleet_plan(standby_files, standby_cli):
+    from recovery.authority import pin_file
+    from recovery.standby import verify_standby
 
-    plan, document, write, now, checkpoint, archive = standby_plan
+    _, pin, checkpoint, _ = standby_files
     binary, _ = standby_cli
+    saved = pin(binary)
+    saved["path"] = checkpoint.parent.parent / saved["path"]
+    report = verify_standby(saved, saved["path"].read_bytes(), binary, pin_file)
+    assert report["status"] == "verified" and report["copy_count"] == 1
+
+
+def _standby_mirrors(standby_plan, binary):
+    plan, document, write, _, checkpoint, archive = standby_plan
     second = checkpoint.with_name("second-checkpoint")
     sidecar = archive.with_name("second-archive")
     second.write_bytes(checkpoint.read_bytes())
@@ -16630,6 +16893,115 @@ def test_standby_rechecks_pending_pairs_before_dispatch(
     path = write(binary)
     plan["standby_recovery"]["refs"].append("seed-b")
     path.write_text(json.dumps(plan))
+    return path, second, sidecar
+
+
+@pytest.mark.parametrize(
+    "boundary", ["preflight", "cancel", "interrupted", "expired", "late", "budget"]
+)
+def test_standby_recovery_bounds_each_dispatch(
+    standby_plan, standby_cli, monkeypatch, boundary
+):
+    import subprocess
+    from time import monotonic
+    from types import SimpleNamespace
+
+    from recovery import evidence as shared
+    from recovery import standby
+
+    plan, _, _, _, checkpoint, archive = standby_plan
+    binary, report = standby_cli
+    path, second, sidecar = _standby_mirrors(standby_plan, binary)
+    end = evidence.timestamp(plan["valid_until"])
+    now = end - timedelta(seconds=45)
+    calls, reads = [], []
+    revoked = False
+    hashed = standby.digest_pinned
+
+    def digest(pins, **kwargs):
+        value = hashed(pins, **kwargs)
+        reads.append(pins[-1][0])
+        return value
+
+    def check():
+        nonlocal revoked
+        if not revoked and (
+            (boundary == "preflight" and archive in reads)
+            or (boundary == "cancel" and calls)
+        ):
+            revoked = True
+            raise InterruptedError("lease withdrawn")
+
+    def run(args, **kwargs):
+        nonlocal now
+        calls.append(kwargs["timeout"])
+        pair = (checkpoint, archive) if len(calls) == 1 else (second, sidecar)
+        assert args[3:5] == [str(member) for member in pair]
+        if boundary == "interrupted":
+            raise InterruptedError("interrupted verifier")
+        if boundary == "expired":
+            now = end + timedelta(seconds=1)
+        if boundary == "late":
+            # The subprocess reported success despite consuming its entire
+            # timeout. A stationary wall clock must not revive this approval.
+            monkeypatch.setattr(
+                shared, "time", SimpleNamespace(monotonic=lambda: monotonic() + 60)
+            )
+        if boundary == "budget":
+            now = end - timedelta(seconds=7)
+        return subprocess.CompletedProcess(args, 0, json.dumps(report).encode())
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(standby, "digest_pinned", digest)
+
+    def reconcile():
+        return evidence.reconcile(
+            path,
+            lambda: now,
+            antfly=binary,
+            check_current=check,
+            dependency_manifest=True,
+        )
+
+    if boundary == "expired":
+        with pytest.raises(ValueError, match="window expired"):
+            reconcile()
+        assert len(calls) == 1
+        return
+    if boundary == "late":
+        _assert_standby_blocks_retirement(reconcile())
+        assert len(calls) == 1
+        return
+    if boundary != "budget":
+        with pytest.raises(InterruptedError):
+            reconcile()
+        if boundary == "preflight":
+            assert not calls and reads == [binary, archive]
+        else:
+            assert len(calls) == 1
+        # Resume the same pinned evidence after a one-shot interruption.
+        # The unacknowledged attempt cannot satisfy either mirror.
+        calls.clear()
+        boundary = "budget"
+
+    result = reconcile()
+    assert result["status"] == evidence.DEPENDENCY, result
+    assert result["fleet"]["standby_recovery"]["copy_count"] == 2
+    assert len(calls) == 2 and 0 < calls[0] <= 45 and 0 < calls[1] <= 7
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["binary", "checkpoint", "archive", "unapproved_archive", "unapproved_checkpoint"],
+)
+def test_standby_rechecks_pending_pairs_before_dispatch(
+    standby_plan, standby_cli, monkeypatch, change
+):
+    import subprocess
+
+    _, _, _, now, _, _ = standby_plan
+    binary, _ = standby_cli
+    path, second, sidecar = _standby_mirrors(standby_plan, binary)
     verify = subprocess.run
     calls = []
 
@@ -22674,31 +23046,12 @@ def test_tenant_reads_exact_preflight_generation(
     assert "dependency_manifest" not in result
 
 
-@pytest.mark.parametrize(
-    "fault",
-    [
-        None,
-        "generation",
-        "descriptor",
-        "missing_inventory",
-        "topology",
-        "omitted_topology",
-        "unchecked_credentials",
-        "missing_validation",
-        "size",
-    ],
-)
-@pytest.mark.parametrize("metadata", [False, True])
-def test_standby_auth_retirement_requires_pinned_generation(
-    backup_plan, tmp_path, fault, metadata
-):
-    fmt = "metadata_seed" if metadata else "auth_seed"
+def _standby_seed_scope(backup_plan, tmp_path, name, fmt, fault=None):
+    metadata = fmt == "metadata_seed"
     validated = "metadata_validated" if metadata else "credentials_validated"
-    plan, reports, _, _, _, publish, now = backup_plan
+    plan, reports, *_ = backup_plan
     entry = deepcopy(next(s for s in plan["scopes"] if s["id"] == "local"))
-    entry.update(
-        id="standby", report="standby.json", inventory="standby.inventory.json"
-    )
+    entry.update(id=name, report=f"{name}.json", inventory=f"{name}.inventory.json")
     entry["scope"] = {"directory_envelope_roots": [], "repository_roots": []}
     item = dict(ref="seed", format=fmt, generation="ha-1", topology_sha256="8f" * 32)
     seed = (
@@ -22707,7 +23060,7 @@ def test_standby_auth_retirement_requires_pinned_generation(
         / ("standalone-metadata.afe" if metadata else "auth/auth-seed.afe")
     )
     inventory = tmp_path / entry["inventory"]
-    digest = "71" * 32
+    digest = ("71" if metadata else "72") * 32
     inventory.write_text(
         json.dumps(
             {
@@ -22761,6 +23114,30 @@ def test_standby_auth_retirement_requires_pinned_generation(
     audit["inventory_sha256"] = entry["inventory_sha256"] = hashlib.sha256(
         inventory.read_bytes()
     ).hexdigest()
+    return entry, audit
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        None,
+        "generation",
+        "descriptor",
+        "missing_inventory",
+        "topology",
+        "omitted_topology",
+        "unchecked_credentials",
+        "missing_validation",
+        "size",
+    ],
+)
+@pytest.mark.parametrize("metadata", [False, True])
+def test_standby_auth_retirement_requires_pinned_generation(
+    backup_plan, tmp_path, fault, metadata
+):
+    fmt = "metadata_seed" if metadata else "auth_seed"
+    plan, reports, _, _, _, publish, now = backup_plan
+    entry, audit = _standby_seed_scope(backup_plan, tmp_path, "standby", fmt, fault)
     if fault == "missing_inventory":
         del entry["inventory"]
         with pytest.raises(ValueError, match="pinned inventory"):
@@ -22780,3 +23157,28 @@ def test_standby_auth_retirement_requires_pinned_generation(
     assert previous["dependencies"] == [
         {"scope_id": "standby", "ref": "seed", "format": fmt}
     ]
+
+
+def test_fleet_requires_one_topology_for_standby_seed_pair(backup_plan, tmp_path):
+    plan, reports, _, _, _, publish, now = backup_plan
+    for name in ("auth", "metadata"):
+        entry, audit = _standby_seed_scope(backup_plan, tmp_path, name, name + "_seed")
+        plan["scopes"].append(entry)
+        reports[name] = audit
+    assert evidence.reconcile(publish(), lambda: now)["status"] == evidence.DEPENDENCY
+
+    # Each audit still matches its own approved seed and credentials. The
+    # two roles share one topology file in this retained standby generation.
+    path = tmp_path / entry["inventory"]
+    document = json.loads(path.read_bytes())
+    document["copies"][0]["topology_sha256"] = audit["copies"][0]["topology_sha256"] = (
+        "8e" * 32
+    )
+    path.write_text(json.dumps(document))
+    entry["inventory_sha256"] = audit["inventory_sha256"] = hashlib.sha256(
+        path.read_bytes()
+    ).hexdigest()
+    result = evidence.reconcile(publish(), lambda: now, dependency_manifest=True)
+    assert result["status"] == evidence.UNVERIFIED
+    assert set(result["fleet"]["unverified_scopes"]) == {"auth", "metadata"}
+    assert "dependency_manifest" not in result

@@ -493,7 +493,7 @@ def verify_checkpoint_publication(
     return generation
 
 
-def hash_generation(stream, size, *, prefix=b""):
+def hash_generation(stream, size, *, prefix=b"", deadline=None):
     """Hash a file of exactly the observed size, including any header already read."""
     if len(prefix) > size:
         raise ValueError("pinned recovery file grew")
@@ -501,14 +501,22 @@ def hash_generation(stream, size, *, prefix=b""):
     remaining = size - len(prefix)
     buffer = memoryview(bytearray(min(remaining, 256 * 1024)))
     while remaining:
+        if deadline is not None:
+            remaining_seconds(deadline)
         window = buffer[:remaining]
         count = stream.readinto1(window)
+        if deadline is not None:
+            remaining_seconds(deadline)
         if not count or not 0 < count <= len(window):
             raise ValueError("short pinned recovery file")
         digest.update(window[:count])
         remaining -= count
+    if deadline is not None:
+        remaining_seconds(deadline)
     if stream.read(1) != b"":
         raise ValueError("pinned recovery file grew")
+    if deadline is not None:
+        remaining_seconds(deadline)
     return digest
 
 

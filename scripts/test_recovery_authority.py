@@ -950,6 +950,47 @@ def test_pinned_digest_is_bounded_by_the_admitted_generation(monkeypatch, fault)
         assert len(buffers) > 1 and all(item is buffers[0] for item in buffers)
 
 
+@pytest.mark.parametrize("boundary", ["open", "chunk", "eof", "close"])
+def test_pinned_digest_aborts_expired_read(monkeypatch, boundary):
+    import io
+    from contextlib import contextmanager
+
+    from recovery import authority, evidence
+
+    now = 0
+    data = b"x" * (256 * 1024 + 1)
+
+    class Reader(io.BytesIO):
+        def readinto1(self, window):
+            nonlocal now
+            if boundary == "chunk":
+                now = 1
+            return super().readinto1(window)
+
+        def read(self, size):
+            nonlocal now
+            if boundary == "eof":
+                now = 1
+            return super().read(size)
+
+    reader = Reader(data)
+
+    @contextmanager
+    def pinned(_):
+        nonlocal now
+        if boundary == "open":
+            now = 1
+        yield reader, len(data)
+        if boundary == "close":
+            now = 1
+
+    monkeypatch.setattr(authority, "open_pinned", pinned)
+    monkeypatch.setattr(evidence, "time", SimpleNamespace(monotonic=lambda: now))
+    with pytest.raises(evidence.VerificationError, match="deadline exceeded"):
+        authority.digest_pinned([], deadline=1)
+    assert reader.tell() == {"open": 0, "chunk": 256 * 1024}.get(boundary, len(data))
+
+
 def test_pinned_digest_checks_identical_replacement_after_last_read(
     tmp_path, monkeypatch
 ):

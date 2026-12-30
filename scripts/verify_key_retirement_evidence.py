@@ -81,6 +81,7 @@ from datetime import UTC, datetime
 from functools import partial
 from itertools import chain
 from pathlib import Path
+from time import monotonic
 
 from recovery import (
     azure_inventory,
@@ -126,6 +127,7 @@ from recovery.evidence import (
     archive_cipher_index,
     canonical_json_sha256,
     key_reference_index,
+    remaining_seconds,
     string_set,
     timestamp,
     unique_fields,
@@ -237,13 +239,13 @@ from recovery.standby_seed import SEEDS
 from recovery.snapshots import (
     EBS,
     GCP_DISK,
-    PAYLOAD_FILES,
     VAULTS,
     MountedGenerations,
     SnapshotPaths,
     check_mounts,
     check_shared_contents,
     retained_copy_identity,
+    retained_path_bindings,
     snapshot_entries,
     snapshot_identities,
     snapshot_inventory,
@@ -1151,6 +1153,11 @@ def inventory_walk_conflicts(bindings, conflicts):
     # Equal-root membership and exact file digests are already compared by
     # fleet_status. Look up only ancestors of observed paths, without opening
     # remote mounts or comparing every pair of independent inventories.
+    absent = {
+        key[1]
+        for key in bindings
+        if isinstance(key, tuple) and key[0] == "retained_absence"
+    }
     for key, digest in bindings.items():
         if not isinstance(key, tuple):
             continue
@@ -1172,6 +1179,21 @@ def inventory_walk_conflicts(bindings, conflicts):
                 if walk in bindings and path not in bindings[walk]:
                     yield walk
                     yield key
+        elif key[0] in ("retained_path", "retained_envelope") and absent:
+            # An absent root cannot contain a live generation. A separate
+            # absence binding keeps this check independent of report order.
+            path = key[1]
+            for parent in (path, *path.parents):
+                if parent in absent:
+                    yield ("retained_absence", parent)
+                    yield key
+        elif key[0] == "retained_absence":
+            # Native wrappers can be known only through their repository.
+            path = key[1]
+            walk = ("repository_walk", path.parent)
+            if walk in bindings and (walk in conflicts or path.name in bindings[walk]):
+                yield walk
+                yield key
         elif key[0] == "raft_snapshot_member":
             _, root, path = key
             walk = ("raft_transfer_tree", root)
@@ -1967,19 +1989,18 @@ def match_local_inventory(
             raise ValueError(
                 "local copy identity or disposition differs from inventory"
             )
+        if not destroyed:
+            match_local_artifact(item, row)
+        if inventory_dir is not None:
+            bindings.extend(
+                retained_path_bindings(
+                    inventory_dir, item, row, report.get("inventory_sha256")
+                )
+            )
         if destroyed:
             continue
-        match_local_artifact(item, row)
-        if item["format"] == "directory_key" or (
-            inventory_dir is not None and item["format"] in PAYLOAD_FILES
-        ):
-            path = Path(os.path.abspath((inventory_dir or Path()) / item["path"]))
-            if inventory_dir is not None and (
-                path.parent.name == "manifests"
-                or path.parent.parts[-2:] == ("blobs", "sha256")
-            ):
-                bindings.append((("repository_member", path), item["sha256"]))
         if item["format"] == "directory_key":
+            path = Path(os.path.abspath((inventory_dir or Path()) / item["path"]))
             # Replay the authenticated mount policy against the independent
             # physical inventory, including detached and retained generations.
             EnvelopeDependency.retained_directory_policy(
@@ -2784,6 +2805,8 @@ class EvidenceRoster:
                     antfly,
                     self.pin,
                 )
+            except InterruptedError:
+                raise
             except (OSError, ValueError) as error:
                 self.standby_error = str(error)
         self.receipt_errors = {}
@@ -2791,6 +2814,8 @@ class EvidenceRoster:
             if "destruction_records" in entry:
                 try:
                     self.pin_receipts(entry)
+                except InterruptedError:
+                    raise
                 except (OSError, ValueError, KeyError, TypeError) as error:
                     self.receipt_errors[entry["id"]] = str(error)
 
@@ -2857,6 +2882,8 @@ class EvidenceRoster:
             return
         try:
             self.files[path] = pin_file(path)
+        except InterruptedError:
+            raise
         except (OSError, ValueError) as error:
             # A missing document must stay missing for this run. Attribute the
             # error to its own scope so independent dependencies still surface.
@@ -3040,11 +3067,15 @@ def match_archive_transport(entry, result, restores, roster, sources, now, bindi
             now,
             bindings,
         )
+    except InterruptedError:
+        raise
     except (OSError, ValueError, TypeError, KeyError, VerificationError) as error:
         result.update(status=UNVERIFIED, reason=str(error))
 
 
-def match_s3_archives(entry, audit, scan, sources, result, now, *, roster=None):
+def match_s3_archives(
+    entry, audit, scan, sources, result, now, *, roster=None, admit=None
+):
     if roster is None and "recovery_transport" in entry:
         roster = EvidenceRoster([entry], {}, None)
     restores = []
@@ -3063,11 +3094,14 @@ def match_s3_archives(entry, audit, scan, sources, result, now, *, roster=None):
         provider="S3",
         identity=lambda row: (row["object_key"], row["version_id"]),
         verify=verify,
+        admit=admit,
     )
     result["archive_recovery_count"] = count
     if errors:
         result.update(status=UNVERIFIED, reason=errors[0])
     elif "recovery_transport" in entry:
+        if admit is not None:
+            admit()
         match_archive_transport(
             entry, result, restores, roster, sources, now, scan.envelope_bindings
         )
@@ -3085,7 +3119,9 @@ def verify_lite_descriptors(entry, source, fmt, scan):
     EnvelopeDependency.read(scan, "aflite", required=required)
 
 
-def match_gcs_archives(entry, audit, scan, sources, result, now, *, roster=None):
+def match_gcs_archives(
+    entry, audit, scan, sources, result, now, *, roster=None, admit=None
+):
     # Never let a failed recovery erase known provider or archive dependencies.
     # Restoring a soft-deleted generation requires a distinct provider operation.
     if roster is None and "recovery_transport" in entry:
@@ -3156,6 +3192,7 @@ def match_gcs_archives(entry, audit, scan, sources, result, now, *, roster=None)
         provider="GCS",
         identity=lambda row: (row["name"], row["generation"]),
         verify=verify,
+        admit=admit,
     )
     if len(required) != len(audit["copies"]):
         errors.insert(0, "soft-deleted GCS generation needs separate recovery")
@@ -3167,6 +3204,8 @@ def match_gcs_archives(entry, audit, scan, sources, result, now, *, roster=None)
     if errors:
         result.update(status=UNVERIFIED, reason=errors[0])
     elif "recovery_transport" in entry:
+        if admit is not None:
+            admit()
         match_archive_transport(
             entry, result, restores, roster, sources, now, scan.envelope_bindings
         )
@@ -3731,6 +3770,7 @@ def reconcile(
         raise ValueError(
             "dependency manifest requires a version 3 or newer fleet inventory"
         )
+    approval_start = monotonic()
     now = clock()
     if not start <= now <= end:
         raise ValueError("retirement plan is outside its evidence window")
@@ -3744,6 +3784,23 @@ def reconcile(
             )
         now = current
         return current
+
+    # All retained versions share one approval window. A wall-clock
+    # jump may shorten it, but retrying a member cannot restart the budget.
+    initial_limit = approval_start + (end - now).total_seconds()
+    approval_until = None
+
+    def admit_recovery():
+        nonlocal approval_until
+        check_approval()
+        sampled = monotonic()
+        remaining = (end - verification_time()).total_seconds()
+        approval_until = min(
+            initial_limit if approval_until is None else approval_until,
+            sampled + remaining,
+        )
+        remaining_seconds(approval_until)
+        return approval_until
 
     # Reconcile one evidence cut. In particular, a later scope cannot first
     # select a new generation while an earlier scope is being verified.
@@ -3968,6 +4025,7 @@ def reconcile(
                     result,
                     verification_time(),
                     roster=roster,
+                    admit=admit_recovery,
                 )
             if "native_copy_checks" in entry:
                 # A failed byte check blocks clearance but cannot erase a
@@ -3982,10 +4040,14 @@ def reconcile(
                         verification_time(),
                         observations=roster.observations,
                     )
+                except InterruptedError:
+                    raise
                 except (OSError, ValueError, TypeError, KeyError) as error:
                     result.update(status=UNVERIFIED, reason=str(error))
             reports[identity] = (entry, report, fleet)
             observed[identity] = sources
+        except InterruptedError:
+            raise
         except (OSError, ValueError, TypeError, KeyError, VerificationError) as error:
             result.update(status=UNVERIFIED, reason=str(error))
 
@@ -3996,6 +4058,8 @@ def reconcile(
         try:
             if current_generations(sources):
                 continue
+        except InterruptedError:
+            raise
         except OSError:
             pass
         entry = reports.pop(identity)[0]
@@ -4084,6 +4148,7 @@ def reconcile(
                     evidence,
                     antfly,
                     observe_standby,
+                    admit=admit_recovery,
                     reports=reports,
                     mounts=mounts,
                 )
@@ -4187,7 +4252,11 @@ def reconcile(
             if dependency_manifest:
                 for _, _, scan in reports.values():
                     scan.receipts.require_complete(name)
-        except (OSError, ValueError, TypeError, KeyError) as error:
+        except InterruptedError:
+            # The operator can cancel during a single multi-file recovery.
+            # Preserve that signal even when approval lapses only once.
+            raise
+        except (OSError, ValueError, TypeError, KeyError, VerificationError) as error:
             outcome = {"status": UNVERIFIED, "reason": str(error)}
             # Preserve known dependencies even when a recovery check fails.
             for row in (
@@ -4316,6 +4385,8 @@ def reconcile(
                 object_transport.check_freshness(
                     result["recovery_transport"], verified_at
                 )
+        if approval_until is not None and monotonic() >= approval_until:
+            raise ValueError("retirement evidence window expired")
         if not cursors_current:
             reason = (
                 "QuePaxa application checkpoint changed during fleet reconciliation"

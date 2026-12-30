@@ -488,7 +488,7 @@ def lite_scan_bindings(lite, archive_digest=None):
     )
 
 
-def reconcile_archive_restores(copies, pins, *, provider, identity, verify):
+def reconcile_archive_restores(copies, pins, *, provider, identity, verify, admit=None):
     """Verify a one-to-one match and preserve evidence from independent copies.
 
     A duplicate inventory identity is ambiguous even when both rows agree.
@@ -510,8 +510,12 @@ def reconcile_archive_restores(copies, pins, *, provider, identity, verify):
         if copy is None:
             errors.append(f"unexpected or duplicate {provider} restore")
             continue
+        if admit is not None:
+            admit()
         try:
             verify(pin, copy)
+        except InterruptedError:
+            raise
         except (OSError, ValueError, TypeError, KeyError) as error:
             errors.append(str(error))
         else:

@@ -506,6 +506,57 @@ MOUNTED_TREES = {
 }
 
 
+def retained_path_bindings(base, item, audit, inventory_sha256):
+    """Bind each approved local location to one generation on this audit cut.
+
+    Use the same absolute mount namespace as directory walks. No filesystem
+    probing here. A detached copy under another root is independent, even
+    when the two inventories use the same relative name.
+    """
+    fmt = item["format"]
+    if fmt == "lake_cache_key":
+        # Disposable per-node caches can have identical absolute paths
+        # across different hosts. Their marker digest still binds the key.
+        return
+    path = Path(os.path.abspath(base / item["path"]))
+    if fmt == "native_repository":
+        # Destruction and recovery both apply to one immutable manifest.
+        # A root may legitimately retain multiple backup versions.
+        path = path / "manifests" / item["sha256"]
+    if item.get("disposition") == "destroyed":
+        yield ("retained_absence", path), None
+        return
+    if (fmt == "directory_key" or fmt in PAYLOAD_FILES) and (
+        path.parent.name == "manifests" or path.parent.parts[-2:] == ("blobs", "sha256")
+    ):
+        yield ("repository_member", path), item["sha256"]
+    if fmt in DIRECTORY_REPORTS:
+        # Payload audits can refer to the same path on either side of a
+        # rewrap. One pinned inventory must still agree on the envelope
+        # used for every read. Its digest binds the key and owner across
+        # inventories independently of that path (directory_bindings).
+        if fmt == "directory_key":
+            envelope, digest = path, item["sha256"]
+        else:
+            envelope = (
+                path / "directory.key"
+                if fmt == "directory_primary_checkpoint"
+                else Path(os.path.abspath(base / item["envelope"]))
+            )
+            digest = audit["envelope_sha256"]
+        yield ("retained_envelope", envelope, inventory_sha256), digest
+        # A checkpoint retains its envelope as part of the immutable cut.
+        # A standalone directory.key is itself pinned by retained_path below.
+        if fmt in ("directory_primary_checkpoint", "directory_index_checkpoint"):
+            yield ("retained_path", envelope), digest
+    elif fmt in ROOT_MEMBERS:
+        yield ("retained_path", path / "artifact.key"), item["envelope_sha256"]
+    elif fmt in SEEDS and "topology_sha256" in item:
+        topology = SEEDS[fmt].content(path) / TOPOLOGY
+        yield ("retained_path", topology), item["topology_sha256"]
+    yield ("retained_path", path), item["sha256"]
+
+
 class SnapshotPaths:
     """Collect mount ownership and exact file pins from one validated inventory."""
 
