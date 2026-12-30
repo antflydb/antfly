@@ -25145,15 +25145,22 @@ pub fn sliceRows2DOp(
 ) anyerror!CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const input_tensor = tensorFromCt(input);
-    try ensureF32(input_tensor);
+    // A row range of dense F32, F16 or BF16 storage (BF16 weights slice by
+    // layer, as EmbeddingGemma 2's per-layer projection does) is a view of
+    // the same dtype.
+    if (input_tensor.quant_type != null or (input_tensor.dtype != .f32 and input_tensor.dtype != .f16 and input_tensor.dtype != .bf16)) {
+        try ensureF32(input_tensor);
+        return error.UnsupportedTensorType;
+    }
+    const element_bytes = input_tensor.dtype.byteSize();
     if (cols == 0) return error.InvalidShape;
     if (input_tensor.elem_count % cols != 0) return error.InvalidShape;
     const total_rows = input_tensor.elem_count / cols;
     if (start_row > total_rows or row_count > total_rows - start_row) return error.InvalidShape;
 
     const out_count = try checkedMul(row_count, cols);
-    const byte_offset = try checkedMul(try checkedMul(start_row, cols), @sizeOf(f32));
-    const byte_len = try checkedMul(out_count, @sizeOf(f32));
+    const byte_offset = try checkedMul(try checkedMul(start_row, cols), element_bytes);
+    const byte_len = try checkedMul(out_count, element_bytes);
     if (byte_offset > input_tensor.buffer.len or byte_len > input_tensor.buffer.len - byte_offset) return error.InvalidShape;
 
     const shape = try allocShape2(self.allocator, row_count, cols);
