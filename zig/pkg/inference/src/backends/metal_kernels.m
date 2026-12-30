@@ -34619,8 +34619,12 @@ static int antfly_metal_encode_quant_matmul_none_on_encoder_family(
         descriptor->in_dim % 32u == 0u &&
         descriptor->out_dim % 64u == 0u &&
         dispatch_kind == ANTFLY_METAL_Q8_0_LINEAR_DISPATCH_MM;
-    const BOOL q8_0_sg_m64_enabled =
-        (descriptor->rows >= 65u);
+    // The 32-row tile is the default at every row count: on an M4 Max it
+    // beat the 64-row tile from 216 to 57,416 rows with bit-identical
+    // outputs (Qwen3-Reranker-0.6B Q8_0 prefill, 44.6 -> 40.0 ms at 216
+    // rows, 1,066 -> 991 at 8 x 1,062, 11,879 -> 11,331 at 8 x 7,177).
+    // The 64-row tile is no longer selected.
+    const BOOL q8_0_sg_m64_enabled = NO;
     const BOOL use_mm_sg_m64 = q8_0_sg_v2_shape &&
         f32_activation_buffers &&
         q8_0_sg_m64_enabled &&
