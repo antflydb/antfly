@@ -482,15 +482,17 @@ pub fn encodeProjectedVideoWithBudget(
             const self: *@This() = @ptrCast(@alignCast(raw));
             const gpu: *cuda.CudaCompute = @ptrCast(@alignCast(self.cb.ptr));
             if (self.session) |source| {
+                // The qualified 24-frame schedule is the 1152-wide tower's
+                // (Gemma 4 26B) on SM12.1, whichever decoder runtime serves it.
                 const qualified = frames == 24 and self.run_budget != null and gpu.ctx.info.compute_major == 12 and gpu.ctx.info.compute_minor == 1 and
-                    gpu.gemma4.a4b_runtime != null and gpu.gemma4.a4b_runtime.?.config.residency_mode == .resident;
+                    self.cfg.vision_hidden == 1152 and self.cfg.head_count == 16;
                 self.direct_patch_batches = qualified and self.resample == .torchvision_bicubic and
                     self.cb.vtable.sliceRows2D == gpu.computeBackend().vtable.sliceRows2D and !self.cfg.direct_unified and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_VIDEO_DIRECT_PATCH_BATCH");
                 const four_frames = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_FOUR", qualified);
                 const batch_override = platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_VIDEO_BATCH_SIZE");
                 const requested = std.math.clamp(batch_override orelse @as(usize, if (four_frames) 4 else 2), 1, max_video_batch);
                 const explicit_batch = four_frames or batch_override != null;
-                if (!self.cfg.direct_unified and (cudaNativePlanSelected(self.cb) or (explicit_batch and gpu.gemma4.a4b_runtime != null))) {
+                if (!self.cfg.direct_unified and (cudaNativePlanSelected(self.cb) or explicit_batch)) {
                     const patch_width = try std.math.mul(usize, self.cfg.patch_size, self.cfg.patch_size * 3);
                     const bytes_per_patch = try std.math.mul(usize, patch_width, 2 * @sizeOf(f32));
                     var capacity: usize = requested;
@@ -10053,7 +10055,7 @@ fn loadProjectorLinearWeight(
                     // (The source tower, `compact`, keeps its own matrices.)
                     if (!compact and std.mem.startsWith(u8, name, "v.blk.") and platform.env.getenvBoolDefault(
                         "ANTFLY_INFERENCE_CUDA_GEMMA4_VISION_COMPACT_WEIGHTS",
-                        @import("../ops/cuda/families/gemma4/compute.zig").residentA4bHd72VisionDefaults(compute) or loaded.tensor.dtype == .bf16,
+                        loaded.tensor.dtype == .bf16,
                     )) {
                         const kept = try compute.uploadProjectorWeight(&loaded.tensor);
                         @import("../ops/cuda/cuda_compute.zig").tensorFromCt(kept).gemma4_projector_weight = false;

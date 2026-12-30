@@ -33471,13 +33471,10 @@ pub fn tryUnmaskedTiledF32Attention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct
     // The scalar token-major schedule used above 512 keys accumulates its
     // denominator and value products in increasing key order. Preserve that
     // association for 72-wide heads, including the final division.
-    // One still image on the resident A4B tower takes the vendor GEMM: the
+    // One still image on a 72-wide-head tower takes the vendor GEMM on SM12.1: the
     // ordered kernel is 270 launches for 2,430 patches (GB10: 406 against
     // 314 ms over 27 layers). Video keeps its qualified ordered tiles.
-    const ordered_hd72 = dim == 72 and !platform.env.getenvBoolDefault(
-        "ANTFLY_INFERENCE_CUDA_HD72_GEMM_ATTENTION",
-        batch == 1 and !video_batch_after_first and gemma4_family.residentA4bHd72VisionDefaults(self),
-    );
+    const ordered_hd72 = dim == 72 and !(batch == 1 and !video_batch_after_first and self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1);
     if (ordered_hd72 and ((!single_image_hd72 and sequence <= 512) or sequence > 4096 or self.kernels.sdpa_f32_hd72_scores_q8k32 == null or self.kernels.sdpa_f32_hd72_values_ordered == null)) return null;
     const plan = kernel_geometry.UnmaskedAttentionTile.cudaF32(batch, sequence, heads, dim) catch return null;
     if (sequence >= 512 and plan.tile_rows < 32) return null;
@@ -33496,11 +33493,8 @@ pub fn tryUnmaskedTiledF32Attention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct
     defer output.deinit();
     const workspace = cublasLtWorkspace(self);
     const blas = &self.cublaslt.?;
-    const exact_video_tiles = dim == 72 and batch == 4 and
-        platform.env.getenvBoolDefault(
-            "ANTFLY_INFERENCE_CUDA_HD72_EXACT_VIDEO_TILES",
-            sequence == 567 and heads == 16 and gemma4_family.residentA4bHd72VisionDefaults(self),
-        );
+    const exact_video_tiles = dim == 72 and batch == 4 and sequence == 567 and heads == 16 and
+        self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1;
     // Any SDK failure after commitment propagates; the nullable refusal above
     // never permits replaying this partially submitted phase through fallback.
     errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
