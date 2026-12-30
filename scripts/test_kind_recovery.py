@@ -1045,27 +1045,75 @@ def test_kind_data_rejects_unrelated_registration(monkeypatch, fault):
         drill.wait_for_registration()
 
 
+def test_kind_data_enrollment_matches_packaged_root_proof(tmp_path):
+    """Check the actual CLI encoder without contacting a cluster."""
+    import os
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    import kind_encrypted_data as data
+
+    if not os.environ.get("ANTFLY_BIN"):
+        pytest.skip("requires packaged CLI")
+    binary = Path(os.environ["ANTFLY_BIN"]).resolve(strict=True)
+    incarnation = "a1" * 16
+    node = data.DATA[0]
+    with TemporaryDirectory(dir=tmp_path) as directory:
+        command = [
+            binary,
+            "internal",
+            "store-root",
+            "proof",
+            "--replica-root-dir",
+            directory,
+            "--metadata-incarnation",
+            incarnation,
+            "--node-id",
+            str(node),
+            "--store-id",
+            str(node),
+        ]
+        # Only an explicit replacement may initialize an empty local root.
+        # The ordinary drill enrolls the established identity without it.
+        replacement = json.loads(
+            subprocess.check_output([*command, "--replaces-root", "1"], timeout=30)
+        )
+        proof = json.loads(subprocess.check_output(command, timeout=30))
+        identity = replacement["identity"]
+        store = {
+            "replica_root_incarnation": int(identity["root_incarnation"]),
+            "replica_root_public_key": list(bytes.fromhex(identity["public_key"])),
+        }
+        assert proof["identity"] == identity
+        assert data._owned_root_proof(proof, node, store, incarnation)
+        assert not data._owned_root_proof(replacement, node, store, incarnation)
+
+
 @pytest.fixture
 def kind_data_proofs(monkeypatch):
     import kind_encrypted_data as data
 
     drill = data.DataDrill("unused", "fixture", "fixture")
     stores = kind_data_stores(data.DATA)
-    proofs = {
-        node: dict(
+    # Match the public CLI wire widths. The live enrollment endpoint owns
+    # signature verification, so these signatures are synthetic.
+    proofs = {}
+    for node, store in stores.items():
+        verifier = bytes([0xA0 + node]) * 2592
+        proofs[node] = dict(
             identity=dict(
                 metadata_incarnation=drill.incarnation,
                 node_id=node,
                 store_id=node,
                 root_incarnation=str(store["replica_root_incarnation"]),
                 public_key=bytes(store["replica_root_public_key"]).hex(),
-                pq_key_id="ab" * 32,
+                pq_key_id=hashlib.sha256(
+                    b"antfly/root-key/v2/ml-dsa-87" + verifier
+                ).hexdigest(),
             ),
             signature="ac" * 64,
-            mldsa87={"signature": "private"},
+            mldsa87=dict(public_key=verifier.hex(), signature="cd" * 4627),
         )
-        for node, store in stores.items()
-    }
     stores[4]["replica_root_public_key"] = chr(4) * 32
     signed = []
 
@@ -1107,6 +1155,10 @@ def kind_data_proofs(monkeypatch):
         "node_id",
         "root_incarnation",
         "public_key",
+        "pq_key_id",
+        "float_id",
+        "wrong_binding_fields",
+        "wrong_identity_fields",
         "replaces_root",
         "mldsa87",
     ],
@@ -1117,18 +1169,64 @@ def test_kind_data_rejects_unowned_proof(kind_data_proofs, fault):
         proofs[6][fault] = "123"
     elif fault == "mldsa87":
         del proofs[6][fault]
+    elif fault == "pq_key_id":
+        proofs[6]["identity"][fault] = proofs[5]["identity"][fault]
+    elif fault == "float_id":
+        proofs[6]["identity"]["node_id"] = 6.0
+    elif fault == "wrong_binding_fields":
+        proofs[6]["mldsa87"]["extra"] = "private"
+    elif fault == "wrong_identity_fields":
+        proofs[6]["identity"]["extra"] = "private"
     else:
         proofs[6]["identity"][fault] = "foreign"
     with pytest.raises(RuntimeError, match="proof"):
         drill.enroll_store_roots(stores)
 
 
-def test_kind_data_rejects_duplicate_roots_before_enrollment(kind_data_proofs):
+@pytest.mark.parametrize(
+    "field", ["signature", "mldsa87.public_key", "mldsa87.signature"]
+)
+@pytest.mark.parametrize(
+    "fault", ["missing", "short", "long", "uppercase", "nonhex", "type"]
+)
+def test_kind_data_rejects_malformed_binding_before_enrollment(
+    kind_data_proofs, field, fault
+):
     drill, stores, proofs, _ = kind_data_proofs
-    stores[6]["replica_root_incarnation"] = stores[4]["replica_root_incarnation"]
-    proofs[6]["identity"]["root_incarnation"] = proofs[4]["identity"][
-        "root_incarnation"
-    ]
+    proof = proofs[6]
+    section, _, name = field.rpartition(".")
+    binding = proof[section] if section else proof
+    original = binding.pop(name)
+    if fault != "missing":
+        binding[name] = {
+            "short": original[:-2],
+            "long": original + "00",
+            "uppercase": original.upper(),
+            "nonhex": original[:-1] + "z",
+            "type": [original],
+        }[fault]
+    if name == "public_key" and fault in ("short", "long", "uppercase"):
+        # Even a matching fingerprint cannot make a noncanonical key valid.
+        proof["identity"]["pq_key_id"] = hashlib.sha256(
+            b"antfly/root-key/v2/ml-dsa-87" + bytes.fromhex(binding[name])
+        ).hexdigest()
+    with pytest.raises(RuntimeError, match="store-root proof for voter 6"):
+        drill.enroll_store_roots(stores)
+
+
+@pytest.mark.parametrize("field", ["root_incarnation", "public_key", "pq_key_id"])
+def test_kind_data_rejects_duplicate_roots_before_enrollment(kind_data_proofs, field):
+    drill, stores, proofs, _ = kind_data_proofs
+    if field == "pq_key_id":
+        proofs[6]["mldsa87"] = proofs[4]["mldsa87"]
+    else:
+        registered = (
+            "replica_root_public_key"
+            if field == "public_key"
+            else "replica_root_incarnation"
+        )
+        stores[6][registered] = stores[4][registered]
+    proofs[6]["identity"][field] = proofs[4]["identity"][field]
     with pytest.raises(RuntimeError, match="duplicate voter root"):
         drill.enroll_store_roots(stores)
 
@@ -1172,9 +1270,18 @@ def test_kind_data_confirms_each_root_without_replaying(monkeypatch, kind_data_p
 
 
 @pytest.mark.parametrize("action", ["enroll", "enrollment-status"])
-@pytest.mark.parametrize("status", [200, 403, 409])
+@pytest.mark.parametrize(
+    "status,change",
+    [
+        (200, {"metadata_incarnation": "private"}),
+        (200, {"store_id": 4.0}),
+        (200, {"pq_key_id": "00" * 32}),
+        (403, {}),
+        (409, {}),
+    ],
+)
 def test_kind_data_rejects_conflicting_enrollment(
-    monkeypatch, kind_data_proofs, action, status
+    monkeypatch, kind_data_proofs, action, status, change
 ):
     drill, stores, proofs, _ = kind_data_proofs
     identity = proofs[4]["identity"]
@@ -1183,7 +1290,7 @@ def test_kind_data_rejects_conflicting_enrollment(
     def respond(node, path, body, **kwargs):
         calls.append(path)
         if path == "store-roots/" + action:
-            return status, json.dumps(dict(identity, metadata_incarnation="private"))
+            return status, json.dumps(dict(identity, **change))
         return 200, json.dumps(identity)
 
     monkeypatch.setattr(drill, "public", respond)
