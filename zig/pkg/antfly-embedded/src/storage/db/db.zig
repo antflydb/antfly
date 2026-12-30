@@ -58194,18 +58194,17 @@ pub const DB = struct {
 
     pub const restoreStagingStatus = local_mutation.restoreStagingStatus;
 
-    pub fn restoreGenerationAdmissionReceipt(self: *DB) !?@import("restore_staging_contract.zig").GenerationAdmissionReceipt {
-        if (comptime storage_engine.enabled) return storage_engine.call("restoreGenerationAdmissionReceipt", .{self});
-        // The local install and its standby outbox commit together. A lost
-        // append reply must not let the coordinator publish this generation
-        // before the original replication obligation has been discharged.
+    /// A coordinator may act on an owner reply even when the previous writer
+    /// was disconnected. Read the proof and the pending journal obligations at
+    /// one cut. Internal staging and startup checks use the local status only.
+    fn beginRestorePublicationRead(self: *DB) !docstore_mod.DocStore.Txn {
         var attempted_recovery = false;
         while (true) {
             {
                 var read = try self.core.store.beginReadTxn();
-                defer read.abort();
-                const receipt = (try @import("restore_generation_admissions.zig").ownerReceipt(&read, self.core.identity_namespace)) orelse return null;
-                if (!try durable_outbox_store.hasPendingTxn(&read)) return receipt;
+                errdefer read.abort();
+                if (!try durable_outbox_store.hasPendingTxn(&read)) return read;
+                read.abort();
             }
             self.local_execution.durable_replication_outbox_maybe.store(true, .release);
             errdefer self.scheduleDurableReplicationOutboxRecovery();
@@ -58213,6 +58212,24 @@ pub const DB = struct {
             attempted_recovery = true;
             try self.flushDurableReplicationOutboxes();
         }
+    }
+
+    pub fn restoreStagingPublicationStatus(self: *DB, alloc: Allocator) !?std.json.Parsed(@import("restore_staging.zig").Progress) {
+        const staging = @import("restore_staging.zig");
+        var read = try self.beginRestorePublicationRead();
+        defer read.abort();
+        const bytes = read.get(staging.key) catch |err| switch (err) {
+            error.NotFound => return null,
+            else => return err,
+        };
+        return try staging.Progress.decode(alloc, bytes);
+    }
+
+    pub fn restoreGenerationAdmissionReceipt(self: *DB) !?@import("restore_staging_contract.zig").GenerationAdmissionReceipt {
+        if (comptime storage_engine.enabled) return storage_engine.call("restoreGenerationAdmissionReceipt", .{self});
+        var read = try self.beginRestorePublicationRead();
+        defer read.abort();
+        return @import("restore_generation_admissions.zig").ownerReceipt(&read, self.core.identity_namespace);
     }
 
     /// Only for a private owner opened without workers. Authoritative
