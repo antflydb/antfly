@@ -133,6 +133,9 @@ const Output = struct {
 
 /// Where a result's storage sits in its parent's, and the parent's type.
 pub const View = struct {
+    /// The frame input the parent is, when it is one; else the parent is
+    /// made over the output's place.
+    input: ?u32 = null,
     offset: u64,
     len: u64,
     parent_dtype: @FieldType(CudaTensor, "dtype"),
@@ -653,14 +656,31 @@ fn heldHeaderDifference(self: *const CudaCompute, tensor: *const CudaTensor, hol
 /// makes its header over its place again and the views over that
 /// (`View`).
 pub fn resultDifference(self: *const CudaCompute, tensor: *const CudaTensor, results: []const CT) ?[]const u8 {
+    return frameResultDifference(self, tensor, results, &.{}, &.{});
+}
+
+/// The frame input (of `inputs`, the recorded addresses, that the frame
+/// does not free) that `parent` is.
+fn inputOf(parent: *const CudaTensor, inputs: []const u64, dying: []const bool) ?u32 {
+    for (inputs, 0..) |address, index| {
+        if (address == parent.buffer.ptr and !(index < dying.len and dying[index])) return @intCast(index);
+    }
+    return null;
+}
+
+/// `resultDifference` in a frame with `inputs`: a view of an input the
+/// frame keeps holds it as any reader does, and is made again over it.
+fn frameResultDifference(self: *const CudaCompute, tensor: *const CudaTensor, results: []const CT, inputs: []const u64, dying: []const bool) ?[]const u8 {
     const parent = tensor.resident_parent orelse return heldHeaderDifference(self, tensor, 1 + viewsOf(tensor, results));
     if (tensor.buffer.ptr < parent.buffer.ptr or tensor.buffer.ptr + tensor.buffer.len > parent.buffer.ptr + parent.buffer.len) return "resident_parent (storage outside its parent)";
     if (parent.resident_parent != null) return "resident_parent (a view of a view)";
     if (parent.dtype != tensor.dtype) return "resident_parent (of another type)";
-    const own: usize = for (results) |ct| {
-        if (cuda_compute.tensorFromCt(ct) == parent) break 1;
-    } else 0;
-    if (heldHeaderDifference(self, parent, own + viewsOf(parent, results))) |field| return field;
+    if (inputOf(parent, inputs, dying) == null) {
+        const own: usize = for (results) |ct| {
+            if (cuda_compute.tensorFromCt(ct) == parent) break 1;
+        } else 0;
+        if (heldHeaderDifference(self, parent, own + viewsOf(parent, results))) |field| return field;
+    }
     var bare = tensor.*;
     bare.resident_parent = null;
     bare.owns_buffer = true;
@@ -714,12 +734,19 @@ fn finishLog(self: *CudaCompute, log: *Log, outputs: []const CT) !bool {
     };
     for (outputs, 0..) |ct, at| {
         const tensor = cuda_compute.tensorFromCt(ct);
-        if (resultDifference(self, tensor, outputs)) |field| {
+        if (frameResultDifference(self, tensor, outputs, log.inputs, log.dying)) |field| {
             noteResult(at, field, tensor.buffer.len);
             if (result_diag_logged <= 8) if (tensor.resident_parent) |parent| noteHolders(parent, outputs);
             return false;
         }
         const storage = resultStorage(tensor);
+        if (tensor.resident_parent) |parent| if (inputOf(parent, log.inputs, log.dying)) |input| {
+            var view = storage.view.?;
+            view.input = input;
+            made[count] = .{ .event = 0, .dtype = tensor.dtype, .shape = try self.allocator.dupe(i64, tensor.shape), .elem_count = tensor.elem_count, .strict_resident = tensor.strict_resident_training, .view = view };
+            count += 1;
+            continue;
+        };
         const event = for (log.events.items, 0..) |event, index| {
             if (event == .place and event.place.address == storage.buffer.ptr and event.place.len == storage.buffer.len) break index;
         } else {
@@ -848,6 +875,16 @@ pub fn relaunchFrame(ctx: *anyopaque, frame: *const ops.ComputeBackend.PlanSegme
     }
     errdefer for (outputs[0..made]) |tensor| cuda_compute.freeTensor(self, tensor);
     for (log.outputs, outputs) |output, *slot| {
+        if (output.view) |view| if (view.input) |input| {
+            // A view of an input the frame keeps, at its recorded address.
+            const shape = try self.allocator.dupe(i64, output.shape);
+            slot.* = cuda_compute.makeRetainedTensorView(self, cuda_compute.tensorFromCt(frame.inputs[input]), .{ .ptr = log.inputs[input] + view.offset, .len = view.len, .borrowed = true }, shape, output.elem_count) catch |err| {
+                self.allocator.free(shape);
+                return err;
+            };
+            made += 1;
+            continue;
+        };
         const place = log.events.items[output.event].place;
         if (output.view) |view| {
             // The views of one place share the parent made over it (a
