@@ -2759,7 +2759,7 @@ fn encodeAudioFeatureCohortResidentWithinStorage(cb: *const ComputeBackend, allo
     // op. The frame is owned only here; a caller that already composes one
     // keeps it.
     const planned_audio = if (store.owner) |owner| owner.planned_audio and store.gguf != null and !cohort else false;
-    var frame = try Submission.beginIfNeeded(cb, !planned_audio and !cohort and cb.kind() == .metal and gemma4AudioEncoderFrameEnabled());
+    var frame = try Submission.beginIfNeeded(cb, !cohort and cb.kind() == .metal and gemma4AudioEncoderFrameEnabled());
     errdefer frame.deinitChecked() catch platform.inference_process_supervisor.restartWorker();
 
     var subsampled = try audioSubsampleCohort(cb, allocator, store, cfg, features_list);
@@ -2849,8 +2849,15 @@ fn encodeAudioFeatureCohortResidentWithinStorage(cb: *const ComputeBackend, allo
         if (pipelined) _ = cb.decoderRuntimeSetPipelinedFrames(false);
     }
 
+    // The planned forward runs the layers and the output projection as one
+    // submission. The subsampler's ops share the encoder frame, which
+    // completes before the plan reads their rows.
+    const planned_projection: ?CT = if (planned_audio) planned: {
+        try frame.finish();
+        break :planned try plannedAudioEncoder(cb, allocator, store, cfg, hidden, &layer_inputs, subsampled.segments, subsampled.seq_len);
+    } else null;
     const planned = if (planned_audio)
-        try plannedAudioLayers(cb, allocator, store, cfg, hidden, &layer_inputs)
+        null
     else if (projector_scope != null)
         try tryProjectorAudioExecution(cb, allocator, store, cfg, hidden, &layer_inputs, features.frames)
     else if (cb.kind() == .metal and cohort) null else try tryAudioExecutionRange(cb, allocator, store, cfg, hidden, &layer_inputs, 0, cfg.block_count, defer_audio_arena, admitted_recipe);
@@ -2859,7 +2866,7 @@ fn encodeAudioFeatureCohortResidentWithinStorage(cb: *const ComputeBackend, allo
         hidden = next;
     }
     var layer: usize = 0;
-    if (planned == null) while (layer < cfg.block_count) {
+    if (planned == null and planned_projection == null) while (layer < cfg.block_count) {
         try cb.checkExecutionControl();
         const end = @min(cfg.block_count, layer + cohort_layer_span);
         if (cohort and cb.kind() == .metal and !cb.decoderRuntimeHasActiveFrame()) frame = if (pipelined) try Submission.beginPipelined(cb) else try Submission.begin(cb);
@@ -2886,29 +2893,9 @@ fn encodeAudioFeatureCohortResidentWithinStorage(cb: *const ComputeBackend, allo
     };
 
     if (cohort and cb.kind() == .metal and !cb.decoderRuntimeHasActiveFrame()) frame = if (pipelined) try Submission.beginPipelined(cb) else try Submission.begin(cb);
-    const projected = project: {
-        const normed = normalize: {
-            const output = try audioSourceLinear(cb, allocator, store, cfg, hidden, "a.pre_encode.out", subsampled.segments, subsampled.seq_len, cfg.audio_hidden, cfg.output_hidden, .row_major, false, true);
-            cb.free(hidden);
-            hidden_live = false;
-            defer cb.free(output);
-            if (@import("builtin").is_test) try embeddingGemma2StageTensor(cb, allocator, "audio_output", output);
-            break :normalize try audioSourceRms(cb, cfg, output, layer_inputs.ones, subsampled.seq_len, cfg.output_hidden, .contiguous, subsampled.seq_len);
-        };
-        defer cb.free(normed);
-        const projection_w = try projectorLinearWeightCt(cb, allocator, store, "mm.a.input_projection.weight", cfg.output_hidden, cfg.text_hidden);
-        break :project if (cfg.source_scalar_storage == .bf16)
-            (try cb.tryBf16SourceOperation(&.{ .linear = .{
-                .input = normed,
-                .weight = projection_w,
-                .segments = subsampled.segments,
-                .rows = subsampled.seq_len,
-                .width = cfg.output_hidden,
-                .columns = cfg.text_hidden,
-            } })) orelse return error.SourceArithmeticUnavailable
-        else
-            try linearNoBiasRows(cb, normed, projection_w, subsampled.seq_len, cfg.output_hidden, cfg.text_hidden, if (usesPartitionedF32Audio(cb, store, cfg)) subsampled.segments else &.{});
-    };
+    const projected = planned_projection orelse try audioOutputProjection(cb, allocator, store, cfg, hidden, layer_inputs.ones, subsampled.segments, subsampled.seq_len, true);
+    cb.free(hidden);
+    hidden_live = false;
     var projected_owned = true;
     defer if (projected_owned) cb.free(projected);
     audioProfileMark(.tail);
@@ -14874,29 +14861,56 @@ fn audioLayerPlans() *plan_mod.Cache {
     return &audio_layer_plans.?;
 }
 
-/// The audio encoder's layers (`runAudioLayers`) through a plan over `cb`,
-/// or eagerly on native. The caller keeps `hidden`.
-fn plannedAudioLayers(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: AudioConfig, hidden: CT, inputs: *AudioLayerInputs) !CT {
-    if (cb.kind() == .native or !plan_mod.requested()) return runAudioLayers(cb, allocator, store, cfg, hidden, inputs, 0, cfg.block_count);
+/// The encoder's output projection: `a.pre_encode.out`, the unit RMS norm
+/// and the input projection into the text width. The caller keeps `hidden`.
+fn audioOutputProjection(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: AudioConfig, hidden: CT, ones: CT, segments: []const usize, rows: usize, stage: bool) !CT {
+    const normed = normalize: {
+        const output = try audioSourceLinear(cb, allocator, store, cfg, hidden, "a.pre_encode.out", segments, rows, cfg.audio_hidden, cfg.output_hidden, .row_major, false, true);
+        defer cb.free(output);
+        if (@import("builtin").is_test and stage) try embeddingGemma2StageTensor(cb, allocator, "audio_output", output);
+        break :normalize try audioSourceRms(cb, cfg, output, ones, rows, cfg.output_hidden, .contiguous, rows);
+    };
+    defer cb.free(normed);
+    const projection_w = try projectorLinearWeightCt(cb, allocator, store, "mm.a.input_projection.weight", cfg.output_hidden, cfg.text_hidden);
+    return if (cfg.source_scalar_storage == .bf16)
+        (try cb.tryBf16SourceOperation(&.{ .linear = .{
+            .input = normed,
+            .weight = projection_w,
+            .segments = segments,
+            .rows = rows,
+            .width = cfg.output_hidden,
+            .columns = cfg.text_hidden,
+        } })) orelse error.SourceArithmeticUnavailable
+    else
+        linearNoBiasRows(cb, normed, projection_w, rows, cfg.output_hidden, cfg.text_hidden, if (usesPartitionedF32Audio(cb, store, cfg)) segments else &.{});
+}
+
+/// The audio encoder's layers (`runAudioLayers`) and output projection
+/// through a plan over `cb`, or eagerly on native. The caller keeps `hidden`.
+fn plannedAudioEncoder(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: AudioConfig, hidden: CT, inputs: *AudioLayerInputs, segments: []const usize, rows: usize) !CT {
     const Forward = struct {
         store: *ProjectorWeights,
         allocator: std.mem.Allocator,
         cfg: AudioConfig,
         hidden: CT,
         inputs: *AudioLayerInputs,
+        segments: []const usize,
+        rows: usize,
 
-        pub fn run(f: @This(), backend: *ops.ComputeBackend) !CT {
-            return runAudioLayers(backend, f.allocator, f.store, f.cfg, f.hidden, f.inputs, 0, f.cfg.block_count);
+        pub fn run(f: @This(), backend: *const ops.ComputeBackend) !CT {
+            const layers = try runAudioLayers(backend, f.allocator, f.store, f.cfg, f.hidden, f.inputs, 0, f.cfg.block_count);
+            defer backend.free(layers);
+            return audioOutputProjection(backend, f.allocator, f.store, f.cfg, layers, f.inputs.ones, f.segments, f.rows, false);
         }
     };
+    const forward = Forward{ .store = store, .allocator = allocator, .cfg = cfg, .hidden = hidden, .inputs = inputs, .segments = segments, .rows = rows };
+    if (cb.kind() == .native or !plan_mod.requested()) return forward.run(cb);
     var options = plan_mod.optionsFor(cb);
     options.adopt_foreign = true;
     // As for the vision tower: the backend's norm and residual fusions
     // change the encoder's bits.
     options.rewrites = &.{};
     var hasher = std.hash.Wyhash.init(0x67346175);
-    hasher.update(std.mem.asBytes(&[_]usize{ cfg.audio_hidden, cfg.intermediate_size, cfg.block_count, cfg.head_count, inputs.valid_mask.len, inputs.segments.len, @backingInt(cb.kind()) }));
-    const forward = Forward{ .store = store, .allocator = allocator, .cfg = cfg, .hidden = hidden, .inputs = inputs };
-    return (try plan_mod.runDetachedWith(cb.*, audioLayerPlans(), hasher.final(), options, Forward, forward)) orelse
-        runAudioLayers(cb, allocator, store, cfg, hidden, inputs, 0, cfg.block_count);
+    hasher.update(std.mem.asBytes(&[_]usize{ cfg.audio_hidden, cfg.intermediate_size, cfg.block_count, cfg.head_count, cfg.output_hidden, cfg.text_hidden, inputs.valid_mask.len, segments.len, @backingInt(cb.kind()) }));
+    return (try plan_mod.runDetachedWith(cb.*, audioLayerPlans(), hasher.final(), options, Forward, forward)) orelse forward.run(cb);
 }
