@@ -341,6 +341,7 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
     b.step("quepaxa-wal-test", "Verify QuePaxa recovery on the Antfly WAL").dependOn(&run_quepaxa_wal_test.step);
 
     const quepaxa_http = b.step("quepaxa-http-test", "Verify QuePaxa shard and metadata replication over peer HTTP");
+    const return_experiment = b.step("experimental-native-return-http-test", "Run isolated unsupported native return experiments");
     inline for (.{
         .{ "quepaxa-shard-http-test", "http_replication_test.zig", "Verify shard recovery and quorum reads" },
         .{ "quepaxa-metadata-http-test", "metadata_replication_test.zig", "Verify metadata job handoff through cold recovery" },
@@ -373,6 +374,14 @@ pub fn addBenchmarks(b: *std.Build, options: AddBenchmarksOptions) AddBenchmarks
         const run = b.addRunArtifact(http_tests);
         b.step(suite[0], suite[2]).dependOn(&run.step);
         quepaxa_http.dependOn(&run.step);
+
+        // Cross-backend experiments do not qualify a supported recovery path.
+        const experimental = b.addTest(.{
+            .root_module = module,
+            .filters = &.{"experimental native return HTTP"},
+        });
+        if (optimize == .debug) experimental.stack_size = 32 * 1024 * 1024;
+        return_experiment.dependOn(&b.addRunArtifact(experimental).step);
     }
 
     const replica_exe = addQuePaxaReplica(b, options, 3, "quepaxa-test-replica");

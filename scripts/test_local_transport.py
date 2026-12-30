@@ -529,12 +529,13 @@ def results(path, names, *, volume=False):
                     value=str(value),
                 )
         if (
-            name in (local.TENANT_INCREMENTAL_CASE, local.TENANT_FLEET_CASE)
+            name == local.TENANT_INCREMENTAL_CASE
+            or name in local.TENANT_FLEET_CASES
             or name in local.TENANT_STORAGE_CASES
         ):
             cold = (
-                local.TENANT_FLEET_COLD
-                if name == local.TENANT_FLEET_CASE
+                local.tenant_fleet_observations(local.TENANT_FLEET_CASES[name])
+                if name in local.TENANT_FLEET_CASES
                 else local.TENANT_COLD.copy()
             )
             if route := local.TENANT_STORAGE_CASES.get(name):
@@ -549,7 +550,7 @@ def results(path, names, *, volume=False):
                         rewrapped_primary_stores=21,
                         verified_successor_envelopes=21,
                     )
-                cold["migrated_base_rows"] = 9 if route[0] != route[1] else 0
+                cold["migrated_base_rows"] = 0
                 for stage, backend in zip(("source", "target"), route, strict=True):
                     cold[f"{stage}_{backend}_stores"] = 42
                     cold[f"{stage}_{backend}_catalog_stores"] = 6
@@ -956,7 +957,7 @@ def test_replica_inventory_matches_pytest_collection():
         f"{module}.py::{test}" for module, tests in matrix.items() for test in tests
     ]
     cases = collected_ids(*selectors)
-    assert len(cases) == 82
+    assert len(cases) == 80
     assert cases == sorted(local.expected_cases(matrix))
     backup = "test_backup_restore.py::"
     assert {
@@ -968,9 +969,9 @@ def test_replica_inventory_matches_pytest_collection():
         backup + "test_quepaxa_encrypted_frozen_replacement[checkpoint]",
     } <= set(cases)
     assert {
-        backup + f"test_encrypted_replica_handoff[{kind}-{direction}]"
+        backup + f"test_encrypted_replica_handoff[{kind}-{backend}]"
         for kind in ("document", "relational")
-        for direction in ("raft-quepaxa", "quepaxa-raft")
+        for backend in ("raft", "quepaxa")
     } <= set(cases)
     for backend in ("raft", "quepaxa"):
         assert (
@@ -1498,7 +1499,7 @@ def test_released_transfer_inventory_matches_pytest_collection():
     cases = collected_ids(
         *(f"test_backup_restore.py::{name}" for name in matrix["test_backup_restore"])
     )
-    assert len(cases) == 28
+    assert len(cases) == 16
     assert cases == sorted(local.expected_cases(matrix))
     assert set(cases).isdisjoint(
         local.expected_cases(local.FOCUSED[local.INDEX_UPGRADE_FOCUS])
@@ -2360,7 +2361,7 @@ def test_sdk_recovery_requires_stable_library(
         ("encrypted-derived-grants", 29, {"antfly"}),
         ("checkpoint-verifier-archive", 19, {"antfly"}),
         ("data-account-rotation", 2, {"antfly"}),
-        ("encrypted-replica-recovery", 82, {"antfly"}),
+        ("encrypted-replica-recovery", 80, {"antfly"}),
         ("encrypted-statement-recovery", 4, {"antfly"}),
         ("encrypted-secondary-index-recovery", 32, {"antfly"}),
         ("encrypted-quepaxa-restore", 4, {"antfly"}),
@@ -2368,10 +2369,10 @@ def test_sdk_recovery_requires_stable_library(
         ("encrypted-session-continuity", 2, {"antfly"}),
         ("encrypted-sql-owners", 33, {"antfly"}),
         ("encrypted-tenant-sdk", 6, {"antfly", "tenant_sdk"}),
-        ("mounted-tenant-recovery", 4, {"antfly", "tenant_sdk"}),
-        ("tenant-fleet-recovery", 3, {"antfly", "tenant_sdk"}),
-        ("tenant-chain-recovery", 4, {"antfly", "tenant_sdk"}),
-        ("protected-tenant-recovery", 4, {"antfly", "tenant_sdk"}),
+        ("mounted-tenant-recovery", 2, {"antfly", "tenant_sdk"}),
+        ("tenant-fleet-recovery", 4, {"antfly", "tenant_sdk"}),
+        ("tenant-chain-recovery", 2, {"antfly", "tenant_sdk"}),
+        ("protected-tenant-recovery", 2, {"antfly", "tenant_sdk"}),
         ("ranked-grant-revocation", 2, {"antfly", "go"}),
         ("remote-document-grants", 2, {"antfly"}),
         ("oauth-issuer-tls", 18, {"antfly", "proxy", "go", "openssl"}),
@@ -2706,7 +2707,7 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
                     if mounted
                     else {"remounts": 0}
                 ),
-                "migrated_base_rows": 9 if source != target else 0,
+                "migrated_base_rows": 0,
                 f"source_{source}_stores": 42,
                 f"target_{target}_stores": 42,
                 f"source_{source}_catalog_stores": 6,
@@ -2714,14 +2715,21 @@ def test_focused_runner(tools, monkeypatch, focus, count, expected_tools):
             }
     if focus == local.TENANT_FLEET_FOCUS:
         assert set(report["passed"]) == {
-            local.TENANT_FLEET_CASE,
+            *local.TENANT_FLEET_CASES,
             "test_tenant_failover.py::test_protected_tenant_source_lost_commit_reply[raft-protected]",
             "test_tenant_failover.py::test_protected_tenant_source_lost_commit_reply[quepaxa-protected]",
         }
-        assert report["tenant_fleet_recovery"] == {
-            ref: dict(local.TENANT_COLD, remounts=0, admitted_members=count)
-            for ref, count in (("chain", 2), ("merged", 1), ("rotated", 1))
-        }
+        for backend in ("raft", "quepaxa"):
+            assert report[f"{backend}_tenant_fleet_recovery"] == {
+                ref: dict(
+                    local.TENANT_COLD,
+                    remounts=0,
+                    admitted_members=count,
+                    source_backend=backend,
+                    target_backend=backend,
+                )
+                for ref, count in (("chain", 2), ("merged", 1), ("rotated", 1))
+            }
     if focus == local.TENANT_FOCUS:
         assert report["tenant_cold_recovery"] == dict(
             inventory_members=4,
@@ -4083,11 +4091,16 @@ def test_upgrade_binds_plaintext_release(tools, monkeypatch, change, focus):
         assert "verified_remounts" not in report["volume_recovery"]
         return
     if focus == local.TRANSFER_UPGRADE_FOCUS:
-        assert report["volume_recovery"]["verified_cases"] == 28
-        assert report["volume_recovery"]["verified_remounts"] == 28
+        assert report["volume_recovery"]["verified_cases"] == 16
+        assert report["volume_recovery"]["verified_remounts"] == 16
         return
-    assert report["volume_recovery"]["verified_cases"] == (
-        1 if focus == local.STANDBY_UPGRADE_FOCUS else 4
+    assert (
+        report["volume_recovery"]["verified_cases"]
+        == {
+            local.STANDBY_UPGRADE_FOCUS: 1,
+            local.INDEX_UPGRADE_FOCUS: 2,
+            local.RAFT_UPGRADE_FOCUS: 4,
+        }[focus]
     )
     assert report["volume_recovery"].get("verified_remounts", 0) == int(
         focus == local.STANDBY_UPGRADE_FOCUS
@@ -4168,6 +4181,41 @@ def test_released_roll_subset_requires_complete_evidence(tmp_path, fault):
         local.verify_results(path, matrix, selection=[name])
 
 
+def test_recovery_qualification_keeps_the_original_consensus_backend():
+    assert set(local.TENANT_STORAGE_ROUTES.values()) == {
+        ("raft", "raft"),
+        ("quepaxa", "quepaxa"),
+    }
+    assert {
+        profile["backend"] for profile in local.RELEASE_TRANSFER_CASES.values()
+    } == {"raft"}
+    indexed = local.expected_cases(local.FOCUSED[local.INDEX_UPGRADE_FOCUS])
+    assert indexed == {
+        f"test_backup_restore.py::test_released_plaintext_raft_indexed_recovery[raft-{kind}]"
+        for kind in ("document", "relational")
+    }
+    for focus, stale in [
+        (
+            local.TRANSFER_UPGRADE_FOCUS,
+            "test_backup_restore.py::test_released_plaintext_raft_rolling_encrypted_transfer[data-first-quepaxa-document]",
+        ),
+        (
+            local.REPLICA_FOCUS,
+            "test_backup_restore.py::test_encrypted_replica_handoff[document-raft-quepaxa]",
+        ),
+        (
+            local.REPLICA_FOCUS,
+            "test_backup_restore.py::test_encrypted_replica_handoff[document-quepaxa-raft]",
+        ),
+        (
+            local.TENANT_STORAGE_FOCUS,
+            "test_tenant_failover.py::test_protected_tenant_streamed_snapshot[raft-to-quepaxa]",
+        ),
+    ]:
+        with pytest.raises(ValueError):
+            local.selected_cases(local.FOCUSED[focus], [stale])
+
+
 def test_released_transfer_reconciles_cold_roster_and_rows(tmp_path):
     path = tmp_path / "results.xml"
     matrix = local.FOCUSED[local.TRANSFER_UPGRADE_FOCUS]
@@ -4177,7 +4225,7 @@ def test_released_transfer_reconciles_cold_roster_and_rows(tmp_path):
     receipts = report["released_transfers"]
     assert set(receipts) == cases
     rolling = [r for r in receipts.values() if r["roll_order"] != "direct"]
-    assert len(rolling) == 16
+    assert len(rolling) == 8
     assert {r["cold_rows_per_voter"] for r in rolling} == {31}
     assert {r["plaintext_primaries"] for r in rolling} == {9}
     assert {r["verified_data_stores"] for r in rolling} == {42}
@@ -4208,7 +4256,7 @@ def test_released_transfer_reconciles_cold_roster_and_rows(tmp_path):
         "missing",
         "duplicate",
         "duplicate-key",
-        {"backend": "raft"},
+        {"backend": "quepaxa"},
         {"roll_order": "metadata-first"},
         {"protection": "primary"},
         {"backup_format": "native"},
@@ -4226,7 +4274,7 @@ def test_released_transfer_subset_requires_exact_evidence(tmp_path, fault):
     matrix = local.FOCUSED[local.TRANSFER_UPGRADE_FOCUS]
     name = (
         "test_backup_restore.py::test_released_plaintext_raft_rolling_encrypted_transfer"
-        "[data-first-quepaxa-document]"
+        "[data-first-raft-document]"
     )
     suite = results(path, [name], volume=True)
     _, report = local.verify_results(path, matrix, selection=[name])
@@ -4394,19 +4442,26 @@ def test_chain_receipt_requires_both_inputs_at_terminal_cursor(tmp_path, field, 
         local.verify_results(path, matrix)
 
 
+@pytest.mark.parametrize("backend", ("raft", "quepaxa"))
 @pytest.mark.parametrize("generation", ["chain", "merged", "rotated"])
-@pytest.mark.parametrize("field", sorted(local.TENANT_COLD))
+@pytest.mark.parametrize("field", local.TENANT_FLEET_FIELDS)
 @pytest.mark.parametrize("fault", ["missing", "changed", "duplicate"])
-def test_tenant_fleet_requires_each_observation(tmp_path, generation, field, fault):
+def test_tenant_fleet_requires_each_observation(
+    tmp_path, backend, generation, field, fault
+):
     path = tmp_path / "results.xml"
     matrix = local.FOCUSED[local.TENANT_FLEET_FOCUS]
     suite = results(path, local.expected_cases(matrix))
-    props = suite.find(".//properties")
+    case = next(item for item in suite if item.get("name").endswith(f"[{backend}]"))
+    props = case.find("properties")
     node = props.find(f"property[@name='tenant_cold_{generation}_{field}']")
     if fault == "missing":
         props.remove(node)
     elif fault == "changed":
-        node.set("value", str(int(node.get("value")) + 1))
+        if field in ("source_backend", "target_backend"):
+            node.set("value", "raft" if backend == "quepaxa" else "quepaxa")
+        else:
+            node.set("value", str(int(node.get("value")) + 1))
     else:
         ET.SubElement(props, "property", node.attrib)
     ET.ElementTree(suite).write(path)

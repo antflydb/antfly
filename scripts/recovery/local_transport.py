@@ -665,12 +665,9 @@ RELEASE_ROLLS = {
     for kind in ("document", "relational")
 }
 RELEASE_ROLL_TEST = "test_released_plaintext_raft_rolling_upgrade"
+# Released stores use Raft. A fresh destination and new encryption keys
+# do not authorize changing the consensus backend.
 RELEASE_TRANSFERS = {
-    "test_released_plaintext_raft_to_encrypted_quepaxa": {
-        f"{archive}-{kind}": released_transfer_profile("quepaxa", kind, archive)
-        for archive in ("encrypted-portable", "native")
-        for kind in ("document", "relational")
-    },
     "test_released_plaintext_raft_to_keyed_raft": {
         f"{profile}-{archive}-{kind}": released_transfer_profile(
             "raft", kind, archive, protection=profile
@@ -680,19 +677,14 @@ RELEASE_TRANSFERS = {
         for kind in ("document", "relational")
     },
     "test_released_plaintext_raft_rolling_encrypted_transfer": {
-        f"{order}-{backend}-{kind}": released_transfer_profile(
-            backend, kind, order=order
-        )
+        f"{order}-raft-{kind}": released_transfer_profile("raft", kind, order=order)
         for order in RELEASE_ROLL_ORDERS
-        for backend in ("raft", "quepaxa")
         for kind in ("document", "relational")
     },
 }
 TENANT_STORAGE_ROUTES = {
     "raft-protected": ("raft", "raft"),
     "quepaxa-protected": ("quepaxa", "quepaxa"),
-    "raft-to-quepaxa": ("raft", "quepaxa"),
-    "quepaxa-to-raft": ("quepaxa", "raft"),
 }
 FOCUSED = {
     **{focus: derived_matrix(backend) for focus, backend in DERIVED_BACKENDS.items()},
@@ -761,9 +753,7 @@ FOCUSED = {
     INDEX_UPGRADE_FOCUS: {
         "test_backup_restore": {
             "test_released_plaintext_raft_indexed_recovery": tuple(
-                f"{backend}-{kind}"
-                for backend in ("raft", "quepaxa")
-                for kind in ("document", "relational")
+                f"raft-{kind}" for kind in ("document", "relational")
             )
         },
     },
@@ -868,7 +858,7 @@ FOCUSED = {
     },
     TENANT_FLEET_FOCUS: {
         "test_tenant_failover": {
-            "test_retained_tenant_fleet_recovery": (None,),
+            "test_retained_tenant_fleet_recovery": ("raft", "quepaxa"),
             "test_protected_tenant_source_lost_commit_reply": (
                 "raft-protected",
                 "quepaxa-protected",
@@ -1000,8 +990,6 @@ FOCUSED = {
                 "raft-relational",
                 "quepaxa-restore-document",
                 "quepaxa-restore-relational",
-                "quepaxa-document",
-                "quepaxa-relational",
             ),
             "test_encrypted_chained_replacement": (
                 "raft",
@@ -1041,10 +1029,10 @@ FOCUSED = {
                 "outage-chunked",
             ),
             "test_encrypted_replica_handoff": (
-                "document-raft-quepaxa",
-                "document-quepaxa-raft",
-                "relational-raft-quepaxa",
-                "relational-quepaxa-raft",
+                "document-raft",
+                "document-quepaxa",
+                "relational-raft",
+                "relational-quepaxa",
             ),
         },
     },
@@ -1192,15 +1180,28 @@ TENANT_COLD = {
     "readback_rows": 138,
     "source_status": 403,
 }
-TENANT_FLEET_CASE = "test_tenant_failover.py::test_retained_tenant_fleet_recovery"
 TENANT_GENERATIONS = ("chain", "merged", "rotated")
-TENANT_FLEET_COLD = {
-    f"{ref}_{key}": value
-    for ref in TENANT_GENERATIONS
-    for key, value in dict(
-        TENANT_COLD, admitted_members=2 if ref == "chain" else 1, remounts=0
-    ).items()
+TENANT_FLEET_CASES = {
+    f"test_tenant_failover.py::test_retained_tenant_fleet_recovery[{backend}]": backend
+    for backend in ("raft", "quepaxa")
 }
+TENANT_FLEET_FIELDS = (*TENANT_COLD, "source_backend", "target_backend")
+
+
+def tenant_fleet_observations(backend):
+    return {
+        f"{ref}_{key}": value
+        for ref in TENANT_GENERATIONS
+        for key, value in dict(
+            TENANT_COLD,
+            admitted_members=2 if ref == "chain" else 1,
+            remounts=0,
+            source_backend=backend,
+            target_backend=backend,
+        ).items()
+    }
+
+
 TENANT_VOLUME_CASES = expected_cases(FOCUSED[TENANT_VOLUME_FOCUS])
 # A standalone subset must still carry the same mount evidence. Some IDs
 # also belong to a regular, unmounted focus. Those use the runner's mode.
@@ -1512,15 +1513,16 @@ def recovery_timings(case, name):
     timings = session_measurements(case, name)
     route = TENANT_STORAGE_CASES.get(name)
     cold = TENANT_COLD if name == TENANT_INCREMENTAL_CASE else None
-    if name == TENANT_FLEET_CASE:
-        cold = TENANT_FLEET_COLD
+    fleet_backend = TENANT_FLEET_CASES.get(name)
+    if fleet_backend:
+        cold = tenant_fleet_observations(fleet_backend)
     if route:
         source, target = route
         cold = {
             **TENANT_COLD,
             "admitted_members": 2 if name in TENANT_CHAIN_CASES else 1,
             "remounts": 0,
-            "migrated_base_rows": 9 if source != target else 0,
+            "migrated_base_rows": 0,
             f"source_{source}_stores": 42,
             f"target_{target}_stores": 42,
             f"source_{source}_catalog_stores": 6,
@@ -1580,10 +1582,10 @@ def recovery_timings(case, name):
             raise ValueError("missing tenant measurements for cold recovery")
         if route:
             return {f"{source}_to_{target}_tenant_recovery": measurements}
-        if name == TENANT_FLEET_CASE:
+        if fleet_backend:
             return {
-                "tenant_fleet_recovery": {
-                    ref: {k: measurements[f"{ref}_{k}"] for k in TENANT_COLD}
+                f"{fleet_backend}_tenant_fleet_recovery": {
+                    ref: {k: measurements[f"{ref}_{k}"] for k in TENANT_FLEET_FIELDS}
                     for ref in TENANT_GENERATIONS
                 }
             }

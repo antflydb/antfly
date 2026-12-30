@@ -831,8 +831,10 @@ The upgrade path covers released plaintext stores. Intermediate encrypted
 formats from PR builds are outside that path. The [QuePaxa storage settings](#quepaxa-replica-storage)
 protect consensus records, metadata and data apply projections, and enrolled
 group table primaries and change journals. Separate artifact stores, transfer
-staging, peer transport, and cross-backend recovery require their own
-encryption qualification.
+staging and peer transport require their own encryption qualification.
+Raft and QuePaxa are separate deployment choices. Antfly does not
+support transitions between them. Upgrades, replacement voters, restore
+drills and key rotation must preserve the source consensus backend.
 
 The stripped Debug CLI with SHA-256 prefix `d81cc023004d` passed all
 six local QuePaxa encrypted replica cold restarts covering document
@@ -899,13 +901,11 @@ wrapping key and rejected plaintext, damaged, truncated, and wrong-scope input.
 Encrypted Raft replica rotation also passed on the same CLI.
 [Cluster recovery cases](e2e/antfly/test_backup_restore.py) · [Native snapshot test](pkg/antfly/src/data/storage/raft_apply_store.zig)
 
-Packaged recovery also covers plaintext QuePaxa migration into a fresh
-encrypted QuePaxa cluster, as well as portable recovery between Raft and
-QuePaxa in both directions. Those tests recover into new consensus
-groups. In-place upgrades that retain existing replica history remain a
-separate deployment case.
-[Plaintext QuePaxa migration](#migrating-a-plaintext-quepaxa-table-to-encrypted-quepaxa) ·
-[Raft recovery](#recovering-an-encrypted-quepaxa-table-into-raft)
+For a released plaintext deployment, follow the original backend's
+[Raft upgrade](#protecting-a-released-raft-table) or
+[QuePaxa migration](#migrating-a-plaintext-quepaxa-table-to-encrypted-quepaxa)
+procedure. Keep the source in the recovery inventory until retirement
+checks cover every retained generation.
 
 The stripped macOS arm64 CLI `0d93e7fe6f5f` passed QuePaxa cold
 recovery for documents and indexed relational rows, document online merge,
@@ -10298,10 +10298,8 @@ conditional delete with HTTP 412 after a regrant on the last coordinator.
 The rejected plan left all three assignments intact. Applying a refreshed
 plan twice denied document reads on all three. Resuming a scoped table
 revocation after the first deletion denied batches on every coordinator.
-The same package passed all twelve [released store migrations](e2e/antfly/test_backup_restore.py)
-from the v0.3.10 plaintext Raft writer to encrypted Raft and QuePaxa on
-encrypted APFS, using native and portable archives for document and
-relational tables. It also passed both [standby promotion cases](e2e/antfly/test_standby.py)
+The same package exercised [released Raft store migrations](e2e/antfly/test_backup_restore.py)
+on encrypted APFS with document and relational tables. It also passed both [standby promotion cases](e2e/antfly/test_standby.py)
 for context vectors and artifact source permissions.
 
 Stripped Debug CLI `849aa2169943` passed the expanded context vector
@@ -12270,11 +12268,9 @@ also restored a retained native archive into a separate cluster and
 checked the remaining retirement dependencies.
 
 Use encrypted volumes for checkpoint and transfer staging, artifacts, and
-other local files outside the enrolled stores. Move tables between backends
-by exporting a portable backup and restoring it into fresh replica groups.
-The [native return](#native-protected-return-to-the-approved-raft-voters)
-uses a sealed checkpoint and replay receipts for the original shard.
-There is no general conversion between the two consensus journals.
+other local files outside the enrolled stores. A recovery target must use
+the same consensus backend as its source. The archive's encryption
+format does not confer authority to change the consensus protocol.
 [Journal open path](pkg/antfly/src/quepaxa/replica_wal.zig) · [Metadata projection open path](pkg/antfly/src/metadata/quepaxa_replica_host.zig) · [Table owner open path](pkg/antfly/src/capi/server_owner.zig)
 
 #### Enrolling fresh Raft table directories
@@ -12298,8 +12294,8 @@ replicas. Its owner includes the physical root incarnation, group ID and
 local node ID. Without this setting, ordinary consensus logs rely on
 encrypted volumes even with apply and transfer protection. Existing
 plaintext logs require offline migration or replacement. Metadata logs
-have separate owners. A protected native return requires all five Raft
-settings above, including the three independent local keyrings.
+have separate owners. Track the three independent local keyrings
+separately from the shared checkpoint scope and transfer keyring.
 
 Use the primary, data, snapshot keyring and snapshot scope settings for
 checkpoint transfer. Local wrapping keys may
@@ -13824,66 +13820,24 @@ The audit found the historical key dependency and rejected inventories
 that omitted the retained primary or a successor change journal.
 [Directory envelope coverage](../docs/reference/backup-preflight.md#check-a-retention-inventory-before-retiring-a-wrapping-key)
 
-#### Migrating a plaintext Raft table to QuePaxa by backup and restore
+#### Protecting a released Raft table
 
-Provision fresh QuePaxa replicas with the keyrings and scope above.
-Quiesce writes at the source for the final cutover backup. Export the table
-using the cluster backup API and store the repository on encrypted storage
-with access restricted to the writer and recovery identities. In the
-destination, register the repository connection, request a restore with
-`fail_if_exists`, and wait for the restore job to succeed. Before routing
-traffic, verify every intended voter has joined and reopened its protected
-primary, then verify reads and indexes. Track the source replicas and
-backup repository through their retention period. An ordinary native or
-portable backup from a plaintext source can still expose contents if copied
-out of protected storage. Use an encrypted portable export for copies that
-require protection independent of the repository. From a client with
-access to the source repository, use `antfly backup --table` with
-`--out`, `--keyring`, and `--cipher aes256-gcm`. Rewrap the retained
-archive for the recovery identity if it uses a separate key. Run
-`antfly restore --input` against the target's active metadata restore owner
-with the recovery keyring and a destination repository on encrypted
-storage. Supply `--source-sha256` from the trusted inventory of the final
-AFE after any rewrap. The server restore client checks the ciphertext
-digest before writing to that repository. Antfly verifies a portable
-multi-shard archive before writing
-its shards to that repository. QuePaxa restores the independent table
-snapshot into a staged generation. The catalog publishes that generation
-after owner validation and rejects a cutover if the destination table
-already exists. Use cluster backup and restore with the complete cohort
-for tables that require coordinated constraint recovery.
+Keep Raft for the entire upgrade and restore. Verify the release binary
+and source backup before starting. During a rolling upgrade, leave the
+existing plaintext directories in place until all voters are current.
+For a table eligible for independent backup, quiesce writers at the
+final cut. Take an encrypted portable export using `antfly backup --table`
+with `--out`, `--keyring` and `--cipher aes256-gcm`. Use a coordinated
+cluster backup and the complete cohort for interdependent tables.
+
+Provision fresh encrypted Raft stores, scratch and repository storage.
+If the recovery identity uses a separate key, rewrap the retained
+archive and pin its new ciphertext digest. Restore with `antfly restore
+--input`, the recovery keyring and `--source-sha256` from that trusted
+inventory. Verify the job receipt, cold reads, indexes and encryption
+on every voter. Keep source volumes and older archive versions in the
+retirement inventory for as long as they exist.
 [Encrypted export and restore](BACKUPS.md#encrypted-afb-exports)
-
-The stripped macOS arm64 CLI `a0d702da8bfc` recovered a document and
-an indexed relational row from portable backups after removing the source
-cluster. It also recovered the indexed relational row from a native backup.
-The drill wrote a second row to the destination, scanned all three table
-primaries for the original and new values, and verified both rows across
-a cold restart of all data voters. An earlier native document run passed.
-In a repeat, the job published while one destination voter still lacked a
-local consensus log, so that voter stayed unavailable with
-`MissingReplicaLog`. The first restore mutation now waits for an
-authenticated decoder response from every member of the new data group.
-Each voter accepts the probe after its local journal and restore owner
-are durable. Once the required decoder floor is active, the restore can
-continue on a quorum. The linked owner test rejected the first mutation
-with both commit and apply indexes still at zero, then recovered with
-the decoder available. A voter in an already published group with a
-missing local log still requires authorized replica recovery. The stripped macOS arm64 CLI
-`c55d373831a7` passed all four Raft-to-QuePaxa migration cases and the
-native and portable QuePaxa crash-recovery drills.
-
-The stripped macOS arm64 CLI `c2935ef189f2` migrated separate three-shard
-document and relational tables through AES-256-GCM portable archives.
-The drill rewrapped each archive for a distinct recovery key and removed
-the writer key, source repository and source replicas before importing.
-A wrong recovery key left the destination unpublished and its repository
-empty. The successful restore left the supplied staging path untouched.
-After removing the restore repository and archive credentials, the drill
-cold-restarted all three destination data voters, scanned all nine
-protected primaries for the test values, and verified document search
-and relational index reads on each endpoint.
-[Cluster backup and restore](BACKUPS.md) · [Migration drill](e2e/antfly/test_backup_restore.py)
 
 #### Migrating a plaintext QuePaxa table to encrypted QuePaxa
 
@@ -13911,90 +13865,14 @@ group-local reads recovered the imported rows and a post-import write
 from every data voter before public index and search verification.
 [Packaged migration drill](e2e/antfly/test_backup_restore.py)
 
-#### Recovering an encrypted QuePaxa table into Raft
+#### Inventory of retained experimental transfer artifacts
 
-Use the same encrypted portable export format for the reverse direction.
-Quiesce the source for a cutover and export through a QuePaxa data endpoint.
-Rewrap the AFE archive for the destination recovery identity. Provision a
-fresh Raft cluster with encrypted storage for the destination state,
-repository, and scratch before importing the archive. Submit the restore to
-the active Raft metadata owner and wait for publication. Verify all voters
-have recovered and check document search or relational index reads before
-routing writes.
-
-The portable export transfers the table definition and contents. Restore
-allocates new Raft groups. The QuePaxa journal, group identity, and
-historical primary key stay with the source. Verify the destination's
-encryption policy independently. The reverse-direction drill places the
-Raft replicas, scratch, and repository on encrypted APFS. It removes the
-QuePaxa cluster, its keyrings, the original repository, and the writer's
-archive key before restoring the rewrapped copy. After verifying that an
-incorrect archive key leaves the destination unpublished, the drill restores
-the table and writes a new row. It removes the archive and recovery key
-before testing cold reopen from the destination volume.
-
-The stripped macOS arm64 CLI `c2935ef189f2` passed both reverse-direction
-cases on encrypted APFS. After detaching and remounting the volume, all
-three Raft metadata voters and all three data voters restarted. The drill
-confirmed full replication of each restored three-shard table and checked
-the restored values and the new write through ranked document search or
-relational index queries on every data endpoint. Both reverse cases also
-passed on encrypted APFS with the stripped CLI at SHA-256 prefix
-`5a927311c5e7`.
-[Encrypted export and restore](BACKUPS.md#encrypted-afb-exports) · [Cross-backend recovery drill](e2e/antfly/test_backup_restore.py)
-
-#### Native protected return to the approved Raft voters
-
-A native return preserves replay receipts across the cutover. Use this
-path only for a group with an approved native return plan. The catalog
-keeps the original QuePaxa lineage fenced and requires the exact Raft
-voter roster in the plan. It rejects replacement, learner changes and
-relocation of the returned group. A later local checkpoint does not
-authorize a different roster. Use the portable recovery procedure above
-to create independent groups.
-
-Before requesting a draft, activate protected checkpoints while every
-source voter is online. Send
-[`prepare_protected_compaction`](bench/consensus/README.md#cold-handoff-between-engines)
-with a separate administrative grant for the current source configuration.
-The request checks decoder support on every voter and commits a protocol
-barrier. A draft alone cannot upgrade the protocol.
-
-A protected source may use its original voter set or the first successor
-after a signed, full-history QuePaxa repair. Use the actual ordered voter
-set from the active catalog. Enroll distinct Raft destinations outside
-both sets. Once the catalog supports decoder 395, [reserve the return](bench/consensus/README.md#cold-handoff-between-engines)
-with a signed `native_raft_return_cutover` command before sealing. The
-reservation persists across restarts. It excludes another migration and
-a competing repair. It does not expire or publish the destination.
-If a write advances the prefix before sealing, obtain a fresh approval
-for the same migration and membership. Never combine files from two cuts.
-
-The QuePaxa owner captures the protected image at the index immediately
-before the seal. Its plan commits to the capture, source image, voter
-sets and replay receipts. Keep the independent approval file outside
-the bundle. Configure the source and recipient with the same transfer
-keyring and scope. Provision separate local keys for the primary, apply
-store and WAL on each voter. A target verifies the source before enrolling
-its Raft journal. It writes a new protected checkpoint at the cut under
-the Raft transfer identity. A retry verifies and reuses that checkpoint.
-The metadata service requires signed readiness from the approved targets
-before publishing the cutover. The [live return test](bench/consensus/native_raft_return_live.py)
-uses disposable local keys.
-
-The [return image limits](pkg/antfly/src/replication/return_image.zig)
-allow 32 MiB for the captured snapshot and 40 MiB for the staged
-snapshot, including the added replay records. Staging orders the
-receipts by sorting up to 4,096 row offsets. The writer streams one
-record at a time and borrows the immutable primary runs while sealing
-the destination. Protected return metadata is limited to 4 MiB. Check the limits before quiescing a shard. For a
-larger image, use a portable backup and restore to an independent group.
-Later checkpoint verification streams the payload. During staging and
-inventory the reader holds the published files open and checks their
-names again after reading. If a file changes, retry from the complete
-approved bundle.
-
-Account for three distinct sets of copies during retirement.
+Raft to QuePaxa and QuePaxa to Raft transitions are unsupported.
+The benchmark harness has produced sealed transfer bundles and
+lineage receipts. If these files already exist, include them in the
+dependency inventory so their keys cannot be retired prematurely.
+The following checks apply only to those retained copies. They do
+not approve or initiate any transition.
 
 1. Pin each retained transfer directory. It contains exactly
    `return.json`, `snapshot-manifest.bin` and `snapshot.bin`.
@@ -14046,7 +13924,8 @@ Account for three distinct sets of copies during retirement.
 With a surviving majority, quiesce writers and export the affected table
 to a new encrypted portable archive. Keep the recovery key separate from
 the failed cluster. Verify the archive and restore into an independently
-provisioned cluster before routing traffic. Check direct reads on each
+provisioned cluster using the original backend. Before routing traffic,
+check direct reads on each
 voter and index results after a cold restart. This procedure covers
 independent tables. Cross-table constraints require coordinated backup.
 
@@ -14129,7 +14008,7 @@ reranker and return the expected parent bucket.
 
 The [shared recovery scanner](e2e/antfly/recovery_files.py) rejects
 missing or empty required roots, unreadable directories, symlinks and
-special files. Replacement and cross-backend handoff checks scan the
+special files. Replacement and same-backend restore checks scan the
 replica and any sibling data, generation or snapshot directories for
 the same node. Marker scans supplement authenticated envelope checks
 and cover only the supplied values and encodings.
@@ -14257,7 +14136,7 @@ separately.
 
 #### Local encrypted replica recovery
 
-For the 82 encrypted replica cases and 32 secondary index cases, build a
+For the 80 encrypted replica cases and 32 secondary index cases, build a
 stripped Debug CLI without local inference. These tests use supplied vectors and
 HTTP fixtures for embeddings. Keep the default model runtime for tests
 that exercise local models. Run from the repository root with the E2E
@@ -15040,12 +14919,12 @@ Four replacement cases cover planned drains and outages with one or two
 shards. Four disk-loss cases cover document and relational tables on Raft
 and QuePaxa. They remove one of three data replicas by
 detaching its dedicated encrypted disk. The surviving quorum overwrites
-a row and inserts two more before exporting to a fresh encrypted Raft
-cluster. The tests check the original and replacement store IDs, reject
-wrong keys and read the restored indexes after remounting the volume.
-Four portable handoffs cover document and relational tables in both
-directions between Raft and QuePaxa with protection enabled on both
-clusters. The tenant test withdraws a grant across failover and checks
+a row and inserts two more before exporting to a fresh encrypted cluster
+with the same backend. The tests check the original and replacement
+store IDs, reject incorrect keys and read the restored indexes after
+remounting the volume. Four portable handoffs cover document and
+relational tables within Raft and within QuePaxa.
+The tenant test withdraws a grant across failover and checks
 document queries, change polling and jobs after restart while a second
 tenant retains vector access. Four cases restore tenant policies on
 document and relational tables from portable and native backups. The
@@ -16080,14 +15959,11 @@ write reverses the expected ranking. With the processes stopped, the
 posting controls, segments and committed WAL extents, plus sparse runs
 and WALs. Routed searches alone cannot prove local index readiness.
 
-Stripped macOS Debug CLI `cd841afaa4e9` passed ten local recovery
-cases on encrypted APFS. Six exercised resident, backfilled and
-immediately written external vector indexes on Raft and QuePaxa. Two
-moved a rewrapped portable archive between the backends, once in each
-direction. Two removed a voter disk from the source cluster before
-exporting the surviving quorum to a fresh Raft cluster.
+Stripped macOS Debug CLI `cd841afaa4e9` passed six local encrypted APFS
+cases for resident, backfilled and immediately written external vector
+indexes across Raft and QuePaxa.
 
-The four archive cases use three shards with external dense and sparse
+The document handoff cases use three shards with external dense and sparse
 vectors alongside explicit and field-derived graph edges. A stopped
 replica audit checks both graph directions, dense postings and sparse
 storage under each primary's owner. The sparse and graph checks match
@@ -16102,10 +15978,9 @@ before detaching its separate volume. The surviving quorum then writes
 a new edge, dense vector and sparse term. Recovery checks those results
 before and after further writes and restart. This distinguishes recovery
 of the later quorum export from recovery of the earlier activation copy.
-These fixtures exercise externally supplied embeddings only. Four
-additional relational cases passed with the same CLI. They checked
-indexed row reads after both handoff directions and both source disk
-loss scenarios, including the post-restore write and cold restart.
+These fixtures exercise externally supplied embeddings only. The
+relational cases check indexed row reads, a post-restore write and a
+cold restart. Handoffs and disk-loss recovery keep the source backend.
 
 Generated vectors have a separate [cold restart
 fixture](e2e/antfly/test_backup_restore.py). It reverses the expected
@@ -16466,18 +16341,13 @@ upper boundary, and confirms that repair leaves the primary unchanged.
 TTL, producer and constrained indexes retain their own recovery rules.
 
 The [encrypted replica handoff](e2e/antfly/test_backup_restore.py)
-passed on encrypted APFS with stripped Debug CLI `b04761fb4e05` in
-both directions between QuePaxa and Raft. Before this change, restoring
-to Raft returned empty forward and reverse results for a field indexed
-after the document was written. Each run now checks a backfilled field,
+exercises fresh keys on the original consensus backend. Each run now checks a backfilled field,
 an explicit edge, and an unchanged edge across three shards. The drill
 authenticates forward and reverse graph WAL segments and immutable runs
 on nine source and nine recipient replicas. It checks both directions
 through every data API before export, on restore, after redirecting two
 edges, and after removing the backup and cold restarting the recipient.
 The former destination remains readable and loses both reverse edges.
-Stripped Debug CLI `cd841afaa4e9` repeated both handoff directions
-and the two-shard field removal checks after the placement correction.
 
 Stripped Debug CLI `045978866242` passed the two-shard field removal
 case on both backends. A backfilled array named the same destination
@@ -16910,9 +16780,10 @@ descriptor, reads through the old schema, sealing and subsequent release.
 To qualify encrypted transfers from a released plaintext Raft writer,
 use a separately pinned release executable on a host with disposable
 encrypted volumes. The [runner](../scripts/recovery/local_transport.py)
-selects 12 direct transfers and 16 rolling transfers. The rolling cases
-cover four upgrade orders, document and relational tables, and both
-Raft and QuePaxa destinations.
+selects eight direct transfers and eight rolling transfers within Raft.
+Direct transfers cover two protection profiles, two archive formats and
+two table types. Rolling transfers cover four upgrade orders and both
+document and relational tables.
 
 ```sh
 PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
@@ -16920,45 +16791,12 @@ PYTHONPATH=scripts zig/e2e/antfly/.venv/bin/python -m recovery.local_transport \
   --released "$RELEASED_ANTFLY" --released-sha256 "$RELEASED_SHA256"
 ```
 
-Stripped Debug CLI `e442ffc4a7cb` also ran all 16 rolling encrypted
-transfer cases from v0.3.10 on encrypted APFS. Each case exported the
-upgraded three-shard roots and restored the archive on a fresh encrypted
-Raft or QuePaxa cluster. Fifteen passed on their first run. The leader-first
-relational transfer into Raft hit the 180-second CLI wait limit after
-job admission. Two independent fresh runs passed in 141 and 136 seconds
-without changing that limit. The original job's terminal state and the
-cause of the timeout are unknown. On future failures the fixture records
-the original job's phase and progress counters from each reachable
-metadata voter without resubmitting the restore.
-
-After the decoder 358 registration change, stripped Debug CLI
-`ecfe85c883ab` passed two targeted rolling transfers from released
-v0.3.10 Raft (`158465942293`) on encrypted APFS. The data-first run
-restored an indexed relational table to encrypted QuePaxa. The
-metadata-first run restored a document table to encrypted Raft. Both
-used encrypted portable backups, rejected incorrect recovery keys and
-verified the restored data after remount. The other upgrade orders
-retain the earlier evidence below.
-
-Stripped Debug CLI `a04e95225264` passed four metadata-first
-[rolling transfers](e2e/antfly/test_backup_restore.py) from v0.3.10
-plaintext Raft on encrypted APFS. Each three-shard document or indexed
-relational source restarted all six processes, then exported the upgraded
-store as an encrypted portable backup. After restoring to encrypted
-Raft or QuePaxa, the test remounted the volume and checked each of
-three data replicas. All 30 source rows survived, including one untouched
-released row per shard. Six rejected keys remained absent and a new
-destination write survived. The checks covered 30 distinct Raft store
-identities or 39 QuePaxa identities including nine consensus WALs.
-
-Stripped Debug CLI `40d0c303e439` passed the other twelve rolling
-transfers on encrypted APFS. Both table types recovered on both backends
-after data-first, data-node-order and data-leader-first upgrades.
-Each data-first case confirmed three explicit aborts across three ranges,
-including the interval with current data voters and released metadata.
-All nine rejected keys stayed absent after encrypted recovery. The other
-orders checked six rejected keys. Independent per-shard writes continued
-during the transition. This does not qualify uninterrupted atomic writes.
+During a prior v0.3.10 leader-first relational transfer into Raft on
+encrypted APFS, CLI `e442ffc4a7cb` reached the 180-second limit after
+job admission. Two fresh runs passed in 141 and 136 seconds. The first
+job's terminal state is unknown. On timeout the fixture now records the
+original job's phase and counters from each reachable metadata voter
+without resubmitting the restore.
 
 With ordinary WAL protection added to the Raft recipient, stripped
 Debug CLI `af254d246378` passed native and encrypted portable restore
@@ -16977,44 +16815,11 @@ recovery with all 39 recipient identities. The document case passed a
 second time on a fresh volume. This drill does not qualify
 a mixed-version cluster under an active capacity block.
 
-All four v0.3.10 transfers to encrypted QuePaxa passed. Six of eight
-transfers to encrypted Raft passed initially. Both portable relational
-restores timed out, one in each key configuration, and passed on separate
-reruns. On encrypted APFS, stripped Debug CLI `94fc84213b2e` then
-passed four concurrent pairs of those portable relational cases with the
-released v0.3.10 writer. Primary protection took 47–123 seconds and
-transfer protection took 50–179 seconds, including fixture setup and
-cold recovery. These eight successful transfers show substantial runtime
-variation. They establish neither a production recovery deadline nor a
-ReleaseFast throughput measurement.
-
-Cold recovery after a v0.3.10 plaintext Raft transfer now tries incorrect
-key material under the correct identifier before retrying with the original
-keyring. The test checks that the failed opens leave the directory key
-envelopes unchanged. It exercises the data key for protected Raft recipients
-and the WAL, metadata and data keys for QuePaxa. Eight direct transfer
-cases passed with stripped Debug builds `07c499b5f570` and `ae6c7afebada`.
-
-The stripped Debug build from `67b453295b` passed four metadata-first
-rolling transfers from v0.3.10 (document and indexed relational tables
-to Raft and QuePaxa) on encrypted APFS. A subsequent check also rejected
-incorrect primary key material on a data voter, including Raft recipients
-with only primary protection. After cold restart with the correct keys
-and indexed reads, the test rehashed every original directory envelope
-at its original path. All six direct native transfers and five of six
-direct encrypted portable transfers passed together within their
-respective suites. The remaining portable Raft document case passed
-on a focused rerun after a read-only leader discovery timeout. Discovery
-now tries the next metadata voter on a connection timeout before the
-single restore submission.
-
-With `ae6c7afebada`, all 16 rolling cases had a passing run across four
-upgrade orders, two table models and both destinations. Two overlapping
-runs passed 8 of 8 and 11 of 12 cases. A repeated metadata-first QuePaxa
-relational case hit a three-second cold index read timeout. The focused
-rerun passed after allowing read-only connection failures and timeouts to
-retry within the existing 30-second polling window. The full matrix ran
-before that polling change.
+Keep the recovery check independent of the writer's live session.
+Try incorrect key material before cold reopen, then read each store
+with the approved keys and compare every original directory envelope
+with its pre-restart digest. Check that rejected rows remain absent
+and that ordered indexes serve the correct rows on each data voter.
 
 The v0.3.9 test also exercises the reverse group order and a metadata-first
 roll with data voters restarted in node-number order. After the roll it
@@ -18949,20 +18754,18 @@ A matching envelope blocks clearance even if the destination path differs.
 See the [encryption review](#encryption-review-and-qualification) for specific
 follow-up checks. The results below apply to the builds named in each run.
 
-The combined Raft and QuePaxa branch has packaged evidence for encrypted
-portable recovery in both directions and a cold reopen of all five QuePaxa
-data voters after an encrypted table restore. Separate packaged drills cover
+Keep the consensus backend fixed during portable recovery. The packaged
+QuePaxa drill reopened all five data voters after an encrypted table
+restore. Separate packaged drills cover
 replacement voters, an online split, and a data-key replacement using a
 native backup. The stripped ReleaseFast package `8f292bb2cca3` passed
 encrypted relational split and merge, indexed document and relational
 cold reopen, restore after voter failure, data-key replacement for both
 table types, and cold reopen after an index change. Those runs did not exercise every index
 implementation, retained generation or interruption point during staging
-and membership changes. Use
-portable restore to move tables between the two consensus backends. The
-same ReleaseFast package passed six document and relational recovery cases
-covering encrypted archives in both consensus directions and migration
-from plaintext QuePaxa to a fresh protected QuePaxa cluster.
+and membership changes. The same ReleaseFast package also exercised
+migration from plaintext QuePaxa to a fresh protected QuePaxa cluster
+for document and relational tables.
 [Combined restore tests](BACKUPS.md#clustered-portable-archive-benchmark) ·
 [Encrypted voter replacement](#replacing-an-encrypted-quepaxa-data-voter) ·
 [QuePaxa data-key replacement](#rotating-quepaxa-table-data-keys)
@@ -20702,10 +20505,9 @@ wait as a recoverable condition while the Antfly job is still pending.
 The stripped macOS arm64 package `1358df97f31e` passed 13 restore
 cases. A CLI timeout preserved the admitted job ID for read-only
 observation. Encrypted portable recovery reported the same job's durable
-publication and completion for document and relational tables in both
-directions between Raft and QuePaxa and when migrating plaintext QuePaxa
-tables to fresh encrypted QuePaxa clusters. The Raft recipients used
-encrypted APFS. Mixed-table portable, native, and legacy-tree restores
+publication and completion for document and relational tables when
+migrating plaintext QuePaxa tables to fresh encrypted QuePaxa clusters.
+Mixed-table portable, native, and legacy-tree restores
 reported both tables complete after coordinator and voter crashes.
 [CLI timeout test](e2e/antfly/test_cli.py) · [Cluster restore tests](e2e/antfly/test_backup_restore.py)
 

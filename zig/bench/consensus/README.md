@@ -13,6 +13,11 @@ links below point to the files as merged in [PR #2102](https://github.com/antfly
 
 ## QuePaxa qualification evidence
 
+Raft and QuePaxa are separate deployment choices. Neither supports
+switching an existing cluster or restore to the other backend.
+The isolated `experimental-native-return-http-test` step preserves
+development fixtures outside the `quepaxa-http-test` release checks.
+
 These macOS arm64 runs provide a baseline for follow-up work. Raft remains
 the default. See the [production qualification notes](../../lib/quepaxa/README.md#production-qualification)
 for workload details and remaining release checks.
@@ -4054,15 +4059,11 @@ fixture and cannot authorize removal of any deployment key.
 
 ### Cold handoff between engines
 
-Choose the migration path **before sealing the source**.
-
-- Use [encrypted portable backup and restore](../../ENCRYPTION.md#recovering-an-encrypted-quepaxa-table-into-raft)
-  to move a table into an independent cluster with new groups.
-- Use [protected native return](../../ENCRYPTION.md#native-protected-return-to-the-approved-raft-voters)
-  for an approved, fixed roster and the same shard. The source exports
-  authenticated ciphertext. All targets need the transfer authority and
-  scope, plus local primary, apply and WAL keyrings.
-- The clear native test uses policies permitting a clear snapshot and WAL.
+This section describes an experimental consensus benchmark. Switching
+between Raft and QuePaxa is unsupported. Keep operational recovery
+and migration on the original backend. An existing benchmark bundle
+can still retain a key. Include it in the [retirement inventory](../../ENCRYPTION.md#inventory-of-retained-experimental-transfer-artifacts).
+The experiments below are excluded from deployment qualification.
 
 From `zig/`, run each profile with the same packaged CLI for metadata,
 data and offline verification. The protected profile uses the locked

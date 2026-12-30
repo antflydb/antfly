@@ -942,7 +942,7 @@ jobs:
           zig build antfly-raft-storage-test "${flags[@]}" -Dlocal-inference=false \
             -Dtest-filter='raft snapshot rewrap authenticates source and retry' \
             -Dtest-filter='native Raft snapshot retargets both managed checkpoints' \
-            -Dtest-filter='wal replica state protected native return' \
+            -Dtest-filter='managed replica WAL authenticates consensus entries and applied progress' \
             -Dtest-filter='managed consensus snapshot return checks the publication again' \
             -Dtest-filter='wal replica state reserves the witness' \
             -Dtest-filter='wal replica state starts Raft from bounded snapshot metadata' \

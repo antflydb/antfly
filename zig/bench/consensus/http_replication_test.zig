@@ -1902,19 +1902,19 @@ test "QuePaxa HTTP return image authenticates auxiliary provenance and bounds it
     try std.testing.expectEqual(try image.digest(), captured.plan.snapshot_sha256);
 }
 
-test "QuePaxa HTTP old majority recovers a return seal and cold Raft majority preserves replay admission" {
+test "experimental native return HTTP old majority recovers a return seal and cold Raft majority preserves replay admission" {
     try checkRaftReturn(.recover);
 }
 
-test "QuePaxa HTTP a sealed Raft return plan cannot attest a different application image" {
+test "experimental native return HTTP a sealed Raft return plan cannot attest a different application image" {
     try checkRaftReturn(.crossed_image);
 }
 
-test "QuePaxa HTTP a sealed Raft return plan cannot attest a different request fingerprint" {
+test "experimental native return HTTP a sealed Raft return plan cannot attest a different request fingerprint" {
     try checkRaftReturn(.crossed_request);
 }
 
-test "QuePaxa HTTP writing after a Raft return draft prevents sealing its stale cut" {
+test "experimental native return HTTP writing after a Raft return draft prevents sealing its stale cut" {
     try checkRaftReturn(.intervening_write);
 }
 

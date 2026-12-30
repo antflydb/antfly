@@ -551,11 +551,12 @@ checks agreement and coverage. The collector must authenticate the hosts,
 bind the capture to the intended cluster and establish freshness. Never
 derive observations from the desired catalog placement.
 
-### Reconcile a protected return from QuePaxa to Raft
+### Account for retained experimental transfer artifacts
 
-Keep the offline source bundle, retained donor disks and recovered
-Raft voters in separate scopes. A successful cutover leaves the source
-copies dependent on their original keys. The [return inventory procedure](../../zig/ENCRYPTION.md#native-protected-return-to-the-approved-raft-voters)
+Raft and QuePaxa do not support transitions between them. If a development
+run left an offline source bundle, donor disks or restored voters, inventory
+each in a separate scope. The source copies still require their original
+keys. The [return inventory procedure](../../zig/ENCRYPTION.md#inventory-of-retained-experimental-transfer-artifacts)
 shows how to collect the bundle and verify its transfer keys.
 
 For a retained donor scope, record the original catalog incarnation,

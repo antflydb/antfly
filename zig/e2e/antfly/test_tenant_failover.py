@@ -6214,6 +6214,18 @@ def test_tenant_streamed_snapshot(recovery_cluster, tmp_path):
     _check_tenant_streamed_snapshot(recovery_cluster, tmp_path)
 
 
+@pytest.mark.skipif(
+    not os.getenv("ANTFLY_TENANT_SDK_PROBE"), reason="requires the Go tenant SDK probe"
+)
+@_tenant_ingress_backends("recovery_cluster")
+def test_tenant_plaintext_snapshot_migration(recovery_cluster, tmp_path):
+    """Convert the pinned in-memory plaintext base without changing consensus."""
+    cold = _check_tenant_streamed_snapshot(recovery_cluster, tmp_path, migrate=True)
+    assert cold["migrated_base_rows"] == 9
+    assert cold["readback_rows"] == 138
+    assert cold["restarted_processes"] == 6
+
+
 def _tenant_catalog_stores(cluster, markers, verified_envelopes):
     from recovery_files import assert_no_cleartext
     from test_backup_restore import _verify_directory_key
@@ -6254,8 +6266,6 @@ _tenant_storage_routes = pytest.mark.parametrize(
     [
         "raft-protected",
         _quepaxa_case("quepaxa-protected"),
-        _quepaxa_case("raft-to-quepaxa"),
-        _quepaxa_case("quepaxa-to-raft"),
     ],
 )
 _requires_tenant_probe = pytest.mark.skipif(
@@ -6371,14 +6381,14 @@ def _protected_tenant_stream(
     ]
     stores = {}
     rotated = {}
-    source, _, target = route.removesuffix("-protected").partition("-to-")
-    stages = iter((("source", source), ("target", target or source)))
+    backend = {"raft-protected": "raft", "quepaxa-protected": "quepaxa"}[route]
+    stages = iter(("source", "target"))
 
     @contextmanager
     def protected_cluster():
         # Open the destination with fresh local keys. Only the portable
         # stream and its separately supplied key cross between deployments.
-        stage, backend = next(stages)
+        stage = next(stages)
         work = (volumes[stage][0] if volumes else tmp_path) / stage
         work.mkdir(mode=0o700)
         with (
@@ -6455,12 +6465,10 @@ def _protected_tenant_stream(
             # able to open a source ring after the source has shut down.
             work.rename(tmp_path / "source-offline")
 
-    migrate = bool(target)
     cold = _check_tenant_streamed_snapshot(
         protected_cluster,
         archive,
         prefix=prefix,
-        migrate=migrate,
         chain_restore=chain_restore,
         offline=volumes["target"][1] if volumes else None,
         archive_offline=volumes["archive"][1] if volumes else None,
@@ -7019,25 +7027,15 @@ def _check_large_tenant_restore(cluster, archive, properties):
 
 @_requires_tenant_probe
 @e2e_resource("antfly_process")
-@pytest.mark.skipif(
-    os.getenv("ANTFLY_E2E_QUEPAXA") != "1",
-    reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
-)
-def test_retained_tenant_fleet_recovery(request, monkeypatch, tmp_path):
-    # Recover each retained generation onto its own freshly keyed destination.
-    stages = iter(
-        (
-            ("source", "raft"),
-            ("chain", "quepaxa"),
-            ("merged", "raft"),
-            ("rotated", "quepaxa"),
-        )
-    )
+@pytest.mark.parametrize("backend", ["raft", _quepaxa_case("quepaxa")])
+def test_retained_tenant_fleet_recovery(request, monkeypatch, tmp_path, backend):
+    # Recover each generation into a freshly keyed deployment of the same backend.
+    stages = iter(("source", "chain", "merged", "rotated"))
     incarnations = set()
 
     @contextmanager
     def cluster():
-        name, backend = next(stages)
+        name = next(stages)
         work = tmp_path / name
         work.mkdir(mode=0o700)
         with (
@@ -7046,7 +7044,8 @@ def test_retained_tenant_fleet_recovery(request, monkeypatch, tmp_path):
                 request, env, protected_work=work, protected_backend=backend
             ) as c,
         ):
-            assert c.catalog_incarnation not in incarnations
+            assert c.backend == c.data_backend == backend
+            assert c.catalog_incarnation and c.catalog_incarnation not in incarnations
             incarnations.add(c.catalog_incarnation)
             yield c
         work.rename(tmp_path / (name + "-offline"))
@@ -7175,6 +7174,8 @@ def _check_tenant_streamed_snapshot(
 
     key, segment_key = fresh_key(), fresh_key()
     with recovery_cluster() as source:
+        source_backend = source.backend
+        assert source.data_backend == source_backend
         base = _install_document_cluster(
             source,
             3,
@@ -7225,6 +7226,7 @@ def _check_tenant_streamed_snapshot(
     receipts, probes = [], {}
 
     def recover(target, ref):
+        assert target.backend == target.data_backend == source_backend
         chain_restore = ref == "chain"
         base = _install_document_cluster(
             target, 2, documents=True, delivery=True, recovery=True
@@ -7395,6 +7397,8 @@ def _check_tenant_streamed_snapshot(
             readback_rows=summary["row_count"],
             source_status=summary["source_status"],
         )
+        if all_generations:
+            cold.update(source_backend=source_backend, target_backend=target.backend)
         if migrate:
             cold["migrated_base_rows"] = base_rows
         return cold

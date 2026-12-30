@@ -3437,7 +3437,7 @@ test "QuePaxa HTTP catalog publishes both split ranges only with matching durabl
     try std.testing.expectEqualStrings(admitted, try restored.quepaxaReplicaAdmissionJson(temp, group, query));
 }
 
-test "QuePaxa HTTP catalog publishes a native return through the authenticated control operation" {
+test "experimental native return HTTP catalog publishes a native return through the authenticated control operation" {
     const fixture = @import("http_cluster.zig");
     const metadata = antfly.metadata;
     const catalog = metadata.quepaxa_catalog;

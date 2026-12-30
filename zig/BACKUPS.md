@@ -1032,8 +1032,8 @@ Raft restored them in 22.85 and 22.43 seconds, respectively. QuePaxa
 restored them in 14.92 and 14.86 seconds. Each of the four runs passed
 all 108 local replica reads after cold reopen. Native tests also verify
 cursor recovery and exact timestamps for an individual record larger
-than the page target. The same package passed encrypted portable recovery
-in both directions between Raft and QuePaxa.
+than the page target. Keep the same consensus backend when restoring
+a portable archive. Transitions between Raft and QuePaxa are unsupported.
 
 Larger trials used 64 KiB of seeded input per document. The 768-document
 Raft fixture hit a write deadline while seeding. The 384-document
@@ -1044,9 +1044,8 @@ results. The data runtime now backs off and retries an expired store
 report, preserving the pending observation while the data voter stays
 online. A VoprIo regression verifies the backoff and pending report.
 The stripped package `80149587b027` also passed the restore CLI timeout
-and resume test, a mixed-table QuePaxa restore through coordinator and
-data-voter crashes, and encrypted portable document recovery in both
-directions between Raft and QuePaxa.
+and resume test and a mixed-table QuePaxa restore through coordinator and
+data-voter crashes.
 
 The 768-document QuePaxa rerun on `80149587b027` verified the complete
 source fixture and exported a 67,309,290-byte plaintext archive. All

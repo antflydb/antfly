@@ -24312,64 +24312,6 @@ def _exercise_mixed_restore(cluster, backup_format, *, upgrade_to=None):
         ), (ddl.text, cluster.debug_logs())
 
 
-@e2e_resource("antfly_process")
-@pytest.mark.skipif(
-    os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
-    reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
-)
-@pytest.mark.parametrize(
-    ("source_backend", "target_backend", "backup_format", "source_encrypted"),
-    [
-        pytest.param("raft", "quepaxa", "portable", False, id="raft-portable"),
-        pytest.param("raft", "quepaxa", "native", False, id="raft-native"),
-        pytest.param(
-            "raft", "quepaxa", "encrypted-portable", False, id="raft-encrypted-portable"
-        ),
-        pytest.param(
-            "quepaxa",
-            "raft",
-            "encrypted-portable",
-            True,
-            id="quepaxa-encrypted-portable",
-        ),
-        pytest.param(
-            "quepaxa",
-            "quepaxa",
-            "encrypted-portable",
-            False,
-            id="quepaxa-plaintext-to-encrypted",
-        ),
-    ],
-)
-@pytest.mark.parametrize("storage_mode", ["document", "relational"])
-def test_cross_backend_table_recovery(
-    tmp_path,
-    monkeypatch,
-    source_backend,
-    target_backend,
-    backup_format,
-    source_encrypted,
-    storage_mode,
-):
-    from encrypted_volumes import encrypted_disk
-
-    with (
-        encrypted_disk("cross-backend-recovery")
-        if target_backend == "raft"
-        else nullcontext((tmp_path, None))
-    ) as (work, volume_offline):
-        _cross_backend_table_recovery(
-            work,
-            monkeypatch,
-            source_backend,
-            target_backend,
-            backup_format,
-            source_encrypted,
-            storage_mode,
-            volume_offline,
-        )
-
-
 _RAFT_ROLL_ORDERS = ("metadata-first", "data-first", "node-order", "leader-first")
 _REQUIRE_QUEPAXA = pytest.mark.skipif(
     os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
@@ -24378,31 +24320,54 @@ _REQUIRE_QUEPAXA = pytest.mark.skipif(
 
 
 @e2e_resource("antfly_process")
-@_REQUIRE_QUEPAXA
 @pytest.mark.parametrize(
-    "source_backend,target_backend", [("raft", "quepaxa"), ("quepaxa", "raft")]
+    "backend", ["raft", pytest.param("quepaxa", marks=_REQUIRE_QUEPAXA)]
+)
+@pytest.mark.parametrize("backup_format", ["portable", "native", "encrypted-portable"])
+@pytest.mark.parametrize("storage_mode", ["document", "relational"])
+def test_same_backend_table_recovery(
+    tmp_path, monkeypatch, backend, backup_format, storage_mode
+):
+    """Restore a plaintext table into fresh protected stores on its original backend."""
+    from encrypted_volumes import encrypted_disk
+
+    with (
+        encrypted_disk("same-backend-recovery")
+        if backend == "raft"
+        else nullcontext((tmp_path, None))
+    ) as (work, volume_offline):
+        _same_backend_table_recovery(
+            work,
+            monkeypatch,
+            backend,
+            backup_format,
+            False,
+            storage_mode,
+            volume_offline,
+        )
+
+
+@e2e_resource("antfly_process")
+@pytest.mark.parametrize(
+    "backend", ["raft", pytest.param("quepaxa", marks=_REQUIRE_QUEPAXA)]
 )
 @pytest.mark.parametrize("storage_mode", ["document", "relational"])
-def test_encrypted_replica_handoff(
-    request, monkeypatch, source_backend, target_backend, storage_mode
-):
-    """Move only a rewrapped archive between independently encrypted clusters."""
+def test_encrypted_replica_handoff(request, monkeypatch, backend, storage_mode):
+    """Recover into a fresh cluster with the same consensus backend and new keys."""
     from encrypted_volumes import encrypted_disk
 
     with encrypted_disk("encrypted-handoff") as (work, offline):
         assert work.is_mount()
-        _cross_backend_table_recovery(
+        _same_backend_table_recovery(
             work,
             monkeypatch,
-            source_backend,
-            target_backend,
+            backend,
             "encrypted-portable",
             True,
             storage_mode,
             offline,
             indexed_handoff=storage_mode == "document",
-            raft_recipient=target_backend == "raft",
-            protect_raft_replica=target_backend == "raft",
+            protect_raft_replica=backend == "raft",
         )
     record_volume_evidence(request)
 
@@ -24410,34 +24375,24 @@ def test_encrypted_replica_handoff(
 @e2e_resource("antfly_process")
 @pytest.mark.parametrize("storage_mode", ["document", "relational"])
 @pytest.mark.parametrize(
-    "source_backend,target_backend",
-    [
-        pytest.param("raft", "raft", id="raft"),
-        pytest.param(
-            "quepaxa", "quepaxa", id="quepaxa-restore", marks=_REQUIRE_QUEPAXA
-        ),
-        pytest.param("quepaxa", "raft", id="quepaxa", marks=_REQUIRE_QUEPAXA),
-    ],
+    "backend",
+    ["raft", pytest.param("quepaxa", id="quepaxa-restore", marks=_REQUIRE_QUEPAXA)],
 )
-def test_encrypted_lost_volume_recovery(
-    request, monkeypatch, source_backend, target_backend, storage_mode
-):
+def test_encrypted_lost_volume_recovery(request, monkeypatch, backend, storage_mode):
     """Export from the surviving quorum after a permanent voter disk loss."""
     from encrypted_volumes import encrypted_disk
 
     with encrypted_disk("lost-voter-recovery") as (work, offline):
         assert work.is_mount()
-        _cross_backend_table_recovery(
+        _same_backend_table_recovery(
             work,
             monkeypatch,
-            source_backend,
-            target_backend,
+            backend,
             "encrypted-portable",
             True,
             storage_mode,
             offline,
-            raft_recipient=target_backend == "raft",
-            protect_raft_replica=target_backend == "raft",
+            protect_raft_replica=backend == "raft",
             indexed_handoff=storage_mode == "document",
             lose_source_volume=True,
         )
@@ -25223,57 +25178,32 @@ def _rolled_plaintext_raft(
 
 @e2e_resource("antfly_process")
 @pytest.mark.parametrize("storage_mode", ["document", "relational"])
-@pytest.mark.parametrize("target_backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize("backend", ["raft"])
 @pytest.mark.parametrize("roll_order", _RAFT_ROLL_ORDERS)
 def test_released_plaintext_raft_rolling_encrypted_transfer(
     monkeypatch,
     request,
     pinned_plaintext_writer,
     storage_mode,
-    target_backend,
+    backend,
     roll_order,
 ):
     """Export the actual post-upgrade roots, including the mixed-version writes."""
     from encrypted_volumes import encrypted_disk
 
     with encrypted_disk("rolled-to-keyed") as (work, volume_offline):
-        _cross_backend_table_recovery(
+        _same_backend_table_recovery(
             work,
             monkeypatch,
-            "raft",
-            target_backend,
+            backend,
             "encrypted-portable",
             False,
             storage_mode,
             volume_offline,
-            raft_recipient=target_backend == "raft",
-            protect_raft_replica=target_backend == "raft",
+            protect_raft_replica=True,
             evolve_index=storage_mode == "document",
             released_raft_binary=pinned_plaintext_writer,
             roll_order=roll_order,
-            transfer_request=request,
-        )
-
-
-@e2e_resource("antfly_process")
-@pytest.mark.parametrize("storage_mode", ["document", "relational"])
-@pytest.mark.parametrize("backup_format", ["encrypted-portable", "native"])
-def test_released_plaintext_raft_to_encrypted_quepaxa(
-    monkeypatch, request, pinned_plaintext_writer, storage_mode, backup_format
-):
-    from encrypted_volumes import encrypted_disk
-
-    with encrypted_disk("released-raft") as (work, volume_offline):
-        _cross_backend_table_recovery(
-            work,
-            monkeypatch,
-            "raft",
-            "quepaxa",
-            backup_format,
-            False,
-            storage_mode,
-            volume_offline,
-            released_raft_binary=pinned_plaintext_writer,
             transfer_request=request,
         )
 
@@ -25293,16 +25223,14 @@ def test_released_plaintext_raft_to_keyed_raft(
     from encrypted_volumes import encrypted_disk
 
     with encrypted_disk("released-to-keyed-raft") as (work, volume_offline):
-        _cross_backend_table_recovery(
+        _same_backend_table_recovery(
             work,
             monkeypatch,
-            "raft",
             "raft",
             backup_format,
             False,
             storage_mode,
             volume_offline,
-            raft_recipient=True,
             protect_raft_replica=protection == "transfer",
             evolve_index=storage_mode == "document",
             released_raft_binary=pinned_plaintext_writer,
@@ -25312,26 +25240,24 @@ def test_released_plaintext_raft_to_keyed_raft(
 
 @e2e_resource("antfly_process")
 @pytest.mark.parametrize("storage_mode", ["document", "relational"])
-@pytest.mark.parametrize("target_backend", ["raft", "quepaxa"])
+@pytest.mark.parametrize("backend", ["raft"])
 def test_released_plaintext_raft_indexed_recovery(
-    monkeypatch, request, pinned_plaintext_writer, target_backend, storage_mode
+    monkeypatch, request, pinned_plaintext_writer, backend, storage_mode
 ):
     """Recover indexes created by the released writer before protected cutover."""
     from encrypted_volumes import encrypted_disk
 
     with encrypted_disk("released-indexed") as (work, volume_offline):
-        _cross_backend_table_recovery(
+        _same_backend_table_recovery(
             work,
             monkeypatch,
-            "raft",
-            target_backend,
+            backend,
             "encrypted-portable",
             False,
             storage_mode,
             volume_offline,
             released_raft_binary=pinned_plaintext_writer,
-            raft_recipient=target_backend == "raft",
-            protect_raft_replica=target_backend == "raft",
+            protect_raft_replica=True,
             indexed_handoff=storage_mode == "document",
             rejoin_relational_index=storage_mode == "relational",
         )
@@ -25343,53 +25269,10 @@ def test_released_plaintext_raft_indexed_recovery(
     os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
     reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
 )
-@pytest.mark.parametrize("storage_mode", ["document", "relational"])
-def test_quepaxa_to_keyed_raft_restore(monkeypatch, storage_mode):
-    from encrypted_volumes import encrypted_disk
-
-    with encrypted_disk("raft-recipient") as (work, volume_offline):
-        _cross_backend_table_recovery(
-            work,
-            monkeypatch,
-            "quepaxa",
-            "raft",
-            "encrypted-portable",
-            True,
-            storage_mode,
-            volume_offline,
-            raft_recipient=True,
-        )
-
-
-@e2e_resource("antfly_process")
-@pytest.mark.parametrize("storage_mode", ["document", "relational"])
-def test_native_to_keyed_raft_restore(monkeypatch, storage_mode):
-    from encrypted_volumes import encrypted_disk
-
-    with encrypted_disk("native-recipient") as (work, volume_offline):
-        _cross_backend_table_recovery(
-            work,
-            monkeypatch,
-            "raft",
-            "raft",
-            "native",
-            False,
-            storage_mode,
-            volume_offline,
-            raft_recipient=True,
-        )
-
-
-@e2e_resource("antfly_process")
-@pytest.mark.skipif(
-    os.environ.get("ANTFLY_E2E_QUEPAXA") != "1",
-    reason="set ANTFLY_E2E_QUEPAXA=1 to run QuePaxa qualification",
-)
 def test_encrypted_quepaxa_restore_reopens_after_index_change(tmp_path, monkeypatch):
-    _cross_backend_table_recovery(
+    _same_backend_table_recovery(
         tmp_path,
         monkeypatch,
-        "quepaxa",
         "quepaxa",
         "encrypted-portable",
         False,
@@ -26066,11 +25949,10 @@ def _rejoin_migrated_relational_index(
     check((0, 1, 2))
 
 
-def _cross_backend_table_recovery(
+def _same_backend_table_recovery(
     work,
     monkeypatch,
-    source_backend,
-    target_backend,
+    backend,
     backup_format,
     source_encrypted,
     storage_mode,
@@ -26078,7 +25960,6 @@ def _cross_backend_table_recovery(
     *,
     indexed_handoff=False,
     rejoin_relational_index=False,
-    raft_recipient=False,
     protect_raft_replica=False,
     evolve_index=False,
     released_raft_binary=None,
@@ -26087,6 +25968,14 @@ def _cross_backend_table_recovery(
     transfer_request=None,
 ):
     from test_encrypted_volume_recovery import keyring, recovery_cli
+
+    assert backend in ("raft", "quepaxa")
+    raft_recipient = backend == "raft"
+    assert not protect_raft_replica or raft_recipient
+    if released_raft_binary is not None:
+        assert raft_recipient and not source_encrypted
+    if source_encrypted:
+        assert backup_format == "encrypted-portable"
 
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     snapshot_scope = "ANTFLY_QUEPAXA_DATA_SNAPSHOT_SCOPE"
@@ -26097,18 +25986,10 @@ def _cross_backend_table_recovery(
         "ANTFLY_QUEPAXA_DATA_SNAPSHOT_KEYRING",
         "ANTFLY_QUEPAXA_PRIMARY_KEYRING",
     )
-    # Never inherit a wrapping key from the invoking developer or CI job.
-    for setting in (
-        "ANTFLY_RAFT_PRIMARY_KEYRING",
-        "ANTFLY_RAFT_WAL_KEYRING",
-        "ANTFLY_RAFT_DATA_KEYRING",
-        "ANTFLY_RAFT_DATA_SNAPSHOT_KEYRING",
-        "ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE",
-    ):
-        monkeypatch.delenv(setting, raising=False)
-    monkeypatch.setenv("TMPDIR", str(work))
-    for setting in (*keyrings, snapshot_scope):
-        monkeypatch.delenv(setting, raising=False)
+    # Neither deployment may inherit wrapping keys from the invoking host.
+    _isolate_owner_workspace(monkeypatch, work)
+    monkeypatch.delenv("ANTFLY_RAFT_DATA_SNAPSHOT_SCOPE", raising=False)
+    monkeypatch.delenv(snapshot_scope, raising=False)
 
     def configure_quepaxa():
         for setting in keyrings:
@@ -26118,10 +25999,6 @@ def _cross_backend_table_recovery(
 
     table = "migration_fixture"
     encrypted_export = backup_format == "encrypted-portable"
-    plaintext_migration = (
-        source_backend == target_backend == "quepaxa"
-        or released_raft_binary is not None
-    ) and not source_encrypted
     shard_count = 3 if encrypted_export else 1
     keys = ("0:first", "8:middle", "z:last") if encrypted_export else ("retained",)
     if rejoin_relational_index:
@@ -26138,7 +26015,7 @@ def _cross_backend_table_recovery(
     backup_dir = work / "repository"
     backup_dir.mkdir()
     repository = {
-        "backup_id": f"{source_backend}-{backup_format}",
+        "backup_id": f"{backend}-{backup_format}",
         "location": _file_location(backup_dir),
         "connection": BACKUP_CONNECTION,
     }
@@ -26162,11 +26039,8 @@ def _cross_backend_table_recovery(
             if indexed_handoff
             else None
         )
-        encrypted_raft_source = source_backend == "raft" and source_encrypted
-        encrypted_handoff = source_encrypted and (
-            encrypted_raft_source or protect_raft_replica or target_backend == "quepaxa"
-        )
-        if source_encrypted and source_backend == "quepaxa":
+        encrypted_raft_source = backend == "raft" and source_encrypted
+        if source_encrypted and backend == "quepaxa":
             configure_quepaxa()
         with ExitStack() as sources:
             rejected_rows = {}
@@ -26184,7 +26058,7 @@ def _cross_backend_table_recovery(
                 )
                 data_volumes = (None, None, separate)
             if roll_order:
-                assert source_backend == "raft" and released_raft_binary is not None
+                assert backend == "raft" and released_raft_binary is not None
                 source, documents, rejected_rows = sources.enter_context(
                     _rolled_plaintext_raft(
                         work,
@@ -26200,7 +26074,7 @@ def _cross_backend_table_recovery(
             else:
                 source = ThreeByThreeBackupCluster(
                     released_raft_binary or binary,
-                    backend=source_backend,
+                    backend=backend,
                     data_volumes=data_volumes,
                     root_parent=work,
                     protect_primary=encrypted_raft_source,
@@ -26223,8 +26097,9 @@ def _cross_backend_table_recovery(
                 if indexes:
                     indexes.backfill(source, source_topology[1])
                 _assert_group_local_rows(source, source_topology, documents)
+            assert source.backend == source.data_backend == backend
             if lose_source_volume:
-                if source_backend == "quepaxa" and storage_mode == "relational":
+                if backend == "quepaxa" and storage_mode == "relational":
                     # Only the relational control needs a first backup barrier.
                     # A document table must use the decoder installed at CREATE
                     # to back up with a voter missing and no prior export.
@@ -26333,7 +26208,7 @@ def _cross_backend_table_recovery(
                 (path / "directory.key").is_file() == source_encrypted
                 for path in source_primaries
             )
-            if plaintext_migration:
+            if not source_encrypted:
                 markers = [row["body"].encode() for row in documents.values()]
                 assert any(
                     contains_marker(path, markers)
@@ -26355,7 +26230,7 @@ def _cross_backend_table_recovery(
                     "--url",
                     (
                         source.data_urls[0]
-                        if source_backend == "quepaxa"
+                        if backend == "quepaxa"
                         else source.metadata_admin_urls[
                             source.metadata_stable_leader_id(timeout_s=30) - 1
                         ]
@@ -26385,9 +26260,9 @@ def _cross_backend_table_recovery(
                 )
                 original.unlink()
                 writer.unlink()
-                if plaintext_migration and indexes:
+                if not source_encrypted and indexes:
                     assert not contains_marker(archive, markers + indexes.markers)
-                if encrypted_handoff:
+                if source_encrypted:
                     # Check a stable source cut before discarding its keys.
                     markers = [row["body"].encode() for row in documents.values()]
                     markers += [base64.b64encode(value) for value in markers]
@@ -26415,43 +26290,48 @@ def _cross_backend_table_recovery(
                     assert len(source_stores) == 3 * (2 + 4 * shard_count)
                     assert not contains_marker(archive, markers)
             else:
-                backup = _check_response(
-                    session.post(
-                        f"{source.backup_url(timeout_s=30)}/backup",
-                        json={
-                            **repository,
-                            "table_names": [table],
-                            "format": backup_format,
-                        },
-                        timeout=60,
+                payload = {
+                    **repository,
+                    "table_names": [table],
+                    "format": backup_format,
+                }
+                if backup_format == "native":
+                    backup = _create_native_archive(source, session, payload)
+                else:
+                    backup = _check_response(
+                        session.post(
+                            f"{source.backup_url(timeout_s=30)}/backup",
+                            json=payload,
+                            timeout=60,
+                        )
                     )
-                )
                 assert backup["status"] == "completed", backup
         assert not source.root.exists()
 
-        if source_encrypted and source_backend == "quepaxa":
+        if source_encrypted and backend == "quepaxa":
             # A same-engine restore must also work with only the rewrapped
             # archive. Retire every source key before creating a fresh roster.
             for setting in keyrings:
                 (work / f"{setting}.json").unlink()
                 monkeypatch.delenv(setting)
             monkeypatch.delenv(snapshot_scope)
-        if target_backend == "quepaxa":
+        if backend == "quepaxa":
             configure_quepaxa()
-        elif raft_recipient:
+        else:
             target_primary_keyring = keyring(work / "raft-primary.json", "migration")
             monkeypatch.setenv(
                 "ANTFLY_RAFT_PRIMARY_KEYRING", str(target_primary_keyring)
             )
         target = ThreeByThreeBackupCluster(
             binary,
-            backend=target_backend,
+            backend=backend,
             root_parent=work,
             protect_primary=raft_recipient,
             protect_raft_transfer=protect_raft_replica,
             protect_raft_wal=protect_raft_replica,
         )
         try:
+            assert target.backend == target.data_backend == backend
             assert target.root.stat().st_dev == work.stat().st_dev
             if encrypted_export:
                 shutil.rmtree(backup_dir)
@@ -26554,7 +26434,7 @@ def _cross_backend_table_recovery(
                             documents,
                         )
                         if released_raft_binary is not None
-                        and (target_backend == "quepaxa" or protect_raft_replica)
+                        and protect_raft_replica
                         and backup_format == "native"
                         else None
                     ),
@@ -26629,9 +26509,7 @@ def _cross_backend_table_recovery(
                     timeout_s=60,
                 ), target.debug_logs()
 
-            stopping = target.data_procs.copy()
-            if volume_offline is not None or plaintext_migration:
-                stopping.extend(target.metadata_procs)
+            stopping = [*target.data_procs, *target.metadata_procs]
             for proc in stopping:
                 proc.kill()
             for proc in stopping:
@@ -26650,7 +26528,7 @@ def _cross_backend_table_recovery(
             if indexes:
                 markers.extend(indexes.markers)
                 indexes.audit(target, topology[1], target.data_node_ids)
-            if target_backend == "quepaxa":
+            if backend == "quepaxa":
                 # Verify consensus WAL and apply keys as well as the table
                 # stores before trusting the recovered cluster.
                 stores = _assert_quepaxa_table_protection(target, topology[1], markers)
@@ -26690,14 +26568,12 @@ def _cross_backend_table_recovery(
                     assert_voter_no_cleartext(target.root, node, markers)
                 for group in topology[1]:
                     primary = replica / f"group-{group}" / "table-db"
-                    if target_backend == "raft":
+                    assert list((primary / "wal").glob("*.log")), primary
+                    if raft_recipient:
                         assert work.is_mount()
                         assert primary.stat().st_dev == work.stat().st_dev
-                    if raft_recipient or target_backend == "quepaxa":
-                        assert list((primary / "wal").glob("*.log")), primary
-                    if raft_recipient:
                         for store, owner in _table_directory_stores(
-                            replica, group, identity, target_backend
+                            replica, group, identity, backend
                         ):
                             receipt = _verify_directory_key(
                                 binary,
@@ -26718,25 +26594,18 @@ def _cross_backend_table_recovery(
             if volume_offline is not None:
                 target.remount_stopped_volume(volume_offline)
 
-            if encrypted_handoff:
+            if source_encrypted:
                 target_ids = store_ids if raft_recipient else set(stores.values())
                 assert target_ids.isdisjoint(source_stores.values())
             recovery_envelopes = {}
-            if released_raft_binary is not None or encrypted_handoff:
+            if released_raft_binary is not None or source_encrypted:
                 recovery_envelopes = _assert_recovery_refuses_wrong_keys(
                     target,
-                    protect_data=target_backend == "quepaxa" or protect_raft_replica,
+                    protect_data=backend == "quepaxa" or protect_raft_replica,
                 )
 
-            if plaintext_migration or encrypted_handoff:
-                target.restart_crashed_nodes(metadata=True, indices=range(3))
-                target.restart_crashed_nodes(metadata=False, indices=range(3))
-            else:
-                if volume_offline is not None:
-                    for index in range(3):
-                        target.restart_crashed_node(metadata=True, index=index)
-                for index in range(3):
-                    target.restart_crashed_node(metadata=False, index=index)
+            target.restart_crashed_nodes(metadata=True, indices=range(3))
+            target.restart_crashed_nodes(metadata=False, indices=range(3))
             assert (
                 wait_until(
                     lambda: target.fully_replicated_topology(
@@ -26749,16 +26618,15 @@ def _cross_backend_table_recovery(
 
             if indexes:
                 indexes.check(target, topology[1], indexes.redirected)
-            if plaintext_migration or encrypted_handoff:
-                _assert_group_local_rows(
-                    target,
-                    topology,
-                    {
-                        **documents,
-                        **dict.fromkeys(rejected_rows),
-                        "new": later_document,
-                    },
-                )
+            _assert_group_local_rows(
+                target,
+                topology,
+                {
+                    **documents,
+                    **dict.fromkeys(rejected_rows),
+                    "new": later_document,
+                },
+            )
             if post_restore_index is not None:
                 for base in target.data_api_urls:
                     detail = _check_response(
@@ -26823,25 +26691,21 @@ def _cross_backend_table_recovery(
             for path, digest in recovery_envelopes.items():
                 assert file_sha256(path) == digest, path
             if transfer_request is not None:
-                assert released_raft_binary and plaintext_migration
-                assert volume_offline is not None and (
-                    raft_recipient or target.backend == "quepaxa"
-                )
+                assert released_raft_binary and not source_encrypted
+                assert volume_offline is not None and raft_recipient
                 target.assert_processes_alive()
                 restarted = {*target.metadata_procs, *target.data_procs}
                 assert len(restarted) == len(stopping) and restarted.isdisjoint(
                     stopping
                 )
-                verified_stores = len(store_ids) if raft_recipient else len(stores)
+                verified_stores = len(store_ids)
                 assert len(recovery_envelopes) >= verified_stores
                 observed = {
                     "roll_order": roll_order or "direct",
                     "backend": target.backend,
                     "storage_mode": storage_mode,
                     "backup_format": backup_format,
-                    "protection": "primary"
-                    if raft_recipient and not protect_raft_replica
-                    else "transfer",
+                    "protection": "transfer" if protect_raft_replica else "primary",
                     "shards": len(topology[1]),
                     "plaintext_primaries": len(source_primaries),
                     "verified_data_stores": verified_stores,

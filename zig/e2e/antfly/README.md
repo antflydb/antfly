@@ -333,7 +333,7 @@ mkdir -p zig/zig-out/bin
 cd zig/e2e/antfly
 ANTFLY_TENANT_SDK_PROBE="$PWD/../../zig-out/bin/tenant-sdk-probe" \
   ANTFLY_E2E_QUEPAXA=1 uv run --locked --with PyYAML python -m pytest -n0 \
-  test_tenant_failover.py -k 'streamed_snapshot or snapshot_and_log or operator_cluster_restore or rolling_upgrade'
+  test_tenant_failover.py -k 'streamed_snapshot or plaintext_snapshot_migration or snapshot_and_log or operator_cluster_restore or rolling_upgrade'
 ```
 
 The stream check transfers a snapshot and log to a fresh deployment.
@@ -345,7 +345,7 @@ known plaintext markers. These cases exercise engine encryption. To test
 filesystem remounts separately, run `test_encrypted_tenant_streamed_snapshot`
 with `ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1` on an encrypted-volume test host.
 
-To produce a JSON report for all four protected restore routes, run the
+To produce a JSON report for both protected restore routes, run the
 following from the repository root after building the probe above.
 
 ```bash
@@ -354,11 +354,12 @@ PYTHONPATH="$PWD/scripts" zig/e2e/antfly/.venv/bin/python -m recovery.local_tran
   --focus protected-tenant-recovery --binary zig/zig-out/bin/antfly
 ```
 
-The runner fingerprints the server and probe and requires all four
-source and destination combinations of Raft and QuePaxa. Cross-backend
-cases start by migrating a nine-row in-memory plaintext backup to an
-encrypted stream. They add the same 129-row increment as the direct
-streaming cases and never stage the plaintext archive on disk.
+The runner fingerprints the server and probe. Each route preserves
+the consensus backend, with one Raft case and one QuePaxa case. The
+source exports nine rows and a 129-row increment. The separate
+`test_tenant_plaintext_snapshot_migration` case converts a pinned
+nine-row plaintext backup in memory and restores the encrypted stream
+and increment on the original backend.
 Each deployment has three metadata and three data voters. Each data
 voter has two shared directory keys and four keys per table for the
 grants, source and destination tables. The
@@ -400,13 +401,16 @@ The Go memory limit is soft. The benchmark reports cumulative allocations
 per operation. Measure peak resident memory separately with a compiled
 test binary and include fixture creation in the process measurement.
 
-To reconcile one archive across all three generations, use the same
-command with `--focus tenant-fleet-recovery`. The runner records each
-generation under `tenant_fleet_recovery` and fingerprints both binaries.
-CI retains the resulting JSON alongside the candidate test results.
-The test starts a new
-protected deployment per generation, restarts all six processes on each
-destination and submits three receipts to the fleet recovery verifier.
+To reconcile all three generations, use the same command with
+`--focus tenant-fleet-recovery`. The runner fingerprints both binaries
+and records the results under `raft_tenant_fleet_recovery` and
+`quepaxa_tenant_fleet_recovery`. CI retains this JSON with the candidate
+test results.
+
+Raft and QuePaxa run independently. For each backend, the test starts
+a new protected deployment per generation, restarts all six processes
+on each destination and submits three receipts to the fleet recovery
+verifier. Every generation records the source and destination backends.
 Omitting any one receipt must prevent verification. The four original
 key versions remain required while those files are retained.
 
@@ -899,11 +903,18 @@ report.
 
 To exercise the released plaintext transfer paths, pass
 `--focus released-encrypted-transfer --released "$RELEASED_CLI" --released-sha256 "$RELEASED_CLI_SHA256"`.
-Supply the SHA-256 of the extracted executable. The 28 cases cover four
-transfers into QuePaxa, eight into keyed Raft and sixteen rolling upgrades
-with each service order. Use `--focus released-indexed-upgrade` with the
-same release arguments to check document and relational indexes after
-restore, voter loss and rejoin.
+Supply the SHA-256 of the extracted executable. The 16 cases keep Raft
+throughout. Eight direct transfers exercise primary and full replica
+protection with native and encrypted portable backups. Eight rolling
+upgrades exercise four service orders for document and relational tables.
+Use `--focus released-indexed-upgrade` with the same release arguments
+to check both table types after restore, voter loss and rejoin.
+
+For current writers, `test_same_backend_table_recovery` restores plaintext
+document and relational tables into protected stores using portable,
+native and encrypted portable backups. Set `ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1`
+on an encrypted volume test host for Raft. Set `ANTFLY_E2E_QUEPAXA=1`
+to include QuePaxa.
 
 The four native archive cases mount separate encrypted source and destination
 filesystems. Run on macOS with `hdiutil` or a Linux host with LUKS2 and mount
