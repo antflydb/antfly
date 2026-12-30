@@ -11798,6 +11798,188 @@ class ScratchPolicy(unittest.TestCase):
             positions = [body.index(step) for step in steps]
             self.assertEqual(positions, sorted(positions))
 
+    def test_verified_restores_share_private_publication_after_identity_and_owner_checks(
+        self,
+    ):
+        source = (ROOT / "antfly-embedded/src/api/backups.zig").read_text()
+        download = source.split("const VerifiedDownload = struct", 1)[1]
+        self.assertIn("transfer.stageDownload(", function_flow(download, "init"))
+        self.assertIn("self.staged.deinit(", function_flow(download, "deinit"))
+        publish = function_flow(download, "publish")
+        self.assertLess(
+            publish.index("file.sync("), publish.rindex("self.cancellation.check()")
+        )
+        self.assertLess(
+            publish.rindex("self.cancellation.check()"),
+            publish.index("transfer.publishDownload("),
+        )
+        for name in (
+            "copyFileFromLocationVerifiedUsingIo",
+            "copyFileVerified",
+            "copySmallFileVerified",
+        ):
+            with self.subTest(copy=name):
+                body = function_flow(source, name)
+                self.assertIn("VerifiedDownload.init(", body)
+                self.assertIn("deferdownload.deinit()", body)
+                self.assertLess(
+                    body.index("verifyCopyHash("), body.index("download.publish()")
+                )
+                self.assertNotIn("deleteFile(", body)
+                self.assertNotIn("createPrivate(", body)
+
+    def test_restore_workers_check_the_dispatched_owner_while_storage_is_in_flight(
+        self,
+    ):
+        source = (ROOT / "antfly/src/api/http_server.zig").read_text()
+        state = function_flow(source, "restoreAttemptState")
+        self.assertLess(
+            state.index(
+                "restoreWorkerAuthorityCurrent(token.worker.owner_id,token.worker.leadership_term)"
+            ),
+            state.index("restore_job_store.attemptState("),
+        )
+        for owner, probe in (
+            ("StagedRestoreControl", "canceled"),
+            ("RestoreRepairCancellation", "isCancelled"),
+        ):
+            body = source.split(f"const {owner} = struct", 1)[1]
+            self.assertIn(
+                "restoreAttemptState(self.restore)", function_flow(body, probe)
+            )
+        worker = function_flow(source, "runRestoreJob")
+        self.assertIn(".worker=worker", worker)
+        self.assertLess(
+            worker.index("guard.acquireControlled("),
+            worker.index("restore_job_store.beginAttempt("),
+        )
+
+    def test_catalog_restore_reuses_the_caller_budget_on_every_retry(self):
+        base = ROOT / "antfly/src/api"
+        source = (base / "http_server.zig").read_text()
+        retry = function_flow(source, "restoreMetadataTableWithRetry")
+        self.assertEqual(retry.count("boundedBackupRequest("), 1)
+        self.assertLess(
+            retry.index("boundedBackupRequest("), retry.index("while(true)")
+        )
+        self.assertIn("self.source.restoreTable(alloc,request,", retry)
+        self.assertNotIn("sleepNs(", retry)
+        self.assertIn("distributedRestoreIntentState(", retry)
+        self.assertIn("sleepNsCancellable(", retry)
+        status = (base / "status_source.zig").read_text()
+        self.assertIn(
+            ".restore_table=Tables.restoreTableWithContext,",
+            "".join(t.value for t in tokens(status)),
+        )
+        self.assertIn(
+            ".{self.ptr,alloc,request,table_name,",
+            function_flow(status, "restoreTable"),
+        )
+
+    def test_restore_admission_carries_owner_checkpoints_through_identity_receipts(
+        self,
+    ):
+        base = ROOT / "antfly/src/api"
+        http = (base / "http_server.zig").read_text()
+        admission = "readClusterManifestForRestoreAdmissionWithCacheAndCancellation"
+        request = function_flow(http, "executePublicClusterRestoreWithCancellation")
+        self.assertIn(admission + "(", request)
+        self.assertIn(
+            "repair_cancellation", request.split(admission + "(", 1)[1].split(")", 1)[0]
+        )
+        backups = (base / "backups.zig").read_text()
+        work = function_flow(backups, admission)
+        verify = function_flow(
+            backups,
+            "verifyTableBackupArtifactsIntegrityAtLocationWithCacheAndCancellation",
+        )
+        fence = function_flow(backups, "recordArtifactVerificationReceiptAfterFence")
+        for caller, callee in (
+            (work, "readClusterManifestFromLocationDecoded"),
+            (work, "validateCurrentGoRestoreAdmission"),
+            (verify, "artifactVerificationCacheKey"),
+            (verify, "recordArtifactVerificationReceiptAfterFence"),
+            (fence, "artifactVerificationCacheKey"),
+        ):
+            args = caller.split(callee + "(", 1)[1].split(")", 1)[0]
+            self.assertIn("cancellation", args, callee)
+        self.assertLess(
+            fence.index("artifactVerificationCacheKey("), fence.index("cache.record(")
+        )
+        # A blocked transport polls this frequently. The in-memory observation
+        # must not allocate and decode an entire persisted job on each probe.
+        probe = function_flow((base / "restore_jobs.zig").read_text(), "attemptState")
+        self.assertIn("self.jobs.getPtr(job_id)", probe)
+        self.assertNotIn(".encoded", probe)
+        self.assertNotIn("parse", probe)
+
+    def test_object_store_downloads_publish_from_private_staging(self):
+        base = ROOT.parent / "lib/objectstore/src"
+        transfer = (base / "transfer.zig").read_text()
+        client = (base / "client.zig").read_text()
+        filesystem = (base / "filesystem.zig").read_text()
+        create = {"createFile", "createFileAbsolute", "createFileAtomic", "writeFile"}
+        self.assertCountEqual(operations(client, create), [])
+        self.assertCountEqual(
+            operations(filesystem, create),
+            [("lockObject", "createFile"), ("lockObject", "createFileAbsolute")],
+        )
+        self.assertCountEqual(
+            operations(transfer, create),
+            [
+                ("stageDownload", "createFileAtomic"),
+                ("createUploadStage", "createFile"),
+            ],
+        )
+        self.assertIn(
+            "private_permissions:std.Io.File.Permissions=.fromMode(0o600)",
+            "".join(t.value for t in tokens(transfer)),
+        )
+        for name in ("stageDownload", "createUploadStage"):
+            self.assertIn(
+                ".permissions=private_permissions", function_flow(transfer, name)
+            )
+        publish = function_flow(transfer, "publishDownload")
+        self.assertLess(
+            publish.index("token.check()"), publish.index("file.replace(io)")
+        )
+        for source, name in (
+            (client, "getFileWithIo"),
+            (client, "downloadFile"),
+            (filesystem, "streamVerifiedObjectToFile"),
+        ):
+            body = function_flow(source, name)
+            self.assertLess(
+                body.index("transfer.stageDownload("), body.index("deferstaged.deinit(")
+            )
+            self.assertLess(
+                body.index("deferstaged.deinit("),
+                body.index("transfer.publishDownload("),
+            )
+        native = function_flow(filesystem, "streamVerifiedObjectToFile")
+        self.assertLess(
+            native.index("error.ChecksumMismatch"),
+            native.index("transfer.publishDownload("),
+        )
+        # Prefix enumeration and worker batches must both keep the caller's
+        # fallible admission callback on the owning task.
+        backups = (ROOT / "antfly-embedded/src/api/backups.zig").read_text()
+        download = function_flow(
+            backups, "downloadDirectoryRecursiveWithPageSizeAndCancellation"
+        )
+        self.assertIn(".getPrefixWithControl(", download)
+        self.assertIn(".owner=cancellation", download)
+        self.assertIn("control.check()", function_flow(filesystem, "getPrefix"))
+        flush = function_flow(
+            backups[backups.index("const DirectoryTransfer = struct") :], "flush"
+        )
+        self.assertLess(
+            flush.index("self.owner.check()"), flush.index(".parallel.forEach(")
+        )
+        self.assertLess(
+            flush.index(".parallel.forEach("), flush.rindex("self.owner.check()")
+        )
+
     def test_remote_backup_metadata_uses_provider_revisions(self):
         # Conditional metadata updates go through compareAndPut / compareAndDelete.
         # A provider may require a generation even when its ETag has not changed.
@@ -12670,7 +12852,7 @@ def storage_io_sites(pkg):
                 source,
                 "snapshot_files",
                 {"snapshot_files"},
-                {"create", "createFile", "retain"} - checked,
+                {"create", "createFile", "retain", "replaceControl"} - checked,
             ):
                 yield relative, function, "snapshot_files." + ts[i].value
 
@@ -13034,6 +13216,7 @@ class DatabaseFilePolicy(unittest.TestCase):
                         try tmp.writePositionalAll(io, header, 0);
                         try tmp.writePositionalAll(io, payload, offset);
                         try @field(private, "retain")(io, dir, name, out, target);
+                        try private.replaceControl(io, dir, name, bytes, null);
                         _ = try alloc.create(Entry);
                     }
                     test "fixture" { _ = try staging.create(io, dir, name, .replace); }
@@ -13047,6 +13230,7 @@ class DatabaseFilePolicy(unittest.TestCase):
                         "writePositionalAll",
                         "writePositionalAll",
                         "snapshot_files.retain",
+                        "snapshot_files.replaceControl",
                     )
                 )
             # An index can retain another generation without opening it.
@@ -13063,6 +13247,36 @@ class DatabaseFilePolicy(unittest.TestCase):
             expected[path, "keep", "hardLink"] += 1
             expected[path, "keep", "snapshot_files.createFile"] += 1
             self.assertEqual(Counter(storage_io_sites(root)), expected)
+
+    def test_replica_cursor_publication_preserves_the_uncertain_outcome_boundary(self):
+        base = ROOT / "antfly/src"
+        shared = (base / "storage/snapshot_files.zig").read_text()
+        control = function_flow(shared, "replaceControl")
+        sequence = [
+            ".createFileAtomic(",
+            ".permissions=permissions",
+            ".writeStreamingAll(",
+            ".file.sync(io)",
+            "started.*=true",
+            "staged.replace(io)",
+            "syncDirectoryHandlePortable(io,staged.dir)",
+        ]
+        positions = [control.index(step) for step in sequence]
+        self.assertEqual(positions, sorted(positions))
+        wal = (base / "raft/storage/wal_replica_state.zig").read_text()
+        body = function_flow(wal, "writeAppliedWatermark")
+        self.assertIn("if(self.managed_wal){_=tryself.wal.append(&payload);}", body)
+        self.assertIn("elsetrysnapshot_files.replaceControl(", body)
+        voter = (base / "quepaxa/voter_wal.zig").read_text()
+        self.assertIn(
+            "snapshot_files.replaceControl(io,root,selected_name,&bytes,replacement_attempted)",
+            function_flow(voter, "publishTracked"),
+        )
+        handoff = (base / "quepaxa/handoff_client.zig").read_text()
+        save = function_flow(handoff, "save")
+        self.assertLess(
+            save.index("spool.sync(io)"), save.index("snapshot_files.replaceControl(")
+        )
 
     def test_storage_and_replica_writers_require_review(self):
         # Review every new sink, including a second invocation inside an

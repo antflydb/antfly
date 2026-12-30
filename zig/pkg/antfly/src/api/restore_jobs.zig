@@ -654,6 +654,16 @@ pub const Store = struct {
         pending: PendingJob,
     };
 
+    // A cancellation probe reads only scalars. Install them together with
+    // the owned compact record and the revision fencing delayed point reads.
+    const CachedJob = struct {
+        encoded: []u8,
+        revision: u128,
+        attempt_id: u64,
+        phase: Phase,
+        cancel_requested: bool,
+    };
+
     const HistoryJob = struct {
         job_id: u64,
         enqueue_sequence: u64,
@@ -669,8 +679,7 @@ pub const Store = struct {
     preparation_hook: if (@import("builtin").is_test) ?*const fn (*Store) anyerror!void else void = if (@import("builtin").is_test) null else {},
     input_bytes: usize = 0,
     inputs: std.AutoHashMapUnmanaged(u64, []u8) = .empty,
-    jobs: std.AutoHashMapUnmanaged(u64, []u8) = .empty,
-    job_revisions: std.AutoHashMapUnmanaged(u64, u128) = .empty,
+    jobs: std.AutoHashMapUnmanaged(u64, CachedJob) = .empty,
     next_mutation_revision: u128 = 1,
     idempotency: std.StringHashMapUnmanaged(u64) = .empty,
     pending: std.ArrayListUnmanaged(PendingJob) = .empty,
@@ -708,12 +717,11 @@ pub const Store = struct {
 
     pub fn deinit(self: *Store) void {
         var jobs = self.jobs.iterator();
-        while (jobs.next()) |entry| self.alloc.free(entry.value_ptr.*);
+        while (jobs.next()) |entry| self.alloc.free(entry.value_ptr.encoded);
         var inputs = self.inputs.valueIterator();
         while (inputs.next()) |value| self.alloc.free(value.*);
         self.inputs.deinit(self.alloc);
         self.jobs.deinit(self.alloc);
-        self.job_revisions.deinit(self.alloc);
         self.unconfirmed_sizes.deinit(self.alloc);
         var keys = self.idempotency.iterator();
         while (keys.next()) |entry| self.alloc.free(entry.key_ptr.*);
@@ -762,8 +770,9 @@ pub const Store = struct {
                     continue;
                 }
                 if (self.jobs.count() >= max_retained_restore_jobs) return error.RestoreJobCapacityExceeded;
+                var installed = parsed.value;
                 const encoded = if (parsed.value.phase == .running) blk: {
-                    const recovered = try encode(self.alloc, .{
+                    installed = .{
                         .format_version = parsed.value.format_version,
                         .job_id = parsed.value.job_id,
                         .enqueue_sequence = parsed.value.enqueue_sequence,
@@ -807,21 +816,17 @@ pub const Store = struct {
                         .created_at_ms = parsed.value.created_at_ms,
                         .updated_at_ms = nowMillis(),
                         .expires_at_ms = parsed.value.expires_at_ms,
-                    });
+                    };
+                    const recovered = try encode(self.alloc, installed);
+                    errdefer self.alloc.free(recovered);
                     try opened.docstore.put(row.key, recovered);
                     break :blk recovered;
                 } else try self.compactRecordLocked(parsed.value.job_id, row.value);
-                errdefer self.alloc.free(encoded);
-                const next_bytes = std.math.add(usize, self.retained_bytes, encoded.len) catch return error.RestoreJobCapacityExceeded;
-                if (next_bytes > max_retained_restore_job_bytes) return error.RestoreJobCapacityExceeded;
-                try self.jobs.put(self.alloc, parsed.value.job_id, encoded);
-                try self.job_revisions.ensureUnusedCapacity(self.alloc, 1);
-                self.markJobMutationLocked(parsed.value.job_id);
+                try self.attachCachedJobLocked(&installed, encoded);
                 try self.history.append(self.alloc, .{
                     .job_id = parsed.value.job_id,
                     .enqueue_sequence = parsed.value.enqueue_sequence,
                 });
-                self.retained_bytes = next_bytes;
                 self.observeEnqueueSequenceLocked(parsed.value.enqueue_sequence);
                 self.observeDispatchSequenceLocked(parsed.value.dispatch_sequence);
                 if (!isTerminal(parsed.value.phase)) try self.pending.append(self.alloc, .{
@@ -929,17 +934,11 @@ pub const Store = struct {
         if (isTerminal(parsed.value.phase) and parsed.value.expires_at_ms <= nowMillis()) return;
         if (self.jobs.count() >= max_retained_restore_jobs) return error.RestoreJobCapacityExceeded;
         const encoded = try self.compactRecordLocked(parsed.value.job_id, value);
-        errdefer self.alloc.free(encoded);
-        const next_bytes = std.math.add(usize, self.retained_bytes, encoded.len) catch return error.RestoreJobCapacityExceeded;
-        if (next_bytes > max_retained_restore_job_bytes) return error.RestoreJobCapacityExceeded;
-        try self.jobs.put(self.alloc, parsed.value.job_id, encoded);
-        try self.job_revisions.ensureUnusedCapacity(self.alloc, 1);
-        self.markJobMutationLocked(parsed.value.job_id);
+        try self.attachCachedJobLocked(&parsed.value, encoded);
         try self.history.append(self.alloc, .{
             .job_id = parsed.value.job_id,
             .enqueue_sequence = parsed.value.enqueue_sequence,
         });
-        self.retained_bytes = next_bytes;
         self.observeEnqueueSequenceLocked(parsed.value.enqueue_sequence);
         self.observeDispatchSequenceLocked(parsed.value.dispatch_sequence);
         if (parsed.value.phase == .queued) try self.pending.append(self.alloc, .{
@@ -1012,9 +1011,7 @@ pub const Store = struct {
         defer running.deinit(alloc);
         var it = self.jobs.iterator();
         while (it.next()) |entry| {
-            var parsed = try std.json.parseFromSlice(JobState, alloc, entry.value_ptr.*, .{ .ignore_unknown_fields = true });
-            defer parsed.deinit();
-            if (parsed.value.phase == .running) try running.append(alloc, parsed.value.job_id);
+            if (entry.value_ptr.phase == .running) try running.append(alloc, entry.key_ptr.*);
         }
         self.compactPendingFullyLocked();
         // Reserve every runnable-index slot before changing any durable row.
@@ -1022,7 +1019,7 @@ pub const Store = struct {
         // must not leave it absent from the in-memory dispatcher.
         try self.pending.ensureUnusedCapacity(self.alloc, running.items.len);
         for (running.items) |job_id| {
-            const current = self.jobs.get(job_id) orelse continue;
+            const current = self.cachedBytesLocked(job_id) orelse continue;
             var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();
             if (parsed.value.cancel_requested and !stagingNeedsExecution(parsed.value)) {
@@ -1057,13 +1054,12 @@ pub const Store = struct {
         self.unconfirmed_bytes = 0;
         self.unconfirmed_new_jobs = 0;
         var jobs = self.jobs.iterator();
-        while (jobs.next()) |entry| self.alloc.free(entry.value_ptr.*);
+        while (jobs.next()) |entry| self.alloc.free(entry.value_ptr.encoded);
         var inputs = self.inputs.valueIterator();
         while (inputs.next()) |value| self.alloc.free(value.*);
         self.inputs.clearRetainingCapacity();
         self.input_bytes = 0;
         self.jobs.clearRetainingCapacity();
-        self.job_revisions.clearRetainingCapacity();
         self.markStoreMutationLocked();
         var keys = self.idempotency.iterator();
         while (keys.next()) |entry| self.alloc.free(entry.key_ptr.*);
@@ -1103,8 +1099,9 @@ pub const Store = struct {
             return;
         }
         if (self.jobs.count() >= max_retained_restore_jobs) return error.RestoreJobCapacityExceeded;
+        var installed = parsed.value;
         const encoded = if (parsed.value.phase == .running) blk: {
-            const recovered = try encode(self.alloc, .{
+            installed = .{
                 .format_version = parsed.value.format_version,
                 .job_id = parsed.value.job_id,
                 .enqueue_sequence = parsed.value.enqueue_sequence,
@@ -1146,21 +1143,17 @@ pub const Store = struct {
                 .created_at_ms = parsed.value.created_at_ms,
                 .updated_at_ms = nowMillis(),
                 .expires_at_ms = parsed.value.expires_at_ms,
-            });
+            };
+            const recovered = try encode(self.alloc, installed);
+            errdefer self.alloc.free(recovered);
             try self.persistPutLocked(key, recovered);
             break :blk recovered;
         } else try self.compactRecordLocked(parsed.value.job_id, value);
-        errdefer self.alloc.free(encoded);
-        const next_bytes = std.math.add(usize, self.retained_bytes, encoded.len) catch return error.RestoreJobCapacityExceeded;
-        if (next_bytes > max_retained_restore_job_bytes) return error.RestoreJobCapacityExceeded;
-        try self.jobs.put(self.alloc, parsed.value.job_id, encoded);
-        try self.job_revisions.ensureUnusedCapacity(self.alloc, 1);
-        self.markJobMutationLocked(parsed.value.job_id);
+        try self.attachCachedJobLocked(&installed, encoded);
         try self.history.append(self.alloc, .{
             .job_id = parsed.value.job_id,
             .enqueue_sequence = parsed.value.enqueue_sequence,
         });
-        self.retained_bytes = next_bytes;
         self.observeEnqueueSequenceLocked(parsed.value.enqueue_sequence);
         self.observeDispatchSequenceLocked(parsed.value.dispatch_sequence);
         if (!isTerminal(parsed.value.phase)) try self.pending.append(self.alloc, .{
@@ -1323,7 +1316,7 @@ pub const Store = struct {
         if (explicit_map_key) |map_key| {
             existing: {
                 const job_id = self.idempotency.get(map_key) orelse break :existing;
-                const encoded = self.jobs.get(job_id) orelse return error.CorruptRestoreJobStore;
+                const encoded = self.cachedBytesLocked(job_id) orelse return error.CorruptRestoreJobStore;
                 var parsed = try std.json.parseFromSlice(JobState, alloc, encoded, .{ .ignore_unknown_fields = true });
                 defer parsed.deinit();
                 // A bounded periodic prune may not have reached this key yet.
@@ -1348,7 +1341,7 @@ pub const Store = struct {
                     try self.pending.ensureUnusedCapacity(self.alloc, 1);
                     const dispatch_sequence = try self.allocateDispatchSequenceLocked();
                     const now = nowMillis();
-                    const reauthorized = try encode(alloc, .{
+                    const reauthorized_state: JobState = .{
                         .format_version = parsed.value.format_version,
                         .job_id = parsed.value.job_id,
                         .enqueue_sequence = parsed.value.enqueue_sequence,
@@ -1390,13 +1383,14 @@ pub const Store = struct {
                         .created_at_ms = parsed.value.created_at_ms,
                         .updated_at_ms = now,
                         .expires_at_ms = std.math.maxInt(i64),
-                    });
+                    };
+                    const reauthorized = try encode(alloc, reauthorized_state);
                     errdefer alloc.free(reauthorized);
                     if (reauthorized.len > max_initial_restore_job_bytes) {
                         diagnoseRestoreJobBound("reauthorize", reauthorized.len, max_initial_restore_job_bytes);
                         return error.RestoreJobRecordTooLarge;
                     }
-                    try self.storeLocked(job_id, reauthorized);
+                    try self.storeLocked(&reauthorized_state, reauthorized);
                     try self.insertPendingSortedLocked(.{
                         .job_id = job_id,
                         .dispatch_sequence = dispatch_sequence,
@@ -1573,7 +1567,7 @@ pub const Store = struct {
             if (self.replicated != null) return .{ .unknown = encoded };
             return err;
         };
-        self.storeOrCacheLocked(job_id, encoded, self.replicated == null) catch |err| {
+        self.storeOrCacheLocked(&admitted.value, encoded, self.replicated == null) catch |err| {
             if (!had_inputs and !self.jobs.contains(job_id)) self.discardInputLocked(job_id);
             if (self.replicated != null) return .{ .unknown = encoded };
             return err;
@@ -1596,7 +1590,7 @@ pub const Store = struct {
     pub fn recordTableStarted(self: *Store, alloc: std.mem.Allocator, job_id: u64, attempt_id: u64, table_index: u16) ![]u8 {
         self.lock();
         defer self.mutex.unlock();
-        const current = self.jobs.get(job_id) orelse return error.NotFound;
+        const current = self.cachedBytesLocked(job_id) orelse return error.NotFound;
         var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (parsed.value.phase != .running or parsed.value.attempt_id != attempt_id) return error.RestoreJobFenced;
@@ -1611,7 +1605,7 @@ pub const Store = struct {
     pub fn ensureStagingAttempt(self: *Store, alloc: std.mem.Allocator, job_id: u64, attempt_id: u64) ![]u8 {
         self.lock();
         defer self.mutex.unlock();
-        const current = self.jobs.get(job_id) orelse return error.NotFound;
+        const current = self.cachedBytesLocked(job_id) orelse return error.NotFound;
         var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (attempt_id == 0 or parsed.value.phase != .running or parsed.value.attempt_id != attempt_id) return error.RestoreJobFenced;
@@ -1626,7 +1620,7 @@ pub const Store = struct {
         if (resolution == .active) return error.InvalidRestoreProgress;
         self.lock();
         defer self.mutex.unlock();
-        const current = self.jobs.get(job_id) orelse return error.NotFound;
+        const current = self.cachedBytesLocked(job_id) orelse return error.NotFound;
         var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (attempt_id == 0 or parsed.value.phase != .running or parsed.value.attempt_id != attempt_id or
@@ -1642,7 +1636,7 @@ pub const Store = struct {
         if (phase > 2 or owner > 4096) return error.InvalidRestoreProgress;
         self.lock();
         defer self.mutex.unlock();
-        const current = self.jobs.get(job_id) orelse return error.NotFound;
+        const current = self.cachedBytesLocked(job_id) orelse return error.NotFound;
         var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (parsed.value.phase != .running or parsed.value.attempt_id != attempt_id or parsed.value.staging_attempt_id == 0 or parsed.value.staging_resolution != .active) return error.RestoreJobFenced;
@@ -1656,7 +1650,7 @@ pub const Store = struct {
         if (progress.owner > 4096) return error.InvalidRestoreProgress;
         self.lock();
         defer self.mutex.unlock();
-        const current = self.jobs.get(job_id) orelse return error.NotFound;
+        const current = self.cachedBytesLocked(job_id) orelse return error.NotFound;
         var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (parsed.value.phase != .running or parsed.value.attempt_id != attempt_id or parsed.value.staging_attempt_id == 0 or parsed.value.staging_resolution != .active) return error.RestoreJobFenced;
@@ -1672,7 +1666,7 @@ pub const Store = struct {
         if (phase > 6 or owner > 8192) return error.InvalidRestoreProgress;
         self.lock();
         defer self.mutex.unlock();
-        const current = self.jobs.get(job_id) orelse return error.NotFound;
+        const current = self.cachedBytesLocked(job_id) orelse return error.NotFound;
         var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (parsed.value.phase != .running or parsed.value.attempt_id != attempt_id or parsed.value.staging_attempt_id == 0 or parsed.value.staging_resolution != .active) return error.RestoreJobFenced;
@@ -1687,7 +1681,7 @@ pub const Store = struct {
         if (failure.len == 0 or failure.len > 128) return error.InvalidRestoreProgress;
         self.lock();
         defer self.mutex.unlock();
-        const current = self.jobs.get(job_id) orelse return error.NotFound;
+        const current = self.cachedBytesLocked(job_id) orelse return error.NotFound;
         var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (parsed.value.phase != .running or parsed.value.attempt_id != attempt_id or parsed.value.staging_attempt_id == 0 or parsed.value.staging_resolution != .active) return error.RestoreJobFenced;
@@ -1698,7 +1692,7 @@ pub const Store = struct {
     pub fn recordTableDurabilityPending(self: *Store, alloc: std.mem.Allocator, job_id: u64, attempt_id: u64, table_index: u16) ![]u8 {
         self.lock();
         defer self.mutex.unlock();
-        const current = self.jobs.get(job_id) orelse return error.NotFound;
+        const current = self.cachedBytesLocked(job_id) orelse return error.NotFound;
         var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (parsed.value.phase != .running or parsed.value.attempt_id != attempt_id) return error.RestoreJobFenced;
@@ -1721,7 +1715,7 @@ pub const Store = struct {
     pub fn recordTableAborted(self: *Store, alloc: std.mem.Allocator, job_id: u64, attempt_id: u64, table_index: u16) ![]u8 {
         self.lock();
         defer self.mutex.unlock();
-        const current = self.jobs.get(job_id) orelse return error.NotFound;
+        const current = self.cachedBytesLocked(job_id) orelse return error.NotFound;
         var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (parsed.value.phase != .running or parsed.value.attempt_id != attempt_id) return error.RestoreJobFenced;
@@ -1735,7 +1729,7 @@ pub const Store = struct {
     pub fn recordTablePublished(self: *Store, alloc: std.mem.Allocator, job_id: u64, attempt_id: u64, table_index: u16) ![]u8 {
         self.lock();
         defer self.mutex.unlock();
-        const current = self.jobs.get(job_id) orelse return error.NotFound;
+        const current = self.cachedBytesLocked(job_id) orelse return error.NotFound;
         var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (parsed.value.phase != .running or parsed.value.attempt_id != attempt_id) return error.RestoreJobFenced;
@@ -1758,7 +1752,7 @@ pub const Store = struct {
     pub fn recordTableCompleted(self: *Store, alloc: std.mem.Allocator, job_id: u64, attempt_id: u64, table_index: u16) ![]u8 {
         self.lock();
         defer self.mutex.unlock();
-        const current = self.jobs.get(job_id) orelse return error.NotFound;
+        const current = self.cachedBytesLocked(job_id) orelse return error.NotFound;
         var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (parsed.value.phase != .running or parsed.value.attempt_id != attempt_id) return error.RestoreJobFenced;
@@ -1846,7 +1840,7 @@ pub const Store = struct {
         self.lock();
         defer self.mutex.unlock();
         try self.requireOwnerLocked(owner);
-        const encoded = self.jobs.get(job_id) orelse return null;
+        const encoded = self.cachedBytesLocked(job_id) orelse return null;
         return .{
             .job_id = job_id,
             .record = try alloc.dupe(u8, encoded),
@@ -1870,7 +1864,7 @@ pub const Store = struct {
             self.lock();
             defer self.mutex.unlock();
             try self.requireOwnerLocked(owner);
-            const encoded = self.jobs.get(job_id) orelse return null;
+            const encoded = self.cachedBytesLocked(job_id) orelse return null;
             const record = try alloc.dupe(u8, encoded);
             errdefer alloc.free(record);
             break :capture .{ .record = record, .inputs = if (self.inputs.get(job_id)) |bytes| try alloc.dupe(u8, bytes) else null };
@@ -1910,7 +1904,7 @@ pub const Store = struct {
         }
         while (initialized < count) : (initialized += 1) {
             const entry = self.history.items[end - initialized - 1];
-            const encoded = self.jobs.get(entry.job_id) orelse return error.CorruptRestoreJobStore;
+            const encoded = self.cachedBytesLocked(entry.job_id) orelse return error.CorruptRestoreJobStore;
             records[initialized] = try alloc.dupe(u8, encoded);
         }
         return .{
@@ -1967,7 +1961,7 @@ pub const Store = struct {
             }
             // Keep expiry handling above this fast path. Unchanged polls
             // already have a validated record and its runnable index.
-            if (self.jobs.get(job_id)) |current| {
+            if (self.cachedBytesLocked(job_id)) |current| {
                 if (std.mem.eql(u8, current, value)) return;
             }
             const owned = try self.compactRecordLocked(job_id, value);
@@ -1987,23 +1981,22 @@ pub const Store = struct {
                     try self.idempotency.ensureUnusedCapacity(self.alloc, 1);
                 }
             }
-            const previous_len = if (self.jobs.get(job_id)) |previous| previous.len else 0;
+            const previous_len = if (self.cachedBytesLocked(job_id)) |previous| previous.len else 0;
             if (previous_len == 0) {
                 if (self.jobs.count() >= max_retained_restore_jobs or self.historySequenceExistsLocked(parsed.value.enqueue_sequence))
                     return error.CorruptRestoreJobStore;
                 try self.history.ensureUnusedCapacity(self.alloc, 1);
-                try self.job_revisions.ensureUnusedCapacity(self.alloc, 1);
+                try self.jobs.ensureUnusedCapacity(self.alloc, 1);
             }
             const next_bytes = std.math.add(usize, self.retained_bytes - previous_len, owned.len) catch return error.RestoreJobCapacityExceeded;
             try self.checkCachedSizeLocked(job_id, previous_len, owned.len);
             if (parsed.value.phase == .queued) try self.pending.ensureUnusedCapacity(self.alloc, 1);
-            if (try self.jobs.fetchPut(self.alloc, job_id, owned)) |previous| self.alloc.free(previous.value);
+            self.installJobAssumeCapacityLocked(&parsed.value, owned);
             if (self.continuations.get(job_id)) |continuation| {
                 if (parsed.value.phase != .running or parsed.value.attempt_id != continuation.attempt_id)
                     _ = self.continuations.remove(job_id);
             }
             self.observeCachedSizeLocked(job_id, previous_len, owned.len);
-            self.markJobMutationLocked(job_id);
             if (previous_len == 0) {
                 self.history.appendAssumeCapacity(.{ .job_id = job_id, .enqueue_sequence = parsed.value.enqueue_sequence });
                 self.sortHistoryLocked();
@@ -2020,7 +2013,7 @@ pub const Store = struct {
                 self.idempotency.putAssumeCapacity(value_key, job_id);
                 owned_map_key = null;
             }
-        } else if (self.jobs.get(job_id)) |current| {
+        } else if (self.cachedBytesLocked(job_id)) |current| {
             var parsed = std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true }) catch return error.CorruptRestoreJobStore;
             defer parsed.deinit();
             try validateProgressState(parsed.value);
@@ -2033,10 +2026,9 @@ pub const Store = struct {
             if (map_key) |value_key| {
                 if (self.idempotency.fetchRemove(value_key)) |entry| self.alloc.free(entry.key);
             }
-            self.retained_bytes -= removed.value.len;
-            self.observeCachedSizeLocked(job_id, removed.value.len, 0);
-            self.alloc.free(removed.value);
-            _ = self.job_revisions.remove(job_id);
+            self.retained_bytes -= removed.value.encoded.len;
+            self.observeCachedSizeLocked(job_id, removed.value.encoded.len, 0);
+            self.alloc.free(removed.value.encoded);
             self.markStoreMutationLocked();
             self.removeHistoryLocked(job_id);
         }
@@ -2049,14 +2041,15 @@ pub const Store = struct {
 
     fn observeRefreshLocked(self: *Store, job_id: u64) RefreshObservation {
         return .{
-            .job_revision = self.job_revisions.get(job_id),
+            .job_revision = if (self.jobs.getPtr(job_id)) |job| job.revision else null,
             .store_revision = self.next_mutation_revision,
         };
     }
 
     fn refreshObservationMatchesLocked(self: *Store, job_id: u64, observation: RefreshObservation) bool {
         if (observation.job_revision) |revision| {
-            return self.job_revisions.get(job_id) == revision;
+            const job = self.jobs.getPtr(job_id) orelse return false;
+            return job.revision == revision;
         }
         // A missing job has no per-record revision. Conservatively reject the
         // refresh if anything changed while the replicated read was in flight;
@@ -2089,7 +2082,7 @@ pub const Store = struct {
         var first_live: ?usize = null;
         while (ids.items.len < limit and index < self.pending.items.len) {
             const pending = self.pending.items[index];
-            const encoded = self.jobs.get(pending.job_id) orelse {
+            const encoded = self.cachedBytesLocked(pending.job_id) orelse {
                 index += 1;
                 continue;
             };
@@ -2134,7 +2127,7 @@ pub const Store = struct {
         var index = self.pending_head;
         while (index < self.pending.items.len) : (index += 1) {
             const pending = self.pending.items[index];
-            const encoded = self.jobs.get(pending.job_id) orelse continue;
+            const encoded = self.cachedBytesLocked(pending.job_id) orelse continue;
             var parsed = std.json.parseFromSlice(
                 JobState,
                 self.alloc,
@@ -2171,7 +2164,7 @@ pub const Store = struct {
     pub fn requeuePending(self: *Store, job_id: u64) !void {
         self.lock();
         defer self.mutex.unlock();
-        const encoded = self.jobs.get(job_id) orelse return;
+        const encoded = self.cachedBytesLocked(job_id) orelse return;
         var parsed = try std.json.parseFromSlice(JobState, self.alloc, encoded, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (self.continuations.get(job_id)) |continuation| {
@@ -2211,7 +2204,7 @@ pub const Store = struct {
         attempt_id_out.* = 0;
         self.lock();
         defer self.mutex.unlock();
-        const current = self.jobs.get(job_id) orelse return null;
+        const current = self.cachedBytesLocked(job_id) orelse return null;
         // A resumed running record, unlike a queued predecessor, needs its
         // exact token even if parsing/allocation fails before begin completes.
         // Otherwise dispatcher recovery sees attempt zero and strands it.
@@ -2289,7 +2282,7 @@ pub const Store = struct {
     ) !DispatchRecovery {
         self.lock();
         defer self.mutex.unlock();
-        const current = self.jobs.get(job_id) orelse return .stale;
+        const current = self.cachedBytesLocked(job_id) orelse return .stale;
         var parsed = try std.json.parseFromSlice(
             JobState,
             alloc,
@@ -2362,7 +2355,7 @@ pub const Store = struct {
     pub fn failRunningAttempt(self: *Store, alloc: std.mem.Allocator, job_id: u64, attempt_id: u64, err_name: []const u8) !bool {
         self.lock();
         defer self.mutex.unlock();
-        const current = self.jobs.get(job_id) orelse return false;
+        const current = self.cachedBytesLocked(job_id) orelse return false;
         var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (attempt_id == 0 or parsed.value.phase != .running or parsed.value.attempt_id != attempt_id) return false;
@@ -2391,7 +2384,7 @@ pub const Store = struct {
     ) ![]u8 {
         self.lock();
         defer self.mutex.unlock();
-        const current = self.jobs.get(expected.job_id) orelse
+        const current = self.cachedBytesLocked(expected.job_id) orelse
             return error.NotFound;
         var parsed = try std.json.parseFromSlice(
             JobState,
@@ -2461,7 +2454,7 @@ pub const Store = struct {
     fn finishAs(self: *Store, alloc: std.mem.Allocator, expected: JobState, phase: Phase, result_json: ?[]const u8, last_error: ?[]const u8) ![]u8 {
         self.lock();
         defer self.mutex.unlock();
-        const current = self.jobs.get(expected.job_id) orelse return error.NotFound;
+        const current = self.cachedBytesLocked(expected.job_id) orelse return error.NotFound;
         var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         if (parsed.value.attempt_id != expected.attempt_id or parsed.value.phase != .running) return try alloc.dupe(u8, current);
@@ -2488,7 +2481,7 @@ pub const Store = struct {
         defer self.mutex.unlock();
         try self.requireOwnerLocked(control.owner);
         try control.checkLocked();
-        const current = self.jobs.get(job_id) orelse return null;
+        const current = self.cachedBytesLocked(job_id) orelse return null;
         if (control.submitted) |submitted| submitted.* = true;
         return try self.cancelLocked(alloc, current);
     }
@@ -2499,7 +2492,7 @@ pub const Store = struct {
         if (self.replicated_leadership_term != observed.generation or
             !self.refreshObservationMatchesLocked(observed.job_id, observed.revision))
             return error.RestoreJobObservationChanged;
-        const current = self.jobs.get(observed.job_id) orelse return error.RestoreJobObservationChanged;
+        const current = self.cachedBytesLocked(observed.job_id) orelse return error.RestoreJobObservationChanged;
         if (!std.mem.eql(u8, current, observed.record)) return error.RestoreJobObservationChanged;
         return self.cancelLocked(alloc, current);
     }
@@ -2515,14 +2508,12 @@ pub const Store = struct {
         });
     }
 
-    pub fn attemptState(self: *Store, alloc: std.mem.Allocator, job_id: u64, attempt_id: u64) !AttemptState {
+    pub fn attemptState(self: *Store, _: std.mem.Allocator, job_id: u64, attempt_id: u64) !AttemptState {
         self.lock();
         defer self.mutex.unlock();
-        const current = self.jobs.get(job_id) orelse return .fenced;
-        var parsed = try std.json.parseFromSlice(JobState, alloc, current, .{ .ignore_unknown_fields = true });
-        defer parsed.deinit();
-        if (parsed.value.attempt_id != attempt_id or parsed.value.phase != .running) return .fenced;
-        return if (parsed.value.cancel_requested) .cancelled else .active;
+        const current = self.jobs.getPtr(job_id) orelse return .fenced;
+        if (current.attempt_id != attempt_id or current.phase != .running) return .fenced;
+        return if (current.cancel_requested) .cancelled else .active;
     }
 
     const Update = struct {
@@ -2613,7 +2604,7 @@ pub const Store = struct {
         errdefer alloc.free(encoded);
         const record_limit = if (next.format_version == restore_job_format_version) max_legacy_restore_job_record_bytes else 256 * 1024;
         if (encoded.len > record_limit) return error.RestoreJobRecordTooLarge;
-        try self.storeLocked(current.job_id, encoded);
+        try self.storeLocked(&next, encoded);
         if (next.phase != .running or next.attempt_id != current.attempt_id)
             _ = self.continuations.remove(current.job_id);
         return encoded;
@@ -2626,12 +2617,13 @@ pub const Store = struct {
         return continuation.attempt_id == state.attempt_id and std.meta.eql(continuation.pending, pending);
     }
 
-    fn storeLocked(self: *Store, job_id: u64, encoded: []const u8) !void {
-        return self.storeOrCacheLocked(job_id, encoded, true);
+    fn storeLocked(self: *Store, state: *const JobState, encoded: []const u8) !void {
+        return self.storeOrCacheLocked(state, encoded, true);
     }
 
-    fn storeOrCacheLocked(self: *Store, job_id: u64, encoded: []const u8, persist: bool) !void {
-        const previous_len = if (self.jobs.get(job_id)) |previous| previous.len else 0;
+    fn storeOrCacheLocked(self: *Store, state: *const JobState, encoded: []const u8, persist: bool) !void {
+        const job_id = state.job_id;
+        const previous_len = if (self.cachedBytesLocked(job_id)) |previous| previous.len else 0;
         const had_inputs = self.inputs.contains(job_id);
         const owned = try self.compactRecordLocked(job_id, encoded);
         errdefer if (!had_inputs) {
@@ -2647,7 +2639,7 @@ pub const Store = struct {
         };
         errdefer self.alloc.free(owned);
         try self.checkCachedSizeLocked(job_id, previous_len, owned.len);
-        if (!self.job_revisions.contains(job_id)) try self.job_revisions.ensureUnusedCapacity(self.alloc, 1);
+        if (previous_len == 0) try self.jobs.ensureUnusedCapacity(self.alloc, 1);
         const key = try jobKey(self.alloc, job_id);
         defer self.alloc.free(key);
         if (persist) {
@@ -2658,8 +2650,7 @@ pub const Store = struct {
         // A successful write/conditional-create receipt orders every earlier
         // proposal for this key. A point read alone cannot release this debt.
         self.releaseReservationLocked(job_id);
-        if (try self.jobs.fetchPut(self.alloc, job_id, owned)) |previous| self.alloc.free(previous.value);
-        self.markJobMutationLocked(job_id);
+        self.installJobAssumeCapacityLocked(state, owned);
         self.retained_bytes = next_bytes;
     }
 
@@ -2688,9 +2679,8 @@ pub const Store = struct {
         self.releaseReservationLocked(job_id);
         // No fallible work after the durable boundary.
         if (self.jobs.fetchRemove(job_id)) |removed| {
-            self.retained_bytes -= removed.value.len;
-            self.alloc.free(removed.value);
-            _ = self.job_revisions.remove(job_id);
+            self.retained_bytes -= removed.value.encoded.len;
+            self.alloc.free(removed.value.encoded);
             self.markStoreMutationLocked();
         }
         self.removeHistoryLocked(job_id);
@@ -2705,7 +2695,7 @@ pub const Store = struct {
         var more_expired = false;
         var it = self.jobs.iterator();
         while (it.next()) |entry| {
-            var parsed = std.json.parseFromSlice(JobState, self.alloc, entry.value_ptr.*, .{ .ignore_unknown_fields = true }) catch return error.CorruptRestoreJobStore;
+            var parsed = std.json.parseFromSlice(JobState, self.alloc, entry.value_ptr.encoded, .{ .ignore_unknown_fields = true }) catch return error.CorruptRestoreJobStore;
             defer parsed.deinit();
             if (isTerminal(parsed.value.phase) and parsed.value.expires_at_ms <= now_ms) {
                 if (expired.items.len < limit) {
@@ -2731,7 +2721,7 @@ pub const Store = struct {
         }
         for (expired.items) |job_id| {
             self.releaseReservationLocked(job_id);
-            const current = self.jobs.get(job_id) orelse continue;
+            const current = self.cachedBytesLocked(job_id) orelse continue;
             var parsed = std.json.parseFromSlice(JobState, self.alloc, current, .{ .ignore_unknown_fields = true }) catch return error.CorruptRestoreJobStore;
             defer parsed.deinit();
             const map_key = if (parsed.value.idempotency_explicit)
@@ -2743,9 +2733,8 @@ pub const Store = struct {
             if (map_key) |value_key| {
                 if (self.idempotency.fetchRemove(value_key)) |key_entry| self.alloc.free(key_entry.key);
             }
-            self.retained_bytes -= removed.value.len;
-            self.alloc.free(removed.value);
-            _ = self.job_revisions.remove(job_id);
+            self.retained_bytes -= removed.value.encoded.len;
+            self.alloc.free(removed.value.encoded);
             self.markStoreMutationLocked();
             self.removeHistoryLocked(job_id);
         }
@@ -2850,11 +2839,14 @@ pub const Store = struct {
     }
 
     fn fencePersistenceLocked(self: *Store, job_id: u64) void {
-        if (self.job_revisions.contains(job_id)) self.markJobMutationLocked(job_id) else self.markStoreMutationLocked();
+        // Fence an in-flight refresh even if this write fails. Only an
+        // acknowledged replacement may change the current attempt.
+        if (self.jobs.getPtr(job_id)) |job| job.revision = self.next_mutation_revision;
+        self.markStoreMutationLocked();
     }
 
     fn reservePersistenceLocked(self: *Store, job_id: u64, size: usize) !void {
-        const cached_record_size = if (self.jobs.get(job_id)) |value| value.len else 0;
+        const cached_record_size = if (self.cachedBytesLocked(job_id)) |value| value.len else 0;
         const cached_size = cached_record_size + self.inputSizeLocked(job_id);
         const previous = self.unconfirmed_sizes.get(job_id);
         const reserved = @max(previous orelse 0, size);
@@ -2873,7 +2865,7 @@ pub const Store = struct {
 
     fn releaseReservationLocked(self: *Store, job_id: u64) void {
         const reservation = self.unconfirmed_sizes.fetchRemove(job_id) orelse return;
-        const cached_record_size = if (self.jobs.get(job_id)) |value| value.len else 0;
+        const cached_record_size = if (self.cachedBytesLocked(job_id)) |value| value.len else 0;
         const cached_size = cached_record_size + self.inputSizeLocked(job_id);
         self.unconfirmed_bytes -= reservation.value -| cached_size;
         if (cached_record_size == 0) self.unconfirmed_new_jobs -= 1;
@@ -2901,14 +2893,31 @@ pub const Store = struct {
         if (previous != 0 and next == 0) self.unconfirmed_new_jobs += 1;
     }
 
-    fn markJobMutationLocked(self: *Store, job_id: u64) void {
-        const revision = self.next_mutation_revision;
-        self.next_mutation_revision +%= 1;
-        if (self.job_revisions.getPtr(job_id)) |current| {
-            current.* = revision;
-        } else {
-            self.job_revisions.putAssumeCapacity(job_id, revision);
-        }
+    fn cachedBytesLocked(self: *Store, job_id: u64) ?[]const u8 {
+        const job = self.jobs.getPtr(job_id) orelse return null;
+        return job.encoded;
+    }
+
+    // The projection comes from the JobState that produced or validated
+    // these bytes. No allocation or parsing after a successful durable write.
+    fn installJobAssumeCapacityLocked(self: *Store, state: *const JobState, owned: []u8) void {
+        if (self.jobs.fetchPutAssumeCapacity(state.job_id, .{
+            .encoded = owned,
+            .revision = self.next_mutation_revision,
+            .attempt_id = state.attempt_id,
+            .phase = state.phase,
+            .cancel_requested = state.cancel_requested,
+        })) |previous| self.alloc.free(previous.value.encoded);
+        self.markStoreMutationLocked();
+    }
+
+    fn attachCachedJobLocked(self: *Store, state: *const JobState, owned: []u8) !void {
+        errdefer self.alloc.free(owned);
+        const next_bytes = std.math.add(usize, self.retained_bytes, owned.len) catch return error.RestoreJobCapacityExceeded;
+        if (next_bytes > max_retained_restore_job_bytes) return error.RestoreJobCapacityExceeded;
+        try self.jobs.ensureUnusedCapacity(self.alloc, 1);
+        self.installJobAssumeCapacityLocked(state, owned);
+        self.retained_bytes = next_bytes;
     }
 
     fn markStoreMutationLocked(self: *Store) void {
@@ -2946,7 +2955,7 @@ pub const Store = struct {
         }
         var jobs = self.jobs.iterator();
         while (jobs.next()) |entry| {
-            const full = try immutable_inputs.hydrate(self.alloc, entry.value_ptr.*, self.inputs.get(entry.key_ptr.*));
+            const full = try immutable_inputs.hydrate(self.alloc, entry.value_ptr.encoded, self.inputs.get(entry.key_ptr.*));
             self.alloc.free(full);
         }
     }
@@ -2980,7 +2989,7 @@ pub const Store = struct {
     }
 
     fn checkInputSizeLocked(self: *Store, job_id: u64, previous: usize, next: usize) !void {
-        const record = if (self.jobs.get(job_id)) |bytes| bytes.len else 0;
+        const record = if (self.cachedBytesLocked(job_id)) |bytes| bytes.len else 0;
         const reserved = self.unconfirmed_sizes.get(job_id) orelse 0;
         const old_charge = @max(record + previous, reserved);
         const new_charge = @max(record + next, reserved);
@@ -2991,7 +3000,7 @@ pub const Store = struct {
 
     fn observeInputSizeLocked(self: *Store, job_id: u64, previous: usize, next: usize) void {
         const reserved = self.unconfirmed_sizes.get(job_id) orelse return;
-        const record = if (self.jobs.get(job_id)) |bytes| bytes.len else 0;
+        const record = if (self.cachedBytesLocked(job_id)) |bytes| bytes.len else 0;
         self.unconfirmed_bytes -= reserved -| (record + previous);
         self.unconfirmed_bytes += reserved -| (record + next);
     }
@@ -4454,7 +4463,7 @@ test "restore expiry preserves durable ownership against an old poll after unkno
     parsed.value.expires_at_ms = 0;
     const expired = try encode(alloc, parsed.value);
     defer alloc.free(expired);
-    try store.storeLocked(parsed.value.job_id, expired);
+    try store.storeLocked(&parsed.value, expired);
     // A legacy cache forgot the expired row but left its durable key behind.
     store.clearInMemoryLocked();
     const key = try jobKey(alloc, parsed.value.job_id);
@@ -4580,17 +4589,18 @@ test "restore expiry preserves durable ownership and accounts uncertain admissio
     const error_detail = try alloc.alloc(u8, 4096);
     defer alloc.free(error_detail);
     @memset(error_detail, 'x');
+    const original = running_state.value;
     running_state.value.last_error = error_detail;
     const larger = try encode(alloc, running_state.value);
     defer alloc.free(larger);
     persistence.fail_put_private = true;
-    try std.testing.expectError(error.RestoreJobPersistenceUnavailable, store.storeLocked(state.value.job_id, larger));
+    try std.testing.expectError(error.RestoreJobPersistenceUnavailable, store.storeLocked(&running_state.value, larger));
     try std.testing.expectEqual(larger.len - running.len, store.unconfirmed_bytes);
     const old_poll = (try store.load(alloc, state.value.job_id)).?;
     defer alloc.free(old_poll);
     try std.testing.expectEqual(larger.len - running.len, store.unconfirmed_bytes);
     persistence.fail_put_private = false;
-    try store.storeLocked(state.value.job_id, running);
+    try store.storeLocked(&original, running);
     try std.testing.expectEqual(@as(usize, 0), store.unconfirmed_bytes);
     try std.testing.expectEqual(@as(u32, 0), store.unconfirmed_sizes.count());
 }
@@ -4626,7 +4636,7 @@ test "restore expiry preserves durable ownership through deletion faults and sta
             const job_id = parsed.value.job_id;
             const expired = try encode(alloc, parsed.value);
             defer alloc.free(expired);
-            try store.storeLocked(job_id, expired);
+            try store.storeLocked(&parsed.value, expired);
             if (path == .uncached_retry) store.clearInMemoryLocked();
             // Exercise targeted expiry independently of periodic batch order.
             store.next_prune_at_ms = std.math.maxInt(u64);
@@ -4656,7 +4666,7 @@ test "restore expiry preserves durable ownership through deletion faults and sta
                     },
                 }
                 if (path != .uncached_retry) {
-                    try std.testing.expectEqualStrings(expired, store.jobs.get(job_id).?);
+                    try std.testing.expectEqualStrings(expired, store.jobs.get(job_id).?.encoded);
                     try std.testing.expectEqual(@as(u32, 1), store.idempotency.count());
                 }
             }
@@ -4923,7 +4933,8 @@ test "restore idempotency keys are scoped by principal and resource" {
 test "successful restore completion wins a racing cancellation" {
     var persistence = TestReplicatedPersistence.init(std.testing.allocator);
     defer persistence.deinit();
-    var store = Store.initWithIo(std.testing.allocator, std.testing.io);
+    var counted = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var store = Store.initWithIo(counted.allocator(), std.testing.io);
     defer store.deinit();
     try store.attachReplicated(persistence.persistence());
 
@@ -4944,17 +4955,44 @@ test "successful restore completion wins a racing cancellation" {
     var parsed_running = try std.json.parseFromSlice(JobState, std.testing.allocator, running, .{});
     defer parsed_running.deinit();
 
-    try std.testing.expectEqual(AttemptState.active, try store.attemptState(std.testing.allocator, parsed_started.value.job_id, parsed_running.value.attempt_id));
-    try std.testing.expectEqual(AttemptState.fenced, try store.attemptState(std.testing.allocator, parsed_started.value.job_id, parsed_running.value.attempt_id + 1));
+    const job_id = parsed_started.value.job_id;
+    const attempt = parsed_running.value.attempt_id;
+    var denied = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    const probe = denied.allocator();
+    const before = counted.alloc_index;
+    for (0..64) |_| try std.testing.expectEqual(AttemptState.active, try store.attemptState(probe, job_id, attempt));
+    try std.testing.expectEqual(AttemptState.fenced, try store.attemptState(probe, job_id, attempt + 1));
+    try std.testing.expectEqual(AttemptState.fenced, try store.attemptState(probe, 0, attempt));
+    try std.testing.expectEqual(before, counted.alloc_index);
 
-    const cancelling = (try store.cancel(std.testing.allocator, parsed_started.value.job_id)).?;
+    var observer = Store.initWithIo(std.testing.allocator, std.testing.io);
+    defer observer.deinit();
+    try observer.attachReplicated(persistence.persistence());
+    try std.testing.expectEqual(AttemptState.active, try observer.attemptState(probe, job_id, attempt));
+
+    // A failed proposal invalidates stale observations without publishing
+    // its cancellation to the still-running attempt.
+    const observed = (try store.observeRecord(std.testing.allocator, job_id)).?;
+    defer std.testing.allocator.free(observed.record);
+    persistence.fail_put_private = true;
+    try std.testing.expectError(error.RestoreJobPersistenceUnavailable, store.cancelObserved(std.testing.allocator, observed));
+    persistence.fail_put_private = false;
+    try std.testing.expectError(error.RestoreJobObservationChanged, store.cancelObserved(std.testing.allocator, observed));
+    try std.testing.expectEqual(AttemptState.active, try store.attemptState(probe, job_id, attempt));
+
+    const cancelling = (try store.cancel(std.testing.allocator, job_id)).?;
     defer std.testing.allocator.free(cancelling);
-    try std.testing.expectEqual(AttemptState.cancelled, try store.attemptState(std.testing.allocator, parsed_started.value.job_id, parsed_running.value.attempt_id));
+    try std.testing.expectEqual(AttemptState.cancelled, try store.attemptState(probe, job_id, attempt));
+    const refreshed = (try observer.loadRecord(std.testing.allocator, job_id)).?;
+    defer std.testing.allocator.free(refreshed);
+    try std.testing.expectEqualStrings(cancelling, refreshed);
+    try std.testing.expectEqual(AttemptState.cancelled, try observer.attemptState(probe, job_id, attempt));
     const completed = try store.finish(std.testing.allocator, parsed_running.value, "{\"restored\":true}");
     defer std.testing.allocator.free(completed);
     var parsed_completed = try std.json.parseFromSlice(JobState, std.testing.allocator, completed, .{});
     defer parsed_completed.deinit();
 
+    try std.testing.expectEqual(AttemptState.fenced, try store.attemptState(probe, job_id, attempt));
     try std.testing.expectEqual(Phase.succeeded, parsed_completed.value.phase);
     try std.testing.expect(parsed_completed.value.cancel_requested);
     try std.testing.expectEqualStrings("{\"restored\":true}", parsed_completed.value.result_json.?);
@@ -5212,6 +5250,8 @@ test "retryable restore contention durably requeues progress and honors cancella
     try std.testing.expectEqualStrings("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", binding.manifest_sha256);
     try std.testing.expectEqualSlices(u16, &.{ 4, 1 }, binding.selected_ordinals.?);
     try std.testing.expectEqual(Phase.queued, parsed_retried.value.phase);
+    const job_id = parsed_running.value.job_id;
+    try std.testing.expectEqual(AttemptState.fenced, try store.attemptState(std.testing.allocator, job_id, parsed_running.value.attempt_id));
     try std.testing.expectEqual(@as(?u16, 0), parsed_retried.value.active_table_index);
     try std.testing.expectEqualStrings(
         "BackupRepositoryBusy",
@@ -5245,6 +5285,8 @@ test "retryable restore contention durably requeues progress and honors cancella
         parsed_running.value.attempt_id + 1,
         parsed_resumed.value.attempt_id,
     );
+    try std.testing.expectEqual(AttemptState.fenced, try store.attemptState(std.testing.allocator, job_id, parsed_running.value.attempt_id));
+    try std.testing.expectEqual(AttemptState.active, try store.attemptState(std.testing.allocator, job_id, parsed_resumed.value.attempt_id));
     try std.testing.expectEqual(@as(?u16, 0), parsed_resumed.value.active_table_index);
     try std.testing.expectEqualStrings("BackupRepositoryBusy", parsed_resumed.value.last_error.?);
 
@@ -5965,6 +6007,7 @@ test "restore runtime store persists checkpoints and requeues interrupted work" 
     try std.testing.expectEqualStrings("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", recovered_binding.manifest_sha256);
     try std.testing.expectEqualSlices(u16, &.{ 2, 1 }, recovered_binding.selected_ordinals.?);
     try std.testing.expectEqual(Phase.queued, parsed.value.phase);
+    try std.testing.expectEqual(AttemptState.fenced, try recovered_store.attemptState(alloc, job_id, parsed.value.attempt_id));
     try std.testing.expectEqual(@as(usize, 0), tableIndexRangeCount(parsed.value.durability_pending_table_ranges orelse &.{}));
     try std.testing.expectEqualSlices(TableIndexRange, &.{.{ 0, 0 }}, parsed.value.published_table_ranges.?);
     try std.testing.expectEqualSlices(TableIndexRange, &.{.{ 0, 0 }}, parsed.value.completed_table_ranges.?);

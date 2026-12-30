@@ -124,6 +124,9 @@ pub const Operations = struct {
         if (request.connection.len == 0 or request.connection.len > 256) return error.InvalidBackupRequest;
         if (!std.mem.eql(u8, request.backup_id, request.manifest.backup_id)) return error.InvalidBackupRequest;
         try backups_api.validateTableManifest(alloc, &request.manifest, request.backup_id);
+        // A large manifest can consume the remaining budget. Check before
+        // either callback can submit, never after a possible commit.
+        try ctx.ensureActive();
         if (self.source.vtable.restore_table_with_context) |restore_fn|
             return try restore_fn(self.source.ptr, alloc, ctx, table_name, request);
         try self.source.vtable.restore_table(self.source.ptr, alloc, table_name, request);

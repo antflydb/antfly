@@ -2552,6 +2552,16 @@ pub const MetadataHttpClient = struct {
         table_name: []const u8,
         body: []const u8,
     ) !void {
+        return self.restoreTableWithBudget(base_uri, table_name, body, self.table_mutation_budget);
+    }
+
+    pub fn restoreTableWithBudget(
+        self: *MetadataHttpClient,
+        base_uri: []const u8,
+        table_name: []const u8,
+        body: []const u8,
+        budget: ?RequestBudget,
+    ) !void {
         const path = try std.fmt.allocPrint(self.alloc, "{s}{s}{s}", .{
             routes.Routes.internal_tables_prefix,
             table_name,
@@ -2560,13 +2570,24 @@ pub const MetadataHttpClient = struct {
         defer self.alloc.free(path);
         const uri = try join(self.alloc, base_uri, path);
         defer self.alloc.free(uri);
-        var resp = try self.executeTableMutationOnce(.{
+        // Sample the borrowed clock once for both the owner deadline and
+        // transport ceiling. The routing driver owns all pre-admission retries.
+        var request = try applyRequestBudget(.{
             .method = .POST,
             .uri = uri,
             .body = body,
             .content_type = "application/json",
             .timeout_ms = default_request_timeout_ms,
-        }, self.table_mutation_budget);
+        }, budget);
+        var buffer: [16]u8 = undefined;
+        var headers: [1]http_common.RequestHeader = undefined;
+        if (budget != null) {
+            const limits = @import("antfly_public_limits").Execution;
+            const owner_ms = @min(lifecycleOwnerBudget(request.timeout_ms.?), limits.max_timeout_ms);
+            headers[0] = .{ .name = limits.timeout_header, .value = try std.fmt.bufPrint(&buffer, "{d}", .{owner_ms}) };
+            request.headers = &headers;
+        }
+        var resp = try self.executeTableMutationOnce(request, null);
         defer resp.deinit(self.alloc);
         if (resp.status == 409) {
             if (responseHeader(resp, routes.Routes.table_mutation_error_header)) |value| {
@@ -3941,6 +3962,78 @@ fn consumerTests() type {
             try std.testing.expectError(unknown, client.dropTableExact(uri, "docs"));
             try std.testing.expectError(unknown, client.installExtension(uri, "test", "{}"));
             try std.testing.expectEqual(@as(usize, 15), executor.calls);
+        }
+
+        test "public execution routing budgets reach the restore owner without replaying admitted writes" {
+            const Capture = struct {
+                const Mode = enum { expired, canceled, unsent, lost, accepted };
+                listener: *http_common.RequestCancellation,
+                mode: Mode,
+                calls: usize = 0,
+                transport_ms: u32 = 0,
+                owner_ms: u32 = 0,
+                observed_cancel: bool = false,
+                authenticated: bool = false,
+
+                fn execute(ptr: *anyopaque, alloc: std.mem.Allocator, req: http_common.HttpRequest) !http_common.HttpResponse {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    self.calls += 1;
+                    const delivery = req.delivery_tracker orelse return error.InvalidRequest;
+                    self.authenticated = req.header(internal_service_auth.header_name) != null;
+                    self.transport_ms = req.timeout_ms orelse return error.InvalidRequest;
+                    const value = req.header(@import("antfly_public_limits").Execution.timeout_header) orelse return error.InvalidRequest;
+                    self.owner_ms = try std.fmt.parseInt(u32, value, 10);
+                    const signal = req.cancellation orelse return error.InvalidRequest;
+                    self.listener.cancel();
+                    self.observed_cancel = signal.isCancelled();
+                    if (self.mode == .unsent) {
+                        delivery.markNotSent();
+                        return error.Cancelled;
+                    }
+                    delivery.markMayHaveBeenSent();
+                    if (self.mode == .lost) return error.Cancelled;
+                    return .{ .status = 202, .body = try alloc.dupe(u8, "accepted") };
+                }
+            };
+
+            const start = 17 * std.time.ns_per_s;
+            var sim = try @import("vopr").vopr_io.VoprIo.init(.{ .monotonic_ns = start });
+            defer sim.deinit();
+            for (std.enums.values(Capture.Mode)) |mode| {
+                var listener: http_common.RequestCancellation = .{};
+                if (mode == .canceled) listener.cancel();
+                const signal = http_common.RequestCancellation.fromToken(listener.token());
+                var capture: Capture = .{ .mode = mode, .listener = &listener };
+                var client = MetadataHttpClient.init(std.testing.allocator, .{ .ptr = &capture, .vtable = &.{ .execute = Capture.execute } });
+                _ = client.withInternalServiceAuth("metadata-client-test-service-secret", "cluster-a");
+                const remaining_ns: u64 = switch (mode) {
+                    .expired => 0,
+                    .accepted => 10 * std.time.ns_per_s,
+                    .unsent => 1,
+                    .canceled, .lost => 137 * std.time.ns_per_ms,
+                };
+                const result = client.restoreTableWithBudget("http://metadata.test", "docs", "{}", .{
+                    .deadline_ns = start + remaining_ns,
+                    .io = sim.io(),
+                    .cancellation = &signal,
+                });
+                switch (mode) {
+                    .expired => try std.testing.expectError(error.Timeout, result),
+                    .canceled => try std.testing.expectError(error.Cancelled, result),
+                    .unsent => try std.testing.expectError(error.RaftMutationRequestNotSent, result),
+                    .lost => try std.testing.expectError(error.MetadataMutationOutcomeUnknown, result),
+                    .accepted => try result,
+                }
+                if (mode == .expired or mode == .canceled) {
+                    try std.testing.expectEqual(@as(usize, 0), capture.calls);
+                    continue;
+                }
+                try std.testing.expectEqual(@as(usize, 1), capture.calls);
+                try std.testing.expect(capture.authenticated and capture.observed_cancel);
+                const expected_ms: u32 = if (mode == .accepted) default_request_timeout_ms else if (mode == .unsent) 1 else 137;
+                try std.testing.expectEqual(expected_ms, capture.transport_ms);
+                try std.testing.expectEqual(lifecycleOwnerBudget(expected_ms), capture.owner_ms);
+            }
         }
 
         test "metadata http client does not replay schema mutations after ambiguous transport failures" {

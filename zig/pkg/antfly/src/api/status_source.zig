@@ -144,6 +144,7 @@ pub const StatusSource = struct {
         restore_table: ?*const fn (
             ptr: *anyopaque,
             alloc: std.mem.Allocator,
+            request: api_operation.RequestContext,
             table_name: []const u8,
             location_uri: []const u8,
             connection: []const u8,
@@ -501,14 +502,16 @@ pub const StatusSource = struct {
     pub fn restoreTable(
         self: StatusSource,
         alloc: std.mem.Allocator,
+        request: api_operation.RequestContext,
         table_name: []const u8,
         location_uri: []const u8,
         connection: []const u8,
         artifact_backup_id: []const u8,
         manifest: *const backups_api.TableBackupManifest,
     ) !bool {
+        try request.ensureActive();
         const fn_ptr = self.vtable.restore_table orelse return false;
-        try BoundaryAbi.call("restore_table", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, table_name, location_uri, connection, artifact_backup_id, manifest });
+        try BoundaryAbi.call("restore_table", self.boundary_dispatch, fn_ptr, .{ self.ptr, alloc, request, table_name, location_uri, connection, artifact_backup_id, manifest });
         return true;
     }
 
@@ -883,7 +886,7 @@ pub const StatusSource = struct {
             .get_restore_staging_progress = Gen.getRestoreStagingProgress,
             .get_restore_staging_receipt = Gen.getRestoreStagingReceipt,
             .apply_restore_staging = Gen.applyRestoreStaging,
-            .restore_table = Tables.restoreTable,
+            .restore_table = Tables.restoreTableWithContext,
             .drop_table = Tables.drop,
             .drop_table_exact = Tables.dropTableExact,
             .update_schema = Tables.updateSchema,

@@ -309,6 +309,8 @@ pub const RemoteBackupStore = struct {
     alloc: std.mem.Allocator,
     io_impl: ?*std.Io.Threaded = null,
     io: std.Io,
+    // The provider owns response memory. A caller may use a different
+    // allocator for request scratch, paths and values copied out of a reply.
     client: object_storage.ObjectStorage,
     gcs_client: ?*object_storage.Gcs.JsonApiClient = null,
     azure_client: ?*object_storage.Azure.Client = null,
@@ -639,7 +641,7 @@ pub const RemoteBackupStore = struct {
             .content_type = content_type,
             .cancellation = objectCancellationToken(cancellation),
         });
-        defer result.deinit(alloc);
+        defer result.deinit(self.client.allocator);
     }
 
     pub fn writeBytesIfAbsent(self: *RemoteBackupStore, alloc: std.mem.Allocator, suffix: []const u8, body: []const u8, content_type: []const u8) !void {
@@ -666,7 +668,7 @@ pub const RemoteBackupStore = struct {
             error.PreconditionFailed => return error.BackupAlreadyExists,
             else => return err,
         };
-        defer result.deinit(alloc);
+        defer result.deinit(self.client.allocator);
     }
 
     pub fn replaceBytesIfOwned(
@@ -708,7 +710,7 @@ pub const RemoteBackupStore = struct {
             error.FileNotFound => return false,
             else => return err,
         };
-        defer current.deinit(alloc);
+        defer current.deinit(self.client.allocator);
         if (!std.mem.eql(u8, reservationOwner(current.body), expected_owner))
             return false;
         const revision = current.metadata.writeRevision() orelse
@@ -721,7 +723,7 @@ pub const RemoteBackupStore = struct {
             error.FileNotFound, error.PreconditionFailed => return false,
             else => return err,
         };
-        defer result.deinit(alloc);
+        defer result.deinit(self.client.allocator);
         return true;
     }
 
@@ -803,7 +805,7 @@ pub const RemoteBackupStore = struct {
             error.FileNotFound => return false,
             else => return err,
         };
-        defer result.deinit(alloc);
+        defer result.deinit(self.client.allocator);
         const actual_owner = reservationOwner(result.body);
         if (!std.mem.eql(u8, actual_owner, expected_owner)) return false;
         const revision = result.metadata.writeRevision() orelse
@@ -851,7 +853,7 @@ pub const RemoteBackupStore = struct {
             error.FileNotFound => return null,
             else => return err,
         };
-        defer result.deinit(alloc);
+        defer result.deinit(self.client.allocator);
         return std.mem.eql(u8, reservationOwner(result.body), expected_owner);
     }
 
@@ -877,7 +879,7 @@ pub const RemoteBackupStore = struct {
             error.FileNotFound => return null,
             else => return err,
         };
-        defer current.deinit(alloc);
+        defer current.deinit(self.client.allocator);
         const lease = parseClusterBackupReservationLease(current.body) catch
             return null;
         if (expected_owner) |owner| {
@@ -959,12 +961,12 @@ pub const RemoteBackupStore = struct {
                     error.PreconditionFailed => return .active,
                     else => return put_err,
                 };
-                created.deinit(alloc);
+                created.deinit(self.client.allocator);
                 return .claimed;
             },
             else => return err,
         };
-        defer current.deinit(alloc);
+        defer current.deinit(self.client.allocator);
         // The transport can probe disconnection. A conditional mutation
         // also needs the caller's fallible ownership checkpoint after GET.
         try cancellation.check();
@@ -983,7 +985,7 @@ pub const RemoteBackupStore = struct {
             error.FileNotFound, error.PreconditionFailed => return .active,
             else => return err,
         };
-        replaced.deinit(alloc);
+        replaced.deinit(self.client.allocator);
         return .claimed;
     }
 
@@ -1026,7 +1028,7 @@ pub const RemoteBackupStore = struct {
                 .max_keys = page_size,
                 .cancellation = objectCancellationToken(cancellation),
             });
-            defer listed.deinit(alloc);
+            defer listed.deinit(self.client.allocator);
             // Only the owner may run the lease checkpoint. Workers receive
             // the independent transport probe for their bounded batch.
             try cancellation.check();
@@ -1080,7 +1082,7 @@ pub const RemoteBackupStore = struct {
             .content_type = content_type,
             .cancellation = objectCancellationToken(cancellation),
         });
-        defer result.deinit(alloc);
+        defer result.deinit(self.client.allocator);
     }
 
     pub fn readBytesAllocLimited(self: *RemoteBackupStore, alloc: std.mem.Allocator, suffix: []const u8, max_bytes: usize) ![]u8 {
@@ -1127,7 +1129,7 @@ pub const RemoteBackupStore = struct {
             error.PreconditionFailed => return error.SourceFileChanged,
             else => return err,
         };
-        defer result.deinit(alloc);
+        defer result.deinit(self.client.allocator);
         if (result.body.len > max_bytes) return error.BackupManifestTooLarge;
         return try alloc.dupe(u8, result.body);
     }
@@ -1144,7 +1146,7 @@ pub const RemoteBackupStore = struct {
                 const key = try self.keyAlloc(alloc, shard.snapshot_path);
                 defer alloc.free(key);
                 var metadata = try self.client.statObject(self.bucket, key);
-                defer metadata.deinit(alloc);
+                defer metadata.deinit(self.client.allocator);
                 if (metadata.content_length == 0)
                     return error.BackupArtifactMissing;
                 if (integrity_mode == .declared and
@@ -1161,7 +1163,7 @@ pub const RemoteBackupStore = struct {
                     .recursive = true,
                     .max_keys = 1,
                 });
-                defer listed.deinit(alloc);
+                defer listed.deinit(self.client.allocator);
                 if (listed.entries.len == 0 or
                     !std.mem.startsWith(u8, listed.entries[0].key, key_prefix))
                 {
@@ -1179,7 +1181,18 @@ pub const RemoteBackupStore = struct {
         etag: []const u8,
         hasher: *std.crypto.hash.sha2.Sha256,
     ) !void {
-        var tree: ObjectHasher = .{ .store = self, .hasher = hasher };
+        return self.hashObjectVersionCancellable(key, size, etag, hasher, .none);
+    }
+
+    fn hashObjectVersionCancellable(
+        self: *RemoteBackupStore,
+        key: []const u8,
+        size: u64,
+        etag: []const u8,
+        hasher: *std.crypto.hash.sha2.Sha256,
+        cancellation: CancellationToken,
+    ) !void {
+        var tree: ObjectHasher = .{ .store = self, .hasher = hasher, .cancellation = cancellation };
         try tree.addObject(null, key, size, etag, null);
         try tree.flush();
     }
@@ -1198,6 +1211,7 @@ pub const RemoteBackupStore = struct {
         /// the same path and destination for ordered capture and spooling.
         outputs: [32]Output = undefined,
         len: usize = 0,
+        queued_bytes: u64 = 0,
 
         const Output = struct { path: ?[]const u8, size: u64, capture: ?[]u8 };
 
@@ -1205,8 +1219,12 @@ pub const RemoteBackupStore = struct {
             var offset: u64 = 0;
             // A zero-length file still contributes its header and sink event.
             while (true) {
-                if (self.len == self.reads.len) try self.flush();
                 const length = @min(size - offset, backup_integrity_read_chunk_bytes);
+                // A worker may call consume. Return to the owner for a lease
+                // checkpoint between bounded windows of ordered reads.
+                if (self.len == self.reads.len or self.queued_bytes + length > object_storage.transfer.memory_budget)
+                    try self.flush();
+                self.queued_bytes += length;
                 self.reads[self.len] = .{ .key = key, .etag = etag, .offset = offset, .length = length };
                 self.outputs[self.len] = .{ .path = path, .size = size, .capture = capture };
                 self.len += 1;
@@ -1216,12 +1234,16 @@ pub const RemoteBackupStore = struct {
         }
 
         fn flush(self: *ObjectHasher) !void {
-            defer self.len = 0;
+            defer {
+                self.len = 0;
+                self.queued_bytes = 0;
+            }
             try self.cancellation.check();
             object_storage.ordered_reads.forEach(&self.store.client, self.store.bucket, self.reads[0..self.len], objectCancellationToken(self.cancellation), self) catch |err| switch (err) {
                 error.PreconditionFailed, error.ShortObjectRead => return error.SourceFileChanged,
                 else => return err,
             };
+            try self.cancellation.check();
         }
 
         pub fn consume(self: *ObjectHasher, index: usize, body: []const u8) !void {
@@ -1256,26 +1278,35 @@ pub const RemoteBackupStore = struct {
         shard: *const ShardSnapshot,
         identity_hasher: ?*std.crypto.hash.sha2.Sha256,
     ) !void {
+        return self.verifyPortableArtifactIntegrityWithIdentityAndCancellation(alloc, shard, identity_hasher, .none);
+    }
+
+    pub fn verifyPortableArtifactIntegrityWithIdentityAndCancellation(
+        self: *RemoteBackupStore,
+        alloc: std.mem.Allocator,
+        shard: *const ShardSnapshot,
+        identity_hasher: ?*std.crypto.hash.sha2.Sha256,
+        cancellation: CancellationToken,
+    ) !void {
+        try cancellation.check();
         const key = try self.keyAlloc(alloc, shard.snapshot_path);
         defer alloc.free(key);
-        var metadata = try self.client.statObject(self.bucket, key);
-        defer metadata.deinit(alloc);
+        var metadata = try self.client.statObjectWithOptions(self.bucket, key, .{
+            .cancellation = objectCancellationToken(cancellation),
+        });
+        defer metadata.deinit(self.client.allocator);
+        try cancellation.check();
         if (metadata.content_length != shard.artifact_size_bytes)
             return error.BackupArtifactIntegrityMismatch;
         const etag = metadata.etag orelse return error.RestoreArtifactIdentityMissing;
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-        try self.hashObjectVersion(
-            alloc,
-            key,
-            metadata.content_length,
-            etag,
-            &hasher,
-        );
+        try self.hashObjectVersionCancellable(key, metadata.content_length, etag, &hasher, cancellation);
         var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
         hasher.final(&digest);
         const hex = std.fmt.bytesToHex(digest, .lower);
         if (!std.mem.eql(u8, &hex, shard.artifact_sha256))
             return error.BackupArtifactIntegrityMismatch;
+        try cancellation.check();
         if (identity_hasher) |identity| {
             hashArtifactBytes(identity, key);
             hashArtifactU64(identity, metadata.content_length);
@@ -1322,8 +1353,10 @@ pub const RemoteBackupStore = struct {
                 .recursive = true,
                 .max_keys = 1000,
                 .continuation_token = continuation_token,
+                .cancellation = objectCancellationToken(cancellation),
             });
-            defer listed.deinit(alloc);
+            defer listed.deinit(self.client.allocator);
+            try cancellation.check();
             var etags = std.heap.ArenaAllocator.init(alloc);
             defer etags.deinit();
             var bodies: ?ObjectHasher = if (hasher) |stream| .{ .store = self, .hasher = stream, .sink = sink, .cancellation = cancellation } else null;
@@ -1354,8 +1387,11 @@ pub const RemoteBackupStore = struct {
                     const etag = if (entry.etag) |value|
                         value
                     else blk: {
-                        var metadata = try self.client.statObject(self.bucket, entry.key);
-                        defer metadata.deinit(alloc);
+                        var metadata = try self.client.statObjectWithOptions(self.bucket, entry.key, .{
+                            .cancellation = objectCancellationToken(cancellation),
+                        });
+                        defer metadata.deinit(self.client.allocator);
+                        try cancellation.check();
                         if (metadata.content_length != entry.size)
                             return error.SourceFileChanged;
                         break :blk try etags.allocator().dupe(
@@ -1397,6 +1433,7 @@ pub const RemoteBackupStore = struct {
             continuation_token = next;
             if (continuation_token == null) break;
         }
+        try cancellation.check();
         return .{ .file_count = file_count, .total_size = total_size };
     }
 
@@ -1418,7 +1455,17 @@ pub const RemoteBackupStore = struct {
         shard: *const ShardSnapshot,
         identity_hasher: ?*std.crypto.hash.sha2.Sha256,
     ) !void {
-        return self.verifyNativeArtifactCapturing(alloc, shard, identity_hasher, null, null, .none);
+        return self.verifyNativeArtifactIntegrityWithIdentityAndCancellation(alloc, shard, identity_hasher, .none);
+    }
+
+    pub fn verifyNativeArtifactIntegrityWithIdentityAndCancellation(
+        self: *RemoteBackupStore,
+        alloc: std.mem.Allocator,
+        shard: *const ShardSnapshot,
+        identity_hasher: ?*std.crypto.hash.sha2.Sha256,
+        cancellation: CancellationToken,
+    ) !void {
+        return self.verifyNativeArtifactCapturing(alloc, shard, identity_hasher, null, null, cancellation);
     }
 
     fn verifyNativeArtifactCapturing(
@@ -1430,6 +1477,7 @@ pub const RemoteBackupStore = struct {
         sink: ?NativeTreeSink,
         cancellation: CancellationToken,
     ) !void {
+        try cancellation.check();
         const key_prefix = try self.keyPrefixAlloc(alloc, shard.snapshot_path);
         defer alloc.free(key_prefix);
 
@@ -1438,19 +1486,19 @@ pub const RemoteBackupStore = struct {
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
         hasher.update("antfly-native-backup-tree-v1");
         hashArtifactU64(&hasher, counted.file_count);
+        // Preserve the caller's prefix if the body, digest or owner fails.
+        var pending_identity = if (identity_hasher) |identity| identity.* else undefined;
         const streamed = try self.scanNativeArtifact(
             alloc,
             key_prefix,
             &hasher,
-            identity_hasher,
+            if (identity_hasher != null) &pending_identity else null,
             capture,
             sink,
             cancellation,
         );
         if (streamed.file_count != counted.file_count)
             return error.SourceFileChanged;
-        if (identity_hasher) |identity|
-            hashArtifactU64(identity, streamed.file_count);
         hashArtifactU64(&hasher, streamed.total_size);
         var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
         hasher.final(&digest);
@@ -1459,6 +1507,11 @@ pub const RemoteBackupStore = struct {
             !std.mem.eql(u8, &hex, shard.artifact_sha256))
         {
             return error.BackupArtifactIntegrityMismatch;
+        }
+        try cancellation.check();
+        if (identity_hasher) |identity| {
+            hashArtifactU64(&pending_identity, streamed.file_count);
+            identity.* = pending_identity;
         }
     }
 
@@ -1477,9 +1530,24 @@ pub const RemoteBackupStore = struct {
     }
 
     pub fn readFile(self: *RemoteBackupStore, alloc: std.mem.Allocator, destination_io: std.Io, suffix: []const u8, dest_path: []const u8) !void {
+        return self.readFileWithCancellation(alloc, destination_io, suffix, dest_path, .none);
+    }
+
+    fn readFileWithCancellation(
+        self: *RemoteBackupStore,
+        alloc: std.mem.Allocator,
+        destination_io: std.Io,
+        suffix: []const u8,
+        dest_path: []const u8,
+        cancellation: CancellationToken,
+    ) !void {
         const key = try self.keyAlloc(alloc, suffix);
         defer alloc.free(key);
-        try self.client.getFileWithIo(destination_io, self.bucket, key, dest_path, .{});
+        try self.client.getFileWithIo(destination_io, self.bucket, key, dest_path, .{
+            .cancellation = objectCancellationToken(cancellation),
+        });
+        // Only the owner can run a fallible checkpoint after the transport drains.
+        try cancellation.check();
     }
 
     pub fn copyFileVerified(
@@ -1492,38 +1560,34 @@ pub const RemoteBackupStore = struct {
         expected_sha256: []const u8,
         cancellation: CancellationToken,
     ) !void {
+        try cancellation.check();
         const key = try self.keyAlloc(alloc, suffix);
         defer alloc.free(key);
         // The digest covers a body that fits in one response, so neither its
         // size nor its version needs a request of its own.
         if (expected_size > 0 and expected_size <= backup_integrity_read_chunk_bytes)
             return self.copySmallFileVerified(destination_io, key, destination_path, @intCast(expected_size), expected_sha256, cancellation);
-        var metadata = try self.client.statObject(self.bucket, key);
-        defer metadata.deinit(alloc);
+        var metadata = try self.client.statObjectWithOptions(self.bucket, key, .{
+            .cancellation = objectCancellationToken(cancellation),
+        });
+        defer metadata.deinit(self.client.allocator);
+        try cancellation.check();
         if (metadata.content_length != expected_size)
             return error.BackupArtifactIntegrityMismatch;
         const etag = metadata.etag orelse return error.RestoreArtifactIdentityMissing;
-        if (std.fs.path.dirname(destination_path)) |parent|
-            try ensureDirPathWithIo(destination_io, parent);
-        errdefer std.Io.Dir.cwd().deleteFile(destination_io, destination_path) catch {};
-        var destination = try Publication.createPrivate(destination_io, std.Io.Dir.cwd(), destination_path, .{ .truncate = true });
-        defer destination.close(destination_io);
-
+        var download = try VerifiedDownload.init(destination_io, destination_path, cancellation);
+        defer download.deinit();
         var hasher = std.crypto.hash.sha2.Sha256.init(.{});
         var stream: ObjectHasher = .{
             .store = self,
             .hasher = &hasher,
-            .copy = .{ .io = destination_io, .file = destination },
+            .copy = .{ .io = destination_io, .file = download.staged.file },
             .cancellation = cancellation,
         };
         try stream.addObject(null, key, expected_size, etag, null);
         try stream.flush();
-        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-        hasher.final(&digest);
-        const actual = std.fmt.bytesToHex(digest, .lower);
-        if (!std.mem.eql(u8, &actual, expected_sha256))
-            return error.BackupArtifactIntegrityMismatch;
-        try destination.sync(destination_io);
+        try verifyCopyHash(&hasher, expected_sha256);
+        try download.publish();
     }
 
     fn copySmallFileVerified(
@@ -1547,20 +1611,19 @@ pub const RemoteBackupStore = struct {
             else => return err,
         };
         defer object.deinit(self.client.allocator);
-        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(object.body, &digest, .{});
-        const actual = std.fmt.bytesToHex(digest, .lower);
-        if (object.body.len != expected_size or !std.mem.eql(u8, &actual, expected_sha256))
-            return error.BackupArtifactIntegrityMismatch;
-        if (std.fs.path.dirname(destination_path)) |parent|
-            try ensureDirPathWithIo(destination_io, parent);
-        errdefer std.Io.Dir.cwd().deleteFile(destination_io, destination_path) catch {};
-        var destination = try Publication.createPrivate(destination_io, std.Io.Dir.cwd(), destination_path, .{ .truncate = true });
-        defer destination.close(destination_io);
-        try destination.writePositionalAll(destination_io, object.body, 0);
-        try destination.sync(destination_io);
+        try cancellation.check();
+        if (object.body.len != expected_size) return error.BackupArtifactIntegrityMismatch;
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        hasher.update(object.body);
+        try verifyCopyHash(&hasher, expected_sha256);
+        var download = try VerifiedDownload.init(destination_io, destination_path, cancellation);
+        defer download.deinit();
+        try download.staged.file.writePositionalAll(destination_io, object.body, 0);
+        try download.publish();
     }
 
+    /// Both page methods return provider memory. Release the result with
+    /// self.client.allocator even when the key prefix used request scratch.
     pub fn listObjectsPage(
         self: *RemoteBackupStore,
         alloc: std.mem.Allocator,
@@ -1798,7 +1861,7 @@ pub const RemoteBackupStore = struct {
                 .continuation_token = continuation_token,
                 .cancellation = object_cancellation,
             });
-            defer listed.deinit(alloc);
+            defer listed.deinit(self.client.allocator);
             try cancellation.check();
             var next_token = if (listed.next_continuation_token) |token| try alloc.dupe(u8, token) else null;
             errdefer if (next_token) |token| alloc.free(token);
@@ -2307,6 +2370,18 @@ pub fn readManifestFromLocationWithDigest(
     artifact_backup_id: []const u8,
     digest: ?*TableManifestDigest,
 ) !TableBackupManifest {
+    return readManifestFromLocationWithDigestAndCancellation(alloc, location, backup_id, artifact_backup_id, digest, .none);
+}
+
+pub fn readManifestFromLocationWithDigestAndCancellation(
+    alloc: std.mem.Allocator,
+    location: *BackupLocation,
+    backup_id: []const u8,
+    artifact_backup_id: []const u8,
+    digest: ?*TableManifestDigest,
+    cancellation: CancellationToken,
+) !TableBackupManifest {
+    try cancellation.check();
     try validateBackupId(artifact_backup_id);
     const body = switch (location.*) {
         .file => |backup_root| blk: {
@@ -2317,11 +2392,14 @@ pub fn readManifestFromLocationWithDigest(
         .remote => |*store| blk: {
             const suffix = try metadataPath(alloc, "", backup_id);
             defer alloc.free(suffix);
-            break :blk try store.readBytesAllocLimited(alloc, trimLeftSlash(suffix), max_backup_manifest_bytes);
+            break :blk try store.readBytesAllocLimitedWithCancellation(alloc, trimLeftSlash(suffix), max_backup_manifest_bytes, cancellation);
         },
     };
     defer alloc.free(body);
+    try cancellation.check();
     var manifest = try parseTableBackupManifestWithArtifactBackupId(alloc, body, backup_id, artifact_backup_id);
+    errdefer manifest.deinit(alloc);
+    try cancellation.check();
     manifest.restore_admission_fingerprint = null;
     if (digest) |out| std.crypto.hash.sha2.Sha256.hash(body, out, .{});
     return manifest;
@@ -3075,6 +3153,46 @@ pub fn copyDirectoryFromLocationUsingIoWithCancellation(
     }
 }
 
+/// The final name never points at partially verified restore bytes. The
+/// owner keeps the staging file open until all range tasks drain.
+const VerifiedDownload = struct {
+    io: std.Io,
+    staged: std.Io.File.Atomic,
+    cancellation: CancellationToken,
+
+    fn init(io: std.Io, path: []const u8, cancellation: CancellationToken) !VerifiedDownload {
+        try cancellation.check();
+        return .{
+            .io = io,
+            .staged = try object_storage.transfer.stageDownload(io, path, objectCancellationToken(cancellation)),
+            .cancellation = cancellation,
+        };
+    }
+
+    fn deinit(self: *VerifiedDownload) void {
+        const previous = self.io.swapCancelProtection(.blocked);
+        defer _ = self.io.swapCancelProtection(previous);
+        self.staged.deinit(self.io);
+    }
+
+    fn publish(self: *VerifiedDownload) !void {
+        try self.cancellation.check();
+        try self.staged.file.sync(self.io);
+        // A check-only lease must be sampled on the owner. Never turn a
+        // completed rename into a cancellation that could cause a retry.
+        try self.cancellation.check();
+        try object_storage.transfer.publishDownload(&self.staged, self.io, objectCancellationToken(self.cancellation));
+    }
+};
+
+fn verifyCopyHash(hasher: *std.crypto.hash.sha2.Sha256, expected_sha256: []const u8) !void {
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    hasher.final(&digest);
+    const actual = std.fmt.bytesToHex(digest, .lower);
+    if (!std.mem.eql(u8, &actual, expected_sha256))
+        return error.BackupArtifactIntegrityMismatch;
+}
+
 pub fn copyFileFromLocationVerifiedUsingIo(
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -3096,28 +3214,16 @@ pub fn copyFileFromLocationVerifiedUsingIo(
                 try std.Io.Dir.openFileAbsolute(io, source_path, .{})
             else
                 try std.Io.Dir.cwd().openFile(io, source_path, .{});
-            const source_stat = source.stat(io) catch |err| {
-                source.close(io);
-                return err;
-            };
-            source.close(io);
+            defer source.close(io);
+            const source_stat = try source.stat(io);
             if (source_stat.size != expected_size)
                 return error.BackupArtifactIntegrityMismatch;
-            errdefer std.Io.Dir.cwd().deleteFile(io, destination_path) catch {};
+            var download = try VerifiedDownload.init(io, destination_path, cancellation);
+            defer download.deinit();
             var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-            try copyFileAndHashCancellable(
-                io,
-                source_path,
-                destination_path,
-                source_stat,
-                &hasher,
-                cancellation,
-            );
-            var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-            hasher.final(&digest);
-            const actual = std.fmt.bytesToHex(digest, .lower);
-            if (!std.mem.eql(u8, &actual, expected_sha256))
-                return error.BackupArtifactIntegrityMismatch;
+            try hashFileContentsStreaming(io, source, source_stat, &hasher, .{ .destination = download.staged.file }, cancellation);
+            try verifyCopyHash(&hasher, expected_sha256);
+            try download.publish();
         },
         .remote => |*store| try store.copyFileVerified(
             alloc,
@@ -3265,30 +3371,14 @@ pub fn fileArtifactIntegrityAllocWithIdentity(
     path: []const u8,
     identity_hasher: ?*std.crypto.hash.sha2.Sha256,
 ) !ArtifactIntegrity {
-    var file = if (std.fs.path.isAbsolute(path))
-        try std.Io.Dir.openFileAbsolute(io, path, .{})
-    else
-        try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer file.close(io);
-    const initial_stat = try file.stat(io);
-
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    try hashFileContents(io, file, initial_stat, &hasher);
-    if (identity_hasher) |identity|
-        hashLocalArtifactStat(identity, initial_stat);
-    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    hasher.final(&digest);
-    const hex = std.fmt.bytesToHex(digest, .lower);
-    return .{
-        .size_bytes = initial_stat.size,
-        .sha256 = try alloc.dupe(u8, &hex),
-    };
+    return fileArtifactIntegrityAllocWithIdentityAndCancellation(alloc, io, path, identity_hasher, .none);
 }
 
-pub fn fileArtifactIntegrityAllocCancellable(
+pub fn fileArtifactIntegrityAllocWithIdentityAndCancellation(
     alloc: std.mem.Allocator,
     io: std.Io,
     path: []const u8,
+    identity_hasher: ?*std.crypto.hash.sha2.Sha256,
     cancellation: CancellationToken,
 ) !ArtifactIntegrity {
     try cancellation.check();
@@ -3300,13 +3390,31 @@ pub fn fileArtifactIntegrityAllocCancellable(
     const initial_stat = try file.stat(io);
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     try hashFileContentsCancellable(io, file, initial_stat, &hasher, cancellation);
-    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    hasher.final(&digest);
-    const hex = std.fmt.bytesToHex(digest, .lower);
-    return .{
-        .size_bytes = initial_stat.size,
-        .sha256 = try alloc.dupe(u8, &hex),
-    };
+    const result = try finishLocalArtifactIntegrity(alloc, initial_stat.size, &hasher, cancellation);
+    if (identity_hasher) |identity| hashLocalArtifactStat(identity, initial_stat);
+    return result;
+}
+
+pub fn fileArtifactIntegrityAllocCancellable(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    cancellation: CancellationToken,
+) !ArtifactIntegrity {
+    return fileArtifactIntegrityAllocWithIdentityAndCancellation(alloc, io, path, null, cancellation);
+}
+
+fn finishLocalArtifactIntegrity(
+    alloc: std.mem.Allocator,
+    size: u64,
+    hasher: *std.crypto.hash.sha2.Sha256,
+    cancellation: CancellationToken,
+) !ArtifactIntegrity {
+    const hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
+    const digest = try alloc.dupe(u8, &hex);
+    errdefer alloc.free(digest);
+    try cancellation.check();
+    return .{ .size_bytes = size, .sha256 = digest };
 }
 
 pub const NativeArtifactFile = struct {
@@ -3337,73 +3445,17 @@ pub fn directoryArtifactIntegrityAllocWithIdentity(
     path: []const u8,
     identity_hasher: ?*std.crypto.hash.sha2.Sha256,
 ) !ArtifactIntegrity {
-    var dir = if (std.fs.path.isAbsolute(path))
-        try std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true })
-    else
-        try std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
-    defer dir.close(io);
+    return directoryArtifactIntegrityAllocWithIdentityAndCancellation(alloc, io, path, identity_hasher, .none);
+}
 
-    var files = std.ArrayListUnmanaged(NativeArtifactFile).empty;
-    defer {
-        for (files.items) |entry| entry.deinit(alloc);
-        files.deinit(alloc);
-    }
-    var walker = try dir.walk(alloc);
-    defer walker.deinit();
-    while (try walker.next(io)) |entry| {
-        switch (entry.kind) {
-            .directory => {},
-            .file => {
-                if (files.items.len == backup_integrity_max_native_files)
-                    return error.BackupArtifactTooLarge;
-                const stat = try dir.statFile(io, entry.path, .{});
-                const normalized = try alloc.dupe(u8, entry.path);
-                errdefer alloc.free(normalized);
-                if (std.fs.path.sep != '/') {
-                    for (normalized) |*c| if (c.* == std.fs.path.sep) {
-                        c.* = '/';
-                    };
-                }
-                try files.append(alloc, .{ .path = normalized, .stat = stat });
-            },
-            else => return error.UnsupportedBackupArtifact,
-        }
-    }
-    if (files.items.len == 0) return error.BackupArtifactMissing;
-    std.mem.sort(NativeArtifactFile, files.items, {}, nativeArtifactFileLessThan);
-
-    var total_size: u64 = 0;
-    var hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    hasher.update("antfly-native-backup-tree-v1");
-    hashArtifactU64(&hasher, @intCast(files.items.len));
-    if (identity_hasher) |identity|
-        hashArtifactU64(identity, @intCast(files.items.len));
-    for (files.items) |entry| {
-        total_size = std.math.add(u64, total_size, entry.stat.size) catch
-            return error.BackupArtifactTooLarge;
-        hashArtifactBytes(&hasher, entry.path);
-        hashArtifactU64(&hasher, entry.stat.size);
-        if (identity_hasher) |identity| {
-            hashArtifactBytes(identity, entry.path);
-            hashLocalArtifactStat(identity, entry.stat);
-        }
-
-        var file = try dir.openFile(io, entry.path, .{});
-        defer file.close(io);
-        const initial_stat = try file.stat(io);
-        if (!localArtifactStatsEqual(initial_stat, entry.stat))
-            return error.SourceFileChanged;
-        try hashFileContents(io, file, initial_stat, &hasher);
-    }
-    hashArtifactU64(&hasher, total_size);
-
-    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    hasher.final(&digest);
-    const hex = std.fmt.bytesToHex(digest, .lower);
-    return .{
-        .size_bytes = total_size,
-        .sha256 = try alloc.dupe(u8, &hex),
-    };
+pub fn directoryArtifactIntegrityAllocWithIdentityAndCancellation(
+    alloc: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    identity_hasher: ?*std.crypto.hash.sha2.Sha256,
+    cancellation: CancellationToken,
+) !ArtifactIntegrity {
+    return directoryArtifactIntegrityCapturing(alloc, io, path, identity_hasher, null, null, cancellation);
 }
 
 pub fn directoryArtifactIntegrityAllocCancellable(
@@ -3412,13 +3464,14 @@ pub fn directoryArtifactIntegrityAllocCancellable(
     path: []const u8,
     cancellation: CancellationToken,
 ) !ArtifactIntegrity {
-    return directoryArtifactIntegrityCapturing(alloc, io, path, null, null, cancellation);
+    return directoryArtifactIntegrityAllocWithIdentityAndCancellation(alloc, io, path, null, cancellation);
 }
 
 fn directoryArtifactIntegrityCapturing(
     alloc: std.mem.Allocator,
     io: std.Io,
     path: []const u8,
+    identity_hasher: ?*std.crypto.hash.sha2.Sha256,
     capture: ?*NativeManifestCapture,
     sink: ?NativeTreeSink,
     cancellation: CancellationToken,
@@ -3457,6 +3510,7 @@ fn directoryArtifactIntegrityCapturing(
             else => return error.UnsupportedBackupArtifact,
         }
     }
+    try cancellation.check();
     if (files.items.len == 0) return error.BackupArtifactMissing;
     std.mem.sort(NativeArtifactFile, files.items, {}, nativeArtifactFileLessThan);
 
@@ -3464,35 +3518,31 @@ fn directoryArtifactIntegrityCapturing(
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hasher.update("antfly-native-backup-tree-v1");
     hashArtifactU64(&hasher, @intCast(files.items.len));
+    var pending_identity = if (identity_hasher) |identity| identity.* else undefined;
+    if (identity_hasher != null) hashArtifactU64(&pending_identity, @intCast(files.items.len));
     for (files.items) |entry| {
         try cancellation.check();
         total_size = std.math.add(u64, total_size, entry.stat.size) catch
             return error.BackupArtifactTooLarge;
         hashArtifactBytes(&hasher, entry.path);
         hashArtifactU64(&hasher, entry.stat.size);
+        if (identity_hasher != null) {
+            hashArtifactBytes(&pending_identity, entry.path);
+            hashLocalArtifactStat(&pending_identity, entry.stat);
+        }
         var file = try dir.openFile(io, entry.path, .{});
         defer file.close(io);
         const initial_stat = try file.stat(io);
         if (!localArtifactStatsEqual(initial_stat, entry.stat))
             return error.SourceFileChanged;
         const captured = if (capture) |witness| try witness.reserve(alloc, entry.path, initial_stat.size) else null;
-        if (captured) |bytes| {
-            if (try file.readPositionalAll(io, bytes, 0) != bytes.len or
-                !localArtifactStatsEqual(try file.stat(io), initial_stat)) return error.SourceFileChanged;
-            hasher.update(bytes);
-        } else {
-            const file_part: ?NativeTreePart = if (sink) |target| .{ .sink = target, .path = entry.path, .size = initial_stat.size } else null;
-            try hashFileContentsStreaming(io, file, initial_stat, &hasher, file_part, cancellation);
-        }
+        const file_part: ?NativeTreePart = if (sink) |target| .{ .sink = target, .path = entry.path, .size = initial_stat.size } else null;
+        try hashFileContentsStreaming(io, file, initial_stat, &hasher, .{ .part = file_part, .capture = captured }, cancellation);
     }
     hashArtifactU64(&hasher, total_size);
-    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    hasher.final(&digest);
-    const hex = std.fmt.bytesToHex(digest, .lower);
-    return .{
-        .size_bytes = total_size,
-        .sha256 = try alloc.dupe(u8, &hex),
-    };
+    const result = try finishLocalArtifactIntegrity(alloc, total_size, &hasher, cancellation);
+    if (identity_hasher) |identity| identity.* = pending_identity;
+    return result;
 }
 
 /// A consumer sees the bytes as they enter the whole-tree checksum. Its
@@ -3519,7 +3569,7 @@ pub fn verifyNativeTreeStreaming(alloc: std.mem.Allocator, io: std.Io, location:
         .file => |root| {
             const path = try std.fs.path.join(alloc, &.{ root, shard.snapshot_path });
             defer alloc.free(path);
-            var actual = try directoryArtifactIntegrityCapturing(alloc, io, path, null, sink, cancellation);
+            var actual = try directoryArtifactIntegrityCapturing(alloc, io, path, null, null, sink, cancellation);
             defer actual.deinit(alloc);
             if (actual.size_bytes != shard.artifact_size_bytes or !std.mem.eql(u8, actual.sha256, shard.artifact_sha256))
                 return error.BackupArtifactIntegrityMismatch;
@@ -3614,7 +3664,7 @@ fn verifyLegacyNativeManifestIdentity(
                 error.FileNotFound => return null,
                 else => return err,
             };
-            var actual = try directoryArtifactIntegrityCapturing(alloc, filesystem, path, &capture, null, cancellation);
+            var actual = try directoryArtifactIntegrityCapturing(alloc, filesystem, path, null, &capture, null, cancellation);
             defer actual.deinit(alloc);
             if (actual.size_bytes != shard.artifact_size_bytes or !std.mem.eql(u8, actual.sha256, shard.artifact_sha256))
                 return error.BackupArtifactIntegrityMismatch;
@@ -3624,11 +3674,13 @@ fn verifyLegacyNativeManifestIdentity(
             defer alloc.free(path);
             const key = try store.keyAlloc(alloc, path);
             defer alloc.free(key);
-            var metadata = store.client.statObject(store.bucket, key) catch |err| switch (err) {
+            var metadata = store.client.statObjectWithOptions(store.bucket, key, .{
+                .cancellation = objectCancellationToken(cancellation),
+            }) catch |err| switch (err) {
                 error.FileNotFound => return null,
                 else => return err,
             };
-            defer metadata.deinit(alloc);
+            defer metadata.deinit(store.client.allocator);
             try store.verifyNativeArtifactCapturing(alloc, shard, null, &capture, null, cancellation);
         },
     }
@@ -3643,6 +3695,7 @@ fn verifyLegacyNativeManifestIdentity(
     }
     var declared = std.crypto.hash.sha2.Sha256.init(.{});
     for (manifest.value().artifacts) |artifact| {
+        try cancellation.check();
         hashArtifactBytes(&declared, artifact.path);
         hashArtifactU64(&declared, artifact.size_bytes);
     }
@@ -3653,7 +3706,10 @@ fn verifyLegacyNativeManifestIdentity(
         const receipt = capture.receipt orelse return error.FileNotFound;
         _ = try native_seal.exportedBytesFromReceipt(alloc, receipt, seal);
     }
-    return try portableBytesIntegrityAlloc(alloc, raw);
+    var result = try portableBytesIntegrityAlloc(alloc, raw);
+    errdefer result.deinit(alloc);
+    try cancellation.check();
+    return result;
 }
 
 pub fn nativeArtifactFileLessThan(_: void, lhs: NativeArtifactFile, rhs: NativeArtifactFile) bool {
@@ -3666,20 +3722,7 @@ pub fn hashFileContents(
     initial_stat: std.Io.File.Stat,
     hasher: *std.crypto.hash.sha2.Sha256,
 ) !void {
-    var buf: [256 * 1024]u8 = undefined;
-    var offset: u64 = 0;
-    while (offset < initial_stat.size) {
-        const wanted: usize = @intCast(@min(initial_stat.size - offset, buf.len));
-        const n = try file.readPositionalAll(io, buf[0..wanted], offset);
-        if (n != wanted) return error.SourceFileChanged;
-        hasher.update(buf[0..n]);
-        offset += n;
-    }
-    var extra: [1]u8 = undefined;
-    if (try file.readPositionalAll(io, &extra, offset) != 0) return error.SourceFileChanged;
-    const final_stat = try file.stat(io);
-    if (!localArtifactStatsEqual(final_stat, initial_stat))
-        return error.SourceFileChanged;
+    return hashFileContentsCancellable(io, file, initial_stat, hasher, .none);
 }
 
 pub fn hashFileContentsCancellable(
@@ -3689,7 +3732,7 @@ pub fn hashFileContentsCancellable(
     hasher: *std.crypto.hash.sha2.Sha256,
     cancellation: CancellationToken,
 ) !void {
-    return hashFileContentsStreaming(io, file, initial_stat, hasher, null, cancellation);
+    return hashFileContentsStreaming(io, file, initial_stat, hasher, .{}, cancellation);
 }
 
 fn hashFileContentsStreaming(
@@ -3697,19 +3740,32 @@ fn hashFileContentsStreaming(
     file: std.Io.File,
     initial_stat: std.Io.File.Stat,
     hasher: *std.crypto.hash.sha2.Sha256,
-    part: ?NativeTreePart,
+    output: struct {
+        part: ?NativeTreePart = null,
+        capture: ?[]u8 = null,
+        destination: ?std.Io.File = null,
+    },
     cancellation: CancellationToken,
 ) !void {
-    if (initial_stat.size == 0) if (part) |active| try active.write(0, &.{});
+    if (initial_stat.size == 0) if (output.part) |active| {
+        try cancellation.check();
+        try active.write(0, &.{});
+    };
     var buf: [256 * 1024]u8 = undefined;
+    defer if (output.capture == null) std.crypto.secureZero(u8, buf[0..@min(buf.len, initial_stat.size)]);
     var offset: u64 = 0;
     while (offset < initial_stat.size) {
         try cancellation.check();
         const wanted: usize = @intCast(@min(initial_stat.size - offset, buf.len));
-        const n = try file.readPositionalAll(io, buf[0..wanted], offset);
+        const chunk = if (output.capture) |bytes| bytes[@intCast(offset)..][0..wanted] else buf[0..wanted];
+        const n = try file.readPositionalAll(io, chunk, offset);
         if (n != wanted) return error.SourceFileChanged;
-        hasher.update(buf[0..n]);
-        if (part) |active| try active.write(offset, buf[0..n]);
+        hasher.update(chunk);
+        if (output.part) |active| try active.write(offset, chunk);
+        if (output.destination) |file_copy| {
+            try cancellation.check();
+            try file_copy.writePositionalAll(io, chunk, offset);
+        }
         offset += n;
     }
     try cancellation.check();
@@ -3718,6 +3774,7 @@ fn hashFileContentsStreaming(
     const final_stat = try file.stat(io);
     if (!localArtifactStatsEqual(final_stat, initial_stat))
         return error.SourceFileChanged;
+    try cancellation.check();
 }
 
 pub fn hashArtifactU64(hasher: *std.crypto.hash.sha2.Sha256, value: u64) void {
@@ -3991,21 +4048,7 @@ pub fn copyFileAndHashCancellable(
     if (!localArtifactStatsEqual(try source.stat(io), initial_stat)) return error.SourceFileChanged;
     var destination = try Publication.createPrivate(io, std.Io.Dir.cwd(), destination_path, .{ .truncate = true });
     defer destination.close(io);
-    var buffer: [256 * 1024]u8 = undefined;
-    defer std.crypto.secureZero(u8, buffer[0..@min(buffer.len, initial_stat.size)]);
-    var offset: u64 = 0;
-    while (offset < initial_stat.size) {
-        try cancellation.check();
-        const len: usize = @intCast(@min(initial_stat.size - offset, buffer.len));
-        if (try source.readPositionalAll(io, buffer[0..len], offset) != len)
-            return error.SourceFileChanged;
-        try cancellation.check();
-        hasher.update(buffer[0..len]);
-        try destination.writePositionalAll(io, buffer[0..len], offset);
-        offset += len;
-    }
-    if (!localArtifactStatsEqual(try source.stat(io), initial_stat)) return error.SourceFileChanged;
-    try cancellation.check();
+    try hashFileContentsStreaming(io, source, initial_stat, hasher, .{ .destination = destination }, cancellation);
     try destination.sync(io);
     try cancellation.check();
 }
@@ -4401,7 +4444,19 @@ pub fn copyFileFromLocationUsingIo(
     snapshot_path: []const u8,
     dest_path: []const u8,
 ) !void {
+    return copyFileFromLocationUsingIoWithCancellation(alloc, filesystem_io, location, snapshot_path, dest_path, .none);
+}
+
+pub fn copyFileFromLocationUsingIoWithCancellation(
+    alloc: std.mem.Allocator,
+    filesystem_io: ?std.Io,
+    location: *BackupLocation,
+    snapshot_path: []const u8,
+    dest_path: []const u8,
+    cancellation: CancellationToken,
+) !void {
     // The explicit I/O authority is for the local destination, not transport.
+    try cancellation.check();
     try validateArtifactRelativePath(snapshot_path);
     var io_impl: ?std.Io.Threaded = if (filesystem_io == null) std.Io.Threaded.init(alloc, .{}) else null;
     defer if (io_impl) |*owned| owned.deinit();
@@ -4410,10 +4465,10 @@ pub fn copyFileFromLocationUsingIo(
         .file => |backup_root| {
             const src_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ backup_root, snapshot_path });
             defer alloc.free(src_path);
-            try copyFileAbsoluteWithIoOptions(destination_io, src_path, dest_path, .transient);
+            try copyFileAbsoluteWithIoOptionsCancellable(destination_io, src_path, dest_path, .transient, cancellation);
         },
         .remote => |*store| {
-            try store.readFile(alloc, destination_io, trimLeftSlash(snapshot_path), dest_path);
+            try store.readFileWithCancellation(alloc, destination_io, trimLeftSlash(snapshot_path), dest_path, cancellation);
         },
     }
 }

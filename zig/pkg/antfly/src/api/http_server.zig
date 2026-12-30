@@ -15484,24 +15484,28 @@ pub const ApiHttpServer = struct {
         backup_location: *backups_api.BackupLocation,
         manifest: *backups_api.TableBackupManifest,
         verification_cache: ?*backups_api.ArtifactVerificationCache,
+        cancellation: CancellationToken,
     ) !void {
+        try cancellation.check();
         if (manifest.artifact_integrity_mode == .declared) {
-            return backups_api.verifyTableBackupArtifactsIntegrityAtLocationWithCache(
+            return backups_api.verifyTableBackupArtifactsIntegrityAtLocationWithCacheAndCancellation(
                 self.alloc,
                 repository_io,
                 backup_location,
                 manifest,
                 verification_cache,
+                cancellation,
             );
         }
         if (manifest.format != .portable) return error.UnsupportedBackupFormat;
 
         switch (backup_location.*) {
-            .file => |backup_root| backups_api.deriveManifestArtifactIntegrity(
+            .file => |backup_root| backups_api.deriveManifestArtifactIntegrityWithCancellation(
                 self.alloc,
                 staging_io,
                 backup_root,
                 manifest,
+                cancellation,
             ) catch |err| switch (err) {
                 error.FileNotFound => return error.BackupArtifactMissing,
                 else => return err,
@@ -15513,27 +15517,30 @@ pub const ApiHttpServer = struct {
                 defer self.destroyBackupStagingRoot(staging_root);
 
                 for (manifest.shards) |shard| {
+                    try cancellation.check();
                     const destination = try std.fs.path.join(self.alloc, &.{
                         staging_root,
                         shard.snapshot_path,
                     });
                     defer self.alloc.free(destination);
-                    backups_api.copyFileFromLocationUsingIo(
+                    backups_api.copyFileFromLocationUsingIoWithCancellation(
                         self.alloc,
                         staging_io,
                         backup_location,
                         shard.snapshot_path,
                         destination,
+                        cancellation,
                     ) catch |err| switch (err) {
                         error.FileNotFound => return error.BackupArtifactMissing,
                         else => return err,
                     };
                 }
-                try backups_api.deriveManifestArtifactIntegrity(
+                try backups_api.deriveManifestArtifactIntegrityWithCancellation(
                     self.alloc,
                     staging_io,
                     staging_root,
                     manifest,
+                    cancellation,
                 );
             },
         }
@@ -15553,7 +15560,9 @@ pub const ApiHttpServer = struct {
         materialize_snapshot: bool,
         manifest: *backups_api.TableBackupManifest,
         verification_cache: ?*backups_api.ArtifactVerificationCache,
+        cancellation: CancellationToken,
     ) !void {
+        try cancellation.check();
         if (manifest.artifact_integrity_mode == .declared) {
             if (materialize_snapshot) {
                 var materialized_location: backups_api.BackupLocation = .{
@@ -15561,20 +15570,22 @@ pub const ApiHttpServer = struct {
                     // deinitialized and therefore does not assume ownership.
                     .file = @constCast(local_backup_root),
                 };
-                return backups_api.verifyTableBackupArtifactsIntegrityAtLocationWithCache(
+                return backups_api.verifyTableBackupArtifactsIntegrityAtLocationWithCacheAndCancellation(
                     self.alloc,
                     staging_io,
                     &materialized_location,
                     manifest,
                     verification_cache,
+                    cancellation,
                 );
             }
-            return backups_api.verifyTableBackupArtifactsIntegrityAtLocationWithCache(
+            return backups_api.verifyTableBackupArtifactsIntegrityAtLocationWithCacheAndCancellation(
                 self.alloc,
                 repository_io,
                 backup_location,
                 manifest,
                 verification_cache,
+                cancellation,
             );
         }
         if (manifest.format != .portable) return error.UnsupportedBackupFormat;
@@ -15585,13 +15596,15 @@ pub const ApiHttpServer = struct {
                 backup_location,
                 manifest,
                 verification_cache,
+                cancellation,
             );
         }
-        try backups_api.deriveManifestArtifactIntegrity(
+        try backups_api.deriveManifestArtifactIntegrityWithCancellation(
             self.alloc,
             staging_io,
             local_backup_root,
             manifest,
+            cancellation,
         );
     }
 
@@ -15726,12 +15739,13 @@ pub const ApiHttpServer = struct {
         );
     }
 
-    fn readLegacyRestoreChild(expected: ?*const backups_api.TableManifestDigest, alloc: std.mem.Allocator, location: *backups_api.BackupLocation, backup_id: []const u8, artifact_backup_id: []const u8) !backups_api.TableBackupManifest {
-        const binding = expected orelse return backups_api.readManifestFromLocationWithArtifactBackupId(alloc, location, backup_id, artifact_backup_id);
+    fn readLegacyRestoreChild(expected: ?*const backups_api.TableManifestDigest, alloc: std.mem.Allocator, location: *backups_api.BackupLocation, backup_id: []const u8, artifact_backup_id: []const u8, cancellation: CancellationToken) !backups_api.TableBackupManifest {
         var digest: backups_api.TableManifestDigest = undefined;
-        var manifest = try backups_api.readManifestFromLocationWithDigest(alloc, location, backup_id, artifact_backup_id, &digest);
+        var manifest = try backups_api.readManifestFromLocationWithDigestAndCancellation(alloc, location, backup_id, artifact_backup_id, if (expected != null) &digest else null, cancellation);
         errdefer manifest.deinit(alloc);
-        if (!std.mem.eql(u8, &digest, binding)) return error.BackupArtifactIntegrityMismatch;
+        if (expected) |binding| {
+            if (!std.mem.eql(u8, &digest, binding)) return error.BackupArtifactIntegrityMismatch;
+        }
         return manifest;
     }
 
@@ -15766,7 +15780,7 @@ pub const ApiHttpServer = struct {
             const ordinal = if (ordinals) |selected| selected[index] else index;
             if (ordinal >= manifest.tables.len) return error.BackupArtifactIntegrityMismatch;
             const entry = manifest.tables[ordinal];
-            var child = try backups_api.readManifestFromLocationWithDigest(self.alloc, location, entry.table_backup_id, entry.artifact_backup_id orelse entry.table_backup_id, binding);
+            var child = try backups_api.readManifestFromLocationWithDigestAndCancellation(self.alloc, location, entry.table_backup_id, entry.artifact_backup_id orelse entry.table_backup_id, binding, cancellation);
             defer child.deinit(self.alloc);
             if (!std.mem.eql(u8, child.table_name, entry.name)) return error.BackupArtifactIntegrityMismatch;
             // Both accepted manifest envelopes declare their artifact SHA-256
@@ -15808,6 +15822,11 @@ pub const ApiHttpServer = struct {
         reconciled: ?*const std.StaticBitSet(restore_jobs.max_cluster_tables_per_job),
         cancellation: ?RestoreCancellation,
     ) !void {
+        var control: RestoreRepairCancellation = undefined;
+        const read_token = if (cancellation) |job| blk: {
+            control = .{ .server = self, .restore = job };
+            break :blk control.token();
+        } else CancellationToken.none;
         // Validate all remaining sources before the next publication.
         // The catalog and restore intent are authoritative after publication.
         for (children, table_names, 0..) |*expected, name, index| {
@@ -15815,7 +15834,17 @@ pub const ApiHttpServer = struct {
                 (if (reconciled) |bits| bits.isSet(index) else false)) continue;
             try self.ensureRestoreActive(cancellation);
             const entry = &manifest.tables[if (ordinals) |selected| selected[index] else index];
-            var child = try readLegacyRestoreChild(expected, alloc, location, entry.table_backup_id, entry.artifact_backup_id orelse entry.table_backup_id);
+            var child = readLegacyRestoreChild(
+                expected,
+                alloc,
+                location,
+                entry.table_backup_id,
+                entry.artifact_backup_id orelse entry.table_backup_id,
+                read_token,
+            ) catch |err| {
+                try self.ensureRestoreActive(cancellation);
+                return err;
+            };
             defer child.deinit(alloc);
             if (!std.mem.eql(u8, child.table_name, name)) return error.BackupArtifactIntegrityMismatch;
             if (portableForeignKeyRestoreGuarded(alloc, &child, self.cfg.allow_unverified_portable_fk_restore_for_tests) catch return error.InvalidRequest)
@@ -15845,6 +15874,7 @@ pub const ApiHttpServer = struct {
             backup_location,
             backup_id,
             artifact_backup_id,
+            cancellation,
         ) catch |err| switch (err) {
             error.BackupManifestTooLarge => return error.BackupManifestTooLarge,
             else => if (err == error.FileNotFound or
@@ -15927,11 +15957,12 @@ pub const ApiHttpServer = struct {
             .file => false,
         }) {
             for (manifest.shards) |shard| {
+                try cancellation.check();
                 const dest_root = try std.fmt.allocPrint(self.alloc, "{s}/{s}", .{ local_backup_root, shard.snapshot_path });
                 defer self.alloc.free(dest_root);
                 switch (manifest.format) {
-                    .portable => try backups_api.copyFileFromLocationUsingIo(self.alloc, staging_io, backup_location, shard.snapshot_path, dest_root),
-                    .native => try backups_api.copyDirectoryFromLocationUsingIo(self.alloc, staging_io, backup_location, shard.snapshot_path, dest_root),
+                    .portable => try backups_api.copyFileFromLocationUsingIoWithCancellation(self.alloc, staging_io, backup_location, shard.snapshot_path, dest_root, cancellation),
+                    .native => try backups_api.copyDirectoryFromLocationUsingIoWithCancellation(self.alloc, staging_io, backup_location, shard.snapshot_path, dest_root, cancellation),
                 }
             }
         }
@@ -15943,7 +15974,10 @@ pub const ApiHttpServer = struct {
             materialize_snapshot,
             &manifest,
             verification_cache,
+            cancellation,
         );
+
+        try cancellation.check();
 
         // Remote transfer and validation do not require exclusive table
         // admission. Fence only the publication window so unrelated tables and
@@ -15952,6 +15986,7 @@ pub const ApiHttpServer = struct {
         const restore_lifecycle_active = if (restore_lifecycle_already_active) false else try table_writes_source.beginRestoreLifecycle(table_name);
         defer if (restore_lifecycle_active) table_writes_source.finishRestoreLifecycle(table_name);
 
+        try cancellation.check();
         const target_exists_at_publication = try self.tableExists(table_name);
         if (target_exists_at_publication != target_exists) {
             return if (target_exists_at_publication) error.TableAlreadyExists else error.TableNotFound;
@@ -15974,6 +16009,7 @@ pub const ApiHttpServer = struct {
                 self.alloc.free(schema);
                 create_req.schema_json = initial_schema;
             }
+            try cancellation.check();
             creation = try catalog_create.reserveForRestore(self, table_name, create_req);
             try self.waitForMetadataProjection(table_name, tables_api.effectiveSchemaJson(create_req.schema_json), create_req.indexes_json orelse tables_api.default_indexes_json);
         }
@@ -16071,12 +16107,19 @@ pub const ApiHttpServer = struct {
         connection: []const u8,
         artifact_backup_id: []const u8,
         manifest: *const backups_api.TableBackupManifest,
+        context: api_operation.RequestContext,
     ) !bool {
+        // One absolute deadline covers dispatch and all retries. A lost
+        // reply is still resolved against the exact durable intent.
+        const request = try self.boundedBackupRequest(context);
+        const cancellation = request.deadlineCancellation();
+        try cancellation.check();
         try self.validateRestoredManagedEmbeddingCatalog(alloc, manifest.indexes_json);
         var interrupted_attempts: usize = 0;
         const occupancy_deadline = platform_time.monotonicNs() +| (10 * std.time.ns_per_s);
         while (true) {
-            return self.source.restoreTable(alloc, table_name, location_uri, connection, artifact_backup_id, manifest) catch |err| {
+            try cancellation.check();
+            return self.source.restoreTable(alloc, request, table_name, location_uri, connection, artifact_backup_id, manifest) catch |err| {
                 if (metadata_authority.isRetryableError(err)) return err;
                 if (backups_api.isArtifactIntegrityError(err)) return err;
                 return switch (err) {
@@ -16113,17 +16156,18 @@ pub const ApiHttpServer = struct {
                             .conflicting => return error.TableAlreadyExists,
                             .missing => {},
                         }
+                        if (err == error.Canceled or err == error.Cancelled or err == error.DeadlineExceeded) return err;
                         if (err == error.CatalogOccupancyNotReady) {
                             // A new metadata owner may still be building the
                             // relation-name projection required by restore.
                             // Retry only after checking the exact durable intent.
                             const now = platform_time.monotonicNs();
                             if (now >= occupancy_deadline) return err;
-                            sleepNs(@min(100 * std.time.ns_per_ms, occupancy_deadline - now));
+                            try sleepNsCancellable(null, @min(100 * std.time.ns_per_ms, occupancy_deadline - now), cancellation);
                         } else {
                             interrupted_attempts += 1;
                             if (interrupted_attempts >= 3) return err;
-                            sleepNs(100 * std.time.ns_per_ms);
+                            try sleepNsCancellable(null, 100 * std.time.ns_per_ms, cancellation);
                         }
                         continue;
                     },
@@ -16332,12 +16376,14 @@ pub const ApiHttpServer = struct {
                     if (!replace_existing and (self.tableExists(table_name) catch false)) {
                         self.waitForTableVisibility(table_name, .absent) catch {};
                     }
-                    sleepNs(500 * std.time.ns_per_ms);
+                    try sleepNsCancellable(null, 500 * std.time.ns_per_ms, cancellation);
                     continue;
                 },
                 error.RestoreDurabilityPending, error.GenerationDurabilityUncertain => {
                     if (attempt + 1 >= 3) return error.RestoreDurabilityPending;
-                    sleepNs(100 * std.time.ns_per_ms);
+                    // A cancelled wait cannot resolve an uncertain publication.
+                    sleepNsCancellable(null, 100 * std.time.ns_per_ms, cancellation) catch
+                        return error.RestoreDurabilityPending;
                     continue;
                 },
                 else => return err,
@@ -20798,8 +20844,10 @@ pub const ApiHttpServer = struct {
     ) public_table_http.TableApi.ExecuteRestoreError!void {
         const self: *ApiHttpServer = @ptrCast(@alignCast(ptr));
         try ensureTableOperationActive(request);
+        const cancellation = request.deadlineCancellation();
         if (!self.cfg.deployment_mode.isStandalone()) {
-            var manifest = backups_api.readManifestFromLocation(self.alloc, location, backup_id) catch |err| switch (err) {
+            var manifest = backups_api.readManifestFromLocationWithDigestAndCancellation(self.alloc, location, backup_id, backup_id, null, cancellation) catch |err| switch (err) {
+                error.Canceled, error.DeadlineExceeded => return restoreAdmissionInterruption(request, err),
                 error.BackupManifestTooLarge => return error.BackupManifestTooLarge,
                 else => if (backups_api.isArtifactIntegrityError(err))
                     return error.BackupIntegrityFailure
@@ -20833,7 +20881,9 @@ pub const ApiHttpServer = struct {
                 location,
                 &manifest,
                 null,
+                cancellation,
             ) catch |err| {
+                if (err == error.Canceled or err == error.DeadlineExceeded) return restoreAdmissionInterruption(request, err);
                 if (backups_api.isArtifactIntegrityError(err)) return error.BackupIntegrityFailure;
                 if (backups_api.isInvalidBackupManifestError(err))
                     return error.InvalidBackupRequest;
@@ -20884,7 +20934,8 @@ pub const ApiHttpServer = struct {
                 destination_authorizer,
             ) catch return error.InvalidBackupRequest;
 
-            if (self.restoreMetadataTableWithRetry(self.alloc, table_name, location_uri, connection, backup_id, &manifest) catch |err| switch (err) {
+            if (self.restoreMetadataTableWithRetry(self.alloc, table_name, location_uri, connection, backup_id, &manifest, request) catch |err| switch (err) {
+                error.Canceled, error.Cancelled, error.DeadlineExceeded => return restoreAdmissionInterruption(request, err),
                 error.NotLeader, error.ProposalDropped, error.LeaderTransferInProgress => return error.NotLeader,
                 error.UnsupportedOperation => false,
                 error.InvalidBackupRequest => {
@@ -20911,8 +20962,9 @@ pub const ApiHttpServer = struct {
             backup_id,
             request.destination_authorization_fingerprint,
             request.destination_authorization_principal,
-            request.cancellation,
+            cancellation,
         ) catch |err| switch (err) {
+            error.Canceled, error.Cancelled, error.DeadlineExceeded => return restoreAdmissionInterruption(request, err),
             error.NotLeader, error.ProposalDropped, error.LeaderTransferInProgress => return error.NotLeader,
             error.UnsupportedOperation => return error.MethodNotAllowed,
             error.InvalidBackupRequest => {
@@ -20931,6 +20983,14 @@ pub const ApiHttpServer = struct {
             },
         };
         if (outcome == .committed_durable) return error.RestoreDurabilityConfirmed;
+    }
+
+    // A transport may only report its boolean probe. Check the request clock
+    // again on the owning task to preserve the reason for stopping admission.
+    fn restoreAdmissionInterruption(request: api_operation.RequestContext, err: anyerror) public_table_http.TableApi.ExecuteRestoreError {
+        if (err == error.DeadlineExceeded) return error.DeadlineExceeded;
+        ensureTableOperationActive(request) catch |reason| return reason;
+        return error.Canceled;
     }
 
     fn mapExecuteRestoreError(err: anyerror) public_table_http.TableApi.ExecuteRestoreError {
@@ -26330,7 +26390,23 @@ pub const ApiHttpServer = struct {
         };
     }
 
+    // Job and attempt identify the durable row. The process owner and term
+    // identify who was dispatched to act on it. Never refresh the latter
+    // from a transport probe, even if the same process regains leadership.
+    const RestoreWorkerAuthority = struct {
+        owner_id: u64,
+        leadership_term: u64,
+    };
+
+    fn restoreWorkerAuthority(self: *const ApiHttpServer) RestoreWorkerAuthority {
+        return .{
+            .owner_id = self.restore_job_owner_id.load(.acquire),
+            .leadership_term = self.restore_leadership_term.load(.acquire),
+        };
+    }
+
     const RestoreCancellation = struct {
+        worker: RestoreWorkerAuthority,
         job_id: u64,
         attempt_id: u64,
         owner: ?api_operation.GroupWorkToken = null,
@@ -26341,8 +26417,9 @@ pub const ApiHttpServer = struct {
         restore: RestoreCancellation,
         fn canceled(ptr: *const anyopaque) bool {
             const self: *const @This() = @ptrCast(@alignCast(ptr));
-            if (!self.server.restoreExecutionPermitted()) return true;
-            return (self.server.restore_job_store.attemptState(self.server.alloc, self.restore.job_id, self.restore.attempt_id) catch return true) == .fenced;
+            // A user cancellation must still drive disposition of any
+            // published cohort. Loss of this worker's authority stops both.
+            return (self.server.restoreAttemptState(self.restore) catch .fenced) == .fenced;
         }
         fn context(self: *const @This()) api_operation.RequestContext {
             const io = self.server.sharedApiIo();
@@ -28320,6 +28397,7 @@ pub const ApiHttpServer = struct {
             defer self.alloc.free(existing);
             return self.driveStagedRestore(restore, staging_attempt, existing);
         }
+        const source_read = RestoreRepairCancellation{ .server = self, .restore = restore };
         const sources = try a.alloc(driver.SourceTable, names.len);
         const logical_state = if (self.source.vtable.system_catalog != null)
             try std.json.parseFromSliceLeaky(system_catalog.State, a, try self.source.systemCatalog(a, context, .snapshot), .{})
@@ -28337,7 +28415,7 @@ pub const ApiHttpServer = struct {
                 const children = try std.json.parseFromSliceLeaky([]const []const u8, a, req.admitted_recovery_manifests_json.?, .{});
                 if (children.len != 1) return error.BackupIntegrityFailure;
                 break :pinned try backups_api.parseTableBackupManifestWithArtifactBackupId(a, children[0], manifest_id, artifact_id);
-            } else try backups_api.readManifestFromLocationWithArtifactBackupId(a, location, manifest_id, artifact_id);
+            } else try source_read.readManifest(a, location, manifest_id, artifact_id, context);
             try self.authorizeRestoreDefinitionDestinations(a, table.table_name, table.replication_sources_json, table.indexes_json, principal);
             if (!std.mem.eql(u8, table.table_name, name)) return error.BackupIntegrityFailure;
             // Re-read at execution: a repository mutation after the public
@@ -28618,18 +28696,44 @@ pub const ApiHttpServer = struct {
 
         fn isCancelled(ptr: *const anyopaque) bool {
             const self: *const @This() = @ptrCast(@alignCast(ptr));
-            if (!self.server.restoreExecutionPermitted()) return true;
-            return (self.server.restore_job_store.attemptState(
-                self.server.alloc,
-                self.restore.job_id,
-                self.restore.attempt_id,
-            ) catch return true) != .active;
+            return (self.server.restoreAttemptState(self.restore) catch .fenced) != .active;
+        }
+
+        // A stopped read cannot distinguish a canceled job from a retired
+        // worker. Only the exact attempt can authorize cancellation. Going
+        // through retryRunning preserves any unresolved staging reservation.
+        fn admissionError(self: *const @This(), err: anyerror) anyerror {
+            if (restoreJobErrorIsFenced(err)) return err;
+            return switch (self.server.restoreAttemptState(self.restore) catch .fenced) {
+                .fenced => error.RestoreJobFenced,
+                .cancelled => error.RestoreStagingWait,
+                .active => if (err == error.Canceled or err == error.Cancelled) error.RestoreJobFenced else err,
+            };
+        }
+
+        fn readManifest(
+            self: *const @This(),
+            alloc: std.mem.Allocator,
+            location: *backups_api.BackupLocation,
+            backup_id: []const u8,
+            artifact_id: []const u8,
+            parent: api_operation.RequestContext,
+        ) !backups_api.TableBackupManifest {
+            // Repository preparation can stop on user cancellation even
+            // when the enclosing staging control must finish cleanup.
+            var input = parent;
+            input.cancellation = self.token();
+            const request = self.server.boundedBackupRequest(input) catch |err|
+                return self.admissionError(if (err == error.DeadlineExceeded) error.RestoreValidationPending else err);
+            return readLegacyRestoreChild(null, alloc, location, backup_id, artifact_id, request.deadlineCancellation()) catch |err|
+                return self.admissionError(if (err == error.DeadlineExceeded) error.RestoreValidationPending else err);
         }
     };
 
     fn mapClusterRestoreRepositoryError(
         err: anyerror,
     ) cluster_api_http.ClusterApi.ExecuteRestoreError {
+        if (err == error.Canceled or err == error.Cancelled) return error.Cancelled;
         if (err == error.BackupRepositoryBusy)
             return error.BackupRepositoryBusy;
         if (err == error.BackupManifestTooLarge)
@@ -28737,15 +28841,17 @@ pub const ApiHttpServer = struct {
         else if (req.admitted_child_pins != null or (req.single_table_destination != null and req.admitted_manifest_sha256 != null))
             // A table job has pinned the selected aggregate digest. Do not
             // depend on a later repository attempt's head or artifacts.
-            backups_api.readClusterManifestFromLocation(op_alloc, location, req.backup_id)
+            backups_api.readClusterManifestFromLocationWithCancellation(op_alloc, location, req.backup_id, repair_cancellation)
         else
-            backups_api.readClusterManifestForRestoreAdmissionWithCache(
+            backups_api.readClusterManifestForRestoreAdmissionWithCacheAndCancellation(
                 op_alloc,
                 restore_io,
                 location,
                 req.backup_id,
                 &verification_cache,
+                repair_cancellation,
             )) catch |err| {
+            if (err == error.Canceled) try self.ensureRestoreActive(cancellation);
             const mapped = mapClusterRestoreRepositoryError(err);
             if (mapped == error.InternalFailure or mapped == error.BackupIntegrityFailure) {
                 std.log.warn(
@@ -29081,8 +29187,11 @@ pub const ApiHttpServer = struct {
                     location,
                     table_backup_id,
                     artifact_backup_id,
+                    repair_cancellation,
                 ) catch |err| {
+                    if (err == error.Canceled) try self.ensureRestoreActive(cancellation);
                     switch (mapClusterRestoreRepositoryError(err)) {
+                        error.Cancelled => return error.Cancelled,
                         error.BackupManifestTooLarge => return error.BackupManifestTooLarge,
                         error.InternalFailure => {
                             std.log.err(
@@ -29126,8 +29235,11 @@ pub const ApiHttpServer = struct {
                     location,
                     &table_manifest,
                     &verification_cache,
+                    repair_cancellation,
                 ) catch |err| {
+                    if (err == error.Canceled) try self.ensureRestoreActive(cancellation);
                     switch (mapClusterRestoreRepositoryError(err)) {
+                        error.Cancelled => return error.Cancelled,
                         error.BackupManifestTooLarge => return error.BackupManifestTooLarge,
                         error.InternalFailure => {
                             std.log.err(
@@ -29221,7 +29333,18 @@ pub const ApiHttpServer = struct {
                     restore_connection,
                     artifact_backup_id,
                     &table_manifest,
+                    .{
+                        .cancellation = repair_cancellation,
+                        .restore_work = if (cancellation) |job| job.owner else null,
+                    },
                 ) catch |err| switch (err) {
+                    // Expiry of one worker slice cannot establish failure of
+                    // an already submitted catalog publication.
+                    error.DeadlineExceeded => return error.RestoreValidationPending,
+                    error.Canceled, error.Cancelled => {
+                        try self.ensureRestoreActive(cancellation);
+                        return error.Cancelled;
+                    },
                     error.NotLeader, error.ProposalDropped, error.LeaderTransferInProgress => return error.NotLeader,
                     error.UnsupportedOperation => false,
                     else => {
@@ -29276,7 +29399,11 @@ pub const ApiHttpServer = struct {
                 location,
                 table_backup_id,
                 artifact_backup_id,
-            ) catch |err| return mapClusterRestoreRepositoryError(err);
+                repair_cancellation,
+            ) catch |err| {
+                if (err == error.Canceled) try self.ensureRestoreActive(cancellation);
+                return mapClusterRestoreRepositoryError(err);
+            };
             defer authorized_manifest.deinit(op_alloc);
             const uses_artifact_sources = indexes_api.indexesConfigUsesArtifactSources(
                 op_alloc,
@@ -29318,6 +29445,10 @@ pub const ApiHttpServer = struct {
                 destination_authorization_principal,
                 repair_cancellation,
             ) catch |err| {
+                if (err == error.Canceled or err == error.Cancelled) {
+                    try self.ensureRestoreActive(cancellation);
+                    return error.Cancelled;
+                }
                 if (metadata_authority.isRetryableError(err)) return error.NotLeader;
                 if (err == error.NativeBackupProjectionValidationIndeterminate)
                     return error.RestoreValidationPending;
@@ -29418,12 +29549,19 @@ pub const ApiHttpServer = struct {
         self.alloc.free(encoded);
     }
 
+    fn restoreAttemptState(self: *ApiHttpServer, token: RestoreCancellation) !restore_jobs.AttemptState {
+        if (!self.restoreWorkerAuthorityCurrent(token.worker.owner_id, token.worker.leadership_term)) return .fenced;
+        if (self.hotStandbyMutationPolicy().failover_safe_mutations_only and !self.hotStandbyCoordinatedRestoreAvailable()) return .fenced;
+        return self.restore_job_store.attemptState(self.alloc, token.job_id, token.attempt_id);
+    }
+
     fn ensureRestoreActive(self: *ApiHttpServer, cancellation: ?RestoreCancellation) error{ NotLeader, Cancelled, InternalFailure }!void {
-        if (self.restore_jobs_closing.load(.acquire)) return error.Cancelled;
-        if (!self.restoreExecutionPermitted()) return error.NotLeader;
-        const token = cancellation orelse return;
-        const attempt_state = self.restore_job_store.attemptState(self.alloc, token.job_id, token.attempt_id) catch
-            return error.InternalFailure;
+        const token = cancellation orelse {
+            if (self.restore_jobs_closing.load(.acquire)) return error.Cancelled;
+            if (!self.restoreExecutionPermitted()) return error.NotLeader;
+            return;
+        };
+        const attempt_state = self.restoreAttemptState(token) catch return error.InternalFailure;
         switch (attempt_state) {
             .active => {},
             .cancelled => return error.Cancelled,
@@ -33552,12 +33690,12 @@ pub const ApiHttpServer = struct {
             std.log.warn("encrypted restore lease release deferred job_id={d} class={s}", .{ state.job_id, @errorName(err) });
     }
 
-    fn executeStoredNativeBackupRestore(self: *ApiHttpServer, state: restore_jobs.JobState, pin: restore_jobs.NativeBackupBinding) !void {
+    fn executeStoredNativeBackupRestore(self: *ApiHttpServer, state: restore_jobs.JobState, pin: restore_jobs.NativeBackupBinding, restore: RestoreCancellation) !void {
         const table_name = state.table_name orelse return error.CorruptRestoreJobStore;
         if (try self.observeStoredNativeBackupRestore(table_name, state.job_id, pin) != null) return;
         const cancellation: RestoreRepairCancellation = .{
             .server = self,
-            .restore = .{ .job_id = state.job_id, .attempt_id = state.attempt_id },
+            .restore = restore,
         };
         const context = try self.boundedBackupRequest(.{ .setting_admin = true, .cancellation = cancellation.token() });
         try context.ensureActive();
@@ -33593,7 +33731,7 @@ pub const ApiHttpServer = struct {
     fn runRestoreJob(
         self: *ApiHttpServer,
         job_id: u64,
-        generation: u64,
+        worker: RestoreWorkerAuthority,
         attempt_id_out: *u64,
         begin_established_out: *bool,
     ) !void {
@@ -33602,10 +33740,21 @@ pub const ApiHttpServer = struct {
             try self.restore_job_store.requeuePending(job_id);
             return;
         }
-        const owner: ?api_operation.GroupWorkToken = if (self.cfg.restore_execution_guard) |guard|
-            try guard.acquire(generation)
-        else
-            null;
+        const owner: ?api_operation.GroupWorkToken = if (self.cfg.restore_execution_guard) |guard| blk: {
+            const Probe = struct {
+                server: *ApiHttpServer,
+                authority: RestoreWorkerAuthority,
+
+                fn canceled(raw: *const anyopaque) bool {
+                    const probe: *const @This() = @ptrCast(@alignCast(raw));
+                    return !probe.server.restoreWorkerAuthorityCurrent(probe.authority.owner_id, probe.authority.leadership_term);
+                }
+            };
+            const probe: Probe = .{ .server = self, .authority = worker };
+            const request = try self.boundedBackupRequest(.{ .cancellation = .{ .ptr = &probe, .is_cancelled_fn = Probe.canceled } });
+            break :blk try guard.acquireControlled(worker.leadership_term, request);
+        } else null;
+        if (!self.restoreWorkerAuthorityCurrent(worker.owner_id, worker.leadership_term)) return error.RestoreJobFenced;
         const begin = (try self.restore_job_store.beginAttempt(
             self.alloc,
             job_id,
@@ -33628,7 +33777,7 @@ pub const ApiHttpServer = struct {
         const state = parsed.value;
         if (state.phase != .running or state.attempt_id != begin.attempt_id)
             return error.CorruptRestoreJobStore;
-        const restore: RestoreCancellation = .{ .job_id = state.job_id, .attempt_id = state.attempt_id, .owner = owner };
+        const restore: RestoreCancellation = .{ .job_id = state.job_id, .attempt_id = state.attempt_id, .owner = owner, .worker = worker };
         if (self.hotStandbyMutationPolicy().failover_safe_mutations_only and state.scope != .cluster and state.source_kind != .cluster_cohort) {
             const failed = try self.restore_job_store.fail(self.alloc, state, "hot-standby restore requires a dependency-complete native cluster cohort");
             defer self.alloc.free(failed);
@@ -33636,10 +33785,9 @@ pub const ApiHttpServer = struct {
             return;
         }
         if (state.native_backup) |pin| {
-            self.executeStoredNativeBackupRestore(state, pin) catch |err| {
+            self.executeStoredNativeBackupRestore(state, pin, restore) catch |err| {
                 if (err == error.Canceled or err == error.Cancelled) {
-                    if (!self.restoreExecutionPermitted() or
-                        (self.restore_job_store.attemptState(self.alloc, state.job_id, state.attempt_id) catch .fenced) != .cancelled)
+                    if ((self.restoreAttemptState(restore) catch .fenced) != .cancelled)
                         return error.RestoreJobFenced;
                 }
                 const failure = switch (err) {
@@ -33764,36 +33912,41 @@ pub const ApiHttpServer = struct {
                     }
                     break :blk try backups_api.encodeRestoreTriggered(self.alloc);
                 }
-                var independent = try backups_api.readManifestFromLocationWithArtifactBackupId(self.alloc, &location, state.backup_id, state.backup_id);
-                defer independent.deinit(self.alloc);
-                if (self.cfg.stage_independent_table_restores or independent.content_policy == .schema_only or
-                    try @import("../metadata/restore_staging.zig").needsTriggerHandoff(self.alloc, independent.schema_json))
-                {
-                    const response = self.admitStagedSnapshotRestore(.{ .backup_id = state.backup_id, .location = state.location, .connection = state.connection, .single_table_destination = table_name, .restore_mode = state.restore_mode, .routine_mappings = state.routine_mappings }, &location, null, &independent, &.{independent.table_name}, restore, state.destination_authorization_principal) catch |failure| {
-                        noteStagingDelay(state, .admission, failure);
-                        if (restoreJobErrorIsFenced(failure)) return error.RestoreJobFenced;
-                        if (restoreJobErrorIsRetryable(failure)) {
-                            const encoded = try self.restore_job_store.retryRunning(self.alloc, state, @errorName(failure), restoreRetryDelayNs(failure, state.job_id, state.attempt_id));
-                            self.alloc.free(encoded);
-                            self.wakeRequeuedRestoreJobs();
-                            return;
-                        }
-                        const failed = try self.restore_job_store.fail(self.alloc, state, @errorName(failure));
-                        self.alloc.free(failed);
-                        return;
-                    };
-                    defer self.alloc.free(response);
-                    var summary = try restore_jobs.summarizeClusterResultAlloc(self.alloc, response);
-                    defer summary.deinit(self.alloc);
-                    if (!summary.succeeded) {
-                        const failed = try self.restore_job_store.failWithResult(self.alloc, state, summary.encoded, "TableRestoreFailed");
-                        self.alloc.free(failed);
-                        return;
-                    }
-                    break :blk try backups_api.encodeRestoreTriggered(self.alloc);
-                }
                 var restored_via_metadata = false;
                 if (!restore_jobs.containsTableIndex(state.published_table_ranges orelse &.{}, 0)) {
+                    // A published ordinal already has a durable completion
+                    // protocol. Never reopen its manifest or start new staging.
+                    var independent = repair_cancellation.readManifest(self.alloc, &location, state.backup_id, state.backup_id, .{}) catch |err| {
+                        try self.handleRestoreExecutionFailure(state, err);
+                        return;
+                    };
+                    defer independent.deinit(self.alloc);
+                    if (self.cfg.stage_independent_table_restores or independent.content_policy == .schema_only or
+                        try @import("../metadata/restore_staging.zig").needsTriggerHandoff(self.alloc, independent.schema_json))
+                    {
+                        const response = self.admitStagedSnapshotRestore(.{ .backup_id = state.backup_id, .location = state.location, .connection = state.connection, .single_table_destination = table_name, .restore_mode = state.restore_mode, .routine_mappings = state.routine_mappings }, &location, null, &independent, &.{independent.table_name}, restore, state.destination_authorization_principal) catch |failure| {
+                            noteStagingDelay(state, .admission, failure);
+                            if (restoreJobErrorIsFenced(failure)) return error.RestoreJobFenced;
+                            if (restoreJobErrorIsRetryable(failure)) {
+                                const encoded = try self.restore_job_store.retryRunning(self.alloc, state, @errorName(failure), restoreRetryDelayNs(failure, state.job_id, state.attempt_id));
+                                self.alloc.free(encoded);
+                                self.wakeRequeuedRestoreJobs();
+                                return;
+                            }
+                            const failed = try self.restore_job_store.fail(self.alloc, state, @errorName(failure));
+                            self.alloc.free(failed);
+                            return;
+                        };
+                        defer self.alloc.free(response);
+                        var summary = try restore_jobs.summarizeClusterResultAlloc(self.alloc, response);
+                        defer summary.deinit(self.alloc);
+                        if (!summary.succeeded) {
+                            const failed = try self.restore_job_store.failWithResult(self.alloc, state, summary.encoded, "TableRestoreFailed");
+                            self.alloc.free(failed);
+                            return;
+                        }
+                        break :blk try backups_api.encodeRestoreTriggered(self.alloc);
+                    }
                     if (!restore_jobs.tableAttempted(state, 0)) {
                         self.checkpointRestoreTableStarted(restore, 0) catch |err| {
                             if (restoreJobErrorIsFenced(err)) return error.RestoreJobFenced;
@@ -33813,6 +33966,7 @@ pub const ApiHttpServer = struct {
                         &location,
                         .{
                             .cancellation = repair_cancellation.token(),
+                            .restore_work = restore.owner,
                             .destination_authorization_fingerprint = state.destination_authorization_fingerprint,
                             .destination_authorization_principal = state.destination_authorization_principal,
                         },
@@ -33837,21 +33991,7 @@ pub const ApiHttpServer = struct {
                             return;
                         },
                         else => {
-                            if (restoreJobErrorIsFenced(err)) return error.RestoreJobFenced;
-                            if (restoreJobErrorIsRetryable(err)) {
-                                const retry_delay_ns = restoreRetryDelayNs(err, state.job_id, state.attempt_id);
-                                const retried = try self.restore_job_store.retryRunning(
-                                    self.alloc,
-                                    state,
-                                    @errorName(err),
-                                    retry_delay_ns,
-                                );
-                                self.alloc.free(retried);
-                                self.wakeRequeuedRestoreJobs();
-                                return;
-                            }
-                            const failed = try self.restore_job_store.fail(self.alloc, state, @errorName(err));
-                            self.alloc.free(failed);
+                            try self.handleRestoreExecutionFailure(state, repair_cancellation.admissionError(err));
                             return;
                         },
                     };
@@ -34491,7 +34631,7 @@ const RestoreJobWork = struct {
             var begin_established = false;
             self.server.runRestoreJob(
                 self.job_id,
-                self.leadership_term,
+                .{ .owner_id = self.owner_id, .leadership_term = self.leadership_term },
                 &self.attempt_id,
                 &begin_established,
             ) catch |err| {
@@ -34711,7 +34851,7 @@ pub const RestoreWorkerTestDriver = if (builtin.is_test) struct {
     pub fn work(server: *ApiHttpServer, job_id: u64) !void {
         var attempt: u64 = 0;
         var established = false;
-        server.runRestoreJob(job_id, server.restore_leadership_term.load(.acquire), &attempt, &established) catch |err| {
+        server.runRestoreJob(job_id, server.restoreWorkerAuthority(), &attempt, &established) catch |err| {
             if (err == error.AsyncRestoreUnavailable) {
                 // This deterministic fixture drives the same durable FIFO
                 // itself instead of starting a production scheduler lane.
@@ -34933,8 +35073,51 @@ test "staged restore published metadata wins cancellation only after every owner
     defer worker.deinit();
     const pinned = try server.restore_job_store.ensureStagingAttempt(alloc, worker.value.job_id, worker.value.attempt_id);
     alloc.free(pinned);
+    const restore: ApiHttpServer.RestoreCancellation = .{ .worker = server.restoreWorkerAuthority(), .job_id = worker.value.job_id, .attempt_id = worker.value.attempt_id };
+    const repair: ApiHttpServer.RestoreRepairCancellation = .{ .server = &server, .restore = restore };
+    const control: ApiHttpServer.StagedRestoreControl = .{ .server = &server, .restore = restore };
+    try repair.token().check();
+    try server.ensureRestoreActive(restore);
+    // None of these probes may reach a repository. A fresh worker can
+    // resume an interrupted source read without replaying a publication.
+    var unused_root = [_]u8{'.'};
+    var unused_location: backups_api.BackupLocation = .{ .file = &unused_root };
+    try std.testing.expectError(error.RestoreValidationPending, repair.readManifest(alloc, &unused_location, "daily", "daily", .{ .deadline_ns = 0 }));
+    try std.testing.expectEqual(error.RestoreJobFenced, repair.admissionError(error.Canceled));
+    {
+        server.cfg.hot_standby_failover_safe_mutations_only = true;
+        defer server.cfg.hot_standby_failover_safe_mutations_only = false;
+        try std.testing.expectError(error.RestoreJobFenced, repair.readManifest(alloc, &unused_location, "daily", "daily", .{}));
+        try std.testing.expectEqual(error.RestoreJobFenced, repair.admissionError(error.Cancelled));
+    }
+    {
+        server.restore_jobs_closing.store(true, .release);
+        defer server.restore_jobs_closing.store(false, .release);
+        try std.testing.expectError(error.Canceled, repair.token().check());
+        try std.testing.expect(ApiHttpServer.StagedRestoreControl.canceled(&control));
+        try std.testing.expectError(error.NotLeader, server.ensureRestoreActive(restore));
+        try std.testing.expectError(error.RestoreJobFenced, repair.readManifest(alloc, &unused_location, "daily", "daily", .{}));
+    }
+    for ([_]bool{ false, true }) |new_term| {
+        // Simulate the same durable attempt being visible across a change
+        // of term or a local owner replacement while a read is outstanding.
+        var prior = restore;
+        if (new_term) prior.worker.leadership_term +%= 1 else prior.worker.owner_id +%= 1;
+        const stale_read: ApiHttpServer.RestoreRepairCancellation = .{ .server = &server, .restore = prior };
+        const stale_control: ApiHttpServer.StagedRestoreControl = .{ .server = &server, .restore = prior };
+        try std.testing.expectError(error.Canceled, stale_read.token().check());
+        try std.testing.expect(ApiHttpServer.StagedRestoreControl.canceled(&stale_control));
+        try std.testing.expectError(error.NotLeader, server.ensureRestoreActive(prior));
+        try std.testing.expectError(error.RestoreJobFenced, stale_read.readManifest(alloc, &unused_location, "daily", "daily", stale_control.context()));
+        try std.testing.expectEqual(error.RestoreJobFenced, stale_read.admissionError(error.Canceled));
+    }
     const canceled = (try server.restore_job_store.cancel(alloc, worker.value.job_id)).?;
     alloc.free(canceled);
+    try std.testing.expectError(error.Canceled, repair.token().check());
+    try std.testing.expectError(error.Cancelled, server.ensureRestoreActive(restore));
+    try std.testing.expect(!ApiHttpServer.StagedRestoreControl.canceled(&control));
+    try std.testing.expectError(error.RestoreStagingWait, repair.readManifest(alloc, &unused_location, "daily", "daily", control.context()));
+    try std.testing.expectEqual(error.RestoreStagingWait, repair.admissionError(error.Canceled));
     const id = try stages.idForAttempt(worker.value.job_id, worker.value.attempt_id);
     var target: stages.Target = .{
         .source_table_id = 9,
@@ -34958,7 +35141,6 @@ test "staged restore published metadata wins cancellation only after every owner
     const job: stages.Job = .{ .plan = .{ .id = id, .cohort_digest = @splat(1), .targets = &.{target} }, .plan_digest = @splat(2), .state = .published };
     const encoded = try std.json.Stringify.valueAlloc(alloc, job, .{});
     defer alloc.free(encoded);
-    const restore: ApiHttpServer.RestoreCancellation = .{ .job_id = worker.value.job_id, .attempt_id = worker.value.attempt_id };
     try std.testing.expectError(error.RestoreStagingYield, server.driveStagedRestore(restore, worker.value.attempt_id, encoded));
     try std.testing.expectEqual(@as(usize, 1), fixture.calls[0]);
     for (fixture.calls[1..]) |count| try std.testing.expectEqual(@as(usize, 0), count);
@@ -35135,7 +35317,7 @@ test "staged restore native target progress bypasses unrelated catalog reconcili
     const job: stages.Job = .{ .plan = plan, .plan_digest = digest, .state = .activating, .revision = 7 };
     const encoded = try std.json.Stringify.valueAlloc(a, job, .{});
     defer a.free(encoded);
-    const restore: ApiHttpServer.RestoreCancellation = .{ .job_id = worker.value.job_id, .attempt_id = worker.value.attempt_id };
+    const restore: ApiHttpServer.RestoreCancellation = .{ .worker = server.restoreWorkerAuthority(), .job_id = worker.value.job_id, .attempt_id = worker.value.attempt_id };
     try std.testing.expectError(error.Timeout, server.driveStagedRestore(restore, worker.value.attempt_id, encoded));
     try std.testing.expectEqual(@as(usize, 1), fixture.deliveries);
     try std.testing.expectEqual(@as(usize, 0), fixture.rounds);
@@ -35150,7 +35332,7 @@ test "staged restore native target progress bypasses unrelated catalog reconcili
     defer resumed.deinit();
     try std.testing.expect(resumed.value.attempt_id > worker.value.attempt_id);
     try std.testing.expectEqual(worker.value.attempt_id, resumed.value.staging_attempt_id);
-    const retry: ApiHttpServer.RestoreCancellation = .{ .job_id = resumed.value.job_id, .attempt_id = resumed.value.attempt_id };
+    const retry: ApiHttpServer.RestoreCancellation = .{ .worker = server.restoreWorkerAuthority(), .job_id = resumed.value.job_id, .attempt_id = resumed.value.attempt_id };
 
     try std.testing.expectError(error.Timeout, server.driveStagedRestore(retry, resumed.value.staging_attempt_id, encoded));
     try std.testing.expectEqual(@as(usize, 2), fixture.deliveries);
@@ -67612,7 +67794,7 @@ test "api http server cluster overwrite restores from read-only repository witho
     server.cfg.node_config = null;
     var attempt_id: u64 = 0;
     var established = false;
-    try server.runRestoreJob(recovery_state.value.job_id, server.restore_leadership_term.load(.acquire), &attempt_id, &established);
+    try server.runRestoreJob(recovery_state.value.job_id, server.restoreWorkerAuthority(), &attempt_id, &established);
     try std.testing.expect(established);
     const finished = (try server.restore_job_store.loadCached(alloc, recovery_state.value.job_id)).?;
     defer alloc.free(finished);
@@ -67909,6 +68091,7 @@ test "api http server cluster restore rehydrates extension metadata" {
         pub fn restoreTable(
             ptr: *anyopaque,
             _: std.mem.Allocator,
+            _: api_operation.RequestContext,
             table_name: []const u8,
             location_uri_arg: []const u8,
             connection: []const u8,
@@ -68033,6 +68216,7 @@ test "api http server prefers metadata-owned restore over inline write-source re
         pub fn restoreTable(
             ptr: *anyopaque,
             _: std.mem.Allocator,
+            _: api_operation.RequestContext,
             table_name: []const u8,
             location_uri_arg: []const u8,
             connection: []const u8,
@@ -68171,6 +68355,7 @@ test "api http server does not retry authoritative metadata table-exists conflic
         pub fn restoreTable(
             ptr: *anyopaque,
             _: std.mem.Allocator,
+            _: api_operation.RequestContext,
             table_name: []const u8,
             location_uri_arg: []const u8,
             connection: []const u8,
@@ -68228,6 +68413,13 @@ test "api http server retries interrupted metadata restore publication" {
         attempts: usize = 0,
         transient: anyerror,
         refuses: usize,
+        first_deadline: ?u64 = null,
+        caller_deadline: ?u64 = null,
+
+        fn admit(raw: *const anyopaque) !void {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            if (self.attempts != 0) return error.DeadlineExceeded;
+        }
 
         fn iface(self: *@This()) StatusSource {
             return .{
@@ -68246,6 +68438,7 @@ test "api http server retries interrupted metadata restore publication" {
         pub fn restoreTable(
             ptr: *anyopaque,
             _: std.mem.Allocator,
+            request: api_operation.RequestContext,
             table_name: []const u8,
             location_uri: []const u8,
             connection: []const u8,
@@ -68258,6 +68451,12 @@ test "api http server retries interrupted metadata restore publication" {
             try std.testing.expectEqualStrings("test-backups", connection);
             try std.testing.expectEqualStrings("daily", artifact_backup_id);
             try std.testing.expectEqualStrings("daily", manifest.backup_id);
+            const deadline = request.deadline_ns orelse return error.MissingRestoreDeadline;
+            if (self.caller_deadline) |expected| try std.testing.expectEqual(expected, deadline);
+            if (self.first_deadline) |first| {
+                try std.testing.expectEqual(first, deadline);
+            } else self.first_deadline = deadline;
+            try request.ensureActive();
             self.attempts += 1;
             if (self.attempts <= self.refuses) return self.transient;
         }
@@ -68272,6 +68471,27 @@ test "api http server retries interrupted metadata restore publication" {
         defer server.deinit();
 
         const manifest = borrowedTestRestoreManifest("daily", "docs");
+        // Use a stricter caller limit and refuse a second dispatch through
+        // the caller's typed checkpoint.
+        source.caller_deadline = platform_time.monotonicNs() +| 10 * std.time.ns_per_s;
+        // Stop before a catalog replay, including an occupancy backoff.
+        // The first, unresolved dispatch still goes through intent resolution.
+        try std.testing.expectError(error.DeadlineExceeded, server.restoreMetadataTableWithRetry(
+            std.testing.allocator,
+            "docs",
+            "file:///backup",
+            "test-backups",
+            "daily",
+            &manifest,
+            .{
+                .deadline_ns = source.caller_deadline,
+                .cancellation = .{ .ptr = &source, .check_fn = RestoreSource.admit },
+            },
+        ));
+        try std.testing.expectEqual(@as(usize, 1), source.attempts);
+        source.attempts = 0;
+        source.caller_deadline = null;
+        source.first_deadline = null;
         try std.testing.expect(try server.restoreMetadataTableWithRetry(
             std.testing.allocator,
             "docs",
@@ -68279,8 +68499,35 @@ test "api http server retries interrupted metadata restore publication" {
             "test-backups",
             "daily",
             &manifest,
+            .{},
         ));
         try std.testing.expectEqual(source.refuses + 1, source.attempts);
+
+        // The exact same expiration signal cannot undo an acknowledged
+        // publication. A subsequent expired request must not dispatch.
+        source.first_deadline = null;
+        source.attempts = 0;
+        source.refuses = 0;
+        try std.testing.expect(try server.restoreMetadataTableWithRetry(
+            std.testing.allocator,
+            "docs",
+            "file:///backup",
+            "test-backups",
+            "daily",
+            &manifest,
+            .{ .cancellation = .{ .ptr = &source, .check_fn = RestoreSource.admit } },
+        ));
+        try std.testing.expectError(error.DeadlineExceeded, RestoreSource.admit(&source));
+        try std.testing.expectError(error.DeadlineExceeded, server.restoreMetadataTableWithRetry(
+            std.testing.allocator,
+            "docs",
+            "file:///backup",
+            "test-backups",
+            "daily",
+            &manifest,
+            .{ .deadline_ns = 0 },
+        ));
+        try std.testing.expectEqual(@as(usize, 1), source.attempts);
     }
 }
 
@@ -68375,9 +68622,40 @@ test "distributed restore verifies Go portable artifact bytes before metadata pu
         &location,
         &manifest,
         null,
+        .none,
     );
 
     try std.testing.expectEqual(backups_api.ArtifactIntegrityMode.declared, manifest.artifact_integrity_mode);
+    const Admission = struct {
+        checks: usize = 0,
+        stop: ?usize = null,
+
+        fn check(raw: *const anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            self.checks += 1;
+            if (self.stop == self.checks) return error.DeadlineExceeded;
+        }
+    };
+    var admission: Admission = .{};
+    const token = CancellationToken{ .ptr = &admission, .check_fn = Admission.check };
+    var cache: backups_api.ArtifactVerificationCache = .{};
+    defer cache.deinit(alloc);
+    // Calibrate the last owner checkpoint for one cold verification and
+    // then for a hit. Neither stopping point can silently admit the shard.
+    for ([_]bool{ false, true }) |warm| {
+        admission = .{};
+        try server.admitExternalRestoreArtifactIntegrity(std.testing.io, std.testing.io, &location, &manifest, &cache, token);
+        try std.testing.expectEqual(@as(usize, 1), cache.entries.count());
+        try std.testing.expect(admission.checks > 1);
+        if (!warm) cache.deinit(alloc);
+        admission = .{ .stop = admission.checks };
+        try std.testing.expectError(error.DeadlineExceeded, server.admitExternalRestoreArtifactIntegrity(std.testing.io, std.testing.io, &location, &manifest, &cache, token));
+        try std.testing.expectEqual(@as(usize, @intFromBool(warm)), cache.entries.count());
+        try server.admitExternalRestoreArtifactIntegrity(std.testing.io, std.testing.io, &location, &manifest, &cache, .none);
+    }
+    const expired: api_operation.RequestContext = .{ .deadline_ns = 0 };
+    try std.testing.expectEqual(@as(public_table_http.TableApi.ExecuteRestoreError, error.DeadlineExceeded), ApiHttpServer.restoreAdmissionInterruption(expired, error.Canceled));
+    try std.testing.expectEqual(@as(public_table_http.TableApi.ExecuteRestoreError, error.Canceled), ApiHttpServer.restoreAdmissionInterruption(.{}, error.Canceled));
     try std.testing.expectEqual(@as(u64, "portable-artifact".len), manifest.shards[0].artifact_size_bytes);
     try std.testing.expectEqual(@as(usize, 64), manifest.shards[0].artifact_sha256.len);
     try std.Io.Dir.cwd().writeFile(std.testing.io, .{
@@ -68390,6 +68668,7 @@ test "distributed restore verifies Go portable artifact bytes before metadata pu
         &location,
         &manifest,
         null,
+        .none,
     ));
 }
 
@@ -68437,7 +68716,7 @@ test "legacy cluster restore pins child manifests under an unchanged aggregate" 
     defer alloc.free(fresh.bindings);
     defer alloc.free(fresh.recovery_manifests_json);
     try std.testing.expect(!std.mem.eql(u8, &pinned.digest, &fresh.digest));
-    try std.testing.expectError(error.BackupArtifactIntegrityMismatch, ApiHttpServer.readLegacyRestoreChild(&pinned.bindings[0], alloc, &location, child.backup_id, child.backup_id));
+    try std.testing.expectError(error.BackupArtifactIntegrityMismatch, ApiHttpServer.readLegacyRestoreChild(&pinned.bindings[0], alloc, &location, child.backup_id, child.backup_id, .none));
     const table_names = &.{ "docs", "pending" };
     try std.testing.expectError(error.BackupArtifactIntegrityMismatch, server.verifyPendingLegacyRestoreChildren(alloc, &location, &after, table_names, null, pinned.bindings, &.{}, null, null));
     try std.Io.Dir.cwd().deleteFile(io, path);
@@ -68513,11 +68792,16 @@ test "owned restore verifies declared artifact identity instead of accepting sta
             true,
             &manifest,
             null,
+            .none,
         ),
     );
 }
 
 test "cluster restore repository errors preserve operational failure semantics" {
+    try std.testing.expectEqual(
+        @as(cluster_api_http.ClusterApi.ExecuteRestoreError, error.Cancelled),
+        ApiHttpServer.mapClusterRestoreRepositoryError(error.Canceled),
+    );
     try std.testing.expectEqual(
         @as(cluster_api_http.ClusterApi.ExecuteRestoreError, error.InvalidRequest),
         ApiHttpServer.mapClusterRestoreRepositoryError(error.SyntaxError),
@@ -78908,7 +79192,7 @@ test "native backup repository publishes only complete current encrypted capture
             .source = pinned_source.source,
             .destination_policy_id = @splat(7),
             .manifest_policy = pinned_source.manifest_policy,
-        });
+        }, .{ .worker = server.restoreWorkerAuthority(), .job_id = completed_job.job_id, .attempt_id = completed_job.attempt_id });
         const invalid_cursor: replay.Position = .{ .object = partial.object, .row = 3 };
         try std.testing.expectError(error.InvalidBackupReplayPosition, server.replayNativeBackupDestinationRange(a, &recovered, 8, 0, keyring_path, invalid_cursor, .{ .setting_admin = true }));
         fixture.wrong_restore_bounds = true;

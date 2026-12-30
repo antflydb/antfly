@@ -26680,6 +26680,13 @@ fn forwardedTableBackupRequestAlloc(
     }, .{})});
 }
 
+fn allowsHostedBackupFanout(control: backups_api.BackupOperationControl) bool {
+    // A check-only parent must stay on the request owner. The serial loop
+    // runs its fallible checkpoint at every range and before each dispatch.
+    const parent = control.cancellation;
+    return parent.ptr == null or parent.check_fn == null or parent.is_cancelled_fn != null;
+}
+
 fn selectHostedBackupFanoutError(result_slots: anytype, workers: anytype, await_err: ?anyerror) ?anyerror {
     // A may-have-committed sibling must dominate a deterministic pre-send
     // failure, otherwise the coordinator could delete an attempt whose remote
@@ -28602,7 +28609,7 @@ pub const HostedProvisionedTableWriteSource = struct {
         defer table_router.freeGroupRoutes(alloc, routes);
 
         const io_impl = if (self.backend_runtime) |runtime| runtime.apiIoImpl() else null;
-        if (io_impl == null or ranges.len <= 1) {
+        if (io_impl == null or ranges.len <= 1 or !allowsHostedBackupFanout(control)) {
             for (ranges, routes, 0..) |range, route, i| {
                 shards[i] = try self.fetchHostedBackupRangeFromRoute(alloc, route, range, table_name, body, fence, control);
                 initialized += 1;
@@ -28622,8 +28629,9 @@ pub const HostedProvisionedTableWriteSource = struct {
 
                 fn isCancelled(raw: *const anyopaque) bool {
                     const queue: *const @This() = @ptrCast(@alignCast(raw));
+                    const parent = queue.parent_control.cancellation;
                     return queue.stopped.load(.acquire) or
-                        queue.parent_control.cancellation.isCancelled();
+                        (parent.is_cancelled_fn != null and parent.isCancelled());
                 }
 
                 fn childControl(queue: *@This()) backups_api.BackupOperationControl {
@@ -36066,6 +36074,40 @@ fn consumerTests() type {
             catalog.metadata_incarnation = "0123456789abcdef0123456789abcdef".*;
             catalog.table_id = 8;
             try std.testing.expectError(error.CatalogChanged, resolveFencedBackupGroup(catalog.iface(), "docs", fence, null));
+        }
+
+        test "hosted backup fanout keeps check-only range admission on the owner" {
+            const Owner = struct {
+                checks: usize = 0,
+                stopped: bool = false,
+
+                fn renew(raw: *const anyopaque) !void {
+                    const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+                    self.checks += 1;
+                    if (self.checks > 1) return error.Forbidden;
+                }
+
+                fn probe(raw: *const anyopaque) bool {
+                    const self: *const @This() = @ptrCast(@alignCast(raw));
+                    return self.stopped;
+                }
+            };
+            const t = std.testing;
+            var owner = Owner{};
+            var control = backups_api.BackupOperationControl{ .deadline_ns = std.math.maxInt(u64) };
+            try t.expect(allowsHostedBackupFanout(control));
+            control.cancellation = .{ .ptr = &owner, .check_fn = Owner.renew };
+            try t.expect(!allowsHostedBackupFanout(control));
+            try t.expectEqual(@as(usize, 0), owner.checks);
+            try control.ensureActive();
+            try t.expectError(error.Forbidden, control.ensureActive());
+
+            control.cancellation.is_cancelled_fn = Owner.probe;
+            try t.expect(allowsHostedBackupFanout(control));
+            try t.expect(!control.token().isCancelled());
+            owner.stopped = true;
+            try t.expect(control.token().isCancelled());
+            try t.expectEqual(@as(usize, 2), owner.checks);
         }
 
         test "hosted backup fanout makes ambiguous publication dominate ordered failures" {

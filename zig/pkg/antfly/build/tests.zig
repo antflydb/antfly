@@ -1723,15 +1723,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .target = target,
         .optimize = optimize,
     });
-    antfly_imports.configureRuntimeContracts(common_http_test_mod);
-    antfly_imports.storage_boundary.configureSources(common_http_test_mod, false, false);
-    common_http_test_mod.addImport("raft_engine", raft_engine_mod);
-    common_http_test_mod.addImport("antfly_platform", platform_mod);
-    common_http_test_mod.addImport("antfly_hash", hash_mod);
-    common_http_test_mod.addImport("httpx", httpx_mod);
-    common_http_test_mod.addImport("vopr", vopr_mod);
+    // Round-trip listener fixtures call the real Raft snapshot receiver,
+    // including its managed apply dependencies. Compile the HTTP owners with
+    // the server test imports without selecting unrelated storage test suites.
+    test_imports.configure(b, common_http_test_mod, true);
+    common_http_test_mod.addImport("antfly_openapi_specs", antfly_imports.embedded_openapi);
     const common_http_tests = b.addTest(.{
         .root_module = common_http_test_mod,
+        .filters = &.{ "common.http.", "common.threaded_connect_io.", "common.runtime_lifecycle." },
         .test_runner = .{
             .path = b.path("pkg/antfly-embedded/src/test_runner.zig"),
             .mode = .simple,
@@ -4595,6 +4594,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "file replica catalog persists the metadata-issued initial FK root generation",
             "replica catalog rejects invalid backup restore authority and integrity bindings",
             "restore binding pins the authenticated native generation manifest",
+            "portable restore staging honors cancellation and retries from an intact repository",
             "prepared native restore repair reuses target backend admission",
             "backup restore bootstrap adopts an exact imported generation while repair holds a reader",
         },
@@ -8216,6 +8216,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "standalone native TRUNCATE external FK and graph publish after restart",
             "standalone ordinary FK publication uses durable native receipts after restart",
             "standalone public SQL CASCADE retires mutual FK owners",
+            "standalone table restore admission observes cancellation",
             "standalone SQL prepared transactions preserve node-zero ownership and row decisions across cold reopen",
             "standalone ordinary schema migration never acquires native FK ownership",
             "standalone canceled initial self FK retires exact private owners after restart",
@@ -8224,6 +8225,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .max_rss = @as(usize, if (target.result.os.tag == .macos) 18 else 7) * 1024 * 1024 * 1024,
     });
+    // The public CASCADE and cold-recovery fixture holds multiple native
+    // owners on its Debug call stack, beyond the macOS main thread default.
+    if (optimize == .debug) standalone_initial_fk_tests.stack_size = 32 * 1024 * 1024;
     const standalone_sql_prepared_run = b.addRunArtifact(standalone_initial_fk_tests);
     standalone_sql_prepared_run.addArgs(&.{ "--test-filter", "standalone SQL prepared transactions preserve node-zero ownership and row decisions across cold reopen", "--require-no-skips" });
     b.step("antfly-standalone-sql-prepared-test", "Verify public standalone prepared rows, local ownership and complete cold resolution").dependOn(&standalone_sql_prepared_run.step);
