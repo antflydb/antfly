@@ -20479,6 +20479,8 @@ pub const Node = struct {
         // The compiled runtime owns numerical KV. Outer request storage only
         // coordinates logical positions and must not allocate a second mirror.
         if (effective_compiled_partition_backend == .metal and effective_compiled_attachment_target == .whole_model) pool_config.store_cpu_bytes = false;
+        // Planned steps read the paged storage through device views only.
+        if (backend_kind == .metal and @import("../execution/decoder_routes.zig").plannedDecodeRequested(gpt_config)) pool_config.store_cpu_bytes = false;
 
         var prompt_cache: ?*runtime.kv.prompt_cache.PromptPrefixCache = null;
         var active_kv_manager: *runtime.kv.manager.KvManager = &kv_manager;
