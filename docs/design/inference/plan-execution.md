@@ -20466,3 +20466,78 @@ next is a model-lifetime device copy of the tower's weights:
   `ANTFLY_INFERENCE_CUDA_GEMMA4_VISION_COMPACT_WEIGHTS` fold to their
   defaults, and the GB10-only keys move to shape keys.
 - DiffusionGemma (D1/D2/D3) and EmbeddingGemma 2 (E1/E2).
+
+## Gemma 4 E2B and E4B media on planned prefill, 2026-12-30
+
+Branch `plan-2106-mediaprefill`, on `plan-2106-gemma4-vision` b5d16127f0.
+Image, audio and video requests for E2B and E4B on Metal now take planned
+prefill chunks and planned decode, like their text. The prepared media
+runtime, the decoder runtime's shared-KV prefill and the live executor no
+longer serve these two models.
+
+**The entry** (d5a118baad). It is shared with A4B (agent aacfe1cd82b125181)
+and replaces `decoder_gated_runtime.forwardFinalHiddenRowsFromEmbeddings`.
+- `gpt.plainKvPrefill` takes a `PlainKvPrefillInput`: either token ids, or
+  a chunk of the prompt's assembled rows. Those rows are the text embeddings
+  with the projected image, video or audio rows already in place
+  (`gemma3_mm.PreparedPrompt.input_embeddings`), plus each row's per-layer
+  embedding id. A model without per-layer embeddings ignores the ids.
+- `plannedPrefillChunk` slices the chunk's rows and adopts them under one
+  role (`gpt-plain-prefill-rows`). Equal chunks of any prompt therefore
+  replay one recording. The step key adds whether the chunk reads rows, and
+  how many visible spans reach it.
+- `executePreparedMultimodalPrefill` runs the text route's chunk cursor
+  (`executePrefill`) over these rows whenever `plannedMediaPrefillServes`
+  holds. A chunk ends before a visible span it would split. A span longer
+  than the chunk size widens the chunk that starts it to the whole span
+  (`ChunkCursor.widen_rows`, 8e45564e0f), as A4B's 1120-token images need.
+- Visible spans (image rows that see each other on sliding layers; A4B
+  only) travel with the attention call, not as decoder-region state.
+  `DecodeContext.visible_spans` reaches `PlainKvCache.attend`, then
+  `cacheAppendAttentionVisible`, then a new `cacheAppendAttentionSpans`
+  entry. The spans are host data of the step, so a replay takes each
+  request's spans.
+  - Metal implements the entry by setting the paged slot encoder's span
+    table around one `cacheAppendAttentionOp` encode
+    (`cache_attention_visible_spans`).
+  - A layer that cannot apply spans returns `UnsupportedOperation` instead
+    of dropping them.
+
+**Identity.** Generated token ids match the prepared runtime exactly, for
+E2B and E4B, on every case. Run on stinkbug, ReleaseFast dev-cli, 128
+tokens, greedy. The cases:
+- one image (285 prompt tokens);
+- four images (1101 tokens, two planned chunks on E2B);
+- 5 s audio;
+- 30 s audio (752 tokens);
+- video (`clip.mp4`).
+
+After the deletions, pf-bin12 gives the same ids again.
+
+**Timing** (stinkbug M4 Max, ReleaseFast dev-cli pf-bin11, both arms in one
+binary: plan is the default, prepared is the old route forced with
+`ANTFLY_INFERENCE_METAL_PREPARED_MEDIA_RUNTIME=1`. Each row is the median of
+three interleaved rounds after a discarded warm-up round; every run was
+under `mac-build-slot --timing`. Tower ms is the same work on both arms;
+prefill ms; decode tok/s; peak footprint MiB):
+
+| Case | plan: tower / prefill / decode / peak | prepared: tower / prefill / decode / peak |
+|---|---|---|
+| E2B 1 image | 276 / 74 / 146.4 / 793 | 273 / 83 / 148.6 / 923 |
+| E2B 4 images | 728 / 182 / 145.6 / 841 | 729 / 208 / 144.9 / 974 |
+| E2B audio 5 s | 26 / 58 / 148.9 / 755 | 26 / 69 / 148.9 / 820 |
+| E2B audio 30 s | 71 / 130 / 148.3 / 805 | 71 / 151 / 148.5 / 946 |
+| E2B video | 449 / 113 / 150.2 / 820 | 451 / 137 / 149.5 / 947 |
+| E4B 1 image | 273 / 186 / 87.0 / 1039 | 276 / 205 / 86.8 / 1156 |
+| E4B 4 images | 731 / 550 / 84.9 / 1164 | 730 / 617 / 85.5 / 1304 |
+| E4B audio 5 s | 26 / 131 / 83.8 / 997 | 28 / 149 / 86.4 / 1058 |
+| E4B audio 30 s | 72 / 388 / 86.2 / 1077 | 71 / 437 / 86.8 / 1257 |
+| E4B video | 449 / 333 / 87.4 / 1084 | 449 / 377 / 87.7 / 1256 |
+
+What the table shows:
+- Planned prefill is 7–21% faster in every case.
+- Peak memory is 60–180 MiB lower in every case.
+- Decode is within 1% except two short runs, E2B one image (−1.5%) and E4B
+  5 s audio (14 tokens, −3%). That is planned decode's known first-step
+  warm-up, which text has too. Time to first token and the end-to-end total
+  are equal or better in every row.
