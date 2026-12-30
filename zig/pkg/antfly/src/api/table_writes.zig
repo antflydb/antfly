@@ -7099,10 +7099,9 @@ pub const ProvisionedTableWriteSource = struct {
         indexes_digest: [std.crypto.hash.sha2.Sha256.digest_length]u8,
         schema_json: []u8,
         topology: metadata_api.CatalogTableTopology,
-        // Every catalog group at capture time. The topology digest proves this
-        // set is still current; retaining the ids lets the worker separately
-        // prove that the live router-owned subset has not changed.
-        catalog_group_ids: []u64,
+        // Only these groups publish into this transition. The topology
+        // digest above still covers every range, including remote placements.
+        handoff_group_ids: []u64,
         groups: []StructuralReconcileGroup,
         pending_group_indexes: std.ArrayListUnmanaged(usize),
         cursor: usize = 0,
@@ -7110,7 +7109,7 @@ pub const ProvisionedTableWriteSource = struct {
         pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
             for (self.groups) |*group| group.deinit(alloc);
             alloc.free(self.groups);
-            alloc.free(self.catalog_group_ids);
+            alloc.free(self.handoff_group_ids);
             alloc.free(self.indexes_json);
             alloc.free(self.schema_json);
             self.pending_group_indexes.deinit(alloc);
@@ -19578,6 +19577,19 @@ pub const ProvisionedTableWriteSource = struct {
         request.prepared = false;
     }
 
+    fn revalidateStructuralPlan(
+        self: *ProvisionedTableWriteSource,
+        alloc: std.mem.Allocator,
+        request: *StructuralReconcileRequest,
+    ) !bool {
+        if (try self.structuralReconcilePlanStillCurrent(alloc, request.table_name, &request.plan.?)) return true;
+        // Retract provisional acknowledgements before recapturing the plan.
+        // Placement can change even when a replacement reuses a group ID.
+        if (request.index_name) |index_name| try self.renewTargetedStructuralFence(request.table_name, index_name);
+        self.resetStructuralReconcilePlan(request, alloc);
+        return false;
+    }
+
     fn reconcileTableStructureStep(
         self: *ProvisionedTableWriteSource,
         alloc: std.mem.Allocator,
@@ -19597,22 +19609,14 @@ pub const ProvisionedTableWriteSource = struct {
         // One whole-table ReadIndex fence admits each bounded quantum. Runtime
         // observations remain owned and invisible until a second whole-table
         // fence accepts every mutation completed by this quantum.
-        if (!try self.structuralReconcilePlanStillCurrent(alloc, request.table_name, &request.plan.?)) {
-            self.resetStructuralReconcilePlan(request, alloc);
-            return .blocked;
-        }
+        if (!try self.revalidateStructuralPlan(alloc, request)) return .blocked;
         if (request.index_name) |index_name| {
-            var requested_group_ids: [1]u64 = undefined;
-            const expected_group_ids: []const u64 = if (request.plan.?.requested_group_id) |group_id| blk: {
-                requested_group_ids[0] = group_id;
-                break :blk requested_group_ids[0..];
-            } else request.plan.?.catalog_group_ids;
             try self.bindTargetedStructuralExpectation(
                 alloc,
                 request.table_name,
                 index_name,
                 request.plan.?.indexes_json,
-                expected_group_ids,
+                request.plan.?.handoff_group_ids,
             );
         }
 
@@ -19741,13 +19745,7 @@ pub const ProvisionedTableWriteSource = struct {
             // completion can hand off authority. Superseding the status token
             // retracts acknowledgements collected under the obsolete group
             // set (including a replacement which reused the numeric group).
-            if (attempted != 0 and
-                !try self.structuralReconcilePlanStillCurrent(alloc, request.table_name, &request.plan.?))
-            {
-                try self.renewTargetedStructuralFence(request.table_name, index_name);
-                self.resetStructuralReconcilePlan(request, alloc);
-                return .blocked;
-            }
+            if (attempted != 0 and !try self.revalidateStructuralPlan(alloc, request)) return .blocked;
             if (request.plan.?.pending_group_indexes.items.len == 0) return .complete;
             if (!made_progress and waiting_for_acknowledgement) return .accepted_waiting;
             return if (made_progress) .yielded else .blocked;
@@ -19834,15 +19832,11 @@ pub const ProvisionedTableWriteSource = struct {
             // transfer between them must not let the predecessor publish an
             // authoritative acknowledgement for the new serving owner.
             if (!self.exactActivationOwnershipCurrent(request.*)) return .discarded;
-            const plan = &request.plan.?;
-            const plan_current = self.structuralReconcilePlanStillCurrent(alloc, request.table_name, plan) catch |err| {
+            const plan_current = self.revalidateStructuralPlan(alloc, request) catch |err| {
                 self.resetStructuralReconcilePlan(request, alloc);
                 return err;
             };
-            if (!plan_current) {
-                self.resetStructuralReconcilePlan(request, alloc);
-                return .blocked;
-            }
+            if (!plan_current) return .blocked;
             publishStructuralRuntimeObservations(
                 self,
                 request.table_name,
@@ -19964,8 +19958,6 @@ pub const ProvisionedTableWriteSource = struct {
             for (owned_groups.items) |*group| group.deinit(alloc);
             owned_groups.deinit(alloc);
         }
-        var catalog_group_ids = std.ArrayListUnmanaged(u64).empty;
-        errdefer catalog_group_ids.deinit(alloc);
         var local_groups = if (requested_group_id == null and self.structural_reconcile_dispatcher == null)
             try self.localStructuralGroups(alloc, &snapshot, table)
         else
@@ -19973,7 +19965,6 @@ pub const ProvisionedTableWriteSource = struct {
         defer if (local_groups) |*groups| groups.deinit(alloc);
         for (snapshot.ranges) |range| {
             if (range.table_id != table.table_id) continue;
-            try catalog_group_ids.append(alloc, range.group_id);
             if (requested_group_id != null and requested_group_id.? != range.group_id) continue;
             if (activation_target) |target| {
                 if (range.group_id != target.group_id) continue;
@@ -19994,9 +19985,9 @@ pub const ProvisionedTableWriteSource = struct {
                 return lhs.range.group_id < rhs.range.group_id;
             }
         }.lessThan);
-        const all_group_ids = try catalog_group_ids.toOwnedSlice(alloc);
-        errdefer alloc.free(all_group_ids);
-        std.mem.sort(u64, all_group_ids, {}, std.sort.asc(u64));
+        const handoff_group_ids = try alloc.alloc(u64, groups.len);
+        errdefer alloc.free(handoff_group_ids);
+        for (groups, handoff_group_ids) |group, *id| id.* = group.range.group_id;
 
         var pending_group_indexes = std.ArrayListUnmanaged(usize).empty;
         errdefer pending_group_indexes.deinit(alloc);
@@ -20013,7 +20004,7 @@ pub const ProvisionedTableWriteSource = struct {
             .indexes_digest = indexes_digest,
             .schema_json = schema_json,
             .topology = metadata_api.catalogTableTopology(table.table_id, snapshot.ranges),
-            .catalog_group_ids = all_group_ids,
+            .handoff_group_ids = handoff_group_ids,
             .groups = groups,
             .pending_group_indexes = pending_group_indexes,
         };
@@ -36208,6 +36199,18 @@ fn consumerTests() type {
             try std.testing.expect(cache.targetedIndexAuthorityHandedOff("docs", "vec", replacement));
             fake.busy = false;
             try std.testing.expectEqual(.complete, try source.reconcileTableGroupStructureWithRuntime(alloc, 7002, "docs", metadata, &observations));
+
+            // A dispatcher can contact every placement. An explicit resident
+            // command owns just its named group. Both retain the table fence.
+            var dispatcher: HostedStructuralActivationCapture = .{};
+            _ = source.withStructuralReconcileDispatcher(dispatcher.iface());
+            var full = (try source.captureStructuralReconcilePlan(alloc, "docs")).?;
+            defer full.deinit(alloc);
+            try std.testing.expectEqualSlices(u64, &.{ 7001, 7002 }, full.handoff_group_ids);
+            var one = (try source.captureStructuralReconcilePlanTarget(alloc, "docs", 7001, null)).?;
+            defer one.deinit(alloc);
+            try std.testing.expectEqualSlices(u64, &.{7001}, one.handoff_group_ids);
+            try std.testing.expectEqualDeep(full.topology, one.topology);
         }
 
         test "graph metric group action envelope is typed and versioned" {
@@ -40640,7 +40643,7 @@ fn consumerTests() type {
                 .indexes_digest = undefined,
                 .schema_json = undefined,
                 .topology = undefined,
-                .catalog_group_ids = &.{},
+                .handoff_group_ids = &.{},
                 .groups = &groups,
                 .pending_group_indexes = pending,
             };
