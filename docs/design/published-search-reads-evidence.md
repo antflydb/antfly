@@ -37,6 +37,13 @@ barriers. Only a confirmed, anonymous write-level PREPARE can use
 later operation absence in the same registry as proof of handoff.
 A missing PREPARE reply cannot establish that proof.
 
+On ece91eda8a all 236 participant checks passed, including the
+previously failing lost resolution. This test used a confirmed PREPARE.
+The lost PREPARE and lost final acknowledgment cases need separate
+coverage. A resolved record can prove indexing, even when the caller
+cannot observe retirement. An unavailable receipt cannot turn an unknown
+decision into a successful write.
+
 The separate DAG reopen group passed 9 of 10 on 711cd51df3. Reopening a
 promoted graph failed with `ArtifactRepairRequired` on afc7a2406a as
 well. On 859ce23631 the checkpoint still named the prior definition.
@@ -44,6 +51,15 @@ A policy-only change must preserve the physical replay prefix while
 rebinding the configuration in the catalog transaction. On 580ff9f6b9
 all ten checks passed, including rollback with an unrelated checkpoint,
 replay of outstanding work on reopen and an identity-preserving restore.
+
+The eleventh case on ece91eda8a failed. A repaired graph also has
+an immutable `READY` manifest. Changing the checkpoint alone leaves
+the manifest bound to the preceding definition. On 9c813fb639 the
+promotion records the selected manifest's original identity in the
+receiver's configuration transaction. Keep the original generation
+immutable. A subsequent repair that rolls back must recover both
+the predecessor root and the exact cursor belonging to that root.
+Test an altered manifest separately from an ordinary policy change.
 
 ### Inference-free clients
 
@@ -53,6 +69,18 @@ The matching grepaf run passed 51 Zig tests, 13 Python tests and
 34 top-level Go tests with no skips. These are synthetic provider and
 authorization checks. Live consent, search and revocation still require
 the managed environment.
+
+### Ready readers and close delivery
+
+The ranked cohort control on 89b81c4805 failed two of 170 tests.
+When a remote and local owner tied at the lowest published frontier,
+the waiter missed its eligible local notification. A delayed retry also
+won before an eligible sibling in the close worker. Both passed on
+4a2635c349, along with the other 168 tests in `antfly-api-ranked-cohort-test`.
+These checks establish wakeup and ordering behavior. Measure the impact
+on read and commit latency independently. For the follow-up, require
+that repeated unproductive notifications cannot spin and a yielded
+vote cannot jump ahead of a waiting retry.
 
 ### Timer control
 
