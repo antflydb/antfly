@@ -19231,3 +19231,31 @@ the eager arm.
   unbiased requests unchanged against the current planned decode.
 
 **Not done.** Everything above is design; nothing is implemented yet.
+
+## DiffusionGemma: the planned forward is the only text forward, 2026-12-30
+
+The resident hand-built text forward is deleted, along with its switches, the CUDA reference router and the rotary sources. In `diffusion_gemma.zig` that took the file from 3,596 lines to 1,336; the deletion commit removes 3,418 lines in all.
+
+The planned forward now covers every case the resident one served:
+- **Any CUDA device.** The BF16 expert banks are on the device on any compute capability. Before, they were gated by the SM 12.1 resident-text qualification. A qualified device also loads the resident BF16 text weights; any other device loads F32 projections.
+- **Load admission short of the banks.** The admission plan charges the uploaded banks first. Where that can't be funded, a coherent device (SM 12.1 with pageable addresses) maps the banks from the GGUF as host pages (`session_loader.reserveLoadPlan`, the CLI's `runDiffusionText`). This is now automatic; `ANTFLY_DIFFUSIONGEMMA_CUDA_MAPPED_EXPERT_SOURCE` and `..._RESIDENT_EXPERT_SOURCE` are gone.
+- **Refused cases.** A discrete GPU that can't fund the banks is refused with the bytes it needs. Host-streamed routed experts in `moeRoutedExperts` are requested from the MoE owner. A non-BF16 expert checkpoint (the q8_0-expert export, which failed qualification) is refused with `UnsupportedDiffusionBackend`.
+
+Measured on the GB10, exclusive priority lane, no gate window, ReleaseFast pruned dev CLI (`antfly-inference-dev diffusion_gemma generate`), 14-token prompt. Each pass is a 256-row refinement pass, steady state. All "new" rows run the planned forward; the base fallback row is the resident forward.
+
+| Arm | Path | Pass, s | Prefill replay, s | Load, s |
+|---|---|---|---|---|
+| Base 2ad8251590, default | planned | 0.168–0.184 | 0.141–0.153 | 117 |
+| New, default (resident text, uploaded banks) | planned | 0.162–0.163 | 0.141–0.153 | 115 |
+| New, unqualified (F32 projections, uploaded banks) | planned | 0.305–0.336 | 0.22–0.24 | 125 |
+| New, unfunded (resident text, mapped banks) | planned | 0.171–0.172 | 0.146–0.152 | 58 |
+| Base fallback: no banks, mapped GGUF (unqualified or unfunded load) | resident | 3.58 | 18.7 (cold) | 18.5 |
+
+The full 256-token loop took the same number of passes on base planned, new default and new mapped (45). Unqualified is slow in the full loop, at about 7.8 s a pass. The phase trace attributes that to the host self-conditioning projection (`projectSignalWithControl`'s F32 `primDotGeneral` over the 262,144-word vocabulary) plus host sampling. Both are gated on resident text, and the old fallback paid the same cost. Moving conditioning into the planned refine forward is follow-up work on plan-2106-dg-conditioning.
+
+Metal (laptop, identity only, under load): with the chat-template prompt, the new planned forward's first-pass argmax ids equal the deleted resident forward's at all 256 positions ("The capital of France is Paris."). Base's dev CLI, which ran the planned forward after the resident one in one process, gave different ids. That points to state the two forwards shared, which is now gone. It was not investigated further.
+
+Not done:
+- CUDA chat-prompt identity (first-pass argmax and full-loop text, all arms) is queued behind a gate window.
+- The pruned CUDA diffusion tests are queued.
+- The served A/B was not run.
