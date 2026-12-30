@@ -1594,6 +1594,12 @@ test "distributed txn fresh graph admission reuses one cut and reconciles a lost
         probe.records = &.{};
         probe.reads = 0;
         try std.testing.expectError(error.CommitDecisionUnknown, reconcileDelivery(&source, a, plan, owner, first));
+        // A failed read and a stale prepared owner both lack a handoff proof.
+        try std.testing.expectError(error.CommitDecisionUnknown, reconcileDelivery(&source, a, plan, owner, prepared));
+        probe.reads = 0;
+        var stale = prepared;
+        stale.identity.plan_digest = @splat(5);
+        try std.testing.expectError(error.CommitDecisionUnknown, reconcileDelivery(&source, a, plan, owner, stale));
         probe.reads = 0;
         if (level == .write) {
             try std.testing.expectEqualDeep(winner, (try reconcileDelivery(&source, a, plan, owner, prepared)).committed);
@@ -1675,7 +1681,7 @@ const RecoveryObservation = union(enum) {
 fn observeFailure(source: *Registry, a: A, plan: constraints.Plan, owner: registry.Owner, preparation_error: ?anyerror) !RecoveryObservation {
     const cut = source.snapshot(a, plan.lookup(owner.operation_id)) catch return error.CommitDecisionUnknown;
     if (!std.mem.eql(u8, &owner.metadata_incarnation, &std.fmt.bytesToHex(cut.incarnation, .lower))) return error.CommitDecisionUnknown;
-    if (cut.records.len > 1) return error.CommitDecisionUnknown;
+    if (cut.records.len > 1 or cut.receipts.len != 0) return error.CommitDecisionUnknown;
     if (cut.records.len == 1) {
         const record = cut.records[0];
         if (record.identity.matchesOwner(a, owner) catch return error.CommitDecisionUnknown)
@@ -1690,12 +1696,21 @@ fn reconcileDelivery(source: *Registry, scratch: A, plan: constraints.Plan, owne
     switch (try observeFailure(source, scratch, plan, owner, null)) {
         .resolved => |prior| return prior,
         .absent => {
-            // Only the committed handoff can remove a prepared auto-commit
-            // record. The retired visibility repair state remains unknown.
-            if (prepared.phase != .prepared or !prepared.identity.autoCommit()) return error.CommitDecisionUnknown;
+            // PREPARED binds a stateless operation to commit. Only completed
+            // handoff can remove it from a later operation read in this realm.
+            // A filtered claim lookup cannot prove removal, and removal alone
+            // cannot recover the repair bit for an index visibility barrier.
+            if (prepared.phase != .prepared or !prepared.identity.stateless()) return error.CommitDecisionUnknown;
+            prepared.validateOwned(scratch, owner) catch return error.CommitDecisionUnknown;
+            if (prepared.identity.graph_request == null and !plan.retainsOutcome() and prepared.identity.commit_sync_level == .write)
+                return .{ .committed = .{ .participant_count = prepared.participants.len } };
         },
-        .owned => |pending| if (pending.decision == null or pending.decision.?.status != .committed)
-            return error.CommitDecisionUnknown,
+        .owned => |pending| {
+            // Recovery can win the same resolution CAS after our PREPARE.
+            // Apply the same completion rules as successful foreground delivery.
+            if (distributed.statelessCommitOutcome(pending)) |outcome| return outcome;
+            if (pending.decision == null or pending.decision.?.status != .committed) return error.CommitDecisionUnknown;
+        },
     }
     return error.CommitPropagationIncomplete;
 }
