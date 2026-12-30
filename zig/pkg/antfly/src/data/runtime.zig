@@ -101248,10 +101248,12 @@ fn implementationTests() type {
             try std.testing.expect(std.mem.indexOf(u8, internal_resp.body, "\"record_format_version\"") != null);
 
             var health = HealthSource{ .data_server = &server };
-            var writer_buf: [262144]u8 = undefined;
-            var writer: std.Io.Writer = .fixed(&writer_buf);
-            try health.metricsWriter().writeMetrics(&writer);
-            const metrics = writer.buffered();
+            // A full scrape includes process-wide metrics and a series per slot.
+            // Its size depends on prior activity as well as this capture fixture.
+            var writer: std.Io.Writer.Allocating = .init(alloc);
+            defer writer.deinit();
+            try health.metricsWriter().writeMetrics(&writer.writer);
+            const metrics = writer.writer.buffered();
             try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_runtime_configured 1\n") != null);
             try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_primary_slot_count 4\n") != null);
             try std.testing.expect(std.mem.indexOf(u8, metrics, "antfly_standby_primary_retention_retained_age_ns 0\n") != null);
@@ -101797,13 +101799,30 @@ fn implementationTests() type {
                     const contract_to_clean = record_to_clean.table_contract;
                     const receiver_group = record_to_clean.receiver_group_id;
                     for (0..32) |_| {
+                        // Bind cleanup to the leader term and replica that
+                        // selected the guards, just as runGraphCleanupJob does.
+                        const authority = try node.acquireLocalRaftWork(receiver_group);
                         var batch = prepared: {
                             const owner = try node.leaseTransitionDbForTableGroup(receiver_group, contract_to_clean, .target, .exact);
                             defer owner.release();
                             break :prepared try owner.db.prepareGraphEndpointCleanupBatch(node.alloc);
                         } orelse return;
                         defer batch.deinit();
-                        try node.proposeRaftBatchGroup(node.alloc, receiver_group, contract_to_clean.table_name, batch.request(), .{ .discovery = .cached });
+                        const request = batch.request();
+                        if (request.containsOrdinaryRows()) {
+                            try std.testing.expectError(error.InvalidCatalogRouteFence, node.proposeRaftBatchGroup(
+                                node.alloc,
+                                receiver_group,
+                                contract_to_clean.table_name,
+                                request,
+                                .{ .discovery = .cached },
+                            ));
+                        }
+                        try node.proposeRaftBatchGroup(node.alloc, receiver_group, contract_to_clean.table_name, request, .{
+                            .discovery = .cached,
+                            .required_local_work = authority,
+                            .allow_remote_forward = false,
+                        });
                     }
                     return error.VoprGraphCleanupDidNotConverge;
                 }
