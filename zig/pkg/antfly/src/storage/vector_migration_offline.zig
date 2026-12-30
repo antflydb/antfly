@@ -456,66 +456,92 @@ test "source vector migration copy crash model loses unsynced intermediate direc
 }
 
 test "source vector migration copy resumes durable chunks after directory sync failure and power loss" {
+    const vopr = @import("vopr");
     const alloc = std.testing.allocator;
-    const bytes = "first-second-third";
     inline for (.{ "empty", "data" }) |name| {
         inline for (.{ "parent_failure", "parent_retry", "chunk_synced", "cursor_synced" }) |fault| {
-            var sim = try @import("vopr").vopr_io.VoprIo.init(.{});
+            var sim = try vopr.vopr_io.VoprIo.init(.{ .task_allocator = alloc });
             defer sim.deinit();
-            var vtable = sim.io().vtable.*;
-            vtable.fileSync = CopyCrashTest.sync;
-            const io = std.Io{ .userdata = &sim, .vtable = &vtable };
-            try fs.createDirPathPortable(io, "/live/indexes/model/runs");
-            const expected = if (std.mem.eql(u8, name, "empty")) "" else bytes;
-            var source = try std.Io.Dir.cwd().createFile(io, "/live/indexes/model/runs/" ++ name, .{});
-            try source.writeStreamingAll(io, expected);
-            try source.sync(io);
-            source.close(io);
-            try sim.files.syncNamespace(); // The fenced source predates copying.
-            try fs.createDirPathPortable(io, "/stage");
-            const entry = Entry{ .path = "indexes/model/runs/" ++ name, .size = expected.len };
-            var progress = Progress{ .job_id = "copy" };
-            var buffer: [6]u8 = undefined;
-            var verify: [6]u8 = undefined;
-            const fail_parent = std.mem.startsWith(u8, fault, "parent_");
-            CopyCrashTest.fail_directory = if (fail_parent) "/stage/indexes" else null;
-            CopyCrashTest.stop_at = if (std.mem.eql(u8, fault, "chunk_synced")) .chunk_synced else if (std.mem.eql(u8, fault, "cursor_synced")) .cursor_synced else null;
-            test_boundary = CopyCrashTest.stop;
-            defer {
-                test_boundary = null;
-                CopyCrashTest.fail_directory = null;
-                CopyCrashTest.stop_at = null;
-            }
-            try std.testing.expectError(if (fail_parent) error.InputOutput else error.InjectedMigrationCrash, copyChunk(alloc, io, "/live", "/stage", "/stage/" ++ progress_file, entry, &progress, &buffer, &verify));
-            CopyCrashTest.fail_directory = null;
-            CopyCrashTest.stop_at = null;
-            // Also retry without a crash: already-existing directories from a
-            // failed attempt must still be synced before publishing progress.
-            if (std.mem.eql(u8, fault, "parent_retry"))
-                try copyChunk(alloc, io, "/live", "/stage", "/stage/" ++ progress_file, entry, &progress, &buffer, &verify);
-            // Discard all volatile file data, directory entries and handles.
-            // Reload the acknowledged cursor after every subsequent chunk too.
-            while (true) {
-                try CopyCrashTest.crash(&sim);
-                progress = .{ .job_id = "copy" };
-                if (try exists(io, "/stage/" ++ progress_file)) {
-                    var saved = try readJson(Progress, alloc, io, "/stage/" ++ progress_file);
-                    defer saved.deinit();
-                    progress = saved.value;
-                    progress.job_id = "copy";
-                    inline for (.{ "/stage", "/stage/indexes", "/stage/indexes/model", "/stage/indexes/model/runs" }) |parent| {
-                        try std.testing.expect(try exists(io, parent));
-                    }
-                    const copied = try std.Io.Dir.cwd().readFileAlloc(io, "/stage/indexes/model/runs/" ++ name, alloc, .limited(1024));
-                    defer alloc.free(copied);
-                    const acknowledged = if (progress.file == 1) expected.len else progress.offset;
-                    try std.testing.expectEqualSlices(u8, expected[0..@intCast(acknowledged)], copied[0..@intCast(acknowledged)]);
-                    if (progress.file == 1) try std.testing.expectEqualSlices(u8, expected, copied);
+            // Atomic control-file publication masks cancellation during cleanup.
+            // Run the real publisher in a simulated task so cancellation state
+            // is tracked even when the simulated filesystem loses power.
+            const Case = struct {
+                fn run(runtime: *vopr.vopr_io.VoprIo) !void {
+                    return exerciseCopyCrash(runtime, name, fault);
                 }
-                if (progress.file == 1) break;
-                try copyChunk(alloc, io, "/live", "/stage", "/stage/" ++ progress_file, entry, &progress, &buffer, &verify);
+            };
+            var future = try sim.io().concurrent(Case.run, .{&sim});
+            const scheduler = sim.scheduler();
+            var ready: vopr.transition.List = .{};
+            defer ready.deinit(alloc);
+            var sink: vopr.event.Sink = .{};
+            defer sink.deinit(alloc);
+            while (!scheduler.quiescent()) {
+                ready.items.clearRetainingCapacity();
+                try scheduler.enumerateReady(&ready, alloc);
+                try std.testing.expectEqual(@as(usize, 1), ready.items.items.len);
+                try scheduler.executeReady(ready.items.items[0].id, &sink, alloc);
             }
+            try future.await(sim.io());
             try sim.ensureNoCapabilityViolation();
         }
+    }
+}
+
+fn exerciseCopyCrash(sim: *@import("vopr").vopr_io.VoprIo, comptime name: []const u8, comptime fault: []const u8) !void {
+    const alloc = std.testing.allocator;
+    const bytes = "first-second-third";
+    var vtable = sim.io().vtable.*;
+    vtable.fileSync = CopyCrashTest.sync;
+    const io = std.Io{ .userdata = sim, .vtable = &vtable };
+    try fs.createDirPathPortable(io, "/live/indexes/model/runs");
+    const expected = if (std.mem.eql(u8, name, "empty")) "" else bytes;
+    var source = try std.Io.Dir.cwd().createFile(io, "/live/indexes/model/runs/" ++ name, .{});
+    try source.writeStreamingAll(io, expected);
+    try source.sync(io);
+    source.close(io);
+    try sim.files.syncNamespace(); // The fenced source predates copying.
+    try fs.createDirPathPortable(io, "/stage");
+    const entry = Entry{ .path = "indexes/model/runs/" ++ name, .size = expected.len };
+    var progress = Progress{ .job_id = "copy" };
+    var buffer: [6]u8 = undefined;
+    var verify: [6]u8 = undefined;
+    const fail_parent = std.mem.startsWith(u8, fault, "parent_");
+    CopyCrashTest.fail_directory = if (fail_parent) "/stage/indexes" else null;
+    CopyCrashTest.stop_at = if (std.mem.eql(u8, fault, "chunk_synced")) .chunk_synced else if (std.mem.eql(u8, fault, "cursor_synced")) .cursor_synced else null;
+    test_boundary = CopyCrashTest.stop;
+    defer {
+        test_boundary = null;
+        CopyCrashTest.fail_directory = null;
+        CopyCrashTest.stop_at = null;
+    }
+    try std.testing.expectError(if (fail_parent) error.InputOutput else error.InjectedMigrationCrash, copyChunk(alloc, io, "/live", "/stage", "/stage/" ++ progress_file, entry, &progress, &buffer, &verify));
+    CopyCrashTest.fail_directory = null;
+    CopyCrashTest.stop_at = null;
+    // Also retry without a crash: already-existing directories from a
+    // failed attempt must still be synced before publishing progress.
+    if (std.mem.eql(u8, fault, "parent_retry"))
+        try copyChunk(alloc, io, "/live", "/stage", "/stage/" ++ progress_file, entry, &progress, &buffer, &verify);
+    // Discard all volatile file data, directory entries and handles.
+    // Reload the acknowledged cursor after every subsequent chunk too.
+    while (true) {
+        try CopyCrashTest.crash(sim);
+        progress = .{ .job_id = "copy" };
+        if (try exists(io, "/stage/" ++ progress_file)) {
+            var saved = try readJson(Progress, alloc, io, "/stage/" ++ progress_file);
+            defer saved.deinit();
+            progress = saved.value;
+            progress.job_id = "copy";
+            inline for (.{ "/stage", "/stage/indexes", "/stage/indexes/model", "/stage/indexes/model/runs" }) |parent| {
+                try std.testing.expect(try exists(io, parent));
+            }
+            const copied = try std.Io.Dir.cwd().readFileAlloc(io, "/stage/indexes/model/runs/" ++ name, alloc, .limited(1024));
+            defer alloc.free(copied);
+            const acknowledged = if (progress.file == 1) expected.len else progress.offset;
+            try std.testing.expectEqualSlices(u8, expected[0..@intCast(acknowledged)], copied[0..@intCast(acknowledged)]);
+            if (progress.file == 1) try std.testing.expectEqualSlices(u8, expected, copied);
+        }
+        if (progress.file == 1) break;
+        try copyChunk(alloc, io, "/live", "/stage", "/stage/" ++ progress_file, entry, &progress, &buffer, &verify);
     }
 }

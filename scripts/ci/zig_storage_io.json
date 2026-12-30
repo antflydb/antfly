@@ -1565,7 +1565,8 @@
   ],
   "antfly/src/storage/vector_migration_offline.zig": [
     ["copyChunk", "openFile", "createFile", "writePositionalAll", "setLength"],
-    ["save", "writeAtomic"]
+    ["save", "writeAtomic"],
+    ["exerciseCopyCrash", "createFile", "writeStreamingAll"]
   ],
   "antfly/src/storage_contract_main.zig": [
     ["main", "writer"]
