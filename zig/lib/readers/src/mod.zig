@@ -2123,7 +2123,7 @@ fn decodeCheckedBatch(a: Allocator, json: []const u8, expected_images: ?usize, r
         if (document_images and !std.mem.eql(u8, object.string, "list")) return error.InvalidReadResultCount;
         if (!document_images) {
             const counts = parsed.value.object.get("usage") orelse return error.InvalidReadExecutionReport;
-            if (counts != .object) return error.InvalidReadResultCount;
+            if (counts != .object) return error.InvalidReadExecutionReport;
         }
     }
     const out = try a.alloc(Result, data.array.items.len);
@@ -2202,7 +2202,7 @@ fn decodeCheckedBatch(a: Allocator, json: []const u8, expected_images: ?usize, r
     }
     var usage: ?inference_api.GenerateUsage = null;
     if (parsed.value.object.get("usage")) |value| if (value != .null) {
-        var decoded = try std.json.parseFromValue(inference_api.GenerateUsage, a, value, .{ .ignore_unknown_fields = true });
+        var decoded = std.json.parseFromValue(inference_api.GenerateUsage, a, value, .{ .ignore_unknown_fields = true }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidReadExecutionReport;
         defer decoded.deinit();
         const counts = decoded.value;
         if (counts.prompt_tokens < 0 or counts.completion_tokens < 0 or counts.total_tokens < 0) return error.InvalidReadExecutionReport;
@@ -2210,7 +2210,7 @@ fn decodeCheckedBatch(a: Allocator, json: []const u8, expected_images: ?usize, r
     };
     var execution = try batchExecutionFromWire(null, out.len);
     if (parsed.value.object.get("execution")) |value| if (value != .null) {
-        var decoded = try std.json.parseFromValue(inference_api.BatchExecutionReport, a, value, .{ .ignore_unknown_fields = true });
+        var decoded = std.json.parseFromValue(inference_api.BatchExecutionReport, a, value, .{ .ignore_unknown_fields = true }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidReadExecutionReport;
         defer decoded.deinit();
         execution = try batchExecutionFromWire(decoded.value, out.len);
     };
@@ -2304,6 +2304,14 @@ test "antfly reader retains ambiguous metadata for legacy images without copying
     try std.testing.expect(std.mem.indexOf(u8, batch.items[3].document_json.?, "partial") != null);
     try std.testing.expect(batch.items[4].document_json != null);
     try std.testing.expect(batch.items[5].document_json != null);
+}
+
+test "antfly reader rejects missing or malformed accounting with a typed report failure" {
+    const row = "{\"object\":\"list\",\"model\":\"reader\",\"data\":[{\"object\":\"read\",\"index\":0,\"text\":\"ok\"}]";
+    const usage = ",\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}";
+    inline for (.{ "}", ",\"usage\":null}", ",\"usage\":{\"prompt_tokens\":\"invalid\"}}", usage ++ ",\"execution\":{\"native_batches\":-1}}" }) |tail| {
+        try std.testing.expectError(error.InvalidReadExecutionReport, decodeReadBatch(std.testing.allocator, row ++ tail, 1));
+    }
 }
 
 test "antfly reader canonical decoding preserves exact fields and indexed completion" {
