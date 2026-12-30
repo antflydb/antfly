@@ -20969,7 +20969,7 @@ test "distributed graph metric post processing applies max results after filter 
             const input = if (uniform)
                 "{\"scanned_rows\":3,\"expansions\":[{\"frontier_id\":0,\"frontier_key\":\"root\",\"name\":\"g\",\"total\":2,\"nodes\":[{\"key\":\"a\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":3}]},{\"key\":\"b\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":null}]}]}]}"
             else
-                "{\"scanned_rows\":3,\"expansions\":[{\"frontier_id\":0,\"frontier_key\":\"root\",\"name\":\"g\",\"total\":2,\"nodes\":[{\"key\":\"a\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":3}]},{\"key\":\"b\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"degree\",\"score\":null}]}]}]}";
+                "{\"expansions\":[{\"frontier_id\":0,\"frontier_key\":\"root\",\"name\":\"g\",\"total\":2,\"nodes\":[{\"key\":\"a\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"rank\",\"score\":3}]},{\"key\":\"b\",\"depth\":1,\"distance\":1,\"metrics\":[{\"name\":\"degree\",\"score\":null}]}]}],\"scanned_rows\":5}";
             const wire = try a.dupe(u8, input);
             var wire_owned = true;
             defer if (wire_owned) a.free(wire);
@@ -20982,7 +20982,9 @@ test "distributed graph metric post processing applies max results after filter 
             try std.testing.expectEqualStrings(if (uniform) "rank" else "degree", graph.nodes[1].metricAt(0).name);
             try std.testing.expectEqual(@as(?f64, null), graph.nodes[1].metricAt(0).score);
             try std.testing.expectEqual(uniform, graph.metric_columns != null);
-            try std.testing.expectEqual(@as(u32, @intCast(graph_pattern_mod.default_max_explored_edges)), result.scanned_rows);
+            // The charge belongs to the decoded page, independent of column
+            // ownership and the field's position in the wire object.
+            try std.testing.expectEqual(@as(u32, if (uniform) 3 else 5), result.scanned_rows);
         }
     };
     for ([_]bool{ true, false }) |uniform| {
