@@ -82,8 +82,8 @@ pub const BatchMutationPayload = struct {
     /// apply entry; a standby must replay the same term/index.
     graph_retirement_raft_entry: ?db_types.OrderedApplyReceipt = null,
     dag_source_fence_raft_entry: ?db_types.OrderedApplyReceipt = null,
-    /// Imported FK proof becomes target admission only at this exact primary
-    /// Raft entry. A standby may not invent a local term/index for its receipt.
+    /// Ordered FK installs replay their exact primary entry. Native installs
+    /// use native_topology_position and a distinct reader version.
     restore_generation_admission_raft_entry: ?db_types.OrderedApplyReceipt = null,
     /// Original source cut identity, assigned by native apply, never by a caller.
     online_source_applied_index: ?u64 = null,
@@ -154,7 +154,10 @@ pub const committed_context_statement_audience_version: u32 = ordered_repair_rea
 pub const context_statement_audience_intent_version: u32 = committed_context_statement_audience_version + 1;
 pub const statement_audience_page_reader: u32 = context_statement_audience_intent_version + 1;
 pub const client_receipt_reader: u32 = statement_audience_page_reader + 1;
-pub const artifact_journal_format = client_receipt_reader;
+// Native FK admission consumes imported proof and advances the destination
+// clock in one transaction. Older standbys must stop before this record.
+pub const native_restore_generation_version: u32 = client_receipt_reader + 1;
+pub const artifact_journal_format = native_restore_generation_version;
 
 fn artifactReader(request: db_types.BatchRequest) ?u32 {
     if (db_types.carriesStatementAudiencePage(request)) return statement_audience_page_reader;
@@ -595,6 +598,27 @@ test "storage.hot_standby mapped restore admissions require original Raft receip
     defer decoded.deinit();
     try std.testing.expectEqual(@as(u32, 10), decoded.value.schema_version);
     try std.testing.expectEqual(@as(u64, 6), decoded.value.restore_generation_admission_raft_entry.?.term);
+    const stamp: @import("receipt_position.zig").Native = .{ .namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 }, .sequence = 4 };
+    const native_bytes = try encodeNativeRestoreAdmissionAlloc(alloc, request, stamp);
+    defer alloc.free(native_bytes);
+    record.payload = native_bytes;
+    var local = try decodeBatchMutationRequest(alloc, record);
+    defer local.deinit();
+    try std.testing.expectEqual(native_restore_generation_version, try batchMutationEnvelopeVersion(alloc, native_bytes));
+    try std.testing.expect(native_restore_generation_version > client_receipt_reader);
+    try std.testing.expectEqualDeep(stamp, local.value.native_topology_position.?);
+    try std.testing.expect(try decodeRestoreFinishForReplay(alloc, record) == null);
+    try std.testing.expect(local.value.restore_generation_admission_raft_entry == null);
+    var mixed = local.value;
+    mixed.restore_generation_admission_raft_entry = decoded.value.restore_generation_admission_raft_entry;
+    const invalid = try std.json.Stringify.valueAlloc(alloc, mixed, .{});
+    defer alloc.free(invalid);
+    record.payload = invalid;
+    try std.testing.expectError(error.InvalidRestoreStagingCommand, decodeBatchMutationRequest(alloc, record));
+    try std.testing.expectError(error.InvalidRestoreStagingCommand, decodeRestoreFinishForReplay(alloc, record));
+    var unrelated = request;
+    unrelated.deletes = &.{"other"};
+    try std.testing.expectError(error.InvalidRestoreStagingCommand, encodeNativeRestoreAdmissionAlloc(alloc, unrelated, stamp));
     const missing = try std.json.Stringify.valueAlloc(alloc, BatchMutationPayload{ .schema_version = 10, .request = request }, .{});
     defer alloc.free(missing);
     record.payload = missing;
@@ -1077,6 +1101,42 @@ pub fn encodeGraphRetirementSealMutationRequestAlloc(
         .request = request,
         .graph_retirement_raft_entry = entry,
     });
+}
+
+pub fn encodeNativeRestoreAdmissionAlloc(
+    alloc: Allocator,
+    request: db_types.BatchRequest,
+    position: @import("receipt_position.zig").Native,
+) ![]u8 {
+    const payload: BatchMutationPayload = .{
+        .schema_version = native_restore_generation_version,
+        .request = request,
+        .native_topology_position = position,
+    };
+    try validateNativeRestoreAdmission(&payload);
+    return encodeBatchPayloadAlloc(alloc, payload);
+}
+
+fn validateNativeRestoreAdmission(payload: *const BatchMutationPayload) !void {
+    const position = payload.native_topology_position orelse return error.InvalidControlReceiptPosition;
+    try position.validate();
+    inline for (comptime std.meta.fieldNames(BatchMutationPayload)) |name| {
+        if (comptime std.mem.eql(u8, name, "schema_version") or std.mem.eql(u8, name, "request") or std.mem.eql(u8, name, "native_topology_position")) continue;
+        if (@field(payload, name) != null) return error.InvalidRestoreStagingCommand;
+    }
+    const request = payload.request;
+    const command = request.restore_staging orelse return error.InvalidRestoreStagingCommand;
+    if (command != .install_generation_admissions) return error.InvalidRestoreStagingCommand;
+    const install = command.install_generation_admissions;
+    try install.validate();
+    if (request.restore_staging_scope) |scope| if (!std.mem.eql(u8, &scope, &install.scope)) return error.RestoreStagingScopeChanged;
+    const expected: db_types.BatchRequest = .{
+        .restore_staging = command,
+        .restore_staging_scope = request.restore_staging_scope,
+        .restore_staging_plan_id = request.restore_staging_plan_id,
+        .sync_level = request.sync_level,
+    };
+    if (!std.mem.eql(u8, &try canonicalRequestHash(request), &try canonicalRequestHash(expected))) return error.InvalidRestoreStagingCommand;
 }
 
 pub fn encodeRestoreGenerationAdmissionMutationRequestAlloc(
@@ -1843,6 +1903,8 @@ pub fn decodeBatchMutationRequest(
 // a separate result for each validation branch can exhaust the standby stack
 // before the JSON parser has finished decoding even a small merge page.
 fn validateDecodedBatch(alloc: Allocator, record: replication_record.RecordView, parsed: *std.json.Parsed(BatchMutationPayload)) !void {
+    if (parsed.value.schema_version == native_restore_generation_version)
+        return validateNativeRestoreAdmission(&parsed.value);
     try unwrapClientReceipt(&parsed.value);
     const outer_version = parsed.value.schema_version;
     const reader: ?u32 = switch (outer_version) {
@@ -2157,6 +2219,7 @@ pub fn decodeRestoreFinishForReplay(
     // the projection for duplicate publications, including large assets.
     try unwrapClientReceipt(&parsed.value);
     try unwrapArtifactReader(&parsed.value.schema_version, &parsed.value.apply_schema_version);
+    if (parsed.value.schema_version == native_restore_generation_version) return validateReplayControl(alloc, record);
     if (parsed.value.schema_version == dag_receipt_release_journal_version or parsed.value.dag_receipt_release != null or
         parsed.value.schema_version == dag_authority_terminal_journal_version or parsed.value.dag_authority_terminal != null or
         parsed.value.schema_version == dag_authority_activation_journal_version or parsed.value.dag_authority_activation != null or

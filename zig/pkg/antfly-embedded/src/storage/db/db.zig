@@ -58196,9 +58196,23 @@ pub const DB = struct {
 
     pub fn restoreGenerationAdmissionReceipt(self: *DB) !?@import("restore_staging_contract.zig").GenerationAdmissionReceipt {
         if (comptime storage_engine.enabled) return storage_engine.call("restoreGenerationAdmissionReceipt", .{self});
-        var read = try self.core.store.beginReadTxn();
-        defer read.abort();
-        return @import("restore_generation_admissions.zig").loadReceipt(&read);
+        // The local install and its standby outbox commit together. A lost
+        // append reply must not let the coordinator publish this generation
+        // before the original replication obligation has been discharged.
+        var attempted_recovery = false;
+        while (true) {
+            {
+                var read = try self.core.store.beginReadTxn();
+                defer read.abort();
+                const receipt = (try @import("restore_generation_admissions.zig").ownerReceipt(&read, self.core.identity_namespace)) orelse return null;
+                if (!try durable_outbox_store.hasPendingTxn(&read)) return receipt;
+            }
+            self.local_execution.durable_replication_outbox_maybe.store(true, .release);
+            errdefer self.scheduleDurableReplicationOutboxRecovery();
+            if (attempted_recovery) return error.RestoreProjectionCatchUpPending;
+            attempted_recovery = true;
+            try self.flushDurableReplicationOutboxes();
+        }
     }
 
     /// Only for a private owner opened without workers. Authoritative
@@ -58552,10 +58566,8 @@ pub const DB = struct {
         try txn.commit();
     }
 
-    fn encodeRestoreStagingReplicationPayload(self: *DB, req: types.BatchRequest, ordered_receipt: ?OrderedApplyReceipt) ![]u8 {
+    fn encodeRestoreStagingReplicationPayload(self: *DB, req: types.BatchRequest) ![]u8 {
         const staging = @import("restore_staging.zig");
-        if (req.restore_staging.? == .install_generation_admissions)
-            return replication_effects_mod.encodeRestoreGenerationAdmissionMutationRequestAlloc(self.alloc, req, ordered_receipt orelse return error.InvalidRestoreStagingCommand);
         if (req.restore_staging.? == .begin) {
             const stored = try self.core.getStoreValue(self.alloc, staging.bootstrap_key);
             defer if (stored) |bytes| self.alloc.free(bytes);
@@ -58615,13 +58627,19 @@ pub const DB = struct {
     fn installRestoreGenerationAdmissionsWithMarker(
         self: *DB,
         alloc: Allocator,
-        command: @import("restore_staging_contract.zig").InstallGenerationAdmissions,
-        marker: ?OrderedApplyReceipt,
-        replication_lsn: ?u64,
-        replication_payload: ?[]const u8,
-    ) !@import("restore_staging_contract.zig").GenerationAdmissionReceipt {
+        req: types.BatchRequest,
+        opts: BatchExecutionOptions,
+        mirror: bool,
+    ) !void {
         const contract = @import("restore_staging_contract.zig");
-        const entry = marker orelse return error.InvalidRestoreStagingCommand;
+        const admissions = @import("restore_generation_admissions.zig");
+        const command = req.restore_staging.?.install_generation_admissions;
+        const marker = opts.ordered_apply_receipt;
+        const replay = opts.native_topology_position;
+        if (replay != null and (marker != null or opts.replication_applied_lsn_marker == null))
+            return error.InvalidControlReceiptPosition;
+        if (marker == null and opts.replication_applied_lsn_marker != null and replay == null)
+            return error.InvalidControlReceiptPosition;
         const expected = try contract.admissionReceiptDigest(command);
         try self.lockApplyForPortableRuntime();
         defer self.core.unlockApply();
@@ -58634,6 +58652,9 @@ pub const DB = struct {
         };
         var bootstrap = try contract.OwnerBootstrap.decode(alloc, bootstrap_bytes);
         defer bootstrap.deinit();
+        if (!bootstrap.value.scope.target_namespace.eql(self.core.identity_namespace)) return error.IdentityNamespaceMismatch;
+        if (req.restore_staging_plan_id) |id| if (!std.mem.eql(u8, &id, &bootstrap.value.scope.plan_id)) return error.RestoreStagingScopeChanged;
+        if (req.restore_staging_scope) |scope| if (!std.mem.eql(u8, &scope, &command.scope)) return error.RestoreStagingScopeChanged;
         const binding = bootstrap.value.generation_admission orelse return error.RestoreSourceProofMissing;
         const source_proof_digest = bootstrap.value.source_generation_proof_digest orelse return error.RestoreSourceProofMissing;
         if (!std.mem.eql(u8, &bootstrap.value.scope.digest(), &command.scope) or
@@ -58641,30 +58662,43 @@ pub const DB = struct {
             !std.mem.eql(u8, &binding.source_summary_digest, &command.source_summary_digest) or
             !std.mem.eql(u8, &binding.expected_receipt_digest, &expected))
             return error.RestoreStagingScopeChanged;
-        switch (try orderedApplyDisposition(try readOrderedApplyReceipt(alloc, self.core.store), entry)) {
-            .already_applied => {
-                const receipt = (try @import("restore_generation_admissions.zig").loadReceipt(&txn)) orelse
-                    return error.RestoreSourceProofMissing;
-                if (!std.mem.eql(u8, &receipt.logical_digest, &expected) or
-                    !std.mem.eql(u8, &receipt.scope, &command.scope)) return error.RestoreStagingScopeChanged;
-                return receipt;
-            },
-            .apply => {},
+        const native_retry = marker == null and replay == null and (try admissions.loadReceipt(&txn)) != null;
+        const position: @import("receipt_position.zig").Position = if (marker) |entry| ordered: {
+            try @import("../source_authority.zig").requireRaftMarkerAllowed(&txn);
+            switch (try orderedApplyDisposition(try readOrderedApplyReceipt(alloc, self.core.store), entry)) {
+                .already_applied => {
+                    const receipt = (try admissions.ownerReceipt(&txn, self.core.identity_namespace)) orelse return error.RestoreSourceProofMissing;
+                    if (!std.mem.eql(u8, &receipt.logical_digest, &expected) or
+                        !std.mem.eql(u8, &receipt.scope, &command.scope)) return error.RestoreStagingScopeChanged;
+                    return;
+                },
+                .apply => {},
+            }
+            break :ordered .{ .raft = .{ .term = entry.term, .index = entry.index } };
+        } else .{ .native = try admissions.nativePosition(&txn, self.core.identity_namespace, replay) };
+        const receipt = try admissions.stageInstall(alloc, &txn, command, position);
+        if (native_retry) return;
+        if (marker) |entry| {
+            var marker_bytes: [ordered_apply_receipt_value_len]u8 = undefined;
+            const applied = orderedApplyReceiptWrite(entry, &marker_bytes);
+            try txn.put(applied.key, applied.value);
         }
-        const receipt = try @import("restore_generation_admissions.zig").stageInstall(alloc, &txn, command, entry.term, entry.index);
-        var marker_bytes: [ordered_apply_receipt_value_len]u8 = undefined;
-        const applied = orderedApplyReceiptWrite(entry, &marker_bytes);
-        try txn.put(applied.key, applied.value);
-        if (replication_lsn) |lsn| {
+        if (opts.replication_applied_lsn_marker) |lsn| {
             var lsn_bytes: [replication_applied_lsn_value_len]u8 = undefined;
             const replicated = replicationAppliedSequenceWrite(lsn, &lsn_bytes);
             try txn.put(replicated.key, replicated.value);
         }
-        try self.stageRestoreStagingReplicationOutbox(&txn, replication_payload);
+        if (mirror) {
+            const payload = if (marker) |entry|
+                try replication_effects_mod.encodeRestoreGenerationAdmissionMutationRequestAlloc(alloc, req, entry)
+            else
+                try replication_effects_mod.encodeNativeRestoreAdmissionAlloc(alloc, req, receipt.native_position.?);
+            defer alloc.free(payload);
+            try self.stageRestoreStagingReplicationOutbox(&txn, payload);
+        }
         try txn.commit();
         txn_open = false;
         try self.core.store.sync(true);
-        return receipt;
     }
 
     /// Control payload and owner marker are committed together. Every hot-standby mode
@@ -58689,15 +58723,23 @@ pub const DB = struct {
             try self.flushDurableReplicationOutboxes();
             try self.preflightReplicationBatchSyncCommit();
         }
-        const payload = if (!opts.bypass_replication_write_gate and self.local_execution.replication_async_batch_mirror != null)
-            try self.encodeRestoreStagingReplicationPayload(req, opts.ordered_apply_receipt)
+        const mirror = !opts.bypass_replication_write_gate and self.local_execution.replication_async_batch_mirror != null;
+        // A native owner allocates the receipt inside the same transaction as
+        // the proof remap. Its standby record must carry that exact position.
+        if (req.restore_staging.? == .install_generation_admissions) {
+            try self.installRestoreGenerationAdmissionsWithMarker(self.alloc, req, opts, mirror);
+            if (mirror) try self.flushDurableReplicationOutboxes();
+            return;
+        }
+        const payload = if (mirror)
+            try self.encodeRestoreStagingReplicationPayload(req)
         else
             null;
         defer if (payload) |bytes| self.alloc.free(bytes);
         switch (req.restore_staging.?) {
             .begin => |scope| try self.beginRestoreStagingWithMarker(self.alloc, scope, opts.ordered_apply_receipt, opts.replication_applied_lsn_marker, payload),
             .finish => |finish| _ = try self.finishRestoreStagingWithMarker(self.alloc, finish.scope, finish.phase, opts.ordered_apply_receipt, opts.replication_applied_lsn_marker, payload),
-            .install_generation_admissions => |install| _ = try self.installRestoreGenerationAdmissionsWithMarker(self.alloc, install, opts.ordered_apply_receipt, opts.replication_applied_lsn_marker, payload),
+            .install_generation_admissions => unreachable,
             .install_native_empty => unreachable, // Dedicated native-only transaction above.
             .import_page, .rewrite_page => unreachable,
         }
