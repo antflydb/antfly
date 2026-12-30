@@ -10477,10 +10477,14 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const db_restore_identity_tests = b.addTest(.{
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
         .root_module = db_test_mod,
-        .filters = &.{"db restore snapshot repeatedly validates run-backed doc identity metadata"},
+        .filters = &.{
+            "db restore snapshot repeatedly validates run-backed doc identity metadata",
+            "db portable restore cancellation leaves the enrichment drain resumable",
+            "db restore owner converges rediscovered dense projection intent",
+        },
     });
     const run_db_restore_identity_tests = addFilteredTestRunArtifact(b, db_restore_identity_tests);
-    const db_restore_identity_step = b.step("antfly-storage-db-restore-identity-test", "Run the focused run-backed identity restore regression");
+    const db_restore_identity_step = b.step("antfly-storage-db-restore-identity-test", "Verify restore identity and resumable enrichment and index repair");
     db_restore_identity_step.dependOn(&run_db_restore_identity_tests.step);
 
     const db_handoff_reopen_tests = b.addTest(.{

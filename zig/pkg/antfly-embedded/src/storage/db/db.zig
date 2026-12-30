@@ -1375,6 +1375,7 @@ const ProfiledApplyLock = struct {
 
 const EnrichmentAppendContext = struct {
     alloc: Allocator,
+    restore_owns_projection: std.atomic.Value(bool) = .init(false),
     root_incarnation: u128 = 0,
     root_generation: u64 = 0,
     identity_namespace: doc_identity.Namespace = doc_identity.default_namespace,
@@ -52383,6 +52384,17 @@ pub const DB = struct {
     }
 
     fn runRestoreRepairDrainAsync(self: *DB, cancel: ?types.RepairCancelCheck) !void {
+        // This private root cannot serve until sync_indexes finishes. The
+        // drain projects each committed prefix after enrichment and follows
+        // new records until stable. Requiring visibility inside an append
+        // would retry a committed extraction forever when another index
+        // still needs its artifact rebuild in the next restore phase.
+        const append = if (!self.executor.hasWorkers()) self.enrichment_append_context else null;
+        if (append) |ctx| {
+            if (ctx.restore_owns_projection.swap(true, .acq_rel)) return error.StorageBusy;
+        }
+        defer if (append) |ctx| ctx.restore_owns_projection.store(false, .release);
+
         // Generated enrichment replay is asynchronous with respect to the
         // replay append performed by the preceding repair phase. The restore
         // completion marker is also the query-readiness barrier, so drain all
@@ -85970,7 +85982,8 @@ fn appendGeneratedBatchFromEnrichment(
     source_guards: []const enrichment_runtime_mod.GeneratedSourceGuard,
     fence: ?enrichment_runtime_mod.GeneratedWriteFence,
 ) !enrichment_runtime_mod.GeneratedRecordCommit {
-    return appendGeneratedBatchWithProjection(@ptrCast(@alignCast(ctx_ptr)), batch, artifact_promotions, artifact_delete_keys, source_guards, fence, false);
+    const ctx: *EnrichmentAppendContext = @ptrCast(@alignCast(ctx_ptr));
+    return appendGeneratedBatchWithProjection(ctx, batch, artifact_promotions, artifact_delete_keys, source_guards, fence, ctx.restore_owns_projection.load(.acquire));
 }
 
 fn appendGeneratedBatchWithProjection(
@@ -104409,9 +104422,11 @@ test "db portable restore cancellation leaves the enrichment drain resumable" {
     }
     try std.testing.expect(runtime.stats().applied_sequence < db.core.nextEnrichmentSequence());
     try std.testing.expect(runtime.stats().retrying);
+    try std.testing.expect(!db.enrichment_append_context.?.restore_owns_projection.load(.acquire));
     runtime.retrying = false;
     runtime.next_retry_at_ms = 0;
     try std.testing.expect(try db.repairRestoreRuntimeStateStepIfNeededWithIo(a, io));
+    try std.testing.expect(!db.enrichment_append_context.?.restore_owns_projection.load(.acquire));
     var manifest = (try db.getDocumentArtifactManifest(a, "doc", "units")) orelse return error.TestUnexpectedResult;
     defer manifest.deinit(a);
     try std.testing.expectEqual(@as(u64, 1), manifest.generation);
