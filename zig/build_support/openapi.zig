@@ -44,6 +44,14 @@ fn addOpenApiJoinInputs(b: *std.Build, run: *std.Build.Step.Run, prefixed: bool)
     _ = run.addDepFileOutputArg2("openapi.d", .{ .make_absolute = true });
 }
 
+fn serverPackage(name: []const u8) bool {
+    return std.mem.eql(u8, name, "antfly_public_server_openapi") or
+        std.mem.eql(u8, name, "antfly_admin_openapi") or
+        std.mem.eql(u8, name, "antfly_internal_openapi") or
+        std.mem.eql(u8, name, "antfly_metadata_server_openapi") or
+        std.mem.eql(u8, name, "antfly_usermgr_server_openapi");
+}
+
 fn addGeneratedDirectory(
     b: *std.Build,
     comptime openapi_build: type,
@@ -59,7 +67,7 @@ fn addGeneratedDirectory(
         .scripts_root = b.path("../scripts"),
         .spec = source_path,
         .package_name = package_name,
-        .decoder_module = if (std.mem.eql(u8, package_name, "antfly_client_openapi") or std.mem.eql(u8, package_name, "antfly_public_server_openapi")) "antfly-json" else null,
+        .decoder_module = if (std.mem.eql(u8, package_name, "antfly_client_openapi") or serverPackage(package_name)) "antfly-json" else null,
         .generate = generate_what,
         .external_types_module = external_types_module,
         .import_mappings = import_mappings,
@@ -422,11 +430,7 @@ pub const CommittedModules = struct {
 fn committedModule(b: *std.Build, options: CommittedOptions, name: []const u8, httpx: bool) *std.Build.Module {
     const root = if (std.mem.eql(u8, name, "antfly_client_openapi"))
         options.client_root
-    else if (std.mem.eql(u8, name, "antfly_public_server_openapi") or
-        std.mem.eql(u8, name, "antfly_admin_openapi") or
-        std.mem.eql(u8, name, "antfly_internal_openapi") or
-        std.mem.eql(u8, name, "antfly_metadata_server_openapi") or
-        std.mem.eql(u8, name, "antfly_usermgr_server_openapi"))
+    else if (serverPackage(name))
         options.server_root
     else
         options.root;
@@ -436,6 +440,7 @@ fn committedModule(b: *std.Build, options: CommittedOptions, name: []const u8, h
         .optimize = options.optimize,
     };
     const module = if (options.export_modules) b.addModule(name, settings) else b.createModule(settings);
+    if (serverPackage(name)) module.addImport("antfly-json", options.json);
     if (httpx) module.addImport("httpx", options.httpx);
     return module;
 }
@@ -568,7 +573,6 @@ pub fn createCommittedModules(b: *std.Build, options: CommittedOptions) Committe
     const tavily_api_mod = committedModule(b, options, "tavily_api", true);
     public_openapi_mod.addImport("antfly-json", options.json);
     client_openapi_mod.addImport("antfly-json", options.json);
-    public_server_openapi_mod.addImport("antfly-json", options.json);
     metadata_openapi_mod.addImport("antfly-json", options.json);
     return .{
         .public = public_openapi_mod,

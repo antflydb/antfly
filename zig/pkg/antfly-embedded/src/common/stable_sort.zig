@@ -56,8 +56,9 @@ fn rotate(bytes: []u8, split: usize, tmp: []u8) void {
     }
 }
 
-pub fn sort(comptime T: type, items: []T, context: anytype, comptime less: fn (@TypeOf(context), T, T) bool) void {
-    if (@import("builtin").mode != .debug) return std.mem.sort(T, items, context, less);
+pub const sort = if (@import("builtin").mode == .debug) debugSort else std.mem.sort;
+
+fn debugSort(comptime T: type, items: []T, context: anytype, comptime less: fn (@TypeOf(context), T, T) bool) void {
     if (@sizeOf(T) == 0 or items.len < 2) return;
     var i: usize = 1;
     while (i < items.len and !less(context, items[i], items[i - 1])) : (i += 1) {}

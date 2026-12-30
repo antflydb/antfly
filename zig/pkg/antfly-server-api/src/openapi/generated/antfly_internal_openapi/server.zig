@@ -5,15 +5,16 @@ const std = @import("std");
 const httpx = @import("httpx");
 const types = @import("types.zig");
 
+const request_json = @import("antfly-json").openApi;
 /// --- Extractors (framework-agnostic) ---
 /// Parse the JSON request body for accessInternalChangefeedState.
 pub fn parseAccessInternalChangefeedStateBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.InternalChangefeedStateRequest) {
-    return std.json.parseFromSlice(types.InternalChangefeedStateRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.InternalChangefeedStateRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for captureNativeSourceMetadataScope.
 pub fn parseCaptureNativeSourceMetadataScopeBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeSourceMetadataCaptureRequest) {
-    return std.json.parseFromSlice(types.NativeSourceMetadataCaptureRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeSourceMetadataCaptureRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Submit a native retention control or recover its exact result
@@ -24,7 +25,7 @@ pub const ControlNativeRetainedHistoryPathParams = struct {
 
 /// Parse the JSON request body for controlNativeRetainedHistory.
 pub fn parseControlNativeRetainedHistoryBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeHistoryControlRequest) {
-    return std.json.parseFromSlice(types.NativeHistoryControlRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeHistoryControlRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read the retained coordinator decision and original participant admission
@@ -35,7 +36,7 @@ pub const ReadNativeHistoryCoordinatorDecisionPathParams = struct {
 
 /// Parse the JSON request body for readNativeHistoryCoordinatorDecision.
 pub fn parseReadNativeHistoryCoordinatorDecisionBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeHistoryDecisionRequest) {
-    return std.json.parseFromSlice(types.NativeHistoryDecisionRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeHistoryDecisionRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Observe retained consumer admission without proposing a command
@@ -46,7 +47,7 @@ pub const ObserveNativeRetainedHistoryGrantPathParams = struct {
 
 /// Parse the JSON request body for observeNativeRetainedHistoryGrant.
 pub fn parseObserveNativeRetainedHistoryGrantBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeHistoryGrantRequest) {
-    return std.json.parseFromSlice(types.NativeHistoryGrantRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeHistoryGrantRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Qualify the current native history participant owner
@@ -57,7 +58,7 @@ pub const CaptureNativeHistoryOwnerPathParams = struct {
 
 /// Parse the JSON request body for captureNativeHistoryOwner.
 pub fn parseCaptureNativeHistoryOwnerBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeHistoryOwnerRequest) {
-    return std.json.parseFromSlice(types.NativeHistoryOwnerRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeHistoryOwnerRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read one bounded retained native frame page
@@ -68,7 +69,7 @@ pub const ReadNativeRetainedHistoryPagePathParams = struct {
 
 /// Parse the JSON request body for readNativeRetainedHistoryPage.
 pub fn parseReadNativeRetainedHistoryPageBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeHistoryPageRequest) {
-    return std.json.parseFromSlice(types.NativeHistoryPageRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeHistoryPageRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read retained complete-certificate publication at its original owner
@@ -79,7 +80,7 @@ pub const ReadNativeTransactionCompletionPublicationPathParams = struct {
 
 /// Parse the JSON request body for readNativeTransactionCompletionPublication.
 pub fn parseReadNativeTransactionCompletionPublicationBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeHistoryPublicationRequest) {
-    return std.json.parseFromSlice(types.NativeHistoryPublicationRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeHistoryPublicationRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read an immutable participant completion receipt at a qualified cut
@@ -90,7 +91,7 @@ pub const ReadNativeTransactionCompletionResolutionPathParams = struct {
 
 /// Parse the JSON request body for readNativeTransactionCompletionResolution.
 pub fn parseReadNativeTransactionCompletionResolutionBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeHistoryResolutionRequest) {
-    return std.json.parseFromSlice(types.NativeHistoryResolutionRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeHistoryResolutionRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read bounded retained source checkpoint receipts at a qualified native cut
@@ -101,7 +102,7 @@ pub const ObserveNativeSourceCheckpointPathParams = struct {
 
 /// Parse the JSON request body for observeNativeSourceCheckpoint.
 pub fn parseObserveNativeSourceCheckpointBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeSourceCheckpointReadRequest) {
-    return std.json.parseFromSlice(types.NativeSourceCheckpointReadRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeSourceCheckpointReadRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read one authenticated sealed source-plan chunk
@@ -112,7 +113,7 @@ pub const ReadNativeSourcePlanChunkPathParams = struct {
 
 /// Parse the JSON request body for readNativeSourcePlanChunk.
 pub fn parseReadNativeSourcePlanChunkBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeSourcePlanChunkRequest) {
-    return std.json.parseFromSlice(types.NativeSourcePlanChunkRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeSourcePlanChunkRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Stage or retire a frozen source plan
@@ -123,7 +124,7 @@ pub const ControlNativeSourcePlanPathParams = struct {
 
 /// Parse the JSON request body for controlNativeSourcePlan.
 pub fn parseControlNativeSourcePlanBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeSourcePlanControlRequest) {
-    return std.json.parseFromSlice(types.NativeSourcePlanControlRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeSourcePlanControlRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Observe root quota and frozen upload status
@@ -134,7 +135,7 @@ pub const ObserveNativeSourcePlanPathParams = struct {
 
 /// Parse the JSON request body for observeNativeSourcePlan.
 pub fn parseObserveNativeSourcePlanBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeSourcePlanObserveRequest) {
-    return std.json.parseFromSlice(types.NativeSourcePlanObserveRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeSourcePlanObserveRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Submit one owner-fenced cumulative producer intake closure
@@ -145,7 +146,7 @@ pub const CloseNativeSourceProducersPathParams = struct {
 
 /// Parse the JSON request body for closeNativeSourceProducers.
 pub fn parseCloseNativeSourceProducersBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeSourceProducerCloseRequest) {
-    return std.json.parseFromSlice(types.NativeSourceProducerCloseRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeSourceProducerCloseRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read bounded original legacy work at a qualified physical cut
@@ -156,7 +157,7 @@ pub const ReadNativeLegacyInventoryPathParams = struct {
 
 /// Parse the JSON request body for readNativeLegacyInventory.
 pub fn parseReadNativeLegacyInventoryBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeLegacyInventoryRequest) {
-    return std.json.parseFromSlice(types.NativeLegacyInventoryRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeLegacyInventoryRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Submit original terminal legacy recovery or read its exact outcome
@@ -167,7 +168,7 @@ pub const ControlNativeLegacyTerminalPathParams = struct {
 
 /// Parse the JSON request body for controlNativeLegacyTerminal.
 pub fn parseControlNativeLegacyTerminalBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeLegacyTerminalRequest) {
-    return std.json.parseFromSlice(types.NativeLegacyTerminalRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeLegacyTerminalRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read physical producer intake closure at a qualified native cut
@@ -178,7 +179,7 @@ pub const ObserveNativeSourceProducerClosurePathParams = struct {
 
 /// Parse the JSON request body for observeNativeSourceProducerClosure.
 pub fn parseObserveNativeSourceProducerClosureBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeSourceProducerClosureQuery) {
-    return std.json.parseFromSlice(types.NativeSourceProducerClosureQuery, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeSourceProducerClosureQuery, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Submit coordinator-authorized source retirement intent or recover its exact receipt
@@ -189,7 +190,7 @@ pub const ControlNativeSourceRetirementPathParams = struct {
 
 /// Parse the JSON request body for controlNativeSourceRetirement.
 pub fn parseControlNativeSourceRetirementBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeSourceRetirementRequest) {
-    return std.json.parseFromSlice(types.NativeSourceRetirementRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeSourceRetirementRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Submit a metadata-authorized lifecycle intent or recover its exact receipt
@@ -200,7 +201,7 @@ pub const ControlNativeSourceScopePathParams = struct {
 
 /// Parse the JSON request body for controlNativeSourceScope.
 pub fn parseControlNativeSourceScopeBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeSourceScopeControlRequest) {
-    return std.json.parseFromSlice(types.NativeSourceScopeControlRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeSourceScopeControlRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Read bounded source scope state at a qualified native cut
@@ -211,22 +212,22 @@ pub const ObserveNativeSourceScopePathParams = struct {
 
 /// Parse the JSON request body for observeNativeSourceScope.
 pub fn parseObserveNativeSourceScopeBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.NativeSourceScopeQuery) {
-    return std.json.parseFromSlice(types.NativeSourceScopeQuery, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.NativeSourceScopeQuery, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for createHAReplicationStreamingSlot.
 pub fn parseCreateHAReplicationStreamingSlotBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.StandbyCreateReplicationSlotRequest) {
-    return std.json.parseFromSlice(types.StandbyCreateReplicationSlotRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.StandbyCreateReplicationSlotRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for startHAReplication.
 pub fn parseStartHAReplicationBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.StandbyStartReplicationRequest) {
-    return std.json.parseFromSlice(types.StandbyStartReplicationRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.StandbyStartReplicationRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for updateHAStandbyStatus.
 pub fn parseUpdateHAStandbyStatusBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.StandbyStatusUpdateRequest) {
-    return std.json.parseFromSlice(types.StandbyStatusUpdateRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.StandbyStatusUpdateRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Route metadata for all operations.

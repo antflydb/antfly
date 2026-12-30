@@ -5,6 +5,7 @@ const std = @import("std");
 const httpx = @import("httpx");
 const types = @import("types.zig");
 
+const request_json = @import("antfly-json").openApi;
 /// --- Extractors (framework-agnostic) ---
 /// Get a storage maintenance job
 pub const GetStorageMaintenanceJobPathParams = struct {
@@ -18,47 +19,47 @@ pub const CancelStorageMaintenanceJobPathParams = struct {
 
 /// Parse the JSON request body for beginHABaseBackup.
 pub fn parseBeginHABaseBackupBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.BaseBackupStartRequest) {
-    return std.json.parseFromSlice(types.BaseBackupStartRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.BaseBackupStartRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for activateHASeededSlot.
 pub fn parseActivateHASeededSlotBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.SeededSlotActivateRequest) {
-    return std.json.parseFromSlice(types.SeededSlotActivateRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.SeededSlotActivateRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for captureHASeedArtifact.
 pub fn parseCaptureHASeedArtifactBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.SeedArtifactCaptureRequest) {
-    return std.json.parseFromSlice(types.SeedArtifactCaptureRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.SeedArtifactCaptureRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for finishHABaseBackup.
 pub fn parseFinishHABaseBackupBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.BaseBackupManifestPathRequest) {
-    return std.json.parseFromSlice(types.BaseBackupManifestPathRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.BaseBackupManifestPathRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for bootstrapHAStandby.
 pub fn parseBootstrapHAStandbyBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.StandbyBootstrapRequest) {
-    return std.json.parseFromSlice(types.StandbyBootstrapRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.StandbyBootstrapRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for appendHACommit.
 pub fn parseAppendHACommitBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.CommitAppendRequest) {
-    return std.json.parseFromSlice(types.CommitAppendRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.CommitAppendRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for checkHACommit.
 pub fn parseCheckHACommitBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.CommitCheckRequest) {
-    return std.json.parseFromSlice(types.CommitCheckRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.CommitCheckRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for acquireHAFence.
 pub fn parseAcquireHAFenceBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.FenceAcquireRequest) {
-    return std.json.parseFromSlice(types.FenceAcquireRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.FenceAcquireRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for checkHAOwnerJob.
 pub fn parseCheckHAOwnerJobBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.OwnerJobCheckRequest) {
-    return std.json.parseFromSlice(types.OwnerJobCheckRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.OwnerJobCheckRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 pub const GetHAPrimaryStatusParams = struct {
@@ -82,37 +83,37 @@ pub const GetHAPrimaryStatusParams = struct {
 
 /// Parse the JSON request body for promoteHA.
 pub fn parsePromoteHABody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.FenceAcquireRequest) {
-    return std.json.parseFromSlice(types.FenceAcquireRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.FenceAcquireRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for assessHAPromotion.
 pub fn parseAssessHAPromotionBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.PromotionAssessRequest) {
-    return std.json.parseFromSlice(types.PromotionAssessRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.PromotionAssessRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for checkHARead.
 pub fn parseCheckHAReadBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.ReadCheckRequest) {
-    return std.json.parseFromSlice(types.ReadCheckRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.ReadCheckRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for assessHARejoin.
 pub fn parseAssessHARejoinBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RejoinAssessRequest) {
-    return std.json.parseFromSlice(types.RejoinAssessRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RejoinAssessRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for reseedHARejoin.
 pub fn parseReseedHARejoinBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RejoinAssessRequest) {
-    return std.json.parseFromSlice(types.RejoinAssessRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RejoinAssessRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for rewindHARejoin.
 pub fn parseRewindHARejoinBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RejoinAssessRequest) {
-    return std.json.parseFromSlice(types.RejoinAssessRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RejoinAssessRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for createHAReplicationSlot.
 pub fn parseCreateHAReplicationSlotBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.ReplicationSlotCreateRequest) {
-    return std.json.parseFromSlice(types.ReplicationSlotCreateRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.ReplicationSlotCreateRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Drop a hot-standby replication slot
@@ -147,12 +148,12 @@ pub const GetHAStandbyStatusParams = struct {
 
 /// Parse the JSON request body for setHAStandbyUpstream.
 pub fn parseSetHAStandbyUpstreamBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.StandbyUpstreamRequest) {
-    return std.json.parseFromSlice(types.StandbyUpstreamRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.StandbyUpstreamRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Parse the JSON request body for checkHAWrite.
 pub fn parseCheckHAWriteBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.WriteCheckRequest) {
-    return std.json.parseFromSlice(types.WriteCheckRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.WriteCheckRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Route metadata for all operations.

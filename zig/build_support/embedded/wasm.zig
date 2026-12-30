@@ -296,6 +296,7 @@ pub fn add(b: *std.Build, sentencepiece_proto_source: std.Build.LazyPath) Result
         .target = wasm_target,
         .optimize = optimize,
     });
+    inference_remote_capabilities_mod.addImport("antfly-json", json_mod);
     inference_remote_capabilities_mod.addImport("antfly_platform", wasm_platform_mod);
     inference_remote_capabilities_mod.addImport("httpx", httpx_mod);
     inference_remote_capabilities_mod.addImport("antfly_inference_work", inference_work_mod);

@@ -5,6 +5,7 @@ const std = @import("std");
 const httpx = @import("httpx");
 const types = @import("antfly_usermgr_openapi");
 
+const request_json = @import("antfly-json").openApi;
 /// --- Extractors (framework-agnostic) ---
 /// List row filters for an auth subject
 pub const ListSubjectRowFiltersPathParams = struct {
@@ -48,7 +49,7 @@ pub const SetSubjectRowFilterParams = struct {
 
 /// Parse the JSON request body for setSubjectRowFilter.
 pub fn parseSetSubjectRowFilterBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(std.json.ArrayHashMap(std.json.Value)) {
-    return std.json.parseFromSlice(std.json.ArrayHashMap(std.json.Value), allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(std.json.ArrayHashMap(std.json.Value), allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Remove row filter for an auth subject on a table
@@ -82,7 +83,7 @@ pub const CreateUserPathParams = struct {
 
 /// Parse the JSON request body for createUser.
 pub fn parseCreateUserBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.CreateUserRequest) {
-    return std.json.parseFromSlice(types.CreateUserRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.CreateUserRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Delete a user
@@ -105,7 +106,7 @@ pub const CreateApiKeyPathParams = struct {
 
 /// Parse the JSON request body for createApiKey.
 pub fn parseCreateApiKeyBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.CreateApiKeyRequest) {
-    return std.json.parseFromSlice(types.CreateApiKeyRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.CreateApiKeyRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Delete an API key
@@ -124,7 +125,7 @@ pub const UpdateUserPasswordPathParams = struct {
 
 /// Parse the JSON request body for updateUserPassword.
 pub fn parseUpdateUserPasswordBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.UpdatePasswordRequest) {
-    return std.json.parseFromSlice(types.UpdatePasswordRequest, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.UpdatePasswordRequest, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Get user permissions
@@ -141,7 +142,7 @@ pub const AddPermissionToUserPathParams = struct {
 
 /// Parse the JSON request body for addPermissionToUser.
 pub fn parseAddPermissionToUserBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.Permission) {
-    return std.json.parseFromSlice(types.Permission, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.Permission, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Remove permission from user
@@ -174,7 +175,7 @@ pub const AddRoleToUserPathParams = struct {
 
 /// Parse the JSON request body for addRoleToUser.
 pub fn parseAddRoleToUserBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.RoleAssignment) {
-    return std.json.parseFromSlice(types.RoleAssignment, allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(types.RoleAssignment, allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Remove role from user
@@ -230,7 +231,7 @@ pub const SetRowFilterParams = struct {
 
 /// Parse the JSON request body for setRowFilter.
 pub fn parseSetRowFilterBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(std.json.ArrayHashMap(std.json.Value)) {
-    return std.json.parseFromSlice(std.json.ArrayHashMap(std.json.Value), allocator, body, .{ .ignore_unknown_fields = true });
+    return request_json.parseFromSlice(std.json.ArrayHashMap(std.json.Value), allocator, body, .{ .ignore_unknown_fields = true });
 }
 
 /// Remove row filter for a user on a table

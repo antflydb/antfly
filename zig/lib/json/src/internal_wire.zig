@@ -166,7 +166,12 @@ fn Input(comptime Source: type) type {
             if (comptime debug and @typeInfo(T) == .array and collection(T)) {
                 if (try scanner.next() != .array_begin) return error.UnexpectedToken;
                 var result: T = undefined;
-                for (&result) |*item| item.* = try parse(@typeInfo(T).array.child, a, scanner, opts);
+                const Child = @typeInfo(T).array.child;
+                if (result.len <= 2) {
+                    inline for (&result) |*item| item.* = try parse(Child, a, scanner, opts);
+                } else {
+                    for (&result) |*item| item.* = try parse(Child, a, scanner, opts);
+                }
                 if (try scanner.next() != .array_end) return error.UnexpectedToken;
                 return result;
             }
@@ -797,4 +802,45 @@ test "stream, token and tree readers agree on tagged records and empty payloads"
     try std.testing.expectError(error.UnknownField, parseFromSlice(Item, a, "{\"unknown\":{}}", .{}));
     try std.testing.expectError(error.UnexpectedToken, parseFromSlice(Item, a, "{\"empty\":{\"a\":1}}", .{}));
     try std.testing.expectError(error.UnexpectedToken, parseFromSlice(Item, a, "{\"empty\":{},\"empty\":{}}", .{}));
+}
+
+fn checkStreamOwnership(a: Allocator) !void {
+    const Row = struct { key: []const u8, count: u32 = 0, enabled: bool = true };
+    const Event = union(enum) { batch: []const Row, empty };
+    var bytes =
+        \\{"b\u0061tch":[{"key":"first","k\u0065y":"last"},{"key":"other"}]}
+    .*;
+    var input = std.Io.Reader.fixed(&bytes);
+    var source = json.Reader.init(a, &input);
+    defer source.deinit();
+    const result = try parseFromTokenSource(Event, a, &source, .{ .duplicate_field_behavior = .use_last });
+    defer result.deinit();
+    @memset(&bytes, 0);
+    try std.testing.expectEqualStrings("last", result.value.batch[0].key);
+    try std.testing.expectEqualStrings("other", result.value.batch[1].key);
+}
+
+test "streamed tagged rows own strings and clean up after partial allocation" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkStreamOwnership, .{});
+}
+
+test "streamed records reject malformed ignored duplicates and trailing input" {
+    const Row = struct { name: []const u8, count: u32, enabled: bool = false };
+    const a = std.testing.allocator;
+    const options = json.ParseOptions{ .duplicate_field_behavior = .use_first };
+    for ([_][]const u8{
+        \\{"name":"one","count":1,"count":[]}
+        ,
+        \\{"name":"one","count":1} true
+        ,
+        \\{"name":"one","count":1,"co\u0075nt":
+    }) |raw| {
+        var input = std.Io.Reader.fixed(raw);
+        var source = json.Reader.init(a, &input);
+        defer source.deinit();
+        if (json.parseFromSlice(Row, a, raw, options)) |unexpected| {
+            unexpected.deinit();
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expectError(err, parseFromTokenSource(Row, a, &source, options));
+    }
 }

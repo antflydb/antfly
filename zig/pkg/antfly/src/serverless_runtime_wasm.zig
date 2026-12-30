@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const objects = @import("objectstore");
 const wasm_allocator = std.heap.wasm_allocator;
 var sql_builds: @import("serverless/sql/build_cache.zig").Cache = .{ .a = wasm_allocator, .bytes = 4 * 1024 * 1024 };
@@ -187,7 +188,7 @@ const host_io_vtable: std.Io.VTable = blk: {
 };
 const host_io: std.Io = .{ .userdata = null, .vtable = &host_io_vtable };
 pub fn requestAdditional(raw: []const u8) ![]u8 {
-    const envelope = try std.json.parseFromSlice(struct { working_set_bytes: usize = 20 * 1024 * 1024, op: []const u8 = "", native_read_yield: bool = false }, wasm_allocator, raw, .{ .ignore_unknown_fields = true });
+    const envelope = try record_reader.parseFromSlice(struct { working_set_bytes: usize = 20 * 1024 * 1024, op: []const u8 = "", native_read_yield: bool = false }, wasm_allocator, raw, .{ .ignore_unknown_fields = true });
     defer envelope.deinit();
     if (envelope.value.native_read_yield and !std.mem.eql(u8, envelope.value.op, "lookup")) return error.InvalidNativeReadPlan;
     const maximum = envelope.value.working_set_bytes;
@@ -213,7 +214,7 @@ pub fn requestAdditional(raw: []const u8) ![]u8 {
 }
 fn executeAdditional(a: std.mem.Allocator, raw: []const u8) ![]u8 {
     @import("antfly_platform").time.installHostClocks(.{ .monotonic_ns = monotonicNs, .realtime_ns = realtimeNs, .authority_ns = authorityNs });
-    const envelope = try std.json.parseFromSlice(struct { op: []const u8 = "" }, a, raw, .{ .ignore_unknown_fields = true });
+    const envelope = try record_reader.parseFromSlice(struct { op: []const u8 = "" }, a, raw, .{ .ignore_unknown_fields = true });
     defer envelope.deinit();
     if (std.mem.startsWith(u8, envelope.value.op, "sql_")) {
         var sql_host = objects.wasm_host.Host{ .alloc = a, .transfer_allocator = wasm_allocator };
@@ -312,7 +313,7 @@ fn executeAdditional(a: std.mem.Allocator, raw: []const u8) ![]u8 {
         operation_id: ?[]const u8 = null,
         timestamp_ns: []const u8 = "0",
     };
-    const parsed = try std.json.parseFromSlice(Request, a, raw, .{});
+    const parsed = try record_reader.parseFromSlice(Request, a, raw, .{});
     defer parsed.deinit();
     const req = parsed.value;
     if (req.native_immutable_manifest_version != null and (req.op != .lookup or !req.native_read_plan_mode or req.doc_id.len != 0 or req.resident_cut != null or req.native_read_plan != null or req.native_read_prepare != null or req.native_read_resume != null or req.native_read_spent_bytes != 0)) return error.InvalidNativeReadPlan;
