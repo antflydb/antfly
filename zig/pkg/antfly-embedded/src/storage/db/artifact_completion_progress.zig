@@ -1033,16 +1033,15 @@ fn checkProjectionCompletion(comptime adapter: type, comptime projection_kind: e
 }
 
 test "ordered artifact inventory generated sparse projection requires both the posting and the accepted producer" {
-    try checkGeneratedSparseProjection(false);
+    try checkGeneratedSparseProjection(@import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter, false);
 }
 
 test "ordered artifact inventory generated sparse projection drains a verified authored override without a producer receipt" {
-    try checkGeneratedSparseProjection(true);
+    try checkGeneratedSparseProjection(@import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter, true);
 }
 
-fn checkGeneratedSparseProjection(supplied: bool) !void {
+fn checkGeneratedSparseProjection(comptime adapter: type, supplied: bool) !void {
     const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
-    const adapter = @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter;
     const certificates = @import("artifact_projection_certificate.zig");
     const native = @import("artifact_native_stream.zig");
     const provenance = @import("artifact_producer_provenance.zig");
@@ -1147,16 +1146,15 @@ fn checkGeneratedSparseProjection(supplied: bool) !void {
 }
 
 test "ordered artifact inventory sparse projection checks every receiver row and revalidates under the writer" {
-    try checkAuthoredSparseProjection(false);
+    try checkAuthoredSparseProjection(@import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter, false);
 }
 
 test "ordered artifact inventory sparse projection drains managed direct fields with receiver-owned receipts" {
-    try checkAuthoredSparseProjection(true);
+    try checkAuthoredSparseProjection(@import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter, true);
 }
 
-fn checkAuthoredSparseProjection(managed: bool) !void {
+fn checkAuthoredSparseProjection(comptime adapter: type, managed: bool) !void {
     const db_mod = @import("antfly_source_root").antfly_sources.physical_db;
-    const adapter = @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter;
     const certificates = @import("artifact_projection_certificate.zig");
     const native = @import("artifact_native_stream.zig");
     const alloc = std.testing.allocator;
