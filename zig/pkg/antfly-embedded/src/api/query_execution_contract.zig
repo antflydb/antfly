@@ -5538,7 +5538,7 @@ fn finishRemoteSearchResult(alloc: std.mem.Allocator, response: metadata_openapi
         if (profile != .object) return error.InvalidRemoteResponse;
         if (profile.object.get("_retained_capture")) |value| {
             const Capture = @typeInfo(@FieldType(db_mod.types.SearchResult, "retained_capture")).optional.child;
-            var parsed = std.json.parseFromValue(Capture, alloc, value, .{}) catch |err| switch (err) {
+            var parsed = record_reader.parseFromValue(Capture, alloc, value, .{}) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return error.InvalidRemoteResponse,
             };
@@ -5554,7 +5554,7 @@ fn finishRemoteSearchResult(alloc: std.mem.Allocator, response: metadata_openapi
         }
         if (profile.object.get("sort")) |value| {
             if (value != .null) {
-                var sort = try std.json.parseFromValue(metadata_openapi.SortProfile, alloc, value, .{ .ignore_unknown_fields = true });
+                var sort = try record_reader.parseFromValue(metadata_openapi.SortProfile, alloc, value, .{ .ignore_unknown_fields = true });
                 defer sort.deinit();
                 try result.setOwnedSortProfile(try remoteSortProfile(sort.value));
             }

@@ -942,7 +942,7 @@ pub const RotationState = struct {
     }
 
     pub fn jsonParseFromValue(a: std.mem.Allocator, value: std.json.Value, options: std.json.ParseOptions) !RotationState {
-        return (try std.json.innerParseFromValue(Wire, a, value, options)).decode();
+        return (try record_reader.innerParseFromValue(Wire, a, value, options)).decode();
     }
 
     pub fn jsonStringify(self: RotationState, stream: anytype) @TypeOf(stream.*).Error!void {

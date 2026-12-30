@@ -15,6 +15,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const stable_sort = @import("antfly_local_sources").common_stable_sort;
 const record_reader = @import("antfly-json").records;
 const metadata_admin = @import("../metadata/admin.zig");
 const metadata_api = @import("../metadata/api.zig");
@@ -4810,7 +4811,7 @@ fn metadataServerValidateGroupRetirement(
 }
 
 fn sortRangeRefs(ranges: []const *const metadata_table_manager.RangeRecord) void {
-    std.sort.block(*const metadata_table_manager.RangeRecord, @constCast(ranges), {}, struct {
+    stable_sort.sort(*const metadata_table_manager.RangeRecord, @constCast(ranges), {}, struct {
         fn lessThan(_: void, a: *const metadata_table_manager.RangeRecord, b: *const metadata_table_manager.RangeRecord) bool {
             return std.mem.order(u8, a.start_key, b.start_key) == .lt;
         }

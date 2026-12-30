@@ -2373,7 +2373,7 @@ pub const DocumentArtifactReprocessShardResume = struct {
     }
 
     pub fn jsonParseFromValue(alloc: Allocator, value: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return fromCursor(try std.json.innerParseFromValue(DocumentArtifactReprocessShardCursor, alloc, value, options));
+        return fromCursor(try record_reader.innerParseFromValue(DocumentArtifactReprocessShardCursor, alloc, value, options));
     }
 };
 

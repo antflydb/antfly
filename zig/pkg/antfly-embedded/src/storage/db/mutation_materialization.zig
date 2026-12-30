@@ -10530,7 +10530,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 .ocr_used = try storedUnitRequiredBool(provenance, "ocr_used"),
                 .ocr_attempted = try storedUnitRequiredBool(object, "ocr_attempted"),
                 .ocr_render_dpi = try storedUnitOptionalInteger(u16, object, "ocr_render_dpi"),
-                .ocr_render_policy = if (object.get("ocr_render_policy")) |value| if (value == .null) null else std.json.parseFromValueLeaky(document_extraction_mod.RenderPolicy, scratch, value, .{}) catch return error.InvalidDocumentExtractionState else null,
+                .ocr_render_policy = if (object.get("ocr_render_policy")) |value| if (value == .null) null else record_reader.parseFromValueLeaky(document_extraction_mod.RenderPolicy, scratch, value, .{}) catch return error.InvalidDocumentExtractionState else null,
                 .ocr_effective_render_dpi = try storedUnitOptionalInteger(u16, object, "ocr_effective_render_dpi"),
                 .ocr_rendered_width = try storedUnitOptionalInteger(u32, object, "ocr_rendered_width"),
                 .ocr_rendered_height = try storedUnitOptionalInteger(u32, object, "ocr_rendered_height"),

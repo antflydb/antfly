@@ -1800,7 +1800,7 @@ pub fn parse(a: A, bytes: []const u8) !Parsed {
         else => return error.ChangefeedCorrupt,
     };
     errdefer envelope.deinit();
-    var typed = std.json.parseFromValue(State, a, envelope.value.state, .{ .allocate = .alloc_always, .parse_numbers = false }) catch |err| switch (err) {
+    var typed = record_reader.parseFromValue(State, a, envelope.value.state, .{ .allocate = .alloc_always, .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.ChangefeedCorrupt,
     };

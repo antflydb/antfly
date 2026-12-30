@@ -608,7 +608,7 @@ pub const Inspector = struct {
     fn replicationSources(self: *@This(), raw: Value) !void {
         if (raw != .array) return error.InvalidBackupRequest;
         const Source = @import("antfly_metadata_openapi").ReplicationSource;
-        var parsed = try std.json.parseFromValue([]Source, self.allocator, raw, .{});
+        var parsed = try record_reader.parseFromValue([]Source, self.allocator, raw, .{});
         defer parsed.deinit();
         if (parsed.value.len > self.options.max_definitions) return error.PreflightLimitExceeded;
         for (parsed.value) |source| {
@@ -632,7 +632,7 @@ pub const Inspector = struct {
     }
 
     fn priorContext(self: *@This(), value: Value) !void {
-        const parsed = try std.json.parseFromValue(@import("../db/group_sources.zig").PriorContext, self.allocator, value, .{});
+        const parsed = try record_reader.parseFromValue(@import("../db/group_sources.zig").PriorContext, self.allocator, value, .{});
         defer parsed.deinit();
         try parsed.value.validate();
         try self.selector("prior_context.render", parsed.value.render, parsed.value.artifact, .prior_context, false, false);

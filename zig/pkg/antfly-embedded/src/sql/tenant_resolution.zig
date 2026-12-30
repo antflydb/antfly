@@ -59,7 +59,7 @@ pub const RecordAccess = struct {
                 check.explicit = true;
                 var it = map.iterator();
                 while (it.next()) |entry| {
-                    const permission = std.json.parseFromValueLeaky(Permission, tmp, entry.value_ptr.*, .{}) catch return error.Forbidden;
+                    const permission = record_reader.parseFromValueLeaky(Permission, tmp, entry.value_ptr.*, .{}) catch return error.Forbidden;
                     if (permission.permits(principal)) try check.mentions.put(a, try a.dupe(u8, entry.key_ptr.*), {});
                 }
             },

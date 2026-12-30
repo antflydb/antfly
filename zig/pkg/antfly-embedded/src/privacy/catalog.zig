@@ -463,7 +463,7 @@ pub fn ownerExecution(a: A, raw: []const u8) !?projection.ExecutionOverride {
         generation: u64,
         unprotected_indexes_json: []const u8 = "",
     };
-    var parsed = try std.json.parseFromValue(Control, a, root.value.object.get(key).?, .{});
+    var parsed = try record_reader.parseFromValue(Control, a, root.value.object.get(key).?, .{});
     defer parsed.deinit();
     try validateResourceIdentity(a, parsed.value);
     return .{ .policy_version = parsed.value.policy_version, .execution = parsed.value.policy.execution };

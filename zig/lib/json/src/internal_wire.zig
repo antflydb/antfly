@@ -46,32 +46,6 @@ fn plain(comptime T: type) bool {
     return true;
 }
 
-const Field = struct {
-    name: []const u8,
-    offset: usize,
-    read: *const fn (Allocator, *json.Scanner, json.ParseOptions, ?[*]u8) Error!void,
-
-    fn reader(comptime F: type) @FieldType(Field, "read") {
-        return struct {
-            fn read(a: Allocator, scanner: *json.Scanner, opts: json.ParseOptions, target: ?[*]u8) Error!void {
-                const value = try parse(F, a, scanner, opts);
-                if (target) |dest| {
-                    const field: *F = @ptrCast(@alignCast(dest));
-                    field.* = value;
-                }
-            }
-        }.read;
-    }
-};
-const Layout = struct {
-    fields: []const Field,
-    slots: []const u8,
-    required: Mask,
-
-    inline fn lookup(self: *const Layout, key: []const u8) ?Index {
-        return Record.findField(Index, self.fields, self.slots, key);
-    }
-};
 const Record = @import("record_layout.zig").Layout;
 
 fn rowSlice(comptime T: type) bool {
@@ -84,6 +58,10 @@ fn readableRows(comptime T: type) bool {
     return rowSlice(T) and !std.meta.hasFn(@typeInfo(T).pointer.child, "jsonParse");
 }
 
+fn tagged(comptime T: type, comptime hook: []const u8) bool {
+    return debug and @typeInfo(T) == .@"union" and @typeInfo(T).@"union".tag_type != null and !std.meta.hasFn(T, hook);
+}
+
 fn collection(comptime T: type) bool {
     if (!debug) return readableRows(T);
     const Child = switch (@typeInfo(T)) {
@@ -92,89 +70,284 @@ fn collection(comptime T: type) bool {
         .pointer => |p| if (p.size == .slice and (T == []p.child or T == []const p.child)) p.child else return false,
         else => return false,
     };
-    return (plain(Child) and !std.meta.hasFn(Child, "jsonParse")) or collection(Child);
+    return (plain(Child) and !std.meta.hasFn(Child, "jsonParse")) or tagged(Child, "jsonParse") or collection(Child);
 }
 
-// Keep the scanner on the parent stream. A byte buffer per alignment shares
-// growth and cleanup across row types, including records with padding.
-noinline fn readRows(comptime alignment: std.mem.Alignment, a: Allocator, scanner: *json.Scanner, opts: json.ParseOptions, layout: *const Layout, initial: []const u8) Error![]align(alignment.toByteUnits()) u8 {
-    if (try scanner.next() != .array_begin) return error.UnexpectedToken;
-    var bytes: std.array_list.Aligned(u8, alignment) = .empty;
-    errdefer bytes.deinit(a);
-    while (try scanner.peekNextTokenType() != .array_end) {
-        // Grow in whole records. Byte-oriented growth can strand a partial
-        // row at every allocation when the arena cannot resize in place.
-        if (bytes.unusedCapacitySlice().len < initial.len) {
-            const need = bytes.items.len / initial.len + 1;
-            const capacity = need +| (need / 2 + @max(1, std.atomic.cache_line / initial.len));
-            try bytes.ensureTotalCapacityPrecise(a, capacity *| initial.len);
-        }
-        const row = bytes.addManyAsSliceAssumeCapacity(initial.len);
-        @memcpy(row, initial);
-        try readObject(a, scanner, opts, layout, row.ptr);
-    }
-    _ = try scanner.next();
-    return bytes.toOwnedSlice(a);
-}
-
-fn parse(comptime T: type, a: Allocator, scanner: *json.Scanner, opts: json.ParseOptions) Error!T {
-    if (comptime readableRows(T)) {
-        const Child = @typeInfo(T).pointer.child;
-        const schema = comptime inputSchema(Child);
-        const bytes = try readRows(.of(Child), a, scanner, opts, &schema[0], std.mem.asBytes(&schema[1]));
-        return @as([*]Child, @ptrCast(bytes.ptr))[0 .. bytes.len / @sizeOf(Child)];
-    }
-    if (comptime debug and @typeInfo(T) == .array and collection(T)) {
-        if (try scanner.next() != .array_begin) return error.UnexpectedToken;
-        var result: T = undefined;
-        for (&result) |*item| item.* = try parse(@typeInfo(T).array.child, a, scanner, opts);
-        if (try scanner.next() != .array_end) return error.UnexpectedToken;
-        return result;
-    }
-    if (comptime debug and @typeInfo(T) == .pointer and collection(T)) {
-        const Child = @typeInfo(T).pointer.child;
-        if (try scanner.next() != .array_begin) return error.UnexpectedToken;
-        var rows: std.ArrayList(Child) = .empty;
-        errdefer rows.deinit(a);
-        while (try scanner.peekNextTokenType() != .array_end) try rows.append(a, try parse(Child, a, scanner, opts));
-        _ = try scanner.next();
-        return rows.toOwnedSlice(a);
-    }
-    if (comptime @typeInfo(T) == .optional and (plain(@typeInfo(T).optional.child) or collection(@typeInfo(T).optional.child))) {
-        if (try scanner.peekNextTokenType() == .null) {
-            _ = try scanner.next();
-            return null;
-        }
-        return try parse(@typeInfo(T).optional.child, a, scanner, opts);
-    }
-    if (comptime !plain(T) or std.meta.hasFn(T, "jsonParse")) return json.innerParse(T, a, scanner, opts);
-    const schema = comptime inputSchema(T);
-    var result: T = schema[1];
-    try readObject(a, scanner, opts, &schema[0], @ptrCast(&result));
-    return result;
-}
-
-fn inputSchema(comptime T: type) struct { Layout, T } {
-    return comptime blk: {
-        @setEvalBranchQuota(100_000);
-        const info = @typeInfo(T).@"struct";
-        const n = info.field_names.len;
-        const capacity = std.math.ceilPowerOfTwoAssert(usize, 2 * n);
-        var fields: [n]Field = undefined;
-        var slots: [capacity]u8 = @splat(0);
-        var required: Mask = @splat(0);
-        var initial: T = undefined;
-        for (info.field_names, info.field_types, info.field_attrs, 0..) |name, F, attrs, i| {
-            fields[i] = .{ .name = name, .offset = @offsetOf(T, name), .read = Field.reader(F) };
-            if (attrs.defaultValue(F)) |v| @field(initial, name) = v else required[i / 64] |= @as(u64, 1) << @intCast(i % 64);
-            var slot = Record.bucket(name, capacity - 1);
-            while (slots[slot] != 0) slot = (slot + 1) & (capacity - 1);
-            slots[slot] = i + 1;
-        }
-        const values = fields;
-        const table = slots;
-        break :blk .{ Layout{ .fields = &values, .slots = &table, .required = required }, initial };
+// Tree conversion has no tokenization cost to amortize field dispatch.
+// Keep tiny value-only records and unions on the specialized path.
+fn valueRecord(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .optional => |o| valueRecord(o.child),
+        .pointer => |p| p.size == .slice and valueRecord(p.child),
+        .@"struct" => |info| info.field_names.len >= 5 and plain(T) and !std.meta.hasFn(T, "jsonParseFromValue"),
+        else => false,
     };
+}
+
+fn valueUnion(comptime T: type) bool {
+    if (!tagged(T, "jsonParseFromValue")) return false;
+    for (@typeInfo(T).@"union".field_types) |F| if (valueRecord(F)) return true;
+    return false;
+}
+
+fn tagIndex(names: []const [:0]const u8, name: []const u8) error{UnknownField}!usize {
+    for (names, 0..) |candidate, index| if (std.mem.eql(u8, name, candidate)) return index;
+    return error.UnknownField;
+}
+
+fn Input(comptime Source: type) type {
+    return struct {
+        const DecodeError = if (Source == json.Value) json.ParseFromValueError else json.ParseError(@typeInfo(Source).pointer.child);
+        const Field = struct {
+            name: []const u8,
+            offset: usize,
+            read: *const fn (Allocator, Source, json.ParseOptions, ?[*]u8) DecodeError!void,
+
+            fn reader(comptime F: type) @FieldType(Field, "read") {
+                return struct {
+                    fn read(a: Allocator, scanner: Source, opts: json.ParseOptions, target: ?[*]u8) DecodeError!void {
+                        const value = try parse(F, a, scanner, opts);
+                        if (target) |dest| {
+                            const field: *F = @ptrCast(@alignCast(dest));
+                            field.* = value;
+                        }
+                    }
+                }.read;
+            }
+        };
+        const Layout = struct {
+            fields: []const Field,
+            slots: []const u8,
+            required: Mask,
+
+            inline fn complete(self: *const Layout, seen: *const Mask) bool {
+                if (seen[0] & self.required[0] != self.required[0]) return false;
+                if (self.fields.len <= 64) return true;
+                for (seen[1..], self.required[1..]) |present, required| {
+                    if (present & required != required) return false;
+                }
+                return true;
+            }
+
+            inline fn lookup(self: *const Layout, key: []const u8) ?Index {
+                return Record.findField(Index, self.fields, self.slots, key);
+            }
+        };
+        // Keep the scanner on the parent stream. A byte buffer per alignment shares
+        // growth and cleanup across row types, including records with padding.
+        noinline fn readRows(comptime alignment: std.mem.Alignment, a: Allocator, scanner: Source, opts: json.ParseOptions, layout: *const Layout, initial: []const u8) DecodeError![]align(alignment.toByteUnits()) u8 {
+            if (try scanner.next() != .array_begin) return error.UnexpectedToken;
+            var bytes: std.array_list.Aligned(u8, alignment) = .empty;
+            errdefer bytes.deinit(a);
+            while (try scanner.peekNextTokenType() != .array_end) {
+                // Grow in whole records. Byte-oriented growth can strand a partial
+                // row at every allocation when the arena cannot resize in place.
+                if (bytes.unusedCapacitySlice().len < initial.len) {
+                    const need = bytes.items.len / initial.len + 1;
+                    const capacity = need +| (need / 2 + @max(1, std.atomic.cache_line / initial.len));
+                    try bytes.ensureTotalCapacityPrecise(a, capacity *| initial.len);
+                }
+                const row = bytes.addManyAsSliceAssumeCapacity(initial.len);
+                @memcpy(row, initial);
+                try readObject(a, scanner, opts, layout, row.ptr);
+            }
+            _ = try scanner.next();
+            return bytes.toOwnedSlice(a);
+        }
+
+        fn parseStream(comptime T: type, a: Allocator, scanner: Source, opts: json.ParseOptions) DecodeError!T {
+            if (comptime tagged(T, "jsonParse")) return readUnion(T, a, scanner, opts);
+            if (comptime readableRows(T)) {
+                const Child = @typeInfo(T).pointer.child;
+                const schema = comptime inputSchema(Child);
+                const bytes = try readRows(.of(Child), a, scanner, opts, &schema[0], std.mem.asBytes(&schema[1]));
+                return @as([*]Child, @ptrCast(bytes.ptr))[0 .. bytes.len / @sizeOf(Child)];
+            }
+            if (comptime debug and @typeInfo(T) == .array and collection(T)) {
+                if (try scanner.next() != .array_begin) return error.UnexpectedToken;
+                var result: T = undefined;
+                for (&result) |*item| item.* = try parse(@typeInfo(T).array.child, a, scanner, opts);
+                if (try scanner.next() != .array_end) return error.UnexpectedToken;
+                return result;
+            }
+            if (comptime debug and @typeInfo(T) == .pointer and collection(T)) {
+                const Child = @typeInfo(T).pointer.child;
+                if (try scanner.next() != .array_begin) return error.UnexpectedToken;
+                var rows: std.ArrayList(Child) = .empty;
+                errdefer rows.deinit(a);
+                while (try scanner.peekNextTokenType() != .array_end) try rows.append(a, try parse(Child, a, scanner, opts));
+                _ = try scanner.next();
+                return rows.toOwnedSlice(a);
+            }
+            if (comptime @typeInfo(T) == .optional and (plain(@typeInfo(T).optional.child) or collection(@typeInfo(T).optional.child))) {
+                if (try scanner.peekNextTokenType() == .null) {
+                    _ = try scanner.next();
+                    return null;
+                }
+                return try parse(@typeInfo(T).optional.child, a, scanner, opts);
+            }
+            if (comptime !plain(T) or std.meta.hasFn(T, "jsonParse")) return json.innerParse(T, a, scanner, opts);
+            const schema = comptime inputSchema(T);
+            var result: T = schema[1];
+            try readObject(a, scanner, opts, &schema[0], @ptrCast(&result));
+            return result;
+        }
+
+        fn inputSchema(comptime T: type) struct { Layout, T } {
+            return comptime blk: {
+                @setEvalBranchQuota(100_000);
+                const info = @typeInfo(T).@"struct";
+                const n = info.field_names.len;
+                const capacity = std.math.ceilPowerOfTwoAssert(usize, 2 * n);
+                var fields: [n]Field = undefined;
+                var slots: [capacity]u8 = @splat(0);
+                var required: Mask = @splat(0);
+                var initial: T = undefined;
+                for (info.field_names, info.field_types, info.field_attrs, 0..) |name, F, attrs, i| {
+                    fields[i] = .{ .name = name, .offset = @offsetOf(T, name), .read = Field.reader(F) };
+                    if (attrs.defaultValue(F)) |v| @field(initial, name) = v else required[i / 64] |= @as(u64, 1) << @intCast(i % 64);
+                    var slot = Record.bucket(name, capacity - 1);
+                    while (slots[slot] != 0) slot = (slot + 1) & (capacity - 1);
+                    slots[slot] = i + 1;
+                }
+                const values = fields;
+                const table = slots;
+                break :blk .{ Layout{ .fields = &values, .slots = &table, .required = required }, initial };
+            };
+        }
+
+        noinline fn readObject(a: Allocator, scanner: Source, opts: json.ParseOptions, layout: *const Layout, dest: [*]u8) DecodeError!void {
+            if (try scanner.next() != .object_begin) return error.UnexpectedToken;
+            var seen: Mask = @splat(0);
+            while (true) {
+                const token = try nextKey(scanner, a, opts.max_value_len.?);
+                const index = switch (token) {
+                    .object_end => break,
+                    .string => |s| layout.lookup(s),
+                    .allocated_string => |s| blk: {
+                        defer a.free(s);
+                        break :blk layout.lookup(s);
+                    },
+                    else => return error.UnexpectedToken,
+                };
+                const i = index orelse {
+                    if (!opts.ignore_unknown_fields) return error.UnknownField;
+                    try scanner.skipValue();
+                    continue;
+                };
+                const bit = @as(u64, 1) << @as(u6, @truncate(i));
+                const word = &seen[@as(usize, i) / 64];
+                const duplicate = word.* & bit != 0;
+                if (duplicate and opts.duplicate_field_behavior == .@"error") return error.DuplicateField;
+                const field = &layout.fields[i];
+                // Even ignored duplicates must decode successfully.
+                try field.read(a, scanner, opts, if (duplicate and opts.duplicate_field_behavior == .use_first) null else dest + field.offset);
+                word.* |= bit;
+            }
+            if (!layout.complete(&seen)) return error.MissingField;
+        }
+
+        const parse = if (Source == json.Value) parseValue else parseStream;
+
+        fn readUnion(comptime T: type, a: Allocator, source: Source, opts: json.ParseOptions) DecodeError!T {
+            const info = @typeInfo(T).@"union";
+            var payload = source;
+            const index = if (Source == json.Value) blk: {
+                if (source != .object or source.object.count() != 1) return error.UnexpectedToken;
+                payload = source.object.values()[0];
+                break :blk try tagIndex(info.field_names, source.object.keys()[0]);
+            } else blk: {
+                if (try source.next() != .object_begin) return error.UnexpectedToken;
+                const token = try nextKey(source, a, opts.max_value_len.?);
+                defer if (token == .allocated_string) a.free(token.allocated_string);
+                const name = switch (token) {
+                    inline .string, .allocated_string => |name| name,
+                    else => return error.UnexpectedToken,
+                };
+                break :blk try tagIndex(info.field_names, name);
+            };
+            inline for (info.field_names, info.field_types, 0..) |name, F, i| {
+                if (i == index) {
+                    const item = if (F == void) blk: {
+                        if (Source == json.Value) {
+                            if (payload != .object or payload.object.count() != 0) return error.UnexpectedToken;
+                        } else if (try source.next() != .object_begin or try source.next() != .object_end) return error.UnexpectedToken;
+                        break :blk {};
+                    } else try parse(F, a, payload, opts);
+                    if (Source != json.Value and try source.next() != .object_end) return error.UnexpectedToken;
+                    return @unionInit(T, name, item);
+                }
+            }
+            unreachable;
+        }
+
+        fn parseValue(comptime T: type, a: Allocator, src: json.Value, opts: json.ParseOptions) DecodeError!T {
+            if (comptime valueUnion(T)) return readUnion(T, a, src, opts);
+            if (comptime @typeInfo(T) == .optional) {
+                if (src == .null) return null;
+                return try parseValue(@typeInfo(T).optional.child, a, src, opts);
+            }
+            if (comptime @typeInfo(T) == .pointer and valueRecord(T) and collection(T)) {
+                if (src != .array) return error.UnexpectedToken;
+                const Child = @typeInfo(T).pointer.child;
+                const out = try a.alloc(Child, src.array.items.len);
+                errdefer a.free(out);
+                for (out, src.array.items) |*dest, item| dest.* = try parseValue(Child, a, item, opts);
+                return out;
+            }
+            if (comptime @typeInfo(T) != .@"struct" or !valueRecord(T)) return json.innerParseFromValue(T, a, src, opts);
+            const schema = comptime inputSchema(T);
+            var result = schema[1];
+            try readValueObject(a, src, opts, &schema[0], @ptrCast(&result));
+            return result;
+        }
+
+        noinline fn readValueObject(a: Allocator, src: json.Value, opts: json.ParseOptions, layout: *const Layout, dest: [*]u8) DecodeError!void {
+            if (src != .object) return error.UnexpectedToken;
+            var seen: Mask = @splat(0);
+            for (src.object.keys(), src.object.values()) |name, item| {
+                const index = layout.lookup(name) orelse {
+                    if (!opts.ignore_unknown_fields) return error.UnknownField;
+                    continue;
+                };
+                const field = &layout.fields[index];
+                try field.read(a, item, opts, dest + field.offset);
+                seen[@as(usize, index) / 64] |= @as(u64, 1) << @as(u6, @truncate(index));
+            }
+            if (!layout.complete(&seen)) return error.MissingField;
+        }
+    };
+}
+const ScannerInput = Input(*json.Scanner);
+
+pub const innerParseFromValue = Input(json.Value).parse;
+pub const parseFromValueLeaky = innerParseFromValue;
+
+pub fn parseFromValue(comptime T: type, a: Allocator, source: json.Value, opts: json.ParseOptions) json.ParseFromValueError!json.Parsed(T) {
+    if (comptime !valueRecord(T) and !valueUnion(T)) return json.parseFromValue(T, a, source, opts);
+    const arena = try a.create(std.heap.ArenaAllocator);
+    errdefer a.destroy(arena);
+    arena.* = std.heap.ArenaAllocator.init(a);
+    errdefer arena.deinit();
+    return .{ .arena = arena, .value = try innerParseFromValue(T, arena.allocator(), source, opts) };
+}
+
+pub fn parseFromTokenSourceLeaky(comptime T: type, a: Allocator, source: anytype, opts: json.ParseOptions) json.ParseError(@TypeOf(source.*))!T {
+    const scanner = @TypeOf(source.*) == json.Scanner;
+    var resolved = opts;
+    resolved.max_value_len = opts.max_value_len orelse if (scanner) source.input.len else json.default_max_value_len;
+    resolved.allocate = opts.allocate orelse if (scanner) .alloc_if_needed else .alloc_always;
+    const value = try innerParse(T, a, source, resolved);
+    if (try source.next() != .end_of_document) return error.SyntaxError;
+    return value;
+}
+
+pub fn parseFromTokenSource(comptime T: type, a: Allocator, source: anytype, opts: json.ParseOptions) json.ParseError(@TypeOf(source.*))!json.Parsed(T) {
+    const arena = try a.create(std.heap.ArenaAllocator);
+    errdefer a.destroy(arena);
+    arena.* = std.heap.ArenaAllocator.init(a);
+    errdefer arena.deinit();
+    return .{ .arena = arena, .value = try parseFromTokenSourceLeaky(T, arena.allocator(), source, opts) };
 }
 
 fn completeOptions(input: []const u8, opts: json.ParseOptions) json.ParseOptions {
@@ -188,13 +361,13 @@ fn completeRows(comptime T: type, scratch: Allocator, a: Allocator, input: []con
     var scanner = json.Scanner.initCompleteInput(scratch, input);
     defer scanner.deinit();
     const resolved = completeOptions(input, opts);
-    const rows = try parse(T, a, &scanner, resolved);
+    const rows = try ScannerInput.parse(T, a, &scanner, resolved);
     if (try scanner.next() != .end_of_document) return error.SyntaxError;
     return rows;
 }
 
 pub inline fn parseFromSlice(comptime T: type, a: Allocator, input: []const u8, opts: json.ParseOptions) Error!json.Parsed(T) {
-    if (comptime collection(T)) {
+    if (comptime collection(T) or tagged(T, "jsonParse")) {
         const arena = try a.create(std.heap.ArenaAllocator);
         errdefer a.destroy(arena);
         arena.* = std.heap.ArenaAllocator.init(a);
@@ -202,22 +375,22 @@ pub inline fn parseFromSlice(comptime T: type, a: Allocator, input: []const u8, 
         return .{ .arena = arena, .value = try completeRows(T, a, arena.allocator(), input, opts) };
     }
     if (comptime !plain(T) or std.meta.hasFn(T, "jsonParse")) return json.parseFromSlice(T, a, input, opts);
-    const schema = comptime inputSchema(T);
+    const schema = comptime ScannerInput.inputSchema(T);
     var result: json.Parsed(T) = .{ .arena = undefined, .value = schema[1] };
     result.arena = try readOwned(a, input, opts, &schema[0], @ptrCast(&result.value));
     return result;
 }
 
 pub inline fn parseFromSliceLeaky(comptime T: type, a: Allocator, input: []const u8, opts: json.ParseOptions) Error!T {
-    if (comptime collection(T)) return completeRows(T, a, a, input, opts);
+    if (comptime collection(T) or tagged(T, "jsonParse")) return completeRows(T, a, a, input, opts);
     if (comptime !plain(T) or std.meta.hasFn(T, "jsonParse")) return json.parseFromSliceLeaky(T, a, input, opts);
-    const schema = comptime inputSchema(T);
+    const schema = comptime ScannerInput.inputSchema(T);
     var result = schema[1];
     try readComplete(a, a, input, opts, &schema[0], @ptrCast(&result));
     return result;
 }
 
-fn readOwned(a: Allocator, input: []const u8, opts: json.ParseOptions, layout: *const Layout, dest: [*]u8) Error!*std.heap.ArenaAllocator {
+fn readOwned(a: Allocator, input: []const u8, opts: json.ParseOptions, layout: *const ScannerInput.Layout, dest: [*]u8) Error!*std.heap.ArenaAllocator {
     const arena = try a.create(std.heap.ArenaAllocator);
     errdefer a.destroy(arena);
     arena.* = std.heap.ArenaAllocator.init(a);
@@ -226,17 +399,18 @@ fn readOwned(a: Allocator, input: []const u8, opts: json.ParseOptions, layout: *
     return arena;
 }
 
-fn readComplete(scratch: Allocator, a: Allocator, input: []const u8, opts: json.ParseOptions, layout: *const Layout, dest: [*]u8) Error!void {
+fn readComplete(scratch: Allocator, a: Allocator, input: []const u8, opts: json.ParseOptions, layout: *const ScannerInput.Layout, dest: [*]u8) Error!void {
     var scanner = json.Scanner.initCompleteInput(scratch, input);
     defer scanner.deinit();
     const resolved = completeOptions(input, opts);
-    try readObject(a, &scanner, resolved, layout, dest);
+    try ScannerInput.readObject(a, &scanner, resolved, layout, dest);
     if (try scanner.next() != .end_of_document) return error.SyntaxError;
 }
 
 pub inline fn innerParse(comptime T: type, a: Allocator, source: anytype, opts: json.ParseOptions) json.ParseError(@TypeOf(source.*))!T {
-    if (@TypeOf(source) != *json.Scanner) return json.innerParse(T, a, source, opts);
-    return parse(T, a, source, opts);
+    if (@TypeOf(source) == *json.Scanner or (debug and @TypeOf(source) == *json.Reader))
+        return Input(@TypeOf(source)).parse(T, a, source, opts);
+    return json.innerParse(T, a, source, opts);
 }
 
 /// Read an object key or object end. A complete scanner already validates
@@ -259,37 +433,6 @@ noinline fn finishKey(source: *json.Scanner, a: Allocator, first: []const u8, li
     try bytes.appendSlice(first);
     _ = try source.allocNextIntoArrayListMax(&bytes, .alloc_always, limit);
     return .{ .allocated_string = try bytes.toOwnedSlice() };
-}
-
-noinline fn readObject(a: Allocator, scanner: *json.Scanner, opts: json.ParseOptions, layout: *const Layout, dest: [*]u8) Error!void {
-    if (try scanner.next() != .object_begin) return error.UnexpectedToken;
-    var seen: Mask = @splat(0);
-    while (true) {
-        const token = try nextKey(scanner, a, opts.max_value_len.?);
-        const index = switch (token) {
-            .object_end => break,
-            .string => |s| layout.lookup(s),
-            .allocated_string => |s| blk: {
-                defer a.free(s);
-                break :blk layout.lookup(s);
-            },
-            else => return error.UnexpectedToken,
-        };
-        const i = index orelse {
-            if (!opts.ignore_unknown_fields) return error.UnknownField;
-            try scanner.skipValue();
-            continue;
-        };
-        const bit = @as(u64, 1) << @as(u6, @truncate(i));
-        const word = &seen[@as(usize, i) / 64];
-        const duplicate = word.* & bit != 0;
-        if (duplicate and opts.duplicate_field_behavior == .@"error") return error.DuplicateField;
-        const field = &layout.fields[i];
-        // Even ignored duplicates must decode successfully.
-        try field.read(a, scanner, opts, if (duplicate and opts.duplicate_field_behavior == .use_first) null else dest + field.offset);
-        word.* |= bit;
-    }
-    for (seen, layout.required) |present, required| if (present & required != required) return error.MissingField;
 }
 
 const Output = struct {
@@ -621,4 +764,37 @@ test "wide internal records track required and duplicate fields beyond the first
     try std.testing.expectEqual(4, parsed.value.n64);
     try std.testing.expectEqual(7, parsed.value.n128);
     try std.testing.expectEqual(3, parsed.value.n130);
+}
+
+test "stream, token and tree readers agree on tagged records and empty payloads" {
+    const Row = struct { name: []const u8, count: u64 = 7, enabled: bool = true, generation: u64 = 1, note: ?[]const u8 = null };
+    const Item = union(enum) { row: Row, empty, rows: []const Row };
+    const a = std.testing.allocator;
+    for ([_][]const u8{
+        \\{"row":{"name":"ok"}}
+        ,
+        \\{"r\u006fws":[{"name":"one","count":2},{"name":"two"}]}
+        ,
+        \\{"empty":{}}
+    }) |raw| {
+        const expected = try json.parseFromSlice(Item, a, raw, .{});
+        defer expected.deinit();
+        const bytes = try parseFromSlice(Item, a, raw, .{});
+        defer bytes.deinit();
+        try std.testing.expectEqualDeep(expected.value, bytes.value);
+        var input = std.Io.Reader.fixed(raw);
+        var reader = json.Reader.init(a, &input);
+        defer reader.deinit();
+        const stream = try parseFromTokenSource(Item, a, &reader, .{});
+        defer stream.deinit();
+        try std.testing.expectEqualDeep(expected.value, stream.value);
+        const tree = try json.parseFromSlice(json.Value, a, raw, .{});
+        defer tree.deinit();
+        const value = try parseFromValue(Item, a, tree.value, .{});
+        defer value.deinit();
+        try std.testing.expectEqualDeep(expected.value, value.value);
+    }
+    try std.testing.expectError(error.UnknownField, parseFromSlice(Item, a, "{\"unknown\":{}}", .{}));
+    try std.testing.expectError(error.UnexpectedToken, parseFromSlice(Item, a, "{\"empty\":{\"a\":1}}", .{}));
+    try std.testing.expectError(error.UnexpectedToken, parseFromSlice(Item, a, "{\"empty\":{},\"empty\":{}}", .{}));
 }

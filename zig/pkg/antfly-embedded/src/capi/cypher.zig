@@ -16,6 +16,7 @@
 //! Public embedded graph transport over the shared compiler, catalog, values,
 //! and bounded immutable graph materialization.
 const std = @import("std");
+const stable_sort = @import("../common/stable_sort.zig");
 const h = @import("handles.zig");
 const api = @import("db.zig");
 const cypher = @import("cypher");
@@ -410,7 +411,7 @@ fn executeInternal(handle: *h.Handle, name: []const u8, json: []const u8, out: *
         } else false;
         if (!exists) try owners.append(a, db);
     }
-    std.mem.sort(*DB, owners.items, {}, struct {
+    stable_sort.sort(*DB, owners.items, {}, struct {
         fn less(_: void, left: *DB, right: *DB) bool {
             return left.core.identity_namespace.table_id < right.core.identity_namespace.table_id;
         }

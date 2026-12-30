@@ -135,7 +135,7 @@ pub fn readJson(
     defer retained.destroy();
     var scanner = std.json.Reader.init(allocator, &retained.reader);
     defer scanner.deinit();
-    const parsed = std.json.parseFromTokenSource(T, allocator, &scanner, .{
+    const parsed = record_reader.parseFromTokenSource(T, allocator, &scanner, .{
         .allocate = .alloc_always,
         .max_value_len = max_bytes,
         .parse_numbers = false,

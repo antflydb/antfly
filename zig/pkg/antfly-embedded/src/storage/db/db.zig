@@ -63821,7 +63821,7 @@ pub const DB = struct {
         raw: std.json.Value,
         ctx: MembershipPredicateContext,
     ) ![]const []const u8 {
-        const spec = std.json.parseFromValueLeaky(MembershipReachableSpec, alloc, raw, .{}) catch |err| {
+        const spec = record_reader.parseFromValueLeaky(MembershipReachableSpec, alloc, raw, .{}) catch |err| {
             return if (err == error.OutOfMemory) err else error.InvalidArgument;
         };
         if (spec.index.len == 0 or spec.start.keys.len == 0) return error.InvalidArgument;
@@ -63892,7 +63892,7 @@ pub const DB = struct {
         raw: std.json.Value,
         ctx: MembershipPredicateContext,
     ) ![]const []const u8 {
-        const spec = std.json.parseFromValueLeaky(MembershipSimilarSpec, alloc, raw, .{}) catch |err| {
+        const spec = record_reader.parseFromValueLeaky(MembershipSimilarSpec, alloc, raw, .{}) catch |err| {
             return if (err == error.OutOfMemory) err else error.InvalidArgument;
         };
         if (spec.index.len == 0) return error.InvalidArgument;
@@ -78845,7 +78845,7 @@ fn documentArtifactManifestFromJsonAlloc(
         .unsupported_reason = unsupported_reason,
         .unit_count = try jsonObjectUsize(object, "unit_count"),
         .chunk_count = try jsonObjectUsize(object, "chunk_count"),
-        .quality_counts = if (object.get("quality_counts")) |v| try std.json.parseFromValueLeaky(types.QualitySummary, alloc, v, .{ .ignore_unknown_fields = true }) else null,
+        .quality_counts = if (object.get("quality_counts")) |v| try record_reader.parseFromValueLeaky(types.QualitySummary, alloc, v, .{ .ignore_unknown_fields = true }) else null,
         .ocr_attempted_count = (try jsonObjectOptionalUsize(object, "ocr_attempted_count")) orelse 0,
         .ocr_selected_count = (try jsonObjectOptionalUsize(object, "ocr_selected_count")) orelse 0,
         .ocr_retained_embedded_count = (try jsonObjectOptionalUsize(object, "ocr_retained_embedded_count")) orelse 0,

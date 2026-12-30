@@ -325,7 +325,7 @@ pub fn parseResults(arena: std.mem.Allocator, config: Config, body: []const u8) 
                     _ = value.object.swapRemove(field);
                 };
             }
-            const item = std.json.parseFromValueLeaky(tavily.SearchResult, arena, value.*, .{ .ignore_unknown_fields = true }) catch return error.InvalidWebSearchResponse;
+            const item = record_reader.parseFromValueLeaky(tavily.SearchResult, arena, value.*, .{ .ignore_unknown_fields = true }) catch return error.InvalidWebSearchResponse;
             result.* = .{
                 .url = item.url,
                 .title = item.title,

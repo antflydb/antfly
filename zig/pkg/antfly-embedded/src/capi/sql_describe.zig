@@ -18,6 +18,7 @@ const api = @import("db.zig");
 const sql = @import("sql.zig");
 const d = h.antfly.capi_dependencies;
 const std = h.std;
+const record_reader = @import("antfly-json").records;
 fn describe(handle: *h.Handle, request_json: []const u8) !h.capi.Buffer {
     if (request_json.len > sql.runtime.resource_limits.request_bytes) return error.SqlRequestTooLarge;
     const Budget = d.sql_memory_budget;
@@ -29,7 +30,7 @@ fn describe(handle: *h.Handle, request_json: []const u8) !h.capi.Buffer {
 }
 fn describePrepared(handle: *h.Handle, request_json: []const u8, alloc: std.mem.Allocator) !h.capi.Buffer {
     const Request = struct { statement: []const u8, parameter_types: []const ?d.sql_ast.ColumnType = &.{} };
-    const request = try std.json.parseFromSlice(Request, alloc, request_json, .{ .allocate = .alloc_always });
+    const request = try record_reader.parseFromSlice(Request, alloc, request_json, .{ .allocate = .alloc_always });
     defer request.deinit();
     var compiled = try sql.compiler.compile(alloc, request.value.statement, .{});
     defer compiled.deinit();

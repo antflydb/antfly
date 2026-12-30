@@ -6811,7 +6811,7 @@ pub fn contextAudienceDigestFromBody(a: std.mem.Allocator, body: []const u8) !?[
     const query = parsed.value.object.get("query_request") orelse parsed.value;
     if (query != .object) return null;
     const value = query.object.get(field) orelse return null;
-    var audience = try std.json.parseFromValue(db_mod.types.RecordedContextAudience, a, value, .{});
+    var audience = try record_reader.parseFromValue(db_mod.types.RecordedContextAudience, a, value, .{});
     defer audience.deinit();
     try audience.value.validate();
     return try contextAudienceDigest(a, audience.value);

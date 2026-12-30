@@ -378,7 +378,7 @@ const Effective = struct {
     }
 };
 fn change(comptime T: type, a: A, v: std.json.Value) !T {
-    return std.json.parseFromValueLeaky(T, a, v, .{}) catch return error.Invalid;
+    return record_reader.parseFromValueLeaky(T, a, v, .{}) catch return error.Invalid;
 }
 
 pub fn Catalog(comptime Tx: type) type {

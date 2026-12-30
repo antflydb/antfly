@@ -47,7 +47,7 @@ pub fn get(a: std.mem.Allocator, document: std.json.Value) !?Group {
     const state = document.object.get("_enrichment") orelse return null;
     if (state != .object) return null;
     const raw = state.object.get("chunk_embeddings_checkpoint") orelse return null;
-    const group = try std.json.parseFromValueLeaky(Group, a, raw, .{});
+    const group = try record_reader.parseFromValueLeaky(Group, a, raw, .{});
     if ((group.format != 1 and group.format != 2) or (group.format == 2) != (group.repair_base != null) or (group.repair_base != null and (group.index_recipe == null or group.index_recipe.?.len != 64)) or group.start >= group.end or group.recipe.len != 64 or group.plan_id.len != 64 or (group.start == 0) != (group.parent == null)) return error.InvalidMediaCheckpoint;
     return group;
 }
@@ -136,7 +136,7 @@ fn expandSelected(a: std.mem.Allocator, context: Context, document: *std.json.Va
         const plan = media.object.get("plan_id") orelse return error.InvalidMediaCheckpoint;
         if (plan != .string or !std.mem.eql(u8, plan.string, last.plan_id)) return error.InvalidMediaCheckpoint;
         const raw_rows = media.object.get("chunks") orelse return error.InvalidMediaCheckpoint;
-        var cached = try std.json.parseFromValue([]outputs.Row, context.allocator, raw_rows, .{});
+        var cached = try record_reader.parseFromValue([]outputs.Row, context.allocator, raw_rows, .{});
         defer cached.deinit();
         if (baseline.object.get("chunk_embeddings")) |old| {
             const old_previews = baseline.object.get("chunk_preview");

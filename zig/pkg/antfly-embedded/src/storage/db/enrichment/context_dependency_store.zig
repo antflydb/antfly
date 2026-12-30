@@ -2557,7 +2557,7 @@ pub fn manifestInheritedRowsAlloc(a: Allocator, manifest: std.json.ObjectMap) ![
         if (id != .string) return error.InvalidDependencyState;
         entry.* = id.string;
     }
-    const wire = std.json.parseFromValueLeaky([]const BoundSourceRow.Wire, a, value, .{}) catch |err| switch (err) {
+    const wire = record_reader.parseFromValueLeaky([]const BoundSourceRow.Wire, a, value, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidDependencyState,
     };

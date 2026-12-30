@@ -10297,7 +10297,7 @@ fn serverlessIndexUsesArtifactSources(kind: []const u8, config: std.json.Value) 
 
 fn validateServerlessAlgebraicIndexConfig(alloc: Allocator, value: std.json.Value) !void {
     if (value != .object) return error.InvalidTableIndexMetadata;
-    var parsed = std.json.parseFromValue(db_mod.algebraic.index.Config, alloc, value, .{
+    var parsed = record_reader.parseFromValue(db_mod.algebraic.index.Config, alloc, value, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     }) catch return error.InvalidTableIndexMetadata;

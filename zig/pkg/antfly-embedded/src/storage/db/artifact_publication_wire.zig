@@ -144,7 +144,7 @@ pub fn parse(alloc: std.mem.Allocator, source: anytype, options: std.json.ParseO
     return fromWire(alloc, try record_reader.innerParse(Wire, alloc, source, options));
 }
 pub fn parseValue(alloc: std.mem.Allocator, value: std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError!publication.Command {
-    return fromWire(alloc, try std.json.innerParseFromValue(Wire, alloc, value, options));
+    return fromWire(alloc, try record_reader.innerParseFromValue(Wire, alloc, value, options));
 }
 fn fromWire(alloc: std.mem.Allocator, wire: Wire) std.json.ParseFromValueError!publication.Command {
     if (wire.invocation_replay) |page| if (page.rows.len == 0 or page.rows.len > publication.InvocationPage.max_rows) return error.LengthMismatch;

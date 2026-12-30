@@ -22171,7 +22171,7 @@ fn recordAssetProducerFailure(runtime: *EnrichmentRuntime, window: *GeneratedRep
     const parsed = try std.json.parseFromSlice(std.json.Value, runtime.alloc, item.config_json, .{});
     defer parsed.deinit();
     const policy_value = parsed.value.object.get(@import("../../../privacy/document.zig").config_key) orelse return error.InvalidPrivacyProducer;
-    const policy = try std.json.parseFromValue(@import("../../../privacy/contract.zig").Policy, runtime.alloc, policy_value, .{});
+    const policy = try record_reader.parseFromValue(@import("../../../privacy/contract.zig").Policy, runtime.alloc, policy_value, .{});
     defer policy.deinit();
     const marker = try std.json.Stringify.valueAlloc(runtime.alloc, .{ .privacy_failure = .{
         .sequence = item.request.sequence,
@@ -23821,7 +23821,7 @@ fn publishAssetProducerOutput(
         const version = private_consumer_version orelse blk: {
             var tree = try std.json.parseFromSlice(std.json.Value, runtime.alloc, item.config_json, .{});
             defer tree.deinit();
-            var policy = try std.json.parseFromValue(privacy.contract.Policy, runtime.alloc, tree.value.object.get(privacy.config_key).?, .{});
+            var policy = try record_reader.parseFromValue(privacy.contract.Policy, runtime.alloc, tree.value.object.get(privacy.config_key).?, .{});
             defer policy.deinit();
             break :blk try policy.value.identity(runtime.alloc);
         };
@@ -33867,7 +33867,7 @@ fn collectRuntimeReaderSpans(alloc: Allocator, scratch: Allocator, spans: *std.A
             if (depth >= 16 or region.children.len > 1024) return false;
             const child_regions = try scratch.alloc(RuntimeReaderRegion, region.children.len);
             for (region.children, child_regions) |value, *child| {
-                child.* = std.json.parseFromValueLeaky(RuntimeReaderRegion, scratch, value, .{ .ignore_unknown_fields = true }) catch |err| {
+                child.* = record_reader.parseFromValueLeaky(RuntimeReaderRegion, scratch, value, .{ .ignore_unknown_fields = true }) catch |err| {
                     if (err == error.OutOfMemory) return err;
                     return false;
                 };
@@ -48310,7 +48310,7 @@ fn reusablePrivateAsset(runtime: *EnrichmentRuntime, name: []const u8, artifact:
     const version = consumer_version orelse if (privacy.isProtectedArtifactName(name)) name[privacy.protected_artifact_prefix.len..][0..64].* else resolved: {
         const tree = try std.json.parseFromSliceLeaky(std.json.Value, a, config_json, .{});
         if (tree != .object) return error.InvalidPrivacyProducer;
-        const policy = try std.json.parseFromValueLeaky(privacy.contract.Policy, a, tree.object.get(privacy.config_key) orelse return error.InvalidPrivacyProducer, .{});
+        const policy = try record_reader.parseFromValueLeaky(privacy.contract.Policy, a, tree.object.get(privacy.config_key) orelse return error.InvalidPrivacyProducer, .{});
         break :resolved try policy.identity(a);
     };
     var read = try runtime.store.beginProbe();

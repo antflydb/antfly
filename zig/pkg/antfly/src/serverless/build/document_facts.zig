@@ -814,7 +814,7 @@ pub fn mediaCheckpointParent(a: Allocator, body: []const u8) !?BodyRef {
     if (version != .integer or (version.integer != 1 and version.integer != 2)) return error.InvalidDocumentBody;
     const parent = group.object.get("parent") orelse return null;
     if (parent == .null) return null;
-    return try std.json.parseFromValueLeaky(BodyRef, parsed.arena.allocator(), parent, .{});
+    return try record_reader.parseFromValueLeaky(BodyRef, parsed.arena.allocator(), parent, .{});
 }
 
 pub fn putBody(alloc: Allocator, pages: *page_store.PageStore, bytes: []const u8) !BodyRef {

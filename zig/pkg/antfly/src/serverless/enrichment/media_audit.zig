@@ -116,7 +116,7 @@ pub fn buildAlloc(a: Allocator, body: []const u8) !?[]u8 {
         for (rows.array.items) |row| {
             _ = transient.reset(.retain_capacity);
             const temporary = transient.allocator();
-            const value = std.json.parseFromValueLeaky(outputs.Row, temporary, row, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            const value = record_reader.parseFromValueLeaky(outputs.Row, temporary, row, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return null,
             };

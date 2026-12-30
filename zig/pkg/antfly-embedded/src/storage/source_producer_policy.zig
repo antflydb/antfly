@@ -70,7 +70,7 @@ pub fn decodeLegacyTerminalCommand(a: A, bytes: []const u8) !LegacyTerminalComma
     const owner = raw.value.object.get("owner") orelse return error.InvalidSourceAdmission;
     if (owner != .object) return error.InvalidSourceAdmission;
     for ([_][]const u8{ "version", "metadata_group_id", "metadata_incarnation", "namespace", "table_binding", "root_generation", "group_id", "topology_epoch" }) |name| if (!owner.object.contains(name)) return error.InvalidSourceAdmission;
-    var parsed = std.json.parseFromValue(LegacyTerminalCommand, a, raw.value, .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceAdmission;
+    var parsed = record_reader.parseFromValue(LegacyTerminalCommand, a, raw.value, .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceAdmission;
     defer parsed.deinit();
     try parsed.value.validate();
     return parsed.value;

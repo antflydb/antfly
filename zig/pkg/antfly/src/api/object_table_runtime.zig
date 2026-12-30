@@ -18,6 +18,7 @@
 //! Every incarnation has a private catalog projection, never a second public DDL
 //! authority. External lake tables use native lake publication instead.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const local = @import("antfly_local_sources");
 const bootstrap = @import("../serverless/runtime/bootstrap.zig");
 const http = @import("../serverless/api/http_types.zig");
@@ -227,7 +228,7 @@ fn stripAliasFences(a: A, body: []const u8, physical_indexes: []const u8) !?[]u8
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidQueryRequest;
     const raw = parsed.value.object.get("_index_alias_fences") orelse return null;
-    var fences = std.json.parseFromValue([]const local.storage_db_types.IndexAliasFence, a, raw, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidQueryRequest;
+    var fences = record_reader.parseFromValue([]const local.storage_db_types.IndexAliasFence, a, raw, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidQueryRequest;
     defer fences.deinit();
     if (fences.value.len == 0 or fences.value.len > local.api_index_metadata.aliases.max_aliases_per_table) return error.InvalidQueryRequest;
     var catalog = try std.json.parseFromSlice(std.json.Value, a, physical_indexes, .{});

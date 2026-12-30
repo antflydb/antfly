@@ -120,7 +120,7 @@ pub const Binding = struct {
         return result;
     }
     pub fn jsonParseFromValue(a: std.mem.Allocator, value: std.json.Value, options: std.json.ParseOptions) std.json.ParseFromValueError!Binding {
-        const wire = try std.json.innerParseFromValue(Wire, a, value, options);
+        const wire = try record_reader.innerParseFromValue(Wire, a, value, options);
         const witness = if (wire.witness) |witness_value| blk: {
             const owned = try a.create(Witness);
             owned.* = witness_value;

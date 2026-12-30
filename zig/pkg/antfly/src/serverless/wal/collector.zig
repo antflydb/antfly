@@ -406,7 +406,7 @@ pub const Collector = struct {
             if (value != .object) return error.InvalidCollectionState;
             const page_value = if (value.object.contains("format")) value.object.get("metadata_tree") orelse return error.InvalidCollectionState else value;
             if (page_value == .null) return error.CollectionStateMissing;
-            const page = (try std.json.parseFromValue(tree.Ref, self.arena, page_value, .{})).value;
+            const page = (try record_reader.parseFromValue(tree.Ref, self.arena, page_value, .{})).value;
             try page.validate();
             // Every completed unique page owns one logical seen key and one
             // physical mark. Frontier rows and an unfinished parent's mark are

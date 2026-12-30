@@ -197,7 +197,7 @@ pub fn prepareGraphMetricControl(
     if (controls != .object) return error.InvalidTableIndexMetadata;
     var latest: u64 = 0;
     for (controls.object.values()) |value| {
-        const previous = try std.json.parseFromValueLeaky(db_mod.types.GraphMetricControl, a, value, .{});
+        const previous = try record_reader.parseFromValueLeaky(db_mod.types.GraphMetricControl, a, value, .{});
         latest = @max(latest, previous.revision);
     }
     const decision: db_mod.types.GraphMetricControl = .{ .incarnation = generation, .revision = try std.math.add(u64, latest, 1), .paused = paused };

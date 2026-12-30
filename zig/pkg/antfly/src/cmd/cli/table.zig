@@ -61,7 +61,7 @@ fn parseInlineIndexConfig(allocator: std.mem.Allocator, raw: []const u8) !Inline
     _ = object.swapRemove("name");
     return .{
         .name = name,
-        .request = try std.json.parseFromValueLeaky(
+        .request = try record_reader.parseFromValueLeaky(
             antfly_client.types.CreateIndexRequest,
             allocator,
             value,

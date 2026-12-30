@@ -16,6 +16,7 @@
 //! Internal-only, binary-safe transaction envelope. Never use this parser on
 //! unauthenticated/public batch ingress. Exact absence differs from empty bytes.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 
 pub fn encodeGenerationSet(alloc: std.mem.Allocator, value: [32]u8) ![]u8 {
     const NumericBytes = struct {
@@ -71,7 +72,7 @@ pub fn appendCommands(alloc: std.mem.Allocator, out: *std.ArrayList(u8), command
 
 pub fn parseCommands(alloc: std.mem.Allocator, value: std.json.Value) !std.json.Parsed([]const Command) {
     if (value != .array or value.array.items.len > @import("../storage/db/relational/integrity/contract.zig").max_commands) return error.InvalidTxnRequest;
-    var parsed = try std.json.parseFromValue([]const Command, alloc, value, .{ .allocate = .alloc_always });
+    var parsed = try record_reader.parseFromValue([]const Command, alloc, value, .{ .allocate = .alloc_always });
     errdefer parsed.deinit();
     _ = try @import("../storage/db/relational/integrity/contract.zig").validateCommandAdmission(parsed.value);
     return parsed;

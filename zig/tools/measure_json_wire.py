@@ -220,7 +220,7 @@ def measure(mode, op, baseline, rounds, cache, reader=None, source=None):
             "read": 6,
             "existing": 6,
             "internal": 28,
-            "collections": 6,
+            "collections": 9,
             "structures": 22,
             "corpus": 1,
             "components": 7,

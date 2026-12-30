@@ -63989,7 +63989,7 @@ pub const ApplyStore = struct {
         if (row == null or !std.mem.startsWith(u8, row.?.key, prefix)) row = try cursor.seekAtOrAfter(prefix);
         if (row == null or !std.mem.startsWith(u8, row.?.key, prefix)) return false;
         const value = try std.json.parseFromSliceLeaky(std.json.Value, a, row.?.value, .{});
-        const continuation: ResolverTemplateContinuation = if (value == .string) .{ .template = value.string } else try std.json.parseFromValueLeaky(ResolverTemplateContinuation, a, value, .{ .allocate = .alloc_always });
+        const continuation: ResolverTemplateContinuation = if (value == .string) .{ .template = value.string } else try record_reader.parseFromValueLeaky(ResolverTemplateContinuation, a, value, .{ .allocate = .alloc_always });
         if (!std.mem.eql(u8, row.?.key, try resolverTemplateQueueKey(a, group, job.table_id, continuation.template))) return error.InvalidCatalogRecord;
         job.template = continuation.template;
         job.after = continuation.after;

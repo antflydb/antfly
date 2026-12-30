@@ -350,7 +350,7 @@ pub const Registry = struct {
     }
     pub fn parseValue(a: A, input: std.json.Value) !Registry {
         if (input != .array or input.array.items.len > max_types) return error.InvalidSchemaUpdateRequest;
-        var parsed = std.json.parseFromValue([]const wire.SQLNamedTypeLayout, a, input, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSchemaUpdateRequest;
+        var parsed = record_reader.parseFromValue([]const wire.SQLNamedTypeLayout, a, input, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSchemaUpdateRequest;
         defer parsed.deinit();
         return init(a, parsed.value);
     }

@@ -154,7 +154,7 @@ pub const Inspector = struct {
     pub fn init(a: A, config_json: []const u8) !Inspector {
         const tree = try std.json.parseFromSliceLeaky(std.json.Value, a, config_json, .{});
         if (tree != .object) return error.InvalidPrivacyProducer;
-        const policy = try std.json.parseFromValueLeaky(contract.Policy, a, tree.object.get(config_key) orelse return error.InvalidPrivacyProducer, .{});
+        const policy = try record_reader.parseFromValueLeaky(contract.Policy, a, tree.object.get(config_key) orelse return error.InvalidPrivacyProducer, .{});
         try policy.validate();
         return .{ .policy = policy, .version = try policy.identity(a), .producer = try resolve(a, policy, false), .categories = try policy.labels(a) };
     }
@@ -347,7 +347,7 @@ pub fn withExecutionOverride(a: A, config_json: []const u8, override_json: []con
     if (!try isManaged(a, config_json)) return null;
     var tree = try std.json.parseFromSlice(std.json.Value, a, config_json, .{});
     defer tree.deinit();
-    var policy = try std.json.parseFromValue(contract.Policy, a, tree.value.object.get(config_key).?, .{});
+    var policy = try record_reader.parseFromValue(contract.Policy, a, tree.value.object.get(config_key).?, .{});
     defer policy.deinit();
     var tuning = try record_reader.parseFromSlice(ExecutionOverride, a, override_json, .{});
     defer tuning.deinit();

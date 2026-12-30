@@ -85,7 +85,7 @@ pub const Binding = struct {
         for (value.object.values()) |cell| {
             if (cell != .string or cell.string.len > 1024) return error.InvalidSequenceDefinition;
         }
-        const wire = try std.json.parseFromValueLeaky(Wire, a, value, .{ .allocate = .alloc_always });
+        const wire = try record_reader.parseFromValueLeaky(Wire, a, value, .{ .allocate = .alloc_always });
         if (wire.incarnation.len != 32) return error.InvalidSequenceDefinition;
         var incarnation: [16]u8 = undefined;
         _ = std.fmt.hexToBytes(&incarnation, wire.incarnation) catch return error.InvalidSequenceDefinition;
@@ -456,7 +456,7 @@ fn bindingJsonRoundTrip(a: A) !void {
     try std.testing.expectEqualDeep(original, parsed.value);
     var tree = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
     defer tree.deinit();
-    var from_value = try std.json.parseFromValue(Binding, a, tree.value, .{});
+    var from_value = try record_reader.parseFromValue(Binding, a, tree.value, .{});
     defer from_value.deinit();
     try std.testing.expectEqualDeep(original, from_value.value);
 }

@@ -105,7 +105,7 @@ pub fn decodeQuery(a: A, bytes: []const u8) !Query {
     const command_bytes = try std.json.Stringify.valueAlloc(a, raw.value.object.get("command") orelse return error.InvalidSourceAdmission, .{});
     defer a.free(command_bytes);
     _ = try policy.decodeLegacyTerminalCommand(a, command_bytes);
-    var parsed = std.json.parseFromValue(Query, a, raw.value, .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceAdmission;
+    var parsed = record_reader.parseFromValue(Query, a, raw.value, .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSourceAdmission;
     defer parsed.deinit();
     try parsed.value.validate();
     return parsed.value;
@@ -124,7 +124,7 @@ pub fn decodeObservation(a: A, bytes: []const u8, query: Query) !Observation {
     defer raw.deinit();
     if (raw.value != .object) return error.SourceAdmissionCorrupt;
     requireOwnerMaterial(raw.value.object.get("owner") orelse return error.SourceAdmissionCorrupt) catch return error.SourceAdmissionCorrupt;
-    var parsed = std.json.parseFromValue(Observation, a, raw.value, .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
+    var parsed = record_reader.parseFromValue(Observation, a, raw.value, .{ .ignore_unknown_fields = false }) catch |err| return if (err == error.OutOfMemory) err else error.SourceAdmissionCorrupt;
     defer parsed.deinit();
     try parsed.value.validate(a, query);
     return parsed.value;

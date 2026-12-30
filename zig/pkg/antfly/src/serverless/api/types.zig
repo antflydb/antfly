@@ -143,7 +143,7 @@ pub const TableIngestMutation = union(enum) {
         source: std.json.Value,
         options: std.json.ParseOptions,
     ) !@This() {
-        const parsed = try std.json.innerParseFromValue(TableIngestMutationInput, allocator, source, options);
+        const parsed = try record_reader.innerParseFromValue(TableIngestMutationInput, allocator, source, options);
         return try fromInput(parsed);
     }
 
@@ -197,7 +197,7 @@ pub const TableMutationDocumentPresence = union(enum) {
     ) !@This() {
         if (source == .null) return .null_value;
         if (source == .object) {
-            return .{ .object = try std.json.innerParseFromValue(ant_json.RawObject, allocator, source, options) };
+            return .{ .object = try record_reader.innerParseFromValue(ant_json.RawObject, allocator, source, options) };
         }
         return .non_object;
     }

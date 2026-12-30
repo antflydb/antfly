@@ -513,7 +513,7 @@ pub const ResolverConfig = struct {
                 try normalized.object.put(scratch, "scorer_json", .{ .string = try std.json.Stringify.valueAlloc(scratch, entry.value, .{}) });
             }
         }
-        return std.json.parseFromValue(ResolverConfig, a, normalized, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
+        return record_reader.parseFromValue(ResolverConfig, a, normalized, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
     }
 
     /// Public identity inspection never exposes a frozen provider credential.
@@ -947,7 +947,7 @@ pub fn deserializeCatalog(alloc: Allocator, data: []const u8) ![]ResolverConfig 
     const root = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
     defer root.deinit();
     const rows = try catalogRows(root.value);
-    const parsed = try std.json.parseFromValue([]ResolverConfig, alloc, rows, .{
+    const parsed = try record_reader.parseFromValue([]ResolverConfig, alloc, rows, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });
@@ -975,7 +975,7 @@ pub fn deserializeCatalog(alloc: Allocator, data: []const u8) ![]ResolverConfig 
             const slot = try shared.getOrPut(alloc, reference.string);
             if (!slot.found_existing) {
                 errdefer _ = shared.remove(reference.string);
-                const decoded = try std.json.parseFromValue(StoredProjection, alloc, projection, .{});
+                const decoded = try record_reader.parseFromValue(StoredProjection, alloc, projection, .{});
                 defer decoded.deinit();
                 const owned = try SharedProjection.create(alloc, decoded.value.merges, decoded.value.curation_json);
                 errdefer owned.release();

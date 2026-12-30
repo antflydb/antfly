@@ -74,7 +74,7 @@ fn exportTranscriptSpans(a: Allocator, items: []const std.json.Value) !std.json.
             const low = std.math.cast(u8, jsonInteger(value) orelse 0) orelse return error.InvalidArtifactSeed;
             var extra: ?mask.Extra = null;
             if (item.object.get("extra_speakers")) |words| {
-                if (words == .array) extra = try std.json.parseFromValueLeaky(mask.Extra, a, words, .{});
+                if (words == .array) extra = try record_reader.parseFromValueLeaky(mask.Extra, a, words, .{});
             }
             var bits = mask.bits(low, extra);
             if (bits != 0) {

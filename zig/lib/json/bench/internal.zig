@@ -132,11 +132,17 @@ fn measureKeys(comptime name: []const u8, raw: []const u8) !void {
     std.debug.print("keys-{s} {d} {d}\n", .{ name, (nowNs() - start) / count, checksum });
 }
 
-fn measureCollection(comptime T: type, comptime reader: enum { existing, generated, record }, name: []const u8, raw: []const u8) !void {
-    const read = if (baseline and reader != .existing) std.json.parseFromSlice else switch (reader) {
-        .existing, .generated => @import("json").openApi.parseFromSlice,
-        .record => @import("json").records.parseFromSlice,
+fn measureCollection(comptime T: type, comptime reader: enum { existing, generated, record, tree }, name: []const u8, raw: []const u8) !void {
+    const codec = if (baseline) std.json else @import("json").records;
+    const read = switch (reader) {
+        .existing => @import("json").openApi.parseFromSlice,
+        .generated => if (baseline) std.json.parseFromSlice else @import("json").openApi.parseFromSlice,
+        .record => codec.parseFromSlice,
+        .tree => codec.parseFromValue,
     };
+    const tree = if (reader == .tree) try std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, raw, .{});
+    defer if (reader == .tree) tree.deinit();
+    const input = if (reader == .tree) tree.value else raw;
     var buf: [65536]u8 = undefined;
     var pool = std.heap.FixedBufferAllocator.init(&buf);
     const a = pool.allocator();
@@ -144,13 +150,13 @@ fn measureCollection(comptime T: type, comptime reader: enum { existing, generat
     const start = nowNs();
     for (0..count) |_| {
         pool.reset();
-        const decoded = try read(T, a, raw, .{ .allocate = .alloc_always });
+        const decoded = try read(T, a, input, .{ .allocate = .alloc_always });
         defer decoded.deinit();
         std.mem.doNotOptimizeAway(&decoded);
     }
     const elapsed = nowNs() - start;
     pool.reset();
-    const decoded = try read(T, a, raw, .{ .allocate = .alloc_always });
+    const decoded = try read(T, a, input, .{ .allocate = .alloc_always });
     defer decoded.deinit();
     const bytes = try std.json.Stringify.valueAlloc(a, decoded.value, .{});
     defer a.free(bytes);
@@ -175,6 +181,16 @@ pub fn main() !void {
         try measureCollection(struct { key: []const u8 }, .record, "single", "{\"key\":\"one\"}");
         try measureCollection(Item, .record, "pair", "{\"key\":\"one\",\"id\":1}");
         try measureCollection(?[]const [2]?Item, .record, "fixed", payload);
+        const Action = union(enum) { insert: []const Item, remove: Item, clear };
+        const insert =
+            \\{"insert":[{"key":"one","id":1},{"key":"two","id":2},{"key":"three","id":3}]}
+        ;
+        try measureCollection(Action, .record, "tagged", insert);
+        try measureCollection(Action, .tree, "from-value", insert);
+        const Change = union(enum) { update: Row, clear };
+        try measureCollection(Change, .tree, "value-record",
+            \\{"update":{"name":"table","id":42,"revision":12,"field":"title","child":{"key":"item","id":19},"enabled":true}}
+        );
         return;
     }
     if (@import("options").structures) return @import("structures.zig").run(nowNs);

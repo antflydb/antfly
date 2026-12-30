@@ -1324,7 +1324,7 @@ fn parseCreateTableRequestWithOptions(alloc: std.mem.Allocator, body: []const u8
     if (root.get("sql_persistence") != null) {
         if (!allow_private_index_fields) return error.InvalidCreateTableRequest;
         if (exact_schema.value.sql_persistence) |value| {
-            req.sql_persistence = std.json.parseFromValueLeaky(@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor, alloc, value, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCreateTableRequest;
+            req.sql_persistence = record_reader.parseFromValueLeaky(@import("antfly_local_sources").common_topology_records.RelationPersistence.Descriptor, alloc, value, .{}) catch |err| return if (err == error.OutOfMemory) err else error.InvalidCreateTableRequest;
             req.sql_persistence.?.validate() catch return error.InvalidCreateTableRequest;
         } else return error.InvalidCreateTableRequest;
     }
@@ -1561,12 +1561,12 @@ fn regenerateAlgebraicIndexValueAlloc(
         try derived.object.put(alloc, "materializations", try cloneJsonValueAlloc(alloc, recipes));
     }
 
-    var source_config = try std.json.parseFromValue(algebraic_mod.index.Config, alloc, source, .{
+    var source_config = try record_reader.parseFromValue(algebraic_mod.index.Config, alloc, source, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });
     defer source_config.deinit();
-    var derived_config = try std.json.parseFromValue(algebraic_mod.index.Config, alloc, derived, .{
+    var derived_config = try record_reader.parseFromValue(algebraic_mod.index.Config, alloc, derived, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
     });
@@ -3574,7 +3574,7 @@ fn publicArtifactEnrichmentsAlloc(alloc: std.mem.Allocator, indexes_json: []cons
     for (summaries.items, out) |item, *value| {
         var redacted = item;
         _ = redacted.object.swapRemove("producer_json");
-        value.* = try std.json.parseFromValueLeaky(indexes_openapi.EnrichmentConfig, alloc, redacted, .{ .ignore_unknown_fields = true });
+        value.* = try record_reader.parseFromValueLeaky(indexes_openapi.EnrichmentConfig, alloc, redacted, .{ .ignore_unknown_fields = true });
     }
     return out;
 }

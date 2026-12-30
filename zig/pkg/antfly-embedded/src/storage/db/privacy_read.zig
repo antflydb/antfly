@@ -64,7 +64,7 @@ pub fn captureWithBudget(db: anytype, a: A, budget: ?*@import("artifact_scan_bud
     const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
     const config = parsed.value.object.get("config") orelse return error.InvalidPrivacyProducer;
     const value = config.object.get(document.config_key) orelse return null;
-    const policy = try std.json.parseFromValue(contract.Policy, a, value, .{});
+    const policy = try record_reader.parseFromValue(contract.Policy, a, value, .{});
     const prepared = try contract.PreparedPolicy.init(a, policy.value);
     return .{ .producer_json = raw, .artifact_name = if (guard != null) (if (policy.value.mode == .redact_for_search_and_ai) try document.protectedArtifactName(a, prepared.version) else document.artifact_name) else artifact_name, .prepared = prepared, .native = !try db.maintenanceRequiresOrderedApply() };
 }

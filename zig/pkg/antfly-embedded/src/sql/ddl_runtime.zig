@@ -15,6 +15,7 @@
 
 //! SQL DDL lowers into the existing native catalog/schema authority.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const stable_sort = @import("../common/stable_sort.zig");
 const ast = @import("ast.zig");
 const catalog = @import("catalog.zig");
@@ -1969,7 +1970,7 @@ fn qualifiedForeignKeyCandidates(a: std.mem.Allocator) !void {
         if (case.namespace == null) {
             try std.testing.expectEqualStrings(case.table, parent.string);
         } else {
-            const name = try std.json.parseFromValueLeaky(ast.Name, scratch, parent, .{});
+            const name = try record_reader.parseFromValueLeaky(ast.Name, scratch, parent, .{});
             try std.testing.expectEqualDeep(case.database, name.database);
             try std.testing.expectEqualDeep(case.namespace, name.namespace);
             try std.testing.expectEqualStrings(case.table, name.table);

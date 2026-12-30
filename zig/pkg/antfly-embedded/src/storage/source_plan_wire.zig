@@ -146,7 +146,7 @@ pub fn decode(a: A, bytes: []const u8) !Owned {
 /// The caller must have rejected duplicate fields while parsing the envelope.
 /// All returned command strings, digest slices and binary bytes are owned.
 pub fn decodeValue(a: A, value: std.json.Value) !Owned {
-    var parsed = try std.json.parseFromValue(Command, a, value, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+    var parsed = try record_reader.parseFromValue(Command, a, value, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
     errdefer parsed.deinit();
     return finish(a, parsed);
 }

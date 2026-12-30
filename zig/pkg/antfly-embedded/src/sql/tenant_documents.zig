@@ -155,7 +155,7 @@ fn aggregate(a: A, rows: []const Hit, aggs: Json) !Json {
     var result: Json = .{ .object = .empty };
     var iter = aggs.object.iterator();
     while (iter.next()) |entry| {
-        const spec = std.json.parseFromValueLeaky(struct { type: enum { count, sum, min, max, avg, cardinality }, field: ?S = null }, a, entry.value_ptr.*, .{}) catch return error.InvalidQueryRequest;
+        const spec = record_reader.parseFromValueLeaky(struct { type: enum { count, sum, min, max, avg, cardinality }, field: ?S = null }, a, entry.value_ptr.*, .{}) catch return error.InvalidQueryRequest;
         if (spec.type != .count and spec.field == null) return error.InvalidQueryRequest;
         var n: usize = 0;
         var number: f64 = 0;

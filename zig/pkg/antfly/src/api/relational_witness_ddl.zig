@@ -61,7 +61,7 @@ pub fn needed(alloc: Allocator, proposed: []const u8, before: []const u8) !bool 
 }
 
 fn canonical(alloc: Allocator, value: std.json.Value) ![]const u8 {
-    const parsed = try std.json.parseFromValue(wire.RelationalIndexDefinition, alloc, value, .{});
+    const parsed = try record_reader.parseFromValue(wire.RelationalIndexDefinition, alloc, value, .{});
     return std.json.Stringify.valueAlloc(alloc, parsed.value, .{ .emit_null_optional_fields = false });
 }
 
@@ -200,7 +200,7 @@ pub fn cleanup(alloc: Allocator, tables: []const records.TableRecord, parent: re
             try kept.append(definition);
             continue;
         }
-        const index = try std.json.parseFromValue(wire.RelationalIndexDefinition, owned, definition, .{});
+        const index = try record_reader.parseFromValue(wire.RelationalIndexDefinition, owned, definition, .{});
         if (index.value.keys.len != 1 or index.value.keys[0].column == null or !std.mem.eql(u8, name, &support.supportName(index.value.keys[0].column.?))) return error.InvalidIntegrityDefinition;
         const column = index.value.keys[0].column.?;
         if (referenced.get(column)) |covers| {

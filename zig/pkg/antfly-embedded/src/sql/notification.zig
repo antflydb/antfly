@@ -146,7 +146,7 @@ pub const Pending = struct {
         return fromCommands(a, commands) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else error.UnexpectedToken;
     }
     pub fn jsonParseFromValue(a: A, value: std.json.Value, options: std.json.ParseOptions) !Pending {
-        const commands = try std.json.innerParseFromValue([]const Command, a, value, options);
+        const commands = try record_reader.innerParseFromValue([]const Command, a, value, options);
         return fromCommands(a, commands) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else error.UnexpectedToken;
     }
     pub fn fromCommands(a: A, commands: []const Command) !Pending {

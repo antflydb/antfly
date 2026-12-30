@@ -36,7 +36,7 @@ const tag_bytes = 64;
 
 pub fn issuer(a: Allocator, grant: std.json.ObjectMap) !?Coordinator {
     const value = grant.get("issuer") orelse return null;
-    const id = std.json.parseFromValueLeaky(Coordinator, a, value, .{}) catch return error.StoredDestinationAuthorizationInvalid;
+    const id = record_reader.parseFromValueLeaky(Coordinator, a, value, .{}) catch return error.StoredDestinationAuthorizationInvalid;
     if (id.node_id == 0 or id.store_id == 0) return error.StoredDestinationAuthorizationInvalid;
     return id;
 }

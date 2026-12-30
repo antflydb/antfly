@@ -3237,7 +3237,7 @@ pub fn parseQueryRequestWithDeadline(
         var raw = try std.json.parseFromSlice(std.json.Value, alloc, effective_body, .{});
         defer raw.deinit();
         if (raw.value.object.get("_index_alias_fences")) |value| {
-            owned.alias_fences = try std.json.parseFromValue([]const db_mod.types.IndexAliasFence, alloc, value, .{ .allocate = .alloc_always });
+            owned.alias_fences = try record_reader.parseFromValue([]const db_mod.types.IndexAliasFence, alloc, value, .{ .allocate = .alloc_always });
             if (owned.alias_fences.?.value.len > 64) return error.InvalidQueryRequest;
             owned.req.index_alias_fences = owned.alias_fences.?.value;
         }
@@ -3255,7 +3255,7 @@ pub fn parseQueryRequestWithDeadline(
         var raw = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
         defer raw.deinit();
         if (raw.value == .object) if (raw.value.object.get("_native_cut")) |value| {
-            owned.native_cut = try std.json.parseFromValue(@typeInfo(@FieldType(db_mod.types.SearchRequest, "native_query_cut")).optional.child, alloc, value, .{ .allocate = .alloc_always });
+            owned.native_cut = try record_reader.parseFromValue(@typeInfo(@FieldType(db_mod.types.SearchRequest, "native_query_cut")).optional.child, alloc, value, .{ .allocate = .alloc_always });
             try owned.native_cut.?.value.validate(@import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms);
             owned.req.native_query_cut = owned.native_cut.?.value;
         };
@@ -3268,7 +3268,7 @@ pub fn parseQueryRequestWithDeadline(
             owned.req.fusion_union = value.bool;
         };
         if (raw.value == .object) if (raw.value.object.get(audience_field)) |value| {
-            owned.recorded_context_audience = std.json.parseFromValue(db_mod.types.RecordedContextAudience, alloc, value, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+            owned.recorded_context_audience = record_reader.parseFromValue(db_mod.types.RecordedContextAudience, alloc, value, .{ .allocate = .alloc_always }) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return error.InvalidQueryRequest,
             };
@@ -3281,7 +3281,7 @@ pub fn parseQueryRequestWithDeadline(
         var raw = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
         defer raw.deinit();
         if (raw.value == .object) if (raw.value.object.get("_document_authority")) |value| {
-            var control = try std.json.parseFromValue(struct { mode: db_mod.types.document_authority.Mode, group: u64, defer_stored_projection: bool = false }, alloc, value, .{});
+            var control = try record_reader.parseFromValue(struct { mode: db_mod.types.document_authority.Mode, group: u64, defer_stored_projection: bool = false }, alloc, value, .{});
             defer control.deinit();
             if (control.value.mode == .none or control.value.group == 0) return error.InvalidQueryRequest;
             // The coordinator requests primary document versions for this private
@@ -5845,7 +5845,7 @@ fn parseSearchHitHierarchyOpenApiValue(
     // This conversion is also the boundary between the hand-built runtime
     // envelope and its public schema. Keep it strict so a newly emitted field
     // cannot silently disappear from the API and generated SDKs.
-    return try std.json.parseFromValueLeaky(metadata_openapi.QueryHitHierarchy, alloc, value, .{});
+    return try record_reader.parseFromValueLeaky(metadata_openapi.QueryHitHierarchy, alloc, value, .{});
 }
 
 fn validateOpenApiHitSortTuple(req: db_mod.types.SearchRequest, hit: db_mod.types.SearchHit) !void {
@@ -10584,7 +10584,7 @@ fn parseGeneratedBleveTextQuery(alloc: std.mem.Allocator, query: std.json.Value)
     const arena = arena_impl.allocator();
 
     const normalized = try normalizeGeneratedBleveQuery(arena, query);
-    const parsed = std.json.parseFromValue(
+    const parsed = record_reader.parseFromValue(
         query_openapi.Query,
         arena,
         normalized,
@@ -14556,7 +14556,7 @@ fn parseProjectionSourceFields(a: std.mem.Allocator, body: []const u8) !?std.jso
     var raw = try std.json.parseFromSlice(std.json.Value, a, body, .{});
     defer raw.deinit();
     const value = raw.value.object.get("_projection_source_fields") orelse return null;
-    return try std.json.parseFromValue(ProjectionSourceMask, a, value, .{ .allocate = .alloc_always });
+    return try record_reader.parseFromValue(ProjectionSourceMask, a, value, .{ .allocate = .alloc_always });
 }
 
 fn objectHasNonNullField(object: std.json.ObjectMap, name: []const u8) bool {

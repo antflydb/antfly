@@ -10552,7 +10552,7 @@ pub const ApiHttpServer = struct {
         const destination: @FieldType(AuthenticatedIdentity, "destination") = destination: {
             if (is_internal_service or kid != null or payload.get("aud") != null) break :destination null;
             const scope = payload.get("destination_tables") orelse break :destination null;
-            var tables = std.json.parseFromValue([]const []const u8, self.alloc, scope, .{}) catch return error.Unauthorized;
+            var tables = record_reader.parseFromValue([]const []const u8, self.alloc, scope, .{}) catch return error.Unauthorized;
             defer tables.deinit();
             if (tables.value.len == 0) break :destination null;
             const provider = self.cfg.destinationAuthorizer().external orelse break :destination null;
@@ -22830,7 +22830,7 @@ pub const ApiHttpServer = struct {
             const target: system_catalog.Target = if (parent.* == .string)
                 .{ .database = scope.database, .namespace = scope.namespace, .table = parent.string }
             else if (parent.* == .object) qualified: {
-                const reference = std.json.parseFromValueLeaky(@import("antfly_local_sources").sql_ast.Name, a, parent.*, .{}) catch return error.InvalidSchemaUpdateRequest;
+                const reference = record_reader.parseFromValueLeaky(@import("antfly_local_sources").sql_ast.Name, a, parent.*, .{}) catch return error.InvalidSchemaUpdateRequest;
                 break :qualified .{ .database = reference.database orelse scope.database, .namespace = reference.namespace orelse scope.namespace, .table = reference.table };
             } else return error.InvalidSchemaUpdateRequest;
             const logical = try target.resourceNameAlloc(a);

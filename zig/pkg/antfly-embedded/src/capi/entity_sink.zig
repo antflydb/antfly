@@ -18,6 +18,7 @@
 //! transaction coordinator share the same lifetime and serialization as SQL.
 const h = @import("handles.zig");
 const std = h.std;
+const record_reader = @import("antfly-json").records;
 const tables = @import("tables.zig");
 const types = h.db_mod.types;
 const contract = h.antfly.capi_dependencies.api_distributed_txn_contract;
@@ -1155,7 +1156,7 @@ test "capi Lite promotion resolves ANN and explicit aliases through stored entit
     defer a.free(persisted_vector);
     try std.testing.expect(std.mem.startsWith(u8, persisted_vector, "ECF2"));
     const wire_candidate = work_json.object.get("candidates").?.array.items[0];
-    const refs = try std.json.parseFromValueLeaky([]const @import("antfly_resolver").VectorReference, private_arena.allocator(), wire_candidate.object.get("vector_refs").?, .{});
+    const refs = try record_reader.parseFromValueLeaky([]const @import("antfly_resolver").VectorReference, private_arena.allocator(), wire_candidate.object.get("vector_refs").?, .{});
     try std.testing.expect(refs.len > 0 and refs[0].vector_id != null);
     for (wire_candidate.object.get("record").?.object.get("fields").?.array.items) |field| {
         if (std.mem.eql(u8, field.object.get("name").?.string, "canonical_embedding")) try std.testing.expect(field.object.get("value").?.object.contains("none"));

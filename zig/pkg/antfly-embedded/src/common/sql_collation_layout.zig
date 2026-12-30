@@ -88,7 +88,7 @@ pub const Spec = struct {
 pub fn property(a: A, value: std.json.Value) !?Spec {
     if (value != .object) return error.InvalidSqlCollationRecord;
     const encoded = value.object.get(property_name) orelse return null;
-    const result = std.json.parseFromValueLeaky(Spec, a, encoded, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSqlCollationRecord;
+    const result = record_reader.parseFromValueLeaky(Spec, a, encoded, .{ .allocate = .alloc_always }) catch |err| return if (err == error.OutOfMemory) err else error.InvalidSqlCollationRecord;
     try result.validate();
     return result;
 }

@@ -144,7 +144,7 @@ pub const Catalog = struct {
 
     pub fn findTable(self: *Catalog, name: []const u8) !*std.json.Value {
         const target = try domain.Target.literal(name);
-        var state = try std.json.parseFromValue(domain.State, self.alloc, self.document.value.object.get("system_catalog") orelse .{ .object = .{} }, .{ .ignore_unknown_fields = true });
+        var state = try record_reader.parseFromValue(domain.State, self.alloc, self.document.value.object.get("system_catalog") orelse .{ .object = .{} }, .{ .ignore_unknown_fields = true });
         defer state.deinit();
         var index = try domain.StateIndex.init(self.alloc, state.value);
         defer index.deinit(self.alloc);
@@ -152,7 +152,7 @@ pub const Catalog = struct {
         const binding = index.find(.table, namespace.id, target.table);
         const tables = self.document.value.object.getPtr("tables") orelse return error.InvalidCatalogRecord;
         for (tables.array.items) |*table| {
-            var decoded = try std.json.parseFromValue(@import("../metadata/table_manager.zig").TableRecord, self.alloc, table.*, .{ .ignore_unknown_fields = true });
+            var decoded = try record_reader.parseFromValue(@import("../metadata/table_manager.zig").TableRecord, self.alloc, table.*, .{ .ignore_unknown_fields = true });
             defer decoded.deinit();
             if (binding) |bound| {
                 if (decoded.value.table_id != bound.id) continue;
@@ -166,7 +166,7 @@ pub const Catalog = struct {
 
     pub fn publish(self: *Catalog, table: std.json.Value) !void {
         if (self.native) |*native| {
-            var row = try std.json.parseFromValue(@import("../metadata/table_manager.zig").TableRecord, self.alloc, table, .{ .ignore_unknown_fields = true });
+            var row = try record_reader.parseFromValue(@import("../metadata/table_manager.zig").TableRecord, self.alloc, table, .{ .ignore_unknown_fields = true });
             defer row.deinit();
             try native.updateStandaloneCatalog(metadata_group, self.revision, .{ .tables = &.{row.value} });
             self.revision += 1;

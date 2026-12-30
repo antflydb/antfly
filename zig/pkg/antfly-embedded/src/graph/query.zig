@@ -789,7 +789,7 @@ pub const GraphResultNode = struct {
         return fromWire(try record_reader.innerParse(Wire, alloc, source, options));
     }
     pub fn jsonParseFromValue(alloc: Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
-        return fromWire(try std.json.innerParseFromValue(Wire, alloc, source, options));
+        return fromWire(try record_reader.innerParseFromValue(Wire, alloc, source, options));
     }
     /// Keep the existing internal wire shape, excluding ownership metadata
     /// added for columnar transport. Scores are emitted directly from columns.

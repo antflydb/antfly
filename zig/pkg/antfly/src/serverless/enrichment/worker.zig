@@ -174,7 +174,7 @@ const MediaGenerationSnapshot = struct {
         }
         const cached = document.object.get("media_outputs") orelse return legacy;
         if (cached != .object or !cached.object.contains("chunks")) return false;
-        const rows = try std.json.parseFromValueLeaky(struct { chunks: []const media_outputs.Row }, a, cached, .{ .ignore_unknown_fields = true });
+        const rows = try record_reader.parseFromValueLeaky(struct { chunks: []const media_outputs.Row }, a, cached, .{ .ignore_unknown_fields = true });
         if (rows.chunks.len == 0 or self.identities.len == 0) return false;
         for (self.identities) |identity| {
             const target = media_outputs.Target{ .name = identity.name, .kind = identity.kind, .model = identity.model };
@@ -1425,7 +1425,7 @@ fn buildModelAwareChunkBodyAlloc(self: *SparseEnricher, body: []const u8, pipeli
         defer probe.deinit(a);
         if (self.generation_snapshot) |snapshot| if (probe.observedMetadata() != null) try snapshot.observe(a, probe.observedMetadata() orelse return error.InvalidChunkerResponse);
         if (has_output_rows) {
-            const parsed = try std.json.parseFromValueLeaky(struct { chunks: []const media_outputs.Row, plan_id: []const u8 }, scratch, cached_document_outputs.?, .{ .ignore_unknown_fields = true });
+            const parsed = try record_reader.parseFromValueLeaky(struct { chunks: []const media_outputs.Row, plan_id: []const u8 }, scratch, cached_document_outputs.?, .{ .ignore_unknown_fields = true });
             if (std.mem.eql(u8, probe.plan_id, parsed.plan_id) and probe.observedMetadata() != null) {
                 cached_rows = parsed.chunks;
                 current_identities = try serverlessOutputResults(scratch, wanted, probe.observedMetadata().?);
@@ -1502,7 +1502,7 @@ fn buildModelAwareChunkBodyAlloc(self: *SparseEnricher, body: []const u8, pipeli
     var completed_pages: usize = 0;
     if (fast_checkpoint) |saved_group| {
         const saved = document.object.get("_enrichment").?;
-        const cursor = try std.json.parseFromValueLeaky(chunking.types.Replay, scratch, saved.object.get("chunk_embeddings_cursor") orelse return error.InvalidMediaCheckpoint, .{});
+        const cursor = try record_reader.parseFromValueLeaky(chunking.types.Replay, scratch, saved.object.get("chunk_embeddings_cursor") orelse return error.InvalidMediaCheckpoint, .{});
         if (cursor.ordinal != saved_group.end or !std.mem.eql(u8, cursor.plan_id, saved_group.plan_id)) return error.InvalidMediaCheckpoint;
         position = try chunking.types.cloneReplay(a, cursor);
         plan_id = try scratch.dupe(u8, cursor.plan_id);
@@ -1514,7 +1514,7 @@ fn buildModelAwareChunkBodyAlloc(self: *SparseEnricher, body: []const u8, pipeli
         const fingerprint = saved.object.get("chunk_embeddings_preparation_recipe");
         const raw_cursor = saved.object.get("chunk_embeddings_cursor");
         if (fingerprint != null and fingerprint.? == .string and std.mem.eql(u8, fingerprint.?.string, &recipe_fingerprint) and raw_cursor != null) {
-            const cursor = try std.json.parseFromValueLeaky(chunking.types.Replay, scratch, raw_cursor.?, .{});
+            const cursor = try record_reader.parseFromValueLeaky(chunking.types.Replay, scratch, raw_cursor.?, .{});
             const old_vectors = document.object.get("chunk_embeddings");
             const legacy_prefix_rows = if (old_vectors != null and old_vectors.? == .array) old_vectors.?.array.items else &.{};
             const cached = if (cached_rows.len != 0) document.object.get("media_outputs").?.object.get("plan_id").? else legacy_prefix_rows[0].object.get("_chunk").?.object.get("plan_id").?;
@@ -1689,7 +1689,7 @@ fn buildModelAwareChunkBodyAlloc(self: *SparseEnricher, body: []const u8, pipeli
         try media_checkpoint.expandPrefix(scratch, self.checkpoint_context.?, &document);
         const old_vectors = document.object.get("chunk_embeddings").?.array.items;
         const old_previews = document.object.get("chunk_preview").?.array.items;
-        const old_rows = try std.json.parseFromValueLeaky(struct { chunks: []const media_outputs.Row }, scratch, document.object.get("media_outputs").?, .{ .ignore_unknown_fields = true });
+        const old_rows = try record_reader.parseFromValueLeaky(struct { chunks: []const media_outputs.Row }, scratch, document.object.get("media_outputs").?, .{ .ignore_unknown_fields = true });
         try embeddings.insertSlice(scratch, 0, old_vectors);
         try previews.insertSlice(scratch, 0, old_previews);
         try output_rows.insertSlice(scratch, 0, old_rows.chunks);

@@ -391,7 +391,7 @@ const ValidationWireFixture = struct {
         // Number strings preserve full-width roots instead of rounding via f64.
         var tree = try std.json.parseFromSlice(std.json.Value, a, json, .{ .parse_numbers = false });
         defer tree.deinit();
-        var from_tree = try std.json.parseFromValue(Request, a, tree.value, .{});
+        var from_tree = try record_reader.parseFromValue(Request, a, tree.value, .{});
         defer from_tree.deinit();
         try std.testing.expectEqualDeep(command, from_tree.value.relational_activation.?);
     }

@@ -54,7 +54,7 @@ pub const Filter = struct {
     }
 
     pub fn jsonParseFromValue(alloc: Allocator, source: std.json.Value, options: std.json.ParseOptions) !Filter {
-        const wire = try std.json.innerParseFromValue(Wire, alloc, source, options);
+        const wire = try record_reader.innerParseFromValue(Wire, alloc, source, options);
         return .{ .properties = wire.properties, .valid_at_ns = wire.valid_at_ns, .known_at_ns = wire.known_at_ns };
     }
 

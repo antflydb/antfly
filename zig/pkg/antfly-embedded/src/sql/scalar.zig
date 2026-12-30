@@ -474,7 +474,7 @@ pub const Type = struct {
         return result;
     }
     pub fn jsonParseFromValue(a: Allocator, value: Json, options: std.json.ParseOptions) std.json.ParseFromValueError!Type {
-        const wire = try std.json.innerParseFromValue(Wire, a, value, options);
+        const wire = try record_reader.innerParseFromValue(Wire, a, value, options);
         if ((wire.named_type != null) != (wire.kind == .enumeration)) return error.UnexpectedToken;
         var result: Type = .{ .kind = wire.kind, .temporal_kind = wire.temporal_kind, .nullable = wire.nullable, .element_type = wire.element_type, .numeric_modifier = wire.numeric_modifier };
         if (wire.named_type) |reference| {
@@ -1364,7 +1364,7 @@ pub const FunctionCall = struct {
         return .{ .function = wire.function, .args = wire.args, .setting_identity = wire.setting_identity };
     }
     pub fn jsonParseFromValue(a: Allocator, value: Json, options: std.json.ParseOptions) std.json.ParseFromValueError!@This() {
-        const wire = try std.json.innerParseFromValue(Wire, a, value, options);
+        const wire = try record_reader.innerParseFromValue(Wire, a, value, options);
         if (wire.routine != null or wire.function == .@"$routine") return error.UnexpectedToken;
         return .{ .function = wire.function, .args = wire.args, .setting_identity = wire.setting_identity };
     }
@@ -1411,7 +1411,7 @@ pub const Cast = struct {
         return .{ .operand = wire.operand, .type = wire.type, .temporal_kind = wire.temporal_kind, .element_type = wire.element_type, .numeric_modifier = wire.numeric_modifier };
     }
     pub fn jsonParseFromValue(a: Allocator, value: Json, options: std.json.ParseOptions) std.json.ParseFromValueError!Cast {
-        const wire = try std.json.innerParseFromValue(Wire, a, value, options);
+        const wire = try record_reader.innerParseFromValue(Wire, a, value, options);
         if (wire.domain_check or wire.domain_source or wire.named_type != null or wire.type == .enumeration) return error.UnexpectedToken;
         return .{ .operand = wire.operand, .type = wire.type, .temporal_kind = wire.temporal_kind, .element_type = wire.element_type, .numeric_modifier = wire.numeric_modifier };
     }

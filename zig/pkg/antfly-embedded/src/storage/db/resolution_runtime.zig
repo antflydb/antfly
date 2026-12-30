@@ -1223,7 +1223,7 @@ fn appendEntityCandidateWithResolved(
             .key = try allocator.dupe(u8, rk),
         } else null,
         .resolved_record = resolved_record,
-        .vector_refs = if (parsed.value.object.get("_resolution_vector_refs")) |refs| try std.json.parseFromValueLeaky([]const resolver_lib.VectorReference, allocator, refs, .{ .allocate = .alloc_always }) else &.{},
+        .vector_refs = if (parsed.value.object.get("_resolution_vector_refs")) |refs| try record_reader.parseFromValueLeaky([]const resolver_lib.VectorReference, allocator, refs, .{ .allocate = .alloc_always }) else &.{},
     });
 }
 

@@ -70,7 +70,7 @@ pub const RouteExecution = union(enum) {
     }
 
     pub fn jsonParseFromValue(alloc: std.mem.Allocator, value: std.json.Value, options: std.json.ParseOptions) !RouteExecution {
-        return fromWire(try std.json.innerParseFromValue(Wire, alloc, value, options));
+        return fromWire(try record_reader.innerParseFromValue(Wire, alloc, value, options));
     }
 };
 
@@ -315,7 +315,7 @@ pub const CatalogRouteFence = struct {
     }
 
     pub fn jsonParseFromValue(alloc: std.mem.Allocator, value: std.json.Value, options: std.json.ParseOptions) !@This() {
-        const parsed = try std.json.innerParseFromValue(Wire, alloc, value, options);
+        const parsed = try record_reader.innerParseFromValue(Wire, alloc, value, options);
         return .{
             .protocol = parsed.protocol,
             .metadata_group_id = parsed.metadata_group_id,

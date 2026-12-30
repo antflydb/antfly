@@ -1061,7 +1061,7 @@ pub const Runtime = struct {
         const privacy = @import("privacy/document.zig");
         if (!try privacy.isManaged(a, requests[0].config_json)) return false;
         const config = try std.json.parseFromSliceLeaky(std.json.Value, a, requests[0].config_json, .{});
-        const policy = try std.json.parseFromValueLeaky(privacy.contract.Policy, a, config.object.get(privacy.config_key).?, .{});
+        const policy = try record_reader.parseFromValueLeaky(privacy.contract.Policy, a, config.object.get(privacy.config_key).?, .{});
         for (requests) |request| {
             var document_backing = inference_work.ReclaimingInvocationAllocator.init(alloc);
             var document_arena = std.heap.ArenaAllocator.init(document_backing.allocator());
@@ -1085,7 +1085,7 @@ pub const Runtime = struct {
         const privacy = @import("privacy/document.zig");
         const tree = try std.json.parseFromSliceLeaky(std.json.Value, a, requests[0].config_json, .{});
         if (tree != .object) return error.InvalidPrivacyProducer;
-        const policy = try std.json.parseFromValueLeaky(privacy.contract.Policy, a, tree.object.get(privacy.config_key) orelse return error.InvalidPrivacyProducer, .{});
+        const policy = try record_reader.parseFromValueLeaky(privacy.contract.Policy, a, tree.object.get(privacy.config_key) orelse return error.InvalidPrivacyProducer, .{});
         const resolved_producer = try privacy.resolve(a, policy, false);
         const config = try std.json.Stringify.valueAlloc(a, resolved_producer.config, .{});
         var largest: [8]asset_producer.Request = undefined;
@@ -1850,7 +1850,7 @@ pub const Runtime = struct {
             const a = arena.allocator();
             const privacy = @import("privacy/document.zig");
             const tree = try std.json.parseFromSlice(std.json.Value, a, request.config_json, .{});
-            const policy = try std.json.parseFromValue(privacy.contract.Policy, a, tree.value.object.get(privacy.config_key).?, .{});
+            const policy = try record_reader.parseFromValue(privacy.contract.Policy, a, tree.value.object.get(privacy.config_key).?, .{});
             const detector = try privacy.resolve(a, policy.value, false);
             const raw = try std.json.Stringify.valueAlloc(a, detector.config, .{});
             const inner = try a.alloc(asset_producer.Request, requests.len);
@@ -5305,7 +5305,7 @@ pub const Runtime = struct {
         var config = try std.json.parseFromSliceLeaky(std.json.Value, a, request.config_json, .{});
         if (config != .object) return error.InvalidExtractionConfig;
         const value = config.object.get("units") orelse return self.extractSingle(alloc, request);
-        const plan = try std.json.parseFromValueLeaky(units.Plan, a, value, .{});
+        const plan = try record_reader.parseFromValueLeaky(units.Plan, a, value, .{});
         _ = config.object.swapRemove("units");
         try validateDecisionInput(a, request);
         const raw = try std.json.Stringify.valueAlloc(a, config, .{});
@@ -7603,7 +7603,7 @@ fn parseExtractionResponse(alloc: Allocator, response_json: []const u8, expected
         else => error.InvalidExtractorResponse,
     };
     errdefer raw.deinit();
-    var typed = std.json.parseFromValue(extraction_api.ExtractionResponse, alloc, raw.value, .{
+    var typed = record_reader.parseFromValue(extraction_api.ExtractionResponse, alloc, raw.value, .{
         .allocate = .alloc_always,
         .ignore_unknown_fields = true,
         .duplicate_field_behavior = .@"error",

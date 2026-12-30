@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const Allocator = std.mem.Allocator;
 const types = @import("../types.zig");
 const graph_mod = @import("../../../graph/graph.zig");
@@ -3901,7 +3902,7 @@ fn compilePatternFilterBounded(
 
     if (filter_query.object.get("value")) |value| {
         const values = @import("../../../search/value_query.zig");
-        const spec = try std.json.parseFromValue(values.Spec, alloc, value, .{});
+        const spec = try record_reader.parseFromValue(values.Spec, alloc, value, .{});
         const matcher = try alloc.create(values.Matcher);
         try matcher.init(alloc, spec.value);
         return .{ .logical_value = matcher };

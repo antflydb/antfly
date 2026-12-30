@@ -138,9 +138,9 @@ pub fn externalBindingFromSchemaJsonAlloc(
         return error.InvalidExternalTableBinding;
     } else .read_only;
 
-    const catalog_owned = if (source.get("catalog")) |value| try std.json.parseFromValue(@import("lake_catalog/types.zig").Config, alloc, value, .{ .allocate = .alloc_always }) else null;
+    const catalog_owned = if (source.get("catalog")) |value| try record_reader.parseFromValue(@import("lake_catalog/types.zig").Config, alloc, value, .{ .allocate = .alloc_always }) else null;
     errdefer if (catalog_owned) |value| value.deinit();
-    const row_identity_owned = if (source.get("row_identity")) |value| if (value == .null) null else try std.json.parseFromValue(external_binding.RowIdentity, alloc, value, .{ .allocate = .alloc_always }) else null;
+    const row_identity_owned = if (source.get("row_identity")) |value| if (value == .null) null else try record_reader.parseFromValue(external_binding.RowIdentity, alloc, value, .{ .allocate = .alloc_always }) else null;
     errdefer if (row_identity_owned) |value| value.deinit();
     const binding = external_binding.Binding{
         .row_identity = if (row_identity_owned) |value| value.value else null,

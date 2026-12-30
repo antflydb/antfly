@@ -148,7 +148,7 @@ pub const Entry = struct {
     pub fn jsonParseFromValue(a: A, value: std.json.Value, options: std.json.ParseOptions) !Entry {
         var strict = options;
         strict.ignore_unknown_fields = false;
-        return fromWire(a, try std.json.innerParseFromValue(Wire, a, value, strict));
+        return fromWire(a, try record_reader.innerParseFromValue(Wire, a, value, strict));
     }
 };
 
@@ -376,7 +376,7 @@ pub const Pending = struct {
         return fromEntries(a, try record_reader.innerParse([]const Entry, a, source, options));
     }
     pub fn jsonParseFromValue(a: A, value: std.json.Value, options: std.json.ParseOptions) !Pending {
-        return fromEntries(a, try std.json.innerParseFromValue([]const Entry, a, value, options));
+        return fromEntries(a, try record_reader.innerParseFromValue([]const Entry, a, value, options));
     }
 };
 

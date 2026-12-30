@@ -3113,7 +3113,7 @@ pub const AntflyApiHandler = struct {
         var diagnostics: std.json.Diagnostics = .{};
         var scanner = std.json.Scanner.initCompleteInput(a, raw);
         scanner.enableDiagnostics(&diagnostics);
-        const value = std.json.parseFromTokenSourceLeaky(T, a, &scanner, options) catch |err| {
+        const value = record_reader.parseFromTokenSourceLeaky(T, a, &scanner, options) catch |err| {
             const problem = jsonBodyProblem(err) orelse return err;
             return .{ .invalid = .{
                 .code = @errorName(err),
@@ -11734,7 +11734,7 @@ pub const AntflyApiHandler = struct {
             if (params.len != 2 or body.len > 65536 or request.limit != null) return ctx.status(400).json(invalid);
             const table = tenant_policy.identifier(params[1]) catch return ctx.status(400).json(invalid);
             const a = parsed.arena.allocator();
-            retrieval = std.json.parseFromValueLeaky(tenant_retrieval.Request, a, params[0], .{}) catch return ctx.status(400).json(invalid);
+            retrieval = record_reader.parseFromValueLeaky(tenant_retrieval.Request, a, params[0], .{}) catch return ctx.status(400).json(invalid);
             retrieval.?.validate() catch return ctx.status(400).json(invalid);
             // Only this projection can set Adapter.tenant_retrieval. The
             // audience parameter comes from ReadIndex inside the SQL worker.

@@ -877,7 +877,7 @@ pub fn modelMetadataAlloc(a: Allocator, payload: []const u8) !?*@import("inferen
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     const raw = parsed.value.object.get("_chunk") orelse return null;
-    var metadata = try std.json.parseFromValue(@import("inference_chunker").types.ModelMetadata, a, raw, .{ .ignore_unknown_fields = true });
+    var metadata = try record_reader.parseFromValue(@import("inference_chunker").types.ModelMetadata, a, raw, .{ .ignore_unknown_fields = true });
     defer metadata.deinit();
     // Artifact recipes retain output identities under `outputs`, separately
     // from payloads. Restore those receipts for independent vector consumers.

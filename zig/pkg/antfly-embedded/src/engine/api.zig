@@ -14,7 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
-const record_reader = @import("antfly-json").records;
+const record_reader = support.record_reader;
 const embedded_db = @import("embedded_db_surface");
 const support = @import("embedded_support");
 const batch_api = support.batch;

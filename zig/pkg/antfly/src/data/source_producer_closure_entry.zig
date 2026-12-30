@@ -17,6 +17,7 @@
 //! Its actual Raft receipt closes legacy/unlabelled admission; it proves no
 //! pending-transaction drainage and cannot activate a source scope.
 const std = @import("std");
+const record_reader = @import("antfly-json").records;
 const descriptor = @import("../storage/kernel_owner_descriptor.zig");
 const local = @import("antfly_local_sources");
 const completion = local.api_local_table_writes.table_write_source.history_resolution_wire.completion;
@@ -74,7 +75,7 @@ pub fn decodeValue(a: std.mem.Allocator, value: std.json.Value) !Owned {
     const routed = value.object.get("source_owner").?;
     if (routed != .object) return error.InvalidReplicatedBatch;
     for ([_][]const u8{ "metadata_group_id", "metadata_incarnation", "namespace", "table_binding", "root_generation", "group_id", "topology_epoch" }) |name| if (!routed.object.contains(name)) return error.InvalidReplicatedBatch;
-    var parsed = try std.json.parseFromValue(Entry, a, value, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
+    var parsed = try record_reader.parseFromValue(Entry, a, value, .{ .allocate = .alloc_always, .ignore_unknown_fields = false });
     errdefer parsed.deinit();
     try parsed.value.validate();
     return .{ .parsed = parsed };
