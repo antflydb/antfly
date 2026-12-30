@@ -17,7 +17,7 @@
 
 import math
 
-from passage_retained_pressure import KINDS
+from passage_retained_pressure import KINDS, stage_totals
 
 
 def totals(sample, before, keys):
@@ -151,6 +151,7 @@ def summarize_probe(probe):
                 request_io={
                     k: p["io"][k] for k in ("reads", "bytes", "writes", "written")
                 },
+                stage_io=stage_totals([p]),
                 interval=phase(lo, offset),
             )
         )
@@ -172,6 +173,8 @@ def summarize_probe(probe):
 def comparison(probes):
     if not probes:
         raise ValueError("no probes")
+    if len({p.get("stage_io") is not None for x in probes for p in x["passes"]}) != 1:
+        raise ValueError("inconsistent stage sampling")
     first = probes[0]
     for item in probes:
         if (

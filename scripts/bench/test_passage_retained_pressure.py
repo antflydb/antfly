@@ -84,6 +84,40 @@ def fixture():
 
 
 class RetainedPressureTest(unittest.TestCase):
+    def test_stage_accounting(self):
+        row = dict(
+            stage_io=dict(
+                other=dict(spans=2, reads=1, bytes=4096),
+                rerank=dict(spans=2, reads=2, bytes=8192),
+                payload=dict(spans=1, reads=4, bytes=16384),
+            ),
+            io=dict(reads=7, bytes=28672),
+        )
+        self.assertIsNone(pressure.stage_totals([{}]))
+        self.assertEqual(8, pressure.stage_totals([row, row])["payload"]["reads"])
+        traced = fixture()
+        for p in traced["passes"]:
+            p["stage_io"] = row["stage_io"]
+            p["io"].update(row["io"])
+        self.assertEqual(
+            4, comparison([traced])[0]["passes"][0]["stage_io"]["payload"]["reads"]
+        )
+        with self.assertRaisesRegex(ValueError, "stage sampling"):
+            comparison([fixture(), traced])
+        del traced["passes"][0]["stage_io"]
+        with self.assertRaisesRegex(ValueError, "stage sampling"):
+            comparison([traced])
+        with self.assertRaises(ValueError):
+            pressure.stage_totals([row, {}])
+        with self.assertRaises(ValueError):
+            pressure.stage_totals([row | {"io": {"reads": 8, "bytes": 28672}}])
+        for key, bad in (("spans", 0), ("reads", -1), ("bytes", True)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                broken = row["stage_io"] | {
+                    "payload": row["stage_io"]["payload"] | {key: bad}
+                }
+                pressure.stage_totals([row | {"stage_io": broken}])
+
     def test_returns_are_distinct_from_io(self):
         [report] = comparison([fixture()])
         self.assertNotIn("private", json.dumps(report))

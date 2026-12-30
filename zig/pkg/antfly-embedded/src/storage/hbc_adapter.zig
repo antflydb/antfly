@@ -6789,14 +6789,65 @@ const PendingPostingRead = struct {
         return a.offset < b.offset;
     }
 
-    fn resolve(batch: []@This(), reader: *vectorindex_posting_segment.VerifiedReader, latest: *ExperimentalPostingLatestValues, scan: *PostingCheckpointScan) !void {
+    fn resolve(batch: []@This(), root: *ExperimentalPostingReadState, segment: usize, latest: *ExperimentalPostingLatestValues, scan: *PostingCheckpointScan) !void {
+        const reader = &root.segments[segment];
         if (!std.sort.isSorted(@This(), batch, {}, less)) std.mem.sortUnstable(@This(), batch, {}, less);
-        for (batch) |item| {
+        var next: usize = 0;
+        for (batch, 0..) |item, i| {
             try scan.visit();
+            if (scan.plan_overlay and i == next)
+                next += prime(batch[i..], root, segment, scan);
             latest.getPtr(item.key).?.* = try reader.valueAt(item.index);
         }
     }
+
+    fn extend(start: usize, end: usize, offset: usize, len: usize, limit: usize, page: usize) ?usize {
+        if (len == 0 or offset < start or offset > limit or len > limit - offset) return null;
+        const first_page = std.mem.alignBackward(usize, offset, page);
+        if (first_page > end and first_page - end >= page) return null;
+        const stop = offset + len;
+        if (stop - start > PostingPagePlan.max_span) return null;
+        return @max(end, stop);
+    }
+
+    // The sorted winners are already in physical order. Advise one extent
+    // at a time and release the shared planner before any demand read.
+    fn prime(batch: []const @This(), root: *ExperimentalPostingReadState, segment: usize, scan: *PostingCheckpointScan) usize {
+        if (comptime builtin.os.tag != .linux) return batch.len;
+        const window = batch[0..@min(batch.len, 4096)];
+        if (root.retained_segments.len != root.segments.len or !PostingPagePlan.tryBegin(root)) return window.len;
+        defer PostingPagePlan.active.unlock();
+        const reader = &root.segments[segment];
+        const page = std.heap.pageSize();
+        const start = std.mem.alignBackward(usize, window[0].offset, page);
+        const limit = reader.payloadBytes().len;
+        var end = start;
+        var n: usize = 0;
+        for (window) |item| {
+            const len = reader.payloadLengthAt(item.index) catch break;
+            end = extend(start, end, item.offset, len, limit, page) orelse break;
+            n += 1;
+        }
+        const index = std.math.cast(u32, segment) orelse return window.len;
+        const stats = PostingPagePlan.issue(root, &.{.{ .segment = index, .start = start, .end = end }}, PostingPagePlan.max_span, scan, 0, false);
+        scan.overlay_calls += stats.calls;
+        scan.overlay_bytes += stats.bytes;
+        return @max(n, 1);
+    }
 };
+
+test "checkpoint patch window overlay hints respect gaps, bounds and overlapping pages" {
+    const limit = PostingPagePlan.max_span;
+    const extend = PendingPostingRead.extend;
+    try std.testing.expectEqual(@as(?usize, 4112), extend(0, 1, 4096, 16, limit, 4096));
+    try std.testing.expectEqual(@as(?usize, 4112), extend(0, 4112, 4097, 4, limit, 4096));
+    try std.testing.expectEqual(@as(?usize, 8193), extend(0, 8192, 8192, 1, limit, 4096));
+    try std.testing.expectEqual(@as(?usize, limit), extend(0, 0, 0, limit, limit, 4096));
+    try std.testing.expect(extend(0, 4096, 8192, 1, limit, 4096) == null);
+    try std.testing.expect(extend(0, 0, 0, limit + 1, limit + 2, 4096) == null);
+    try std.testing.expect(extend(0, 0, 32, std.math.maxInt(usize), limit, 4096) == null);
+    try std.testing.expect(extend(0, 0, 0, 0, limit, 4096) == null);
+}
 
 /// Streaming full publication records replacement patches as lightweight
 /// keys. Each patched value is reconstructed immediately before its one use
@@ -6841,12 +6892,12 @@ fn collectExperimentalPostingStreamingCompactionValues(
                 pending[used] = .{ .key = key, .index = entry.index, .offset = entry.payload_offset };
                 used += 1;
                 if (used == pending.len) {
-                    try PendingPostingRead.resolve(pending, reader, latest, scan);
+                    try PendingPostingRead.resolve(pending, root, segment_index, latest, scan);
                     used = 0;
                 }
             }
         }
-        try PendingPostingRead.resolve(pending[0..used], reader, latest, scan);
+        try PendingPostingRead.resolve(pending[0..used], root, segment_index, latest, scan);
     }
 }
 
@@ -8297,6 +8348,8 @@ const CheckpointPatchStats = struct {
     deferred_patches: usize = 0,
     page_plan_calls: usize = 0,
     page_plan_bytes: usize = 0,
+    overlay_plan_calls: usize = 0,
+    overlay_plan_bytes: usize = 0,
     directory_plan_calls: usize = 0,
     directory_plan_bytes: usize = 0,
     direct_node_bytes: usize = 0,
@@ -9174,6 +9227,9 @@ const PostingCheckpointScan = struct {
 
     adaptive_hints: bool = false,
     hinted_in_window: usize = 0,
+    plan_overlay: bool = false,
+    overlay_calls: usize = 0,
+    overlay_bytes: usize = 0,
 
     fn hintAllowance(self: *const @This()) usize {
         if (self.adaptive_hints) {
@@ -16594,7 +16650,12 @@ pub const HBCIndex = struct {
         const root = experimentalPostingRootState(generation) orelse return error.MissingPostingCheckpoint;
         const base_directory = root.vector_directory orelse return error.MissingPostingCheckpoint;
 
-        var scan: PostingCheckpointScan = .{ .manager = foreground_manager, .pacing = pacing };
+        var scan: PostingCheckpointScan = .{
+            .manager = foreground_manager,
+            .pacing = pacing,
+            .plan_overlay = builtin.os.tag == .linux and pacing != null and
+                @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_OVERLAY_PLAN"),
+        };
         var latest: ExperimentalPostingLatestValues = .empty;
         defer latest.deinit(alloc);
         var deferred_patches: ExperimentalPostingDeferredPatches = .empty;
@@ -16607,6 +16668,7 @@ pub const HBCIndex = struct {
             &scan,
         );
         root.discardDeltaPayloadResidency();
+        if (scan.plan_overlay) std.log.info("dense_flatten_overlay sequence={} calls={} hint_bytes={}", .{ covered_source_sequence, scan.overlay_calls, scan.overlay_bytes });
         const overlay_finished_ns = nowNs();
         const pause_overlay = if (pacing) |worker| worker.waited_ns else 0;
         if (builtin.is_test) if (pacing) |worker| worker.sampleFlattenPhase(0);
@@ -17269,6 +17331,8 @@ pub const HBCIndex = struct {
                     .deferred_patches = deferred_count,
                     .page_plan_calls = pages.hints.calls,
                     .page_plan_bytes = pages.hints.bytes,
+                    .overlay_plan_calls = scan.overlay_calls,
+                    .overlay_plan_bytes = scan.overlay_bytes,
                     .directory_plan_calls = if (directory_plan) |p| p.calls else 0,
                     .directory_plan_bytes = if (directory_plan) |p| p.bytes else 0,
                 },
@@ -36794,8 +36858,9 @@ test "independent maintenance stops before another cold compaction value between
     const alloc = std.testing.allocator;
     const bytes = try buildTestExperimentalPostingSegment(alloc, 41, .base, 1, "base");
     defer alloc.free(bytes);
-    var reader = try vectorindex_posting_segment.VerifiedReader.init(alloc, bytes);
-    defer reader.deinit();
+    const state = try createTestExperimentalPostingReadState(alloc, &.{bytes});
+    const root = try ExperimentalPostingReadGeneration.createRoot(alloc, state);
+    defer root.release();
     const key = experimentalPostingValueKey(41, .base);
     var latest: ExperimentalPostingLatestValues = .empty;
     defer latest.deinit(alloc);
@@ -36804,16 +36869,16 @@ test "independent maintenance stops before another cold compaction value between
     var manager = resource_manager_mod.ResourceManager.init(.{});
     defer manager.deinit(alloc);
     var worker: PostingCheckpointPacing = .{ .forced = .init(true) };
-    var scan: PostingCheckpointScan = .{ .manager = &manager, .pacing = &worker, .visited = 1 };
+    var scan: PostingCheckpointScan = .{ .manager = &manager, .pacing = &worker, .visited = 1, .plan_overlay = true };
     for ([_]*std.atomic.Value(bool){ &worker.stop, &manager.physical_maintenance_stopping }) |flag| {
         flag.store(true, .release);
         defer flag.store(false, .release);
-        try std.testing.expectError(error.Canceled, PendingPostingRead.resolve(&batch, &reader, &latest, &scan));
+        try std.testing.expectError(error.Canceled, PendingPostingRead.resolve(&batch, state, 0, &latest, &scan));
         const finish: PostingFinishControl = .{ .manager = &manager, .pacing = &worker };
         try std.testing.expectError(error.Canceled, finish.check());
         try std.testing.expect(latest.get(key).? == null);
     }
-    try PendingPostingRead.resolve(&batch, &reader, &latest, &scan);
+    try PendingPostingRead.resolve(&batch, state, 0, &latest, &scan);
     try std.testing.expectEqualStrings("base", latest.get(key).?.?);
 }
 
@@ -48088,7 +48153,7 @@ test "segmented HBC compares checkpoint layouts at equal replay boundaries" {
                     std.crypto.hash.sha2.Sha256.hash(bytes_on_disk, &hash, .{});
                     std.debug.print("checkpoint_flatten_hash through={} bytes={} sha256={s}\n", .{ through, bytes_on_disk.len, std.fmt.bytesToHex(hash, .lower) });
                 }
-                std.debug.print("checkpoint_flatten_advice through={} topology_calls={} topology_bytes={} directory_calls={} directory_bytes={}\n", .{ through, patches.page_plan_calls, patches.page_plan_bytes, patches.directory_plan_calls, patches.directory_plan_bytes });
+                std.debug.print("checkpoint_flatten_advice through={} topology_calls={} topology_bytes={} directory_calls={} directory_bytes={} overlay_calls={} overlay_bytes={}\n", .{ through, patches.page_plan_calls, patches.page_plan_bytes, patches.directory_plan_calls, patches.directory_plan_bytes, patches.overlay_plan_calls, patches.overlay_plan_bytes });
                 std.debug.print("checkpoint_flatten through={} wal={} written={} build_ns={} publish_ns={} node_reuse_hits={} node_reuse_peak_bytes={} deferred_patches={} scan_plan_calls={} scan_plan_bytes={} window_calls={} window_entries={} window_bytes={}\n", .{ through, wal, result.segment_len, prepared - started, installed - prepared, patches.node_reuse_hits, patches.node_reuse_peak_bytes, patches.deferred_patches, patches.scan_plan_calls, patches.scan_plan_bytes, patches.window_calls, patches.window_entries, patches.window_bytes });
                 if (@import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_FLATTEN_NODES") and patches.node_reuse_hits == 0) return error.MissingNodeReuse;
                 if (@import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_DEFER_CHECKPOINT_PATCHES") and patches.deferred_patches == 0) return error.MissingPatchDeferral;

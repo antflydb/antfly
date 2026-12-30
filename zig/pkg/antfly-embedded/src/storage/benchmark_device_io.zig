@@ -197,6 +197,92 @@ pub const CatchUp = struct {
     }
 };
 
+/// Single-request Linux benchmark only. Partition the cgroup counters at
+/// synchronous call boundaries, including time waiting for read helpers.
+/// This identifies *when* I/O was charged, not which file issued each read.
+/// A reset or missing sample invalidates the measurement, never the search.
+pub const SearchIo = struct {
+    pub const Phase = enum { other, rerank, payload };
+    const Bucket = struct {
+        spans: u64 = 0,
+        reads: u64 = 0,
+        bytes: u64 = 0,
+    };
+    pub const Totals = struct {
+        other: Bucket = .{},
+        rerank: Bucket = .{},
+        payload: Bucket = .{},
+    };
+    const supported = @import("builtin").is_test and @import("builtin").os.tag == .linux;
+    threadlocal var active: ?*SearchIo = null;
+    last: Device,
+    current: Phase = .other,
+    totals: Totals = .{},
+    invalid: bool = false,
+
+    pub fn attach(self: *@This()) !void {
+        if (!supported or active != null) return error.UnsupportedSearchIo;
+        active = self;
+    }
+
+    pub fn detach(self: *@This()) void {
+        std.debug.assert(active == self);
+        active = null;
+    }
+
+    fn advance(self: *@This(), next: Phase, now: Device) !void {
+        const delta = try now.difference(self.last);
+        const bucket = switch (self.current) {
+            inline else => |tag| &@field(self.totals, @tagName(tag)),
+        };
+        bucket.spans += 1;
+        bucket.reads += delta.reads;
+        bucket.bytes += delta.bytes;
+        self.current = next;
+        self.last = now;
+    }
+
+    fn sample(self: *@This(), next: Phase) !void {
+        try self.advance(next, try Device.sample() orelse return error.MissingBenchmarkDevice);
+    }
+
+    pub fn enter(next: Phase) ?Phase {
+        if (comptime !supported) return null;
+        const self = active orelse return null;
+        if (self.invalid or self.current == next) return null;
+        const previous = self.current;
+        self.sample(next) catch {
+            self.invalid = true;
+            return null;
+        };
+        return previous;
+    }
+
+    pub fn finish(self: *@This(), after: Device) !Totals {
+        if (self.invalid or self.current != .other) return error.InvalidSearchIo;
+        try self.advance(.other, after);
+        return self.totals;
+    }
+
+    pub fn checkAccounting() !void {
+        const base: Device = .{ .reads = 10, .bytes = 40, .writes = 0, .written = 0 };
+        var meter: SearchIo = .{ .last = base };
+        var now = base;
+        for ([_]Phase{ .rerank, .payload, .rerank, .other }) |phase| {
+            now.reads += 1;
+            now.bytes += 4;
+            try meter.advance(phase, now);
+        }
+        const totals = try meter.finish(now);
+        try std.testing.expectEqual(1, totals.payload.reads);
+        try std.testing.expectEqual(2, totals.rerank.reads);
+        try std.testing.expectEqual(4, totals.other.bytes);
+        try std.testing.expectError(error.DeviceCounterReset, meter.finish(base));
+        try meter.advance(.rerank, now);
+        try std.testing.expectError(error.InvalidSearchIo, meter.finish(now));
+    }
+};
+
 pub const Device = struct {
     reads: u64,
     bytes: u64,

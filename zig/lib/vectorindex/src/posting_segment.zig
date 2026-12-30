@@ -816,6 +816,12 @@ pub const VerifiedReader = struct {
         return .{ .offset = entry.offset, .len = entry.len };
     }
 
+    /// An iterator already chose the winning entry. Look up its length
+    /// without touching the payload or growing the compactor's sort keys.
+    pub fn payloadLengthAt(self: *const VerifiedReader, index: usize) !usize {
+        return (try self.reader.indexEntry(index)).len;
+    }
+
     /// Prime the pages of the selected version before checksum or patch
     /// processing. The hint cannot supply replacement bytes or bypass normal
     /// validation. The returned slice always belongs to this segment.
