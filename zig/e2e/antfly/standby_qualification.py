@@ -39,6 +39,7 @@ from retained_root import (
     standby_metadata_register,
     standby_seed_roots,
 )
+from retained_statement_qualification import StandbyPage
 
 _SCRIPTS = Path(__file__).resolve().parents[3] / "scripts"
 with pytest.MonkeyPatch.context() as patch:
@@ -527,6 +528,7 @@ class _Acknowledged:
     rewritten_key: str
     rewritten: tuple
     retired_body: str
+    retained_page: StandbyPage
 
 
 def _replay(backend, workload, monkeypatch, evidence):
@@ -536,6 +538,7 @@ def _replay(backend, workload, monkeypatch, evidence):
     rewritten_key = sorted(workload.rows)[1]
     before, version = backend.lookup(rewritten_key, mounting=True)
     assert before == workload.rows[rewritten_key]
+    page = StandbyPage.capture(backend, workload)
     changed = {"body": "rewritten" + secrets.token_hex(24)}
     assert before["body"] != changed["body"]
     batch = {
@@ -557,6 +560,7 @@ def _replay(backend, workload, monkeypatch, evidence):
     assert rewritten[0] == changed and rewritten[1] != version
     updated = replace(workload, rows=workload.rows | {rewritten_key: changed})
     _standby_rows(backend.owner, updated, include_later=True)
+    evidence.record_reader("reader_replay", lsn=lsn, **page.resume(backend))
     evidence.record(
         "acknowledgement",
         lsn=lsn,
@@ -566,7 +570,15 @@ def _replay(backend, workload, monkeypatch, evidence):
     )
     evidence.record("replay", lsn=lsn, rows=len(updated.rows) + 1, rewritten_rows=1)
     return updated, _Acknowledged(
-        key, batch, lsn, committed, receipt, rewritten_key, rewritten, before["body"]
+        key,
+        batch,
+        lsn,
+        committed,
+        receipt,
+        rewritten_key,
+        rewritten,
+        before["body"],
+        page,
     )
 
 
@@ -591,10 +603,22 @@ def _promote(backend, workload, acknowledged, primary_ring, monkeypatch, evidenc
     # Recover the acknowledged receipt on the rewrapped original primary first.
     check()
     assert ha._primary_lsn(cluster) == lsn
+    # The token survived replay, cold open and the metadata rewrap. It
+    # must still be usable immediately before we fence this exact owner.
+    evidence.record_reader(
+        "reader_rewrap", lsn=lsn, **acknowledged.retained_page.resume(backend)
+    )
     backend.restart()
     check()
+    denied = acknowledged.retained_page.assert_fenced(backend)
     fence = cluster.standby.admin_get("/fence/current")["receipt"]
     assert fence["required_lsn"] == fence["observed_lsn"] == lsn
+    evidence.record_reader(
+        "reader_fencing",
+        switch_lsn=lsn + 1,
+        fence_sha256=ha._canonical_json_sha256(fence),
+        **denied,
+    )
     evidence.record(
         "promotion",
         switch_lsn=lsn + 1,

@@ -492,7 +492,59 @@ def migration_evidence(name):
                 plan_blake3="d" * 64, revision=3, groups=3, assignments=9
             )
             steps["retained"]["dependencies"] = 13
-    return dict(version=2, backend=backend, mode=mode, observations=steps)
+
+    def reader(step, **observed):
+        steps[step] = dict(
+            scope=f"{backend}-{mode}/{step}",
+            backup_sha256=steps["backup"]["sha256"],
+            **observed,
+        )
+
+    if standby:
+        for step in ("reader_replay", "reader_rewrap"):
+            reader(
+                step,
+                lsn=5,
+                page_sha256="1" * 64,
+                resumed_rows=2,
+                expected_sha256="2" * 64,
+                resumed_sha256="2" * 64,
+            )
+        reader(
+            "reader_fencing",
+            page_sha256="1" * 64,
+            former_status=503,
+            promoted_status=409,
+            switch_lsn=6,
+            fence_sha256="b" * 64,
+        )
+    else:
+        reader(
+            "reader_rewrap",
+            gateway=5,
+            receiver=4,
+            before_rows=4,
+            fresh_rows=4,
+            rewritten_rows=1,
+            before_sha256="1" * 64,
+            retained_sha256="1" * 64,
+            fresh_sha256="2" * 64,
+            released_sha256="2" * 64,
+        )
+        reader(
+            "reader_rejoin",
+            gateway=4,
+            receiver=7,
+            before_rows=5,
+            fresh_rows=8,
+            rewritten_rows=1,
+            before_sha256="3" * 64,
+            retained_sha256="3" * 64,
+            fresh_sha256="4" * 64,
+            released_sha256="4" * 64,
+            baseline_sha256="2" * 64,
+        )
+    return dict(version=3, backend=backend, mode=mode, observations=steps)
 
 
 def takeover_evidence(name):
@@ -4537,6 +4589,68 @@ def test_encryption_contract_matches_current_writers_and_released_backends():
 
 
 @pytest.mark.parametrize("node", sorted(local.migration.NODES))
+def test_encryption_contract_binds_every_public_reader_transition(node):
+    report = migration_evidence(node)
+    backend, _ = local.migration.NODES[node]
+    standby = backend == "hot_standby"
+    steps = {"reader_rewrap"} | (
+        {"reader_replay", "reader_fencing"} if standby else {"reader_rejoin"}
+    )
+    observations = report["observations"]
+    assert steps == {key for key in observations if key.startswith("reader_")}
+    assert local.migration.validate(node, report) == report
+    with pytest.raises(ValueError):
+        local.migration.validate(node, report | {"version": 2})
+
+    def reject(step, fields):
+        altered = report | {"observations": observations | {step: fields}}
+        with pytest.raises(ValueError):
+            local.migration.validate(node, altered)
+
+    for step in steps:
+        valid = observations[step]
+        reject(step, valid | {"remote_snapshot": "forbidden"})
+        reject(step, valid | {"backup_sha256": "f" * 64})
+        for name, value in valid.items():
+            missing = valid.copy()
+            del missing[name]
+            reject(step, missing)
+            if type(value) is int:
+                reject(step, valid | {name: True})
+                reject(step, valid | {name: float(value)})
+                reject(step, valid | {name: value + 1})
+            elif name.endswith("_sha256"):
+                reject(step, valid | {name: "0" * 64})
+                reject(step, valid | {name: "e" * 64})
+        for other in local.migration.NODES:
+            if other != node:
+                source = migration_evidence(other)["observations"]
+                if step in source:
+                    reject(step, source[step])
+    if standby:
+        # Two internally consistent page reads must still use the original
+        # token and tail, with the same token rejected after promotion.
+        resumed = observations["reader_rewrap"]
+        reject("reader_replay", resumed)
+        reject(
+            "reader_rewrap",
+            resumed | {"expected_sha256": "a" * 64, "resumed_sha256": "a" * 64},
+        )
+    else:
+        for step in steps:
+            cut = observations[step]
+            # A stale read after release cannot validate a successful switch.
+            reject(
+                step,
+                cut
+                | {
+                    "fresh_sha256": cut["before_sha256"],
+                    "released_sha256": cut["before_sha256"],
+                },
+            )
+
+
+@pytest.mark.parametrize("node", sorted(local.migration.NODES))
 def test_encryption_contract_binds_key_action_to_archive_and_mode(node):
     for field in ("operation", "data_key_rotated"):
         report = migration_evidence(node)
@@ -5587,8 +5701,21 @@ def _engine_results():
 
     return {
         name: f"1/1 fixture.test.{name}...\nwarning: owner shutting down\nOK\n"
-        for name in (*gate.READER_TESTS.values(), gate.PROOF_TEST, *gate.STORAGE_TESTS)
+        for name in (
+            *gate.READER_TESTS.values(),
+            gate.PROOF_TEST,
+            *gate.STORAGE_TESTS,
+            *gate.AUTHORIZATION_TESTS,
+        )
     }
+
+
+def test_encryption_release_executes_every_shared_engine_case():
+    # Keep the standalone qualification gate and the release runner in
+    # agreement, including additions outside the replication fixture.
+    ladder = (Path(__file__).parent / "ci" / "zig-statement-ladder.sh").read_text()
+    missing = [test for test in _engine_results() if f'"{test}"' not in ladder]
+    assert not missing
 
 
 def test_encryption_release_requires_executed_readers_and_scale():

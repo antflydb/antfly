@@ -18,9 +18,11 @@
 import json
 import os
 import secrets
+import socket
 import subprocess
 import sys
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -46,6 +48,23 @@ from recovery.operations import Cursor, OperationFailed
 
 # Fault injection stays in this one worker. The signed intent and all
 # native files must outlive the process that received the staging reply.
+if sys.argv[-2] == "--fixture-restore-dispatch":
+    import socket
+    from recovery.operation_replica import ReplicaRestoreAdapter
+    gate = socket.socket(fileno=int(sys.argv.pop()))
+    sys.argv.pop()
+    cli = ReplicaRestoreAdapter._cli
+    def dispatch(adapter, ctx, *args):
+        if args and args[0] == "restore":
+            # Production has already observed the live quorum, checked the
+            # verified manifest and persisted the idempotent dispatch intent.
+            with gate:
+                gate.settimeout(10)
+                gate.sendall(b"R")
+                if gate.recv(1) != b"H":
+                    raise RuntimeError("restore fixture unavailable")
+        return cli(adapter, ctx, *args)
+    ReplicaRestoreAdapter._cli = dispatch
 if sys.argv[-1] == "--fixture-lose-stage":
     sys.argv.pop()
     write = Cursor.save
@@ -72,6 +91,41 @@ except Exception as exc:
     sys.exit(1)
 print(json.dumps(report))
 """
+
+
+def _run_controller(command, env, before_submit):
+    """Inject the voter pause after live admission, at the real CLI dispatch."""
+    options = dict(env=env, capture_output=True, timeout=135)
+    if before_submit is None:
+        return subprocess.run(command, **options)
+
+    # Only the parent owns the processes. The child can request a pause
+    # through this private one-shot socket, never choose a process or PID.
+    parent, worker = socket.socketpair()
+
+    def run():
+        with worker:
+            fd = worker.fileno()
+            return subprocess.run(
+                [*command, "--fixture-restore-dispatch", str(fd)],
+                pass_fds=(fd,),
+                **options,
+            )
+
+    with parent, worker, ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(run)
+        parent.settimeout(options["timeout"])
+        try:
+            request = parent.recv(1)
+            # Read-only scans and unavailable observations never dispatch.
+            if request:
+                assert request == b"R"
+                before_submit()
+                parent.sendall(b"H")
+        finally:
+            # Even if signalling the voters failed, let the worker abort.
+            parent.close()
+        return result.result()
 
 
 class StagedOperation:
@@ -165,7 +219,7 @@ class StagedOperation:
     def observer(self):
         raise NotImplementedError
 
-    def _turn(self, action="advance", *, lose_stage=False):
+    def _turn(self, action="advance", *, lose_stage=False, before_submit=None):
         args = (
             ["--if-match", self.previous["checkpoint_sha256"]] if self.previous else []
         )
@@ -178,9 +232,7 @@ class StagedOperation:
         if lose_stage:
             assert action == "advance" and self.previous["phase"] == "execute"
             args.append("--fixture-lose-stage")
-        result = subprocess.run(
-            [*self.command, action, *args], env=env, capture_output=True, timeout=135
-        )
+        result = _run_controller([*self.command, action, *args], env, before_submit)
         if lose_stage and result.returncode == 75:
             assert not result.stdout
             self.previous = None
@@ -206,12 +258,12 @@ class StagedOperation:
             return None
         return report
 
-    def _advance(self, expected, timeout, *, lose_stage=False):
+    def _advance(self, expected, timeout, *, lose_stage=False, before_submit=None):
         self.observer_failure = None
         with self.observer():
 
             def reached():
-                result = self._turn(lose_stage=lose_stage)
+                result = self._turn(lose_stage=lose_stage, before_submit=before_submit)
                 return result if result and expected(result) else None
 
             result = backup.wait_until(reached, timeout_s=timeout, interval_s=0.2)
@@ -265,8 +317,10 @@ class StagedOperation:
         assert self.verified["table_manifest_sha256"] == manifest
         assert self.verified["archive_sha256"] == self.plan["spec"]["archive_sha256"]
 
-    def submit(self):
-        admitted = self._advance(lambda r: "job_id" in r["progress"], 35)
+    def submit(self, *, before_submit=None):
+        admitted = self._advance(
+            lambda r: "job_id" in r["progress"], 35, before_submit=before_submit
+        )
         self.job_id = admitted["progress"]["job_id"]
         return dict(job_id=self.job_id)
 

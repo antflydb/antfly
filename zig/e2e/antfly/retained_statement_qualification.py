@@ -13,12 +13,490 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""SQL release checks shared by the authenticated voter and standby drills."""
+"""Retained read checks for the voter and standby recovery drills."""
+
+import logging
+import os
+import re
+from contextlib import ExitStack, contextmanager
+from copy import deepcopy
+from dataclasses import dataclass, field
+from pathlib import Path
+from time import monotonic, sleep
 
 import requests
 
 from encryption_qualification import MODES, Workload
+from recovery.evidence import canonical_json_sha256
 from test_context_sources_auth import _assert_query_withheld
+
+_LOG = logging.getLogger(__name__)
+_MAX_CAPTURE_ATTEMPTS = 3
+_CONSISTENT_READ = "A consistent SQL statement read is temporarily unavailable."
+_COMMAND_ADMISSION = "The metadata group could not admit the SQL command."
+_CAPACITY = "SQL execution capacity is temporarily exhausted."
+
+
+def _initial_read_refusal(payload):
+    # The SQL wire can append the server's fixed hint to the message. The
+    # transaction may have failed, but no result or effect can be present.
+    return (
+        payload.get("retryable") is True
+        and payload.get("transaction_status") in ("failed", "in_transaction", "idle")
+        and payload.get("message")
+        in (
+            _CONSISTENT_READ,
+            _CONSISTENT_READ + " Retry the complete statement after a bounded delay.",
+            _COMMAND_ADMISSION,
+            _COMMAND_ADMISSION
+            + " No SQL statement was executed. Retry after a bounded delay.",
+            _CAPACITY + " No statement was admitted.",
+        )
+        and payload.keys().isdisjoint(
+            {"rows", "columns", "rows_affected", "command_tag"}
+        )
+        and all(
+            payload.get(field_name) is None
+            for field_name in (
+                "transaction_id",
+                "session_id",
+                "reconciliation_id",
+                "status",
+                "mutation_outcome",
+                "admission_outcome",
+                "ddl_receipt",
+                "catalog_receipt",
+            )
+        )
+    )
+
+
+def _log_positions(logs):
+    for log in logs:
+        path = Path(log.name if hasattr(log, "fileno") else log)
+        try:
+            yield path, path.stat()
+        except OSError:
+            continue
+
+
+def _execution_errors(positions):
+    # XX000 intentionally omits the cause on the wire. The local handler
+    # logs only @errorName at this marker. Ignore stale or rotated logs,
+    # read a bounded suffix and never emit lines or arbitrary error text.
+    codes = set()
+    for path, start in positions:
+        try:
+            with path.open("rb") as stream:
+                end = os.fstat(stream.fileno())
+                if not os.path.samestat(start, end) or start.st_size >= end.st_size:
+                    continue
+                stream.seek(max(start.st_size, end.st_size - 65536))
+                block = stream.read(end.st_size - stream.tell())
+        except OSError:
+            continue
+        codes.update(
+            re.findall(
+                rb"SQL execution internal failure err=([A-Z][A-Za-z0-9_]{0,79})"
+                rb'(?=\r?\n|"|\x1b\[0m)',
+                block,
+            )
+        )
+    return ",".join(code.decode("ascii") for code in sorted(codes)[:3])
+
+
+class _StatementFailure(AssertionError):
+    """Keep SQL, credentials and response bodies out of diagnostics."""
+
+    def __init__(self, mode, phase, response, positions=()):
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
+        code = payload.get("code") if isinstance(payload, dict) else None
+        if not isinstance(code, str) or not re.fullmatch("[0-9A-Z]{5}", code):
+            code = "unknown"
+        self.retry_capture = (
+            phase == "capture"
+            and response.status_code == 503
+            and code == "53300"
+            and _initial_read_refusal(payload)
+        )
+        detail = ""
+        if code == "XX000" and (cause := _execution_errors(positions)):
+            detail = f" ({cause})"
+        if code == "53300":
+            message = payload.get("message")
+            for text, label in (
+                (_CONSISTENT_READ, "consistent_read"),
+                (_COMMAND_ADMISSION, "admission"),
+                (_CAPACITY, "capacity"),
+                ("Durable SQL connection storage is unavailable.", "connection_store"),
+                (
+                    "The requested write is not yet visible within the readiness budget.",
+                    "write_readiness",
+                ),
+            ):
+                if isinstance(message, str) and message.startswith(text):
+                    detail = f" ({label})"
+                    break
+        if code == "40001":
+            message = payload.get("message")
+            for prefix, label in (
+                ("The retained read snapshot is no longer available.", "snapshot_lost"),
+                ("The native relation owner changed", "relation_owner"),
+                ("The SQL connection scope or setting overlay changed", "connection"),
+                ("The SQL setting definition changed", "settings"),
+                ("The table or policy definition changed", "catalog"),
+                ("The row security policy changed", "row_policy"),
+                ("The transaction snapshot cannot include", "snapshot_too_old"),
+                ("Could not serialize access", "serialization"),
+            ):
+                if isinstance(message, str) and message.startswith(prefix):
+                    detail = f" ({label})"
+                    break
+        if code == "55000":
+            message = payload.get("message")
+            for text, label in (
+                (
+                    "SQL preparation authority is not configured.",
+                    "preparation_authority",
+                ),
+                ("A participating physical store root is not enrolled.", "store_root"),
+                ("The SQL connection belongs to another API node.", "connection_owner"),
+            ):
+                if message == text:
+                    detail = f" ({label})"
+                    break
+        super().__init__(
+            f"{mode} {phase} HTTP {response.status_code} SQLSTATE {code}{detail}"
+        )
+
+
+@contextmanager
+def _release(phase, cleanup):
+    """Still run cleanup if the read fails and preserve the first failure."""
+    try:
+        yield
+    except BaseException as original:
+        try:
+            cleanup()
+        except Exception as extra:
+            if isinstance(original, _StatementFailure):
+                original.retry_capture = False
+            detail = str(extra) if isinstance(extra, _StatementFailure) else phase
+            original.add_note(f"Cleanup also failed during {detail}")
+        raise
+    else:
+        cleanup()
+
+
+@contextmanager
+def voter_statement(session, gateway, case, before, after, *, evidence, step, logs=()):
+    """Own one repeatable-read cut on a surviving voter across a handoff."""
+    assert case.mode == evidence.mode
+    assert evidence.backend in ("raft", "quepaxa")
+    assert step in ("reader_rewrap", "reader_rejoin")
+    assert before and before.keys() <= after.keys()
+    assert any(before[key]["body"] != after[key]["body"] for key in before)
+    # Snapshot the expected images independently of mutable fixture rows.
+    before = [[key, before[key]["body"]] for key in sorted(before)]
+    after = [[key, after[key]["body"]] for key in sorted(after)]
+    connections, transactions = set(), set()
+    deadline = monotonic() + 30
+    with ExitStack() as held:
+        for attempt in range(1, _MAX_CAPTURE_ATTEMPTS + 1):
+            try:
+                compare = held.enter_context(
+                    _voter_attempt(
+                        session,
+                        gateway,
+                        case,
+                        before,
+                        after,
+                        evidence,
+                        step,
+                        logs,
+                        connections,
+                        transactions,
+                    )
+                )
+            except _StatementFailure as failure:
+                # __enter__ has already unwound ROLLBACK and close. A failed
+                # cleanup makes the original refusal terminal.
+                if (
+                    not failure.retry_capture
+                    or attempt == _MAX_CAPTURE_ATTEMPTS
+                    or monotonic() + 1 >= deadline
+                ):
+                    if attempt > 1:
+                        failure.add_note(f"Initial reader attempts={attempt}")
+                    raise
+                _LOG.warning(
+                    "%s-%s %s initial capture refused after attempt %d",
+                    evidence.backend,
+                    case.mode,
+                    step,
+                    attempt,
+                )
+                sleep(1)
+                if monotonic() >= deadline:
+                    failure.add_note(f"Initial reader attempts={attempt}")
+                    raise
+                continue
+            _LOG.info(
+                "%s-%s %s initial capture attempts=%d",
+                evidence.backend,
+                case.mode,
+                step,
+                attempt,
+            )
+            # No error from a transition, held reader, or cleanup can
+            # reenter the admission loop after this point.
+            yield compare
+            return
+
+
+@contextmanager
+def _voter_attempt(
+    session,
+    gateway,
+    case,
+    before,
+    after,
+    evidence,
+    step,
+    logs,
+    connections,
+    transactions,
+):
+    gateway_node, gateway_url = gateway
+    baseline = set(case.rows) | {"new"}
+    # Include new keys absent at admission. A schema-less document does
+    # not expose body as a named SQL column.
+    body = "_doc->>'body'" if case.mode == "document" else '"body"'
+    keys = ",".join("'" + key.replace("'", "''") + "'" for key, _ in after)
+    table = case.table.replace('"', '""')
+    select = f'SELECT _id,{body} FROM "{table}" WHERE _id IN ({keys}) ORDER BY _id'
+    # A wire execution budget opts into idle-only connection admission.
+    # Bound active requests at the client and forbid owner redirects.
+    options = {"timeout": (5, 35), "allow_redirects": False}
+    opened = session.post(gateway_url + "/sql/connections", json={}, **options)
+    if opened.status_code != 200:
+        raise _StatementFailure(case.mode, "open", opened)
+    connection = opened.json()["connection_id"]
+    assert isinstance(connection, str) and connection
+    transaction = None
+
+    def execute(statement, phase, *, endpoint=gateway_url, held=True):
+        payload = {"statement": statement}
+        if held:
+            payload["connection_id"] = connection
+        headers = {} if held else {"x-antfly-timeout-ms": "30000"}
+        positions = tuple(_log_positions(logs))
+        response = session.post(
+            endpoint + "/sql", json=payload, headers=headers, **options
+        )
+        if response.status_code != 200:
+            raise _StatementFailure(case.mode, phase, response, positions)
+        result = response.json()
+        if phase == "begin":
+            return result
+        if phase in ("rollback", "fresh", "released"):
+            if (
+                result.get("transaction_status") != "idle"
+                or result.get("session_id") is not None
+            ):
+                raise AssertionError(f"{case.mode} {phase} had an active transaction")
+        elif (
+            result.get("transaction_status") != "in_transaction"
+            or result.get("session_id") != transaction
+        ):
+            raise AssertionError(f"{case.mode} {phase} lost the original transaction")
+        if phase == "rollback" and result.get("command_tag") != "ROLLBACK":
+            raise AssertionError("missing rollback confirmation")
+        return result
+
+    def close():
+        closed = session.delete(
+            f"{gateway_url}/sql/connections/{connection}", **options
+        )
+        if closed.status_code not in (200, 204):
+            raise _StatementFailure(case.mode, "close", closed)
+        if closed.status_code == 200 and closed.json() != {}:
+            raise AssertionError("unexpected connection close response")
+
+    def check(result, expected):
+        rows = result["rows"]
+        if rows != expected:
+            raise AssertionError(f"{case.mode} reader returned a different image")
+        return deepcopy(rows)
+
+    observed = {}
+    comparisons = 0
+
+    def compare(receiver, endpoint):
+        # The receiver can route SQL. The caller checks its local ranges
+        # separately before passing its endpoint here.
+        nonlocal comparisons
+        comparisons += 1
+        assert comparisons == 1 and receiver != gateway_node and endpoint != gateway_url
+        fresh = check(execute(select, "fresh", endpoint=endpoint, held=False), after)
+        retained = check(execute(select, "retained"), before)
+        latest = dict(fresh)
+        observed.update(
+            receiver=receiver,
+            fresh_rows=len(fresh),
+            rewritten_rows=sum(latest[k] != value for k, value in retained),
+            fresh_sha256=canonical_json_sha256(fresh),
+            retained_sha256=canonical_json_sha256(retained),
+        )
+
+    with _release("close", close):
+        if connection in connections:
+            raise AssertionError("initial reader reused a closed connection")
+        connections.add(connection)
+        begun = execute("BEGIN", "begin")
+        with _release("rollback", lambda: execute("ROLLBACK", "rollback")):
+            transaction = begun.get("session_id")
+            if (
+                begun.get("transaction_status") != "in_transaction"
+                or not isinstance(transaction, str)
+                or not transaction
+                or transaction in transactions
+            ):
+                raise AssertionError("initial reader did not open a fresh transaction")
+            transactions.add(transaction)
+            execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY", "set")
+            captured = check(execute(select, "capture"), before)
+            yield compare
+            assert comparisons == 1 and observed, (
+                "missing or repeated reader comparison"
+            )
+        # Reusing the same connection after rollback must drop the old cut.
+        released = check(execute(select, "released"), after)
+    # Publish only after successful rollback, reread and connection close.
+    if step == "reader_rejoin":
+        observed["baseline_sha256"] = canonical_json_sha256(
+            [row for row in captured if row[0] in baseline]
+        )
+    evidence.record_reader(
+        step,
+        gateway=gateway_node,
+        before_rows=len(captured),
+        before_sha256=canonical_json_sha256(captured),
+        released_sha256=canonical_json_sha256(released),
+        **observed,
+    )
+
+
+@dataclass(frozen=True)
+class StandbyPage:
+    """A native ordered page retained on the primary before replay.
+
+    HA does not admit POST /sql. Its query continuation is durable across
+    a primary restart, and bound to that primary's artifact repository.
+    """
+
+    origin: str
+    case: Workload = field(repr=False)
+    continuation: dict = field(repr=False)
+
+    @staticmethod
+    def _post(session, endpoint, case, request):
+        return session.post(
+            f"{endpoint}/tables/{case.table}/query",
+            headers={"Prefer": "retained-snapshot"},
+            json=deepcopy(request),
+            timeout=30,
+            allow_redirects=False,
+        )
+
+    @classmethod
+    def capture(cls, backend, case):
+        # Workload is frozen but its source dictionaries are mutable. A
+        # caller's in-place rewrite must never change the expected page.
+        case = deepcopy(case)
+        first = {
+            "query": {"match_all": {}},
+            "order_by": [{"field": "_id"}],
+            "fields": ["body"],
+            "limit": 1,
+        }
+        response = cls._post(backend.session, backend.api_url, case, first)
+        assert response.status_code == 200, (case.mode, response.status_code)
+        (page,) = response.json()["responses"]
+        (hit,) = page["hits"]["hits"]
+        key = min(case.rows)
+        if hit["_id"] != key or hit["_source"] != case.rows[key]:
+            raise AssertionError("standby reader captured a different first row")
+        token = page["remote_snapshot"]
+        if (
+            not isinstance(token, str)
+            or not token.startswith("native2:")
+            or not token[8:]
+        ):
+            raise AssertionError("standby reader did not capture a native continuation")
+        assert hit["_sort"]
+        return cls(
+            backend.api_url,
+            case,
+            dict(
+                first,
+                remote_snapshot=token,
+                search_after=deepcopy(hit["_sort"]),
+                limit=len(case.rows) + 1,
+            ),
+        )
+
+    def resume(self, backend):
+        assert backend.api_url == self.origin
+        response = self._post(
+            backend.session, self.origin, self.case, self.continuation
+        )
+        assert response.status_code == 200, (self.case.mode, response.status_code)
+        (page,) = response.json()["responses"]
+        if page["remote_snapshot"] != self.continuation["remote_snapshot"]:
+            raise AssertionError("standby reader changed its retained token")
+        # Include the now-rewritten middle key and exclude the later insert.
+        resumed = [[hit["_id"], hit["_source"]] for hit in page["hits"]["hits"]]
+        expected = [[key, self.case.rows[key]] for key in sorted(self.case.rows)[1:]]
+        if resumed != expected:
+            raise AssertionError("standby reader returned a different image")
+        return dict(
+            page_sha256=canonical_json_sha256(page["remote_snapshot"]),
+            resumed_rows=len(resumed),
+            expected_sha256=canonical_json_sha256(expected),
+            resumed_sha256=canonical_json_sha256(resumed),
+        )
+
+    def assert_fenced(self, backend):
+        assert backend.api_url != self.origin
+        former = self._post(backend.session, self.origin, self.case, self.continuation)
+        assert former.status_code == 503, (self.case.mode, former.status_code)
+        assert former.json()["code"] == "read_requires_primary"
+        # The promoted host has the same data, but never owned this cut.
+        promoted = self._post(
+            backend.session, backend.api_url, self.case, self.continuation
+        )
+        assert promoted.status_code == 409, (self.case.mode, promoted.status_code)
+        assert promoted.json() == {"error": "retained_query_snapshot_unavailable"}
+        withheld = (
+            '"hits"',
+            '"_source"',
+            *self.case.rows,
+            *(row["body"] for row in self.case.rows.values()),
+            self.case.later["body"],
+            self.continuation["remote_snapshot"],
+        )
+        for response in (former, promoted):
+            if any(value in response.text for value in withheld):
+                raise AssertionError("fenced standby reader disclosed retained data")
+        return dict(
+            page_sha256=canonical_json_sha256(self.continuation["remote_snapshot"]),
+            former_status=former.status_code,
+            promoted_status=promoted.status_code,
+        )
 
 
 def cases():

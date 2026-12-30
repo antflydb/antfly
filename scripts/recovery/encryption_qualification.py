@@ -43,6 +43,7 @@ COMMON = frozenset(
         "restore",
         "enrollment",
         "rewrap",
+        "reader_rewrap",
         "retirement",
         "indexes",
         "artifacts",
@@ -52,13 +53,15 @@ COMMON = frozenset(
         "restart",
     }
 )
-VOTERS = frozenset({"replacement", "rejoin"})
+VOTERS = frozenset({"replacement", "rejoin", "reader_rejoin"})
 PRIVATE_VOTERS = VOTERS | {"cancelled_owners"}
 STANDBY = frozenset(
     {
         "independent_keys",
         "seed",
         "replay",
+        "reader_replay",
+        "reader_fencing",
         "acknowledgement",
         "promotion",
         "fencing",
@@ -78,6 +81,13 @@ PROOF_TEST = (
 # Independent storage checks exercise the same read paths without
 # exporting storage identities in a grant or a distributed frontier.
 STORAGE_TESTS = (
+    "db ordered timeline SQL range activation is a durable control without row time",
+    "graph read ownership fences detached encrypted roots through final storage close",
+    "graph read ownership drains before the manager and its resource budget disappear",
+    "core close retires cached text readers before draining a recovery-fenced store",
+    "docstore close drains the final statement fork and row heap probe before releasing storage",
+    "secret record keyring erases parsed chunks after successful and interrupted decoding",
+    "source vector migration checks a resumed private stage against the acknowledged length",
     "retained graph statement cut owns its physical root until the last fork and rejects a restored alias",
     "retained read client search cohort retains protected storage only with a captured ranked snapshot",
     "capi embedded graph and SQL retain protected physical snapshots across aliases and expiry",
@@ -85,6 +95,21 @@ STORAGE_TESTS = (
     "restore owner canceled empty voter fences encrypted posting WAL before release and retries the same receipt",
     "db encrypted posting vector WAL close seals both native and imported sidecars without changing mutation authority",
     "IndexManager encrypted vector WAL idle publication ignores busy and superseded writers",
+)
+# A live reader alone cannot establish which issuer or access path was
+# used. Require the corresponding direct admission and rejection tests too.
+AUTHORIZATION_TESTS = (
+    "QuePaxa routed rows survive a linked owner restart",
+    "QuePaxa mounted baseline checks exact prefix and recovers a lost protocol response",
+    "statement participant protocol preflight skips busy voters inside one fenced observation",
+    "distributed graph metric post processing applies max results after filter and order decoder ownership failures",
+    "distributed txn acknowledgement windows enforce direct proof authority through reply decoding",
+    "distributed reachable pins owner pages across cycles, exclusions and incoming edges",
+    "metadata route authority client bounds and strictly decodes statement grants and split deliveries",
+    "statement recovery never rebinds a rejected installation batch to another voter",
+    "metadata raft apply store statement frontier requires both enrolled keys and the exact witness",
+    "metadata raft apply store statement frontier distinguishes a voter prefix from a Raft term",
+    "SQL owner minter selection binds activation and capture to each relation in an authenticated transaction",
 )
 CAPABILITIES = {"raft": VOTERS, "quepaxa": PRIVATE_VOTERS, "hot_standby": STANDBY}
 CASES = {
@@ -126,12 +151,22 @@ class Evidence:
             raise ValueError(f"empty encryption observation {step}")
         self.observations[step] = observed
 
+    def record_reader(self, step, **observed):
+        # These are public API observations. Only the independent READER_TESTS
+        # can attest to physical generation ownership and reclamation.
+        self.record(
+            step,
+            scope=f"{self.backend}-{self.mode}/{step}",
+            backup_sha256=self.observations["backup"]["sha256"],
+            **observed,
+        )
+
     def report(self):
         if missing := sorted(self.required - self.observations.keys()):
             raise ValueError(f"missing encryption observations {missing}")
         _validate(self.backend, self.mode, self.observations)
         return {
-            "version": 2,
+            "version": 3,
             "backend": self.backend,
             "mode": self.mode,
             "observations": self.observations,
@@ -299,6 +334,82 @@ def _validate(backend, mode, row):
         _validate_standby(expect, row, mode)
     else:
         _validate_voters(expect, row, mode, backend)
+    _validate_readers(expect, row, backend, mode)
+
+
+def _validate_readers(expect, row, backend, mode):
+    def reader(step, **fields):
+        expect(
+            step,
+            scope=f"{backend}-{mode}/{step}",
+            backup_sha256=row["backup"]["sha256"],
+            **fields,
+        )
+
+    if CAPABILITIES[backend] == STANDBY:
+        first = row["reader_replay"]
+        for step in ("reader_replay", "reader_rewrap"):
+            reader(
+                step,
+                lsn=row["replay"]["lsn"],
+                resumed_rows=row["seed"]["rows"] - 1,
+                page_sha256=valid_nonempty_pin,
+                expected_sha256=valid_nonempty_pin,
+                resumed_sha256=valid_nonempty_pin,
+            )
+            if (
+                row[step]["page_sha256"] != first["page_sha256"]
+                or row[step]["expected_sha256"] != first["expected_sha256"]
+                or row[step]["resumed_sha256"] != first["expected_sha256"]
+            ):
+                raise ValueError("standby reader resumed a different page")
+        reader(
+            "reader_fencing",
+            page_sha256=first["page_sha256"],
+            former_status=503,
+            promoted_status=409,
+            switch_lsn=row["promotion"]["switch_lsn"],
+            fence_sha256=row["fencing"]["fence_sha256"],
+        )
+        return
+
+    original = row["restart"]["rows"]
+    survivor = min({4, 5, 6} - {row["replacement"]["departing"]})
+    for step, gateway, receiver, before, fresh in (
+        ("reader_rewrap", 5, 4, original, original),
+        (
+            "reader_rejoin",
+            survivor,
+            row["rejoin"]["node"],
+            row["replacement"]["indexed_rows"],
+            row["rejoin"]["indexed_rows"],
+        ),
+    ):
+        # The second capture adds a checkpoint sentinel to the four rows
+        # returned on the released connection after the first transition.
+        continuity = {}
+        if step == "reader_rejoin":
+            continuity["baseline_sha256"] = row["reader_rewrap"]["released_sha256"]
+        reader(
+            step,
+            gateway=gateway,
+            receiver=receiver,
+            before_rows=before,
+            fresh_rows=fresh,
+            rewritten_rows=1,
+            before_sha256=valid_nonempty_pin,
+            retained_sha256=valid_nonempty_pin,
+            fresh_sha256=valid_nonempty_pin,
+            released_sha256=valid_nonempty_pin,
+            **continuity,
+        )
+        cut = row[step]
+        if (
+            cut["before_sha256"] != cut["retained_sha256"]
+            or cut["fresh_sha256"] != cut["released_sha256"]
+            or cut["fresh_sha256"] == cut["before_sha256"]
+        ):
+            raise ValueError(f"invalid SQL reader cut for {step}")
 
 
 def _validate_voters(expect, row, mode, backend):

@@ -38,6 +38,7 @@ def engine_checks(lines):
         contract.PROOF_TEST,
         *contract.READER_TESTS.values(),
         *contract.STORAGE_TESTS,
+        *contract.AUTHORIZATION_TESTS,
     }
     remaining = required.copy()
     current = None
