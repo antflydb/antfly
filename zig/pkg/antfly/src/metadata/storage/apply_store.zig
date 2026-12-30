@@ -119338,9 +119338,11 @@ fn runManagedHiddenTableRecovery() !void {
         const Checker = struct {
             expected: []const u8,
             seen: usize = 0,
-            fn consume(raw: ?*anyopaque, abi_entries: ?[*]const abi.ManagedFileRangeRow, abi_count: u32, _: u8) callconv(.c) abi.Status {
+            fn consume(raw: ?*anyopaque, abi_entries: ?[*]const abi.ManagedFileRangeRow, abi_count: u32, _: u8, work: *const abi.ManagedFileRangeWork) callconv(.c) abi.Status {
                 const self: *@This() = @ptrCast(@alignCast(raw.?));
-                if (abi_count != 1) return .invalid_argument;
+                if (abi_count != 1 or work.records_examined < abi_count or work.records_examined > 64 or
+                    work.primary_lookups > work.records_examined or work.public_scores != 0 or
+                    work.projected_bytes == 0 or work.projected_bytes > 1024) return .invalid_argument;
                 const range_entry = abi_entries.?[0];
                 if (!std.mem.eql(u8, range_entry.key.slice(), self.expected) or range_entry.version != 100 or
                     !std.mem.eql(u8, range_entry.public_json.slice(), "{\"visits\":3}") or range_entry.has_private_value != 1 or
