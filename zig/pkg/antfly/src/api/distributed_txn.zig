@@ -4340,6 +4340,54 @@ pub fn statelessCommitOutcome(record: ExternalRecord) ?CommitOutcome {
     } };
 }
 
+fn handoffResolvedTransaction(
+    a: std.mem.Allocator,
+    worker: ParticipantWorker,
+    authority: ExternalAuthority,
+    owner: external_registry.Owner,
+    record: ExternalRecord,
+    options: ExecuteOptions,
+) !ExternalRecord {
+    // A durable capture terminal proves this peer retained its local ACK,
+    // including an aborted capture whose original vote reply was lost.
+    // Capacity and an abort-absence fence alone create no such debt.
+    const captured = if (record.identity.kind == .replication) 0 else capturedTerminalMask(record);
+    const retired = record.nativeRetirementMask() | record.catalog_retired;
+    // Release local rosters before the coordinator's full roster.
+    for (record.participants, 0..) |participant, index| {
+        const bit = @as(u64, 1) << @intCast(index);
+        if (index == 0 or retired & bit != 0) continue;
+        const native = participant.route.route.execution == .native_local;
+        const dag_handoff = participant.dag != null and record.decision.?.status == .committed;
+        if (!native and !dag_handoff and captured & bit == 0) continue;
+        // A history follower enlists the original coordinator
+        // as its single durable roster member.
+        const id = if (record.identity.history_completion) |admission|
+            (try admission.coordinatorMember()).locator
+        else
+            try participantIdForGroupScoped(a, participant.table_name, participant.route.route.group_id, null, null);
+        defer if (record.identity.history_completion == null) a.free(id);
+        try releaseParticipantReceipts(a, worker, authority, options, record, participant, owner, &.{id});
+    }
+    if (record.participants.len != 0 and retired & 1 == 0) {
+        const ids = try a.alloc([]const u8, record.participants.len);
+        var initialized: usize = 0;
+        defer {
+            for (ids[0..initialized]) |id| a.free(id);
+            a.free(ids);
+        }
+        for (record.participants, ids) |p, *id| {
+            id.* = try participantIdForGroupScoped(a, p.table_name, p.route.route.group_id, null, null);
+            initialized += 1;
+        }
+        const coordinator = record.participants[0];
+        // The durable resolved record is the metadata handoff.
+        // Include the coordinator only after every primary ACK.
+        try releaseParticipantReceipts(a, worker, authority, options, record, coordinator, owner, ids);
+    }
+    return authority.advance(authority.ptr, a, record, .handoff);
+}
+
 /// Bind every recovery pass to the admission selected by the caller. The
 /// lookup key can be reused after retirement. Even the first native cleanup
 /// or expiry decision must belong to that admission.
@@ -4409,49 +4457,11 @@ pub fn recoverExternalTransaction(a: std.mem.Allocator, worker: ParticipantWorke
                     record = try releaseExternalHistory(a, authority, record, owner, options.external_deadline_ns);
                     continue;
                 }
-                // A durable capture terminal proves this peer retained its local ACK,
-                // including an aborted capture whose original vote reply was lost.
-                // Capacity and an abort-absence fence alone create no such debt.
-                const captured = if (record.identity.kind == .replication) 0 else capturedTerminalMask(record);
-                const retired = record.nativeRetirementMask() | record.catalog_retired;
-                // Release local rosters before the coordinator's full roster.
-                for (record.participants, 0..) |participant, index| {
-                    const bit = @as(u64, 1) << @intCast(index);
-                    if (index == 0 or retired & bit != 0) continue;
-                    const native = participant.route.route.execution == .native_local;
-                    const dag_handoff = participant.dag != null and record.decision.?.status == .committed;
-                    if (!native and !dag_handoff and captured & bit == 0) continue;
-                    // A history follower enlists the original coordinator
-                    // as its single durable roster member.
-                    const id = if (record.identity.history_completion) |admission|
-                        (try admission.coordinatorMember()).locator
-                    else
-                        try participantIdForGroupScoped(a, participant.table_name, participant.route.route.group_id, null, null);
-                    defer if (record.identity.history_completion == null) a.free(id);
-                    try releaseParticipantReceipts(a, worker, authority, options, record, participant, owner, &.{id});
-                }
-                if (record.participants.len != 0 and retired & 1 == 0) {
-                    const ids = try a.alloc([]const u8, record.participants.len);
-                    var initialized: usize = 0;
-                    defer {
-                        for (ids[0..initialized]) |id| a.free(id);
-                        a.free(ids);
-                    }
-                    for (record.participants, ids) |p, *id| {
-                        id.* = try participantIdForGroupScoped(a, p.table_name, p.route.route.group_id, null, null);
-                        initialized += 1;
-                    }
-                    const coordinator = record.participants[0];
-                    // The durable resolved record is the metadata handoff.
-                    // Include the coordinator only after every primary ACK.
-                    try releaseParticipantReceipts(a, worker, authority, options, record, coordinator, owner, ids);
-                }
-                // A competing handoff or a lost handoff reply (including
-                // the nonce lookup) cannot undo the proved commit and its
-                // visibility result. Preserve the exact preimage, never
-                // infer retirement or a repair bit from an absent row.
-                return authority.advance(authority.ptr, a, record, .handoff) catch |err| switch (err) {
-                    error.SqlPreparedTransactionNotFound, error.MetadataMutationOutcomeUnknown => if (statelessCommitOutcome(record) != null) record else err,
+                // Losing a receipt-release or final handoff reply cannot
+                // undo a proved anonymous commit. Keep its exact visibility
+                // result without inferring retirement from an absent row.
+                return handoffResolvedTransaction(a, worker, authority, owner, record, options) catch |err| switch (err) {
+                    error.SqlPreparedTransactionNotFound, error.MetadataMutationOutcomeUnknown, error.CommitDecisionUnknown => if (statelessCommitOutcome(record) != null) record else err,
                     else => err,
                 };
             },
