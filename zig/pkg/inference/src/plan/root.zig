@@ -2402,9 +2402,11 @@ test "plan compute CUDA dispatches segmented attention with changing ranges and 
         planner.begin(99);
         const first: u32 = @intCast(i % 2);
         const ranges = [_]u32{ first, first + 1, 0, 0, 0, 0 };
-        for ([_]usize{ 64, 256 }) |dim| {
-            const grouped = dim == 256;
-            const heads: usize = if (grouped) 2 else 1;
+        // CUDA serves segment attention through the grouped entry only (Decider,
+        // EmbeddingGemma 2); its ungrouped entry went with GLiDE's encoder.
+        try std.testing.expect(cb.vtable.segmentAttention == null);
+        for ([_]usize{256}) |dim| {
+            const heads: usize = 2;
             var values: [512]f32 = undefined;
             @memset(values[0..dim], 1);
             @memset(values[dim .. 2 * dim], -2);
@@ -2415,9 +2417,9 @@ test "plan compute CUDA dispatches segmented attention with changing ranges and 
             const v = try cb.fromFloat32Shape(values[0 .. dim * 2], &.{ 2, @intCast(dim) });
             defer cb.free(v);
             const visibility = ops.SegmentAttention{ .ranges = &ranges, .query_positions = &.{0}, .key_positions = &.{ 0, 0 }, .queries = 1, .keys = 2, .num_heads = heads, .head_dim = dim };
-            // Require both device entries to accept. The public ungrouped
-            // call also supports host fallback, which would mask a decline.
-            const out = (if (grouped) try cb.vtable.segmentAttentionGrouped.?(cb.ptr, q, k, v, &.{ .visibility = visibility, .num_kv_heads = 1, .score_scale = 0.0625, .bf16_probability = i >= 2 }) else try cb.vtable.segmentAttention.?(cb.ptr, q, k, v, &visibility)) orelse return error.UnsupportedBackendOp;
+            // Require the device entry to accept; the public call has a host
+            // fallback that would mask a decline.
+            const out = (try cb.vtable.segmentAttentionGrouped.?(cb.ptr, q, k, v, &.{ .visibility = visibility, .num_kv_heads = 1, .score_scale = 0.0625, .bf16_probability = i >= 2 })) orelse return error.UnsupportedBackendOp;
             defer cb.free(out);
             const actual = try cb.toFloat32(out, a);
             defer a.free(actual);
@@ -2426,7 +2428,7 @@ test "plan compute CUDA dispatches segmented attention with changing ranges and 
         }
         try planner.end();
     }
-    try std.testing.expectEqual(8, planner.stats.ir_tensor_calls);
+    try std.testing.expectEqual(4, planner.stats.ir_tensor_calls);
     try std.testing.expect(planner.stats.ir_reuses > 0);
 }
 
