@@ -1000,23 +1000,62 @@ pub const RoutedFeedForward = struct {
         }
     }
 
-    pub fn forward(plan: RoutedFeedForward, op: anytype) !void {
-        try op.gather(false);
-        for (plan.groups, 0..) |group, i| try op.expand(group, i);
-        try op.activate(false);
-        for (plan.groups, 0..) |group, i| try op.project(group, i, false);
-        try op.combine(false);
+    /// The device groups selected IDs into stable eight-route runs. Only
+    /// the capacity is needed to schedule both projections and their VJPs.
+    pub const Device = struct {
+        rows: u32,
+        top_k: u32,
+        experts: u32,
+        pub fn init(rows: usize, top_k: usize, experts: usize) !Device {
+            if (rows == 0 or top_k == 0 or top_k > experts or experts > 256 or rows > 65535 / top_k) return error.InvalidTrainingRoute;
+            return .{ .rows = @intCast(rows), .top_k = @intCast(top_k), .experts = @intCast(experts) };
+        }
+        pub fn routes(self: Device) u32 {
+            return self.rows * self.top_k;
+        }
+        pub fn capacity(self: Device) u32 {
+            return @min(self.routes(), self.experts + (self.routes() - 1) / 8);
+        }
+        pub fn execute(_: Device, op: anytype, comptime reverse: bool) !void {
+            try schedule({}, op, reverse);
+        }
+    };
+
+    fn schedule(groups: anytype, op: anytype, comptime reverse: bool) !void {
+        const device = @TypeOf(groups) == void;
+        if (reverse) try op.routeVjp();
+        try op.gather(reverse);
+        if (device) {
+            try op.projectBank(if (reverse) .down else .expand, reverse);
+        } else for (groups, 0..) |g, i| {
+            if (reverse) try op.project(g, i, true) else try op.expand(g, i);
+        }
+        try op.activate(reverse);
+        if (device) {
+            try op.projectBank(if (reverse) .expand else .down, reverse);
+        } else for (groups, 0..) |g, i| {
+            if (reverse) try op.expandVjp(g, i) else try op.project(g, i, false);
+        }
+        try op.combine(reverse);
     }
 
+    pub fn forward(plan: RoutedFeedForward, op: anytype) !void {
+        try schedule(plan.groups, op, false);
+    }
     pub fn backward(plan: RoutedFeedForward, op: anytype) !void {
-        try op.routeVjp();
-        try op.gather(true);
-        for (plan.groups, 0..) |group, i| try op.project(group, i, true);
-        try op.activate(true);
-        for (plan.groups, 0..) |group, i| try op.expandVjp(group, i);
-        try op.combine(true);
+        try schedule(plan.groups, op, true);
     }
 };
+
+test "device routing bounds eight-route runs including skewed tails" {
+    const D = RoutedFeedForward.Device;
+    try std.testing.expectEqual(8, (try D.init(1, 8, 256)).capacity());
+    try std.testing.expectEqual(2, (try D.init(9, 1, 1)).capacity());
+    try std.testing.expectError(error.InvalidTrainingRoute, D.init(1, 0, 256));
+    try std.testing.expectError(error.InvalidTrainingRoute, D.init(1, 9, 8));
+    try std.testing.expectError(error.InvalidTrainingRoute, D.init(1, 8, 257));
+    try std.testing.expectError(error.InvalidTrainingRoute, D.init(8192, 8, 256));
+}
 
 test "routed FFN plan omits inactive experts and preserves the forward reduction order" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

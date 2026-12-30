@@ -67,20 +67,39 @@ pub const Bound = struct {
     rank: u32,
 
     // Bind live artifacts to the pre-merge weights as well as the readout.
-    // The vocabulary head alone cannot distinguish a merged checkpoint.
-    pub fn projectionDigest(self: Bound, a: std.mem.Allocator, base: Head) ![64]u8 {
-        var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        hash.update(self.json);
-        for (self.projections) |p| {
+    // Resolve shard lookups on the caller. The worker only reads immutable
+    // slices, so the caller can open other shards and upload expert banks.
+    pub const DigestInput = struct {
+        const Part = struct { file: []const u8, raw: []const u8 };
+        plan: []const u8,
+        parts: []Part,
+        pub fn compute(self: DigestInput) [64]u8 {
+            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            hash.update(self.plan);
+            for (self.parts) |part| {
+                var scan = @import("../util/c_file.zig").MmapRegion.SequentialRead.begin(part.file, part.raw);
+                defer scan.deinit();
+                hash.update(part.raw);
+            }
+            return std.fmt.bytesToHex(hash.finalResult(), .lower);
+        }
+    };
+    pub fn resolveDigest(self: Bound, a: std.mem.Allocator, base: Head) !DigestInput {
+        const parts = try a.alloc(DigestInput.Part, self.projections.len);
+        errdefer a.free(parts);
+        for (self.projections, parts) |p, *part| {
             const key = try std.mem.concat(a, u8, &.{ p.module, ".weight" });
             defer a.free(key);
             const found = try base.shards.findTensorMeta(key);
-            const raw = try found.reader.rawTensorBytes(key);
-            var scan = @import("../util/c_file.zig").MmapRegion.SequentialRead.begin(found.reader.file_bytes, raw);
-            defer scan.deinit();
-            hash.update(raw);
+            part.* = .{ .file = found.reader.file_bytes, .raw = try found.reader.rawTensorBytes(key) };
         }
-        return std.fmt.bytesToHex(hash.finalResult(), .lower);
+        return .{ .plan = self.json, .parts = parts };
+    }
+    // The vocabulary head alone cannot distinguish a merged checkpoint.
+    pub fn projectionDigest(self: Bound, a: std.mem.Allocator, base: Head) ![64]u8 {
+        const resolved = try self.resolveDigest(a, base);
+        defer a.free(resolved.parts);
+        return resolved.compute();
     }
     pub fn validate(self: Bound, cfg: Config, plan: []const u8) !void {
         try cfg.validateWithLimit(self.projections.len);

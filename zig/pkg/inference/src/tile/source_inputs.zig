@@ -152,6 +152,7 @@ pub const paths = [_][]const u8{
     "src/tile/families/native/cuda_reduce_rope.zig",
     "src/tile/families/native/cuda_rms_norm.zig",
     "src/tile/families/native/cuda_rms_q8_1_register_rows.zig",
+    "src/tile/families/native/cuda_routed_training.zig",
     "src/tile/families/native/cuda_routing_route_select.zig",
     "src/tile/families/native/cuda_selection_cluster_screened_argmax.zig",
     "src/tile/families/native/cuda_training_rows.zig",

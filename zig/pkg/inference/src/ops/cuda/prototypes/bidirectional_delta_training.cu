@@ -1668,3 +1668,45 @@ extern "C" __global__ void antfly_route_topk_rows_f32_vjp(
     }
 }
 // tile-codegen:end training.token_rows_f32.10 family
+
+// tile-codegen:begin training.token_rows_f32.11 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+// Preserve the serial FP32 mean and variance of the host reference at
+// BF16 projection boundaries. Lanes share the statistics for both passes.
+extern "C" __global__ void antfly_row_norm_ordered_f32_vjp(
+    const float *x,const float *w,const float *b,const float *dy,float *out,
+    unsigned width,float epsilon,float offset) {
+    const unsigned row=(blockIdx.x*gridDim.y+blockIdx.y)*width;
+    w+=blockIdx.y*width;
+    __shared__ float mean, inv;
+    const float scale=__fdiv_rn(1.f,float(width));
+    if(threadIdx.x==0) {
+        float m=0.f, sq=0.f;
+        if(b) {
+            for(unsigned i=0;i<width;++i) m+=x[row+i];
+            m*=scale;
+        }
+        for(unsigned i=0;i<width;++i) {
+            const float v=x[row+i]-m;
+            sq+=v*v;
+        }
+        mean=m;
+        inv=__fdiv_rn(1.f,__fsqrt_rn(sq*scale+epsilon));
+    }
+    __syncthreads();
+    float sum=0.f,dot=0.f;
+    if(dy) {
+        for(unsigned i=threadIdx.x;i<width;i+=blockDim.x) {
+            const float d=dy[row+i]*(w[i]+offset);
+            sum+=d;
+            dot+=d*((x[row+i]-mean)*inv);
+        }
+        sum=b ? total(sum)*scale : 0.f;
+        dot=total(dot)*scale;
+    }
+    for(unsigned i=threadIdx.x;i<width;i+=blockDim.x) {
+        const float z=(x[row+i]-mean)*inv;
+        out[row+i]=dy ? inv*(dy[row+i]*(w[i]+offset)-sum-z*dot) :
+            z*(w[i]+offset)+(b ? b[i] : 0.f);
+    }
+}
+// tile-codegen:end training.token_rows_f32.11 family

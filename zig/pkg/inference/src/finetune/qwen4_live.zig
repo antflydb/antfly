@@ -112,7 +112,7 @@ const Block = struct {
     }
     fn proj(m: Block, s: []const u8, x: Row, k: usize, n: usize) !Row {
         const name = (try m.child(s)).base;
-        const y = try m.t.linear(x, try m.bank.matrix(m.t.a, name, k, n, false), m.bank.params.get(name));
+        const y = try m.t.linear(x, try m.bank.matrix(m.t.a, name, k, n), m.bank.params.get(name));
         if (std.mem.startsWith(u8, name, "model.visual.")) {
             const bias = try (try m.child(s)).f(".bias", n);
             try m.t.addBias(y, bias);
@@ -220,23 +220,28 @@ const Block = struct {
         const gate = try t.act(try m.proj("gate_proj", x, 2048, 512), .silu, 1);
         return m.proj("down_proj", try t.product(gate, up, 512, 1), 512, 2048);
     }
+    fn expertBank(m: Block) !native.ExpertBank {
+        if (m.bank.banks.get(m.base)) |bank| return bank;
+        const t = m.t;
+        const descriptor_arena = if (native.ExpertBank.deviceSupported(t.e.ctx)) t.a else m.bank.a;
+        const experts = try descriptor_arena.alloc(native.Expert, 256);
+        const pieces = try t.a.alloc(Bank.Upload, experts.len * 9);
+        for (experts, 0..) |*weights, id| {
+            const block = try m.child(try std.fmt.allocPrint(t.a, "experts.{d}.", .{id}));
+            const parts = pieces[id * 9 ..][0..9];
+            try m.bank.packedMatrix(t.a, parts[0..3], &weights.up, (try block.child("up_proj")).base, 2048, 512);
+            try m.bank.packedMatrix(t.a, parts[3..6], &weights.gate, (try block.child("gate_proj")).base, 2048, 512);
+            try m.bank.packedMatrix(t.a, parts[6..9], &weights.down, (try block.child("down_proj")).base, 512, 2048);
+        }
+        try m.bank.upload(pieces);
+        const bank = try native.ExpertBank.init(t.a, t.e, experts);
+        try m.bank.banks.put(m.bank.a, try m.bank.a.dupe(u8, m.base), bank);
+        return bank;
+    }
     fn moe(m: Block, x: Row) !Row {
         const t = m.t;
-        const n = x.n / 2048;
         const router = try m.proj("gate", x, 2048, 256);
-        const ids = try t.a.alloc(u32, n * 8);
-        const probs = try t.topK(router, 256, ids);
-        const plan = try Graph.RoutedFeedForward.compile(t.a, ids, 8, 256);
-        const experts = try t.a.alloc(native.Expert, plan.groups.len);
-        for (experts, plan.groups) |*expert_weights, group| {
-            const block = try m.child(try std.fmt.allocPrint(t.a, "experts.{d}.", .{group.expert}));
-            expert_weights.* = .{
-                .up = try m.bank.matrix(t.a, (try block.child("up_proj")).base, 2048, 512, true),
-                .gate = try m.bank.matrix(t.a, (try block.child("gate_proj")).base, 2048, 512, true),
-                .down = try m.bank.matrix(t.a, (try block.child("down_proj")).base, 512, 2048, true),
-            };
-        }
-        const routed = try t.routed(x, probs, plan, experts);
+        const routed = try t.routedBank(x, try t.select(router, 256, 8), try m.expertBank());
         const shared = try (try m.child("shared_expert.")).expert(x);
         const gate = try t.act(try m.proj("shared_expert_gate", x, 2048, 1), .sigmoid, 1);
         return t.sum(routed, try t.product(shared, gate, 2048, 2048));
@@ -301,7 +306,7 @@ fn execute(a: A, bank: *Bank, bound: plans.Bound, ex: Example, training: bool, t
         .vision => image = try (Block{ .t = &encoder, .bank = bank, .base = "model.visual." }).image(ex.visual.?.image_bytes),
         .decoder => hidden = try (Block{ .t = &trunk, .bank = bank, .base = "model.language_model." }).decoder(ex, image),
         .readout_vjp => {
-            const matrix = try bank.matrix(a, "lm_head", 2048, tokens.vocab_size, false);
+            const matrix = try bank.matrix(a, "lm_head", 2048, tokens.vocab_size);
             if (training) {
                 if (bound.plan.readout != .features or next != null) return error.InvalidTrainingGraph;
                 stats.nll = try head.seedReadout(hidden.?, matrix, ex.labels);
@@ -377,6 +382,32 @@ const Step = struct {
 };
 const Dir = std.Io.Dir;
 const writer = @import("safetensors_checkpoint.zig");
+// Initializing weights never executes the model or mutates the optimizer.
+// Join both workers before checkpoint validation or releasing the mappings.
+fn loadIdentity(io: std.Io, a: A, bank: *Bank, base: @import("qwen4_head.zig").Head, bound: plans.Bound) !struct { [64]u8, [64]u8 } {
+    const input = try bound.resolveDigest(a, base);
+    defer a.free(input.parts);
+    const Head = @TypeOf(base);
+    var head: ?std.Io.Future([64]u8) = io.concurrent(Head.digest, .{base}) catch null;
+    errdefer if (head) |*f| {
+        _ = f.cancel(io);
+    };
+    var targets: ?std.Io.Future([64]u8) = io.concurrent(plans.Bound.DigestInput.compute, .{input}) catch null;
+    errdefer if (targets) |*f| {
+        _ = f.cancel(io);
+    };
+    {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        defer bank.engine.finishInvocation();
+        var tape = Tape{ .a = arena.allocator(), .e = bank.engine, .record = false };
+        for (0..40) |i| {
+            const block = Block{ .t = &tape, .bank = bank, .base = try std.fmt.allocPrint(tape.a, "model.language_model.layers.{d}.mlp.", .{i}) };
+            _ = try block.expertBank();
+        }
+    }
+    return .{ if (head) |*f| f.await(io) else base.digest(), if (targets) |*f| f.await(io) else input.compute() };
+}
 pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
     if (args.len < 6) return error.InvalidArguments;
     const path = args[2];
@@ -442,8 +473,7 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         return generate(init, &bank, bound, examples.items, hf.tokenizer(), limit);
     }
     // Materialize the identity before running a forward or mutating any optimizer state.
-    const digest = base.digest();
-    const projections = try bound.projectionDigest(a, base);
+    const digest, const projections = try loadIdentity(io, init.gpa, &bank, base, bound);
     const tok = hf.tokenizer();
     if (scoring or generating) {
         try validateAdapter(a, io, output, bound, &digest, &projections);
@@ -463,7 +493,7 @@ pub fn run(init: std.process.Init, args: []const [:0]const u8) !void {
         if (validation.items.len == 0) return error.EmptyEvaluationBatch;
     }
     var hash = state.Hasher.init(.{});
-    hash.update("adapter-adamw-clip-1-resident-v3");
+    hash.update(if (native.ExpertBank.deviceSupported(&ctx)) "adapter-adamw-clip-1-resident-v4" else "adapter-adamw-clip-1-cublas-v4");
     hash.update(&digest);
     hash.update(&projections);
     hash.update(bound.json);

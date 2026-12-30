@@ -29,6 +29,7 @@ pub const Bank = struct {
     reader: *st.ShardedReader,
     engine: *native.Engine,
     sequential: std.AutoHashMapUnmanaged(*st.MMapReader, void) = .empty,
+    banks: std.StringHashMapUnmanaged(native.ExpertBank) = .empty,
     matrices: std.StringHashMapUnmanaged(native.Matrix) = .empty,
     params: std.StringHashMapUnmanaged(native.Factors) = .empty,
     values: []f32,
@@ -98,9 +99,64 @@ pub const Bank = struct {
         for (v, 0..) |*p, i| p.* = native.widen(std.mem.readInt(u16, data[i * 2 ..][0..2], .little));
         return v;
     }
-    pub fn matrix(b: *Bank, a: A, name: []const u8, k: usize, n: usize, quantized: bool) !native.Matrix {
+    // A packed bank has many small pieces. Map them once, order by shard
+    // offset, then fault and transfer contiguous spans in bounded chunks.
+    // Offsets always refer to validated bytes within a single reader.
+    pub const Upload = struct {
+        reader: *st.MMapReader,
+        start: usize,
+        end: usize,
+        dst: *Buffer,
+        fn less(_: void, left: Upload, right: Upload) bool {
+            if (left.reader != right.reader) return @intFromPtr(left.reader) < @intFromPtr(right.reader);
+            return left.start < right.start;
+        }
+        pub fn endOfSpan(list: []const Upload) usize {
+            if (list.len == 0) return 0;
+            var i: usize = 1;
+            while (i < list.len) : (i += 1) {
+                const next = list[i];
+                const end = list[i - 1].end;
+                if (next.reader != list[0].reader or next.start < end or next.start - end > 16 or next.end - list[0].start > 64 << 20) break;
+            }
+            return i;
+        }
+    };
+    pub fn packedMatrix(b: *Bank, a: A, pieces: *[3]Upload, m: *native.Matrix, name: []const u8, k: usize, n: usize) !void {
+        if (k == 0 or n == 0 or k % 16 != 0) return error.InvalidTensorShape;
+        const count = try std.math.mul(usize, k, n);
+        m.* = .{ .k = k, .n = n, .w = .{} };
+        inline for (.{ ".weight", ".weight_scale", ".weight_scale_2" }, .{ count / 2, count / 16, @as(usize, 4) }, .{ &m.w, &m.scales, &m.factor }, 0..) |suffix, size, dst, i| {
+            const key = try std.mem.concat(a, u8, &.{ name, suffix });
+            const found = try b.reader.findTensorMeta(key);
+            const meta = found.meta;
+            const bytes = try found.reader.rawTensorBytes(key);
+            if (bytes.len != size or meta.dtype != (if (i == 2) .f32 else .u8) or meta.encoding != (if (i == 1) .e4m3fn else .dense)) return error.InvalidTensorShape;
+            if (i != 2 and (meta.shape.len != 2 or meta.shape[0] != n or meta.shape[1] != size / n)) return error.InvalidTensorShape;
+            const start = @intFromPtr(bytes.ptr) - @intFromPtr(found.reader.file_bytes.ptr);
+            pieces[i] = .{ .reader = found.reader, .start = start, .end = start + size, .dst = dst };
+        }
+    }
+    pub fn upload(b: *Bank, pieces: []Upload) !void {
+        std.mem.sort(Upload, pieces, {}, Upload.less);
+        var rest = pieces;
+        while (rest.len != 0) {
+            const span = rest[0..Upload.endOfSpan(rest)];
+            const reader = span[0].reader;
+            const start = span[0].start;
+            const data = reader.file_bytes[start..span[span.len - 1].end];
+            var scan = @import("../util/c_file.zig").MmapRegion.SequentialRead.begin(reader.file_bytes, data);
+            defer scan.deinit();
+            scan.populateForRead();
+            const slab = try b.engine.store(data);
+            for (span) |part| part.dst.* = try slab.borrowRange(part.start - start, part.end - part.start);
+            b.engine.metrics.bank_uploads += 1;
+            rest = rest[span.len..];
+        }
+    }
+    pub fn matrix(b: *Bank, a: A, name: []const u8, k: usize, n: usize) !native.Matrix {
         if (b.matrices.get(name)) |mat| {
-            if (mat.k != k or mat.n != n or (mat.scales.len > 0) != quantized) return error.InvalidTensorShape;
+            if (mat.k != k or mat.n != n) return error.InvalidTensorShape;
             return mat;
         }
         const weight = try std.mem.concat(a, u8, &.{ name, ".weight" });
@@ -109,15 +165,15 @@ pub const Bank = struct {
             if (found.reader.mmap_region) |mapping| @import("../util/c_file.zig").MmapRegion.adviseBytesSequential(mapping.data);
         }
         const dims = found.meta.shape;
-        if (dims.len < 2 or dims[0] != n or (if (quantized) found.meta.dtype != .u8 else found.meta.dtype != .bf16)) return error.InvalidTensorShape;
+        if (dims.len < 2 or dims[0] != n or found.meta.dtype != .bf16) return error.InvalidTensorShape;
         var cols: usize = 1;
         for (dims[1..]) |dim| cols = try std.math.mul(usize, cols, std.math.cast(usize, dim) orelse return error.InvalidShape);
-        if (cols != (if (quantized) k / 2 else k)) return error.InvalidTensorShape;
-        var mat = native.Matrix{ .k = k, .n = n, .w = try b.engine.store(try b.raw(weight, if (quantized) k * n / 2 else k * n * 2)) };
-        if (quantized) {
-            mat.scales = try b.engine.store(try b.raw(try std.mem.concat(a, u8, &.{ weight, "_scale" }), k * n / 16));
-            mat.factor = try b.engine.store(try b.raw(try std.mem.concat(a, u8, &.{ weight, "_scale_2" }), 4));
-        }
+        if (cols != k) return error.InvalidTensorShape;
+        const bytes = try b.raw(weight, k * n * 2);
+        var scan = @import("../util/c_file.zig").MmapRegion.SequentialRead.begin(found.reader.file_bytes, bytes);
+        defer scan.deinit();
+        scan.populateForRead();
+        const mat = native.Matrix{ .k = k, .n = n, .w = try b.engine.store(bytes) };
         try b.matrices.put(b.a, try b.a.dupe(u8, name), mat);
         return mat;
     }

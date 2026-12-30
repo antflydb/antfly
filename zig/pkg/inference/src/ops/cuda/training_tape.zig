@@ -82,12 +82,16 @@ pub const Engine = struct {
     scan: graph.regions.DeltaCore = undefined,
     readout: graph.regions.Program(graph.regions.Readout) = .{},
 
+    slab: Buffer = .{},
     next: usize = 0,
     cursor: usize = 0,
     free_gradients: std.ArrayList(Buffer) = .empty,
     pub const Metrics = struct {
         attention_vjps: usize = 0,
         routing_readbacks: usize = 0,
+        device_routes: usize = 0,
+        bank_products: usize = 0,
+        bank_uploads: usize = 0,
         label_readbacks: usize = 0,
         gradient_reuses: usize = 0,
         projection_calls: usize = 0,
@@ -130,12 +134,26 @@ pub const Engine = struct {
     }
     // Source bytes are immutable, borrowed through the next stream fence.
     pub fn store(e: *Engine, data: []const u8) !Buffer {
-        if (e.cache.items.len == 0 or e.cache.items[e.cache.items.len - 1].len -| e.next < data.len) {
+        // Large mapped transfers own their exact allocation. Keep the
+        // current small-object slab open for subsequent descriptors and
+        // dense matrices, even when the next expert span is 64 MiB.
+        const capacity = 64 << 20;
+        if (data.len >= capacity / 2) {
             try e.cache.ensureUnusedCapacity(e.a, 1);
-            e.cache.appendAssumeCapacity(try Buffer.alloc(e.ctx, @max(data.len, 64 << 20)));
+            const owned = try Buffer.alloc(e.ctx, data.len);
+            e.cache.appendAssumeCapacity(owned);
+            const view = try owned.borrowRange(0, data.len);
+            try view.copyFromHost(e.ctx, data);
+            return view;
+        }
+        if (e.slab.len -| e.next < data.len) {
+            try e.cache.ensureUnusedCapacity(e.a, 1);
+            const slab = try Buffer.alloc(e.ctx, capacity);
+            e.cache.appendAssumeCapacity(slab);
+            e.slab = try slab.borrowRange(0, capacity);
             e.next = 0;
         }
-        const view = try e.cache.items[e.cache.items.len - 1].borrowRange(e.next, data.len);
+        const view = try e.slab.borrowRange(e.next, data.len);
         e.next = std.mem.alignForward(usize, e.next + data.len, 256);
         try view.copyFromHost(e.ctx, data);
         return view;
@@ -426,7 +444,7 @@ pub const Tape = struct {
             offset: f32,
             fn run(d: @This(), comptime rev: bool) !void {
                 const dst = if (rev) try d.e.reserve(d.x.v.len, false) else d.y.v;
-                try d.e.gridLaunch(.row_norm_f32_vjp, d.x.v.len / d.w.len, d.w.len / 4 / d.k, 256, .{ d.x.v.ptr, d.w.ptr, d.b.ptr, if (rev) (try d.y.grad()).ptr else @as(u64, 0), dst.ptr, d.k, bits(1e-6), bits(d.offset), 0, 0 });
+                try d.e.gridLaunch(.norm_ordered_f32, d.x.v.len / d.w.len, d.w.len / 4 / d.k, 256, .{ d.x.v.ptr, d.w.ptr, d.b.ptr, if (rev) (try d.y.grad()).ptr else @as(u64, 0), dst.ptr, d.k, bits(1e-6), bits(d.offset) });
                 if (rev) try d.e.accumulate(try d.x.grad(), dst);
             }
             pub fn reverse(d: @This()) !void {
@@ -549,8 +567,10 @@ pub const Tape = struct {
         try t.save(op.y, op);
         return op.y;
     }
-    pub fn topK(t: *Tape, x: Row, width: usize, ids: []u32) !Row {
-        if (width == 0 or width > 256 or x.n % width != 0 or ids.len == 0 or ids.len > x.n or ids.len % (x.n / width) != 0) return error.InvalidShape;
+    pub const Selection = struct { weights: Row, indices: Buffer, plan: graph.RoutedFeedForward.Device };
+    pub fn select(t: *Tape, x: Row, width: usize, top: usize) !Selection {
+        if (width == 0 or x.n % width != 0) return error.InvalidShape;
+        const plan = try graph.RoutedFeedForward.Device.init(x.n / width, top, width);
         const Op = struct {
             e: *Engine,
             x: Row,
@@ -564,15 +584,36 @@ pub const Tape = struct {
             }
         };
         const rows = x.n / width;
-        const k = ids.len / rows;
-        const y = try t.row(ids.len);
-        const indices = try t.e.reserve(ids.len * 4, true);
+        const k = top;
+        const y = try t.row(plan.routes());
+        const indices = try t.e.reserve(plan.routes() * 4, true);
         try t.e.launch(.route_topk_rows_f32_vjp, rows, 256, .{ indices.ptr, y.v.ptr, x.v.ptr, width, k, 0 });
-        try t.e.download(indices, std.mem.sliceAsBytes(ids));
-        t.e.metrics.routing_readbacks += 1;
         try t.e.launch(.softmax_rows_scaled_f32_vjp, rows, 256, .{ y.v.ptr, 0, k, bits(1) });
         try t.save(y, Op{ .e = t.e, .x = x, .y = y, .ids = indices, .width = width, .k = k });
-        return y;
+        return .{ .weights = y, .indices = indices, .plan = plan };
+    }
+    pub fn routedBank(t: *Tape, x: Row, selected: Selection, bank: ExpertBank) !Row {
+        const plan = selected.plan;
+        const checked = try graph.RoutedFeedForward.Device.init(plan.rows, plan.top_k, bank.experts);
+        if (plan.experts != bank.experts or x.n != plan.rows * bank.k or selected.weights.n != checked.routes() or selected.indices.len != checked.routes() * 4) return error.InvalidShape;
+        if (bank.host) |weights| {
+            // Older devices cannot load the SM120-family PTX image. The
+            // existing grouped cuBLAS lowering needs only the selected IDs.
+            if (weights.len != plan.experts) return error.InvalidShape;
+            const ids = try t.a.alloc(u32, plan.routes());
+            try t.e.download(selected.indices, std.mem.sliceAsBytes(ids));
+            t.e.metrics.routing_readbacks += 1;
+            const groups = try graph.RoutedFeedForward.compile(t.a, ids, plan.top_k, plan.experts);
+            const active = try t.a.alloc(Expert, groups.groups.len);
+            for (active, groups.groups) |*dst, group| dst.* = weights[group.expert];
+            return t.routed(x, selected.weights, groups, active);
+        }
+        if (bank.table.len != bank.experts * 3 * @sizeOf([3]u64)) return error.InvalidShape;
+        const out = try t.row(x.n);
+        const op = try Routed.init(t.e, x, selected.weights, out, .{ .device = .{ .plan = plan, .ids = selected.indices, .bank = bank } }, bank.k, bank.h);
+        try op.run(false);
+        try t.save(out, op);
+        return out;
     }
     pub fn rotate(t: *Tape, x: Row, angles: []const f32, n: usize, k: usize) !Row {
         if (n == 0 or k == 0 or x.n % n != 0 or x.n / n % k != 0 or angles.len % n != 0 or angles.len / n > k / 2) return error.InvalidShape;
@@ -693,7 +734,7 @@ pub const Tape = struct {
             if (expert.gate.k != k or expert.up.k != k or expert.gate.n != h or expert.up.n != h or expert.down.k != h or expert.down.n != k) return error.InvalidShape;
         }
         const o = try t.row(x.n);
-        const op = try Routed.init(t.e, x, weights, o, plan, experts, k, h);
+        const op = try Routed.init(t.e, x, weights, o, .{ .host = .{ .plan = plan, .experts = experts } }, k, h);
         try op.run(false);
         try t.save(o, op);
         return o;
@@ -779,14 +820,50 @@ const Scan = struct {
 /// Matrices for one active group, ordered by RoutedFeedForward.groups.
 pub const Expert = struct { gate: Matrix, up: Matrix, down: Matrix };
 
+/// The descriptor plane for each projection consists of triples of device
+/// addresses. The bank borrows immutable matrices through the last VJP.
+pub const ExpertBank = struct {
+    table: Buffer,
+    // Borrow the matrix descriptors for the full binding lifetime.
+    host: ?[]const Expert = null,
+
+    experts: usize,
+    k: usize,
+    h: usize,
+    pub fn deviceSupported(ctx: *const Context) bool {
+        return ctx.info.compute_major == 12 and ctx.info.compute_minor <= 1;
+    }
+    pub fn init(arena: Allocator, engine: *Engine, experts: []const Expert) !ExpertBank {
+        if (experts.len == 0 or experts.len > 256) return error.InvalidShape;
+        const k = experts[0].gate.k;
+        const h = experts[0].gate.n;
+        if (k == 0 or h == 0 or k % 16 != 0 or h % 16 != 0 or k > 65535 or h > 65535) return error.InvalidShape;
+        const addresses = try arena.alloc([3]u64, experts.len * 3);
+        for (experts, 0..) |exp, i| {
+            inline for (.{ exp.gate, exp.up, exp.down }, 0..) |m, j| {
+                if (m.k != (if (j == 2) h else k) or m.n != (if (j == 2) k else h) or
+                    m.w.len != k * h / 2 or m.scales.len != k * h / 16 or m.factor.len != 4 or m.factor.ptr % 4 != 0) return error.InvalidShape;
+                addresses[j * experts.len + i] = .{ m.w.ptr, m.scales.ptr, m.factor.ptr };
+            }
+        }
+        if (!deviceSupported(engine.ctx)) return .{ .host = experts, .table = .{}, .experts = experts.len, .k = k, .h = h };
+        return .{ .table = try engine.store(std.mem.sliceAsBytes(addresses)), .experts = experts.len, .k = k, .h = h };
+    }
+};
+
 const Routed = struct {
     const Plan = graph.RoutedFeedForward;
     const Layout = @import("buffer.zig").WorkspaceLayout;
-    const State = enum { order, slots, gate, up, projected };
+    const State = enum { order, slots, runs, gate, up, projected };
     const Temp = enum { token, grouped, hidden, activation_bf16, packed_up, dx_gate, dx_up, dw };
+    const Binding = union(enum) {
+        host: struct { plan: Plan, experts: []const Expert },
+        device: struct { plan: Plan.Device, ids: Buffer, bank: ExpertBank },
+    };
     e: *Engine,
-    plan: Plan,
-    experts: []const Expert,
+    binding: Binding,
+    rows: usize,
+    top: usize,
     x: Row,
     weights: Row,
     out: Row,
@@ -794,13 +871,17 @@ const Routed = struct {
     h: usize,
     state: std.EnumArray(State, Buffer),
 
-    fn init(e: *Engine, x: Row, weights: Row, out: Row, plan: Plan, experts: []const Expert, k: usize, h: usize) !Routed {
-        const r = plan.order.len;
-        const layout = try Layout(State).init(.init(.{ .order = r * 4, .slots = r * 4, .gate = r * h * 4, .up = r * h * 4, .projected = r * k * 4 }));
+    fn init(e: *Engine, x: Row, weights: Row, out: Row, binding: Binding, k: usize, h: usize) !Routed {
+        const r = weights.n;
+        const top = switch (binding) {
+            inline else => |b| b.plan.top_k,
+        };
+        const runs = if (binding == .device) (binding.device.plan.capacity() + 1) * 16 else 0;
+        const layout = try Layout(State).init(.init(.{ .order = r * 4, .slots = r * 4, .runs = runs, .gate = r * h * 4, .up = r * h * 4, .projected = r * k * 4 }));
 
         const slab = try e.reserve(layout.bytes, true);
 
-        return .{ .e = e, .plan = plan, .experts = experts, .x = x, .weights = weights, .out = out, .k = k, .h = h, .state = try layout.bindNamed(slab) };
+        return .{ .e = e, .binding = binding, .rows = r / top, .top = top, .x = x, .weights = weights, .out = out, .k = k, .h = h, .state = try layout.bindNamed(slab) };
     }
 
     pub fn reverse(d: @This()) !void {
@@ -809,7 +890,7 @@ const Routed = struct {
     fn run(d: @This(), comptime rev: bool) !void {
         const e = d.e;
         const ctx = e.ctx;
-        const r = d.plan.order.len;
+        const r = d.weights.n;
         const rh = r * d.h;
         const rk = r * d.k;
         const layout = try Layout(Temp).init(.init(.{
@@ -828,17 +909,30 @@ const Routed = struct {
         const token = tmp.get(.token);
         if (rev) {
             try token.copyFromDevice(ctx, try d.out.grad(), token.len);
-            try d.plan.backward(backend);
+            switch (d.binding) {
+                .host => |b| try b.plan.backward(backend),
+                .device => |b| try b.plan.execute(backend, true),
+            }
             try e.accumulate(try d.weights.grad(), tmp.get(.dw));
             try e.accumulate(try d.x.grad(), token);
         } else {
             try token.copyFromDevice(ctx, d.x.v, token.len);
-            try d.state.get(.order).copyFromHost(ctx, std.mem.sliceAsBytes(d.plan.order));
-            try d.state.get(.slots).copyFromHost(ctx, std.mem.sliceAsBytes(d.plan.slots));
-            try d.plan.forward(backend);
+            switch (d.binding) {
+                .host => |b| {
+                    try d.state.get(.order).copyFromHost(ctx, std.mem.sliceAsBytes(b.plan.order));
+                    try d.state.get(.slots).copyFromHost(ctx, std.mem.sliceAsBytes(b.plan.slots));
+                    try b.plan.forward(backend);
+                },
+                .device => |b| {
+                    try e.routes.matvec.init(ctx);
+                    try backend.bankLaunch(.training_group_stable, 1, 1, 256, .{ d.state.get(.order).ptr, d.state.get(.slots).ptr, d.state.get(.runs).ptr, b.ids.ptr, r, d.top, b.plan.experts });
+                    try b.plan.execute(backend, false);
+                    e.metrics.device_routes += r;
+                },
+            }
             try d.out.v.copyFromDevice(ctx, token, token.len);
         }
-        e.metrics.routed_groups += d.plan.groups.len;
+        if (d.binding == .host) e.metrics.routed_groups += d.binding.host.plan.groups.len;
     }
 
     const Commands = struct {
@@ -854,17 +948,48 @@ const Routed = struct {
             }
             try c.d.e.routes.program.launch(c.d.e.ctx, entry, @intCast((n + 255) / 256), @intCast(rows), 256, &refs);
         }
+        fn bankLaunch(c: @This(), comptime entry: anytype, grid: usize, planes: usize, threads: u32, args: anytype) !void {
+            var data: [args.len]u64 = undefined;
+            var refs: [args.len]?*anyopaque = undefined;
+            inline for (0..args.len) |i| {
+                data[i] = args[i];
+                refs[i] = @ptrCast(&data[i]);
+            }
+            try c.d.e.routes.matvec.launch(c.d.e.ctx, entry, @intCast(grid), @intCast(planes), threads, &refs);
+        }
+        fn contractBank(c: @This(), comptime plane: usize, src: Buffer, dst: Buffer, comptime rev: bool) !void {
+            const d = c.d;
+            const bank = d.binding.device.bank;
+            const wide = (plane == 2) != rev;
+            const in = if (wide) d.h else d.k;
+            const out = if (wide) d.k else d.h;
+            const table = bank.table.ptr + plane * bank.experts * @sizeOf([3]u64);
+            if (src.len != d.weights.n * in * 2 or dst.len != d.weights.n * out * 4) return error.InvalidShape;
+            try c.bankLaunch(.training_nvfp4_mma, (out + 63) / 64, d.binding.device.plan.capacity(), 128, .{ dst.ptr, src.ptr, table, d.state.get(.runs).ptr, in, out, @intFromBool(rev) });
+            d.e.metrics.bank_products += 1;
+        }
+        pub fn projectBank(c: @This(), comptime stage: enum { expand, down }, comptime rev: bool) !void {
+            if (stage == .down) {
+                if (rev) try c.contractBank(2, c.tmp.get(.grouped), c.tmp.get(.hidden), true) else try c.contractBank(2, c.tmp.get(.activation_bf16), c.d.state.get(.projected), false);
+            } else if (rev) {
+                try c.contractBank(0, c.tmp.get(.activation_bf16), c.tmp.get(.dx_gate), true);
+                try c.contractBank(1, c.tmp.get(.packed_up), c.tmp.get(.dx_up), true);
+            } else {
+                try c.contractBank(0, c.tmp.get(.grouped), c.d.state.get(.gate), false);
+                try c.contractBank(1, c.tmp.get(.grouped), c.d.state.get(.up), false);
+            }
+        }
         pub fn gather(c: @This(), comptime rev: bool) !void {
             const d = c.d;
-            try c.launch(.training_gather_f32, d.k, d.plan.order.len, .{ c.tmp.get(.grouped).ptr, c.tmp.get(.token).ptr, d.state.get(.order).ptr, if (rev) d.weights.v.ptr else @as(u64, 0), d.k, d.plan.top_k });
+            try c.launch(.training_gather_f32, d.k, d.weights.n, .{ c.tmp.get(.grouped).ptr, c.tmp.get(.token).ptr, d.state.get(.order).ptr, if (rev) d.weights.v.ptr else @as(u64, 0), d.k, d.top });
         }
         pub fn combine(c: @This(), comptime rev: bool) !void {
             const d = c.d;
-            try c.launch(.training_mix_f32, d.k, d.plan.rows, .{ c.tmp.get(.token).ptr, if (rev) c.tmp.get(.dx_gate).ptr else d.state.get(.projected).ptr, if (rev) c.tmp.get(.dx_up).ptr else @as(u64, 0), d.weights.v.ptr, d.state.get(.order).ptr, d.state.get(.slots).ptr, d.k, d.plan.top_k });
+            try c.launch(.training_mix_f32, d.k, d.rows, .{ c.tmp.get(.token).ptr, if (rev) c.tmp.get(.dx_gate).ptr else d.state.get(.projected).ptr, if (rev) c.tmp.get(.dx_up).ptr else @as(u64, 0), d.weights.v.ptr, d.state.get(.order).ptr, d.state.get(.slots).ptr, d.k, d.top });
         }
         pub fn routeVjp(c: @This()) !void {
             const d = c.d;
-            try c.launch(.training_weights_f32, d.plan.order.len, 1, .{ c.tmp.get(.dw).ptr, d.state.get(.projected).ptr, c.tmp.get(.token).ptr, d.state.get(.order).ptr, d.k, d.plan.top_k, d.plan.order.len });
+            try c.launch(.training_weights_f32, d.weights.n, 1, .{ c.tmp.get(.dw).ptr, d.state.get(.projected).ptr, c.tmp.get(.token).ptr, d.state.get(.order).ptr, d.k, d.top, d.weights.n });
         }
         fn part(buf: Buffer, g: Plan.Group, stride: usize) !Buffer {
             return buf.borrowRange(g.start * stride, g.count * stride);
@@ -872,18 +997,18 @@ const Routed = struct {
         pub fn expand(c: @This(), g: Plan.Group, i: usize) !void {
             const d = c.d;
             const src = try part(c.tmp.get(.grouped), g, d.k * 2);
-            try d.e.contract(d.experts[i].up, src, try part(d.state.get(.up), g, d.h * 4), g.count, false);
-            try d.e.contract(d.experts[i].gate, src, try part(d.state.get(.gate), g, d.h * 4), g.count, false);
+            try d.e.contract(d.binding.host.experts[i].up, src, try part(d.state.get(.up), g, d.h * 4), g.count, false);
+            try d.e.contract(d.binding.host.experts[i].gate, src, try part(d.state.get(.gate), g, d.h * 4), g.count, false);
         }
         pub fn project(c: @This(), g: Plan.Group, i: usize, comptime rev: bool) !void {
             const d = c.d;
             const src = if (rev) try part(c.tmp.get(.grouped), g, d.k * 2) else try part(c.tmp.get(.activation_bf16), g, d.h * 2);
             const dst = if (rev) try part(c.tmp.get(.hidden), g, d.h * 4) else try part(d.state.get(.projected), g, d.k * 4);
-            try d.e.contract(d.experts[i].down, src, dst, g.count, rev);
+            try d.e.contract(d.binding.host.experts[i].down, src, dst, g.count, rev);
         }
         pub fn activate(c: @This(), comptime rev: bool) !void {
             const d = c.d;
-            const n = d.plan.order.len * d.h;
+            const n = d.weights.n * d.h;
             try c.launch(.training_silu_ordered, n, 1, .{
                 d.state.get(.gate).ptr,          d.state.get(.up).ptr,                                if (rev) c.tmp.get(.hidden).ptr else @as(u64, 0),
                 c.tmp.get(.activation_bf16).ptr, if (rev) c.tmp.get(.packed_up).ptr else @as(u64, 0), n,
@@ -891,8 +1016,8 @@ const Routed = struct {
         }
         pub fn expandVjp(c: @This(), g: Plan.Group, i: usize) !void {
             const d = c.d;
-            try d.e.contract(d.experts[i].gate, try part(c.tmp.get(.activation_bf16), g, d.h * 2), try part(c.tmp.get(.dx_gate), g, d.k * 4), g.count, true);
-            try d.e.contract(d.experts[i].up, try part(c.tmp.get(.packed_up), g, d.h * 2), try part(c.tmp.get(.dx_up), g, d.k * 4), g.count, true);
+            try d.e.contract(d.binding.host.experts[i].gate, try part(c.tmp.get(.activation_bf16), g, d.h * 2), try part(c.tmp.get(.dx_gate), g, d.k * 4), g.count, true);
+            try d.e.contract(d.binding.host.experts[i].up, try part(c.tmp.get(.packed_up), g, d.h * 2), try part(c.tmp.get(.dx_up), g, d.k * 4), g.count, true);
         }
     };
 };

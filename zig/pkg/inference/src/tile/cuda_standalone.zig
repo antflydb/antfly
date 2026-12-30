@@ -305,6 +305,8 @@ pub const patch_transformer_entries = .{
 };
 pub const patch_transformer = nativeProfile("patch_transformer_bf16", "patch_transformer_bf16.ptx", "patch_transformer_bf16.cu", 80, patch_transformer_entries, &.{ "--fmad=false", "-std=c++17" });
 pub const routed_block_scaled_matvec_entries = .{
+    .training_group_stable = "antfly_group_routes_stable8",
+    .training_nvfp4_mma = "antfly_grouped_e2m1_bf16_to_f32_m16n8k16",
     .nvfp4 = "antfly_routed_e2m1_e4m3_m16n8k64_bf16_sm120",
     .mxfp8 = "antfly_routed_e4m3_e8m0_m16n8k32_bf16_sm120",
     .quantize_nvfp4 = "antfly_quantize_bf16_rows_e2m1_e4m3_sm120",
@@ -593,6 +595,7 @@ pub const GatedProduct = struct {
 };
 
 pub const bidirectional_delta_training_entries = .{
+    .norm_ordered_f32 = "antfly_row_norm_ordered_f32_vjp",
     .thd_score_f32 = "antfly_thd_score_f32",
     .thd_context_f32 = "antfly_thd_context_f32",
     .thd_grouped_adjoint_f32 = "antfly_thd_grouped_adjoint_f32",

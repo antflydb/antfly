@@ -243,12 +243,14 @@ operands round to BF16. Training keeps logits, their adjoints, LoRA
 factors, gradients and AdamW moments on device.
 
 There are still host boundaries. Zig prepares the input embeddings,
-image and position data. CUDA selects the top eight experts and returns
-their IDs once per decoder block so the host can bind the weight
-matrices. Training reads per-label losses and one norm per factor.
-Evaluation and generation read logits. The tape drains its stream at
+image and position data. On SM120/121, CUDA selects the top eight
+experts, groups their token rows and executes both projection directions
+without reading the IDs back. Other CUDA targets retain the cuBLAS path
+with one ID read per decoder block. Training reads per-label losses and
+one norm per factor. Evaluation and generation read logits. The tape drains its stream at
 invocation end. No projection output crosses the host during training.
 
+The following resource counts are for the original device implementation.
 The generated token-major attention family uses 16×16 tiles. On SM121
 CUDA 13.0 reported 35 registers for each contraction. The grouped norm
 change increased register use from 27 to 28. The other 41 existing
@@ -256,6 +258,86 @@ entries retained their register, stack and spill counts. None of the
 11 new entries spilled. The rotary kernel uses a 32-byte stack frame.
 
 #### Joint LoRA on document scans
+
+##### SM121 device routing and ordered normalization
+
+We trained rank-four LoRA on all 704 decoder and vision targets of
+RadixArk Qwen4-35B-A3B-NVFP4. The longer run used eight training pages
+and four held-out pages per class across all 16 RVL-CDIP classes. No
+page repeated. The longer user question gave 235 or 236 positions
+including the image and teacher-forced prefix.
+
+| Held-out measure | Before | After 128 updates |
+| --- | ---: | ---: |
+| Mean token NLL | 1.01068 | 0.62872 |
+| Correct tokens including turn end | 125/156 | 141/156 |
+| Exact teacher-forced pages | 33/64 | 49/64 |
+
+The synchronized update window took 181.45 s (1.418 s/update), with
+31.38 GiB peak in the native CUDA ledger. The full process took 286.21 s
+including loading, two validation passes and saving. Both LoRA factors
+were active at every target on the final step. The tape processed
+19,287,040 selected routes across training and validation with zero
+routing readbacks. Its 256 reads were the training losses and validation
+logits. Sampling every five seconds showed one other 208 MiB context.
+The run had no exclusive GPU reservation. The shorter benchmarks below
+use different prompts and class counts.
+
+Repeating the four-class, 16-update task described below with device
+routing took 13.63 s in the synchronized window (0.852 s/update).
+Updates 2–16 averaged 0.850 s with a median of 0.850 s. Sizing large
+allocations to their payload reduced peak memory from 29.23 GiB to
+27.57 GiB. Keeping all experts resident still cost 2.47 GiB over the
+earlier host-grouped run. The two device loaders produced byte-identical
+adapters and optimizer states. Held-out NLL fell from 4.440 to 0.399,
+with 14/16 correct tokens and 6/8 exact pages. Resuming v4 from a
+separate one-step run reproduced all 15 subsequent losses and gradient
+norms, the final adapter and optimizer state byte for byte. The resumed
+window averaged 0.855 s/update at the same peak.
+
+The fastest earlier PyTorch run averaged 3.891 s per warm update.
+The resulting 4.58× ratio compares separate runs on a shared host.
+We did not rerun PyTorch or compare the longer task against it.
+
+On the 320-patch invoice, all 368,640 inputs to the first vision
+LayerNorm matched the earlier Zig implementation exactly. Parallel
+statistics changed 136 BF16 projection inputs. The first difference
+occurred at index 987. Ordered FP32 statistics on CUDA restored all
+368,640 normalized values exactly. The next rotary operation changed
+five BF16 values. With matching input tensors, attention changed 33
+BF16 outputs and had maximum absolute FP32 error 0.00000263.
+These differences can propagate through later rounding and top-k
+choices. The historical loss trajectory remains different.
+
+On a non-square synthetic expert bank, grouped CUDA and cuBLAS agreed
+after BF16 rounding on every output, input adjoint and gate adjoint.
+The largest FP32 difference was 2.98e-8. CUDA 13.0 on SM121 reported
+30 registers for ordered normalization and 40 each for grouping and
+packed projection. None spilled. The 99 prior entries in the two images
+kept their register, stack and spill counts.
+
+The three-step invoice run selected 111,360 routes, ran 720 grouped
+projections and read back only 24 bytes through the tape, all losses.
+The base head and target projection digests stayed unchanged.
+The pre-update losses were 1.80855, 2.08846 and 1.53614. This check
+measures numerical drift and transfers.
+
+The loader validates the packed tensors, orders them by shard and
+transfers spans of up to 64 MiB. Coalescing reduced the expert payload
+copies from 92,160 to 329, excluding address tables. Before enabling
+concurrent hashing, the coalesced and uncoalesced builds wrote identical
+adapter and optimizer files. On the shared host, the first report
+took 154.61 s with coalescing versus 142.71 s without. The
+final loader overlaps the head and projection digests with expert
+upload and joins both workers before executing the model. Its first
+report arrived at 54.29 s without initial evaluation and the next two
+updates took 0.807 and 0.806 s. The adapter matched the earlier
+coalesced run byte for byte. Contention and filesystem cache state
+varied, so the timings cannot isolate the effect of overlap. The initial
+load now includes all experts, even on a short run. Compare time from
+process start, since the update window excludes the initial upload.
+
+##### Previous device rows with host grouping
 
 On one GB10, we fine-tuned the decoder and vision tower together on
 eight RVL-CDIP pages from four classes, twice through in file order.
@@ -330,6 +412,9 @@ ANTFLY_TRAIN_WINDOW=1 "$trainer" live "$MODEL_DIR" joint scans/train.jsonl joint
 python3 scripts/qwen4/training_fixture.py full --documents field-docs --full-documents
 ANTFLY_TRAIN_WINDOW=1 "$trainer" live "$MODEL_DIR" joint full/train.jsonl joint64 \
   --steps 64 --eval-dataset full/eval.jsonl
+python3 scripts/qwen4/training_fixture.py long --documents field-docs --long-documents
+ANTFLY_TRAIN_WINDOW=1 "$trainer" live "$MODEL_DIR" joint long/train.jsonl joint128 \
+  --steps 128 --eval-dataset long/eval.jsonl
 
 # Optional comparison with the same one-step initialization
 compare_qwen4_joint() {
@@ -341,10 +426,10 @@ compare_qwen4_joint --fused
 compare_qwen4_joint
 ```
 
-#### Invoice comparison across implementations
+#### Earlier invoice comparison through v3
 
 The first four runs exposed projection outputs to the host. Their
-pools counted selected saved values. The current pool also holds the
+pools counted selected saved values. The v3 pool also held the
 forward rows and their gradients.
 
 On GB10, the rank-4 run repeated a single invoice for three updates
@@ -360,7 +445,7 @@ observations with different levels of contention.
 | CUDA optimizer, scan replay | 16.57 | 16.04 | 2.80206 → 1.99773 → 1.80648 |
 | CUDA optimizer, retained scan | 21.93 | 19.99 | 2.80206 → 1.99773 → 1.80648 |
 | Retained scan and shared inputs | 16.59 | 15.77 | 2.80206 → 1.99773 → 1.80648 |
-| CUDA device rows and gradient reuse | 4.15 | 4.89 | 1.80928 → 1.88996 → 1.81236 |
+| CUDA device rows and gradient reuse (v3) | 4.15 | 4.89 | 1.80928 → 1.88996 → 1.81236 |
 
 The device-row run had 93,288 projection calls and 123 tape reads,
 all for routing and loss. The first report took 109.91 seconds including
@@ -369,8 +454,8 @@ head and target weights matched the earlier run. The initial loss differs
 before any optimizer update. Moving reductions and nonlinear functions
 to CUDA changes rounding before the BF16 projections, and the runs
 visited different expert groups (29,604 vs 29,564 total visits).
-We have not isolated the first numerical discrepancy. Use this check
-for latency and transfer counts only.
+The v4 investigation above traced the first difference to LayerNorm.
+Use this check for latency and transfer counts only.
 
 The earlier shared-input run averaged 16.18 seconds for the two warm updates against
 25.59 seconds for the control. The first report took 81.70 seconds
@@ -450,8 +535,9 @@ optimizer checkpoint. Resume uses a total step count. Keep the same
 training records, rank, scope, learning rate and base. The identity
 covers the plan, head and target projection bytes, tokenized training
 inputs, images and optimizer settings. It does not hash every frozen
-expert. The device-row trainer uses optimizer identity v3. Start a
-fresh run when upgrading from either earlier implementation. Adapter
+expert. The trainer uses optimizer identity v4, with separate
+identities for grouped CUDA and cuBLAS arithmetic. Start a fresh run
+when upgrading from earlier optimizer states. Adapter
 weights keep the same PEFT layout. In the earlier decoder test, resuming
 after one step reproduced the uninterrupted two-step adapter byte for
 byte. A changed learning rate was rejected.

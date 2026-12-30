@@ -856,7 +856,11 @@ test "CUDA frozen vocabulary LoRA selected gates keep stable ties and scatter so
     var t = native.Tape{ .a = arena.allocator(), .e = &e };
     const x = try t.input(&.{ 0, 1, 1, 1, 2, 3, 0, 3 });
     var ids: [4]u32 = undefined;
-    const out = try t.topK(x, 4, &ids);
+    const selection = try t.select(x, 4, 2);
+    const out = selection.weights;
+    try std.testing.expectEqual(0, e.metrics.readbacks);
+    try selection.indices.copyToHost(&ctx, std.mem.sliceAsBytes(&ids));
+    try ctx.synchronize();
     try std.testing.expectEqualSlices(u32, &.{ 1, 2, 1, 3 }, &ids);
     try (try out.grad()).copyFromHost(&ctx, std.mem.sliceAsBytes(&[_]f32{ 1, 3, -1, 3 }));
     try t.backward();
@@ -965,4 +969,162 @@ test "CUDA frozen vocabulary LoRA view gradients share backing and recycled stor
     try std.testing.expectEqual(65 * 4, reused.len);
     for (try t.read(reused), 0..) |v, i| try std.testing.expectEqual(@as(f32, if (i < 48) 0 else 3), v);
     try std.testing.expectEqual(1, e.metrics.gradient_reuses);
+}
+
+test "CUDA frozen vocabulary LoRA device routes match grouped cuBLAS with tails and transposed packed weights" {
+    var ctx = try Context.initDefault();
+    defer ctx.deinit();
+    if (ctx.info.compute_major != 12 or ctx.info.compute_minor > 1) return error.SkipZigTest;
+    var blas = try Blas.open(&ctx);
+    defer blas.deinit();
+    var e = native.Engine{ .a = std.testing.allocator, .ctx = &ctx, .blas = &blas };
+    defer e.deinit();
+    try e.init();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    defer e.finishInvocation();
+    const a = arena.allocator();
+    const n = 19;
+    const k = 64;
+    const h = 32;
+    var experts: [4]native.Expert = undefined;
+    var rand = std.Random.DefaultPrng.init(991);
+    for (&experts, 0..) |*expert, id| {
+        inline for (.{ &expert.gate, &expert.up, &expert.down }, 0..) |m, j| {
+            const bytes = try a.alloc(u8, k * h / 2);
+            rand.random().bytes(bytes);
+            const scales = try a.alloc(u8, k * h / 16);
+            for (scales, 0..) |*v, i| v.* = @intCast(44 + i % 9);
+            const factor = try a.create(f32);
+            factor.* = 0.013 * @as(f32, @floatFromInt(id + 1));
+            m.* = .{ .w = try e.store(bytes), .scales = try e.store(scales), .factor = try e.store(std.mem.asBytes(factor)), .k = if (j == 2) h else k, .n = if (j == 2) k else h };
+        }
+    }
+    const bank = try native.ExpertBank.init(a, &e, &experts);
+    var logits: [n * 4]f32 = @splat(-2);
+
+    for (0..n) |i| {
+        const second = i % 3;
+
+        logits[i * 4 + 3] = 1;
+        logits[i * 4 + second] = 0.5;
+    }
+    var reference = bank;
+    reference.host = &experts;
+    reference.table = .{};
+    var input: [n * k]f32 = undefined;
+    var seed: [n * k]f32 = undefined;
+    for (&input, &seed, 0..) |*v, *s, i| {
+        v.* = direction(i, 1);
+        s.* = direction(i, 7);
+    }
+    var ref: [3][]const f32 = undefined;
+    inline for (.{ false, true }) |device| {
+        var t = native.Tape{ .a = a, .e = &e };
+        const x = try t.input(&input);
+        const router = try t.input(&logits);
+        const sel = try t.select(router, 4, 2);
+        const reads = e.metrics.readbacks;
+        const y = try t.routedBank(x, sel, if (device) bank else reference);
+        try (try y.grad()).copyFromHost(&ctx, std.mem.sliceAsBytes(&seed));
+        try t.backward();
+        try std.testing.expectEqual(reads + @as(usize, @intFromBool(!device)), e.metrics.readbacks);
+        inline for (.{ y.v, try x.grad(), try router.grad() }, 0..) |b, i| {
+            const got = try t.read(b);
+            if (device) {
+                var worst: f32 = 0;
+                var changed: usize = 0;
+                for (ref[i], got) |old, new| {
+                    worst = @max(worst, @abs(old - new));
+                    changed += @intFromBool(native.bf(old) != native.bf(new));
+                    try std.testing.expect(std.math.isFinite(new));
+                }
+                errdefer std.debug.print(" projection={d} max={d} changed={d} ", .{ i, worst, changed });
+                try std.testing.expect(worst < 1e-7);
+                try std.testing.expectEqual(0, changed);
+            } else ref[i] = got;
+        }
+        e.finishInvocation();
+    }
+    try std.testing.expectEqual(6, e.metrics.bank_products);
+    try std.testing.expectEqual(n * 2, e.metrics.device_routes);
+}
+
+test "CUDA frozen vocabulary LoRA ordered vision normalization preserves BF16 midpoints" {
+    var ctx = try Context.initDefault();
+    defer ctx.deinit();
+    var blas = try Blas.open(&ctx);
+    defer blas.deinit();
+    var e = native.Engine{ .a = std.testing.allocator, .ctx = &ctx, .blas = &blas };
+    defer e.deinit();
+    try e.init();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    defer e.finishInvocation();
+    var t = native.Tape{ .a = arena.allocator(), .e = &e };
+    const width = 1152;
+    var input: [width * 7]f32 = undefined;
+    var weight: [width]f32 = undefined;
+    var bias: [width]f32 = undefined;
+    for (&input, 0..) |*v, i| v.* = direction(i, 3) + 0.256;
+    for (&weight, &bias, 0..) |*w, *b, i| {
+        w.* = direction(i, 2);
+        b.* = direction(i, 5);
+    }
+    const source = try t.input(&input);
+    const y = try t.norm(source, &weight, &bias, width, 0);
+    var seed: [width * 7]f32 = undefined;
+    for (&seed, 0..) |*v, i| v.* = direction(i, 9);
+    try (try y.grad()).copyFromHost(&ctx, std.mem.sliceAsBytes(&seed));
+    try t.backward();
+    try std.testing.expectEqual(0, e.metrics.readbacks);
+    const values = try t.read(y.v);
+    const dx = try t.read(try source.grad());
+    const scale: f32 = 1.0 / @as(f32, width);
+    for (0..7) |row| {
+        const x = input[row * width ..][0..width];
+        var mean: f32 = 0;
+        for (x) |v| mean += v;
+        mean *= scale;
+        var ss: f32 = 0;
+        for (x) |v| ss += (v - mean) * (v - mean);
+        const inv = 1 / @sqrt(ss * scale + 1e-6);
+        var avg: f64 = 0;
+        var dot: f64 = 0;
+        for (x, 0..) |v, i| {
+            const z = (v - mean) * inv;
+            try std.testing.expectEqual(z * weight[i] + bias[i], values[row * width + i]);
+            const d = @as(f64, seed[row * width + i]) * weight[i];
+            avg += d;
+            dot += d * z;
+        }
+        for (x, 0..) |v, i| {
+            const d = @as(f64, seed[row * width + i]) * weight[i];
+            const expected = inv * (d - (avg + dot * ((v - mean) * inv)) / width);
+            try std.testing.expectApproxEqAbs(expected, @as(f64, dx[row * width + i]), 1e-5);
+        }
+    }
+}
+
+test "CUDA frozen vocabulary LoRA checkpoint spans stop at shard, gap, overlap and upload limits" {
+    const Upload = @import("finetune/adapter_bindings.zig").Bank.Upload;
+    const Reader = @import("models/safetensors.zig").MMapReader;
+    var files: [2]Reader = undefined;
+    var parts = [_]Upload{
+        .{ .reader = &files[0], .start = 4, .end = 8, .dst = undefined },
+        .{ .reader = &files[0], .start = 12, .end = 16, .dst = undefined },
+        .{ .reader = &files[1], .start = 16, .end = 20, .dst = undefined },
+    };
+    try std.testing.expectEqual(0, Upload.endOfSpan(&.{}));
+    try std.testing.expectEqual(2, Upload.endOfSpan(&parts));
+    parts[1].start = 7;
+    try std.testing.expectEqual(1, Upload.endOfSpan(&parts));
+    parts[1].start = 25;
+    parts[1].end = 29;
+    try std.testing.expectEqual(1, Upload.endOfSpan(&parts));
+    parts[1].start = 8;
+    parts[1].end = 4 + (64 << 20);
+    try std.testing.expectEqual(2, Upload.endOfSpan(&parts));
+    parts[1].end += 1;
+    try std.testing.expectEqual(1, Upload.endOfSpan(&parts));
 }

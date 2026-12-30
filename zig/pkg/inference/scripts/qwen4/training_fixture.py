@@ -157,13 +157,13 @@ def prepare(destination, structured=False):
                         print(json.dumps({"messages": messages}), file=out)
 
 
-def documents(directory, source, full=False):
+def documents(directory, source, full=False, extended=False):
     """Select balanced, disjoint examples from the Decider field manifests."""
     labels = ("invoice", "form", "letter", "memo")
     prompt = (
         "Classify the document as invoice, form, letter or memo. Return only the label."
     )
-    if full:
+    if full or extended:
         labels = (
             "advertisement", "budget", "email", "file folder", "form", "handwritten",
             "invoice", "letter", "memo", "news article", "presentation",
@@ -174,10 +174,22 @@ def documents(directory, source, full=False):
             "Choose one document type from " + ", ".join(labels)
             + ". Return only the label."
         )
+    if extended:
+        prompt = (
+            "Review the scanned page for a document archive. Use its overall purpose "
+            "and layout as well as the visible text. Consider the headings, margins, "
+            "paragraphs, tables, handwriting and any printed fields. The image can "
+            "contain noise from scanning or copying, and parts of the page may be "
+            "hard to read. Classify the page itself even if it refers to another "
+            "document. Choose the most likely category when the evidence is incomplete. "
+            + prompt
+        )
     directory.mkdir(parents=True)
     seen = set()
     for split in ("train", "eval"):
-        count = 4 if full and split == "train" else 2
+        count = 4 if (full or extended) and split == "train" else 2
+        if extended:
+            count *= 2
         groups = {label: [] for label in labels}
         for line in (source / f"{split}.jsonl").read_text().splitlines():
             item = json.loads(line)
@@ -255,15 +267,18 @@ if __name__ == "__main__":
         help="Use RVL-CDIP train and eval manifests from qualify_decider_field.py",
     )
     parser.add_argument("--url", default="http://127.0.0.1:8090/ai/v1/generate")
-    parser.add_argument("--full-documents", action="store_true",
+    sizes = parser.add_mutually_exclusive_group()
+    sizes.add_argument("--long-documents", action="store_true",
+                       help="Use a longer prompt with 128 training and 64 held-out scans")
+    sizes.add_argument("--full-documents", action="store_true",
                         help="Use 16 classes with 64 training and 32 held-out scans")
     args = parser.parse_args()
-    if args.full_documents and not args.documents:
-        parser.error("--full-documents requires --documents")
+    if (args.full_documents or args.long_documents) and not args.documents:
+        parser.error("Document size options require --documents")
     if args.documents:
         if args.structured or args.score_model:
             parser.error("--documents prepares a separate single-image chat fixture")
-        documents(args.directory, args.documents, args.full_documents)
+        documents(args.directory, args.documents, args.full_documents, args.long_documents)
     elif args.score_model:
         evaluate(args.directory, args.score_model, args.url)
     else:

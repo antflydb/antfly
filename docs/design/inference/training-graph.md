@@ -75,9 +75,13 @@ Several lowerings share this contract.
   gather, expansion, activation, projection and reduction in both
   directions. The planner validates the grouping before a device
   kernel indexes it. The backend owns the buffers and contraction
-  precision. The CUDA router publishes only the selected IDs for
-  binding frozen expert weights. Route probabilities, expert values
-  and input adjoints stay on the device.
+  precision. The device schedule computes a bound on the number of
+  eight-route groups. On SM120/121, CUDA sorts selected routes by
+  expert and preserves token order within each expert. A device count
+  masks unused groups. Forward and backward reuse the order, inverse
+  reduction slots and packed weight addresses. Other CUDA targets
+  publish selected IDs for host grouping and use the cuBLAS schedule.
+  Neither path transfers the expert activations or their adjoints.
 * `training.regions.deltaCore` splits the recurrent region at the
   raw scan output. Backward reads the saved convolution, gates and
   innovation residual. A caller with fused output normalization can

@@ -661,9 +661,11 @@
   {
     "family": "routed_block_scaled_matvec_sm120",
     "file": "routed_block_scaled_matvec_sm120.ptx",
-    "entry": "antfly_routed_e2m1_e4m3_m16n8k64_bf16_sm120",
+    "entry": "antfly_group_routes_stable8",
     "producer": "routed_block_scaled_matvec_sm120.cu",
     "exports": [
+      "antfly_group_routes_stable8",
+      "antfly_grouped_e2m1_bf16_to_f32_m16n8k16",
       "antfly_routed_e2m1_e4m3_m16n8k64_bf16_sm120",
       "antfly_routed_e4m3_e8m0_m16n8k32_bf16_sm120",
       "antfly_quantize_bf16_rows_e2m1_e4m3_sm120",
@@ -950,9 +952,10 @@
   {
     "family": "bidirectional_delta_training",
     "file": "bidirectional_delta_training.ptx",
-    "entry": "antfly_thd_score_f32",
+    "entry": "antfly_row_norm_ordered_f32_vjp",
     "producer": "bidirectional_delta_training.cu",
     "exports": [
+      "antfly_row_norm_ordered_f32_vjp",
       "antfly_thd_score_f32",
       "antfly_thd_context_f32",
       "antfly_thd_grouped_adjoint_f32",
