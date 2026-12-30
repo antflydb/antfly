@@ -180,6 +180,7 @@ const FeatureCache = struct {
 };
 
 test "Metal softcapped vocabulary LoRA restores spilled BF16 batches and their exact FP32 expansion" {
+    try built_architectures.skipUnless(.inkling2);
     if (!metal.metalDeviceAvailable()) return error.SkipZigTest;
     var provider = try Provider.create();
     defer provider.deinitOwned();
@@ -526,6 +527,7 @@ fn writeScoreReceipt(io: std.Io, dir: std.Io.Dir, path: []const u8, rows: anytyp
 }
 
 test "Inkling score receipt can be retried after failure and preserves a completed result" {
+    try built_architectures.skipUnless(.inkling2);
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -723,10 +725,12 @@ pub fn main(init: std.process.Init) !void {
 }
 
 test {
+    try built_architectures.skipUnless(.inkling2);
     _ = decoder;
 }
 
 test "Metal softcapped vocabulary LoRA follows the stable loss and optimizer direction" {
+    try built_architectures.skipUnless(.inkling2);
     if (!metal.metalDeviceAvailable()) return error.SkipZigTest;
     var provider = try Provider.create();
     defer provider.deinitOwned();
@@ -757,6 +761,7 @@ test "Metal softcapped vocabulary LoRA follows the stable loss and optimizer dir
 }
 
 test "Metal training weight mapping retains unaligned file ranges after close" {
+    try built_architectures.skipUnless(.inkling2);
     if (!metal.metalDeviceAvailable()) return error.SkipZigTest;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -782,6 +787,7 @@ test "Metal training weight mapping retains unaligned file ranges after close" {
 }
 
 test "Metal softcapped vocabulary LoRA loss and VJP span multiple SIMD reductions" {
+    try built_architectures.skipUnless(.inkling2);
     if (!metal.metalDeviceAvailable()) return error.SkipZigTest;
     var provider = try Provider.create();
     defer provider.deinitOwned();
@@ -826,6 +832,7 @@ test "Metal softcapped vocabulary LoRA loss and VJP span multiple SIMD reduction
 }
 
 test "Metal softcapped vocabulary LoRA preserves the eager unpadded loss and target VJP" {
+    try built_architectures.skipUnless(.inkling2);
     if (!metal.metalDeviceAvailable()) return error.SkipZigTest;
     var provider = try Provider.create();
     defer provider.deinitOwned();
@@ -891,6 +898,7 @@ test "Metal softcapped vocabulary LoRA preserves the eager unpadded loss and tar
 }
 
 test "Metal sequence tape differentiates causal grouped attention and the sink" {
+    try built_architectures.skipUnless(.inkling2);
     if (!metal.metalDeviceAvailable()) return error.SkipZigTest;
     const sequence = @import("finetune/sequence_metal_tape.zig");
     var provider = try Provider.create();
@@ -954,6 +962,7 @@ fn smallExpertSum(x: [32]f64) f64 {
 }
 
 test "Metal sequence tape routed expert and router adjoints match independent dense derivatives" {
+    try built_architectures.skipUnless(.inkling2);
     if (!metal.metalDeviceAvailable()) return error.SkipZigTest;
     const sequence = @import("finetune/sequence_metal_tape.zig");
     var provider = try Provider.create();
@@ -1040,6 +1049,7 @@ test "Metal sequence tape routed expert and router adjoints match independent de
 }
 
 test "Metal sequence tape preserves scaled BF16 scores before adding relative bias" {
+    try built_architectures.skipUnless(.inkling2);
     if (!metal.metalDeviceAvailable()) return error.SkipZigTest;
     const seq = @import("finetune/sequence_metal_tape.zig");
     var provider = try Provider.create();
@@ -1069,3 +1079,5 @@ test "Metal sequence tape preserves scaled BF16 scores before adding relative bi
     // bias addition gives 0.5078125 and changes the gated context.
     try std.testing.expectEqual(@as(f32, 0.251953125), value[0]);
 }
+
+const built_architectures = @import("architectures/built.zig");

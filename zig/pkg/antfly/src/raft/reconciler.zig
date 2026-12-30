@@ -693,6 +693,12 @@ pub const PreparedReconcile = struct {
     intents: []PlacementIntent,
     ensures: []PreparedEnsure,
     removals: []u64,
+    // Taken from the same snapshot as catalog_token. A cached placement
+    // alone cannot identify a cold replica that missed provisioning.
+    initial_fk_removals: []const u64 = &.{},
+    // The tail holds replicas whose separate retirement journal owns the
+    // catalog record. They still leave the live host after the catalog fence.
+    retained_record_count: usize = 0,
     deferred_failures: []ReconcileFailure,
     catalog_upserts: []catalog.ReplicaRecord,
     catalog_upsert_hashes: []u64,
@@ -726,6 +732,7 @@ pub const PreparedReconcile = struct {
         }
         self.owner.alloc.free(self.ensures);
         self.owner.alloc.free(self.removals);
+        self.owner.alloc.free(self.initial_fk_removals);
         self.owner.alloc.free(self.deferred_failures);
         self.owner.alloc.free(self.catalog_upserts);
         self.owner.alloc.free(self.catalog_upsert_hashes);
@@ -895,6 +902,24 @@ pub const PreparedReconcile = struct {
         self.live_commit_complete = true;
     }
 
+    /// Keep the exact durable identity until a physical retirement worker
+    /// has unlinked this replica. Repeated requests are idempotent.
+    pub fn retainCatalogRecordOnRemoval(self: *PreparedReconcile, group: u64) !void {
+        if (self.retirement_prepare_complete or self.retirement_commit_attempted or self.committed or self.aborted)
+            return error.InvalidReconcilePhase;
+        const ordinary = self.catalogRemovals();
+        for (ordinary, 0..) |id, index| {
+            if (id != group) continue;
+            std.mem.swap(u64, &self.removals[index], &self.removals[ordinary.len - 1]);
+            self.retained_record_count += 1;
+            return;
+        }
+    }
+
+    pub fn catalogRemovals(self: *const PreparedReconcile) []const u64 {
+        return self.removals[0 .. self.removals.len - self.retained_record_count];
+    }
+
     /// Completes allocation, catalog cloning, serialization, and file fsync
     /// before a caller enters its placement-publication barrier. The prepared
     /// image remains fenced by the exact post-admission token until commit.
@@ -906,7 +931,7 @@ pub const PreparedReconcile = struct {
             self.prepared_retirement_catalog = try self.owner.host.prepareReplicaCatalog(
                 self.catalog_commit_token,
                 &.{},
-                self.removals,
+                self.catalogRemovals(),
             );
         }
         self.retirement_prepare_complete = true;
@@ -1025,9 +1050,15 @@ pub const PreparedReconcile = struct {
             return self.result;
         }
 
-        for (self.removals) |group_id| {
-            if (self.owner.host.hasReplica(group_id)) {
-                self.owner.host.removePreparedReplica(group_id) catch |err| {
+        for (self.removals, 0..) |group_id, index| {
+            const remove_record = index < self.catalogRemovals().len;
+            const mounted = self.owner.host.hasReplica(group_id);
+            if (mounted) {
+                const removal = if (remove_record)
+                    self.owner.host.removePreparedReplica(group_id)
+                else
+                    self.owner.host.retireReplicaPreservingCatalog(group_id);
+                removal catch |err| {
                     self.owner.recordGroupFailure(&self.result, &self.live.failure_accumulator, group_id, .live_retirement, err);
                     continue;
                 };
@@ -1038,7 +1069,7 @@ pub const PreparedReconcile = struct {
             _ = self.owner.route_retries.remove(group_id);
             _ = self.owner.policy_retries.remove(group_id);
             self.owner.clearAllGroupFailures(group_id);
-            self.result.removed += 1;
+            if (remove_record or mounted) self.result.removed += 1;
         }
         self.owner.host.metrics.reconcile_rounds += 1;
         self.owner.publishConvergenceMetrics(self.result);
@@ -1474,6 +1505,13 @@ pub const Reconciler = struct {
         errdefer self.alloc.free(owned_ensures);
         const owned_removals = try removals.toOwnedSlice(self.alloc);
         errdefer self.alloc.free(owned_removals);
+        var initial_fk_removals = std.ArrayListUnmanaged(u64).empty;
+        defer initial_fk_removals.deinit(self.alloc);
+        if (catalog_snapshot) |snapshot| for (owned_removals) |group_id| {
+            const index = catalog_record_indexes.get(group_id) orelse continue;
+            if (snapshot.records[index].initial_fk_root_generation != 0)
+                try initial_fk_removals.append(self.alloc, group_id);
+        };
         const owned_deferred_failures = try deferred_failures.toOwnedSlice(self.alloc);
         errdefer self.alloc.free(owned_deferred_failures);
         const owned_catalog_upserts = try catalog_upserts.toOwnedSlice(self.alloc);
@@ -1506,6 +1544,7 @@ pub const Reconciler = struct {
             .intents = intents,
             .ensures = owned_ensures,
             .removals = owned_removals,
+            .initial_fk_removals = try initial_fk_removals.toOwnedSlice(self.alloc),
             .deferred_failures = owned_deferred_failures,
             .catalog_upserts = owned_catalog_upserts,
             .catalog_upsert_hashes = owned_catalog_upsert_hashes,
@@ -2511,6 +2550,53 @@ test "reconciler removes catalog-only replicas absent from desired state" {
     try std.testing.expect(!catalog_iface.containsReplica(506));
     try std.testing.expectEqual(admitted_revision + 1, catalog_iface.revision());
     try std.testing.expect(!host.hasReplica(506));
+}
+
+test "reconciler retains exact catalog identity for journaled removal while retiring a sibling" {
+    const a = std.testing.allocator;
+    var store_a = raft_engine.core.MemoryStorage.init(a);
+    defer store_a.deinit();
+    var store_b = raft_engine.core.MemoryStorage.init(a);
+    defer store_b.deinit();
+    var factory = StagedReconcileTestFactory{ .alloc = a, .stores = .{ &store_a, &store_b } };
+    var replica_catalog = catalog.MemoryReplicaCatalog.init(a);
+    defer replica_catalog.deinit();
+    const records = replica_catalog.catalog();
+    var host = host_mod.Host.init(a, .{ .local_node_id = 1 }, .{
+        .descriptor_factory = factory.iface(),
+        .replica_catalog = records,
+    });
+    defer host.deinit();
+    const hidden: catalog.ReplicaRecord = .{ .group_id = 521, .replica_id = 1, .local_node_id = 1, .metadata_version = 1, .initial_fk_root_generation = 7 };
+    _ = try host.ensureReplica(hidden);
+    _ = try host.ensureReplica(.{ .group_id = 522, .replica_id = 2, .local_node_id = 1 });
+    var provider = MemoryPlacementProvider.init(a);
+    defer provider.deinit();
+    var owner = Reconciler{ .alloc = a, .host = &host, .provider = provider.provider() };
+    defer owner.deinit();
+
+    // First stop a live replica. A subsequent placement pass encounters
+    // only the catalog record, just as it would after a cold restart.
+    for (0..2) |pass| {
+        var plan = try owner.prepare();
+        defer plan.deinit();
+        plan.beginPreparation();
+        try std.testing.expectEqualSlices(u64, &.{521}, plan.initial_fk_removals);
+        try plan.retainCatalogRecordOnRemoval(521);
+        try plan.retainCatalogRecordOnRemoval(521);
+        try std.testing.expectEqual(@as(usize, 1) - pass, plan.catalogRemovals().len);
+        try plan.prepareDurable();
+        const result = try plan.commit();
+        try std.testing.expectEqual(@as(usize, if (pass == 0) 2 else 0), result.removed);
+        try std.testing.expectError(error.InvalidReconcilePhase, plan.retainCatalogRecordOnRemoval(521));
+        try std.testing.expect(!host.hasReplica(521));
+        try std.testing.expect(!host.hasReplica(522));
+        try std.testing.expect(!records.containsReplica(522));
+        var point = (try host.readReplicaCatalogRecord(a, 521)).?;
+        defer point.deinit(a);
+        try std.testing.expectEqual(hidden.replica_id, point.record.?.replica_id);
+        try std.testing.expectEqual(hidden.initial_fk_root_generation, point.record.?.initial_fk_root_generation);
+    }
 }
 
 test "reconciler repairs catalog drift independently of live admission" {

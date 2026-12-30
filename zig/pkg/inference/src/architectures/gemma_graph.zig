@@ -752,6 +752,7 @@ fn gqaFanOut(
 }
 
 test "buildForwardGraph: dense gemma4_text config compiles" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var graph = Graph.init(allocator);
     defer graph.deinit();
@@ -790,6 +791,7 @@ test "buildForwardGraph: dense gemma4_text config compiles" {
 }
 
 test "buildForwardGraphWithOptions: recursive layer mapping reuses physical layer names" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var graph = Graph.init(allocator);
     defer graph.deinit();
@@ -837,6 +839,7 @@ fn parameterNameCount(graph: *const Graph, name: []const u8) usize {
 }
 
 test "buildForwardGraph: gemma4 sliding and shared-kv config compiles" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var graph = Graph.init(allocator);
     defer graph.deinit();
@@ -882,3 +885,5 @@ test "buildForwardGraph: gemma4 sliding and shared-kv config compiles" {
     try std.testing.expectEqual(@as(i64, 4), out_shape.dim(1));
     try std.testing.expectEqual(@as(i64, 32), out_shape.dim(2));
 }
+
+const built_architectures = @import("built.zig");

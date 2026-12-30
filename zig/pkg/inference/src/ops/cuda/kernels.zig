@@ -2915,6 +2915,7 @@ pub const KernelModule = struct {
     moe_combine_rows_f32: driver_mod.CUfunction = null,
     route_select_softmax: driver_mod.CUfunction = null,
     route_select_biased_sigmoid: driver_mod.CUfunction = null,
+    route_select_softmax_bf16_logits: driver_mod.CUfunction = null,
     stream_rms_norm_weighted_f32: driver_mod.CUfunction = null,
     stream_gate_silu_f32: driver_mod.CUfunction = null,
     stream_gated_reduce_f32: driver_mod.CUfunction = null,
@@ -3631,7 +3632,7 @@ pub const KernelModule = struct {
     }
 
     fn loadBundledFunctions(self: *KernelModule, ctx: *context_mod.CudaContext, comptime after_profiles: bool) driver_mod.Error!void {
-        @setEvalBranchQuota(150000);
+        @setEvalBranchQuota(200000);
         const info = @typeInfo(KernelModule).@"struct";
         inline for (info.field_names, info.field_types) |name, T| {
             if (comptime isBundledFunction(T)) {
@@ -3653,7 +3654,7 @@ pub const KernelModule = struct {
     }
 
     fn clearBundledFunctions(self: *KernelModule) void {
-        @setEvalBranchQuota(150000);
+        @setEvalBranchQuota(200000);
         const info = @typeInfo(KernelModule).@"struct";
         inline for (info.field_names, info.field_types) |name, T| {
             if (comptime isBundledFunction(T)) @field(self, name) = null;
@@ -7219,12 +7220,14 @@ pub const KernelModule = struct {
 
     pub const RoutedRowFormat = enum { q4_0, q4_k, q6_k };
 
+    pub const RouteSelector = enum { softmax, biased_sigmoid, softmax_bf16_logits };
+
     /// Top-k routes per logits row (`lib/tile` `route_select`), one warp a
     /// row; the optional per-expert scale folds into the weights.
     pub fn launchRouteSelect(
         self: *KernelModule,
         ctx: *context_mod.CudaContext,
-        biased_sigmoid: bool,
+        selector: RouteSelector,
         ids: buffer_mod.DeviceBuffer,
         weights: buffer_mod.DeviceBuffer,
         logits: buffer_mod.DeviceBuffer,
@@ -7236,8 +7239,12 @@ pub const KernelModule = struct {
         logit_scale: f32,
         route_scale: f32,
     ) driver_mod.Error!void {
-        const function = (if (biased_sigmoid) self.route_select_biased_sigmoid else self.route_select_softmax) orelse return error.CudaKernelUnavailable;
-        if (rows == 0 or experts == 0 or top_k == 0 or top_k > 8 or top_k > experts or (biased_sigmoid and bias.ptr == 0)) return error.InvalidCudaState;
+        const function = switch (selector) {
+            .softmax => self.route_select_softmax,
+            .biased_sigmoid => self.route_select_biased_sigmoid,
+            .softmax_bf16_logits => self.route_select_softmax_bf16_logits,
+        } orelse return error.CudaKernelUnavailable;
+        if (rows == 0 or experts == 0 or top_k == 0 or top_k > 8 or top_k > experts or (selector == .biased_sigmoid and bias.ptr == 0)) return error.InvalidCudaState;
         try checkRawBytes(ids, try checkedTensorElements(rows * top_k, @sizeOf(u32)));
         try checkRawBytes(weights, try checkedTensorElements(rows * top_k, @sizeOf(f32)));
         try checkBytes(logits, try checkedTensorElements(rows, experts));

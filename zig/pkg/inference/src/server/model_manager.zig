@@ -4072,13 +4072,13 @@ pub const ModelManager = struct {
         }.matches);
     }
 
-    /// Warm GLiDE decisions reuse the loaded generation's manifest instead of
+    /// Warm Decider decisions reuse the loaded generation's manifest instead of
     /// re-reading the checkpoint sidecars on every request. Execution pins and
     /// verifies its own generation independently.
-    pub fn copyCachedGlideManifestWithControl(self: *ModelManager, allocator: std.mem.Allocator, model_dir: []const u8, control: InferenceExecutionControl) !?manifest_mod.ModelManifest {
+    pub fn copyCachedDeciderManifestWithControl(self: *ModelManager, allocator: std.mem.Allocator, model_dir: []const u8, control: InferenceExecutionControl) !?manifest_mod.ModelManifest {
         return self.copyCachedManifestWhere(allocator, model_dir, control, struct {
             fn matches(man: *const manifest_mod.ModelManifest) bool {
-                return man.glide_declared;
+                return man.decider_declared;
             }
         }.matches);
     }

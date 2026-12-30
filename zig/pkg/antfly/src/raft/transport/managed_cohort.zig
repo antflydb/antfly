@@ -388,6 +388,7 @@ pub const Link = struct {
             channel: ?Token = null,
             sequence: u64 = 0,
         } = .{},
+        membership_delivery: std.Io.Mutex = .init,
         checkpoint: ?CheckpointAttempt = null,
     };
 
@@ -809,7 +810,17 @@ pub const Link = struct {
         frame[0..BarrierFrame.request_end].* = header ++ payload ++ classical;
         const size = try self.signPeerProof(peer, .membership_barrier_request, &header, &payload, classical, frame[BarrierFrame.request_end..]);
         if (size != handshake_extension_size) return error.InvalidCheckpointProof;
-        var reply = try self.sendRequest(executor, timeout_ms, endpoint, membership_barrier_path, &frame, BarrierFrame.reply_size);
+        const deadline_ns = std.Io.Clock.awake.now(self.io).nanoseconds + @as(i96, timeout_ms) * std.time.ns_per_ms;
+        var reply = self.sendRequest(executor, timeout_ms, endpoint, membership_barrier_path, &frame, BarrierFrame.reply_size) catch |err| retry: {
+            // This route only observes the voter's durable cut and signs an
+            // approval. Repeat the exact challenge once if its reply was lost.
+            // The caller still refreshes the cut before accepting the approval.
+            if (err != error.UpstreamResponseTruncated) return err;
+            const remaining_ns = deadline_ns - std.Io.Clock.awake.now(self.io).nanoseconds;
+            if (remaining_ns < std.time.ns_per_ms) return err;
+            const remaining_ms: u32 = @intCast(@divFloor(remaining_ns, std.time.ns_per_ms));
+            break :retry try self.sendRequest(executor, remaining_ms, endpoint, membership_barrier_path, &frame, BarrierFrame.reply_size);
+        };
         defer reply.deinit(self.alloc);
         if (reply.status == 503) return error.ReadUnavailable;
         if (reply.status != 200) return error.CohortChannelRejected;
@@ -961,7 +972,13 @@ pub const Link = struct {
     }
 
     fn localIdentity(self: *const Link) !Identity {
-        const index = findPeer(self.voter_ids, self.local_node) orelse return error.Forbidden;
+        return self.memberIdentity(self.local_node);
+    }
+
+    /// Copy an identity from the immutable cohort verified at mount time.
+    /// Current checkpoint policy and root pins still come from the catalog.
+    pub fn memberIdentity(self: *const Link, node: u64) !Identity {
+        const index = findPeer(self.voter_ids, node) orelse return error.Forbidden;
         return self.peers[index].identity;
     }
 
@@ -1193,6 +1210,25 @@ pub const Link = struct {
         return (RowActivation{ .challenge = challenge, .signatures = signatures[0..self.peers.len], .contributions = contributions }).encode(a);
     }
 
+    pub const LearnerDelivery = struct {
+        mutex: *std.Io.Mutex,
+        io: std.Io,
+
+        pub fn release(self: LearnerDelivery) void {
+            self.mutex.unlock(self.io);
+        }
+    };
+
+    /// The private receiver has one pending channel per source voter. Drain
+    /// a live delivery and keep its next heartbeat from replacing the
+    /// bootstrap sender's channel between open and prefix acceptance.
+    pub fn reserveLearnerDelivery(self: *Link, node: u64) !LearnerDelivery {
+        if (!self.membership_only or node == self.local_node) return error.Forbidden;
+        const peer = &self.peers[findPeer(self.voter_ids, node) orelse return error.Forbidden];
+        try peer.membership_delivery.lock(self.io);
+        return .{ .mutex = &peer.membership_delivery, .io = self.io };
+    }
+
     /// The bootstrap sender must observe the receiver's explicit HTTP
     /// acceptance. Ordinary Raft delivery may instead defer a failed batch.
     pub fn sendLearnerPrefix(self: *Link, message: raft.core.Message) !void {
@@ -1408,6 +1444,10 @@ pub const Link = struct {
         const peer = &self.peers[findPeer(self.voter_ids, batch.peer_id) orelse return error.Forbidden];
         const base = peer.endpoint orelse return error.MissingPeerEndpoint;
         if (!std.mem.eql(u8, base, batch.base_uri) or batch.source_id != self.local_node) return error.Forbidden;
+        // A busy learner lane only defers this peer's regenerable Raft
+        // traffic. Never hold up the other voters on the same sender worker.
+        if (self.membership_only and !peer.membership_delivery.tryLock()) return error.CohortChannelUnavailable;
+        defer if (self.membership_only) peer.membership_delivery.unlock(self.io);
         const checkpoint = std.mem.eql(u8, batch.content_type, checkpoint_media_type);
         const attempt = if (checkpoint) std.mem.readInt(u64, batch.body[0..8], .big) else 0;
         const payload = if (checkpoint) batch.body[8..] else batch.body;
@@ -1744,6 +1784,9 @@ test "managed cohort checkpoint offers bind the enrolled sender channel and mess
     follower.local_node = 5;
     follower.signer.root_incarnation = 5;
     follower.activation_signer = receiver_pq;
+    try std.testing.expectEqualDeep(peers[0].identity, try follower.memberIdentity(3));
+    try std.testing.expectEqualDeep(peers[1].identity, try leader.memberIdentity(5));
+    try std.testing.expectError(error.Forbidden, follower.memberIdentity(4));
     try std.testing.expectEqualSlices(u64, &voters, try leader.checkpointVoters(42, leader.commitment, peers[0].identity, peers[1].identity));
     try std.testing.expectEqualSlices(u64, &voters, try follower.checkpointVoters(42, leader.commitment, peers[1].identity, peers[0].identity));
     var replaced = peers[0].identity;
@@ -1936,7 +1979,18 @@ test "managed cohort membership barriers bind the exact owner cut and both enrol
         callbacks: usize = 0,
         attempts: usize = 0,
         prior: [BarrierFrame.reply_size]u8 = undefined,
-        fault: enum { none, strip, extend, phase, key, operation, redirect, unavailable, replay, approval, envelope } = .none,
+        fault: enum { none, strip, extend, phase, key, operation, redirect, unavailable, replay, short_reply, approval, envelope, truncate_once, truncate_always } = .none,
+        first_frame: [BarrierFrame.request_size]u8 = undefined,
+        elapsed_ns: i96 = 0,
+
+        fn now(ptr: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            const self: *const @This() = @ptrCast(@alignCast(ptr.?));
+            return .{ .nanoseconds = self.elapsed_ns };
+        }
+
+        fn randomSecure(_: ?*anyopaque, bytes: []u8) std.Io.RandomSecureError!void {
+            return t.io.randomSecure(bytes);
+        }
 
         fn reject(_: *anyopaque, _: Identity, _: raft.runtime.transport_iface.PeerBatch) !void {
             return error.Forbidden;
@@ -1957,7 +2011,17 @@ test "managed cohort membership barriers bind the exact owner cut and both enrol
             try t.expectEqual(BarrierFrame.request_size, req.body.len);
             try t.expectEqual(BarrierFrame.reply_size, req.max_response_bytes.?);
             self.attempts += 1;
+            if (self.fault == .truncate_once or self.fault == .truncate_always) {
+                if (self.attempts == 1) {
+                    self.first_frame = req.body[0..BarrierFrame.request_size].*;
+                } else {
+                    try t.expectEqual(2, self.attempts);
+                    try t.expectEqualSlices(u8, &self.first_frame, req.body);
+                    try t.expectEqual(62, req.timeout_ms.?);
+                }
+            }
             if (self.fault == .replay) return response(a, 200, &self.prior);
+            if (self.fault == .short_reply) return response(a, 200, self.prior[0 .. BarrierFrame.reply_size - 1]);
             var frame: [BarrierFrame.request_size + 1]u8 = undefined;
             frame[0..BarrierFrame.request_size].* = req.body[0..BarrierFrame.request_size].*;
             frame[BarrierFrame.request_size] = 0;
@@ -1980,6 +2044,12 @@ test "managed cohort membership barriers bind the exact owner cut and both enrol
                 self.prior = reply.body[0..BarrierFrame.reply_size].*;
                 if (self.fault == .approval) reply.body[0] ^= 1;
                 if (self.fault == .envelope) reply.body[reply.body.len - 1] ^= 1;
+                if (self.fault == .truncate_always or (self.fault == .truncate_once and self.attempts == 1)) {
+                    // Lose the response after the voter signed it. Advance only
+                    // the leader's clock so scheduler delays cannot affect the test.
+                    self.elapsed_ns += 37 * std.time.ns_per_ms + std.time.ns_per_ms / 2;
+                    return error.UpstreamResponseTruncated;
+                }
             }
             return reply;
         }
@@ -2094,19 +2164,45 @@ test "managed cohort membership barriers bind the exact owner cut and both enrol
     follower.commitment[0] ^= 1;
     for ([_]@TypeOf(fixture.fault){ .strip, .extend, .phase, .key, .operation, .redirect }) |fault| {
         fixture.fault = fault;
+        const before = fixture.attempts;
         try t.expectError(error.CohortChannelRejected, leader.requestMembershipBarrier(executor, request, 100));
+        try t.expectEqual(before + 1, fixture.attempts);
     }
     try t.expectEqual(0, fixture.callbacks);
     fixture.fault = .none;
     const approved = try leader.requestMembershipBarrier(executor, request, 100);
     _ = try activation_proof.verify(request.barrier, voter, &pq[2].public, &approved);
     try t.expectEqual(1, fixture.callbacks);
-    for ([_]@TypeOf(fixture.fault){ .replay, .approval, .envelope }) |fault| {
+    for ([_]@TypeOf(fixture.fault){ .replay, .short_reply, .approval, .envelope }) |fault| {
         fixture.fault = fault;
+        const before = fixture.attempts;
         try t.expectError(error.Forbidden, leader.requestMembershipBarrier(executor, request, 100));
+        try t.expectEqual(before + 1, fixture.attempts);
     }
     fixture.fault = .unavailable;
+    const before_unavailable = fixture.attempts;
     try t.expectError(error.ReadUnavailable, leader.requestMembershipBarrier(executor, request, 100));
+    try t.expectEqual(before_unavailable + 1, fixture.attempts);
+
+    var clock = t.io.vtable.*;
+    clock.now = Fixture.now;
+    clock.randomSecure = Fixture.randomSecure;
+    leader.io = .{ .userdata = &fixture, .vtable = &clock };
+    fixture.fault = .truncate_once;
+    fixture.attempts = 0;
+    const recovered = try leader.requestMembershipBarrier(executor, request, 100);
+    _ = try activation_proof.verify(request.barrier, voter, &pq[2].public, &recovered);
+    try t.expectEqual(2, fixture.attempts);
+
+    fixture.fault = .truncate_always;
+    fixture.attempts = 0;
+    try t.expectError(error.UpstreamResponseTruncated, leader.requestMembershipBarrier(executor, request, 100));
+    try t.expectEqual(2, fixture.attempts);
+    // Half a millisecond remains. The transport requires whole milliseconds.
+    fixture.attempts = 0;
+    try t.expectError(error.UpstreamResponseTruncated, leader.requestMembershipBarrier(executor, request, 38));
+    try t.expectEqual(1, fixture.attempts);
+    leader.io = t.io;
     fixture.fault = .none;
     bad = request;
     bad.phase = .exit;
@@ -2129,9 +2225,16 @@ test "managed cohort peer envelopes enforce sender pins across open, accept, bat
         accepted: usize = 0,
         opens: usize = 0,
         fault: enum { none, strip_open, wrong_key, corrupt_accept, strip_batch, corrupt_batch, replay } = .none,
+        live: ?*Link = null,
+        heartbeat: ?raft.runtime.transport_iface.PeerBatch = null,
+        competing: bool = false,
+        blocked: usize = 0,
 
         fn accept(ptr: *anyopaque, _: Identity, batch: raft.runtime.transport_iface.PeerBatch) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            // A temporary learner accepts the pinned log prefix but cannot
+            // participate in ordinary Raft traffic until import.
+            if (self.competing) return error.Forbidden;
             try t.expectEqual(.heartbeat, batch.groups[0].messages[0].msg_type);
             self.accepted += 1;
         }
@@ -2151,6 +2254,17 @@ test "managed cohort peer envelopes enforce sender pins across open, accept, bat
             if (!open and self.fault == .corrupt_batch) bytes[bytes.len - 1] ^= 1;
             var reply = try self.follower.handle(a, incoming);
             errdefer reply.deinit(a);
+            if (open and !self.competing) if (self.live) |live| {
+                // Schedule a second, authenticated sender from the same
+                // voter between opening the channel and its first batch.
+                self.competing = true;
+                defer self.competing = false;
+                live.sendBatch(self.heartbeat.?) catch |err| switch (err) {
+                    error.CohortChannelUnavailable => self.blocked += 1,
+                    error.CohortChannelRejected => {},
+                    else => return err,
+                };
+            };
             if (open and self.fault == .corrupt_accept) reply.body[reply.body.len - 1] ^= 1;
             if (!open and self.fault == .replay) try t.expectError(error.ReplayedCohortBatch, self.follower.acceptEnvelope(bytes, false));
             return reply;
@@ -2228,6 +2342,28 @@ test "managed cohort peer envelopes enforce sender pins across open, accept, bat
     try leader.sendBatch(batch);
     try t.expectEqual(opens + 1, fixture.opens);
     try t.expectEqual(2, fixture.accepted);
+    try t.expectError(error.Forbidden, leader.reserveLearnerDelivery(5));
+    leader.membership_only = true;
+    follower.membership_only = true;
+    try t.expectError(error.Forbidden, leader.reserveLearnerDelivery(3));
+    try t.expectError(error.Forbidden, leader.reserveLearnerDelivery(7));
+    var transfer = leader;
+    var transfer_peers = peers;
+    transfer_peers[1].outbound = .{};
+    transfer.peers = &transfer_peers;
+    peers[1].outbound = .{};
+    fixture.live = &leader;
+    fixture.heartbeat = batch;
+    {
+        const delivery = try leader.reserveLearnerDelivery(batch.peer_id);
+        defer delivery.release();
+        try transfer.sendBatch(batch);
+    }
+    try t.expectEqual(1, fixture.blocked);
+    try t.expectEqual(3, fixture.accepted);
+    fixture.live = null;
+    try leader.sendBatch(batch);
+    try t.expectEqual(4, fixture.accepted);
     leader.max_bytes = Link.batch_overhead;
     try t.expectError(error.RequestTooLarge, leader.sendBatch(batch));
 }

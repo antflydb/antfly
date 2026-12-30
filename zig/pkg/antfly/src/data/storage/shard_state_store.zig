@@ -907,18 +907,48 @@ pub const GroupStateSnapshotStream = struct {
     first_entry_key: ?[]const u8,
     last_entry_key: ?[]const u8,
     native_primary: ?[]const u8 = null,
+    /// Present only while the receiver consumes a native body separately
+    /// from its range and projection controls. Never a synthetic byte slice.
+    streamed_native_size: ?u64 = null,
+    control_replay: ?ControlReplay = null,
+
+    /// Buffered projection readers return whole encoded records. A block is
+    /// borrowed only until the next refill, never beyond an iterator pass.
+    /// Positions are byte offsets in the original authenticated projection.
+    pub const ControlReplay = struct {
+        context: *anyopaque,
+        refill: *const fn (*anyopaque, usize) anyerror![]const u8,
+    };
+
+    pub fn hasNative(self: GroupStateSnapshotStream) bool {
+        return self.native_primary != null or self.streamed_native_size != null;
+    }
 
     pub const Iterator = struct {
         encoded: []const u8,
         pos: usize,
         finished: bool = false,
 
+        replay: ?ControlReplay = null,
+        offset: usize = 0,
+
+        fn needsRefill(self: Iterator) bool {
+            return self.replay != null and self.pos == self.encoded.len;
+        }
+
         pub fn next(self: *Iterator) !?AppliedDataKV {
             if (self.finished) return null;
+            if (self.needsRefill()) {
+                const source = self.replay.?;
+                self.offset = try std.math.add(usize, self.offset, self.pos);
+                self.encoded = try source.refill(source.context, self.offset);
+                self.pos = 0;
+            }
             if (self.pos >= self.encoded.len) return error.InvalidGroupStateSnapshot;
             const tag = self.encoded[self.pos];
             self.pos += 1;
             if (tag == 0) {
+                if (self.replay != null and self.pos != self.encoded.len) return error.InvalidGroupStateSnapshot;
                 self.finished = true;
                 return null;
             }
@@ -931,6 +961,26 @@ pub const GroupStateSnapshotStream = struct {
     };
 
     pub fn init(encoded: []const u8) !GroupStateSnapshotStream {
+        return parse(encoded, .complete);
+    }
+
+    /// The prefix ends immediately after the native length. The staging
+    /// owner must authenticate exactly that many bytes before installation.
+    pub fn initNativeProjection(prefix: []const u8) !GroupStateSnapshotStream {
+        return parse(prefix, .native_prefix);
+    }
+
+    /// The header stops after the empty entries list. Read controls from
+    /// authenticated blocks instead of keeping the receipt history resident.
+    pub fn initNativeReplay(header: []const u8, size: u64, replay: ControlReplay) !GroupStateSnapshotStream {
+        if (size == 0) return error.InvalidGroupStateSnapshot;
+        var result = try parse(header, .native_header);
+        result.streamed_native_size = size;
+        result.control_replay = replay;
+        return result;
+    }
+
+    fn parse(encoded: []const u8, comptime mode: enum { complete, native_prefix, native_header }) !GroupStateSnapshotStream {
         if (encoded.len < group_snapshot_magic.len + 1 or
             !std.mem.eql(u8, encoded[0..group_snapshot_magic.len], group_snapshot_magic) or
             (encoded[group_snapshot_magic.len] != group_snapshot_version and
@@ -955,16 +1005,27 @@ pub const GroupStateSnapshotStream = struct {
         }
         pos = entry_iterator.pos;
         const controls_pos = pos;
-        try skipSnapshotTerminatedEntries(encoded, &pos);
-        const native_primary: ?[]const u8 = if (encoded[group_snapshot_magic.len] == group_native_snapshot_version) blk: {
+        if (mode != .native_header) try skipSnapshotTerminatedEntries(encoded, &pos);
+        var native_primary: ?[]const u8 = null;
+        var streamed_native_size: ?u64 = null;
+        if (mode == .native_header) {
+            if (encoded[group_snapshot_magic.len] != group_native_snapshot_version or first_entry_key != null)
+                return error.InvalidGroupStateSnapshot;
+        } else if (encoded[group_snapshot_magic.len] == group_native_snapshot_version) {
             if (first_entry_key != null or encoded.len - pos < 8) return error.InvalidGroupStateSnapshot;
             const len = std.mem.readInt(u64, encoded[pos..][0..8], .little);
             pos += 8;
-            if (len == 0 or len != encoded.len - pos) return error.InvalidGroupStateSnapshot;
-            const value = encoded[pos..];
-            pos = encoded.len;
-            break :blk value;
-        } else null;
+            if (len == 0) return error.InvalidGroupStateSnapshot;
+            switch (mode) {
+                .complete => {
+                    if (len != encoded.len - pos) return error.InvalidGroupStateSnapshot;
+                    native_primary = encoded[pos..];
+                    pos = encoded.len;
+                },
+                .native_prefix => streamed_native_size = len,
+                .native_header => unreachable,
+            }
+        } else if (mode == .native_prefix) return error.InvalidGroupStateSnapshot;
         if (pos != encoded.len) return error.InvalidGroupStateSnapshot;
         return .{
             .encoded = encoded,
@@ -974,11 +1035,21 @@ pub const GroupStateSnapshotStream = struct {
             .first_entry_key = first_entry_key,
             .last_entry_key = last_entry_key,
             .native_primary = native_primary,
+            .streamed_native_size = streamed_native_size,
         };
     }
 
     pub fn entries(self: GroupStateSnapshotStream) Iterator {
         return .{ .encoded = self.encoded, .pos = self.entries_pos };
+    }
+
+    pub fn returnManifest(self: GroupStateSnapshotStream) !?return_receipts.Manifest {
+        var controls_it = self.controls();
+        while (try controls_it.next()) |control| {
+            if (std.mem.eql(u8, control.key, return_receipts.manifest_key))
+                return try return_receipts.Manifest.decode(control.value);
+        }
+        return null;
     }
 
     pub fn batchProtocolVersion(self: GroupStateSnapshotStream, group_id: u64) !u16 {
@@ -1008,7 +1079,7 @@ pub const GroupStateSnapshotStream = struct {
     }
 
     pub fn controls(self: GroupStateSnapshotStream) Iterator {
-        return .{ .encoded = self.encoded, .pos = self.controls_pos };
+        return .{ .encoded = self.encoded, .pos = self.controls_pos, .replay = self.control_replay };
     }
 };
 
@@ -1070,8 +1141,20 @@ pub fn decodeGroupStateSnapshotViewAlloc(alloc: std.mem.Allocator, encoded: []co
     };
 }
 
+/// Both fields own their bytes. A streamed receiver can inspect them after
+/// the control block is reused without replaying the projection for each
+/// lookup. Publication still validates the projection against the source.
+pub const ProjectionControls = struct {
+    protocol_version: u16,
+    return_manifest: ?return_receipts.Manifest,
+};
+
 pub fn validateGroupStateSnapshotStream(alloc: std.mem.Allocator, group_id: u64, snapshot: GroupStateSnapshotStream) !void {
-    try validateGroupStateSnapshotEntryBounds(
+    _ = try inspectGroupStateSnapshotStream(alloc, group_id, snapshot);
+}
+
+pub fn inspectGroupStateSnapshotStream(alloc: std.mem.Allocator, group_id: u64, snapshot: GroupStateSnapshotStream) !ProjectionControls {
+    const summary = try validateGroupStateSnapshotEntryBounds(
         alloc,
         group_id,
         snapshot.byte_range,
@@ -1079,8 +1162,9 @@ pub fn validateGroupStateSnapshotStream(alloc: std.mem.Allocator, group_id: u64,
         snapshot.last_entry_key,
         snapshot.controls(),
     );
-    const native_required = try snapshot.batchProtocolVersion(group_id) >= data_raft_protocol.batch_native_snapshot_protocol_version;
-    if (native_required != (snapshot.native_primary != null)) return error.InvalidGroupStateSnapshot;
+    const native_required = summary.protocol_version >= data_raft_protocol.batch_native_snapshot_protocol_version;
+    if (native_required != snapshot.hasNative()) return error.InvalidGroupStateSnapshot;
+    return summary;
 }
 
 pub fn installSnapshot(store: *docstore.DocStore, alloc: std.mem.Allocator, group_id: u64, encoded: []const u8) !void {
@@ -1097,7 +1181,7 @@ pub fn installSnapshotStreamIntoEmptyStore(
     snapshot: GroupStateSnapshotStream,
     external_metadata_writes: []const docstore.KVPair,
 ) !void {
-    if (snapshot.native_primary != null) return error.NativeSnapshotRequired;
+    if (snapshot.hasNative()) return error.NativeSnapshotRequired;
     try validateGroupStateSnapshotStream(alloc, group_id, snapshot);
 
     try installSnapshotProjectionIntoEmptyStore(store, alloc, group_id, snapshot, external_metadata_writes);
@@ -1193,7 +1277,7 @@ pub fn installNativeSnapshotStreamIntoEmptyStore(
     native_source: *docstore.DocStore,
     external_metadata_writes: []const docstore.KVPair,
 ) !void {
-    if (snapshot.native_primary == null) return error.InvalidGroupStateSnapshot;
+    if (!snapshot.hasNative()) return error.InvalidGroupStateSnapshot;
     try validateGroupStateSnapshotStream(alloc, group_id, snapshot);
     try installSnapshotProjectionIntoEmptyStore(store, alloc, group_id, snapshot, &.{});
     try reconcileAuthoritativeGroupDocumentsPaged(store, native_source, alloc, group_id, snapshot.byte_range, external_metadata_writes, 512, 4 * 1024 * 1024);
@@ -1238,6 +1322,8 @@ fn installSnapshotProjectionIntoEmptyStore(
             };
             writes[len] = .{ .key = control.key, .value = control.value };
             len += 1;
+            // putBatch borrows these views. Commit before a refill reuses them.
+            if (controls.needsRefill()) break;
         }
         if (len > 0) try store.putBatch(writes[0..len], &.{});
     }
@@ -1295,7 +1381,7 @@ pub fn validateGroupStateSnapshot(alloc: std.mem.Allocator, group_id: u64, snaps
         }
         previous_entry_key = entry.key;
     }
-    try validateGroupStateSnapshotEntryBounds(
+    _ = try validateGroupStateSnapshotEntryBounds(
         alloc,
         group_id,
         .{ .start = snapshot.byte_range.start, .end = snapshot.byte_range.end },
@@ -1312,17 +1398,21 @@ fn validateGroupStateSnapshotEntryBounds(
     first_entry_key: ?[]const u8,
     last_entry_key: ?[]const u8,
     controls_iterator: anytype,
-) !void {
+) !ProjectionControls {
     if (byte_range.start.len > 0 and byte_range.end.len > 0 and
         std.mem.order(u8, byte_range.start, byte_range.end) != .lt)
     {
         return error.InvalidGroupStateSnapshot;
     }
 
-    var state_entry: ?AppliedDataKV = null;
+    // Do not retain slices into a previous replay block.
+    var state: ?AppliedSplitState = null;
+    defer if (state) |value| freeSplitState(alloc, value);
     var sequence: ?u64 = null;
-    var acknowledgement_entry: ?AppliedDataKV = null;
-    var terminal_entry: ?AppliedDataKV = null;
+    var acknowledgement_bytes: [32]u8 = undefined;
+    var acknowledgement_len: usize = 0;
+    var terminal: ?AppliedSplitTerminal = null;
+    defer if (terminal) |value| freeSplitTerminal(alloc, value);
     var delta_count: u64 = 0;
     var max_delta_sequence: u64 = 0;
     var previous_control_order: ?u8 = null;
@@ -1334,7 +1424,7 @@ fn validateGroupStateSnapshotEntryBounds(
     var protocol_version: u16 = 0;
     var return_manifest: ?return_receipts.Manifest = null;
     var receipt_stream = return_receipts.Stream.init();
-    var prior_raft_receipt: ?[]const u8 = null;
+    var prior_raft_receipt: ?return_receipts.RaftKey = null;
     var controls = controls_iterator;
     while (try controls.next()) |control| {
         try validateGroupControlEntry(alloc, group_id, control);
@@ -1362,10 +1452,13 @@ fn validateGroupStateSnapshotEntryBounds(
         previous_control_order = control_order;
         switch (kind) {
             .raft_batch_protocol => protocol_version = std.mem.readInt(u16, control.value[0..2], .little),
-            .split_state => state_entry = control,
+            .split_state => state = decodeSplitStateAlloc(alloc, control.value) catch return error.InvalidGroupStateSnapshot,
             .delta_sequence => sequence = std.mem.readInt(u64, control.value[0..8], .little),
-            .acknowledgement => acknowledgement_entry = control,
-            .terminal => terminal_entry = control,
+            .acknowledgement => {
+                acknowledgement_len = control.value.len;
+                @memcpy(acknowledgement_bytes[0..acknowledgement_len], control.value);
+            },
+            .terminal => terminal = decodeSplitTerminalAlloc(alloc, control.value) catch return error.InvalidGroupStateSnapshot,
             .return_manifest => return_manifest = try return_receipts.Manifest.decode(control.value),
             .return_receipt => try receipt_stream.add(
                 (return_manifest orelse return error.InvalidGroupStateSnapshot).cut,
@@ -1376,10 +1469,10 @@ fn validateGroupStateSnapshotEntryBounds(
                 const manifest = return_manifest orelse return error.InvalidGroupStateSnapshot;
                 if (manifest.native_floor == null) return error.InvalidGroupStateSnapshot;
                 if (prior_raft_receipt) |key| {
-                    if (std.mem.order(u8, key, control.key) != .lt) return error.InvalidGroupStateSnapshot;
+                    if (std.mem.order(u8, &key, control.key) != .lt) return error.InvalidGroupStateSnapshot;
                 }
                 _ = try return_receipts.decodeRaftRecord(control.key, control.value, manifest.cut, std.math.maxInt(u64));
-                prior_raft_receipt = control.key;
+                prior_raft_receipt = control.key[0..@sizeOf(return_receipts.RaftKey)].*;
             },
             .merge_source => {},
             .merge_receiver => {},
@@ -1422,13 +1515,6 @@ fn validateGroupStateSnapshotEntryBounds(
         return error.InvalidGroupStateSnapshot;
     }
 
-    var state: ?AppliedSplitState = null;
-    defer if (state) |value| freeSplitState(alloc, value);
-    if (state_entry) |entry| state = decodeSplitStateAlloc(alloc, entry.value) catch return error.InvalidGroupStateSnapshot;
-    var terminal: ?AppliedSplitTerminal = null;
-    defer if (terminal) |value| freeSplitTerminal(alloc, value);
-    if (terminal_entry) |entry| terminal = decodeSplitTerminalAlloc(alloc, entry.value) catch return error.InvalidGroupStateSnapshot;
-
     const acknowledgement_identity: ?SplitAcknowledgementIdentity = if (state) |active| .{
         .transition_id = active.transition_id,
         .attempt_epoch = active.attempt_epoch,
@@ -1438,8 +1524,8 @@ fn validateGroupStateSnapshotEntryBounds(
         .attempt_epoch = completed.attempt_epoch,
         .destination_group_id = completed.destination_group_id,
     } else null;
-    const acknowledgement = if (acknowledgement_entry) |entry|
-        decodeSplitAcknowledgement(entry.value, acknowledgement_identity) catch return error.InvalidGroupStateSnapshot
+    const acknowledgement = if (acknowledgement_len != 0)
+        decodeSplitAcknowledgement(acknowledgement_bytes[0..acknowledgement_len], acknowledgement_identity) catch return error.InvalidGroupStateSnapshot
     else
         null;
 
@@ -1495,6 +1581,7 @@ fn validateGroupStateSnapshotEntryBounds(
             return error.InvalidGroupStateSnapshot;
         }
     }
+    return .{ .protocol_version = protocol_version, .return_manifest = return_manifest };
 }
 
 const return_receipts = @import("raft_return_receipts.zig");
@@ -1605,10 +1692,7 @@ fn validateGroupControlEntry(alloc: std.mem.Allocator, group_id: u64, entry: App
             defer progress.deinit();
             if (progress.value.receiver_group_id != group_id) return error.InvalidGroupStateSnapshot;
         },
-        .delta => |sequence| {
-            var delta = shard_mod.decodeSplitDeltaAlloc(alloc, sequence, entry.value) catch return error.InvalidGroupStateSnapshot;
-            defer shard_mod.freeDelta(alloc, &delta);
-        },
+        .delta => shard_mod.validateSplitDelta(entry.value) catch return error.InvalidGroupStateSnapshot,
     }
 }
 
@@ -3121,12 +3205,20 @@ pub fn appendOperationEffects(
         delta_deletes.deinit(alloc);
     }
 
+    var rows: DocumentEffects = .{ .alloc = alloc, .writes = writes, .deletes = deletes };
+    defer rows.index.deinit(alloc);
+    var deltas: DocumentEffects = .{ .alloc = alloc, .writes = &delta_writes, .deletes = &delta_deletes };
+    defer deltas.index.deinit(alloc);
     var merge_copy_allowed = true;
     var topology_index: ?u64 = null;
     var scoped_merge_copy = false;
     var topology_rejected = false;
     for (operations) |op| {
         if (topology_rejected and op != .topology_guard and op != .topology_end) continue;
+        if (op != .put and op != .delete) {
+            rows.invalidate();
+            deltas.invalidate();
+        }
         switch (op) {
             .topology_end => {
                 topology_rejected = false;
@@ -3245,19 +3337,9 @@ pub fn appendOperationEffects(
                     try merge_rows.requireKey(base, put.key);
                 try shard_mod.validateSplitAwareOwnership(byte_range, shard_split_state, put.key);
                 const state_key = try groupDocumentStoreKeyAlloc(alloc, group_id, put.key);
-                errdefer alloc.free(state_key);
-                removeOwnedWriteByKey(alloc, writes, state_key);
-                removeDeleteByKey(alloc, deletes, state_key);
-                const state_value = try alloc.dupe(u8, put.value);
-                errdefer alloc.free(state_value);
-                try writes.append(alloc, .{ .key = state_key, .value = state_value });
+                try rows.stage(state_key, put.value);
                 if (split_state != null and split_state.?.phase == .splitting) {
-                    removeOwnedWriteByKey(alloc, &delta_writes, state_key);
-                    removeDeleteByKey(alloc, &delta_deletes, state_key);
-                    try delta_writes.append(alloc, .{
-                        .key = try alloc.dupe(u8, state_key),
-                        .value = try alloc.dupe(u8, put.value),
-                    });
+                    try deltas.stage(try alloc.dupe(u8, state_key), put.value);
                 }
             },
             .delete => |key_to_delete| {
@@ -3275,14 +3357,9 @@ pub fn appendOperationEffects(
                     try merge_rows.requireKey(base, key_to_delete);
                 try shard_mod.validateSplitAwareOwnership(byte_range, shard_split_state, key_to_delete);
                 const state_key = try groupDocumentStoreKeyAlloc(alloc, group_id, key_to_delete);
-                errdefer alloc.free(state_key);
-                removeOwnedWriteByKey(alloc, writes, state_key);
-                removeDeleteByKey(alloc, deletes, state_key);
-                try deletes.append(alloc, state_key);
+                try rows.stage(state_key, null);
                 if (split_state != null and split_state.?.phase == .splitting) {
-                    removeOwnedWriteByKey(alloc, &delta_writes, state_key);
-                    removeDeleteByKey(alloc, &delta_deletes, state_key);
-                    try delta_deletes.append(alloc, try alloc.dupe(u8, state_key));
+                    try deltas.stage(try alloc.dupe(u8, state_key), null);
                 }
             },
             .set_range => |range| {
@@ -3792,6 +3869,90 @@ pub fn freeOwnedWrites(
 fn groupDocumentPrefixAlloc(alloc: std.mem.Allocator, group_id: u64) ![]u8 {
     return try std.fmt.allocPrint(alloc, "g:{d}:", .{group_id});
 }
+
+/// Keep the existing swap-remove order, including the order encoded into a
+/// split delta. Borrowed keys stay valid until their effect is displaced or
+/// a non-row operation takes ownership of the lists again.
+const DocumentEffects = struct {
+    const Location = union(enum) { write: usize, delete: usize };
+    const scan_limit = 32;
+
+    alloc: std.mem.Allocator,
+    writes: *std.ArrayListUnmanaged(docstore.OwnedKVPair),
+    deletes: *std.ArrayListUnmanaged([]u8),
+    index: std.StringHashMapUnmanaged(Location) = .empty,
+    scan_only: bool = false,
+
+    fn invalidate(self: *DocumentEffects) void {
+        if (self.index.count() != 0) self.index.clearRetainingCapacity();
+        self.scan_only = false;
+    }
+
+    fn indexExisting(self: *DocumentEffects) !void {
+        const count = self.writes.items.len + self.deletes.items.len;
+        if (count < scan_limit or self.scan_only or self.index.count() != 0) return;
+        try self.index.ensureTotalCapacity(self.alloc, @intCast(count));
+        for (self.writes.items, 0..) |pair, i| self.index.putAssumeCapacity(pair.key, .{ .write = i });
+        for (self.deletes.items, 0..) |key, i| self.index.putAssumeCapacity(key, .{ .delete = i });
+        // A caller can seed the overlay with repeated effects. Preserve the
+        // original remove-all semantics for the rest of that row sequence.
+        if (self.index.count() != count) {
+            self.index.clearRetainingCapacity();
+            self.scan_only = true;
+        }
+    }
+
+    fn displace(self: *DocumentEffects, prior: Location) void {
+        switch (prior) {
+            .write => |i| {
+                const removed = self.writes.swapRemove(i);
+                if (i < self.writes.items.len)
+                    self.index.getPtr(self.writes.items[i].key).?.* = .{ .write = i };
+                self.alloc.free(removed.key);
+                self.alloc.free(removed.value);
+            },
+            .delete => |i| {
+                const removed = self.deletes.swapRemove(i);
+                if (i < self.deletes.items.len)
+                    self.index.getPtr(self.deletes.items[i]).?.* = .{ .delete = i };
+                self.alloc.free(removed);
+            },
+        }
+    }
+
+    /// Consume key on every path. Reserve all storage before removing a
+    /// previous value so callers always own a valid, independently freeable list.
+    fn stage(self: *DocumentEffects, key: []u8, value: ?[]const u8) !void {
+        errdefer self.alloc.free(key);
+        const owned = if (value) |bytes| try self.alloc.dupe(u8, bytes) else null;
+        errdefer if (owned) |bytes| self.alloc.free(bytes);
+        if (owned != null) {
+            try self.writes.ensureUnusedCapacity(self.alloc, 1);
+        } else {
+            try self.deletes.ensureUnusedCapacity(self.alloc, 1);
+        }
+        try self.indexExisting();
+        if (self.index.count() != 0) {
+            const slot = try self.index.getOrPut(self.alloc, key);
+            if (slot.found_existing) {
+                slot.key_ptr.* = key;
+                self.displace(slot.value_ptr.*);
+            }
+            slot.value_ptr.* = if (owned != null)
+                .{ .write = self.writes.items.len }
+            else
+                .{ .delete = self.deletes.items.len };
+        } else {
+            removeOwnedWriteByKey(self.alloc, self.writes, key);
+            removeDeleteByKey(self.alloc, self.deletes, key);
+        }
+        if (owned) |bytes| {
+            self.writes.appendAssumeCapacity(.{ .key = key, .value = bytes });
+        } else {
+            self.deletes.appendAssumeCapacity(key);
+        }
+    }
+};
 
 fn removeOwnedWriteByKey(
     alloc: std.mem.Allocator,
@@ -4958,6 +5119,23 @@ test "shard state snapshot streams control spools within a fixed allocation budg
     try std.testing.expectEqual(@as(u64, 0), cancelled_output.fullCount());
 }
 
+test "shard state snapshot validates large split delta controls without allocating" {
+    const a = std.testing.allocator;
+    const key = try groupSplitDeltaKeyAlloc(a, 91, 7);
+    defer a.free(key);
+    const value = try a.alloc(u8, 256 * 1024);
+    defer a.free(value);
+    @memset(value, 'x');
+    const encoded = try shard_mod.encodeSplitDeltaAlloc(a, 123, &.{.{ .key = "row", .value = value }}, &.{"removed"});
+    defer a.free(encoded);
+    var empty = std.heap.FixedBufferAllocator.init(&.{});
+    try validateGroupControlEntry(empty.allocator(), 91, .{ .key = key, .value = encoded });
+    try std.testing.expectError(error.InvalidGroupStateSnapshot, validateGroupControlEntry(empty.allocator(), 91, .{
+        .key = key,
+        .value = encoded[0 .. encoded.len - 1],
+    }));
+}
+
 test "shard state snapshot round trips split control state" {
     var source_tmp = std.testing.tmpDir(.{});
     defer source_tmp.cleanup();
@@ -5160,6 +5338,64 @@ test "shard state store finalize split reclaims right-hand document range" {
     try std.testing.expectEqual(SplitTerminalOutcome.finalized, finalized.outcome);
 }
 
+test "shard state store indexed document effects preserve ordered replacement and ownership" {
+    const a = std.testing.allocator;
+    var writes: [2]std.ArrayListUnmanaged(docstore.OwnedKVPair) = .{ .empty, .empty };
+    var deletes: [2]std.ArrayListUnmanaged([]u8) = .{ .empty, .empty };
+    defer for (&writes, &deletes) |*w, *d| {
+        freeOwnedWrites(a, w);
+        for (d.items) |key| a.free(key);
+        d.deinit(a);
+    };
+    for (&writes, &deletes, 0..) |*w, *d, implementation| {
+        var rows: DocumentEffects = .{ .alloc = a, .writes = w, .deletes = d };
+        defer rows.index.deinit(a);
+        for (0..7) |round| {
+            rows.invalidate();
+            rows.scan_only = implementation == 0;
+            for (0..97) |i| {
+                const ordinal: u8 = @intCast((i * 17 + round) % 97);
+                const key = try a.dupe(u8, &.{ 0, 0xff, ordinal });
+                try rows.stage(key, if ((ordinal + round) % 3 == 0) null else &.{@intCast(round)});
+            }
+            if (implementation == 1) try std.testing.expectEqual(97, rows.index.count());
+        }
+        // A pre-existing duplicate must be removed even when it occurs
+        // across the two lists.
+        rows.invalidate();
+        const duplicate = w.items[0].key;
+        try d.append(a, try a.dupe(u8, duplicate));
+        try rows.stage(try a.dupe(u8, duplicate), null);
+        try std.testing.expect(rows.scan_only);
+        try std.testing.expectEqual(97, w.items.len + d.items.len);
+    }
+    try std.testing.expectEqualDeep(writes[0].items, writes[1].items);
+    try std.testing.expectEqualDeep(deletes[0].items, deletes[1].items);
+}
+
+test "shard state store indexed document effects clean up partial split staging" {
+    const Runner = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var writes: std.ArrayListUnmanaged(docstore.OwnedKVPair) = .empty;
+            defer freeOwnedWrites(a, &writes);
+            var deletes: std.ArrayListUnmanaged([]u8) = .empty;
+            defer {
+                for (deletes.items) |key| a.free(key);
+                deletes.deinit(a);
+            }
+            var rows: DocumentEffects = .{ .alloc = a, .writes = &writes, .deletes = &deletes };
+            defer rows.index.deinit(a);
+            for (0..DocumentEffects.scan_limit + 8) |i| {
+                const key = try a.dupe(u8, &.{@intCast(i)});
+                try rows.stage(key, if (i % 2 == 0) null else "value");
+            }
+            try rows.stage(try a.dupe(u8, &.{1}), null);
+            try rows.stage(try a.dupe(u8, &.{0}), "changed");
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+}
+
 test "shard state store records and replays split deltas" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -5231,6 +5467,30 @@ test "shard state store records and replays split deltas" {
     try std.testing.expectEqual(@as(usize, 1), copied_state.len);
     try std.testing.expectEqualStrings("doc:c", copied_state[0].key);
     try std.testing.expectEqualStrings("left-2", copied_state[0].value);
+
+    // A flush consumes one delta but leaves the raw overlay live. Reuse
+    // every key in a different role after the boundary.
+    var keys: [48][6]u8 = undefined;
+    var bulk: [keys.len * 2 + 2]DataOperation = undefined;
+    for (&keys, 0..) |*key, i| {
+        key.* = "doc:d0".*;
+        key[5] = @intCast(i);
+        bulk[i] = .{ .put = .{ .key = key, .value = @constCast("first") } };
+        bulk[keys.len + 1 + i] = .{ .delete = key };
+    }
+    bulk[keys.len] = .{ .flush_split_delta = 2 };
+    bulk[bulk.len - 1] = .{ .flush_split_delta = 3 };
+    try appendOperationEffects(&src, std.testing.allocator, 41, &bulk, &writes, &deletes);
+    try putOwnedBatch(&src, std.testing.allocator, writes.items, deletes.items);
+    const page = try listDeltasAfter(&src, std.testing.allocator, 41, 1);
+    defer shard_mod.freeDeltas(std.testing.allocator, page);
+    try std.testing.expectEqual(2, page.len);
+    try std.testing.expectEqual(keys.len, page[0].writes.len);
+    try std.testing.expectEqual(0, page[0].deletes.len);
+    try std.testing.expectEqual(0, page[1].writes.len);
+    try std.testing.expectEqual(keys.len, page[1].deletes.len);
+    for (page[0].writes, page[1].deletes) |write, key|
+        try std.testing.expectEqualStrings(write.key, key);
 }
 
 test "shard state store captures right-hand split handoff and filters delta catch-up" {
@@ -5352,11 +5612,12 @@ test "shard state store captures right-hand split handoff and filters delta catc
     try std.testing.expectEqualStrings("right-2", dst_state[1].value);
 }
 
-test "graph batch34 replay requires durable serving floor and cold owners reject unsupported floors" {
+test "graph transaction protocol replay requires durable serving floor and cold owners reject unsupported floors" {
     const a = std.testing.allocator;
+    const required = data_raft_protocol.batch_graph_transaction_protocol_version;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/graph34-floor", .{tmp.sub_path}, 0);
+    const path = try std.fmt.allocPrintSentinel(a, ".zig-cache/tmp/{s}/graph-txn-floor", .{tmp.sub_path}, 0);
     defer a.free(path);
     {
         var store = try docstore.DocStore.open(a, path.ptr, .{});
@@ -5368,11 +5629,11 @@ test "graph batch34 replay requires durable serving floor and cold owners reject
             for (deletes.items) |key| a.free(key);
             deletes.deinit(a);
         }
-        const missing = [_]DataOperation{ .{ .require_raft_batch_protocol = .{ .version = 34 } }, .{ .put = .{ .key = @constCast("a"), .value = @constCast("{}") } } };
+        const missing = [_]DataOperation{ .{ .require_raft_batch_protocol = .{ .version = required } }, .{ .put = .{ .key = @constCast("a"), .value = @constCast("{}") } } };
         try std.testing.expectError(error.UnsupportedBatchProtocolVersion, appendOperationEffects(&store, a, 91, &missing, &writes, &deletes));
         try std.testing.expectEqual(@as(usize, 0), writes.items.len);
-        const activate = [_]DataOperation{.{ .set_raft_batch_protocol = 34 }};
-        if (data_raft_protocol.batch_protocol_version < 34) {
+        const activate = [_]DataOperation{.{ .set_raft_batch_protocol = required }};
+        if (data_raft_protocol.batch_protocol_version < required) {
             try std.testing.expectError(error.InvalidRaftBatchProtocolVersion, appendOperationEffects(&store, a, 91, &activate, &writes, &deletes));
             try std.testing.expectEqual(@as(usize, 0), writes.items.len);
             const key = try groupRaftBatchProtocolKeyAlloc(a, 91);
@@ -5380,7 +5641,7 @@ test "graph batch34 replay requires durable serving floor and cold owners reject
             var value: [2]u8 = undefined;
             // Deliberate stored future-version corruption exercises the real
             // cold reader; it grants no admitted activation or write success.
-            std.mem.writeInt(u16, &value, 34, .little);
+            std.mem.writeInt(u16, &value, required, .little);
             try store.put(key, &value);
         } else {
             try appendOperationEffects(&store, a, 91, &activate, &writes, &deletes);
@@ -5398,10 +5659,10 @@ test "graph batch34 replay requires durable serving floor and cold owners reject
     }
     var cold = try docstore.DocStore.open(a, path.ptr, .{});
     defer cold.close();
-    if (data_raft_protocol.batch_protocol_version < 34) {
+    if (data_raft_protocol.batch_protocol_version < required) {
         try std.testing.expectError(error.InvalidRaftBatchProtocolVersion, currentRaftBatchProtocolVersion(&cold, a, 91));
     } else {
-        try std.testing.expectEqual(@as(u16, 34), try currentRaftBatchProtocolVersion(&cold, a, 91));
+        try std.testing.expectEqual(required, try currentRaftBatchProtocolVersion(&cold, a, 91));
         const key = try groupDocumentStoreKeyAlloc(a, 91, "a");
         defer a.free(key);
         const value = try cold.get(a, key);

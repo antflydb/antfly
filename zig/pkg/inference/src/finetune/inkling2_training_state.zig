@@ -94,6 +94,7 @@ pub const ExpertActivity = struct {
 };
 
 test "QAT expert coverage survives idle updates and resume and rejects invalid history" {
+    try built_architectures.skipUnless(.inkling2);
     var stats: ExpertActivity = .{};
     try stats.observe(0, 0);
     try stats.observe(15, 0);
@@ -167,3 +168,5 @@ pub fn checkpointHex(prefix: Hasher) [64]u8 {
     hash.final(&digest);
     return std.fmt.bytesToHex(digest, .lower);
 }
+
+const built_architectures = @import("../architectures/built.zig");

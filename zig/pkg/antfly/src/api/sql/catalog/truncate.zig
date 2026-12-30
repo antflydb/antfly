@@ -655,7 +655,8 @@ fn recoverNativeLossObserved(server: *server_mod.ApiHttpServer, backing: std.mem
     const key = std.fmt.bytesToHex(operation_digest, .lower);
     const idempotency_namespace = "native-unlogged-recovery";
     const job_id = try jobs.jobIdForIdempotency(backing, idempotency_namespace, &key);
-    if (try server.restore_job_store.load(backing, job_id)) |existing| {
+    const control = try server.restoreAdmissionControl(input);
+    if (try server.restore_job_store.loadAssigned(backing, job_id, control.owner)) |existing| {
         diagnoseNativeResetJob(backing, existing);
         backing.free(existing);
         diagnostic_stage.* = .existing_job;
@@ -778,6 +779,17 @@ fn recoverNativeLossObserved(server: *server_mod.ApiHttpServer, backing: std.mem
         const columns = try std.json.parseFromSliceLeaky(@import("antfly_local_sources").system_catalog_column_identities.State, a, captured.relation.source.value.table.column_identities_json orelse return error.CatalogGenerationChanged, .{});
         try stages.prepareTargetTriggersAlloc(a, target, .{ .source_schema_json = before.schema_json, .source_columns = columns, .destination_incarnation = incarnation });
     }
+    // Carry only the approved drop intent across a lost native image.
+    // Recompute its physical owner and UNIQUE generations after all column,
+    // trigger and sequence substitutions, before freezing the plan digest.
+    for (selected, with_sequences) |before, *target| {
+        const captured = try loadRecoveryCapture(server, a, context, &captures, .{ .table_id = before.table_id, .expected_revision = revision });
+        if (captured.drop_preparation) |intent| {
+            if (target.native_reset == null or target.ranges.len != 1) return error.SqlRelationOwnerChanged;
+            target.native_drop_settlement = intent.settlement;
+            target.table.relational_retirement_json = try @import("../../../metadata/sql/relation_lifecycle/lost_native_settlement.zig").freshDrop(a, before, target.table, target.ranges[0], intent.target_schema_json);
+        }
+    }
     try stages.prepareEmptyGenerationHandoffMappingsAlloc(a, with_sequences);
     try stages.prepareNativeLossGenerationsAlloc(a, with_sequences);
     const parents = try buildRecoveryExternalParents(server, context, a, snapshot, selected, with_sequences, id);
@@ -790,7 +802,7 @@ fn recoverNativeLossObserved(server: *server_mod.ApiHttpServer, backing: std.mem
     // No native image has been opened and no user SQL effect has occurred.
     // The existing metadata job admission rechecks all lost epochs, closure,
     // catalog revision and native capabilities before loss fence publication.
-    const admission = try server.restore_job_store.startRecoverableObserved(a, .{ .scope = .cluster, .source_kind = .empty_generation, .backup_id = &std.fmt.bytesToHex(digest, .lower), .location = location, .connection = "internal", .restore_mode = "overwrite", .table_names = names, .idempotency_namespace = idempotency_namespace, .idempotency_key = &key, .destination_authorization_principal = "", .generation_plan_json = try std.json.Stringify.valueAlloc(a, plan, .{}) }, true, null);
+    const admission = try server.restore_job_store.startControlled(a, .{ .scope = .cluster, .source_kind = .empty_generation, .backup_id = &std.fmt.bytesToHex(digest, .lower), .location = location, .connection = "internal", .restore_mode = "overwrite", .table_names = names, .idempotency_namespace = idempotency_namespace, .idempotency_key = &key, .destination_authorization_principal = "", .generation_plan_json = try std.json.Stringify.valueAlloc(a, plan, .{}) }, true, control);
     if (comptime @import("builtin").mode == .debug) {
         const Once = struct {
             var outcomes: std.atomic.Value(u8) = .init(0);

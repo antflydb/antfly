@@ -216,6 +216,7 @@ fn compactRelativeLayout(sequence: usize, buckets: u32, maximum: usize) ?Compact
 }
 
 test "GLiNER FP32 attention boundary compact rows preserve every bucket" {
+    try built_architectures.skipUnless(.gliner);
     for ([_]usize{ 1, 31, 128, 129, 511, 512 }) |sequence| {
         const compact = compactRelativeLayout(sequence, 256, 512).?;
         try std.testing.expect(compact.rows > 0 and compact.rows <= 512 and compact.rows % 32 == 0);
@@ -430,3 +431,5 @@ pub fn encodeDevice(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator,
     math.traceStage(.routing, routing_started_ns);
     return .{ .math = math, .prepared = prepared, .hidden_states = hidden, .text_states = text, .query_states = queries, .classification_states = classification, .parent_states = parents, .relation_query_states = relation_states, .text_lengths = lengths, .relation_routes = relation_routes, .relation_width = relation_width, .relation_query_dim = resource_plan.native.relation_query_dim };
 }
+
+const built_architectures = @import("../../architectures/built.zig");

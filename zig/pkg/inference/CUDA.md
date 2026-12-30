@@ -546,7 +546,7 @@ Use this layout:
 | `pkg/inference/src/ops/cuda/kernels.zig` | Embedded PTX/fatbin module loading and diagnostics |
 | `pkg/inference/src/ops/cuda/quant.zig` | GGUF format descriptors for CUDA |
 | `pkg/inference/src/ops/cuda/cuda_compute.zig` | `ComputeBackend` implementation |
-| `pkg/inference/src/ops/cuda/families/<family>/` | Model-family dispatch and `State`; Qwen3.5 checkpoints (LightOnOCR, GLiDE) under `families/qwen35/` |
+| `pkg/inference/src/ops/cuda/families/<family>/` | Model-family dispatch and `State`; Qwen3.5 checkpoints (LightOnOCR, Perplexity Decider) under `families/qwen35/` |
 | `pkg/inference/src/ops/cuda/gated_delta_core.zig` | Gated DeltaNet linear-attention core shared by Qwen3.5 models |
 | `pkg/inference/src/ops/cuda/kernels/*.cu` | Developer kernel sources |
 | `pkg/inference/src/ops/cuda/artifacts/*.ptx` | Checked-in portable PTX |
@@ -567,8 +567,7 @@ Build flags:
 
 Use `scripts/regen-cuda-artifacts.sh --check` to verify CUDA artifacts and
 `scripts/regen-cuda-artifacts.sh --write` to update them. Set `NVCC` or
-`CUDA_HOME` for CUDA 13.2.86. For `--all` (the default) and `--sm89`, also set
-`GLINER_NVCC` to the CUDA 13.2.78 compiler for the GLiNER cubins. The script
+`CUDA_HOME` for CUDA 13.2.86. The script
 verifies portable PTX ISA `9.2` and `.target sm_75`, supported SM targets in the
 fatbin, and required CUDA symbols before updating checked-in artifacts. CUDA-enabled CI may verify checked-in artifact freshness, but normal
 CI should not need CUDA.

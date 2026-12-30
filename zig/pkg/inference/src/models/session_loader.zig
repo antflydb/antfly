@@ -307,7 +307,7 @@ fn loadPreferredWithArtifactsImpl(
     // MissingRequiredWeights, and callers were being told the file did not exist.
     var first_err: ?anyerror = null;
     var laya_resident_attempted = false;
-    const laya_candidate = man.hasCapability("typed_decisions") and !man.glide_declared;
+    const laya_candidate = man.hasCapability("typed_decisions") and !man.decider_declared;
     const laya_packed = laya_candidate and session_factory.isPackedLayaModel(allocator, construction_root);
     for (effective_backends) |backend| {
         if (source_session_manager.gliner_cuda_precision != null and backend != .cuda) continue;
@@ -334,18 +334,10 @@ fn loadPreferredWithArtifactsImpl(
             rememberPreferredLoadError(&first_err, error.A4bRequiresGpu);
             continue;
         }
-        // GLiDE decoders require Metal or CUDA. Skip CPU backends before artifact
+        // Decider requires Metal or CUDA. Skip CPU backends before artifact
         // verification and load admission reserve their weights.
-        if (man.decider_joint and backend != .cuda and backend != .metal) {
-            rememberPreferredLoadError(&first_err, error.UnsupportedGlideBackend);
-            continue;
-        }
-        if (man.glide_midloop and backend != .cuda) {
-            rememberPreferredLoadError(&first_err, error.UnsupportedGlideLoopedCheckpoint);
-            continue;
-        }
-        if (man.glide_declared and man.glide_backbone == .decoder and backend != .metal and backend != .cuda) {
-            rememberPreferredLoadError(&first_err, error.GlideDecoderRequiresGpu);
+        if (man.decider_declared and backend != .metal and backend != .cuda) {
+            rememberPreferredLoadError(&first_err, error.DeciderRequiresGpu);
             continue;
         }
         if (source_session_manager.kernel_jit.mode.failClosed() and
@@ -791,10 +783,9 @@ pub const ComponentConstruction = struct {
         }
         if (man.nativeCompanionPath()) |path| try self.artifacts().verifyPath(path);
         if (adapter) |selected| try self.artifacts().verifyPath(selected.weights);
-        if (man.glide_declared) if (man.config_path) |config| if (std.fs.path.dirname(config)) |root| {
-            const glide_mod = @import("glide.zig");
-            const files = [_][]const u8{ glide_mod.readout_file, glide_mod.decision_config_file, glide_mod.joint_config_file };
-            for (files[0..if (man.decider_joint) @as(usize, 3) else 2]) |name| {
+        if (man.decider_declared) if (man.config_path) |config| if (std.fs.path.dirname(config)) |root| {
+            const decider_mod = @import("decider.zig");
+            for ([_][]const u8{ decider_mod.readout_file, decider_mod.decision_config_file, decider_mod.joint_config_file }) |name| {
                 const path = try std.fs.path.join(self.artifacts().allocator, &.{ root, name });
                 defer self.artifacts().allocator.free(path);
                 try self.artifacts().verifyPath(path);

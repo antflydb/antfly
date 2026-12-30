@@ -15,6 +15,20 @@
 
 const std = @import("std");
 
+/// A definite definition rejection is safe to surface to the caller. Its
+/// identity must survive forwarding so it cannot turn into a retryable CAS race.
+pub const definition_conflicts = [_]anyerror{
+    error.IndexReferencedByAlias,
+    error.IndexAliasGraphConflict,
+    error.EnrichmentInUse,
+    error.PrivacyManagedGraph,
+    error.PrivacyUnknownArtifactSource,
+};
+
+pub fn isDefinitionConflict(err: anyerror) bool {
+    return std.mem.indexOfScalar(anyerror, &definition_conflicts, err) != null;
+}
+
 pub const TableMutationKind = enum {
     create_table,
     drop_table,
@@ -25,6 +39,7 @@ pub const ForwardedTableMutation = struct {
     kind: TableMutationKind,
     table_name: []const u8,
     expected_table_id: ?u64 = null,
+    creation_fence: ?@import("topology_protocol.zig").CreationFence = null,
     definition_json: ?[]const u8 = null,
 };
 
@@ -69,6 +84,7 @@ pub const Routes = struct {
     pub const group_placement_prefix = "/metadata/v1/groups/";
     pub const group_placement_suffix = "/placement";
     pub const internal_reallocate = "/internal/v1/reallocate";
+    pub const reallocation_upgrade_required = "metadata voter upgrade required";
     pub const internal_nodes = "/internal/v1/nodes";
     pub const internal_nodes_prefix = "/internal/v1/nodes/";
     pub const internal_node_shutdown_suffix = "/shutdown";
@@ -118,6 +134,7 @@ pub const Routes = struct {
     pub const raft_mutation_outcome_committed_superseded = "committed-superseded-v1";
     pub const raft_mutation_outcome_committed_repair_required = "committed-repair-required-v1";
     pub const table_mutation_error_header = "X-Antfly-Table-Mutation-Error";
+    pub const table_creation_receipt_header = "X-Antfly-Table-Creation-Receipt";
     pub const table_mutation_error_constraint_retirement = "constraint-retirement-required-v1";
     pub const table_mutation_error_extension_owned = "extension-owned-v1";
     pub const table_mutation_error_artifact_dependency = "artifact-dependency-v1";

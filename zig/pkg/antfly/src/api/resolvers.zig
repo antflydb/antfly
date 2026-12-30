@@ -1867,7 +1867,9 @@ test "resolver curation HTTP policy pages share immutable profile references and
     for (aliases, 0..) |*alias, i| alias.* = .{ .key = try std.fmt.allocPrint(a, "entity/noise-{d}", .{i}), .target = "entity/hub" };
     const cfg: Config = .{ .name = "r", .table = "entities", .key_template = "entity/{{_key}}", .source_artifact = "kg", .resolution_artifact = "resolved", .aliases = aliases, .namespace_curation_table_id = 1 };
     const Source = struct {
-        vtable: struct { supports_resolver_authority: bool = true } = .{},
+        pub fn supports(_: *const @This(), comptime feature: @import("../metadata/catalog_capabilities.zig").Feature) bool {
+            return feature == .resolver_authority;
+        }
         pages: usize = 0,
         references: usize = 0,
         text_pages: usize = 0,
@@ -2193,7 +2195,9 @@ test "resolver curation HTTP namespace edits preserve resolver-shaped proposal e
 test "resolver curation progress shares catalog and status reads across namespace consumers" {
     const Snapshot = @import("../metadata/api.zig").AdminSnapshot;
     const Source = struct {
-        vtable: struct { supports_resolver_catalog_read: bool = false } = .{},
+        pub fn supports(_: *const @This(), comptime _: @import("../metadata/catalog_capabilities.zig").Feature) bool {
+            return false;
+        }
         reads: usize = 0,
         snapshot: Snapshot,
         pub fn systemCatalog(_: *@This(), _: std.mem.Allocator, _: operation.RequestContext, _: anytype) ![]u8 {
@@ -2274,7 +2278,9 @@ test "resolver curation HTTP plans static absorbed releases without unrelated al
 test "resolver curation progress observes source tables with bounded parallel ownership" {
     const Snapshot = @import("../metadata/api.zig").AdminSnapshot;
     const Source = struct {
-        vtable: struct { supports_resolver_catalog_read: bool = false } = .{},
+        pub fn supports(_: *const @This(), comptime _: @import("../metadata/catalog_capabilities.zig").Feature) bool {
+            return false;
+        }
         reads: std.atomic.Value(usize) = .init(0),
         snapshot: Snapshot,
         pub fn systemCatalog(_: *@This(), _: std.mem.Allocator, _: operation.RequestContext, _: anytype) ![]u8 {
@@ -2432,7 +2438,9 @@ test "resolver curation HTTP dense consumer admission is linear and scoped cuts 
 test "resolver curation progress without wait selects retired owner proofs and never builds runtime snapshots" {
     const Snapshot = @import("../metadata/api.zig").AdminSnapshot;
     const Source = struct {
-        vtable: struct { supports_resolver_catalog_read: bool = false } = .{},
+        pub fn supports(_: *const @This(), comptime _: @import("../metadata/catalog_capabilities.zig").Feature) bool {
+            return false;
+        }
         snapshot: Snapshot,
         pub fn systemCatalog(_: *@This(), _: std.mem.Allocator, _: operation.RequestContext, _: anytype) ![]u8 {
             return error.UnsupportedOperation;
@@ -2602,7 +2610,9 @@ test "resolver curation HTTP query policy chunks large mention and candidate set
     defer arena.deinit();
     const a = arena.allocator();
     const Source = struct {
-        vtable: struct { supports_resolver_authority: bool = true } = .{},
+        pub fn supports(_: *const @This(), comptime feature: @import("../metadata/catalog_capabilities.zig").Feature) bool {
+            return feature == .resolver_authority;
+        }
         calls: usize = 0,
         seeds: usize = 0,
         texts: usize = 0,
@@ -2651,7 +2661,9 @@ test "resolver curation HTTP profiles are grouped once across many namespaces" {
 test "resolver curation HTTP entity progress bounds results and fences heads catalog and authorization" {
     const Snapshot = @import("../metadata/api.zig").AdminSnapshot;
     const Source = struct {
-        vtable: struct { supports_resolver_catalog_read: bool = true, supports_resolver_authority: bool = true } = .{},
+        pub fn supports(_: *const @This(), comptime feature: @import("../metadata/catalog_capabilities.zig").Feature) bool {
+            return feature == .resolver_catalog_read or feature == .resolver_authority;
+        }
         head_calls: usize = 0,
         drift: bool = false,
         pub fn systemCatalog(self: *@This(), a: std.mem.Allocator, _: operation.RequestContext, call: @import("../system_catalog/server_call.zig").Call) ![]u8 {
@@ -2724,7 +2736,10 @@ test "resolver curation HTTP native entity responses share absorbed outcomes wit
     const Snapshot = @import("../metadata/api.zig").AdminSnapshot;
     const Table = @import("../metadata/table_manager.zig").TableRecord;
     const Source = struct {
-        vtable: struct { supports_resolver_authority: bool = true, supports_resolver_catalog_read: bool = true, system_catalog: ?*const anyopaque = null } = .{},
+        pub fn supports(_: *const @This(), comptime feature: @import("../metadata/catalog_capabilities.zig").Feature) bool {
+            return feature == .resolver_catalog_read or feature == .resolver_authority;
+        }
+        vtable: struct { system_catalog: ?*const anyopaque = null } = .{},
         count: usize,
         certified: bool,
         consumer_rows: usize = 0,
@@ -2816,7 +2831,10 @@ test "resolver curation HTTP proposal admission uses point receipts and warm mem
     const Snapshot = @import("../metadata/api.zig").AdminSnapshot;
     const Table = @import("../metadata/table_manager.zig").TableRecord;
     const Source = struct {
-        vtable: struct { supports_resolver_authority: bool = true, supports_resolver_catalog_read: bool = true, system_catalog: ?*const anyopaque = null } = .{},
+        pub fn supports(_: *const @This(), comptime feature: @import("../metadata/catalog_capabilities.zig").Feature) bool {
+            return feature == .resolver_catalog_read or feature == .resolver_authority;
+        }
+        vtable: struct { system_catalog: ?*const anyopaque = null } = .{},
         selected: ?resolver.curation.Proposal = null,
         point_reads: usize = 0,
         membership_reads: usize = 0,

@@ -164,9 +164,9 @@ The same three-by-three fixture can launch dedicated server executables and
 use the focused CLI to enroll store roots. From the Zig directory:
 
 ```bash
-zig build runtime-artifact -Dstrip=true -Druntime-artifact-role=metadata
-zig build runtime-artifact -Dstrip=true -Druntime-artifact-role=data
-zig build runtime-artifact -Dstrip=true -Druntime-artifact-role=cli
+zig build runtime-artifact -Dstrip=true -Dlocal-inference=false -Druntime-artifact-role=metadata
+zig build runtime-artifact -Dstrip=true -Dlocal-inference=false -Druntime-artifact-role=data
+zig build runtime-artifact -Dstrip=true -Dlocal-inference=false -Druntime-artifact-role=cli
 
 ANTFLY_E2E_QUEPAXA=1 \
   ANTFLY_E2E_METADATA_BIN=zig-out/bin/antfly-metadata \
@@ -201,6 +201,12 @@ Hot standby waits for remote apply and verifies the document state after a
 fenced promotion. A separate force-promotion case verifies that the applied
 prefix survives while a locally committed write awaiting remote
 acknowledgement stays absent.
+
+The catalog agent job cases also restart a majority without the admitting
+worker. Set `shared_bootstrap_admin=True` when a scenario requires the same
+admin account across nodes. The fixture provisions one fresh account
+identifier for that cluster. With separate bootstrap accounts, even the
+same username and password cannot read, cancel or advance the original job.
 
 Approved PR CI dispatches its workflow from the default branch, then checks out
 the PR revision. Changes to the lane matrix or runner-local temporary directory
@@ -502,7 +508,8 @@ root. The runner launches fresh Raft/Raft and QuePaxa/QuePaxa clusters for
 each scenario. Keep the selected executable unchanged throughout the run.
 
 ```bash
-(cd zig && python3 tools/run_bounded_zig_build.py -- build antfly -Dstrip=true)
+(cd zig && python3 tools/run_bounded_zig_build.py -- build antfly \
+  -Dstrip=true -Dlocal-inference=false)
 cd zig/e2e/antfly
 uv run --with PyYAML python replication_matrix.py \
   --binary ../../zig-out/bin/antfly --report ../../.zig-cache/replication-matrix.json
@@ -518,6 +525,13 @@ The catalog lifecycle scenario requires seven metadata operations and four
 data gateway operations on both engines. Exercising a route only through
 one listener cannot satisfy the other listener's check.
 
+The [artifact model replacement tests](test_distributed_artifact_replay.py)
+require both engines to accept a model change through the data gateway
+and advance its reprocessing job. The base case restarts the accepting
+gateway mid-job and checks the saved progress of all three shards.
+The recovery suite also checks a dependent artifact and a PDF reader
+whose in-flight result is superseded by a newer document.
+
 The runner atomically replaces the report at startup and after each teardown.
 Only passing cases contribute observations. During the run, `matrix.passed`
 stays false and `matrix.pytest_exit_code` is null. An interruption leaves
@@ -532,21 +546,62 @@ library and add `--include-recovery` to the same command. This also runs
 [additional paired workflows](replication_recovery_matrix.txt) covering PDF region
 recovery after a cold restart, replay after a terminal PDF failure, three-shard
 chunk search, vector replacement, embedding indexes created before and after
-chunking, grouped sources, foreign keys, row policies,
+chunking, grouped sources, foreign keys, cancellation before and after
+child provisioning with a voter offline, row policies,
 credential-filtered document projections after revocation and restart,
 schema publication with a lost reply or coordinator crash, SQL extension
 loading, SQL population and lock recovery, collation rename, security
 labels, role grants and revocation, publication capture, schema evolution,
 guarded document views, materialized views, catalog lifecycle, temporary
 table isolation after an owner crash, catalog failover during TEMP close,
-rolling restarts and tenant isolation. The online merge scenarios interrupt
+rolling restarts and tenant isolation. The table creation scenarios drop a
+successful catalog reply. The gateway must confirm the original physical
+binding or report an unknown outcome if the observation is unavailable.
+Neither case allows resubmission. Both recover the original table ID on a
+cold quorum without the responding metadata process.
+
+The [partition tests](test_relational_integrity_recovery.py) create an
+UNLOGGED child under either an UNLOGGED or a replicated parent. The fault
+case blocks the new child's provisioning receipt after DDL admission and
+reopens two metadata voters on their original disks. Recovery must finish
+the reservation with the original table ID. A second gateway then checks
+constraint readiness, rejects a missing foreign key, inserts a valid row
+and reads both rows through the parent. The data owner stays up throughout
+these catalog restarts. A separate owner-crash case verifies that UNLOGGED
+data resets when its owner loses the active generation.
+
+The online merge scenarios interrupt
 snapshot transfer with an active graph index or a DAG whose cycle authority
 is on the receiver or a third shard. The foreign-key cases check retained
 references after owner crashes and a lost release reply. Donor-owned DAG
 authority and five-voter recovery run separately in the QuePaxa suite.
-The changefeed cases check expiry
-after losing the catalog worker and distinguish a delayed quota report
-from confirmed storage pressure.
+The generated DAG cases check cycle rejection, repaired output and visibility
+after a cold majority restart on one and two shards. Native and portable
+backups exercise lost shard, pin and release replies and owner crashes during
+freeze, export and release. The changefeed cases check published restores,
+replay after a cold restart and expiry after losing the catalog worker.
+They also distinguish a delayed quota report from confirmed storage pressure.
+The native PostgreSQL CDC cases check cold metadata recovery in both
+cutover modes, provider reseeding, and checkpoint owner merges interrupted
+at upload start, chunk transfer, sealing, and acceptance. Like the Iceberg
+case in the base matrix, they need a disposable PostgreSQL database with
+`wal_level=logical`. Set `ANTFLY_TEST_PG_DSN` and `ANTFLY_TEST_PSQL_BIN`
+for a user that can create publications and replication slots.
+The direct enrichment gate sends a failing batch through every data gateway
+and verifies that neither the insert nor the delete took effect.
+The store-report tests in [catalog resilience](test_catalog_resilience.py)
+run separately because they use internal endpoints.
+
+Add `--include-loopback-s3` to the matrix command to require 16 more
+[backup publication cases](test_backup_publication.py). Install `minio` and
+`aws` on `PATH`. Each case starts an empty bucket on a new loopback server
+with a temporary identity. The proxy loses a successful conditional decision
+or aggregate write reply, or returns 503 while the write is unavailable.
+Both Raft and QuePaxa must reconcile native and portable backups after a
+cold catalog restart. The report records whether this group was required.
+For a targeted pytest run, set `ANTFLY_E2E_LOOPBACK_S3=1` and
+`ANTFLY_E2E_QUEPAXA=1` and select
+`test_backup_publication.py::test_distributed_s3_publication_after_cold_catalog`.
 The enrichment tests hold a provider response across a worker handoff,
 including a return to the original node under a new term or assignment.
 The tenant scenarios use authenticated data gateways on
@@ -579,9 +634,18 @@ apply to every added case. Check
 `matrix.include_recovery` in the report to distinguish the two runs.
 
 The optional `replication_coverage` pytest plugin lists the database operations
-in the root `openapi.yaml`. It records successful HTTP requests through the
-three-by-three fixture's data gateways and metadata endpoints during passing
-tests. Only public contract paths qualify on either endpoint. From
+in the root `openapi.yaml`. It records successful HTTP requests through
+the active data gateways and metadata endpoints in passing tests. The
+recovery matrix includes manual splits, size-triggered splits and requested
+merges on three-replica scaling clusters. Single-replica runs are excluded.
+The managed relational pair moves metadata ownership with two DELETE tickets
+on one pgwire connection. One has been acknowledged and the other has only
+been prepared. The original connection must recover the first receipt and
+commit the second ticket at a later log position. The engine
+label covers metadata and the ordinary data host. Managed file cohorts
+retain their own Raft protocol in both runs. The report counts public HTTP
+requests in the scenario, while the test checks pgwire behavior directly.
+Only public contract paths qualify on either endpoint. From
 `zig/e2e/antfly`, use the dedicated executable variables above with absolute
 paths, or set `ANTFLY_BIN` to a combined server executable.
 
@@ -738,6 +802,26 @@ uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport --foc
 uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport --focus consensus-peer-tls
 ```
 
+Twelve managed checkpoint cases exercise document and relational tables with
+default and explicit AES-256-GCM settings. They run with Raft on both services,
+a QuePaxa catalog with Raft data hosts, and QuePaxa on both services.
+The protected files use dedicated Raft voters in all three configurations.
+The relational cases keep each pgwire ticket through catch-up and verify
+the stored outcome after a cold restart. Only a confirmed unknown receipt
+permits resubmission of the same ticket. A failed receipt lookup permits
+another observation. Six more cases cover a protected Raft data cohort.
+For each metadata backend, the tests seal a surviving voter, reopen a
+replacement cold, and supersede a pinned publication after an election.
+The last case checks the journal across retries, requires new approvals,
+and compares the published and recovered revisions.
+
+Use `--focus encrypted-managed-rotation` for the two live rotation cases.
+For each metadata backend, the runner verifies the capture, both Raft
+generations, the selector and the key envelopes while each voter is stopped.
+It repeats the checks for all three voters after cold recovery. Inspect
+`local_managed_rotation` in the JSON report for the voter IDs and recovered
+prefix. This local inventory excludes copies held by external providers.
+
 To check prepared statements across managed SQL failover on encrypted
 APFS or LUKS2 storage, run the three Raft cases together.
 
@@ -747,14 +831,24 @@ uv run --project zig/e2e/antfly python -m scripts.recovery.local_transport \
   > zig/zig-out/managed-sql.json
 ```
 
-The two column cases replace protected values, restart the data voters
-and revoke the shared or separate decrypt roles on the existing session.
+The two column cases import supplied OpenPGP values as a write-only user,
+check that a wrong password leaves the row intact and replay an earlier
+ticket over a newer value. They restart the data voters, revoke shared or
+separate decrypt roles on the existing session and scan every replica
+for plaintext import values and passwords.
 The range case adds 256 rows per input to a sparse join, stops the leader
 and checks protected and public results after revocation. The drill checks
 that the spill directory is empty and scans the cluster files for value
 markers. The JSON report records the server digest and each case's
 ordered checks and elapsed time under `managed_sql_grants`. Elapsed time
 includes setup and recovery and should only be used to diagnose the drill.
+
+Use `--focus statement-selector-grants` for the three cold checks of SQL
+and graph inputs to full-text search and native row-policy changes. Use
+`--focus encrypted-standby-recovery` for six promotion and recovery cases,
+including SQL and Cypher statement output. To rerun one case, add its
+pytest ID from `--list-cases` with `--case`. The runner labels selected
+results separately and checks the same remount and authorization evidence.
 
 To check grant changes during query embedding and reranking, use a
 packaged server and the local Go identity fixture.
@@ -803,6 +897,14 @@ and cold restart the cluster. Each focused report identifies its scope as
 `local-loopback/<focus>`. Only the combined check produces a `local-loopback`
 report.
 
+To exercise the released plaintext transfer paths, pass
+`--focus released-encrypted-transfer --released "$RELEASED_CLI" --released-sha256 "$RELEASED_CLI_SHA256"`.
+Supply the SHA-256 of the extracted executable. The 28 cases cover four
+transfers into QuePaxa, eight into keyed Raft and sixteen rolling upgrades
+with each service order. Use `--focus released-indexed-upgrade` with the
+same release arguments to check document and relational indexes after
+restore, voter loss and rejoin.
+
 The four native archive cases mount separate encrypted source and destination
 filesystems. Run on macOS with `hdiutil` or a Linux host with LUKS2 and mount
 permissions. Each case must detach and remount its destination before cold
@@ -820,17 +922,23 @@ ANTFLY_QUALIFY_ENCRYPTED_VOLUMES=1 uv run --project zig/e2e/antfly \
 A skipped live mount test indicates missing host prerequisites. See
 [native archive recovery](../../ENCRYPTION.md) for the disk and tool requirements.
 
-The six peer cases require HAProxy with `ssl_fc_curve` logging and OpenSSL
+The seven peer cases require HAProxy with `ssl_fc_curve` logging and OpenSSL
 with ML-DSA-87, SecP384r1MLKEM1024 and X25519MLKEM768. Set
 `ANTFLY_HAPROXY` and `ANTFLY_PQ_OPENSSL` to select specific executables.
 The tests check negotiated TLS 1.3, SecP384r1MLKEM1024 and
 TLS_AES_256_GCM_SHA384 on successful requests through local listeners.
-They cover Raft metadata checkpoint upload, hosted agents, data failover
-and QuePaxa cold and rolling issuer changes. Both data profiles open a
+They cover Raft metadata checkpoint upload, hosted agents, data failover,
+QuePaxa cold issuer replacement and rolling issuer changes on both
+engines. Both data profiles open a
 SQL connection on one gateway and send a statement through another.
 The issuing gateway must receive the forwarded request over its advertised
-HTTPS endpoint. Every catalog listener must serve authenticated capability
-and head reads. Discovery can stop at the first suitable coordinator.
+HTTPS endpoint. During rolling replacement each catalog listener must
+serve authenticated capability and discovery requests. Each data gateway
+starts with a different catalog voter first in its endpoint list and retains
+the other two for failover. This makes a fresh gateway exercise the listener
+whose certificate just changed even when other connections remain healthy.
+Raft gateways can direct catalog version reads to the leader. QuePaxa
+gateways check the catalog version on each voter.
 HAProxy terminates TLS and
 forwards HTTP to loopback peers. Deployment checks must cover each actual
 proxy leg and client identity separately.
@@ -851,7 +959,7 @@ PYTHONPATH="$PWD/py/packages/embedded/src" uv run --project zig/e2e/antfly pytho
 
 Both the full run and the signed native primary run require
 `ANTFLY_PQ_OPENSSL` and the absolute path of its matching OpenSSL 3.5+
-libcrypto. The full run checks 80 server cases and one embedded archive
+libcrypto. The full run checks 91 server cases and one embedded archive
 restore. It covers issuer and verifier history, managed checkpoints,
 signed backups, peer and proxy connections, standby, S3 and lake storage.
 
@@ -873,7 +981,7 @@ copies exercise reconciliation without contacting a cloud provider.
 
 The runner uses fresh local identities and rejects skipped, repeated,
 missing and unexpected cases. Accept the report only when the command
-exits successfully. The full report lists 81 passed cases, UTC timestamps,
+exits successfully. The full report lists 92 passed cases, UTC timestamps,
 issuer and relay measurements and tool digests. Under `signed_recovery`, the
 metadata coordinator reports four elapsed times from a monotonic clock.
 The runner rejects missing, repeated, nonpositive or inconsistent timings.
@@ -891,7 +999,7 @@ The full cutover includes intentional failure and recovery exercises.
 
 Add `--embedded-library "$ANTFLY_LIBRARY"` with the path to the stripped
 native library to require seventeen more SDK cases and record its digest.
-Expect 98 passes with the native library. The eighteen embedded
+Expect 109 passes with the native library. The eighteen embedded
 cases, including the CLI archive restore, exercise loopback KMS policies.
 The fixture compares every KMS request with the proxy's negotiated group
 after shutdown. Each downgrade control must reach ClientHello and send

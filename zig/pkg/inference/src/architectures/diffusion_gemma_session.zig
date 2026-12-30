@@ -94,6 +94,7 @@ const MediaRequest = struct {
 };
 
 test "DiffusionGemma CUDA session bounds the waste of a reused temporary while its vision tower runs" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const env = @import("antfly_platform").env;
     if (env.getenv("ANTFLY_INFERENCE_CUDA_TEMP_FIT_SLACK_KB") != null or env.getenv("ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB") != null) return error.SkipZigTest;
@@ -126,6 +127,7 @@ test "DiffusionGemma CUDA session bounds the waste of a reused temporary while i
 }
 
 test "DiffusionGemma resident video checks image attachments before projector admission" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     const a = std.testing.allocator;
     var request = MediaRequest{};
     defer request.deinit(a);
@@ -183,6 +185,7 @@ fn parseProcessorImageTokenBudget(a: std.mem.Allocator, bytes: []const u8) !?usi
 }
 
 test "DiffusionGemma reads its image budget from the checkpoint processor" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     const a = std.testing.allocator;
     try std.testing.expectEqual(@as(?usize, 280), try parseProcessorImageTokenBudget(a,
         \\{"image_processor":{"max_soft_tokens":280,"patch_size":16},"video_processor":{"max_soft_tokens":70}}
@@ -231,6 +234,7 @@ fn testClip(a: std.mem.Allocator) ![]u8 {
 }
 
 test "DiffusionGemma resident video checks the real projector and MP4 before inference" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     const a = std.testing.allocator;
     const vision = (try testProjectorPath(a)) orelse return error.SkipZigTest;
     defer a.free(vision);
@@ -255,6 +259,7 @@ test "DiffusionGemma resident video checks the real projector and MP4 before inf
 }
 
 test "DiffusionGemma resident video checks the Metal projector weight lookup lifecycle" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -267,6 +272,7 @@ test "DiffusionGemma resident video checks the Metal projector weight lookup lif
 }
 
 test "DiffusionGemma resident Metal projects the real video clip from its separate checkpoint" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -289,6 +295,7 @@ test "DiffusionGemma resident Metal projects the real video clip from its separa
 }
 
 test "DiffusionGemma CUDA serving session selects the resident BF16 text path on a qualified device" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const path = @import("antfly_platform").env.getenv("ANTFLY_DIFFUSIONGEMMA_TEXT_GGUF") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -773,3 +780,5 @@ pub fn ServingPipeline(comptime kind: backends.BackendType) type {
         }
     };
 }
+
+const built_architectures = @import("built.zig");

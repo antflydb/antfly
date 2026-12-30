@@ -35,6 +35,9 @@ test {
     _ = @import("quepaxa/results.zig");
     _ = @import("data/quepaxa_table.zig");
     _ = @import("data/quepaxa_replica.zig");
+    _ = @import("data/quepaxa_successor_admission.zig");
+    _ = @import("data/quepaxa_placement_retry.zig");
+    _ = @import("data/quepaxa_work_probe.zig");
     _ = @import("data/quepaxa_shards.zig");
     _ = raft_batch;
     _ = runtime_status;
@@ -144,6 +147,32 @@ test "document reader provenance catalog requires the v10 decoder on every repli
     try std.testing.expectEqual(protocol.batch_seed_preparation_protocol_version, try runtime.DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
     request.artifact_catalog.?.binding.effect_protocol = inventory.document_reader_provenance_protocol;
     try std.testing.expectEqual(protocol.batch_document_reader_provenance_protocol_version, try runtime.DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+}
+
+test "data runtime commit requirements share exact prepare admission without lowering a higher mutation floor" {
+    const Request = @import("antfly_local_sources").storage_db_types.BatchRequest;
+    const protocol = @import("common/data_raft_protocol.zig");
+    const a = std.testing.allocator;
+    var request: Request = .{ .transaction = .{ .prepare = .{ .txn_id = @splat(1), .topology_epoch = 1 } } };
+    const ordinary = try runtime.DataServer.sharedBatchRequirements(a, request);
+    try std.testing.expectEqual(ordinary.version, ordinary.envelopeVersion());
+    request.transaction.?.prepare.completion_owner = .{
+        .metadata_group_id = 2,
+        .metadata_incarnation = @splat('a'),
+        .namespace = @splat(3),
+        .table_binding = @splat(4),
+        .root_generation = 1,
+        .group_id = 5,
+        .topology_epoch = 1,
+    };
+    const shared = try runtime.DataServer.sharedBatchRequirements(a, request);
+    const raft = try runtime.DataServer.raftBatchRequirements(a, request);
+    try std.testing.expect(shared.exact_prepare);
+    try std.testing.expectEqual(@max(shared.version, protocol.batch_exact_prepare_protocol_version), shared.envelopeVersion());
+    try std.testing.expectEqual(shared.envelopeVersion(), raft.envelopeVersion());
+    var newer = shared;
+    newer.version = protocol.batch_seed_effects_protocol_version;
+    try std.testing.expectEqual(newer.version, newer.envelopeVersion());
 }
 
 test "data runtime commit requirements prepare seeds only where a packet is safe" {
@@ -528,6 +557,14 @@ test "QuePaxa catalog sessions enforce decoder and owner fences across encrypted
         if (pass == 0) {
             const owner = try group.claimWork(0);
             const before = try group.readWorkCut(owner);
+            const planning = @import("metadata/quepaxa_catalog_http.zig");
+            var plan_cut: ?catalog.ReadCut = null;
+            {
+                var snapshot = try planning.captureWorkSnapshot(group, owner, .{}, &plan_cut);
+                defer planning.catalogSource(group).freeAdminSnapshot(&snapshot);
+                try std.testing.expectEqual(before, plan_cut.?);
+                try std.testing.expectEqual(cfg.group, snapshot.status.metadata_group_id);
+            }
             {
                 var txn = try logical.beginWrite();
                 defer txn.abort();
@@ -542,24 +579,37 @@ test "QuePaxa catalog sessions enforce decoder and owner fences across encrypted
             const unfenced = try record.encode(a, .{ .changes = &.{.{ .key = key, .expected = null, .value = row }} });
             defer a.free(unfenced);
             try std.testing.expectError(error.NotLeader, group.propose(101, .{ .apply_transaction_sessions = unfenced }));
+            // A restored catalog can assign the same node and generation.
+            // Even an otherwise valid compare from the old root must fail.
+            var previous = owner;
+            previous.incarnation[0] ^= 1;
+            const owned = session_host.owned.?;
+            try std.testing.expect(!try owned.current(session_host.ptr, previous, .{}));
+            plan_cut = null;
+            try std.testing.expectError(error.NotLeader, planning.captureWorkSnapshot(group, previous, .{}, &plan_cut));
+            try std.testing.expect(plan_cut == null);
+            var submitted = false;
+            try std.testing.expectError(error.NotLeader, owned.compare(session_host.ptr, unfenced, previous, &submitted, .{}));
+            try std.testing.expect(!submitted);
             // Hold the quorum mutex past each deadline. The outer watchdog
             // releases it even if a regression leaves the caller blocked.
             {
                 const Probe = struct {
-                    fn run(host: sessions.Host, bytes: []const u8, term: u64, done: *std.Io.Event) !void {
+                    fn run(host: sessions.Host, bytes: []const u8, expected: @TypeOf(owner), done: *std.Io.Event) !void {
                         defer done.set(std.testing.io);
                         const clock = @import("antfly_platform").time;
                         const budget = 50 * std.time.ns_per_ms;
-                        try std.testing.expectError(error.DeadlineExceeded, host.term.?(host.ptr, .{ .deadline_ns = clock.monotonicNs() + budget }));
-                        try std.testing.expectError(error.DeadlineExceeded, host.controlled_read.?(host.ptr, std.testing.allocator, .{ .deadline_ns = clock.monotonicNs() + budget }));
+                        const source = host.owned.?;
+                        try std.testing.expectError(error.DeadlineExceeded, source.current(host.ptr, expected, .{ .deadline_ns = clock.monotonicNs() + budget }));
+                        try std.testing.expectError(error.DeadlineExceeded, source.open(host.ptr, std.testing.allocator, .{ .deadline_ns = clock.monotonicNs() + budget }));
                         var sent = false;
-                        try std.testing.expectError(error.DeadlineExceeded, host.propose.?(host.ptr, bytes, term, &sent, .{ .deadline_ns = clock.monotonicNs() + budget }));
+                        try std.testing.expectError(error.DeadlineExceeded, source.compare(host.ptr, bytes, expected, &sent, .{ .deadline_ns = clock.monotonicNs() + budget }));
                         try std.testing.expect(!sent);
                     }
                 };
                 var done: std.Io.Event = .unset;
                 try group.peer.mutex.lock(io);
-                var probe = io.concurrent(Probe.run, .{ session_host, unfenced, owner.generation, &done }) catch |err| {
+                var probe = io.concurrent(Probe.run, .{ session_host, unfenced, owner, &done }) catch |err| {
                     group.peer.mutex.unlock(io);
                     return err;
                 };
@@ -578,6 +628,13 @@ test "QuePaxa catalog sessions enforce decoder and owner fences across encrypted
                 generation = (try group.claimWork(owner.generation)).generation;
                 try std.testing.expect(generation != owner.generation);
                 try std.testing.expectError(error.SessionWriteNotLeaderBeforeProposal, txn.commit());
+                try std.testing.expectError(error.NotLeader, planning.captureWorkSnapshot(group, owner, .{}, &plan_cut));
+                try std.testing.expect(plan_cut == null);
+                const current = try group.acquireWork();
+                var snapshot = try planning.captureWorkSnapshot(group, current, .{}, &plan_cut);
+                defer planning.catalogSource(group).freeAdminSnapshot(&snapshot);
+                try std.testing.expectEqual(try group.readWorkCut(current), plan_cut.?);
+                try std.testing.expect(plan_cut.?.index > before.index);
             }
             // Independent adapter gates simulate two snapshots of one owner.
             // Only the projection's ordered compare can reject the stale write.
@@ -1827,6 +1884,16 @@ test "QuePaxa routed rows survive a linked owner restart" {
                 defer unavailable.deinit(a);
                 try std.testing.expectEqual(@as(u16, 503), unavailable.status);
             }
+            // Simulate an uncertain WAL append. None of the work admission
+            // paths may grant the last applied owner or clear the latch.
+            // Reopen below must still replay the pending committed row.
+            log.store.poisoned = true;
+            mount.max_entries = 8;
+            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, table_host.acquireWork(cfg.group, .none));
+            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, table_host.acquireContextWork(cfg.group, .none));
+            try std.testing.expectError(error.StorageReadTemporarilyUnavailable, table_host.acquireAvailableWorkAt(cfg.group, .none, reopened));
+            try std.testing.expect(log.store.poisoned);
+            try std.testing.expectEqual(after_claim, try sink.appliedIndex(cfg.group));
         } else {
             var recovered = try execute(a, &api, .{ .method = .GET, .uri = "/tables/docs/documents/pending?consistency=read_index" });
             defer recovered.deinit(a);
@@ -3887,8 +3954,8 @@ const QuePaxaWorkHandoff = struct {
             .internal_service_secret = secret,
             .internal_service_issuer = issuer,
             .internal_service_accept_legacy_unauthenticated = true,
-            .split_import = .{ .ptr = &importer, .apply = CaptureImport.apply },
-            .split_cutover_receipt = .{ .ptr = &receiver.server, .capture = runtime.DataServer.captureQuePaxaSplitCutoverReceipt },
+            .split_import = .{ .ptr = &importer, .apply_fn = CaptureImport.apply },
+            .split_cutover_receipt = .{ .ptr = &receiver.server, .capture_fn = runtime.DataServer.captureQuePaxaSplitCutoverReceipt },
         }, catalog_fixture.splitAuthority(), null, null);
         defer api.deinit();
         const http_test = @import("api/http_test_runtime.zig");
@@ -5474,6 +5541,24 @@ const QuePaxaWorkHandoff = struct {
 
         const successor_port = successor_dispatch.server.artifactPublicationPort();
         try std.testing.expectError(error.NotLeader, successor_port.acquireWork(group, .none));
+        // Hold the follower's observed negative probe through enqueue. An
+        // ordinary producer still gets a generation-bound deferred handle.
+        const probe = &voters[1].replica.mount.work_probe;
+        {
+            try probe.mutex.lock(io);
+            defer probe.mutex.unlock(io);
+            try std.testing.expect(probe.sample != null);
+            probe.sample.?.checked_ns = std.math.maxInt(i128);
+        }
+        try std.testing.expectError(error.NotLeader, successor_port.enqueue_fn(successor_port.ptr, group, namespace, proposal));
+        _ = try original.deferArtifactControl(group);
+        _ = try successor.deferWork(group);
+        {
+            try probe.mutex.lock(io);
+            defer probe.mutex.unlock(io);
+            probe.sample.?.checked_ns = 0;
+        }
+        _ = try successor.deferArtifactControl(group);
         network.isolated.store(members[0].node_id, .release);
         try std.testing.expectError(error.NotLeader, original_port.acquireWork(group, .none));
         try std.testing.expectError(error.NotLeader, successor_port.acquireWork(group, .none));
@@ -5492,6 +5577,7 @@ const QuePaxaWorkHandoff = struct {
         };
         try std.testing.expectEqual(members[1].node_id, replacement.node);
         try std.testing.expect(replacement.generation > suspended.generation);
+        _ = try successor.deferArtifactControl(group);
         var forged = replacement;
         forged.decision ^= 1;
         try std.testing.expectError(error.ShardWorkChanged, successor.batchOwned(a, fence, binding.table, batch("{\"count\":99}", &write), .none, forged));
@@ -6746,11 +6832,22 @@ test "OCR recovery catalog requires every replica to decode duf11" {
     try std.testing.expectEqual(inventory.model_rotation_protocol, protocol.model_rotation_protocol);
     try std.testing.expectEqual(inventory.ordered_repair_protocol, protocol.ordered_repair_protocol);
     try std.testing.expectEqual(inventory.max_effect_protocol, protocol.artifact_effect_protocol);
+    const shared = runtime.DataServer.sharedBatchRequirements;
+    const raft = runtime.DataServer.raftBatchRequirements;
+    try std.testing.expectEqual(null, (try shared(a, request)).artifact_reader);
     request.artifact_catalog.?.binding.effect_protocol = inventory.model_rotation_protocol;
     const types = sources.storage_db_types;
     try std.testing.expect(types.installsCatalogEffectProtocol(request, protocol.model_rotation_protocol));
+    const model = (try shared(a, request)).artifact_reader.?;
+    try std.testing.expectEqual(inventory.model_rotation_protocol, @backingInt(model));
+    try std.testing.expectEqual(model, (try raft(a, request)).artifact_reader.?);
+    try std.testing.expectEqual(mounted.model_rotation_capability, mounted.artifactReaderCapabilities(model));
     try std.testing.expect(!types.requiresOrderedRepairReader(request));
     request.artifact_catalog.?.binding.effect_protocol = inventory.ordered_repair_protocol;
+    const repair = (try shared(a, request)).artifact_reader.?;
+    try std.testing.expectEqual(inventory.max_effect_protocol, @backingInt(repair));
+    try std.testing.expectEqual(repair, (try raft(a, request)).artifact_reader.?);
+    try std.testing.expectEqual(mounted.model_rotation_capability | mounted.ordered_repair_capability, mounted.artifactReaderCapabilities(repair));
     try std.testing.expect(types.requiresOrderedRepairReader(request));
     try std.testing.expect(types.installsCatalogEffectProtocol(request, protocol.artifact_effect_protocol));
     const copy: types.BatchRequest = .{ .merge_checkpoint = .{
@@ -6771,6 +6868,8 @@ test "OCR recovery catalog requires every replica to decode duf11" {
         },
     } };
     try std.testing.expect(types.installsCatalogEffectProtocol(copy, protocol.artifact_effect_protocol));
+    try std.testing.expectEqual(repair, (try shared(a, copy)).artifact_reader.?);
+    try std.testing.expectEqual(repair, (try raft(a, copy)).artifact_reader.?);
     const page: types.BatchRequest = .{ .merge_page = .{
         .source = copy.merge_checkpoint.?.page_source.?,
         .sequence = 1,
@@ -6779,6 +6878,8 @@ test "OCR recovery catalog requires every replica to decode duf11" {
         .digest = @splat(0),
     } };
     try std.testing.expect(!types.installsCatalogEffectProtocol(page, protocol.artifact_effect_protocol));
+    try std.testing.expectEqual(null, (try shared(a, page)).artifact_reader);
+    try std.testing.expectEqual(null, (try raft(a, page)).artifact_reader);
     try std.testing.expect(types.requiresModelRotationReader(page));
     try std.testing.expect(types.requiresOrderedRepairReader(page));
     request.artifact_catalog.?.binding.effect_protocol = inventory.multi_literal_protocol;

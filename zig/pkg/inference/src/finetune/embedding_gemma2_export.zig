@@ -400,6 +400,7 @@ fn jsonEscape(writer: *std.Io.Writer, text: []const u8) !void {
 }
 
 test "EmbeddingGemma 2 export validates strict PEFT contract" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var a: [default_rank * 2]f32 = @splat(0);
     var b: [3 * default_rank]f32 = @splat(0);
     const adapters = [_]AdapterTensor{.{ .base_weight_name = "language_model.layers.0.self_attn.q_proj.weight", .A = &a, .B = &b, .out_features = 3, .in_features = 2 }};
@@ -409,11 +410,13 @@ test "EmbeddingGemma 2 export validates strict PEFT contract" {
 }
 
 test "BF16 merge rounds ties to even" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectEqual(@as(u16, 0x3f80), f32ToBf16Rne(1.0));
     try std.testing.expectEqual(@as(u16, 0xbf80), f32ToBf16Rne(-1.0));
 }
 
 test "EmbeddingGemma 2 export reduces FP32 adapter delta before adding BF16 base" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -461,11 +464,13 @@ test "EmbeddingGemma 2 export reduces FP32 adapter delta before adding BF16 base
 }
 
 test "EG2 exporter sidecar inventory is exactly covered by pinned catalog" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectEqual(catalog.bundles[0].artifact_list.len - 1, sidecars.len);
     for (sidecars) |name| try std.testing.expect(artifactForPath(name) != null);
 }
 
 test "EmbeddingGemma 2 export preserves untouched bytes and publishes PEFT text-only bundle" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -542,6 +547,7 @@ test "EmbeddingGemma 2 export preserves untouched bytes and publishes PEFT text-
 }
 
 test "EmbeddingGemma 2 export JSON escaping round-trips control characters" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const raw = "nul\x00bell\x07esc\x1bnewline\nquote\"slash\\";
     var out: std.Io.Writer.Allocating = .init(a);
@@ -553,3 +559,5 @@ test "EmbeddingGemma 2 export JSON escaping round-trips control characters" {
     defer parsed.deinit();
     try std.testing.expectEqualStrings(raw, parsed.value);
 }
+
+const built_architectures = @import("../architectures/built.zig");

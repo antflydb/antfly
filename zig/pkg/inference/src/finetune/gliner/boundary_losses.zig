@@ -310,6 +310,7 @@ fn binary(a: Allocator, logits: Tensor, targets: []const f32, valid: []const boo
 }
 
 test "binary backend preserves masking seeded reductions and work admission" {
+    try built_architectures.skipUnless(.gliner);
     const Probe = struct {
         calls: usize = 0,
         fn apply(ctx: *anyopaque, request: *const elementwise_math.Request) !void {
@@ -602,6 +603,7 @@ pub fn queryLossWithBackend(a: Allocator, logits: []const f32, mentions: Mention
 }
 
 test "query loss backend preserves targets masking seeded reductions and admission" {
+    try built_architectures.skipUnless(.gliner);
     const Probe = struct {
         calls: usize = 0,
         fn apply(raw: *anyopaque, request: *const elementwise_math.Request) !void {
@@ -1014,6 +1016,7 @@ fn expectGradient(expected: []const f32, actual: []const f32) !void {
     for (expected, actual) |wanted, got| try expectNear(wanted, got);
 }
 test "boundary training rejects invalid shapes targets and exhausted budgets before allocation" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const tensor = Tensor{ .shape = .{ .batch = 1, .queries = 1, .candidates = 2 }, .values = &.{ 0, 1 } };
     try std.testing.expectError(error.InvalidBoundaryTrainingShape, balancedBce(a, tensor, &.{0}, &.{ true, true }, .{}));
@@ -1033,6 +1036,7 @@ test "boundary training rejects invalid shapes targets and exhausted budgets bef
 }
 
 test "boundary training masked nonfinite padding is ignored and active nonfinite loss fails closed" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const shape = Shape{ .batch = 1, .queries = 1, .candidates = 2 };
     const tensor = Tensor{ .shape = shape, .values = &.{ std.math.nan(f32), 1 } };
@@ -1050,6 +1054,7 @@ test "boundary training masked nonfinite padding is ignored and active nonfinite
 }
 
 test "boundary training cancellation interrupts selection matching and loss accumulation" {
+    try built_architectures.skipUnless(.gliner);
     const Cancel = struct {
         fn check(raw: ?*anyopaque) !void {
             const steps: *usize = @ptrCast(@alignCast(raw.?));
@@ -1099,10 +1104,12 @@ fn allocationLifecycle(a: Allocator) !void {
     defer consistency.deinit();
 }
 test "boundary training all kernels release allocations on every failure" {
+    try built_architectures.skipUnless(.gliner);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, allocationLifecycle, .{});
 }
 
 test "CUDA boundary Poisson count backward rounds the rate before subtracting the target" {
+    try built_architectures.skipUnless(.gliner);
     const mentions = MentionMask{ .batch = 1, .queries = 1, .capacity = 2, .values = &.{ true, true } };
     // exp(float32(log(2))) is exactly 2 in Torch FP32, while evaluating that
     // same stored logit in FP64 leaves a nonzero residual.
@@ -1117,6 +1124,7 @@ test "CUDA boundary Poisson count backward rounds the rate before subtracting th
 }
 
 test "CUDA boundary listwise backward uses rounded FP32 logsumexp" {
+    try built_architectures.skipUnless(.gliner);
     // Pinned Fastino proposal_listwise_loss, Torch 2.9.1+cu128 on CUDA.
     // The second row also catches computing normalized probabilities instead
     // of exp(logit - rounded_logsumexp), even with FP32 intermediates.
@@ -1148,6 +1156,7 @@ test "CUDA boundary listwise backward uses rounded FP32 logsumexp" {
 }
 
 test "CUDA boundary BCE gradients round sigmoid before subtraction like pinned Torch FP32" {
+    try built_architectures.skipUnless(.gliner);
     // torch 2.9.1+cu128, CUDA L4, binary_cross_entropy_with_logits(...,
     // reduction="sum").backward(), FP32 inputs, 2026-09-15.
     const logits = [_]f32{ -100, -20, -2, 0, 2, 17, 20 };
@@ -1174,6 +1183,7 @@ test "CUDA boundary BCE gradients round sigmoid before subtraction like pinned T
 }
 
 test "listwise backend preserves masks cotangents and work admission" {
+    try built_architectures.skipUnless(.gliner);
     const Probe = struct {
         calls: usize = 0,
         fn apply(ctx: *anyopaque, request: *const listwise_math.Request) anyerror!void {
@@ -1215,6 +1225,7 @@ test "listwise backend preserves masks cotangents and work admission" {
 }
 
 test "consistency backend preserves masked indices weighted cotangents and work admission" {
+    try built_architectures.skipUnless(.gliner);
     const Probe = struct {
         calls: usize = 0,
         fn apply(raw: *anyopaque, request: *const consistency_math.Request) !void {
@@ -1245,3 +1256,5 @@ test "consistency backend preserves masked indices weighted cotangents and work 
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
     try std.testing.expectError(error.InvalidBoundaryTrainingCotangent, marginalConsistencyWithBackend(a, pairs, &spans, &valid, starts, &ends, &keep, .{}, .{ .backend = options.backend }));
 }
+
+const built_architectures = @import("../../architectures/built.zig");

@@ -324,6 +324,18 @@ pub const NativeView = struct {
         try enrollment.writeFields(self, writer);
     }
 
+    /// The verifier resolves this view independently at apply. The owner,
+    /// signed pin and binding must all name the same current physical image.
+    pub fn requireCurrentOwner(self: NativeView, owner: OwnerScope, proof: anytype) !void {
+        if (owner.authority != .native or proof.authority != .native or
+            !std.meta.eql(self.identity, proof.identity) or self.reporter_incarnation != proof.reporter_incarnation or
+            !std.mem.eql(u8, &self.binding_digest, &proof.authority.native)) return error.IndexOwnerReceiptChanged;
+        if (self.native_pin) |pin| {
+            if (pin.table_id != owner.namespace.table_id or pin.shard_id != owner.namespace.shard_id or pin.range_id != owner.namespace.range_id or
+                !pin.eql(proof.native_pin orelse return error.IndexOwnerReceiptChanged)) return error.IndexOwnerReceiptChanged;
+        } else if (proof.native_pin != null) return error.IndexOwnerReceiptChanged;
+    }
+
     pub fn validate(self: @This(), metadata_incarnation: @import("antfly_local_sources").metadata_incarnation.MetadataClusterIncarnation) !void {
         self.identity.validate() catch return error.InvalidCatalogRecord;
         if (self.reporter_incarnation == 0 or !std.mem.eql(u8, &metadata_incarnation, &self.identity.metadata_incarnation))

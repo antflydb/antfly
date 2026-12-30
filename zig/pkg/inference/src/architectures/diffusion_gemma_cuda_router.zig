@@ -100,6 +100,7 @@ pub fn total(scores: *const [128]f32, experts: [8]u32) f32 {
 }
 
 test "CUDA reference router preserves tied rank and strided FP32 sum" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     // Pinned CUDA encoder layer zero, token five. The two smallest selected
     // probabilities tie. A left-to-right sum differs by one F32 ULP.
     const ids = [8]u32{ 100, 32, 76, 20, 107, 31, 124, 74 };
@@ -112,6 +113,7 @@ test "CUDA reference router preserves tied rank and strided FP32 sum" {
 }
 
 test "compact CUDA router preserves the padded network for every three-score tie pattern" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     const selected = [8]u32{ 123, 9, 64, 37, 77, 0, 13, 119 };
     for (0..6561) |pattern| {
         var digits = pattern;
@@ -140,3 +142,5 @@ test "compact CUDA router preserves the padded network for every three-score tie
         try std.testing.expectEqual(lanes[0..8].*, orderSelected(&scores, selected));
     }
 }
+
+const built_architectures = @import("built.zig");

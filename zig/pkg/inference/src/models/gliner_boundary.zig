@@ -291,6 +291,7 @@ pub fn declaresSpanArchitecture(allocator: std.mem.Allocator, bytes: []const u8)
 }
 
 test "declared span architecture requires the supported marker contract" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const supported = "{\"model_type\":\"extractor\",\"architecture\":\"span\",\"config_version\":3,\"architecture_version\":1,\"counting_layer\":\"count_lstm\",\"span_head\":{\"span_mode\":\"markerV0\"}}";
     try std.testing.expect(try declaresSpanArchitecture(a, supported));
@@ -609,6 +610,7 @@ fn loadFixture(allocator: std.mem.Allocator, backbone: Backbone, name: []const u
 }
 
 test "gliner boundary parses the three pinned release configurations" {
+    try built_architectures.skipUnless(.gliner);
     const fixtures = .{
         .{ Backbone.base, @as(u32, 768), @as(u32, 128011) },
         .{ Backbone.small, @as(u32, 384), @as(u32, 128011) },
@@ -633,6 +635,7 @@ test "gliner boundary parses the three pinned release configurations" {
 }
 
 test "gliner boundary derives released backbone from encoder geometry rather than model name" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const multi_config = try loadFixture(a, .multi, "config.json");
     defer a.free(multi_config);
@@ -646,6 +649,7 @@ test "gliner boundary derives released backbone from encoder geometry rather tha
 }
 
 test "gliner boundary rejects malformed values versions and unknown architecture switches" {
+    try built_architectures.skipUnless(.gliner);
     const base_config = try loadFixture(std.testing.allocator, .base, "config.json");
     defer std.testing.allocator.free(base_config);
     const base_encoder = try loadFixture(std.testing.allocator, .base, "encoder_config.json");
@@ -679,6 +683,7 @@ test "gliner boundary rejects malformed values versions and unknown architecture
 }
 
 test "gliner boundary parsing propagates and cleans up every allocation failure" {
+    try built_architectures.skipUnless(.gliner);
     const base_config = try loadFixture(std.testing.allocator, .base, "config.json");
     defer std.testing.allocator.free(base_config);
     const base_encoder = try loadFixture(std.testing.allocator, .base, "encoder_config.json");
@@ -693,6 +698,7 @@ test "gliner boundary parsing propagates and cleans up every allocation failure"
 }
 
 test "gliner boundary encoder rejects negative overflowing and incompatible dimensions" {
+    try built_architectures.skipUnless(.gliner);
     const base_config = try loadFixture(std.testing.allocator, .base, "config.json");
     defer std.testing.allocator.free(base_config);
     const base_encoder = try loadFixture(std.testing.allocator, .base, "encoder_config.json");
@@ -714,6 +720,7 @@ test "gliner boundary encoder rejects negative overflowing and incompatible dime
 }
 
 test "gliner boundary retains precise consistency weight and rejects nonfinite doubles" {
+    try built_architectures.skipUnless(.gliner);
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"consistency_loss_weight\":0.100000000123}", .{});
     defer parsed.deinit();
     var head = try parseHeadConfig(parsed.value.object);
@@ -738,6 +745,7 @@ fn modernConfigBytes(a: std.mem.Allocator) ![]u8 {
 }
 
 test "gliner boundary parses a ModernBERT encoder from its own config and bounds words by its positions" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const bytes = try modernConfigBytes(a);
     defer a.free(bytes);
@@ -771,6 +779,7 @@ test "gliner boundary parses a ModernBERT encoder from its own config and bounds
 }
 
 test "gliner boundary reads an Antenna neck only on a ModernBERT checkpoint" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const bytes = try modernConfigBytes(a);
     defer a.free(bytes);
@@ -801,6 +810,7 @@ test "gliner boundary reads an Antenna neck only on a ModernBERT checkpoint" {
 }
 
 test "gliner boundary Transformers wrapper preserves the pinned executable contract" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const legacy = try loadFixture(a, .base, "config.json");
     defer a.free(legacy);
@@ -837,6 +847,7 @@ test "gliner boundary Transformers wrapper preserves the pinned executable contr
 }
 
 test "gliner boundary Transformers wrapper rejects deeply nested encoder metadata" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const wrapper = try loadFixture(a, .base, "config_transformers.json");
     defer a.free(wrapper);
@@ -860,9 +871,12 @@ test "gliner boundary Transformers wrapper rejects deeply nested encoder metadat
 }
 
 test "gliner boundary encoder comparison preserves numeric values across JSON serialization" {
+    try built_architectures.skipUnless(.gliner);
     try std.testing.expect(sameJson(.{ .integer = 0 }, .{ .float = 0.0 }, 0));
     try std.testing.expect(sameJson(.{ .float = 0.0 }, .{ .integer = 0 }, 0));
     try std.testing.expect(!sameJson(.{ .integer = 0 }, .{ .float = 0.5 }, 0));
     try std.testing.expect(!sameJson(.{ .integer = 9007199254740993 }, .{ .float = 9007199254740992.0 }, 0));
     try std.testing.expect(!sameJson(.{ .integer = std.math.maxInt(i64) }, .{ .float = 9223372036854775808.0 }, 0));
 }
+
+const built_architectures = @import("../architectures/built.zig");

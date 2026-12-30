@@ -75,6 +75,7 @@ fn tensorElements(shape: []const i64) usize {
 }
 
 test "Inkling 2 vision weight bytes count every stored BF16 tensor once" {
+    try built_architectures.skipUnless(.inkling2);
     // About 607 MiB on the GB10 in the 2026-12-25 memory measurement.
     const bytes = weightBytes();
     try std.testing.expect(bytes > 500 << 20 and bytes < 700 << 20);
@@ -161,6 +162,176 @@ pub const WorkspacePlan = struct {
 };
 
 pub const max_image_side = 4096;
+
+// The tower on the shared vision encoder block (`vision_encoder_ops.zig`):
+// 23 layers over the 20-pixel patch grid with one class row, the 2x2 merge
+// and the projector into the decoder's 2,304-wide rows. The result is the
+// image's decoder input rows for `inkling2_ops.append`.
+
+const ops = @import("../ops/ops.zig");
+const vision_encoder = @import("vision_encoder_ops.zig");
+
+pub const Capture = vision_encoder.Capture;
+
+pub const encoder_config: vision_encoder.Config = .{
+    .width = width,
+    .heads = width / 64,
+    .head_dim = 64,
+    .inner = inner,
+    .epsilon = eps,
+    .activation = .gelu,
+    .rotary = .patch_grid,
+};
+
+fn tensorBytes(source: anytype, name: []const u8, shape: []const i64) ![]const u8 {
+    const entry = source.reader.header.tensors.get(name) orelse return error.MissingInkling2Weight;
+    if (entry.dtype != .bf16 or entry.encoding != .dense or !std.mem.eql(i64, entry.shape, shape)) return error.InvalidInkling2Weight;
+    return source.reader.rawTensorBytes(name);
+}
+
+fn upload(cb: *const ops.ComputeBackend, bytes: []const u8, shape: []const i64) !ops.CT {
+    var dims: [2]i64 = .{ 1, 1 };
+    if (shape.len == 1) dims[1] = shape[0] else dims = .{ shape[0], shape[1] };
+    return (try cb.fromConstantBytes(bytes, .i16, &dims)) orelse error.UnsupportedTensorType;
+}
+
+/// The tower's weights on a `ComputeBackend`.
+pub const Vision = struct {
+    weights: std.EnumArray(Weight, ops.CT),
+    layers: [layers]std.EnumArray(Layer, ops.CT),
+    blocks: [layers]vision_encoder.Layer,
+
+    /// From the checkpoint (`inkling2_checkpoint.Checkpoint`).
+    pub fn load(cb: *const ops.ComputeBackend, source: anytype) !Vision {
+        const memory_site = @import("inkling2_ops.zig").memory_site;
+        const previous_site = memory_site.enterSite(.weights);
+        defer _ = memory_site.enterSite(previous_site);
+        var self: Vision = undefined;
+        var name_buf: [128]u8 = undefined;
+        var loaded: usize = 0;
+        errdefer for (self.weights.values[0..loaded]) |t| cb.free(t);
+        for (std.enums.values(Weight), &self.weights.values) |key, *slot| {
+            const tensor = model_tensors.get(key);
+            const name = try std.fmt.bufPrint(&name_buf, "model.visual.{s}", .{tensor.name});
+            slot.* = try upload(cb, try tensorBytes(source, name, tensor.shape), tensor.shape);
+            loaded += 1;
+        }
+        var layers_loaded: usize = 0;
+        var in_layer: usize = 0;
+        errdefer {
+            for (self.layers[0..layers_loaded]) |*layer| for (&layer.values) |t| cb.free(t);
+            if (layers_loaded < layers) for (self.layers[layers_loaded].values[0..in_layer]) |t| cb.free(t);
+        }
+        for (&self.layers, &self.blocks, 0..) |*layer, *block, index| {
+            in_layer = 0;
+            for (std.enums.values(Layer), &layer.values) |key, *slot| {
+                const tensor = layer_tensors.get(key);
+                const name = try std.fmt.bufPrint(&name_buf, "model.visual.backbone.layers.{d}.{s}", .{ index, tensor.name });
+                slot.* = try upload(cb, try tensorBytes(source, name, tensor.shape), tensor.shape);
+                in_layer += 1;
+            }
+            layers_loaded += 1;
+            block.* = .{
+                .attention_norm = .{ .gamma = layer.get(.ln1), .beta = layer.get(.bias1) },
+                .q = .{ .weight = layer.get(.q), .bias = layer.get(.q_bias) },
+                .k = .{ .weight = layer.get(.k), .bias = layer.get(.k_bias) },
+                .v = .{ .weight = layer.get(.v), .bias = layer.get(.v_bias) },
+                .out = .{ .weight = layer.get(.out), .bias = layer.get(.out_bias) },
+                .attention_scale = layer.get(.scale1),
+                .mlp_norm = .{ .gamma = layer.get(.ln2), .beta = layer.get(.bias2) },
+                .up = .{ .weight = layer.get(.up), .bias = layer.get(.up_bias) },
+                .down = .{ .weight = layer.get(.down), .bias = layer.get(.down_bias) },
+                .mlp_scale = layer.get(.scale2),
+            };
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *Vision, cb: *const ops.ComputeBackend) void {
+        for (&self.layers) |*layer| for (&layer.values) |t| cb.free(t);
+        for (&self.weights.values) |t| cb.free(t);
+    }
+};
+
+fn markStage(cb: *const ops.ComputeBackend, stage: vision_encoder.Stage) void {
+    @import("inkling2_ops.zig").Profile.mark(cb, switch (stage) {
+        .projections => .vision_projections,
+        .attention => .vision_attention,
+        .other => .vision_other,
+    });
+}
+
+/// The image's decoder input rows, BF16 `[geometry.mergedRows(), 2304]`,
+/// from RGB bytes `[y, x, 3]`. The caller frees them on `cb`.
+pub fn encode(cb: *const ops.ComputeBackend, vision: *const Vision, rgb: []const u8, x: u32, y: u32) !ops.CT {
+    return encodeCaptured(cb, vision, rgb, x, y, null);
+}
+
+/// `encode` with each layer's rows passed to `capture` (`vision_encoder.Capture`).
+pub fn encodeCaptured(cb: *const ops.ComputeBackend, vision: *const Vision, rgb: []const u8, x: u32, y: u32, capture: ?vision_encoder.Capture) !ops.CT {
+    const Profile = @import("inkling2_ops.zig").Profile;
+    const geometry = try Geometry.fromRgb(rgb, x, y);
+    const patch_rows = geometry.patchRows();
+    const e: vision_encoder.Encoder = .{
+        .cb = cb,
+        .config = encoder_config,
+        .shape = .{ .rows = patch_rows + 1, .grid_x = geometry.grid_x, .grid_y = geometry.grid_y, .lead_rows = 1 },
+        .marker = markStage,
+        .capture = capture,
+    };
+    const rows = e.shape.rows;
+    Profile.start(cb);
+    defer Profile.mark(cb, .vision_other);
+    const pixels = (try cb.fromConstantBytes(rgb, .u8, &.{@intCast(rgb.len)})) orelse return error.UnsupportedTensorType;
+    const patches = blk: {
+        defer cb.free(pixels);
+        break :blk try e.patchStage(.{ .stage = .patches, .input = pixels, .rows = patch_rows, .width = width, .image_x = x, .image_y = y });
+    };
+    const embedded = blk: {
+        defer cb.free(patches);
+        break :blk try e.linear(patches, .{ .weight = vision.weights.get(.patch) }, patch_rows, patch_features, width, .none);
+    };
+    const positioned = blk: {
+        defer cb.free(embedded);
+        break :blk try e.patchStage(.{ .stage = .positions, .input = embedded, .second = vision.weights.get(.pos), .third = vision.weights.get(.cls), .fourth = vision.weights.get(.cls_pos), .rows = rows, .width = width });
+    };
+    const hidden = blk: {
+        defer cb.free(positioned);
+        break :blk try e.norm(positioned, .{ .gamma = vision.weights.get(.pre), .beta = vision.weights.get(.pre_bias) }, rows);
+    };
+    const encoded = try e.layers(hidden, &vision.blocks, true);
+    const merged = blk: {
+        defer cb.free(encoded);
+        break :blk try e.patchStage(.{ .stage = .merge, .input = encoded, .rows = rows, .width = width });
+    };
+    defer cb.free(merged);
+    const projector: vision_encoder.Projector = .{
+        .in = .{ .weight = vision.weights.get(.in) },
+        .out = .{ .weight = vision.weights.get(.out) },
+        .in_width = width * 4,
+        .inner = inner,
+        .out_width = text_width,
+    };
+    return projector.project(e, merged, geometry.mergedRows());
+}
+
+/// The plan key of `encodePlanned` for an `x` by `y` image.
+pub fn planKey(x: u32, y: u32) u64 {
+    const geometry = Geometry.fromDimensions(x, y);
+    return vision_encoder.planKey("inkling2", &.{ geometry.grid_x, geometry.grid_y, x, y });
+}
+
+/// `encode` through a recorded plan, one recording per image shape. The
+/// rows come back detached to `cb`; the caller frees them on `cb`.
+pub fn encodePlanned(cb: *const ops.ComputeBackend, plan: anytype, vision: *const Vision, rgb: []const u8, x: u32, y: u32) !ops.CT {
+    _ = try Geometry.fromRgb(rgb, x, y);
+    const Context = struct { vision: *const Vision, rgb: []const u8, x: u32, y: u32 };
+    return vision_encoder.encodePlanned(cb, plan, planKey(x, y), Context{ .vision = vision, .rgb = rgb, .x = x, .y = y }, struct {
+        fn run(planned: *const ops.ComputeBackend, c: Context) anyerror!ops.CT {
+            return encode(planned, c.vision, c.rgb, c.x, c.y);
+        }
+    }.run);
+}
 
 /// The released checkpoint for released-weight tests: `variable` when set,
 /// else `thinkingmachines/Inkling-2-Mini` in the shared model store when it
@@ -298,6 +469,7 @@ pub const AttentionFixture = struct {
 };
 
 test "Inkling image grid pads each dimension to complete merge blocks" {
+    try built_architectures.skipUnless(.inkling2);
     const rgb: [41 * 79 * 3]u8 = undefined;
     const geometry = try Geometry.fromRgb(&rgb, 41, 79);
     try std.testing.expectEqual(@as(u32, 4), geometry.grid_x);
@@ -309,6 +481,7 @@ test "Inkling image grid pads each dimension to complete merge blocks" {
 }
 
 test "Inkling vision workspaces keep live planes disjoint at each phase" {
+    try built_architectures.skipUnless(.inkling2);
     for ([_]Geometry{ .fromDimensions(1, 1), .fromDimensions(41, 79), .fromDimensions(max_image_side, max_image_side) }) |geometry| {
         const plan = WorkspacePlan.init(geometry);
         for ([_][]const Plane{
@@ -329,3 +502,5 @@ test "Inkling vision workspaces keep live planes disjoint at each phase" {
         try std.testing.expectEqual(plan.offsets.get(.q), plan.offsets.get(.wide));
     }
 }
+
+const built_architectures = @import("built.zig");

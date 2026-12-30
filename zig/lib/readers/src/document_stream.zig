@@ -139,79 +139,82 @@ pub const Parser = struct {
     }
 };
 
-/// Bounded upload queue. Response processing and upload use independent I/O
-/// tasks. Cancellation closes the queue and wakes both blocked directions.
+/// Bounded upload queue. The HTTP response task produces replies and
+/// the upload task drains them. Coordinate changes under one lock so a
+/// burst cannot consume a wakeup meant for the opposite direction.
 pub const Queue = struct {
+    const byte_limit = 128 * 1024 * 1024;
+
     a: A,
     io: std.Io,
     mutex: std.Io.Mutex = .init,
-    changed: std.Io.Event = .unset,
+    changed: std.Io.Condition = .init,
     items: [4]?[]u8 = @splat(null),
     first: usize = 0,
     count: usize = 0,
     offset: usize = 0,
     closed: bool = false,
+    failure: ?anyerror = null,
     retained: usize = 0,
+
+    pub fn stream(self: *Queue) httpx.Request.BodyStream {
+        return .{ .context = self, .read = read, .on_abort = onAbort };
+    }
+    fn onAbort(raw: *anyopaque, err: anyerror) void {
+        const self: *Queue = @ptrCast(@alignCast(raw));
+        self.stop(err);
+    }
     pub fn close(self: *Queue) void {
+        self.stop(null);
+    }
+    fn stop(self: *Queue, err: ?anyerror) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        if (self.closed) return;
+        self.failure = err;
         self.closed = true;
-        self.changed.set(self.io);
+        self.changed.broadcast(self.io);
     }
     pub fn deinit(self: *Queue) void {
         for (self.items) |item| if (item) |bytes| self.a.free(bytes);
     }
     pub fn push(self: *Queue, bytes: []u8) !void {
         errdefer self.a.free(bytes);
-        while (true) {
-            try self.mutex.lock(self.io);
-            if (self.closed) {
-                self.mutex.unlock(self.io);
-                return error.DocumentRunLeaseLost;
-            }
-            if (self.count < self.items.len and bytes.len <= 128 * 1024 * 1024 - self.retained) {
-                self.items[(self.first + self.count) % self.items.len] = bytes;
-                self.count += 1;
-                self.retained += bytes.len;
-                self.changed.set(self.io);
-                self.mutex.unlock(self.io);
-                return;
-            }
-            self.changed.reset();
-            self.mutex.unlock(self.io);
-            try self.changed.wait(self.io);
+        if (bytes.len == 0 or bytes.len > byte_limit) return error.InvalidDocumentCheckpoint;
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        while (!self.closed and (self.count == self.items.len or bytes.len > byte_limit - self.retained)) {
+            try self.changed.wait(self.io, &self.mutex);
         }
+        if (self.closed) return self.failure orelse error.DocumentRunLeaseLost;
+        self.items[(self.first + self.count) % self.items.len] = bytes;
+        self.count += 1;
+        self.retained += bytes.len;
+        if (self.count == 1) self.changed.signal(self.io);
     }
     pub fn read(raw: *anyopaque, dest: []u8) !usize {
         const self: *Queue = @ptrCast(@alignCast(raw));
         if (dest.len == 0) return 0;
-        while (true) {
-            try self.mutex.lock(self.io);
-            if (self.count != 0) {
-                const item = self.items[self.first].?;
-                const count = @min(dest.len, item.len - self.offset);
-                @memcpy(dest[0..count], item[self.offset..][0..count]);
-                self.offset += count;
-                if (self.offset == item.len) {
-                    self.retained -= item.len;
-                    self.a.free(item);
-                    self.items[self.first] = null;
-                    self.first = (self.first + 1) % self.items.len;
-                    self.count -= 1;
-                    self.offset = 0;
-                    self.changed.set(self.io);
-                }
-                self.mutex.unlock(self.io);
-                return count;
-            }
-            if (self.closed) {
-                self.mutex.unlock(self.io);
-                return 0;
-            }
-            self.changed.reset();
-            self.mutex.unlock(self.io);
-            try self.changed.wait(self.io);
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        while (self.count == 0 and !self.closed) {
+            try self.changed.wait(self.io, &self.mutex);
         }
+        if (self.count == 0) return 0;
+        const item = self.items[self.first].?;
+        const count = @min(dest.len, item.len - self.offset);
+        @memcpy(dest[0..count], item[self.offset..][0..count]);
+        self.offset += count;
+        if (self.offset == item.len) {
+            self.retained -= item.len;
+            self.a.free(item);
+            self.items[self.first] = null;
+            self.first = (self.first + 1) % self.items.len;
+            self.count -= 1;
+            self.offset = 0;
+            self.changed.signal(self.io);
+        }
+        return count;
     }
 };
 
@@ -247,7 +250,8 @@ pub const Owner = struct {
         self.status = response.status.code;
         // A refusal has no RPC frames. The duplex client cancels the upload
         // once it has read the response, including when the peer closed early.
-        if (self.status == 503 or self.status == 504 or self.status == 408) return;
+        if (self.status == document_failure.proxy_timeout_status) return error.ReadRequestTimeout;
+        if (self.status == 503 or document_failure.isRequestTimeoutStatus(self.status)) return;
         if (self.status == 429) @import("mod.zig").recordAdmissionRetryAfter(response, self.io, self.retry_after_ms);
         if (self.status != 200) {
             if (self.status == 400 or self.status == 401 or self.status == 403 or self.status == 404 or self.status == 405 or self.status == 415) return error.DocumentStorageNotConfigured;
@@ -257,8 +261,11 @@ pub const Owner = struct {
         if (!std.mem.eql(u8, mime, content_type)) return error.DocumentStorageNotConfigured;
     }
     pub fn writeAll(self: *Owner, bytes: []const u8) !void {
-        if (self.status == 503 or self.status == 504 or self.status == 408) {
-            if (bytes.len > document_failure.max_envelope_bytes - self.refusal_body.items.len) return error.InferenceTransportUnavailable;
+        if (self.status == 503 or document_failure.isRequestTimeoutStatus(self.status)) {
+            if (bytes.len > document_failure.max_envelope_bytes - self.refusal_body.items.len) {
+                // A partial envelope cannot establish a phase or capacity refusal.
+                return if (self.status == 503) error.InferenceTransportUnavailable else error.ReadRequestTimeout;
+            }
             return self.refusal_body.appendSlice(self.a, bytes);
         }
         try self.parser.feed(bytes, self, dispatch);
@@ -282,9 +289,12 @@ pub const Owner = struct {
             },
             .result => {
                 if (frame.header.id != 0 or frame.header.code < 200 or frame.header.code > 599 or frame.header.detail != 0 or frame.header.metadata_len > 4096) return error.InvalidDocumentCheckpoint;
+                // Keep the uploader parked until HTTP has read the complete
+                // response and cancels and joins it, as for an early refusal.
+                // Returning EOF here sends an extra chunk that can race the
+                // peer closing and mask this result with a send failure.
                 self.final = frame;
                 owned = false;
-                self.upload.close();
             },
             else => return error.InvalidDocumentCheckpoint,
         }
@@ -467,6 +477,95 @@ test "document duplex parser rejects further input after payload allocation or h
     try std.testing.expect(!invalid.complete());
 }
 
+test "document duplex upload queue drains bursts under backpressure" {
+    const io = std.testing.io;
+    const Burst = struct {
+        queue: Queue,
+        done: std.Io.Event = .unset,
+        producer_error: ?anyerror = null,
+        consumer_error: ?anyerror = null,
+
+        fn send(self: *@This()) std.Io.Cancelable!void {
+            defer self.queue.close();
+            self.fill() catch |err| {
+                self.producer_error = err;
+            };
+        }
+        fn fill(self: *@This()) !void {
+            for (0..512) |i| {
+                const item = try self.queue.a.alloc(u8, 4);
+                std.mem.writeInt(u32, item[0..4], @intCast(i), .little);
+                try self.queue.push(item);
+            }
+        }
+        fn receive(self: *@This()) std.Io.Cancelable!void {
+            defer self.done.set(self.queue.io);
+            defer self.queue.close();
+            self.drain() catch |err| {
+                self.consumer_error = err;
+            };
+        }
+        fn drain(self: *@This()) !void {
+            var item: [4]u8 = undefined;
+            for (0..512) |i| {
+                try std.testing.expectEqual(2, try Queue.read(&self.queue, item[0..2]));
+                try std.testing.expectEqual(2, try Queue.read(&self.queue, item[2..]));
+                try std.testing.expectEqual(i, std.mem.readInt(u32, &item, .little));
+            }
+            try std.testing.expectEqual(0, try Queue.read(&self.queue, &item));
+        }
+    };
+    var burst: Burst = .{ .queue = .{ .a = std.testing.allocator, .io = io } };
+    defer burst.queue.deinit();
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
+    try group.concurrent(io, Burst.receive, .{&burst});
+    try group.concurrent(io, Burst.send, .{&burst});
+    try burst.done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } });
+    try group.await(io);
+    if (burst.producer_error) |err| return err;
+    if (burst.consumer_error) |err| return err;
+    try std.testing.expectEqual(0, burst.queue.retained);
+}
+
+test "document duplex upload failure releases a backpressured reply producer" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var queue: Queue = .{ .a = a, .io = io };
+    defer queue.deinit();
+    for (0..queue.items.len) |_| try queue.push(try a.dupe(u8, "queued"));
+
+    const Reply = struct {
+        started: std.Io.Event = .unset,
+        done: std.Io.Event = .unset,
+        failure: ?anyerror = null,
+
+        fn send(self: *@This(), full: *Queue, item: []u8) std.Io.Cancelable!void {
+            defer self.done.set(full.io);
+            self.started.set(full.io);
+            full.push(item) catch |err| {
+                self.failure = err;
+            };
+        }
+    };
+    var reply: Reply = .{};
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
+    const payload = try a.dupe(u8, "reply");
+    group.concurrent(io, Reply.send, .{ &reply, &queue, payload }) catch |err| {
+        a.free(payload);
+        return err;
+    };
+    try reply.started.wait(io);
+    const source = queue.stream();
+    source.on_abort.?(source.context, error.SendFailed);
+    try reply.done.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } });
+    try group.await(io);
+    try std.testing.expect(reply.failure != null and reply.failure.? == error.SendFailed);
+    try std.testing.expectEqual(queue.items.len * "queued".len, queue.retained);
+    try std.testing.expectError(error.SendFailed, queue.push(try a.dupe(u8, "late")));
+}
+
 test "document duplex remote persistence calls retain independent response ownership and drain on close" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -526,14 +625,18 @@ test "document duplex remote persistence calls retain independent response owner
     var response: abi.Response = .{};
     const status = remote.view().invoke.?(&remote, .init("metadata"), .init(&.{ 0, 1, 255 }), &response);
     try std.testing.expect(status.isOk());
+    defer remote.view().destroy(response);
     try std.testing.expectEqualSlices(u8, &.{ 0, 1, 255 }, response.body.slice());
     try std.testing.expectEqualStrings("metadata", response.metadata.slice());
     try remote.send(.{ .kind = .result, .code = 200 }, "", "done");
-    try group.await(io);
-    try std.testing.expect(link.failure == null);
+    // HTTP is still reading the response trailer. Upload EOF at this
+    // point would send a zero-length chunk to a potentially closed peer.
+    try std.testing.expect(!owner.upload.closed);
+    group.cancel(io);
+    try std.testing.expect(link.failure != null and link.failure.? == error.Canceled);
+    try std.testing.expect(remote.closed.load(.acquire));
     // The reply is still owned after the transport has closed.
     try std.testing.expectEqualStrings("metadata", response.metadata.slice());
-    remote.view().destroy(response);
     try std.testing.expectEqualStrings("done", owner.final.?.body());
     try std.testing.expect(owner.parser.complete());
 }

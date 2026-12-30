@@ -50,7 +50,10 @@ def test_public_route_match_preserves_encoded_keys_and_action_suffixes():
     assert coverage.match("GET", "/internal/v1/owners") is None
 
 
-@pytest.mark.parametrize("fixture", ["three_by_three_backup_cluster", "tenant_cluster"])
+@pytest.mark.parametrize(
+    "fixture",
+    ["three_by_three_backup_cluster", "tenant_cluster", "managed_enrollment_cluster"],
+)
 @pytest.mark.parametrize("failure", [None, "call", "teardown"])
 def test_replication_report_pairs_only_successful_same_scenario_requests(
     monkeypatch, tmp_path, fixture, failure
@@ -368,6 +371,43 @@ def test_catalog_dispatch_requires_exact_features_and_protocol_after_teardown(tm
         assert list(matrix.catalog_capability_failures(build())), (field, value)
 
 
+@pytest.mark.parametrize("verb", ["POST", "DELETE"])
+def test_table_recovery_needs_the_gateway_outcome_even_with_a_matching_create(verb):
+    import replication_matrix as matrix
+
+    case = (
+        matrix._DROP_REPLY
+        if verb == "DELETE"
+        else matrix._CREATE_REPLY + "[create_unconfirmed-{engine}]"
+    )
+    operation = f"{verb} /db/v1/tables/{{tableName}}"
+    coverage = Coverage(
+        {"/db/v1/tables/{tableName}": {"post": {}, "get": {}, "delete": {}}}
+    )
+    build = {f"{role}_sha256": "candidate" for role in ("metadata", "data", "cli")}
+    build["tests"] = list(matrix.node_ids([case]))
+    for engine in ("raft", "quepaxa"):
+        coverage.record(
+            case,
+            f"{engine}/{engine}",
+            {
+                ("data", f"{method} /db/v1/tables/{{tableName}}")
+                for method in ("POST", "GET")
+            },
+            ("candidate",) * 3,
+            set(),
+            {("data", operation, 409, "unknown-v1")},
+        )
+    report = dict(coverage.report(), builds=[build], excluded_binary_changes=[])
+    assert not list(matrix.scenario_failures(report, [case], "candidate"))
+    # A passing focused pair cannot certify the complete release matrix.
+    assert list(matrix.failures(report, [case], "candidate"))
+    report["routes"][operation]["matched_outcomes"].clear()
+    assert list(matrix.scenario_failures(report, [case], "candidate")) == [
+        f"Missing paired data gateway outcome unknown-v1 for {operation} in {case}"
+    ]
+
+
 def test_release_matrix_requires_one_candidate_and_all_matched_cases():
     import replication_matrix as matrix
 
@@ -455,8 +495,9 @@ def test_release_matrix_requires_one_candidate_and_all_matched_cases():
 
 
 @pytest.mark.parametrize("exit_code", [0, 1, 4, -9])
+@pytest.mark.parametrize("loopback_s3", [False, True])
 def test_matrix_runner_pins_roles_and_requires_fresh_evidence(
-    monkeypatch, tmp_path, exit_code
+    monkeypatch, tmp_path, exit_code, loopback_s3
 ):
     import hashlib
     from pathlib import Path
@@ -469,12 +510,27 @@ def test_matrix_runner_pins_roles_and_requires_fresh_evidence(
     output = tmp_path / "report.json"
     output.write_text('{"matrix": {"passed": true}}')
     case = "test_read.py::test_get[{engine}]"
-    monkeypatch.setattr(matrix, "scenarios", lambda include_recovery: [case])
+
+    def scenarios(include_recovery, include_loopback_s3):
+        assert not include_recovery
+        assert include_loopback_s3 is loopback_s3
+        return [case]
+
+    monkeypatch.setattr(matrix, "scenarios", scenarios)
     monkeypatch.setattr(matrix, "REJECTIONS", {})
+    monkeypatch.setattr(matrix.shutil, "which", lambda name: name)
+    monkeypatch.setenv("ANTFLY_E2E_LOOPBACK_S3", "unrelated")
     monkeypatch.setattr(
         matrix.sys,
         "argv",
-        ["matrix", "--binary", str(binary), "--report", str(output)],
+        [
+            "matrix",
+            "--binary",
+            str(binary),
+            "--report",
+            str(output),
+            *(["--include-loopback-s3"] if loopback_s3 else []),
+        ],
     )
     overrides = {
         "ANTFLY_E2E_DATA_BIN",
@@ -489,6 +545,7 @@ def test_matrix_runner_pins_roles_and_requires_fresh_evidence(
         assert cwd == matrix.ROOT and not check
         assert env["ANTFLY_BIN"] == str(binary)
         assert env["ANTFLY_E2E_QUEPAXA"] == "1"
+        assert env.get("ANTFLY_E2E_LOOPBACK_S3") == ("1" if loopback_s3 else None)
         assert overrides.isdisjoint(env)
         nodes = list(matrix.node_ids([case]))
         assert command[-2:] == nodes
@@ -521,10 +578,33 @@ def test_matrix_runner_pins_roles_and_requires_fresh_evidence(
     verdict = json.loads(output.read_text())["matrix"]
     assert verdict["passed"] == (exit_code == 0)
     assert verdict["binary_sha256"] == digest
+    assert verdict["include_loopback_s3"] is loopback_s3
     assert bool(verdict["failures"]) == (exit_code in (4, -9))
     if exit_code == -9:
         assert json.loads(output.read_text())["matched"] == 1
     assert set(tmp_path.iterdir()) == {binary, output}
+
+
+def test_loopback_s3_matrix_pairs_formats_and_publication_faults():
+    import replication_matrix as matrix
+
+    base = list(matrix.node_ids(matrix.scenarios(include_recovery=True)))
+    full = list(matrix.node_ids(matrix.scenarios(True, include_loopback_s3=True)))
+    assert full[: len(base)] == base
+    added = full[len(base) :]
+    assert len(added) == 16
+    for engine in ("raft", "quepaxa"):
+        for backup_format in ("native", "portable"):
+            for fault in (
+                "decision",
+                "aggregate",
+                "unavailable",
+                "decision_unavailable",
+            ):
+                assert (
+                    "test_backup_publication.py::test_distributed_s3_publication_after_cold_catalog"
+                    f"[{fault}-{backup_format}-{engine}]" in added
+                )
 
 
 def test_recovery_matrix_extends_public_routes_without_duplicate_pairs():
@@ -534,6 +614,13 @@ def test_recovery_matrix_extends_public_routes_without_duplicate_pairs():
     extended = list(matrix.node_ids(matrix.scenarios(include_recovery=True)))
     assert extended[: len(base)] == base
     for engine in ("raft", "quepaxa"):
+        for case in (
+            "requested_split_preserves_rows_on_both_ranges",
+            "autoscaling_finalizes_shard_split_from_size_threshold",
+            "requested_reallocation_merges_undersized_ranges",
+        ):
+            node = f"test_scaling.py::test_{case}[{engine}]"
+            assert extended[len(base) :].count(node) == 1
         for fault in ("reply_loss", "follower_delivery"):
             assert (
                 sum(
@@ -542,6 +629,84 @@ def test_recovery_matrix_extends_public_routes_without_duplicate_pairs():
                 )
                 == 1
             )
+        recovery = extended[len(base) :]
+        for fault in ("begin", "chunk", "seal", "accepted"):
+            node = (
+                "test_online_merge_recovery.py::"
+                "test_native_cdc_upload_survives_checkpoint_owner_merge"
+                f"[{engine}-cdc_{fault}]"
+            )
+            assert recovery.count(node) == 1
+        for mode in ("create_reply", "create_unconfirmed"):
+            node = (
+                "test_metadata_mutation_discovery.py::"
+                f"test_create_commit_lost_reply_is_observed_without_redelivery[{mode}-{engine}]"
+            )
+            assert recovery.count(node) == 1
+        assert (
+            recovery.count(
+                f"test_commit_requirements.py::test_distributed_direct_enrichment_gate[{engine}]"
+            )
+            == 1
+        )
+        for shards in (1, 2):
+            node = f"test_graph.py::test_hosted_generated_dag_publication[{shards}-{engine}]"
+            assert recovery.count(node) == 1
+        for kind in ("native", "portable"):
+            for fault in (
+                "shard_reply",
+                "pin_reply",
+                "release_reply",
+                "release_crash",
+                "export_crash",
+                "freeze_crash",
+            ):
+                node = (
+                    "test_online_merge_recovery.py::test_backup_recovers_lost_owner_reply"
+                    f"[{kind}-backup_{fault}-{engine}]"
+                )
+                assert recovery.count(node) == 1
+
+
+@pytest.mark.parametrize(
+    "fixture",
+    ["drain_scaling_cluster", "split_scaling_cluster", "manual_merge_cluster"],
+)
+def test_scaling_report_pairs_only_replicated_listeners(tmp_path, monkeypatch, fixture):
+    recorder = Recorder(tmp_path / "report.json", Coverage({DOCUMENT: {"get": {}}}))
+    binary = tmp_path / "antfly"
+    binary.write_bytes(b"combined")
+    monkeypatch.setattr(
+        requests.Session,
+        "send",
+        lambda *a, **kw: SimpleNamespace(history=[], status_code=200),
+    )
+    for engine in ("raft", "quepaxa"):
+        cluster = SimpleNamespace(
+            metadata_command_prefix=(binary, "metadata"),
+            data_command_prefix=(binary, "data"),
+            cli_binary=binary,
+            backend=engine,
+            replication_factor=3,
+            data_base_urls=["http://data:8000"],
+            metadata_urls=["http://catalog:9000"],
+        )
+        for replicas, port in ((1, 8000), (3, 8001), (3, 8000)):
+            cluster.replication_factor = replicas
+            node = f"test_scaling.py::test_split[{replicas}-{port}-{engine}]"
+            item = SimpleNamespace(nodeid=node, funcargs={fixture: cluster})
+            hook = recorder.pytest_runtest_call(item)
+            next(hook)
+            requests.get(f"http://data:{port}/db/v1/tables/t/documents/k")
+            with pytest.raises(StopIteration):
+                next(hook)
+            for phase in ("call", "teardown"):
+                recorder.pytest_runtest_logreport(
+                    SimpleNamespace(nodeid=node, when=phase, passed=True)
+                )
+    assert recorder.coverage.report()["routes"][f"GET {DOCUMENT}"]["matched"] == [
+        "test_scaling.py::test_split[3-8000-{engine}]"
+    ]
 
 
 @pytest.mark.parametrize("replace_binary", [False, True])

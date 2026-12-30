@@ -485,9 +485,9 @@ pub const Module = struct {
         try self.launch(ctx, .gated_norm, params.items * params.value_heads, 1, &gate);
     }
 
-    /// GLiDE starts each row from zero state. Prepare the same normalized
+    /// Decider starts each row from zero state. Prepare the same normalized
     /// convolution and gate values consumed by the exact recurrent kernel.
-    pub fn prepareGlide(self: *Module, ctx: *context.CudaContext, pointers: [14]driver.CUdeviceptr, seq: usize, key_heads: usize, value_heads: usize) !void {
+    pub fn prepareDecider(self: *Module, ctx: *context.CudaContext, pointers: [14]driver.CUdeviceptr, seq: usize, key_heads: usize, value_heads: usize) !void {
         var p = pointers;
         var n: i32 = @intCast(seq);
         const channel_heads = 2 * key_heads + value_heads;
@@ -497,7 +497,7 @@ pub const Module = struct {
         var args = [_]?*anyopaque{ &p[0], &p[1], &p[2], &p[3], &p[4], &n, &channels, &valid, &p[5], &p[6], &p[7], &p[8], &p[13], &vh };
         try self.launchPrefixConv(ctx, channel_heads, seq, &args);
     }
-    pub fn finishGlide(self: *Module, ctx: *context.CudaContext, pointers: [14]driver.CUdeviceptr, seq: usize, heads: usize, eps: f32) !void {
+    pub fn finishDecider(self: *Module, ctx: *context.CudaContext, pointers: [14]driver.CUdeviceptr, seq: usize, heads: usize, eps: f32) !void {
         var p = pointers;
         var vh: i32 = @intCast(heads);
         var epsilon = eps;

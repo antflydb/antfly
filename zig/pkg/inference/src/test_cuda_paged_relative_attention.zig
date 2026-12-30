@@ -373,6 +373,128 @@ test "CUDA paged relative attention reads staged BF16 cache with GQA sink and ga
     try std.testing.expectEqual(start + rows, cache.committedTokens());
 }
 
+test "CUDA paged relative attention rows across a 128-key split boundary equal their one-row calls" {
+    // Eight rows from 380: rows 4 and later have 385 or more keys, one more
+    // 128-key split than the first rows, as a speculative verifier's rows
+    // straddle a boundary.
+    try verifyRowsMatchOneRowCalls(8, &.{ 128, 128, 124 });
+    try verifyRowsMatchOneRowCalls(3, &.{ 1, 125 });
+}
+
+fn verifyRowsMatchOneRowCalls(comptime n: usize, commits: []const usize) !void {
+    var ctx = try Context.initDefault();
+    defer ctx.deinit();
+    var cache: kv.Cache = undefined;
+    try cache.init(std.testing.allocator, &ctx, .{
+        .layout = .{ .page_tokens = 16, .window_tokens = sliding_window, .max_tokens = 512, .max_append_tokens = 128 },
+        .full_slots = 1,
+        .sliding_slots = 1,
+        .kv_heads = kv_heads,
+        .head_dim = head_dim,
+    });
+    defer cache.deinit() catch @panic("unable to drain paged relative attention fixture");
+    for (commits) |count| {
+        var source = try stage(&cache, &ctx, count);
+        defer source.free(&ctx);
+        try cache.commit();
+    }
+    const start = cache.committedTokens();
+    var source = try stage(&cache, &ctx, n);
+    defer source.free(&ctx);
+    errdefer ctx.synchronize() catch {};
+
+    const row_values = q_heads * head_dim;
+    var q: [n * row_values]u16 = undefined;
+    var gate: [q.len]u16 = undefined;
+    var relative: [n * q_heads * relative_extent]u16 = undefined;
+    var sinks: [n * q_heads]u16 = undefined;
+    for (0..n) |row| for (0..q_heads) |head| {
+        const query_head = row * q_heads + head;
+        for (0..head_dim) |d| {
+            q[query_head * head_dim + d] = bf16(sample(start + row, head, d, 1));
+            gate[query_head * head_dim + d] = bf16(sample(start + row, head, d, 11));
+        }
+        for (0..relative_extent) |distance|
+            relative[query_head * relative_extent + distance] = bf16(sample(row, head, distance, 7) * 4);
+        sinks[query_head] = bf16(sample(row, head, 0, 3) * 16);
+    };
+    var q_device = try upload(&ctx, std.mem.sliceAsBytes(&q));
+    defer q_device.free(&ctx);
+    var gate_device = try upload(&ctx, std.mem.sliceAsBytes(&gate));
+    defer gate_device.free(&ctx);
+    var relative_device = try upload(&ctx, std.mem.sliceAsBytes(&relative));
+    defer relative_device.free(&ctx);
+    var sink_device = try upload(&ctx, std.mem.sliceAsBytes(&sinks));
+    defer sink_device.free(&ctx);
+    var host = try buffer.HostBuffer.alloc(&ctx, 2 * q.len * 2);
+    defer host.free(&ctx);
+    var result = try buffer.DeviceBuffer.alloc(&ctx, q.len * 2);
+    defer result.free(&ctx);
+    var module: attention.Module = .{};
+    defer module.deinit(&ctx);
+
+    for ([_]kv.Group{ .full, .sliding }) |group| {
+        var ids: [32]u32 = undefined;
+        const binding = try cache.stagedView(.{ .group = group, .slot = 0 }, &ids);
+        var pages = try upload(&ctx, std.mem.sliceAsBytes(ids[0..binding.range.page_count]));
+        defer pages.free(&ctx);
+        const geometry: attention.Query = .{
+            .rows = n,
+            .start = @intCast(start),
+            .q_heads = q_heads,
+            .kv_heads = kv_heads,
+            .window = if (group == .sliding) sliding_window else 0,
+            .relative_extent = relative_extent,
+            .score_scale = model_scale,
+        };
+        var scratch = try buffer.DeviceBuffer.alloc(&ctx, try attention.scratchBytes(geometry, binding.range.visible_start, binding.range.visible_end));
+        defer scratch.free(&ctx);
+        try module.run(&ctx, .{
+            .geometry = geometry,
+            .kv = binding,
+            .device_page_ids = pages,
+            .query = q_device,
+            .relative = relative_device,
+            .sinks = sink_device,
+            .gate = gate_device,
+            .scratch = scratch,
+            .output = result,
+        });
+        const row_bytes = row_values * 2;
+        const relative_bytes = q_heads * relative_extent * 2;
+        const sink_bytes = q_heads * 2;
+        try result.copyToHost(&ctx, host.bytes()[0 .. n * row_bytes]);
+        try ctx.synchronize();
+        for (0..n) |row| {
+            var one = geometry;
+            one.rows = 1;
+            one.start = @intCast(start + row);
+            try module.run(&ctx, .{
+                .geometry = one,
+                .kv = binding,
+                .device_page_ids = pages,
+                .query = deviceSlice(q_device, row * row_bytes, row_bytes),
+                .relative = deviceSlice(relative_device, row * relative_bytes, relative_bytes),
+                .sinks = deviceSlice(sink_device, row * sink_bytes, sink_bytes),
+                .gate = deviceSlice(gate_device, row * row_bytes, row_bytes),
+                .scratch = scratch,
+                .output = deviceSlice(result, row * row_bytes, row_bytes),
+            });
+        }
+        try result.copyToHost(&ctx, host.bytes()[n * row_bytes ..][0 .. n * row_bytes]);
+        try ctx.synchronize();
+        for (0..n) |row| {
+            const together = host.constBytes()[row * row_bytes ..][0..row_bytes];
+            const alone = host.constBytes()[(n + row) * row_bytes ..][0..row_bytes];
+            if (!std.mem.eql(u8, together, alone)) {
+                std.debug.print("paged relative attention group={s} rows={d} row {d} (position {d}) differs from its one-row call\n", .{ @tagName(group), n, row, start + row });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+    try cache.commit();
+}
+
 fn deviceSlice(parent: buffer.DeviceBuffer, offset: usize, len: usize) buffer.DeviceBuffer {
     return .{ .ptr = parent.ptr + offset, .len = len, .borrowed = true };
 }
@@ -625,4 +747,440 @@ test "CUDA four-tap convolution preserves its committed BF16 history on abort" {
             try std.testing.expectEqual(expected, actual);
         };
     }
+}
+
+const residual = @import("ops/cuda/residual_block_mix_bf16.zig");
+const residual_width = 2304;
+const residual_rank = 64;
+
+fn wave(index: usize, salt: usize, amplitude: f32) f32 {
+    const x: f32 = @floatFromInt(index *% 2654435761 % 100003 + salt * 7919);
+    return @sin(x * 0.0137 + @as(f32, @floatFromInt(salt))) * amplitude;
+}
+
+fn uploadValues(ctx: *Context, comptime dtype: enum { f32, bf16 }, count: usize, salt: usize, amplitude: f32) !buffer.DeviceBuffer {
+    const allocator = std.testing.allocator;
+    switch (dtype) {
+        .f32 => {
+            const host = try allocator.alloc(f32, count);
+            defer allocator.free(host);
+            for (host, 0..) |*v, i| v.* = wave(i, salt, amplitude);
+            return upload(ctx, std.mem.sliceAsBytes(host));
+        },
+        .bf16 => {
+            const host = try allocator.alloc(u16, count);
+            defer allocator.free(host);
+            for (host, 0..) |*v, i| v.* = bf16(wave(i, salt, amplitude));
+            return upload(ctx, std.mem.sliceAsBytes(host));
+        },
+    }
+}
+
+fn downloadBytes(ctx: *Context, device: buffer.DeviceBuffer, len: usize) ![]u8 {
+    const out = try std.testing.allocator.alloc(u8, len);
+    errdefer std.testing.allocator.free(out);
+    var host = try buffer.HostBuffer.alloc(ctx, len);
+    defer host.free(ctx);
+    try (try device.borrowRange(0, len)).copyToHost(ctx, host.bytes());
+    try ctx.synchronize();
+    @memcpy(out, host.constBytes());
+    return out;
+}
+
+fn relativeL2(comptime T: type, a: []const u8, b: []const u8) f64 {
+    const x = std.mem.bytesAsSlice(T, a);
+    const y = std.mem.bytesAsSlice(T, b);
+    var diff: f64 = 0;
+    var norm: f64 = 0;
+    for (x, y) |p, q| {
+        const u: f64 = if (T == u16) fromBits(p) else p;
+        const v: f64 = if (T == u16) fromBits(q) else q;
+        diff += (u - v) * (u - v);
+        norm += v * v;
+    }
+    return @sqrt(diff / @max(norm, 1e-30));
+}
+
+/// Row-major sources of a depth mix, a gated controller and their
+/// adjoints over `rows` rows. Each row's values depend only on the row, so
+/// row `r` is the same at every row count.
+const ResidualCase = struct {
+    rows: u32,
+    blocks: buffer.DeviceBuffer,
+    last: buffer.DeviceBuffer,
+    addend: buffer.DeviceBuffer,
+    query: buffer.DeviceBuffer,
+    gamma: buffer.DeviceBuffer,
+    dest: buffer.DeviceBuffer,
+    down: buffer.DeviceBuffer,
+    gates: buffer.DeviceBuffer,
+    upstream: buffer.DeviceBuffer,
+    gain: buffer.DeviceBuffer,
+    forget: buffer.DeviceBuffer,
+
+    const sources = 5;
+
+    fn init(ctx: *Context, row_count: u32) !ResidualCase {
+        const allocator = std.testing.allocator;
+        const values = @as(usize, row_count) * residual_width;
+        // Blocks are [sources - 1, rows, width]: fill per (source, row).
+        const blocks_host = try allocator.alloc(u16, (sources - 1) * values);
+        defer allocator.free(blocks_host);
+        for (0..sources - 1) |s| for (0..row_count) |r| for (0..residual_width) |c| {
+            blocks_host[(s * row_count + r) * residual_width + c] = bf16(wave(r * residual_width + c, 10 + s, 2.0 + @as(f32, @floatFromInt(s))));
+        };
+        return .{
+            .rows = row_count,
+            .blocks = try upload(ctx, std.mem.sliceAsBytes(blocks_host)),
+            .last = try uploadValues(ctx, .bf16, values, 3, 1.5),
+            .addend = try uploadValues(ctx, .bf16, values, 4, 0.5),
+            .query = try uploadValues(ctx, .f32, residual_width, 5, 1.0),
+            .gamma = try uploadValues(ctx, .bf16, residual_width, 6, 1.0),
+            .dest = try uploadValues(ctx, .f32, values, 7, 3.0),
+            .down = try uploadValues(ctx, .bf16, residual_rank * 2 * residual_width, 8, 0.05),
+            .gates = try uploadValues(ctx, .bf16, 2 * residual_width * residual_rank, 9, 0.2),
+            .upstream = try uploadValues(ctx, .f32, values, 12, 1.0),
+            .gain = try uploadValues(ctx, .f32, values, 13, 2.0),
+            .forget = try uploadValues(ctx, .f32, values, 14, 2.0),
+        };
+    }
+
+    fn deinit(self: *ResidualCase, ctx: *Context) void {
+        inline for (.{ "blocks", "last", "addend", "query", "gamma", "dest", "down", "gates", "upstream", "gain", "forget" }) |name| @field(self, name).free(ctx);
+    }
+
+    fn shape(self: ResidualCase) residual.Shape {
+        return .{ .rows = self.rows, .width = residual_width };
+    }
+
+    /// BF16 normalized mix, F32 mix, controller output: one byte slice each.
+    fn forwards(self: ResidualCase, ctx: *Context, module: *residual.Module) ![3][]u8 {
+        const values = @as(usize, self.rows) * residual_width;
+        var normed = try buffer.DeviceBuffer.alloc(ctx, values * 2);
+        defer normed.free(ctx);
+        var mixed = try buffer.DeviceBuffer.alloc(ctx, values * 4);
+        defer mixed.free(ctx);
+        try module.mixAndNorm(ctx, self.shape(), self.blocks, self.last, self.addend, sources, self.query, self.gamma, 1e-5, normed);
+        try module.mix(ctx, self.shape(), self.blocks, self.last, .{}, sources, self.query, mixed);
+        var rank_rows = try buffer.DeviceBuffer.alloc(ctx, @as(usize, self.rows) * residual_rank * 2);
+        defer rank_rows.free(ctx);
+        var message = try buffer.DeviceBuffer.alloc(ctx, values * 4);
+        defer message.free(ctx);
+        var blended = try buffer.DeviceBuffer.alloc(ctx, values * 4);
+        defer blended.free(ctx);
+        var controlled = try buffer.DeviceBuffer.alloc(ctx, values * 2);
+        defer controlled.free(ctx);
+        try module.controller(ctx, .{
+            .shape = self.shape(),
+            .rank = residual_rank,
+            .first = try self.blocks.borrowRange(0, values * 2),
+            .second = self.last,
+            .query = self.query,
+            .destination = self.dest,
+            .down = self.down,
+            .gates = self.gates,
+            .gamma = self.gamma,
+            .epsilon = 1e-5,
+            .rank_rows = rank_rows,
+            .message = message,
+            .blended = blended,
+            .output = controlled,
+        });
+        return .{ try downloadBytes(ctx, normed, values * 2), try downloadBytes(ctx, mixed, values * 4), try downloadBytes(ctx, controlled, values * 2) };
+    }
+};
+
+test "CUDA row-of-eight residual mix and controller give each row the same bits at one to eight rows" {
+    var ctx = try Context.initDefault();
+    defer ctx.deinit();
+    var module: residual.Module = .{ .row8 = true };
+    defer module.deinit(&ctx);
+    var reference = try ResidualCase.init(&ctx, 8);
+    defer reference.deinit(&ctx);
+    const wide = try reference.forwards(&ctx, &module);
+    defer for (wide) |bytes| std.testing.allocator.free(bytes);
+    for (1..8) |row_count| {
+        var case = try ResidualCase.init(&ctx, @intCast(row_count));
+        defer case.deinit(&ctx);
+        const narrow = try case.forwards(&ctx, &module);
+        defer for (narrow) |bytes| std.testing.allocator.free(bytes);
+        for (narrow, wide, [_][]const u8{ "mix norm", "mix", "controller" }) |got, want, name| {
+            if (!std.mem.eql(u8, got, want[0..got.len])) {
+                std.debug.print("row-of-eight {s} at {d} rows differs from the same rows of an eight-row launch\n", .{ name, row_count });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+    // The 128-thread kernels sum in another order: close, not equal.
+    var block128: residual.Module = .{ .row8 = false };
+    defer block128.deinit(&ctx);
+    const values = 8 * residual_width;
+    var normed = try buffer.DeviceBuffer.alloc(&ctx, values * 2);
+    defer normed.free(&ctx);
+    var mixed = try buffer.DeviceBuffer.alloc(&ctx, values * 4);
+    defer mixed.free(&ctx);
+    try block128.mixAndNorm(&ctx, reference.shape(), reference.blocks, reference.last, reference.addend, ResidualCase.sources, reference.query, reference.gamma, 1e-5, normed);
+    try block128.mix(&ctx, reference.shape(), reference.blocks, reference.last, .{}, ResidualCase.sources, reference.query, mixed);
+    const old_normed = try downloadBytes(&ctx, normed, values * 2);
+    defer std.testing.allocator.free(old_normed);
+    const old_mixed = try downloadBytes(&ctx, mixed, values * 4);
+    defer std.testing.allocator.free(old_mixed);
+    try std.testing.expect(relativeL2(u16, wide[0], old_normed) < 4e-3);
+    try std.testing.expect(relativeL2(f32, wide[1], old_mixed) < 1e-5);
+}
+
+test "CUDA row-of-eight residual controller follows an F64 reference" {
+    var ctx = try Context.initDefault();
+    defer ctx.deinit();
+    var module: residual.Module = .{ .row8 = true };
+    defer module.deinit(&ctx);
+    var case = try ResidualCase.init(&ctx, 2);
+    defer case.deinit(&ctx);
+    const got = try case.forwards(&ctx, &module);
+    defer for (got) |bytes| std.testing.allocator.free(bytes);
+    const values = 2 * residual_width;
+    const allocator = std.testing.allocator;
+    const bytes = .{
+        try downloadBytes(&ctx, case.blocks, values * 2),                           try downloadBytes(&ctx, case.last, values * 2),                              try downloadBytes(&ctx, case.query, residual_width * 4), try downloadBytes(&ctx, case.dest, values * 4),
+        try downloadBytes(&ctx, case.down, residual_rank * 2 * residual_width * 2), try downloadBytes(&ctx, case.gates, 2 * residual_width * residual_rank * 2), try downloadBytes(&ctx, case.gamma, residual_width * 2),
+    };
+    defer inline for (bytes) |b| allocator.free(b);
+    const first = std.mem.bytesAsSlice(u16, bytes[0]);
+    const second = std.mem.bytesAsSlice(u16, bytes[1]);
+    const query = std.mem.bytesAsSlice(f32, bytes[2]);
+    const dest = std.mem.bytesAsSlice(f32, bytes[3]);
+    const down = std.mem.bytesAsSlice(u16, bytes[4]);
+    const gates = std.mem.bytesAsSlice(u16, bytes[5]);
+    const gamma = std.mem.bytesAsSlice(u16, bytes[6]);
+    const output = std.mem.bytesAsSlice(u16, got[2]);
+    const w: f64 = residual_width;
+    var diff: f64 = 0;
+    var norm: f64 = 0;
+    for (0..2) |row| {
+        const at = row * residual_width;
+        var dot = [2]f64{ 0, 0 };
+        var sq = [2]f64{ 0, 0 };
+        var dsq: f64 = 0;
+        for (0..residual_width) |c| {
+            const x = [2]f64{ fromBits(first[at + c]), fromBits(second[at + c]) };
+            for (0..2) |s| {
+                dot[s] += x[s] * query[c] / @sqrt(w);
+                sq[s] += x[s] * x[s];
+            }
+            dsq += @as(f64, dest[at + c]) * dest[at + c];
+        }
+        var inv: [2]f64 = undefined;
+        var logit: [2]f64 = undefined;
+        for (0..2) |s| {
+            inv[s] = 1 / @sqrt(sq[s] / w + 1e-6);
+            logit[s] = dot[s] * inv[s];
+        }
+        const m = @max(logit[0], logit[1]);
+        const e = [2]f64{ @exp(logit[0] - m), @exp(logit[1] - m) };
+        const weight = [2]f64{ inv[0] * e[0] / (e[0] + e[1]), inv[1] * e[1] / (e[0] + e[1]) };
+        const message = try allocator.alloc(f64, residual_width);
+        defer allocator.free(message);
+        var msq: f64 = 0;
+        for (message, 0..) |*v, c| {
+            v.* = fromBits(first[at + c]) * weight[0] + fromBits(second[at + c]) * weight[1];
+            msq += v.* * v.*;
+        }
+        const dn = 1 / @sqrt(dsq / w + 1e-6);
+        const mn = 1 / @sqrt(msq / w + 1e-6);
+        var hidden: [residual_rank]f64 = undefined;
+        for (&hidden, 0..) |*h, r| {
+            var acc: f64 = 0;
+            for (0..residual_width) |c| {
+                acc += fromBits(bf16(@floatCast(dest[at + c] * dn))) * fromBits(down[r * 2 * residual_width + c]);
+                acc += fromBits(bf16(@floatCast(message[c] * mn))) * fromBits(down[r * 2 * residual_width + residual_width + c]);
+            }
+            h.* = fromBits(bf16(@floatCast(acc)));
+        }
+        const x = try allocator.alloc(f64, residual_width);
+        defer allocator.free(x);
+        var xsq: f64 = 0;
+        for (x, 0..) |*v, c| {
+            var gain: f64 = 0;
+            var forget: f64 = 0;
+            for (hidden, 0..) |h, r| {
+                gain += h * fromBits(gates[c * residual_rank + r]);
+                forget += h * fromBits(gates[(residual_width + c) * residual_rank + r]);
+            }
+            v.* = (1 - std.math.tanh(forget)) * dest[at + c] + std.math.tanh(gain) * message[c];
+            xsq += v.* * v.*;
+        }
+        const xn = 1 / @sqrt(xsq / w + 1e-5);
+        for (x, 0..) |v, c| {
+            const want = v * xn * fromBits(gamma[c]);
+            const have: f64 = fromBits(output[at + c]);
+            diff += (want - have) * (want - have);
+            norm += want * want;
+        }
+    }
+    try std.testing.expect(@sqrt(diff / norm) < 1e-2);
+}
+
+test "CUDA row-of-eight residual adjoints follow the 128-thread adjoints" {
+    var ctx = try Context.initDefault();
+    defer ctx.deinit();
+    var fast: residual.Module = .{ .row8 = true };
+    defer fast.deinit(&ctx);
+    var block128: residual.Module = .{ .row8 = false };
+    defer block128.deinit(&ctx);
+    var case = try ResidualCase.init(&ctx, 3);
+    defer case.deinit(&ctx);
+    const values: usize = 3 * residual_width;
+    const allocator = std.testing.allocator;
+    var outputs: [2][]u8 = undefined;
+    // Depth mix adjoint, with and without the norm.
+    for ([_]bool{ true, false }) |normed| {
+        for ([_]*residual.Module{ &fast, &block128 }, 0..) |module, arm| {
+            var gradients = try buffer.DeviceBuffer.alloc(&ctx, ResidualCase.sources * values * 4);
+            defer gradients.free(&ctx);
+            try module.mixInputVjp(&ctx, .{
+                .shape = case.shape(),
+                .blocks = case.blocks,
+                .last = case.last,
+                .addend = case.addend,
+                .sources = ResidualCase.sources,
+                .query = case.query,
+                .gamma = if (normed) case.gamma else .{},
+                .epsilon = 1e-5,
+                .upstream = case.upstream,
+                .output = gradients,
+            });
+            outputs[arm] = try downloadBytes(&ctx, gradients, ResidualCase.sources * values * 4);
+        }
+        defer for (outputs) |b| allocator.free(b);
+        const err = relativeL2(f32, outputs[0], outputs[1]);
+        if (err >= 1e-5) std.debug.print("mix adjoint normed={} relative L2 {e}\n", .{ normed, err });
+        try std.testing.expect(err < 1e-5);
+    }
+    // Blend adjoint: four planes.
+    for ([_]*residual.Module{ &fast, &block128 }, 0..) |module, arm| {
+        var planes = try buffer.DeviceBuffer.alloc(&ctx, 4 * values * 4);
+        defer planes.free(&ctx);
+        try module.blendInputVjp(&ctx, .{
+            .shape = case.shape(),
+            .input = case.dest,
+            .message = case.gain,
+            .gain = case.gain,
+            .forget = case.forget,
+            .gamma = case.gamma,
+            .epsilon = 1e-5,
+            .upstream = case.upstream,
+            .output = .{ try planes.borrowRange(0, values * 4), try planes.borrowRange(values * 4, values * 4), try planes.borrowRange(2 * values * 4, values * 4), try planes.borrowRange(3 * values * 4, values * 4) },
+        });
+        outputs[arm] = try downloadBytes(&ctx, planes, 4 * values * 4);
+    }
+    {
+        defer for (outputs) |b| allocator.free(b);
+        try std.testing.expect(relativeL2(f32, outputs[0], outputs[1]) < 1e-5);
+    }
+    // Pair adjoint accumulates into its outputs.
+    var pair_upstream = try uploadValues(&ctx, .f32, 2 * values, 21, 1.0);
+    defer pair_upstream.free(&ctx);
+    for ([_]*residual.Module{ &fast, &block128 }, 0..) |module, arm| {
+        var planes = try uploadValues(&ctx, .f32, 2 * values, 22, 0.5);
+        defer planes.free(&ctx);
+        try module.accumulatePairInputVjp(&ctx, case.shape(), .{ case.dest, case.gain }, pair_upstream, .{ try planes.borrowRange(0, values * 4), try planes.borrowRange(values * 4, values * 4) });
+        outputs[arm] = try downloadBytes(&ctx, planes, 2 * values * 4);
+    }
+    {
+        defer for (outputs) |b| allocator.free(b);
+        try std.testing.expect(relativeL2(f32, outputs[0], outputs[1]) < 1e-5);
+    }
+    // The resident pair and blend forwards.
+    var pair = try buffer.DeviceBuffer.alloc(&ctx, 2 * values * 2);
+    defer pair.free(&ctx);
+    var message = try buffer.DeviceBuffer.alloc(&ctx, values * 4);
+    defer message.free(&ctx);
+    var blended = try buffer.DeviceBuffer.alloc(&ctx, values * 2);
+    defer blended.free(&ctx);
+    var forward: [2][3][]u8 = undefined;
+    for ([_]*residual.Module{ &fast, &block128 }, 0..) |module, arm| {
+        try module.mixPair(&ctx, case.shape(), try case.blocks.borrowRange(0, values * 2), case.last, case.query, case.dest, message, pair);
+        try module.blend(&ctx, case.shape(), case.dest, message, case.gain, case.forget, case.gamma, 1e-5, blended);
+        forward[arm] = .{ try downloadBytes(&ctx, pair, 2 * values * 2), try downloadBytes(&ctx, message, values * 4), try downloadBytes(&ctx, blended, values * 2) };
+    }
+    defer for (forward) |set| for (set) |b| allocator.free(b);
+    try std.testing.expect(relativeL2(u16, forward[0][0], forward[1][0]) < 4e-3);
+    try std.testing.expect(relativeL2(f32, forward[0][1], forward[1][1]) < 1e-5);
+    try std.testing.expect(relativeL2(u16, forward[0][2], forward[1][2]) < 4e-3);
+}
+
+test "CUDA row-of-eight residual three controllers equal three one-row controllers" {
+    var ctx = try Context.initDefault();
+    defer ctx.deinit();
+    var module: residual.Module = .{ .row8 = true };
+    defer module.deinit(&ctx);
+    var case = try ResidualCase.init(&ctx, 3);
+    defer case.deinit(&ctx);
+    const width: usize = residual_width;
+    const matrix_bytes = residual_rank * width * 4;
+    var downs = try uploadValues(&ctx, .bf16, 3 * residual_rank * 2 * width, 31, 0.05);
+    defer downs.free(&ctx);
+    var gates = try uploadValues(&ctx, .bf16, 3 * 2 * width * residual_rank, 32, 0.2);
+    defer gates.free(&ctx);
+    var gammas = try uploadValues(&ctx, .bf16, 3 * width, 33, 1.0);
+    defer gammas.free(&ctx);
+    var queries = try uploadValues(&ctx, .f32, 3 * width, 34, 1.0);
+    defer queries.free(&ctx);
+    var rank_rows = try buffer.DeviceBuffer.alloc(&ctx, 3 * residual_rank * 2);
+    defer rank_rows.free(&ctx);
+    var messages = try buffer.DeviceBuffer.alloc(&ctx, 3 * width * 4);
+    defer messages.free(&ctx);
+    var blended = try buffer.DeviceBuffer.alloc(&ctx, 3 * width * 4);
+    defer blended.free(&ctx);
+    var output = try buffer.DeviceBuffer.alloc(&ctx, 3 * width * 2);
+    defer output.free(&ctx);
+    const first = try case.blocks.borrowRange(0, width * 2);
+    const second = try case.last.borrowRange(0, width * 2);
+    const destination = try case.dest.borrowRange(0, width * 4);
+    var three: residual.Module.ControllerThree = .{
+        .width = residual_width,
+        .rank = residual_rank,
+        .first = first,
+        .second = second,
+        .destination = destination,
+        .queries = undefined,
+        .downs = undefined,
+        .gates = undefined,
+        .gammas = undefined,
+        .epsilon = 1e-5,
+        .rank_rows = rank_rows,
+        .messages = messages,
+        .blended = blended,
+        .output = output,
+    };
+    for (0..3) |c| {
+        three.queries[c] = try queries.borrowRange(c * width * 4, width * 4);
+        three.downs[c] = try downs.borrowRange(c * matrix_bytes, matrix_bytes);
+        three.gates[c] = try gates.borrowRange(c * matrix_bytes, matrix_bytes);
+        three.gammas[c] = try gammas.borrowRange(c * width * 2, width * 2);
+    }
+    try module.controllerThree(&ctx, three);
+    const together = try downloadBytes(&ctx, output, 3 * width * 2);
+    defer std.testing.allocator.free(together);
+    for (0..3) |c| {
+        try module.controller(&ctx, .{
+            .shape = .{ .rows = 1, .width = residual_width },
+            .rank = residual_rank,
+            .first = first,
+            .second = second,
+            .query = three.queries[c],
+            .destination = destination,
+            .down = three.downs[c],
+            .gates = three.gates[c],
+            .gamma = three.gammas[c],
+            .epsilon = 1e-5,
+            .rank_rows = try rank_rows.borrowRange(0, residual_rank * 2),
+            .message = try messages.borrowRange(0, width * 4),
+            .blended = try blended.borrowRange(0, width * 4),
+            .output = try output.borrowRange(c * width * 2, width * 2),
+        });
+    }
+    const alone = try downloadBytes(&ctx, output, 3 * width * 2);
+    defer std.testing.allocator.free(alone);
+    try std.testing.expectEqualSlices(u8, alone, together);
 }

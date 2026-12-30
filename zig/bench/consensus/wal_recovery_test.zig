@@ -860,6 +860,8 @@ fn ReplicaFiles(comptime n: usize) type {
         members: [n]u64 = undefined,
         wals: [n]WAL = undefined,
         devices: [n]?*@import("wal").storage_sim.ModeledDevice = @splat(null),
+        no_sync: bool = false,
+        incarnation: ?[32]u8 = null,
         logs: [n]?Log = @splat(null),
 
         fn init() Self {
@@ -872,11 +874,18 @@ fn ReplicaFiles(comptime n: usize) type {
             defer a.free(path);
             self.wals[i] = try WAL.open(path.ptr, .{
                 .backend = .lsm,
-                .no_sync = false,
+                .no_sync = self.no_sync,
                 .storage = if (self.devices[i]) |device| device.storage() else null,
             });
             errdefer self.wals[i].abandonAfterCrash();
-            const cfg: Log.Config = .{ .node = self.members[i], .group = 10, .epoch = 1, .members = self.members };
+            const cfg: Log.Config = .{
+                .node = self.members[i],
+                .group = 10,
+                .epoch = 1,
+                .members = self.members,
+                .ordered_membership = self.incarnation != null,
+                .incarnation = self.incarnation,
+            };
             self.logs[i] = if (fresh) try Log.create(a, &self.wals[i], cfg) else try Log.recover(a, &self.wals[i], cfg);
         }
         fn crash(self: *Self, i: usize) void {
@@ -889,6 +898,15 @@ fn ReplicaFiles(comptime n: usize) type {
         fn deinit(self: *Self) void {
             for (0..n) |i| self.crash(i);
             self.tmp.cleanup();
+        }
+
+        fn powerCycle(self: *Self, survivors: u8) !void {
+            // Lose every unsynced device write before releasing any handle.
+            for (self.devices) |device| try device.?.device().crash();
+            for (0..n) |i| self.crash(i);
+            for (0..n) |i| {
+                if (survivors & (@as(u8, 1) << @intCast(i)) != 0) try self.open(i, false);
+            }
         }
 
         fn copyPayload(self: *Self, to: usize, value: u256) !void {
@@ -997,6 +1015,97 @@ test "QuePaxa ordered command bytes survive lost announcements and minority loss
                     else => unreachable,
                 }
             }
+        }
+    }
+}
+
+test "QuePaxa every cold majority preserves the acknowledged prefix and an unconfirmed quorum vote after device power loss" {
+    inline for (.{ 3, 5 }) |n| {
+        for ([_]bool{ false, true }) |no_sync| {
+            for (1..1 << n) |mask| {
+                if (@popCount(mask) != n / 2 + 1) continue;
+                try checkColdMajority(n, @intCast(mask), no_sync);
+            }
+        }
+    }
+}
+
+fn checkColdMajority(comptime n: usize, survivors: u8, no_sync: bool) !void {
+    const t = std.testing;
+    const Device = @import("wal").storage_sim.ModeledDevice;
+    const Cluster = ReplicaFiles(n);
+    const Log = Cluster.Log;
+    const quorum = n / 2 + 1;
+    var disks: [n]Device = undefined;
+    for (&disks) |*disk| disk.* = Device.init(t.allocator);
+    defer for (&disks) |*disk| disk.deinit();
+    var cluster = Cluster.init();
+    defer cluster.deinit();
+    cluster.incarnation = @splat(23);
+    cluster.no_sync = no_sync;
+    for (&disks, 0..) |*disk, i| {
+        cluster.devices[i] = disk;
+        try cluster.open(i, true);
+    }
+
+    // The two request namespaces intentionally use the same numeric ID.
+    const first = voteContent(Log, false, 7, "insert");
+    const second = voteContent(Log, true, 7, "update");
+    const key = qp.WindowedKey{ .group = 10, .incarnation = cluster.incarnation.?, .request = second.request };
+    var rng = std.Random.DefaultPrng.init(57);
+    const proposer = &cluster.logs[0].?;
+    const commands = [_]Log.PeerProtocol.Content{ first, second };
+    for (commands, 1..) |cmd, index| {
+        var p = try proposer.proposeWithPayload(index, cmd.value, cmd.request, cmd.bytes);
+        for (0..quorum) |i| {
+            // Only the first quorum hears either proposal. Its followers
+            // learn slot one with their vote for slot two.
+            const vote = try p.request(i, rng.random());
+            const reply = try cluster.logs[i].?.recordWithPredecessor(cluster.members[0], vote, cmd, if (index == 1) null else first.value);
+            if (i + 1 != quorum) {
+                try t.expectEqual(.wait, try proposer.receive(&p, cluster.members[i], reply));
+            } else if (index == 1) {
+                try t.expectEqual(first.value, (try proposer.receive(&p, cluster.members[i], reply)).decide);
+                try t.expectEqual(@as(?u64, 1), try proposer.receipt(first.request, first.value));
+            } else {
+                // A majority voted, but the proposer cannot acknowledge
+                // or announce the decision after its local sync fails.
+                disks[0].injectSyncFailure();
+                try t.expectError(error.InjectedSyncFault, proposer.receive(&p, cluster.members[i], reply));
+                try t.expectError(error.RecoveryRequired, proposer.scopedWindowedReceipt(key));
+            }
+        }
+    }
+
+    try cluster.powerCycle(survivors);
+    // The highest surviving voter never proposed either command. Some
+    // majorities have just one copy of the original votes and payloads.
+    const backup: usize = 7 - @clz(survivors);
+    const source = &cluster.logs[backup].?;
+    for (commands, 1..) |cmd, index| {
+        const alternative = voteContent(Log, false, 100 + index, "competing");
+        try source.retain(alternative.value, alternative.request, alternative.bytes);
+        try t.expectEqual(cmd.value, try cluster.decide(backup, index, alternative.value, rng.random()));
+        for (&cluster.logs) |*maybe| {
+            const dest = if (maybe.*) |*log| log else continue;
+            try dest.catchUp(cluster.members[backup], try source.slot(index), cmd.value, cmd.request, cmd.bytes);
+        }
+    }
+    const prefix = try source.prefixHash(2);
+    try cluster.powerCycle(survivors);
+    for (&cluster.logs) |*maybe| {
+        const log = if (maybe.*) |*live| live else continue;
+        try t.expectEqual(@as(u64, 2), log.committed);
+        try t.expectEqual(prefix, try log.prefixHash(2));
+        try t.expectEqual(@as(?u64, 1), try log.receipt(first.request, first.value));
+        try t.expectEqual(second.value, (try log.scopedWindowedReceipt(key)).?.value);
+        try t.expectEqual(@as(u64, 2), (try log.proposeWindowedAfter(2, key, second.bytes)).committed);
+        try t.expectError(error.RequestConflict, log.proposeWindowedAfter(2, key, "changed"));
+        for (commands, 0..) |cmd, cursor| {
+            const entry = (try log.next(t.allocator, cursor)).?;
+            defer entry.content.deinit(t.allocator);
+            try t.expectEqual(.execute, entry.disposition);
+            try t.expectEqualStrings(cmd.bytes, entry.content.bytes());
         }
     }
 }

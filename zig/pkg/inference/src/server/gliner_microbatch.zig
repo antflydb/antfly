@@ -46,6 +46,7 @@ pub fn serializeBoundaryRow(a: Allocator, model: []const u8, source: wire.Item, 
 }
 
 test "gliner microbatch capacity fallback is restricted to pre-forward failures" {
+    try built_architectures.skipUnless(.gliner);
     for ([_]anyerror{ error.MemoryBudgetExceeded, error.ResourceLimitExceeded, error.ResourceTemporarilyUnavailable }) |err| {
         try std.testing.expectEqual(error.BoundaryMicrobatchCapacity, boundaryExecutionError(err, true, false));
         try std.testing.expectEqual(err, boundaryExecutionError(err, true, true));
@@ -57,6 +58,7 @@ test "gliner microbatch capacity fallback is restricted to pre-forward failures"
 }
 
 test "gliner microbatch a fitting singleton survives a refused cohort run budget" {
+    try built_architectures.skipUnless(.gliner);
     const limits = memory.Limits{ .host_limit_bytes = 200, .backend_limit_bytes = 200, .scratch_limit_bytes = 100 };
     var singleton = memory.RunBudget.init(limits);
     try singleton.reserveEstimate(.{ .prompt_tokens = 0, .retained_tokens = 0, .kv_bytes = 0, .kv_tier = .host, .scratch_bytes = 40, .scratch_tier = .host });
@@ -73,6 +75,7 @@ test "gliner microbatch a fitting singleton survives a refused cohort run budget
 }
 
 test "gliner microbatch bounded row serialization releases every failed allocation" {
+    try built_architectures.skipUnless(.gliner);
     const Probe = struct {
         fn run(a: Allocator) !void {
             var request = try wire.parseJson(a,
@@ -236,6 +239,7 @@ pub fn boundaryKey(a: Allocator, json: []const u8, classification_multi_label_fa
 }
 
 test "gliner microbatch classification counts every padded row and never widens owner limits" {
+    try built_architectures.skipUnless(.gliner);
     const config = span.EncoderConfig{ .deberta = .{} };
     const one = try span.deviceScratchUpperBound(config, 128);
     const limits = memory.Limits{ .backend_limit_bytes = one * 2, .scratch_limit_bytes = 32 * 1024 * 1024 + one * 2 };
@@ -253,6 +257,7 @@ test "gliner microbatch classification counts every padded row and never widens 
 }
 
 test "gliner microbatch classification output admission outlives independent consumers and clone failures" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.heap.smp_allocator;
     var controller = memory.AdmissionController{};
     const owner = try a.create(OutputOwner);
@@ -279,6 +284,7 @@ test "gliner microbatch classification output admission outlives independent con
 }
 
 test "gliner microbatch boundary keys isolate schemas and options while retaining independent row identities" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const one = (try boundaryKey(a,
         \\{"schema":{"entities":["person"]},"inputs":[{"id":"a","content":"Ada"}]}
@@ -298,6 +304,7 @@ test "gliner microbatch boundary keys isolate schemas and options while retainin
 }
 
 test "gliner microbatch boundary keys separate legacy and v2 classification fallback" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const json =
         \\{"schema":{"classifications":[{"name":"intent","labels":["sales","support"],"multi_label":true,"threshold":0.99}]},"inputs":[{"content":"Help"}]}
@@ -310,6 +317,7 @@ test "gliner microbatch boundary keys separate legacy and v2 classification fall
 }
 
 test "gliner microbatch boundary results fall back only for pre-forward capacity" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     const Result = micro.ItemResult(BoundaryReply);
     try std.testing.expectEqual(@as(?[]u8, null), try boundaryResult(a, Result{
@@ -337,6 +345,7 @@ test "gliner microbatch boundary results fall back only for pre-forward capacity
 }
 
 test "gliner microbatch boundary output admission outlives execution and every independent consumer" {
+    try built_architectures.skipUnless(.gliner);
     var controller = memory.AdmissionController{};
     const owner = try std.heap.smp_allocator.create(OutputOwner);
     owner.* = .{ .lease = try controller.tryAcquire(.cpu, .{}, .{ .host_scratch_bytes = 128 }, false), .remaining = .init(3) };
@@ -351,6 +360,7 @@ test "gliner microbatch boundary output admission outlives execution and every i
 }
 
 test "gliner microbatch isolates row serialization and preserves caller observations" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var request = try wire.parseJson(a,
         \\{"schema_version":2,"model":"m","schema":{"entities":["person"]},"inputs":[{"id":"large","content":"Ada"},{"id":"small","content":"Bob"}]}
@@ -405,3 +415,5 @@ test "gliner microbatch isolates row serialization and preserves caller observat
     try std.testing.expectEqual(@as(u64, 7), metrics[1].solver_nodes.get(.classification));
     try std.testing.expectEqual(@as(u64, 1), metrics[1].solver_exhausted.get(.classification));
 }
+
+const built_architectures = @import("../architectures/built.zig");

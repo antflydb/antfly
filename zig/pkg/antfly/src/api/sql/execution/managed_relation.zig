@@ -822,6 +822,9 @@ fn constantAssignment(expression: *const local.sql_ast.Scalar, depth: usize) boo
             const function = ScalarInputs.rowFunction(call.name) orelse return false;
             switch (function) {
                 .convert_to, .convert_from, .encode, .decode, .digest, .hmac, .encrypt, .encrypt_iv => {},
+                // Import a caller-supplied packet. The password, options
+                // and any armor must pass the same check as the payload.
+                .dearmor, .pgp_sym_decrypt, .pgp_sym_decrypt_bytea => {},
                 else => return false,
             }
             if (!ScalarInputs.scalarCall(call, function)) return false;
@@ -860,14 +863,37 @@ pub fn pointWrite(statement: local.sql_ast.Statement) ?PointWrite {
 /// PREPARE and OBSERVE take a fresh catalog cut and read the receipt. A
 /// transient quorum failure says nothing about the original write's outcome.
 pub fn receiptReadError(err: anyerror) anyerror {
-    if (err == error.QuorumUnavailable or @import("../catalog/ddl_read.zig").unavailable(err))
-        return error.SqlStatementReadUnavailable;
-    return err;
+    // A receipt-only command can finish reading and then lose its session
+    // compare before proposal. Preserve the SQL admission witness even at
+    // that late boundary. EXECUTE has its own post-effect handling.
+    return local.sql_errors.catalogReadError(err);
+}
+
+/// The point client distinguishes a failed preimage read from uncertain
+/// delivery. For both ordinary DML and ticketed commands, even a no-match
+/// receipt can precede a later session or result encoding failure.
+pub fn commandError(err: anyerror, state: struct { tracked: bool, applied: bool }) anyerror {
+    if (state.applied or err == error.ManagedWriteOutcomeUnknown) return error.SqlMutationOutcomeUnknown;
+    return if (state.tracked) receiptReadError(err) else err;
 }
 
 test "managed write recovery requires read-specific retry evidence" {
-    for ([_]anyerror{ error.QuorumUnavailable, error.MetadataSnapshotUnavailable, error.ReadUnavailable }) |err|
-        try std.testing.expectEqual(error.SqlStatementReadUnavailable, receiptReadError(err));
+    for ([_]anyerror{ error.QuorumUnavailable, error.MetadataSnapshotUnavailable, error.MetadataSnapshotHeadMismatch, error.ReadUnavailable, error.SessionWriteUnavailableBeforeProposal, error.SessionWriteNotLeaderBeforeProposal }) |err| {
+        const diagnostic = local.sql_errors.describe(receiptReadError(err));
+        try std.testing.expectEqualStrings("53300", diagnostic.code);
+        try std.testing.expectEqual(@as(?bool, true), diagnostic.retryable);
+        try std.testing.expectEqual(error.SqlStatementReadUnavailable, commandError(err, .{ .tracked = true, .applied = false }));
+        try std.testing.expectEqual(err, commandError(err, .{ .tracked = false, .applied = false }));
+        for ([_]bool{ false, true }) |tracked|
+            try std.testing.expectEqual(error.SqlMutationOutcomeUnknown, commandError(err, .{ .tracked = tracked, .applied = true }));
+    }
+    try std.testing.expectEqual(error.SqlMutationOutcomeUnknown, commandError(error.SqlStatementReadUnavailable, .{ .tracked = false, .applied = true }));
+    try std.testing.expectEqual(error.SqlMutationOutcomeUnknown, commandError(error.ManagedWriteOutcomeUnknown, .{ .tracked = false, .applied = false }));
+    for ([_]anyerror{ error.SessionWriteOutcomeUnknown, error.MetadataMutationOutcomeUnknown, error.ManagedWriteOutcomeUnknown, error.SqlMutationOutcomeUnknown }) |err| {
+        const diagnostic = local.sql_errors.describe(commandError(err, .{ .tracked = true, .applied = false }));
+        try std.testing.expectEqualStrings("40003", diagnostic.code);
+        try std.testing.expectEqual(@as(?bool, false), diagnostic.retryable);
+    }
     for ([_]anyerror{ error.Forbidden, error.DeadlineExceeded, error.ManagedWriteOutcomeUnknown, error.ManagedOperationIdExpired, error.InvalidCatalogRecord }) |err|
         try std.testing.expectEqual(err, receiptReadError(err));
 }
@@ -896,6 +922,7 @@ pub const TrackedWrite = struct {
     /// Only an operation still inside its retained window can enter execution.
     pub fn admit(self: TrackedWrite, root: *Adapter, a: A, token: []const u8) !?ManagedOperation.Observation {
         root.managed_operation = null;
+        root.managed_operation_affected = null;
         const result = try self.observe(root, a, token);
         switch (result.observation) {
             .unknown => root.managed_operation = .{
@@ -909,12 +936,14 @@ pub const TrackedWrite = struct {
         return null;
     }
 
-    pub fn resultCount(receipt: ManagedOperation.Observation) !u64 {
+    pub fn recoverCount(self: TrackedWrite, root: *Adapter, a: A, token: []const u8) !?u64 {
+        const receipt = (try self.admit(root, a, token)) orelse return null;
         const written = @import("../../managed_point_operations.zig").WriteReceipt.fromObservation(receipt) catch |err| switch (err) {
             error.ManagedWriteOutcomeUnknown => return error.InvalidManagedReadResult,
             error.ManagedPrivateValueTooLarge => return error.SqlProgramLimitExceeded,
             else => return err,
         };
+        root.managed_operation_affected = written.rows_affected;
         return written.rows_affected.?;
     }
 };
@@ -2760,6 +2789,8 @@ test "managed point assignments accept deterministic pgcrypto without row access
         "UPDATE records SET payload = hmac(convert_to($1::text, 'UTF8'), $2::bytea, 'sha256') WHERE _id = $3",
         "UPDATE records SET payload = digest($1::bytea, 'sha256') WHERE _id = $2",
         "UPDATE records SET payload = encrypt_iv($1::bytea, $2::bytea, $3::bytea, 'aes-cbc') WHERE _id = $4",
+        "UPDATE records SET payload = pgp_sym_decrypt_bytea(dearmor($1::text), $2::text, $3::text) WHERE _id = $4",
+        "UPDATE records SET payload = convert_to(pgp_sym_decrypt($1::bytea, $2::text), 'UTF8') WHERE _id = $3",
     }) |sql| {
         var compiled = try local.sql_compiler.compile(a, sql, .{});
         defer compiled.deinit();
@@ -2771,6 +2802,11 @@ test "managed point assignments accept deterministic pgcrypto without row access
         "UPDATE records SET payload = digest(convert_from(secret, 'UTF8'), 'sha256') WHERE _id = $1",
         "UPDATE records SET payload = digest(gen_random_bytes(16), 'sha256') WHERE _id = $1",
         "UPDATE records SET payload = pgp_sym_encrypt($1, $2) WHERE _id = $3",
+        "UPDATE records SET payload = pgp_sym_decrypt_bytea(dearmor(secret), $1) WHERE _id = $2",
+        "UPDATE records SET payload = pgp_sym_decrypt_bytea($1, convert_from(secret, 'UTF8')) WHERE _id = $2",
+        "UPDATE records SET payload = pgp_sym_decrypt_bytea($1, $2, secret) WHERE _id = $3",
+        "UPDATE records SET payload = pgp_sym_decrypt_bytea(pgp_sym_encrypt_bytea($1, $2), $2) WHERE _id = $3",
+        "UPDATE records SET payload = pgp_sym_decrypt_bytea($1) WHERE _id = $2",
         "UPDATE records SET payload = digest($1) WHERE _id = $2",
         "UPDATE records SET payload = digest($1, 'sha256') WHERE _id <> $2",
     }) |sql| {
@@ -2783,6 +2819,19 @@ test "managed point assignments accept deterministic pgcrypto without row access
     const cell = insert.statement.insert.expressions[0][1].?;
     try std.testing.expect(constantAssignment(cell, 32));
     try std.testing.expect(!constantAssignment(cell, 1));
+}
+
+test "managed ticketed INSERT imports a supplied OpenPGP packet without replaying encryption" {
+    const a = std.testing.allocator;
+    for ([_][]const u8{
+        "INSERT INTO records (_id, payload) VALUES ($1, pgp_sym_decrypt_bytea(dearmor($2::text), $3::text))",
+        "INSERT INTO records (_id, payload) VALUES ($1, pgp_sym_decrypt_bytea(pgp_sym_encrypt_bytea($2::bytea, $3), $3))",
+    }, [_]bool{ true, false }) |sql, allowed| {
+        var compiled = try local.sql_compiler.compile(a, sql, .{});
+        defer compiled.deinit();
+        const cell = compiled.statement.insert.expressions[0][1].?;
+        try std.testing.expectEqual(allowed, constantAssignment(cell, 32));
+    }
 }
 
 test "managed EXPLAIN inherits hidden inputs on direct and prepared buffered reads" {

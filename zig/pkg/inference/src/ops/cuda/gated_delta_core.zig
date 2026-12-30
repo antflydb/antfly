@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Gated DeltaNet linear-attention core of `CudaCompute`, shared by Qwen3.5, LightOnOCR's text decoder and GLiDE.
+//! Gated DeltaNet linear-attention core of `CudaCompute`, shared by Qwen3.5, LightOnOCR's text decoder and Decider.
 //!
 //! The recurrence is model-independent; callers pass typed layer state and
 //! request metadata. The rest of the backend stays in `cuda_compute.zig`.
@@ -434,10 +434,10 @@ pub fn gatedDeltaLinearCorePrefillBatch(cb: *const ops.ComputeBackend, states: [
 }
 
 pub fn canStartChunk(self: *const CudaCompute, n: usize, kh: usize, vh: usize) bool {
-    const fused = self.glide.grouped_chunk16 and (vh == 32 or vh == 48);
-    return self.glide.cuda and !self.strict_f32_weights and
-        (n >= 256 or (fused and n >= 128)) and kh == 16 and (vh == 16 or vh == 32 or vh == 48) and
-        !platform.env.getenvBool("ANTFLY_GLIDE_CUDA_DISABLE_CHUNK_CORE");
+    const fused = self.decider.grouped_chunk16 and (vh == 32 or vh == 48);
+    return self.decider.cuda and !self.strict_f32_weights and
+        (n >= 256 or (fused and n >= 128)) and kh == 16 and (vh == 32 or vh == 48) and
+        !platform.env.getenvBool("ANTFLY_DECIDER_CUDA_DISABLE_CHUNK_CORE");
 }
 
 pub fn gatedDeltaLinearCore(cb: *const ops.ComputeBackend, state: *@import("gated_delta.zig").State, request: anytype) !?CT {
@@ -487,12 +487,12 @@ pub fn gatedDeltaLinearCore(cb: *const ops.ComputeBackend, state: *@import("gate
     if (state.ctx) |ctx| {
         if (ctx != &self.ctx or state.key_heads != kh or state.value_heads != vh) return error.InvalidTensorShape;
     }
-    const fused = self.glide.grouped_chunk16 and (vh == 32 or vh == 48);
-    const glide_chunk = !state.initialized and canStartChunk(self, n, kh, vh);
+    const fused = self.decider.grouped_chunk16 and (vh == 32 or vh == 48);
+    const decider_chunk = !state.initialized and canStartChunk(self, n, kh, vh);
     const defer_norm = if (@hasField(@TypeOf(request), "defer_chunk_norm")) request.defer_chunk_norm else false;
-    if (defer_norm and !glide_chunk) return error.InvalidTensorShape;
-    const consume_mixed = if (@hasField(@TypeOf(request), "glide_consume_mixed")) request.glide_consume_mixed else false;
-    if (glide_chunk and consume_mixed) {
+    if (defer_norm and !decider_chunk) return error.InvalidTensorShape;
+    const consume_mixed = if (@hasField(@TypeOf(request), "decider_consume_mixed")) request.decider_consume_mixed else false;
+    if (decider_chunk and consume_mixed) {
         const source = tensorFromCt(request.mixed).buffer;
         for (inputs[1..] ++ weights) |input| {
             const other = tensorFromCt(input).buffer;
@@ -521,7 +521,7 @@ pub fn gatedDeltaLinearCore(cb: *const ops.ComputeBackend, state: *@import("gate
     // The normalization reads its whole 128-value head before publishing
     // to that same head. Only the cached-gate scan needs a separate core
     // plane, since independent column blocks still read gates from output.
-    const separate_core = self.lighton.cached_recurrent_gates and !glide_chunk;
+    const separate_core = self.lighton.cached_recurrent_gates and !decider_chunk;
     const layout = try @import("gated_delta.zig").PacketScratch.init(n, channels, if (separate_core) width else 0);
     var scratch = try allocDecoderOperationScratch(self, n, layout.bytes);
     defer releaseDeviceBuffer(self, &scratch);
@@ -538,12 +538,12 @@ pub fn gatedDeltaLinearCore(cb: *const ops.ComputeBackend, state: *@import("gate
         core_ptr,                               tensorFromCt(request.z).buffer.ptr,
         state.weights[3].ptr,                   tensorFromCt(output).buffer.ptr,
     };
-    if (glide_chunk) {
+    if (decider_chunk) {
         // One block per head retains the entire state in registers. Only
         // the portable two-kernel schedule needs global intermediate planes.
-        const delta = @import("families/qwen35/glide/delta.zig");
+        const delta = @import("families/qwen35/decider/delta.zig");
         const chunk_layout = if (fused) std.mem.zeroes(delta.Layout) else try delta.layout(n, vh);
-        // Only GLiDE's private caller grants consumption of this projected
+        // Only Decider's private caller grants consumption of this projected
         // input. Prefix convolution finishes reading it on ctx.stream
         // before chunk preparation reuses its storage. Other callers keep
         // the ordinary immutable-input contract and separately owned arena.
@@ -558,8 +558,8 @@ pub fn gatedDeltaLinearCore(cb: *const ops.ComputeBackend, state: *@import("gate
                 try allocOperationScratch(self, chunk_layout.total);
             for (&regions, chunk_layout.offsets, chunk_layout.sizes) |*region, offset, size| region.* = try arena.borrowRange(offset, size);
         }
-        try self.lighton.recurrent.prepareGlide(&self.ctx, pointers, n, kh, vh);
-        try self.glide.delta.run(&self.ctx, .{
+        try self.lighton.recurrent.prepareDecider(&self.ctx, pointers, n, kh, vh);
+        try self.decider.delta.run(&self.ctx, .{
             .conv = pointers[4],
             .gates = pointers[13],
             .w = regions[0].ptr,
@@ -572,18 +572,18 @@ pub fn gatedDeltaLinearCore(cb: *const ops.ComputeBackend, state: *@import("gate
             .tokens = @intCast(n),
             .heads = @intCast(vh),
         }, fused);
-        if (!defer_norm) try self.lighton.recurrent.finishGlide(&self.ctx, pointers, n, vh, request.eps);
+        if (!defer_norm) try self.lighton.recurrent.finishDecider(&self.ctx, pointers, n, vh, request.eps);
     } else {
         // The released GB10 16/16-head prefix uses one block per token
         // and head. Its convolution, normalization tree and gate rounding
         // are identical to the serial schedule; singleton decode stays on
         // its existing policy in Module.run.
         const measured_prefix = self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and kh == 16 and vh == 16;
-        const parallel_prefix = self.capability_profile == .lightonocr3 and (self.glide.cuda or (self.lighton.parallel_prefix orelse measured_prefix));
+        const parallel_prefix = self.capability_profile == .lightonocr3 and (self.decider.cuda or (self.lighton.parallel_prefix orelse measured_prefix));
         const recurrent = @import("gated_delta.zig");
         const schedule: recurrent.PrefixSchedule = if (!parallel_prefix)
             .serial
-        else if (!self.glide.cuda and self.lighton.prefix_shared_qk_enabled and recurrent.packetGeometrySupported(kh, vh, request.dim, request.value_dim, request.conv_kernel))
+        else if (!self.decider.cuda and self.lighton.prefix_shared_qk_enabled and recurrent.packetGeometrySupported(kh, vh, request.dim, request.value_dim, request.conv_kernel))
             .parallel_shared_qk
         else
             .parallel;
@@ -595,7 +595,7 @@ pub fn gatedDeltaLinearCore(cb: *const ops.ComputeBackend, state: *@import("gate
     return output;
 }
 
-/// `ComputeBackend.depthwiseGatedDelta` over packed sequences on the GLiDE
+/// `ComputeBackend.depthwiseGatedDelta` over packed sequences on the Decider
 /// chunk schedule: each sequence runs `gatedDeltaLinearCore` from a zero
 /// history into its rows of one output. With a projection, the core's gated
 /// norm moves into the projection's staging (`gated_projection.Residual`)
@@ -605,7 +605,7 @@ pub fn gatedDeltaLinearCore(cb: *const ops.ComputeBackend, state: *@import("gate
 pub fn depthwiseGatedDeltaOp(ctx: *anyopaque, request: *const ops.DepthwiseGatedDeltaRequest) anyerror!?CT {
     if (comptime !cuda_enabled) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    if (request.segments.len == 0 or !self.glide.cuda) return null;
+    if (request.segments.len == 0 or !self.decider.cuda) return null;
     try request.validate();
     const geometry = request.geometry;
     if (geometry.key_dim != 128 or geometry.value_dim != 128 or request.kernel != 4) return null;
@@ -644,7 +644,7 @@ pub fn depthwiseGatedDeltaOp(ctx: *anyopaque, request: *const ops.DepthwiseGated
         state.reset();
         const out = (try gatedDeltaLinearCore(&cb, &state, .{
             .destination = @as(?CT, views[4]),
-            .glide_consume_mixed = request.consume_mixed,
+            .decider_consume_mixed = request.consume_mixed,
             .defer_chunk_norm = projection != null,
             .mixed = views[0],
             .z = views[1],
@@ -661,7 +661,7 @@ pub fn depthwiseGatedDeltaOp(ctx: *anyopaque, request: *const ops.DepthwiseGated
             .value_dim = @as(usize, 128),
             .conv_kernel = @as(usize, 4),
             .eps = request.eps,
-        })) orelse return error.GlideDeltaNetCoreUnavailable;
+        })) orelse return error.DeciderDeltaNetCoreUnavailable;
         freeTensor(self, out);
     }
     if (projection) |plan| return try plan.run(core, .{ .rms_silu = .{ .z = request.z, .norm = state.weights[3], .eps = request.eps } });
@@ -1289,15 +1289,15 @@ test "CUDA actual temporary recurrent producer reuses one cold peak only after c
     try std.testing.expect(!probe.held and probe.releases == 1);
 }
 
-test "GLiDE CUDA chunked linear core matches recurrence and resets row history" {
+test "Decider CUDA chunked linear core matches recurrence and resets row history" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| return @import("testing/device.zig").unavailable(err);
     defer compute.deinit();
-    compute.glide.cuda = true;
+    compute.decider.cuda = true;
     compute.lighton.cached_recurrent_gates = true;
     const cb = compute.computeBackend();
-    for ([_]usize{ 16, 32, 48 }) |vh| {
+    for ([_]usize{ 32, 48 }) |vh| {
         const channels = (2 * 16 + vh) * 128;
         const State = @import("gated_delta.zig").State;
         var weights: [4]CT = undefined;
@@ -1318,9 +1318,9 @@ test "GLiDE CUDA chunked linear core matches recurrence and resets row history" 
         var chunk_state: State = .{};
         defer chunk_state.deinit();
         // Reuse the same state across unequal rows, including the chunk boundary.
-        const can_fuse = vh != 16 and compute.ctx.info.compute_major == 12 and compute.ctx.info.compute_minor == 1;
+        const can_fuse = compute.ctx.info.compute_major == 12 and compute.ctx.info.compute_minor == 1;
         for ([_]usize{ 128, 129, 152, 256, 257, 513 }) |n| {
-            compute.glide.grouped_chunk16 = can_fuse and n != 256 and n != 257;
+            compute.decider.grouped_chunk16 = can_fuse and n != 256 and n != 257;
             if (n < 256 and !can_fuse) continue;
             var inputs: [4]CT = undefined;
             var filled: usize = 0;
@@ -1334,7 +1334,7 @@ test "GLiDE CUDA chunked linear core matches recurrence and resets row history" 
             }
             var consume_mixed: bool = false;
             _ = &consume_mixed;
-            var request = .{ .mixed = inputs[0], .z = inputs[1], .beta = inputs[2], .a = inputs[3], .conv_weight = weights[0], .a_log = weights[1], .dt_bias = weights[2], .norm_weight = weights[3], .seq_len = n, .key_heads = @as(usize, 16), .value_heads = vh, .dim = @as(usize, 128), .value_dim = @as(usize, 128), .conv_kernel = @as(usize, 4), .eps = @as(f32, 1e-6), .destination = @as(?CT, null), .device_state_admitted = false, .glide_consume_mixed = consume_mixed };
+            var request = .{ .mixed = inputs[0], .z = inputs[1], .beta = inputs[2], .a = inputs[3], .conv_weight = weights[0], .a_log = weights[1], .dt_bias = weights[2], .norm_weight = weights[3], .seq_len = n, .key_heads = @as(usize, 16), .value_heads = vh, .dim = @as(usize, 128), .value_dim = @as(usize, 128), .conv_kernel = @as(usize, 4), .eps = @as(f32, 1e-6), .destination = @as(?CT, null), .device_state_admitted = false, .decider_consume_mixed = consume_mixed };
             var exact_state: State = .{};
             defer exact_state.deinit();
             compute.strict_f32_weights = true;
@@ -1344,7 +1344,7 @@ test "GLiDE CUDA chunked linear core matches recurrence and resets row history" 
             chunk_state.reset();
             const output = (try CudaCompute.gatedDeltaLinearCore(&cb, &chunk_state, request)).?;
             defer cb.free(output);
-            try std.testing.expect(compute.glide.delta.module != null);
+            try std.testing.expect(compute.decider.delta.module != null);
             const want = try cb.toFloat32(exact, a);
             defer a.free(want);
             const got = try cb.toFloat32(output, a);
@@ -1353,7 +1353,7 @@ test "GLiDE CUDA chunked linear core matches recurrence and resets row history" 
                 try std.testing.expect(std.math.isFinite(actual));
                 try std.testing.expectApproxEqAbs(expected, actual, 2e-3);
             }
-            request.glide_consume_mixed = true;
+            request.decider_consume_mixed = true;
             chunk_state.reset();
             const aliased_z = try cb.sliceRows2D(a, inputs[0], 0, n * vh, 128);
             defer cb.free(aliased_z);
@@ -1484,12 +1484,12 @@ fn checkStepAgainstNative(comptime kh: usize, comptime vh: usize, head_map: ops.
     }
 }
 
-test "GLiDE CUDA packed depthwise gated delta matches each sequence alone and its projected residual" {
+test "Decider CUDA packed depthwise gated delta matches each sequence alone and its projected residual" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| return @import("testing/device.zig").unavailable(err);
     defer compute.deinit();
-    compute.glide.cuda = true;
+    compute.decider.cuda = true;
     compute.lighton.cached_recurrent_gates = true;
     const cb = compute.computeBackend();
     const kh: usize = 16;

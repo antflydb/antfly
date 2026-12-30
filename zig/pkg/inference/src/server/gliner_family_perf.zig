@@ -242,6 +242,7 @@ fn safeComponent(value: []const u8) !void {
 }
 
 test "GLiNER family performance summary requires the complete sample count" {
+    try built_architectures.skipUnless(.gliner);
     var samples = SampleSet.init();
     try samples.recordCold(7);
     try std.testing.expectError(error.DuplicateGliner25ColdSample, samples.recordCold(8));
@@ -250,3 +251,5 @@ test "GLiNER family performance summary requires the complete sample count" {
     try safeComponent("multi_v1");
     try std.testing.expectError(error.InvalidGliner25PerfComponent, safeComponent("../escape"));
 }
+
+const built_architectures = @import("../architectures/built.zig");

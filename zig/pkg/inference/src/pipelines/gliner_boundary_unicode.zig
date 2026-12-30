@@ -28,6 +28,7 @@ pub fn findLiteralMentions(a: std.mem.Allocator, text: []const u8, choices: []co
 }
 
 test "record enum literals match pinned Python Unicode regex fixture" {
+    try built_architectures.skipUnless(.gliner);
     const Fixture = struct { format_version: u32, provenance: std.json.Value, pairs: usize, cases: []const struct { text: []const u8, choices: []const []const u8, matches: []const Mention } };
     const bytes = try @import("../architectures/gliner/boundary_parity_test.zig").fixtureBytes(std.testing.allocator, "case_equivalence.json");
     defer std.testing.allocator.free(bytes);
@@ -40,3 +41,5 @@ test "record enum literals match pinned Python Unicode regex fixture" {
     }
     try std.testing.expectError(error.EnumMatchingLimitExceeded, findLiteralMentions(std.testing.allocator, "text", &.{"text"}, .{ .max_steps = 0 }));
 }
+
+const built_architectures = @import("../architectures/built.zig");

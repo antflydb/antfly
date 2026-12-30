@@ -116,6 +116,7 @@ pub const State = struct {
 };
 
 test "Parakeet dictionary keeps a partial across blanks and limits total shortfall" {
+    try built_architectures.skipUnless(.parakeet);
     const a = std.testing.allocator;
     const seq = &[_]i32{ 3, 1, 2, 3 };
     const blank = 4;
@@ -132,6 +133,7 @@ test "Parakeet dictionary keeps a partial across blanks and limits total shortfa
 }
 
 test "Parakeet dictionary cannot confirm an edit with an unrelated phrase" {
+    try built_architectures.skipUnless(.parakeet);
     const a = std.testing.allocator;
     const seq = &[_]i32{ 3, 1, 2, 3, 2, 2, 4 };
     var state: State = .{};
@@ -144,6 +146,7 @@ test "Parakeet dictionary cannot confirm an edit with an unrelated phrase" {
 }
 
 test "Parakeet dictionary does not force a start or displace an equally supported prefix" {
+    try built_architectures.skipUnless(.parakeet);
     const a = std.testing.allocator;
     const seq = &[_]i32{ 2, 1, 2, 2, 1, 3 };
     var state: State = .{};
@@ -154,6 +157,7 @@ test "Parakeet dictionary does not force a start or displace an equally supporte
 }
 
 test "Parakeet dictionary can complete an active phrase against blank but not start one" {
+    try built_architectures.skipUnless(.parakeet);
     const a = std.testing.allocator;
     const seq = &[_]i32{ 2, 1, 2 };
     const blank = 3;
@@ -169,6 +173,7 @@ test "Parakeet dictionary can complete an active phrase against blank but not st
 }
 
 test "Parakeet dictionary packs multi-token word-boundary phrases without blank tokens" {
+    try built_architectures.skipUnless(.parakeet);
     const a = std.testing.allocator;
     const FakeTokenizer = struct {
         fn encode(_: @This(), allocator: std.mem.Allocator, text: []const u8) ![]i32 {
@@ -184,3 +189,5 @@ test "Parakeet dictionary packs multi-token word-boundary phrases without blank 
     try std.testing.expectEqualSlices(i32, &.{ 2, 2, 1 }, result.sequences);
     try std.testing.expectError(error.InvalidDictionaryEntry, compile(a, FakeTokenizer{}, 3, &.{"Antfly\ninvalid"}));
 }
+
+const built_architectures = @import("built.zig");

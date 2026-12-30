@@ -117,8 +117,17 @@ pub const ordered_repair_capability: u64 = 1 << 10;
 /// Snapshot and generation decoder floors do not imply support for
 /// producer seals. Probe the authenticated capability on every member.
 pub const guarded_vector_capability: u64 = 1 << 11;
-pub const linked_storage_capabilities = context_capability | model_rotation_capability | ordered_repair_capability | guarded_vector_capability;
+pub const statement_audience_capability: u64 = 1 << 12;
+pub const linked_storage_capabilities = context_capability | model_rotation_capability | ordered_repair_capability | guarded_vector_capability | statement_audience_capability;
 const context_protocol = protocol.batch_context_inherited_rows_protocol_version;
+
+pub fn artifactReaderCapabilities(reader: @import("batch_requirements.zig").ArtifactReader) u64 {
+    return switch (reader) {
+        .model_rotation => model_rotation_capability,
+        .ordered_repair => model_rotation_capability | ordered_repair_capability,
+        .statement_audience => context_capability | statement_audience_capability,
+    };
+}
 
 fn validActivatedWriteProtocol(version: u16) bool {
     return version <= decoder_version or version == protected_snapshot_decoder_version;
@@ -354,44 +363,8 @@ fn missingFence(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: t
     return error.CatalogRouteFenceRequired;
 }
 
-const WorkProbe = struct {
-    const interval_ns = 250 * std.time.ns_per_ms;
-    const grace_ns = 2 * std.time.ns_per_s;
-    // Transaction recovery scans every five seconds. Allow for
-    // scheduler jitter and a delayed scan between owner probes.
-    const max_gap_ns = 15 * std.time.ns_per_s;
-
-    owner: WorkToken,
-    checked_ns: i128,
-    unavailable_since_ns: ?i128,
-};
-
-const RemoteWorkProbe = struct {
-    mutex: std.Io.Mutex = .init,
-    sample: ?WorkProbe = null,
-    last_control_ns: ?i128 = null,
-    // A scheduling hint only. The worker still needs a fresh quorum proof.
-    local_owner: std.atomic.Value(bool) = .init(false),
-
-    // Called from a native storage callback. A remote holder or an in-flight
-    // probe can only defer scheduling. Never wait for a peer, consult the
-    // projection, or authorize a publication here.
-    fn deferControl(self: *RemoteWorkProbe, io: std.Io, now_ns: i128) bool {
-        if (!self.mutex.tryLock()) return true;
-        defer self.mutex.unlock(io);
-        if (self.local_owner.load(.acquire)) return false;
-        if (self.sample) |last| {
-            if (now_ns -| last.checked_ns < WorkProbe.interval_ns) return true;
-        }
-        // Reserve the discovery turn here. Waiting until the first worker
-        // completes its read lets a cold follower fill the maintenance queue.
-        if (self.last_control_ns) |last| {
-            if (now_ns -| last < WorkProbe.interval_ns) return true;
-        }
-        self.last_control_ns = now_ns;
-        return false;
-    }
-};
+const WorkProbe = @import("quepaxa_work_probe.zig").WorkProbe;
+const RemoteWorkProbe = @import("quepaxa_work_probe.zig").RemoteWorkProbe;
 
 /// Local application dispatch for one storage node in one metadata incarnation.
 /// Keep the application mount, its peer and its sink alive until unmount returns.
@@ -436,6 +409,7 @@ pub const TableHost = struct {
     const Work = struct {
         ptr: *anyopaque,
         context_owner: *const std.atomic.Value(bool),
+        statement_readers: *const fn (*anyopaque, types.CancellationToken) anyerror!bool,
         remote_probe: *RemoteWorkProbe,
         owner_hint: *const fn (*anyopaque) ?u64,
         still_assigned: *const fn (*anyopaque, WorkToken) bool,
@@ -609,16 +583,19 @@ pub const TableHost = struct {
         return entry.work.context_owner.load(.acquire);
     }
 
-    pub fn acquireContextWork(self: *TableHost, group: u64, cancellation: types.CancellationToken) !WorkToken {
-        const entry = (try self.acquire(group)) orelse return error.TableNotMounted;
+    pub fn statementAudienceReady(self: *TableHost, group: u64, cancellation: types.CancellationToken) !bool {
+        const entry = (try self.acquire(group)) orelse return false;
         defer self.release(entry);
-        return entry.work.acquire(entry.work.ptr, cancellation, .context);
+        if (!entry.work.context_owner.load(.acquire)) return false;
+        return entry.work.statement_readers(entry.work.ptr, cancellation);
+    }
+
+    pub fn acquireContextWork(self: *TableHost, group: u64, cancellation: types.CancellationToken) !WorkToken {
+        return self.acquireWorkToken(group, cancellation, .context, null);
     }
 
     pub fn acquireWork(self: *TableHost, group: u64, cancellation: types.CancellationToken) !WorkToken {
-        const entry = (try self.acquire(group)) orelse return error.TableNotMounted;
-        defer self.release(entry);
-        return entry.work.acquire(entry.work.ptr, cancellation, .current);
+        return self.acquireWorkToken(group, cancellation, .current, null);
     }
 
     /// Obtain authority before starting producer work, allowing a new
@@ -646,6 +623,16 @@ pub const TableHost = struct {
         return self.deferredWorkLocked(group, std.Io.Clock.now(.awake, self.io).nanoseconds);
     }
 
+    /// Retryable document obligations may run with a previously captured
+    /// token. This hint cannot replace that token or clear its fence.
+    pub fn deferAuthoredDocumentControl(self: *TableHost, group: u64) bool {
+        if (!self.mutex.tryLock()) return false;
+        defer self.mutex.unlock(self.io);
+        const slot = self.groups.get(group) orelse return false;
+        const entry = slot.entry orelse return false;
+        return entry.work.remote_probe.deferAuthoredControl(self.io, std.Io.Clock.now(.awake, self.io).nanoseconds);
+    }
+
     fn deferredWorkLocked(self: *TableHost, group: u64, control_ns: ?i128) !DeferredWork {
         const slot = self.groups.get(group) orelse return error.TableNotMounted;
         const entry = slot.entry orelse return error.TableNotMounted;
@@ -657,6 +644,10 @@ pub const TableHost = struct {
     }
 
     pub fn acquireAvailableWorkAt(self: *TableHost, group: u64, cancellation: types.CancellationToken, scheduled: ?DeferredWork) !WorkToken {
+        return self.acquireWorkToken(group, cancellation, .recover, scheduled);
+    }
+
+    fn acquireWorkToken(self: *TableHost, group: u64, cancellation: types.CancellationToken, mode: WorkMode, scheduled: ?DeferredWork) !WorkToken {
         const entry = (try self.acquire(group)) orelse return error.TableNotMounted;
         defer self.release(entry);
         // Check the very entry pinned through acquisition. A lookup before
@@ -664,7 +655,10 @@ pub const TableHost = struct {
         if (scheduled) |work| {
             if (work.group != group or work.generation != entry.generation) return error.ShardWorkChanged;
         }
-        return entry.work.acquire(entry.work.ptr, cancellation, if (scheduled != null and scheduled.?.artifact_control) .artifact_control else .recover);
+        // All modes must prove the applied assignment before granting
+        // work. A voter awaiting WAL recovery cannot supply that proof.
+        // Keep the peer's recovery latch intact and decline this admission.
+        return entry.work.acquire(entry.work.ptr, cancellation, if (scheduled != null and scheduled.?.artifact_control) .artifact_control else mode) catch |err| return replicaStorageAvailabilityError(err);
     }
 
     /// An applied assignment is a routing hint. The destination still
@@ -779,7 +773,15 @@ pub const TableHost = struct {
         if (receipt) |out| out.* = .{ .term = 0, .index = 0 };
         const entry = (try self.acquire(fence.route.group_id)) orelse return error.TableNotMounted;
         defer self.release(entry);
-        try entry.work.batch(entry.work.ptr, a, fence, table, req, cancellation, token, receipt, null, null);
+        const artifact_control = req.dag_source_fence == null and ownedControlNamespace(req) != null;
+        entry.work.batch(entry.work.ptr, a, fence, table, req, cancellation, token, receipt, null, null) catch |err| {
+            // Apply backpressure only to retryable control scheduling.
+            // Preserve the exact error and observed position for the caller.
+            if (err == error.TopologyChanged and artifact_control)
+                entry.work.remote_probe.topologyBlocked(self.io, std.Io.Clock.now(.awake, self.io).nanoseconds);
+            return err;
+        };
+        if (artifact_control) entry.work.remote_probe.controlApplied(self.io);
     }
 
     pub fn batchIndexOwner(self: *TableHost, a: std.mem.Allocator, fence: metadata.CatalogRouteFence, table: []const u8, req: types.BatchRequest, cancellation: types.CancellationToken, token: WorkToken, mount_generation: u64, root_generation: u64) !void {
@@ -1063,7 +1065,7 @@ pub const TableHost = struct {
 /// crosses a runtime boundary. Dispatched proposals use unknownWriteOutcome.
 fn replicaStorageAvailabilityError(err: anyerror) anyerror {
     return switch (err) {
-        error.RecoveryRequired, error.ApplicationRecoveryRequired, error.NoSpaceLeft, error.DiskQuota => error.StorageReadTemporarilyUnavailable,
+        error.RecoveryRequired, error.ApplicationRecoveryRequired, error.NoSpaceLeft, error.DiskQuota, error.ApplyStorageFull => error.StorageReadTemporarilyUnavailable,
         else => err,
     };
 }
@@ -1090,7 +1092,36 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
         context_activated: std.atomic.Value(bool) = .init(false),
 
         fn workDispatch(self: *Self) TableHost.Work {
-            return .{ .ptr = self, .context_owner = &self.context_owner, .remote_probe = &self.work_probe, .owner_hint = mountedWorkOwnerHint, .still_assigned = mountedStillAssigned, .acquire = acquireMountedWork, .claim = claimMountedWork, .batch = batchMountedWork, .capture_work_prefix = captureMountedWorkPrefix, .schema_replica_id = schemaMountedReplicaId, .schema_control = applyMountedSchemaControl, .observe_split = observeMountedSplit, .observe_merge = observeMountedMerge, .release_merge = releaseMountedMerge, .split_page = readSplitSourcePage, .split_deltas = readSplitSourceDeltas };
+            return .{
+                .ptr = self,
+                .context_owner = &self.context_owner,
+                .statement_readers = mountedStatementReaders,
+                .remote_probe = &self.work_probe,
+                .owner_hint = mountedWorkOwnerHint,
+                .still_assigned = mountedStillAssigned,
+                .acquire = acquireMountedWork,
+                .claim = claimMountedWork,
+                .batch = batchMountedWork,
+                .capture_work_prefix = captureMountedWorkPrefix,
+                .schema_replica_id = schemaMountedReplicaId,
+                .schema_control = applyMountedSchemaControl,
+                .observe_split = observeMountedSplit,
+                .observe_merge = observeMountedMerge,
+                .release_merge = releaseMountedMerge,
+                .split_page = readSplitSourcePage,
+                .split_deltas = readSplitSourceDeltas,
+            };
+        }
+
+        fn mountedStatementReaders(ptr: *anyopaque, cancellation: types.CancellationToken) !bool {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            if (comptime !linked_storage) return false;
+            if (!self.publicServing() or self.binding.native_first) return false;
+            // Do not treat a prior context_ready claim as evidence of this
+            // reader. Admission probes again against the work token.
+            const wait = self.workWait(cancellation);
+            try wait.run(.admission, Peer.requireStorageReaders, .{ self.peer, artifactReaderCapabilities(.statement_audience) });
+            return self.context_owner.load(.acquire);
         }
 
         fn mountedStillAssigned(ptr: *anyopaque, token: WorkToken) bool {
@@ -2118,21 +2149,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                 // The read barrier needs only a quorum, so the last route
                 // may still be opening. Retry only the read-only probe,
                 // before submitting any activation or mutation.
-                var delay_ms: u64 = 10;
-                while (true) {
-                    quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, restore_protocol }) catch |err| switch (err) {
-                        error.ApplicationDecoderUnavailable => {
-                            try context.ensureActive();
-                            const remaining = quorum.clock.deadline_ns.? -| quorum.clock.nowNs();
-                            if (remaining <= delay_ms * std.time.ns_per_ms) return err;
-                            try self.peer.io.sleep(.fromMilliseconds(@intCast(delay_ms)), .awake);
-                            delay_ms = @min(100, delay_ms * 2);
-                            continue;
-                        },
-                        else => return err,
-                    };
-                    break;
-                }
+                try quorum.requireRecoveryDecoders(self.peer, restore_protocol, .restore);
                 const activation = try self.binding.activation(a);
                 defer a.free(activation);
                 predecessor = quorum.run(.admission, Peer.submitAfter, .{ self.peer, @as(u64, 0), @as(u128, 0), activation, random, self.max_rounds }) catch |err| switch (err) {
@@ -2744,8 +2761,8 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                     .cleanup => if (work_token == null or req.sync_level != .write) return error.ShardWorkChanged,
                 }
             } else try requireRows(req);
-            const requirements = try batchRequirements(a, req);
-            const minimum = requirements.version;
+            const requirements = try runtime.DataServer.sharedBatchRequirements(a, req);
+            const minimum = requirements.envelopeVersion();
             // Activate the final receipt format while all voters can still
             // accept the merge. Cleanup can then run on a cold majority.
             var required_protocol = if (private_control) |control| blk: {
@@ -2768,7 +2785,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
             clock.cancellation = fence.admission_cancellation;
             const quorum = ConsensusWait{ .io = self.peer.io, .clock = clock, .cancellation = cancellation };
 
-            const required = requiredWriteCapabilities(req);
+            const required = requiredWriteCapabilities(req, requirements.artifact_reader);
             if (required != 0) try quorum.run(.admission, Peer.requireAllCapabilities, .{ self.peer, required });
             try self.apply.requireProposalJournalReaders(req);
 
@@ -3216,7 +3233,13 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                         // first arrive after a voter stops.
                         const sql_drop = if (req.relational_topology) |control| control.sql_drop_control else false;
                         const baseline_control = (req.transaction != null or req.sql_lock != null or sql_drop) and required <= baseline_decoder_version;
-                        const readiness = if (baseline_control)
+                        const backup_begin = if (req.relational_topology) |control|
+                            control.fence.role == .backup_snapshot and control.action == .begin
+                        else
+                            false;
+                        const readiness = if (backup_begin)
+                            quorum.requireRecoveryDecoders(self.peer, required, .backup)
+                        else if (baseline_control)
                             quorum.run(.admission, Peer.requireDecoderQuorum, .{ self.peer, required })
                         else
                             quorum.run(.admission, Peer.requireDecoderVersion, .{ self.peer, required });
@@ -3225,10 +3248,7 @@ pub fn Mount(comptime Peer: type, comptime Sink: type) type {
                                 // Backup preparation retries temporary storage refusals
                                 // under the same fence. A missing voter decoder must
                                 // instead unwind the cohort before the first freeze.
-                                if (req.relational_topology) |control| {
-                                    if (control.fence.role == .backup_snapshot and control.action == .begin)
-                                        return error.ApplicationDecoderUnavailable;
-                                }
+                                if (backup_begin) return error.ApplicationDecoderUnavailable;
                                 return rowPreDispatchError(error.StorageReadTemporarilyUnavailable, work);
                             },
                             else => return err,
@@ -3973,14 +3993,24 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
     @import("antfly_source_root").implementation_tests_only) struct {} else struct {
     test "QuePaxa slot admission distinguishes guarded vectors from catalog readers" {
         const t = std.testing;
-        try t.expectEqual(4, @popCount(linked_storage_capabilities));
+        const Capability = struct {
+            fn required(request: types.BatchRequest) u64 {
+                const requirements = @import("batch_requirements.zig").BatchRequirements.init(request, 0, .none);
+                return requiredWriteCapabilities(request, requirements.artifact_reader);
+            }
+        };
+        try t.expectEqual(5, @popCount(linked_storage_capabilities));
+        var statement: types.BatchRequest = .{ .context_dependency = .{ .carries_inherited_audience = true } };
+        try t.expectEqual(0, Capability.required(statement));
+        statement.context_dependency.?.carries_statement_audience = true;
+        try t.expectEqual(context_capability | statement_audience_capability, Capability.required(statement));
         var req: types.BatchRequest = .{ .online_source = .{ .admit = .{ .scope = .{
             .fence = .{ .transition_id = 91, .attempt = 1, .admission_epoch = 1, .owner_group_id = 1, .peer_group_id = 2, .role = .merge_source, .namespace = .{ .table_id = 7, .shard_id = 1, .range_id = 700 }, .catalog_digest = @splat(8) },
             .receiver_namespace = .{ .table_id = 7, .shard_id = 2, .range_id = 701 },
             .consumer_epoch = 4,
             .copy_attempt = .{ .donor_term = 1, .sequence = 1 },
         } } } };
-        try t.expectEqual(0, requiredWriteCapabilities(req));
+        try t.expectEqual(0, Capability.required(req));
         const admission = &req.online_source.?.admit;
         const inventory = local.storage_db_artifact_inventory;
         admission.ttl_sources = true;
@@ -3992,10 +4022,12 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
             admission.artifact_catalog.?.effect_protocol = floor;
             admission.guarded_vectors = false;
             try req.online_source.?.validate();
-            try t.expectEqual(readers, requiredWriteCapabilities(req));
+            try t.expectEqual(readers, Capability.required(req));
             admission.guarded_vectors = true;
             try req.online_source.?.validate();
-            try t.expectEqual(readers | guarded_vector_capability, requiredWriteCapabilities(req));
+            try t.expectEqual(readers | guarded_vector_capability, Capability.required(req));
+            const statements = context_capability | statement_audience_capability;
+            try t.expectEqual(readers | guarded_vector_capability | statements, requiredWriteCapabilities(req, .statement_audience));
 
             const receiver: types.BatchRequest = .{ .merge_checkpoint = .{
                 .kind = .begin_copy,
@@ -4014,12 +4046,22 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
                     .artifact_catalog = admission.artifact_catalog,
                 },
             } };
-            try t.expectEqual(readers, requiredWriteCapabilities(receiver));
-            try t.expectEqual(0, requiredWriteCapabilities(.{ .merge_page = .{
+            try t.expectEqual(readers, Capability.required(receiver));
+            try t.expectEqual(0, Capability.required(.{ .merge_page = .{
                 .source = receiver.merge_checkpoint.?.page_source.?,
                 .sequence = 1,
                 .phase = .rows,
                 .exhausted = false,
+                .digest = @splat(0),
+            } }));
+            const key = local.storage_db_enrichment_context_dependency_store.publication_audience_prefix ++ "summary\x00\x00covered:v1:srv:7";
+            try t.expectEqual(readers | statements, Capability.required(.{ .merge_page = .{
+                .source = receiver.merge_checkpoint.?.page_source.?,
+                .sequence = 2,
+                .phase = .artifacts,
+                .exhausted = false,
+                .next = key,
+                .context_audience_keys = &.{key},
                 .digest = @splat(0),
             } }));
         }
@@ -4033,13 +4075,14 @@ const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementati
         } };
         const a = std.testing.allocator;
         try std.testing.expect(!isDagActivationCommand(req));
-        try std.testing.expectEqual(protocol.batch_ocr_recovery_protocol_version, writeProtocol(req, (try batchRequirements(a, req)).version));
+        const requirements = runtime.DataServer.sharedBatchRequirements;
+        try std.testing.expectEqual(protocol.batch_ocr_recovery_protocol_version, writeProtocol(req, (try requirements(a, req)).envelopeVersion()));
         req.artifact_catalog.?.binding.effect_protocol = local.storage_db_artifact_inventory.visual_description_protocol;
-        try std.testing.expectEqual(protocol.batch_visual_description_protocol_version, writeProtocol(req, (try batchRequirements(a, req)).version));
+        try std.testing.expectEqual(protocol.batch_visual_description_protocol_version, writeProtocol(req, (try requirements(a, req)).envelopeVersion()));
         req.artifact_catalog.?.binding.effect_protocol = local.storage_db_artifact_inventory.caption_selection_protocol;
-        try std.testing.expectEqual(protocol.batch_caption_selection_protocol_version, writeProtocol(req, (try batchRequirements(a, req)).version));
+        try std.testing.expectEqual(protocol.batch_caption_selection_protocol_version, writeProtocol(req, (try requirements(a, req)).envelopeVersion()));
         req.artifact_catalog.?.binding.effect_protocol = local.storage_db_artifact_inventory.content_aware_ocr_protocol;
-        try std.testing.expectEqual(protocol.batch_content_aware_ocr_protocol_version, writeProtocol(req, (try batchRequirements(a, req)).version));
+        try std.testing.expectEqual(protocol.batch_content_aware_ocr_protocol_version, writeProtocol(req, (try requirements(a, req)).envelopeVersion()));
     }
 
     test "QuePaxa coalesces document writes with uncustomized full-text indexes" {
@@ -4336,44 +4379,6 @@ const RowBatch = struct {
     }
 };
 
-test "QuePaxa slot admission distinguishes remote probes from eligible artifact controls" {
-    const io = std.testing.io;
-    var probe: RemoteWorkProbe = .{};
-    try std.testing.expect(!probe.deferControl(io, 0));
-    try std.testing.expect(probe.deferControl(io, 1));
-    try std.testing.expect(probe.deferControl(io, WorkProbe.interval_ns - 1));
-    try std.testing.expect(!probe.deferControl(io, WorkProbe.interval_ns));
-    probe.local_owner.store(true, .release);
-    try std.testing.expect(!probe.deferControl(io, WorkProbe.interval_ns));
-    try std.testing.expect(!probe.deferControl(io, WorkProbe.interval_ns));
-    probe = .{};
-    const owner: WorkToken = .{
-        .group = 17,
-        .application = 42,
-        .incarnation = @splat(1),
-        .configuration = 2,
-        .node = 4,
-        .generation = 7,
-        .decision = 1,
-    };
-    probe.sample = .{ .owner = owner, .checked_ns = 10, .unavailable_since_ns = null };
-    try std.testing.expect(probe.deferControl(io, 10 + WorkProbe.interval_ns - 1));
-    try std.testing.expect(!probe.deferControl(io, 10 + WorkProbe.interval_ns));
-    // A failed liveness probe still waits for the next attempt. The normal
-    // worker remains responsible for the grace period and quorum takeover.
-    try std.testing.expect(probe.deferControl(io, 10 + WorkProbe.interval_ns));
-    probe.sample.?.unavailable_since_ns = 10;
-    try std.testing.expect(probe.deferControl(io, 10));
-    try std.testing.expect(!probe.deferControl(io, 10 + 2 * WorkProbe.interval_ns));
-    {
-        try probe.mutex.lock(io);
-        defer probe.mutex.unlock(io);
-        try std.testing.expect(probe.deferControl(io, 10 + WorkProbe.interval_ns));
-    }
-    var reopened: RemoteWorkProbe = .{};
-    try std.testing.expect(!reopened.deferControl(io, 10));
-}
-
 test "QuePaxa coalesces ordered counter transforms without crossing a same-key barrier" {
     const io = std.testing.io;
     const first: QueuedRows = .{
@@ -4595,6 +4600,65 @@ test "QuePaxa resumes committed restore pages after writer contention" {
     try std.testing.expectError(error.RestoreStagingProgressChanged, finishRestoreMutation(&fixture, {}, 17, 42, "committed page", 64));
 }
 
+test "QuePaxa backup decoder admission retries only unavailable observations before freezing" {
+    const Fixture = struct {
+        const Support = enum { unavailable, supported, incompatible };
+        probes: usize = 0,
+        initial_probes: usize = 1,
+        blocked: bool = false,
+        first: Support = .unavailable,
+        subsequent: Support = .supported,
+
+        fn decoderSupport(self: *@This(), required: u16) !Support {
+            try std.testing.expectEqual(@as(u16, 71), required);
+            self.probes += 1;
+            if (self.blocked) {
+                var stalled: std.Io.Event = .unset;
+                try stalled.wait(std.testing.io);
+                unreachable;
+            }
+            return if (self.probes <= self.initial_probes) self.first else self.subsequent;
+        }
+
+        fn cancel(_: *const anyopaque) !void {
+            return error.Canceled;
+        }
+    };
+    var wait: ConsensusWait = .{
+        .io = std.testing.io,
+        .clock = catalog.RoutingBudget.initIo(std.math.maxInt(u64), std.testing.io),
+        .cancellation = .{},
+    };
+    // A quorum can accept the first rows while the third voter is still
+    // opening. Five fast negative liveness probes are not a version refusal.
+    var opening: Fixture = .{ .initial_probes = 5 };
+    try wait.requireRecoveryDecoders(&opening, 71, .backup);
+    try std.testing.expectEqual(@as(usize, 6), opening.probes);
+    var short = wait;
+    short.clock.deadline_ns = short.clock.nowNs() + std.time.ns_per_s;
+    var missing: Fixture = .{ .subsequent = .unavailable };
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, short.requireRecoveryDecoders(&missing, 71, .backup));
+    try std.testing.expect(missing.probes > 0);
+    _ = try short.nextWait(); // the caller retains time to unwind
+    short.clock.deadline_ns = short.clock.nowNs() + std.time.ns_per_s;
+    var stalled: Fixture = .{ .blocked = true };
+    try std.testing.expectError(error.ApplicationDecoderUnavailable, short.requireRecoveryDecoders(&stalled, 71, .backup));
+    try std.testing.expectEqual(@as(usize, 1), stalled.probes);
+    _ = try short.nextWait();
+    inline for (.{ .backup, .restore }) |purpose| {
+        var older: Fixture = .{ .first = .incompatible };
+        try std.testing.expectError(error.ApplicationDecoderUnavailable, wait.requireRecoveryDecoders(&older, 71, purpose));
+        try std.testing.expectEqual(@as(usize, 1), older.probes);
+        var late_refusal: Fixture = .{ .subsequent = .incompatible };
+        try std.testing.expectError(error.ApplicationDecoderUnavailable, wait.requireRecoveryDecoders(&late_refusal, 71, purpose));
+        try std.testing.expectEqual(@as(usize, 2), late_refusal.probes);
+    }
+    var canceled: Fixture = .{};
+    wait.cancellation = .{ .ptr = &canceled, .check_fn = Fixture.cancel };
+    try std.testing.expectError(error.Canceled, wait.requireRecoveryDecoders(&canceled, 71, .backup));
+    try std.testing.expectEqual(@as(usize, 0), canceled.probes);
+}
+
 test "QuePaxa slot admission distinguishes canceled discovery from a completed mutation" {
     const Probe = struct {
         stopped: std.atomic.Value(bool) = .init(true),
@@ -4707,6 +4771,42 @@ const ConsensusWait = struct {
     /// Wait on that budget and join the peer task before releasing its
     /// borrowed command bytes or the structural admission held by routed.
     const Phase = enum { admission, row, slot_bound_row };
+
+    /// A voter route may still be opening after a quorum read succeeds.
+    /// Require fresh evidence from every voter in the same attempt. Only
+    /// the read-only probe can repeat, never the activation or the freeze.
+    fn requireRecoveryDecoders(self: ConsensusWait, peer: anytype, required: u16, purpose: enum { backup, restore }) !void {
+        var probes = self;
+        if (purpose == .backup) {
+            // The first freeze holds a repository reservation. Give a newly
+            // placed voter time to open its route, even if it refuses each
+            // probe immediately. Cap the entire discovery (including a slow
+            // RPC) and leave at least half the remaining time for unwinding.
+            const now = self.clock.nowNs();
+            const remaining = self.clock.deadline_ns.? -| now;
+            probes.clock.deadline_ns = now +| @min(remaining / 2, 2 * std.time.ns_per_s);
+        }
+        var delay_ms: u64 = 10;
+        while (true) {
+            const observation = probes.run(.admission, @TypeOf(peer.*).decoderSupport, .{ peer, required }) catch |err| {
+                if (purpose != .backup or err != error.CatalogRoutingSnapshotTimeout or
+                    probes.clock.nowNs() < probes.clock.deadline_ns.?) return err;
+                // Only the private discovery budget expired. Preserve the
+                // caller's cancellation or routing timeout if it also fired.
+                _ = try self.nextWait();
+                return error.ApplicationDecoderUnavailable;
+            };
+            switch (observation) {
+                .supported => return,
+                .incompatible => return error.ApplicationDecoderUnavailable,
+                .unavailable => {},
+            }
+            if (probes.clock.deadline_ns.? -| probes.clock.nowNs() <= delay_ms * std.time.ns_per_ms)
+                return error.ApplicationDecoderUnavailable;
+            try self.io.sleep(.fromMilliseconds(@intCast(delay_ms)), .awake);
+            delay_ms = @min(100, delay_ms * 2);
+        }
+    }
 
     fn Result(comptime call: anytype) type {
         const returned = @typeInfo(@TypeOf(call)).@"fn".return_type.?;
@@ -4915,22 +5015,24 @@ test "QuePaxa policy installs reject ordinary ingress and mismatched or mixed co
 
 // An online admission can carry both a guarded vector cut and a producer
 // catalog. Require the combined mask on every voter in the same probe.
-fn requiredWriteCapabilities(req: types.BatchRequest) u64 {
+fn requiredWriteCapabilities(req: types.BatchRequest, reader: ?@import("batch_requirements.zig").ArtifactReader) u64 {
     var required: u64 = 0;
     if (req.online_source) |command| if (command == .admit and command.admit.guarded_vectors) {
         required |= guarded_vector_capability;
     };
-    if (types.installsCatalogEffectProtocol(req, protocol.model_rotation_protocol)) {
-        required |= model_rotation_capability;
-        if (types.installsCatalogEffectProtocol(req, protocol.ordered_repair_protocol)) required |= ordered_repair_capability;
+    if (reader) |floor| {
+        required |= artifactReaderCapabilities(floor);
+        // Raft's reader floor is cumulative. QuePaxa negotiates independent
+        // bits, including a transferred page's previously admitted catalog.
+        if (floor == .statement_audience) {
+            if (types.requiresOrderedRepairReader(req)) {
+                required |= artifactReaderCapabilities(.ordered_repair);
+            } else if (types.requiresModelRotationReader(req)) {
+                required |= artifactReaderCapabilities(.model_rotation);
+            }
+        }
     }
     return required;
-}
-
-fn batchRequirements(a: std.mem.Allocator, req: types.BatchRequest) !runtime.DataServer.RaftBatchRequirements {
-    var requirements = try runtime.DataServer.sharedBatchRequirements(a, req);
-    requirements.version = protocol.withExactEnvelopeFloor(requirements.version, local.api_internal_batch.requiresExactPrepareProtocol(req)).?;
-    return requirements;
 }
 
 fn writeProtocol(req: types.BatchRequest, minimum: u16) u16 {

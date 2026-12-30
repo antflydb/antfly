@@ -2688,6 +2688,7 @@ fn evalRuntimeStrategy(trainer: *const real_autodiff.RealAutodiffTrainer) !graph
 }
 
 test "GLiNER2 held-out eval uses eager device execution for Metal and CUDA" {
+    try built_architectures.skipUnless(.gliner);
     try std.testing.expect(evalUsesEagerDeviceInterpreter(.metal));
     try std.testing.expect(evalUsesEagerDeviceInterpreter(.cuda));
     try std.testing.expect(!evalUsesEagerDeviceInterpreter(.native));
@@ -3006,6 +3007,7 @@ fn tinyConfig() deberta_graph.Config {
 }
 
 test "GlinerAutodiffCtx: init stores config and leaves built null" {
+    try built_architectures.skipUnless(.gliner);
     const cfg = GlinerAutodiffConfig{
         .graph_config = tinyConfig(),
         .num_classes = 5,
@@ -3018,6 +3020,7 @@ test "GlinerAutodiffCtx: init stores config and leaves built null" {
 }
 
 test "GlinerAutodiffCtx: span_start objective round-trips through init" {
+    try built_architectures.skipUnless(.gliner);
     const cfg = GlinerAutodiffConfig{
         .graph_config = tinyConfig(),
         .num_classes = 4,
@@ -3029,6 +3032,7 @@ test "GlinerAutodiffCtx: span_start objective round-trips through init" {
 }
 
 test "GlinerAutodiffCtx: custom ignore_index round-trips through init" {
+    try built_architectures.skipUnless(.gliner);
     const cfg = GlinerAutodiffConfig{
         .graph_config = tinyConfig(),
         .num_classes = 9,
@@ -3040,6 +3044,7 @@ test "GlinerAutodiffCtx: custom ignore_index round-trips through init" {
 }
 
 test "tokenTargetsShape returns a rank-2 [B*S, C] shape" {
+    try built_architectures.skipUnless(.gliner);
     const s = tokenTargetsShape(2, 8, 5);
     try testing.expectEqual(@as(u8, 2), s.rank());
     try testing.expectEqual(@as(i64, 16), s.dim(0));
@@ -3052,6 +3057,7 @@ test "tokenTargetsShape returns a rank-2 [B*S, C] shape" {
 }
 
 test "spanStartTargetsShape returns packed span target shape" {
+    try built_architectures.skipUnless(.gliner);
     const s = spanStartTargetsShape(2, 5, 3);
     try testing.expectEqual(@as(u8, 2), s.rank());
     try testing.expectEqual(@as(i64, 10), s.dim(0));
@@ -3064,6 +3070,7 @@ test "spanStartTargetsShape returns packed span target shape" {
 }
 
 test "fillSpanStartTargetsFromEncodedBatch packs labels masks and token indices" {
+    try built_architectures.skipUnless(.gliner);
     var input_ids = [_]i32{ 10, 11, 12, 13, 14, 0, 0, 0 };
     var attention_mask = [_]i32{ 1, 1, 1, 1, 1, 0, 0, 0 };
     var words_mask = [_]i32{ 0, 0, 1, 2, 3, 0, 0, 0 };
@@ -3126,6 +3133,7 @@ test "fillSpanStartTargetsFromEncodedBatch packs labels masks and token indices"
 }
 
 test "fillWeightedSpanStartTargetsFromEncodedBatch packs per-label positive weights" {
+    try built_architectures.skipUnless(.gliner);
     var input_ids = [_]i32{ 10, 11, 12, 13, 14, 0, 0, 0 };
     var attention_mask = [_]i32{ 1, 1, 1, 1, 1, 0, 0, 0 };
     var words_mask = [_]i32{ 0, 0, 1, 2, 3, 0, 0, 0 };
@@ -3184,6 +3192,7 @@ test "fillWeightedSpanStartTargetsFromEncodedBatch packs per-label positive weig
 }
 
 test "fillSpanStartTargetsFromEncodedBatchWithOptions weights overlapping hard negatives" {
+    try built_architectures.skipUnless(.gliner);
     var input_ids = [_]i32{ 10, 11, 12, 13, 14, 0, 0, 0 };
     var attention_mask = [_]i32{ 1, 1, 1, 1, 1, 0, 0, 0 };
     var words_mask = [_]i32{ 0, 0, 1, 2, 3, 0, 0, 0 };
@@ -3244,6 +3253,7 @@ test "fillSpanStartTargetsFromEncodedBatchWithOptions weights overlapping hard n
 }
 
 test "makeTrainerInput populates the expected fields for token classification" {
+    try built_architectures.skipUnless(.gliner);
     var ctx = GlinerAutodiffCtx.init(.{
         .graph_config = tinyConfig(),
         .num_classes = 4,
@@ -3305,6 +3315,7 @@ test "makeTrainerInput populates the expected fields for token classification" {
 }
 
 test "GLiNER2 graph cache restores component nodes and resets omitted state across shapes" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = testing.allocator;
     const dummy_cb: *const ComputeBackend = @ptrFromInt(@alignOf(ComputeBackend));
     var ctx = GlinerAutodiffCtx.init(.{
@@ -3379,6 +3390,7 @@ test "GLiNER2 graph cache restores component nodes and resets omitted state acro
 }
 
 test "span_start objective builds span logits and masked loss" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = testing.allocator;
     var g = Graph.init(allocator);
     defer g.deinit();
@@ -3437,6 +3449,7 @@ fn evalGraphOutputForTargets(
 }
 
 test "count-embed schema projection is invariant to span negative masking" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = testing.allocator;
     const native_compute = @import("../ops/native_compute.zig");
 
@@ -3554,6 +3567,7 @@ test "count-embed schema projection is invariant to span negative masking" {
 }
 
 test "span_start count-embed schema projection ignores the structure BCE mask" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = testing.allocator;
     const native_compute = @import("../ops/native_compute.zig");
 
@@ -3709,6 +3723,7 @@ test "span_start count-embed schema projection ignores the structure BCE mask" {
 }
 
 test "span_start objective accepts weighted span targets" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = testing.allocator;
     var g = Graph.init(allocator);
     defer g.deinit();
@@ -3738,6 +3753,7 @@ test "span_start objective accepts weighted span targets" {
 }
 
 test "masked token loss excludes zero target rows from denominator" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = testing.allocator;
     var g = Graph.init(allocator);
     defer g.deinit();
@@ -3771,6 +3787,7 @@ test "masked token loss excludes zero target rows from denominator" {
 }
 
 test "masked token loss returns zero when every target row is ignored" {
+    try built_architectures.skipUnless(.gliner);
     const allocator = testing.allocator;
     var g = Graph.init(allocator);
     defer g.deinit();
@@ -3802,3 +3819,5 @@ test "masked token loss returns zero when every target row is ignored" {
     try testing.expectEqual(@as(usize, 1), values.len);
     try testing.expectEqual(@as(f32, 0.0), values[0]);
 }
+
+const built_architectures = @import("../architectures/built.zig");

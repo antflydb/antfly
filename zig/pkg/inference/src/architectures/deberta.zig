@@ -170,6 +170,7 @@ fn debertaMirrorPreference(config: Config, prefer_weight_mirrors: bool) DebertaM
 }
 
 test "DeBERTa PII specialty requires F32 mirrors independent of ordinary preference" {
+    try built_architectures.skipUnless(.deberta);
     const config = Config{ .metal_require_f32_weight_mirrors = true };
     const mirrors = debertaMirrorPreference(config, false);
     try std.testing.expect(mirrors.enabled);
@@ -289,6 +290,7 @@ pub fn metalFastPathReservationBytes(config: Config, prefer_weight_mirrors: bool
 }
 
 test "DeBERTa dense pack reservation covers QKV and relative QK caches" {
+    try built_architectures.skipUnless(.deberta);
     const config = Config{ .hidden_size = 64, .num_hidden_layers = 2 };
     const expected_per_layer = 5 * 64 * 64 * @sizeOf(u16) + 5 * 64 * @sizeOf(f32);
     try std.testing.expectEqual(
@@ -298,6 +300,7 @@ test "DeBERTa dense pack reservation covers QKV and relative QK caches" {
 }
 
 test "DeBERTa specialty reservation covers prepared linear biases and LayerNorm slots" {
+    try built_architectures.skipUnless(.deberta);
     const config = Config{
         .hidden_size = 768,
         .num_hidden_layers = 12,
@@ -310,6 +313,7 @@ test "DeBERTa specialty reservation covers prepared linear biases and LayerNorm 
 }
 
 test "DeBERTa relative cache reservation covers compact and expanded layouts" {
+    try built_architectures.skipUnless(.deberta);
     const config = Config{
         .hidden_size = 64,
         .num_hidden_layers = 2,
@@ -578,6 +582,7 @@ fn encoderLayerWork(config: Config, tokens: usize) f64 {
 const cancellation_frame_work: f64 = 2 * 2 * 512 * (4 * 768 * 768 + 2 * 768 * 3072);
 
 test "encoder cancellation cadence keeps the base 512-token bound" {
+    try built_architectures.skipUnless(.deberta);
     const base = Config{};
     try std.testing.expectEqual(cancellation_frame_work, 2 * encoderLayerWork(base, 512));
     const large = Config{ .hidden_size = 1024, .num_hidden_layers = 24, .num_attention_heads = 16, .intermediate_size = 4096 };
@@ -1408,6 +1413,7 @@ fn linearMaybeShardedToReplicated(
 }
 
 test "allAttentionMaskOnes recognizes all-one prefix" {
+    try built_architectures.skipUnless(.deberta);
     try std.testing.expect(allAttentionMaskOnes(&.{ 1, 1, 1 }, 3));
     try std.testing.expect(allAttentionMaskOnes(&.{ 1, 1, 0 }, 2));
     try std.testing.expect(!allAttentionMaskOnes(&.{ 1, 0, 1 }, 3));
@@ -1415,6 +1421,7 @@ test "allAttentionMaskOnes recognizes all-one prefix" {
 }
 
 test "DeBERTa native bucketed relative projections preserve values and clean up allocation failures" {
+    try built_architectures.skipUnless(.deberta);
     const native = @import("../ops/native_compute.zig");
     const Tensor = @import("../backends/tensor.zig").Tensor;
     const a = std.testing.allocator;
@@ -1557,3 +1564,5 @@ test "DeBERTa native bucketed relative projections preserve values and clean up 
     // after the native attention buffers have been released before the FFN.
     try platform.allocator.checkAllAllocationFailures(a, EncoderCheck.run, .{ &store, config });
 }
+
+const built_architectures = @import("built.zig");

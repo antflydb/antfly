@@ -221,6 +221,7 @@ pub const IO = struct {
 };
 
 test "boundary training transfer admission separates bounded head cuts and rejects overflow" {
+    try built_architectures.skipUnless(.gliner);
     var plan = Admission{};
     try plan.upload(ml.Shape.init(.i32, &.{ 2, 7 }));
     try plan.upload(ml.Shape.init(.f32, &.{ 2, 3 }));
@@ -239,6 +240,7 @@ test "boundary training transfer admission separates bounded head cuts and rejec
 }
 
 test "loss callbacks enforce transfer admission before backend dispatch" {
+    try built_architectures.skipUnless(.gliner);
     const Probe = struct {
         calls: usize = 0,
         fn binary(raw: *anyopaque, request: *const ops.elementwise_loss_math.Request) anyerror!void {
@@ -298,6 +300,7 @@ test "loss callbacks enforce transfer admission before backend dispatch" {
 }
 
 test "boundary training consistency transfer rejects overrun before dispatch" {
+    try built_architectures.skipUnless(.gliner);
     const Probe = struct {
         calls: usize = 0,
         fn apply(raw: *anyopaque, _: *const ops.consistency_loss_math.Request) anyerror!void {
@@ -328,3 +331,5 @@ test "boundary training consistency transfer rejects overrun before dispatch" {
     try std.testing.expectError(error.BoundaryTrainingTransferLimitExceeded, IO.consistencyLossGradient(&io, &request));
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
 }
+
+const built_architectures = @import("../../architectures/built.zig");

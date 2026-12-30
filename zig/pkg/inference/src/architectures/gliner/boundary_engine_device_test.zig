@@ -28,6 +28,7 @@ const metal = @import("../../ops/metal_compute.zig");
 const gpu_store = @import("../../ops/gpu_hosted_store.zig");
 
 test "gliner boundary device encoder admission and failed allocation cleanup" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var fixture = cpu_engine.TestBatch{};
     var prepared = fixture.prepared();
@@ -77,6 +78,7 @@ test "gliner boundary device encoder admission and failed allocation cleanup" {
 }
 
 test "gliner boundary optimized encoder separates immutable residency from remaining request admission" {
+    try built_architectures.skipUnless(.gliner);
     var fixture = cpu_engine.TestBatch{};
     var prepared = fixture.prepared();
     defer prepared.deinit();
@@ -91,6 +93,7 @@ test "gliner boundary optimized encoder separates immutable residency from remai
 }
 
 test "gliner boundary device reduced encoder plans include exact storage and slot biases" {
+    try built_architectures.skipUnless(.gliner);
     var fixture = cpu_engine.TestBatch{};
     var prepared = fixture.prepared();
     defer prepared.deinit();
@@ -127,6 +130,7 @@ fn upload(math: *device_math.Context, values: []const f32) !ops.CT {
 }
 
 test "gliner boundary device Metal relative attention and physical integer gathers" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -207,6 +211,7 @@ test "gliner boundary device Metal relative attention and physical integer gathe
 }
 
 test "gliner boundary device Metal pinned small encoder routes and resident head parity" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_SMALL_MODEL_DIR") orelse return error.SkipZigTest;
@@ -305,3 +310,5 @@ test "gliner boundary device Metal pinned small encoder routes and resident head
         };
     }
 }
+
+const built_architectures = @import("../../architectures/built.zig");

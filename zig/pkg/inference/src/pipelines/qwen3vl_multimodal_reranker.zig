@@ -331,6 +331,7 @@ fn placeholderSequenceBudget(
 }
 
 test "Qwen3-VL multimodal reranker honors backend cancellation before preparing documents" {
+    try built_architectures.skipUnless(.gpt);
     var cb: ops.ComputeBackend = undefined;
     cb.execution_control = .{ .deadline_ns = 0 };
     try std.testing.expectError(error.Timeout, Pipeline.init(std.testing.allocator, &cb, undefined, undefined, "", .{}));
@@ -340,6 +341,7 @@ test "Qwen3-VL multimodal reranker honors backend cancellation before preparing 
 }
 
 test "Qwen3-VL multimodal reranker reserves exact expanded token budget" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expectEqual(@as(usize, 4), (Config{}).min_merged_tokens_per_image);
     try std.testing.expectEqual(@as(usize, 705), try placeholderSequenceBudget(768, 64, 1));
     try std.testing.expectEqual(@as(usize, 642), try placeholderSequenceBudget(768, 128, 2));
@@ -348,6 +350,7 @@ test "Qwen3-VL multimodal reranker reserves exact expanded token budget" {
 }
 
 test "Qwen3-VL multimodal reranker rejects placeholder drift and invalid ids" {
+    try built_architectures.skipUnless(.gpt);
     try validateTokenIdsAndPlaceholders(&.{ 1, 7, 2, 7, 3 }, 10, 7, 2);
     try std.testing.expectError(
         error.ImagePlaceholderCountMismatch,
@@ -358,3 +361,5 @@ test "Qwen3-VL multimodal reranker rejects placeholder drift and invalid ids" {
         validateTokenIdsAndPlaceholders(&.{ 1, 10, 7 }, 10, 7, 1),
     );
 }
+
+const built_architectures = @import("../architectures/built.zig");

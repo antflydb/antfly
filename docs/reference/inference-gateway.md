@@ -555,8 +555,7 @@ and their ordering are retained. Native trained and embedding deciders accept te
 batches. Generated deciders preserve message and image evidence through constrained
 generation, batching, and selective repair when the selected model supports both
 images and the requested output mode. Native generated requests accept the same
-evidence through `decision_method: "generated"`. The direct CUDA inference node also accepts GLiDE-27B
-batches with text and inline still images. See the [model guide](../guides/models/glide.mdx#run-glide-27b-on-cuda). Jev batches require inline PNG/JPEG images;
+evidence through `decision_method: "generated"`. Jev batches require inline PNG/JPEG images;
 HTTP(S) image URLs in the example above require an OpenAI decider.
 
 Existing string inputs continue to work. Message order and content order are

@@ -327,6 +327,7 @@ fn writeFilePath(path: []const u8, data: []const u8) !void {
 }
 
 test "load multimodal prompt response example" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -346,6 +347,7 @@ test "load multimodal prompt response example" {
 }
 
 test "load multimodal messages example" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -365,6 +367,7 @@ test "load multimodal messages example" {
 }
 
 test "load multimodal gemma chat v1 with image parts and tool call" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -385,6 +388,7 @@ test "load multimodal gemma chat v1 with image parts and tool call" {
 }
 
 test "write multimodal csv includes id and absolute image path" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -408,3 +412,5 @@ test "write multimodal csv includes id and absolute image path" {
 fn tmpPathAlloc(allocator: std.mem.Allocator, tmp: *const std.testing.TmpDir, sub_path: []const u8) ![]u8 {
     return std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", tmp.sub_path[0..], sub_path });
 }
+
+const built_architectures = @import("../architectures/built.zig");

@@ -24,15 +24,16 @@ const catalog = @import("../../tile/cuda_standalone.zig");
 const Program = @import("embedded_module.zig").EmbeddedModule(struct {
     pub const image = @import("embedded_module.zig").profile(catalog.row_selection_stats_f32).image;
 }, catalog.row_selection_stats_f32_entries);
-/// Physically qualified on SM121 for the 248,320-column vocabulary. The
-/// final short tile and the original scalar F32 tie/sentinel policy are exact.
+/// Physically qualified on SM121 for the 248,320- and 262,144-column
+/// vocabularies. The final short tile and the original scalar F32
+/// tie/sentinel policy are exact.
 pub const WideRows = struct {
     rows: u32,
     columns: u32,
     suppress_count: u32,
 
     pub fn select(major: i32, minor: i32, rows: usize, columns: usize, suppressed: usize) ?WideRows {
-        if (major != 12 or minor != 1 or rows == 0 or rows > 32 or columns != 248320 or suppressed > 3) return null;
+        if (major != 12 or minor != 1 or rows == 0 or rows > 32 or (columns != 248320 and columns != 262144) or suppressed > 3) return null;
         return .{ .rows = @intCast(rows), .columns = @intCast(columns), .suppress_count = @intCast(suppressed) };
     }
 

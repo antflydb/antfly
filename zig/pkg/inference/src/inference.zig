@@ -146,7 +146,6 @@ pub const native_chat = @import("native_chat.zig");
 pub const native_compile = @import("native_compile.zig");
 pub const native_export = @import("native_export.zig");
 pub const native_quantize = @import("native_quantize.zig");
-pub const native_quant_kernel_codegen = @import("native_quant_kernel_codegen.zig");
 pub const kernel_jit_profile_output = @import("kernel_jit_profile_output.zig");
 pub const native_export_gguf = @import("native_export_gguf.zig");
 pub const gliner_boundary_export = @import("gliner_boundary_export.zig");
@@ -160,6 +159,7 @@ pub const native_rerank = @import("native_rerank.zig");
 pub const native_transcribe = @import("native_transcribe.zig");
 pub const native_qwen4_ops = @import("native_qwen4_ops.zig");
 pub const native_gguf_merge = @import("native_gguf_merge.zig");
+pub const native_quant_kernel_codegen = @import("native_quant_kernel_codegen.zig");
 /// antfly-inference-dev architecture subcommands; nothing in serving or the
 /// `antfly` CLI references it.
 pub const dev = @import("dev/root.zig");
@@ -175,7 +175,7 @@ pub const scraping = @import("antfly_scraping");
 pub const native_extract = @import("native_extract.zig");
 pub const compare_generate = @import("cli/compare_generate.zig");
 pub const run_options = @import("cli/run_options.zig");
-pub const native_smoke = @import("native_smoke.zig");
+pub const native_inspect = @import("native_inspect.zig");
 pub const cuda_info = @import("cuda_info.zig");
 pub const cuda_microbench = @import("bench/cuda_microbench.zig");
 pub const cuda_attention_diff = @import("quant_kernel_cuda_attention_diff.zig");
@@ -218,6 +218,7 @@ test {
     _ = execution.decoder_stage;
     _ = execution.speculative_activation;
     _ = execution.planned_speculation;
+    _ = execution.speculative_round;
     _ = execution.encoder_decoder_runtime;
     _ = execution.seq2seq_runtime;
     _ = execution.sequence_pool;
@@ -265,11 +266,10 @@ test {
     _ = @import("pipelines/laya_packed_test.zig");
     _ = @import("pipelines/laya_packed_parity_test.zig");
     _ = @import("pipelines/laya_parity_test.zig");
-    _ = @import("models/glide.zig");
-    _ = @import("pipelines/glide.zig");
-    _ = @import("pipelines/glide_prompt.zig");
-    _ = @import("pipelines/glide_parity_test.zig");
-    _ = @import("architectures/glide_decoder.zig");
+    _ = @import("models/decider.zig");
+    _ = @import("pipelines/decider.zig");
+    _ = @import("pipelines/decider_prompt.zig");
+    _ = @import("architectures/decider_decoder.zig");
     _ = @import("pipelines/gliner_decide_parity_test.zig");
     _ = @import("pipelines/laya_quantized_test.zig");
     _ = @import("pipelines/laya_cuda_test.zig");
@@ -408,7 +408,7 @@ test {
     _ = @import("architectures/inkling2_ops.zig");
     _ = @import("architectures/inkling2_dspark_ops.zig");
     if (build_options.enable_cuda) _ = @import("ops/cuda/bf16_rows_projection.zig");
-    _ = @import("architectures/inkling2_vision_ops.zig");
+    _ = @import("architectures/vision_encoder_ops.zig");
     _ = @import("architectures/inkling2_ops_prompt.zig");
     _ = @import("architectures/inkling2_ops_session.zig");
     _ = native_diffusiongemma_ops;
@@ -448,7 +448,7 @@ test {
     _ = native_extract;
     _ = compare_generate;
     _ = run_options;
-    _ = native_smoke;
+    _ = native_inspect;
     _ = native_compute.native;
     _ = @import("backends/decoder_gated_runtime.zig");
     if (build_options.enable_metal) {

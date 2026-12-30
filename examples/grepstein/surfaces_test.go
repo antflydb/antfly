@@ -998,6 +998,10 @@ func TestSealedPublicationJobsBindBothDirections(t *testing.T) {
 		if err != nil || action == "restore" && (dest != "v1" || expected != "document_text_v3_preserved") || action != "restore" && (dest != "v3_preserved" || expected != "document_text") {
 			t.Fatal(action, dest, expected, err)
 		}
+		args := strings.Join(publicationArguments(action, dest, expected, "execution"), " ")
+		if strings.Contains(args, "--coverage available") != (action != "restore") || strings.Contains(strings.Join(publicationArguments(action, "v2", corpusTextIndex, "legacy"), " "), "--coverage") {
+			t.Fatalf("wrong sealed coverage for %s", action)
+		}
 		if _, _, err := publicationTarget(action, "v3_preserved", "grepstein-"+action); err == nil {
 			t.Fatal("legacy job dispatched")
 		}
@@ -1215,13 +1219,16 @@ func TestDiscoveryRejectsRepeatedContinuation(t *testing.T) {
 }
 
 func TestDiscoveryChecksScanProofAndRetiresPrivateFields(t *testing.T) {
-	for _, changed := range []bool{false, true} {
+	for _, change := range []string{"", "text", "diagnostics"} {
 		calls := 0
 		rows, err := inventoryUnits(map[string]any{"fields": []string{"provenance.method"}}, true, func(body map[string]any) ([]map[string]any, error) {
 			calls++
 			row := scanPageWithReader("connections/models/models/org/reader@" + strings.Repeat("b", 40))
-			if changed {
+			switch change {
+			case "text":
 				row["text"] = "different text"
+			case "diagnostics":
+				object(object(row["provenance"])["native_text_diagnostics"])["unpositioned_spans"] = 1
 			}
 			if calls == 1 {
 				delete(row, "text")
@@ -1234,8 +1241,27 @@ func TestDiscoveryChecksScanProofAndRetiresPrivateFields(t *testing.T) {
 		}
 		src := object(rows[0]["_source"])
 		p := object(src["provenance"])
-		if (object(p["quality"])["status"] == "accepted") == changed || p["ocr_output_quality"] != nil || p["grounded_page_json"] != nil || src["text"] != nil {
+		if (object(p["quality"])["status"] == "accepted") != (change == "") || p["ocr_output_quality"] != nil || p["grounded_page_json"] != nil || src["text"] != nil {
 			t.Fatal("incorrect or unfiltered scan evidence")
+		}
+	}
+}
+
+func TestReviewPriorityPreservesMixedWarnings(t *testing.T) {
+	for _, tc := range []struct {
+		reasons any
+		want    int
+	}{
+		{[]string{"unverified_text_layer"}, 2}, {[]any{"footer_only"}, 3},
+		{[]any{"footer_only", "literal_disagreement"}, 1}, {[]string{"uncovered_text_regions"}, 1},
+	} {
+		item := map[string]any{"status": "needs_review", "recovery_interruption": "", "reasons": tc.reasons}
+		if reviewPriority(item) != tc.want {
+			t.Fatal(tc)
+		}
+		item["failed_ocr"] = true
+		if reviewPriority(item) != 0 {
+			t.Fatal("demoted failure")
 		}
 	}
 }

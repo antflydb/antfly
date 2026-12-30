@@ -355,13 +355,18 @@ fn exercise(comptime backend: enum { native, metal, cuda }) !void {
 }
 
 test "replay DeBERTa training attention pinned source CPU nine cases forward and five VJPs" {
+    try built_architectures.skipUnless(.deberta);
     try exercise(.native);
 }
 
 test "replay DeBERTa training attention pinned source Metal nine cases forward and five VJPs" {
+    try built_architectures.skipUnless(.deberta);
     try exercise(.metal);
 }
 
 test "replay DeBERTa training attention pinned source CUDA nine cases forward and five VJPs" {
+    try built_architectures.skipUnless(.deberta);
     try exercise(.cuda);
 }
+
+const built_architectures = @import("../architectures/built.zig");

@@ -69,6 +69,7 @@ pub const Error = @import("external_transaction_errors.zig").Error || @import("s
     IncompletePublishedSnapshot,
     GenerationTransitionActive,
     HierarchyCursorStale,
+    UnsupportedHierarchyGrouping,
     DocumentArtifactPublicationFailed,
     ArtifactPublicationPending,
     ArtifactReplayNotSubmitted,
@@ -88,6 +89,7 @@ pub const Error = @import("external_transaction_errors.zig").Error || @import("s
     TransactionPreDecisionOutcomeUnknown,
     RaftBatchWriteOutcomeUnknown,
     IdentifiedBatchUnsupported,
+    UnsupportedCommitRequirement,
     IdentifiedGraphRequired,
     RequestConflict,
     RequestExpired,
@@ -820,7 +822,10 @@ pub const Operations = struct {
             error.OnlineMergeArtifactCatalogUncoordinated => return error.OnlineMergeArtifactCatalogUncoordinated,
             error.OnlineSourcePinPending => return error.RaftBatchWriteOutcomeUnknown,
             error.RetainedEffectsFull => return retainedBatchPressure(input),
-            error.InvalidBatchRequest => return error.InvalidArgument,
+            // The owner prepares direct producers before proposing the
+            // batch. Preserve the same validation response as local dispatch.
+            error.InvalidBatchRequest, error.CommitRequirementFailed, error.CommitRequirementTooLarge => return error.InvalidArgument,
+            error.UnsupportedCommitRequirement => return error.UnsupportedCommitRequirement,
             error.RelationalCheckViolation => return error.RelationalCheckViolation,
             error.HistoryFull => return if (input.transaction == null) error.HistoryFull else retainedBatchPressure(input),
             // Only the backup begin preflight proves that the owner
@@ -1078,11 +1083,15 @@ pub const Operations = struct {
     pub fn txnAcknowledge(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_txn.TxnAcknowledgeRequest) Error!void {
         try request.ensureActive();
         const writes = self.writes orelse return error.NotFound;
-        _ = (distributed_txn.acknowledgeGroupLocalWithRequest(writes, alloc, group_id, table_name, input, request.cancellation) catch |err| switch (err) {
+        _ = (distributed_txn.acknowledgeGroupLocalWithRequest(writes, alloc, group_id, table_name, input, request.deadlineCancellation()) catch |err| switch (err) {
             error.InvalidTxnRequest, error.RestoreStagingScopeChanged => return error.InvalidArgument,
             error.InvalidParticipant, error.DecisionConflict => return error.DecisionConflict,
             error.UnsupportedOperation => return error.Unsupported,
             error.UnknownGroup, error.TxnNotFound => return error.NotFound,
+            error.RaftBatchWriteOutcomeUnknown => return error.RaftBatchWriteOutcomeUnknown,
+            error.LeaderUnavailable, error.NotLeader => return error.GroupLeaderUnavailable,
+            error.Canceled => return error.Canceled,
+            error.DeadlineExceeded => return error.DeadlineExceeded,
             else => return error.Internal,
         }) orelse return error.NotFound;
     }
@@ -1090,7 +1099,7 @@ pub const Operations = struct {
     pub fn txnAcknowledgeMany(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: distributed_txn.TxnAcknowledgeManyRequest) Error!void {
         try request.ensureActive();
         const writes = self.writes orelse return error.NotFound;
-        _ = (distributed_txn.acknowledgeManyGroupLocalWithRequest(writes, alloc, group_id, table_name, input, request.cancellation) catch |err| switch (err) {
+        _ = (distributed_txn.acknowledgeManyGroupLocalWithRequest(writes, alloc, group_id, table_name, input, request.deadlineCancellation()) catch |err| switch (err) {
             error.InvalidTxnRequest, error.RestoreStagingScopeChanged => return error.InvalidArgument,
             error.InvalidParticipant, error.DecisionConflict => return error.DecisionConflict,
             error.UnsupportedOperation => return error.Unsupported,
@@ -1509,6 +1518,7 @@ pub const Operations = struct {
             if (mapCommonReadError(err)) |mapped| return mapped;
             return switch (err) {
                 error.HierarchyCursorStale => error.HierarchyCursorStale,
+                error.UnsupportedHierarchyGrouping => error.UnsupportedHierarchyGrouping,
                 error.UnsupportedQueryRequest => error.UnsupportedQueryRequest,
                 error.ValueSearchLimitExceeded => error.ValueSearchLimitExceeded,
                 error.ValueSearchRequiresScan => error.ValueSearchRequiresScan,
@@ -2446,6 +2456,15 @@ fn consumerTests() type {
             }
             // None of the rejected requests reached the proposal callback.
             try std.testing.expectEqual(@as(usize, 9), state.calls);
+            const direct: db_mod.types.BatchRequest = .{ .commit_requires = .direct_enrichments };
+            for ([_]anyerror{ error.CommitRequirementFailed, error.CommitRequirementTooLarge }) |failure| {
+                state.visibility_error = failure;
+                try std.testing.expectError(error.InvalidArgument, operations.routedBatch(std.testing.allocator, request, 17, "documents", direct, forwarding));
+            }
+            for ([_]anyerror{ error.UnsupportedCommitRequirement, error.RaftBatchWriteOutcomeUnknown }) |failure| {
+                state.visibility_error = failure;
+                try std.testing.expectError(failure, operations.routedBatch(std.testing.allocator, request, 17, "documents", direct, forwarding));
+            }
             for ([_]anyerror{ error.UniqueConstraintViolation, error.ForeignKeyParentMissing, error.ForeignKeyReferenced, error.PreparedReadSetChanged }) |failure| {
                 state.visibility_error = failure;
                 try std.testing.expectError(failure, operations.routedBatch(std.testing.allocator, request, 17, "documents", .{}, forwarding));
@@ -2518,6 +2537,7 @@ fn consumerTests() type {
                         if (std.mem.eql(u8, navigation.parent_id, "doc:failed")) return error.DocumentArtifactPublicationFailed;
                         return error.HierarchyCursorStale;
                     }
+                    if (req.hierarchy_group_level == .unit) return error.UnsupportedHierarchyGrouping;
                     return error.UnsupportedQueryRequest;
                 }
 
@@ -2541,6 +2561,13 @@ fn consumerTests() type {
                 17,
                 "documents",
                 .{ .identity_read_generation = 12345 },
+            ));
+            try std.testing.expectError(error.UnsupportedHierarchyGrouping, operations.query(
+                std.testing.allocator,
+                .{},
+                17,
+                "documents",
+                .{ .identity_read_generation = 12345, .return_mode = .unit, .hierarchy_group_level = .unit },
             ));
             try std.testing.expectError(error.HierarchyCursorStale, operations.query(
                 std.testing.allocator,

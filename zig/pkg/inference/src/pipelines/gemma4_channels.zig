@@ -139,6 +139,7 @@ pub const Projection = struct {
 };
 
 test "canonical Gemma4 projection preserves public answers and hides thoughts across every stream split" {
+    try built_architectures.skipUnless(.gpt);
     const header = [_]i32{ 100, 101, 102 };
     const cases = [_]struct { tokens: []const i64, answer: []const i64, thought: []const i64, private: bool = false }{
         .{ .tokens = &.{ 7, 8, 104 }, .answer = &.{ 7, 8 }, .thought = &.{} },
@@ -179,3 +180,5 @@ test "canonical Gemma4 projection preserves public answers and hides thoughts ac
         try std.testing.expectEqualSlices(i64, case.answer, buffered.publicTokens(case.tokens));
     }
 }
+
+const built_architectures = @import("../architectures/built.zig");

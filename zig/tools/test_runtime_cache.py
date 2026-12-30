@@ -126,6 +126,38 @@ class RuntimeCacheTest(unittest.TestCase):
         )
         self.build_directory = build.parent
 
+    def identity_inputs(self, backend):
+        """The qualification input domains build/jit_identity.zig hashes, in
+        its order: the backend's qualification list, the contracts, the
+        backend's native dependencies, then the tile source manifest."""
+        inference = self.root / "zig/pkg/inference"
+        identity_source = (inference / "build/jit_identity.zig").read_text()
+
+        def domain_paths(source, name):
+            match = re.search(
+                rf"const {name} = \[[_]\]\[\]const u8\{{(.*?)\n\s*\}};",
+                source,
+                re.DOTALL,
+            )
+            self.assertIsNotNone(match, f"missing identity domain: {name}")
+            paths = re.findall(r'"([^"\n]+)"', match.group(1))
+            self.assertTrue(paths, f"empty identity domain: {name}")
+            return paths
+
+        qualification = re.search(
+            rf"\.{backend} => &\.\{{(.*?)\n        \}},",
+            identity_source,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(qualification)
+        tile_manifest = (inference / "src/tile/source_inputs.zig").read_text()
+        return (
+            re.findall(r'"([^"\n]+)"', qualification.group(1)),
+            domain_paths(identity_source, "contracts"),
+            domain_paths(identity_source, f"{backend}_dependencies"),
+            domain_paths(tile_manifest, "paths"),
+        )
+
     def own(self, relative):
         """Copy only edited paths; never write through a repository symlink."""
         path = self.root
@@ -216,8 +248,13 @@ class RuntimeCacheTest(unittest.TestCase):
         )
         self.assertRegex(output, rf"compile lib {name} debug \S+ {status}")
 
-    def assert_archives(self, output, rebuilt=()):
+    def assert_archives(self, output, rebuilt=(), *, local_inference=True):
         for unit in UNITS:
+            if unit == "inference" and not local_inference:
+                self.assertNotRegex(
+                    output, r"compile lib antfly-(runtime-inference|inference-core) "
+                )
+                continue
             self.assert_compile(
                 output, unit, "success" if unit in rebuilt else "cached"
             )
@@ -589,15 +626,21 @@ class RuntimeCacheTest(unittest.TestCase):
     def test_lite_capability_options(self):
         # Set both values explicitly so this cache contract remains valid if
         # the production default changes.
-        enabled = ("-Dlite-local-inference-runtime=true",)
-        disabled = ("-Dlite-local-inference-runtime=false",)
+        enabled = ("-Dlocal-inference=true",)
+        disabled = ("-Dlocal-inference=false",)
         baseline = self.build("cache-probe", settings=enabled)
         self.assert_archives(self.build("cache-probe", settings=enabled))
         changed = self.build("cache-probe", settings=disabled)
-        self.assert_archives(changed, rebuilt=("distributed", "storage_kernel"))
+        self.assert_archives(
+            changed, rebuilt=("distributed", "storage_kernel"), local_inference=False
+        )
         # The actual capability implementation must still report the new value.
-        self.assertNotEqual(self.probe(baseline), self.probe(changed))
-        self.assert_archives(self.build("cache-probe", settings=disabled))
+        self.assertNotEqual(
+            self.probe(baseline).split()[2], self.probe(changed).split()[2]
+        )
+        self.assert_archives(
+            self.build("cache-probe", settings=disabled), local_inference=False
+        )
         restored = self.build("cache-probe", settings=enabled)
         self.assert_archives(restored)
         self.assertEqual(self.probe(baseline), self.probe(restored))
@@ -1552,7 +1595,7 @@ class RuntimeCacheTest(unittest.TestCase):
         for settings in (
             (),
             ("-Doptimize=fast",),
-            ("-Dlite-local-inference-runtime=true",),
+            ("-Dlocal-inference=true",),
             (
                 "-Dtarget=x86_64-linux-musl",
                 "-Doptimize=fast",
@@ -1903,50 +1946,25 @@ class RuntimeCacheTest(unittest.TestCase):
                     if backend == "metal"
                     else None
                 )
-                template_names = (
-                    ("metal_projection_native.metal", "metal_paged_decode_native.metal")
-                    if backend == "metal"
-                    else (
-                        "cuda_attention_scalar_phases.cuh",
-                        "cuda_gqa_flash_prefill_f16_sm89.cuh",
-                        "cuda_gqa_decode_splitk_online_sm89.cuh",
-                        "cuda_gqa_split_decode_f32.cuh",
-                        "cuda_q4_q8_projection.cuh",
+                # Own every declared identity input before warming the cache,
+                # read from the same declarations the build hashes. One input
+                # of each later domain (and each tile source root) is edited
+                # below to show the domain participates in the identity.
+                domains = self.identity_inputs(backend)
+                owned = {
+                    relative: self.own(
+                        os.path.normpath("zig/pkg/inference/" + relative)
                     )
-                )
+                    for domain in domains
+                    for relative in domain
+                }
+                tile_inputs = domains[3]
                 native_templates = [
-                    self.own("zig/pkg/inference/src/graph/templates/" + name)
-                    for name in template_names
+                    owned[domains[1][0]],
+                    owned[domains[2][0]],
+                    owned[next(p for p in tile_inputs if p.startswith("../../lib/"))],
+                    owned[next(p for p in tile_inputs if p.startswith("src/tile/"))],
                 ]
-                native_templates.append(
-                    self.own("zig/pkg/inference/src/graph/kernel_source_owner.zig")
-                )
-                if backend == "cuda":
-                    native_templates.append(
-                        self.own(
-                            "zig/pkg/inference/src/ops/cuda/encoder_multimodal.zig"
-                        )
-                    )
-                    native_templates.extend(
-                        self.own("zig/pkg/inference/" + name)
-                        for name in (
-                            "src/graph/cuda_execution_contract.zig",
-                            "src/ops/cuda/recurrent_device_policy.zig",
-                            "src/ops/cuda/kernels/local_relative_attention_program.cuh",
-                            "src/ops/cuda/kernels/source_scalar_programs.cuh",
-                            "src/ops/cuda/kernels/score_softmax_bf16_program.cuh",
-                        )
-                    )
-                native_templates.append(
-                    self.own("zig/pkg/inference/src/tile/whisper_logits.zig")
-                )
-                native_templates.append(self.own("zig/lib/tile/src/native_math.zig"))
-                if backend == "metal":
-                    native_templates.append(
-                        self.own(
-                            "zig/pkg/inference/src/ops/metal/generated/tile_whisper_logits_partials.msl.h"
-                        )
-                    )
                 first = self.build(
                     "cache-identity", "runtime-unit-cli", backend=backend
                 )
@@ -1976,99 +1994,22 @@ class RuntimeCacheTest(unittest.TestCase):
                 # Read the declarative input domains, then hash them in Python.
                 # This independently checks the Zig tool's count/order/length
                 # framing without maintaining a second native-source registry.
-                identity_source = (
-                    self.root / "zig/pkg/inference/build/jit_identity.zig"
-                ).read_text()
-
-                def domain_paths(name):
-                    match = re.search(
-                        rf"const {name} = \[[_]\]\[\]const u8\{{(.*?)\n    \}};",
+                qualifier = [path for domain in domains for path in domain]
+                self.assertEqual(after[1], self.bundle_digest(qualifier))
+                if backend == "cuda":
+                    identity_source = (
+                        self.root / "zig/pkg/inference/build/jit_identity.zig"
+                    ).read_text()
+                    dispatch = re.search(
+                        r"const dispatch_dependencies = \[_\]\[\]const u8\{(.*?)\n        \};",
                         identity_source,
                         re.DOTALL,
                     )
-                    self.assertIsNotNone(match, f"missing identity domain: {name}")
-                    paths = re.findall(r'"([^"\n]+)"', match.group(1))
-                    self.assertTrue(paths, f"empty identity domain: {name}")
-                    return paths
-
-                qualification = re.search(
-                    rf"\.{backend} => &\.\{{(.*?)\n        \}},",
-                    identity_source,
-                    re.DOTALL,
-                )
-                self.assertIsNotNone(qualification)
-                qualifier = (
-                    re.findall(r'"([^"\n]+)"', qualification.group(1))
-                    + domain_paths("contracts")
-                    + domain_paths(f"{backend}_dependencies")
-                )
-                qualifier += sorted(
-                    os.path.relpath(
-                        Path(directory) / name, self.root / "zig/pkg/inference"
-                    )
-                    for source_root in (
-                        self.root / "zig/lib/tile/src",
-                        self.root / "zig/pkg/inference/src/tile",
-                    )
-                    for directory, _, names in os.walk(source_root, followlinks=True)
-                    for name in names
-                    if name.endswith((".zig", ".cu", ".metal", ".m"))
-                    and name != "source_inputs.zig"
-                )
-                self.assertEqual(after[1], self.bundle_digest(qualifier))
-                if backend == "cuda":
+                    self.assertIsNotNone(dispatch)
                     self.assertEqual(
                         after[2],
                         self.bundle_digest(
-                            [
-                                "src/ops/cuda/cuda_compute.zig",
-                                "src/ops/cuda/families/deberta/compute.zig",
-                                "src/ops/cuda/families/embedding_gemma2/compute.zig",
-                                "src/ops/cuda/families/florence/compute.zig",
-                                "src/ops/cuda/gated_delta_core.zig",
-                                "src/ops/cuda/families/gemma4/compute.zig",
-                                "src/ops/cuda/families/qwen35/glide/compute.zig",
-                                "src/ops/cuda/families/gliner/compute.zig",
-                                "src/ops/cuda/families/qwen35/lightonocr/compute.zig",
-                                "src/ops/cuda/cublaslt.zig",
-                                "src/architectures/deberta.zig",
-                                "src/architectures/gliner/boundary_engine_device.zig",
-                                "src/models/gliner25_fast_f32_policy.zig",
-                                "src/models/gliner25_bf16_policy.zig",
-                                "src/ops/cuda/families/gliner/gliner25_fast_f32.zig",
-                                "src/ops/cuda/kernels/gliner25_fast_f32.cu",
-                                "src/ops/cuda/kernels/gliner25_fast_f32_mma.cuh",
-                                "src/ops/cuda/artifacts/gliner25_fast_f32.json",
-                                "src/ops/cuda/families/gliner/gliner25_fp32_attention.zig",
-                                "src/ops/cuda/families/gliner/gliner25_bf16_attention.zig",
-                                "src/ops/cuda/families/gliner/gliner25_bf16_ffn.zig",
-                                "src/ops/cuda/families/gliner/gliner25_bf16_full.zig",
-                                "src/ops/cuda/kernels/gliner25_bf16_full.cu",
-                                "src/ops/cuda/artifacts/gliner25_bf16_full.json",
-                                "src/ops/cuda/families/gliner/gliner25_bf16_projections.zig",
-                                "src/ops/cuda/families/gliner/gliner25_relative_cache.zig",
-                                "src/architectures/gliner/boundary_device.zig",
-                                "src/architectures/gliner/boundary_ops.zig",
-                                "src/architectures/gliner/boundary_device_math.zig",
-                                "src/ops/cuda/resident_structured.zig",
-                                "src/models/cuda_weights.zig",
-                                "src/execution/architecture_session.zig",
-                                "src/ops/gliner_boundary_device_ops.zig",
-                                "src/architectures/session_factory.zig",
-                                "src/ops/cuda/libraries.zig",
-                                "src/ops/cuda/kernels/gliner25_attention_fp32.cuh",
-                                "src/ops/cuda/launch_abi.zig",
-                                "src/ops/cuda/kernels/kernel_abi.cuh",
-                                "src/ops/kernel_descriptor.zig",
-                                "src/ops/kernel_geometry.zig",
-                                "src/ops/cuda/kernels/rms_q8_1_register_rows.cuh",
-                                "src/ops/cuda/kernels/quant_rows_prefetch_l2.cuh",
-                                "src/ops/cuda/kernels/gemma4_q4_prefill.cuh",
-                                "src/ops/cuda/kernels/gemma4_vision_norm_rope.cuh",
-                                "src/graph/quant_kernel_compiler.zig",
-                                "src/graph/quant_matmul.zig",
-                                "src/gguf/tensor_types.zig",
-                            ]
+                            re.findall(r'"([^"\n]+)"', dispatch.group(1))
                         ),
                     )
                 qualifier_source = self.own("zig/pkg/inference/" + qualifier[0])

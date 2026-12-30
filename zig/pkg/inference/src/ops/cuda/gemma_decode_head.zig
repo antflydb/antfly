@@ -64,6 +64,7 @@ pub const Module = struct {
 };
 
 test "cooperative decode batches paired head requires its exact supported layout" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expect(supported(12, 13020, 2, 2560, 262144));
     try std.testing.expect(supported(8, 13020, 2, 2560, 262144));
     try std.testing.expect(!supported(8, 12900, 2, 2560, 262144));
@@ -75,6 +76,7 @@ test "cooperative decode batches paired head requires its exact supported layout
 }
 
 test "cooperative decode batches paired head artifact matches CUDA source" {
+    try built_architectures.skipUnless(.gpt);
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(@embedFile("gemma_decode_head.cu"), &digest, .{});
     const hex = std.fmt.bytesToHex(digest, .lower);
@@ -84,3 +86,5 @@ test "cooperative decode batches paired head artifact matches CUDA source" {
     try std.testing.expectEqualStrings(&hex, artifact[offset + marker.len ..][0..64]);
     try std.testing.expect(std.mem.indexOf(u8, artifact, ".version 9.0") != null);
 }
+
+const built_architectures = @import("../../architectures/built.zig");

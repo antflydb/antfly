@@ -82,6 +82,7 @@ fn sameLive(before: tensor.MemoryStats) !void {
 }
 
 test "deberta training Metal checked metadata fails before any device call" {
+    try built_architectures.skipUnless(.deberta);
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     const before = tensor.memoryStatsSnapshot();
     // This deliberately invalid runtime pointer must never be dereferenced:
@@ -118,6 +119,7 @@ fn allocationCheck(a: std.mem.Allocator, backend: *metal.MetalCompute, inputs: I
 }
 
 test "deberta training Metal owned metadata views and attention release all allocation failures" {
+    try built_architectures.skipUnless(.deberta);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!runtime.metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -148,6 +150,7 @@ const Checkpoint = struct {
 };
 
 test "deberta training Metal control finite limits cancellation and frame rejections recover" {
+    try built_architectures.skipUnless(.deberta);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!runtime.metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -315,6 +318,7 @@ fn widthCase(a: std.mem.Allocator, cb: *const ops.ComputeBackend, dimension: u32
 }
 
 test "deberta training Metal published width and wider tails match CPU five VJPs" {
+    try built_architectures.skipUnless(.deberta);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!runtime.metalDeviceAvailable()) return error.SkipZigTest;
     var owner = @import("../runtime/bounded_allocator.zig").BoundedAllocator{ .backing = std.testing.allocator, .limit = 64 * 1024 * 1024 };
@@ -342,6 +346,7 @@ test "deberta training Metal published width and wider tails match CPU five VJPs
 }
 
 test "deberta training CUDA published width and wider tails match CPU five VJPs" {
+    try built_architectures.skipUnless(.deberta);
     var device = try @import("../graph/resident_training_fixture.zig").CudaDevice.init(std.testing.allocator);
     defer device.deinit();
     const cb = device.backend.computeBackend();
@@ -354,3 +359,5 @@ test "deberta training CUDA published width and wider tails match CPU five VJPs"
         }
     }
 }
+
+const built_architectures = @import("../architectures/built.zig");

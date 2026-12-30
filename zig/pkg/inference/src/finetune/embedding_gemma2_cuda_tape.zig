@@ -145,6 +145,7 @@ fn slotElements(slot: training.TapeSlot, batch: u32, sequence: u32, geometry: tr
 }
 
 test "EmbeddingGemma2 CUDA tape uses exact local and global geometry" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const local = try Layout.segment(try tapeGeometry(2, 512), 0);
     const global_pair = try Layout.segment(try tapeGeometry(2, 512), 4);
     const local_q = try local.slot(0, .q_post_rope);
@@ -157,6 +158,7 @@ test "EmbeddingGemma2 CUDA tape uses exact local and global geometry" {
 }
 
 test "EmbeddingGemma2 CUDA tape admission covers all checkpoint boundaries" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const plan = try Layout.init(try tapeGeometry(2, 512));
     try std.testing.expectEqual(@as(u32, 13), checkpoint_count);
     // The largest segment contains one local and one global layer. Softmax's
@@ -168,6 +170,7 @@ test "EmbeddingGemma2 CUDA tape admission covers all checkpoint boundaries" {
 }
 
 test "EmbeddingGemma2 CUDA tape rejects invalid shapes and offsets" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectError(error.InvalidEmbeddingGemma2TapeShape, tapeGeometry(3, 512));
     try std.testing.expectError(error.InvalidEmbeddingGemma2TapeShape, tapeGeometry(1, 513));
     try std.testing.expectError(error.InvalidActivationLayer, Layout.segment(try tapeGeometry(1, 8), 1));
@@ -175,6 +178,7 @@ test "EmbeddingGemma2 CUDA tape rejects invalid shapes and offsets" {
 }
 
 test "EmbeddingGemma2 CUDA tape borrows the correct immutable inputs across segment rewinds" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     for ([_]u32{ 1, 2 }) |batch| for ([_]u32{ 1, 7, 32, 512 }) |sequence| {
         const shape = try tapeGeometry(batch, sequence);
         const plan = try Layout.init(shape);
@@ -197,3 +201,5 @@ test "EmbeddingGemma2 CUDA tape borrows the correct immutable inputs across segm
         }
     };
 }
+
+const built_architectures = @import("../architectures/built.zig");

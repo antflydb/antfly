@@ -197,6 +197,12 @@ const Sink = struct {
         if (self.checkpoint) |cp| return cp.appliedIndex(id);
         return self.machine.appliedIndex(id);
     }
+
+    pub fn isApplyRetryable(self: *Sink, err: anyerror) bool {
+        const cp = self.checkpoint orelse return false;
+        return cp.isApplyRetryable(err);
+    }
+
     pub fn supportsCommandResults(self: *Sink) bool {
         return if (self.checkpoint) |cp| cp.supportsCommandResults() else false;
     }
@@ -277,12 +283,12 @@ const Control = struct {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             return if (node(ptr) == group or (self.colocated and group == 163)) .active else .absent;
         }
-        fn preferred(ptr: *anyopaque, group: u64) ?u64 {
+        fn preferred(ptr: *anyopaque, group: u64, _: antfly.public_api.table_router.RouteBudget) ?u64 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (self.colocated and group == 163) return self.group;
             return if (group == 162 or group == 163) group else null;
         }
-        fn base(ptr: *anyopaque, alloc: std.mem.Allocator, dest: u64) !?[]u8 {
+        fn base(ptr: *anyopaque, alloc: std.mem.Allocator, dest: u64, _: antfly.public_api.table_router.RouteBudget) !?[]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             if (dest == self.group and !self.colocated) return null;
             return if (self.endpoint) |uri| try alloc.dupe(u8, uri) else null;
@@ -904,11 +910,25 @@ fn metadataCommand(jobs: *MetadataGroup, api: *PublicApi, root: []const u8, line
         const result = try api.research_job_store.finish(arena.allocator(), record, .{ .state = .succeeded, .phase = "done", .request = record.request, .result = "{}" });
         return out.print("{s}\n", .{@tagName(result.state)});
     }
-    if (std.mem.eql(u8, verb, "poll")) {
+    const queued = std.mem.eql(u8, verb, "queued-record");
+    if (queued or std.mem.eql(u8, verb, "poll")) {
         var arena = std.heap.ArenaAllocator.init(a);
         defer arena.deinit();
+        const alloc = arena.allocator();
         const principal = words.next() orelse return error.InvalidCommand;
-        const record = try api.loadAgentJob(.research, arena.allocator(), job_id, .{ .username = try arena.allocator().dupe(u8, principal) }) orelse return out.writeAll("null\n");
+        const instance = try std.fmt.parseInt(u8, words.next() orelse "1", 10);
+        const identity: antfly.public_api.http_server.AuthenticatedIdentity = .{
+            .username = try alloc.dupe(u8, principal),
+            .user_instance_id = @splat(instance),
+        };
+        if (queued) {
+            // Bind the exact bytes published by each incarnation to the same
+            // authenticated read scope used by the public admission path.
+            const attribution = try PublicApi.agentJobAttribution(alloc, identity);
+            const record = api.research_job_store.queuedRecord(job_id, PublicApi.agentJobOwner(identity), "", "{}", attribution, null);
+            return out.print("{s}\n", .{try std.json.Stringify.valueAlloc(alloc, record, .{})});
+        }
+        const record = try api.loadAgentJob(.research, alloc, job_id, identity) orelse return out.writeAll("null\n");
         return out.print("{s}\n", .{@tagName(record.state)});
     }
     if (std.mem.eql(u8, verb, "read")) {

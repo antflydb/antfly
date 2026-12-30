@@ -24,21 +24,21 @@ representation. Laya/OpenDecider and the declared GLiNER decision head retain
 complete distributions, confidence diagnostics and optional action-head
 probabilities. This internal reuse does not publish a second standalone API.
 
-GLiDE checkpoints (`pkg/inference/src/models/glide.zig`) skip the extraction
-lowering. `decideJsonWithAdmission` routes them directly, as it routes
+Perplexity Decider checkpoints (`pkg/inference/src/models/decider.zig`) skip the
+extraction lowering. `decideJsonWithAdmission` routes them directly, as it routes
 EmbeddingGemma, but through the extraction admission unit, host lease and bounded
-request heap (`ExtractionV2Input.decide_glide`). `pipelines/glide_prompt.zig`
-ports the reference `prompt.py`: one prompt per input and question, with predicates
-as `true`-first noul options and score levels rendered as `label: description`.
-`pipelines/glide.zig` tokenizes every prompt before admission. It packs
-length-sorted, right-padded micro-batches under the reference 16,384
-padded-token budget and halves a micro-batch that admission rejects. Each readout
-forward returns `[B, 255]` logits; a temperature-scaled softmax over the question's
-options produces the distribution. Presentation reuses the complete-distribution
-`decisions` rows and `trainedResponse`. Warm requests clone the loaded model's
-manifest instead of re-reading its sidecars. `ANTFLY_GLIDE_TRACE=1` prints a
-per-phase wall-clock trace on stderr, a single-request diagnostic.
-See the [GLiDE guide](../docs/guides/models/glide.mdx).
+request heap (`ExtractionV2Input.decide_decider`). `pipelines/decider_prompt.zig`
+renders one joint prompt per input holding all of its numbered questions, each
+ending in an inline marker; predicates are inverted to the checkpoint's
+false/true order. `pipelines/decider.zig` renders and tokenizes every prompt
+before admission, bisecting a prompt only at question boundaries to meet the
+input limit. It packs right-padded micro-batches under the reference 16,384
+padded-token budget. Each forward returns 255 readout logits per marker; a
+temperature-scaled softmax over the question's options produces the
+distribution. Presentation reuses the complete-distribution `decisions` rows and
+`trainedResponse`. `ANTFLY_DECIDER_TRACE=1` prints a per-phase wall-clock trace
+on stderr, a single-request diagnostic. See
+[DECIDER.md](pkg/inference/scripts/decider/DECIDER.md).
 
 `lib/decisions/trained.zig` owns the private trained adapter. Its historical map,
 `state` and `noul` vocabulary is confined to implementation details and Jev's
@@ -140,13 +140,12 @@ Provider HTTP mocks cover Antfly, Jev and OpenAI serialization, authentication,
 budgets and normalization. Managed real-model tests exercise the checkpoint,
 prototype reuse, identity pins, HTTP presentation and cancellation on Metal
 and CPU. A small Laya fixture checks transport and batch conformance; it is not
-an accuracy evaluation. GLiDE prompt text and token ids are compared
-byte for byte with reference captures (`zig build test-glide` with
-`ANTFLY_GLIDE_REFERENCE` naming the capture directory), and its contract
-mapping and presentation have unit tests.
-`pkg/inference/scripts/glide/capture_reference.py` writes those captures from
-the checkpoints' own Python reference, and `zig build bench-glide` replays them
-to compare readout logits and measure throughput.
+an accuracy evaluation. Decider prompt text and token ids are compared
+byte for byte with reference captures (`zig build test-decider`, and
+`zig build test-decider-cuda` with `ANTFLY_DECIDER_REFERENCE` naming the capture
+directory), and its contract mapping and presentation have unit tests.
+`pkg/inference/scripts/decider/capture_decider.py` writes those captures from
+the checkpoint's Python reference.
 
 These checks qualify the API revision. Production quality and throughput claims
 need current workload evidence; earlier performance artifacts retain their

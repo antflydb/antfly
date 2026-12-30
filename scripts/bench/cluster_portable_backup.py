@@ -30,18 +30,26 @@ import sys
 import tempfile
 import time
 import traceback
-from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from threading import Event
 
-from lite_backup_encryption import archive_operation_costs, archive_sha256, measure
+from lite_backup_encryption import (
+    archive_operation_costs,
+    archive_sha256,
+    checked_bytes,
+    generation_guard,
+    inspected_payload,
+    measure,
+)
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "zig/e2e/antfly"))
 
 import requests  # noqa: E402
 from helpers import wait_until  # noqa: E402
+from recovery.evidence import unique_fields  # noqa: E402
 from test_auth import AUTH_BOOTSTRAP_PASSWORD  # noqa: E402
 from test_backup_restore import (  # noqa: E402
     BACKUP_CONNECTION,
@@ -55,7 +63,10 @@ from test_encrypted_volume_recovery import keyring  # noqa: E402
 
 
 BACKUP_ID = "paired"
-OWNER_REJECTION = b'API error 503: {"error":"metadata restore owner unavailable"}'
+ARCHIVE_KEY_ID = "wrapping"
+OWNER_REJECTION = b'API error 503: {"error":"metadata worker unavailable"}'
+SERVER_RSS_INTERVAL_SECONDS = 0.25
+VERIFY_BATCH_BYTES = 4 * 1024 * 1024
 
 
 @contextmanager
@@ -90,9 +101,9 @@ def verified_store_counts(stores, groups, voters):
         remaining.remove((group, voter))
     if remaining:
         raise ValueError("missing consensus WAL owner")
-    # One root projection per voter. Each shard replica adds one group
-    # projection, one table primary, a change journal and a consensus WAL.
-    if len(stores) != len(voters) + 4 * len(expected):
+    # One session store and one root projection per voter. Each shard replica
+    # adds a group projection, a primary, a change journal and a consensus WAL.
+    if len(stores) != 2 * len(voters) + 4 * len(expected):
         raise ValueError("incomplete protected directory inventory")
     if len(set(stores.values())) != len(stores):
         raise ValueError("duplicate protected directory store ID")
@@ -150,6 +161,100 @@ def measure_cli(binary, *args, stdout=subprocess.DEVNULL, stderr=None, attempts=
     )
 
 
+def fixture_key(index):
+    return f"{'08z'[index % 3]}:row-{index:08x}"
+
+
+class Fixture:
+    """Reproduce the original interleaved random stream without retaining it."""
+
+    def __init__(self, rows, value_bytes):
+        self.rows = rows
+        self.value_bytes = value_bytes
+        self.seed_batch_rows = max(1, min(16, (256 * 1024) // value_bytes))
+        self.canaries = {
+            key: hashlib.sha256(f"restore benchmark canary {key}".encode()).hexdigest()
+            for key in map(fixture_key, range(3))
+        }
+
+    def shards(self, ranges):
+        # Each prefix must stay within one range. Iterate in key order so
+        # hashing each committed batch produces the original fixture digest.
+        for shard in range(3):
+            indexes = range(shard, self.rows, 3)
+            first, last = fixture_key(indexes[0]), fixture_key(indexes[-1])
+            (group,) = (
+                item["group_id"]
+                for item in ranges
+                if item["start_key"] <= first
+                and (item["end_key"] is None or last < item["end_key"])
+            )
+            yield group, len(indexes)
+
+    def batches(self, *, shard=None):
+        data = random.Random(1)
+        limit = self.seed_batch_rows
+        if shard is None:
+            # Bound both Python row objects and raw bytes. Keep complete
+            # rounds for the voter checker, folding a short tail into the
+            # last batch so every call includes all three shards.
+            target = min(1024, VERIFY_BATCH_BYTES // self.value_bytes)
+            limit = 3 * max(1, target // 3)
+        batch = {}
+        for index in range(self.rows):
+            value = data.randbytes(self.value_bytes)
+            if shard is not None and index % 3 != shard:
+                continue
+            key = fixture_key(index)
+            batch[key] = {"value": base64.b64encode(value).decode()}
+            if key in self.canaries:
+                batch[key]["protection_canary"] = self.canaries[key]
+            if len(batch) == limit and (
+                shard is not None or self.rows - index - 1 >= 3
+            ):
+                yield batch
+                batch = {}
+        if batch:
+            yield batch
+
+    def verify(self, cluster, topology):
+        verified = 0
+        for batch in self.batches():
+            _assert_group_local_rows(cluster, topology, batch)
+            verified += len(batch)
+        assert verified == self.rows, (verified, self.rows)
+
+
+def update_fixture_digest(digest, documents):
+    """Hash exact keys, values and canaries, one sorted shard batch at a time."""
+    for key in sorted(documents):
+        row = json.dumps([key, documents[key]], sort_keys=True, separators=(",", ":"))
+        digest.update(row.encode() + b"\n")
+
+
+def checked_inspection(report, mode, rows, size, digest, expected_bundle):
+    """Bind the clear bundle across trials and separately verify the AFE envelope."""
+    payload_size, payload_digest = inspected_payload(
+        report, rows, mode, size, digest, shards=3, wrapping_key_id=ARCHIVE_KEY_ID
+    )
+    bundle = (payload_digest, payload_size)
+    if expected_bundle is not None and bundle != expected_bundle:
+        raise ValueError("paired exports contain different portable bundles")
+    protection = report["source"]["archive_protection"]
+    evidence = {
+        "archive_sha256": digest,
+        "bundle_sha256": bundle[0],
+        "bundle_bytes": bundle[1],
+    }
+    if mode == "afe":
+        evidence.update(
+            archive_cipher=protection["cipher"],
+            envelope_cipher=protection["envelope_cipher"],
+            stream_id=protection["stream_id"],
+        )
+    return bundle, evidence
+
+
 def measure_restore(
     args, cluster, url, archive, scratch, key_args, repository, table, receipt
 ):
@@ -191,9 +296,9 @@ def measure_restore(
             except subprocess.CalledProcessError as exc:
                 diagnostics.seek(0)
                 first_line = diagnostics.readline(1024).rstrip(b"\r\n")
-                # QuePaxa's service middleware returns this exact error before
-                # calling the admission handler. Never resubmit a polling error
-                # or a request whose outcome is unknown.
+                # metadata/catalog_admission.zig rejects before dispatch. Only
+                # the submission CLI prints "API error" here. Job polling
+                # preserves HTTP statuses and writes the receipt on failure.
                 if (
                     cluster.backend != "quepaxa"
                     or exc.returncode != 1
@@ -273,26 +378,67 @@ def add_restore_failure_evidence(exc, binary, coordinators, receipt, sample_root
 
 @contextmanager
 def sample_server_rss(cluster):
-    pids = ",".join(
-        str(process.pid) for process in cluster.metadata_procs + cluster.data_procs
-    )
+    """Track concurrent totals separately from each server's individual peak."""
+    servers = {
+        process.pid: f"metadata-{node}"
+        for node, process in enumerate(cluster.metadata_procs, 1)
+    } | {
+        process.pid: f"data-{node}"
+        for node, process in zip(cluster.data_node_ids, cluster.data_procs, strict=True)
+    }
+    if len(servers) != len(cluster.metadata_procs) + len(cluster.data_procs):
+        raise ValueError("duplicate server PID")
+    pids = ",".join(map(str, servers))
 
-    def total_rss():
-        result = subprocess.check_output(["ps", "-o", "rss=", "-p", pids], text=True)
-        return sum(int(kib) for kib in result.split()) * 1024
+    def read_servers():
+        result = subprocess.check_output(
+            ["ps", "-o", "pid=", "-o", "rss=", "-p", pids], text=True
+        )
+        samples = {}
+        for line in result.splitlines():
+            pid, kib = map(int, line.split())
+            if pid not in servers or servers[pid] in samples:
+                raise ValueError("unexpected or duplicate server RSS sample")
+            samples[servers[pid]] = kib * 1024
+        if len(samples) != len(servers):
+            raise ValueError("missing server RSS sample")
+        checked_bytes(samples.values())
+        return samples
 
-    baseline = total_rss()
+    initial = read_servers()
+    processes = {
+        name: {
+            "start_bytes": size,
+            "sampled_peak_bytes": size,
+            "at_server_peak_bytes": size,
+        }
+        for name, size in initial.items()
+    }
+
+    baseline = sum(initial.values())
     rss = {
         "server_rss_start_bytes": baseline,
         "server_rss_sampled_peak_bytes": baseline,
+        "server_rss_samples": 1,
+        "server_rss_by_process": processes,
     }
     done = Event()
 
+    def observe():
+        sample = read_servers()
+        total = sum(sample.values())
+        previous = rss["server_rss_sampled_peak_bytes"]
+        for name, size in sample.items():
+            process = processes[name]
+            process["sampled_peak_bytes"] = max(process["sampled_peak_bytes"], size)
+            if total > previous:
+                process["at_server_peak_bytes"] = size
+        rss["server_rss_sampled_peak_bytes"] = max(previous, total)
+        rss["server_rss_samples"] += 1
+
     def sample():
-        while not done.wait(0.25):
-            rss["server_rss_sampled_peak_bytes"] = max(
-                rss["server_rss_sampled_peak_bytes"], total_rss()
-            )
+        while not done.wait(SERVER_RSS_INTERVAL_SECONDS):
+            observe()
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         worker = pool.submit(sample)
@@ -301,6 +447,7 @@ def sample_server_rss(cluster):
         finally:
             done.set()
             worker.result()
+    observe()
     cluster.assert_processes_alive()
 
 
@@ -369,30 +516,36 @@ def seed_identified_batch(cluster, session, table, group, offset, documents):
 
 
 def run(args, root, report):
+    # The shared voter and recovery assertions are part of this measurement.
+    if not __debug__:
+        raise RuntimeError("cluster benchmarks require Python assertions")
+    check_binary = generation_guard([args.binary], "cluster benchmark executable")
+    binary_sha256 = archive_sha256(args.binary)
+    check_binary()
     source = "source"
     restored = "restored"
     seen_store_ids = set()
     protect_source = args.protect_quepaxa_replicas
     protect_restore = protect_source or args.protect_quepaxa_restore_replicas
-    random_data = random.Random(1)
-    documents = {
-        f"{'08z'[index % 3]}:row-{index:08x}": {
-            "value": base64.b64encode(random_data.randbytes(args.value_bytes)).decode()
-        }
-        for index in range(args.rows)
-    }
+    fixture = Fixture(args.rows, args.value_bytes)
+    fixture_digest = hashlib.sha256()
+    markers = [marker.encode() for marker in fixture.canaries.values()]
     repository = root / "snapshot"
     repository.mkdir()
     staging = root / "scratch-unavailable"
     staging.write_bytes(b"reserved")
-    batch_rows = max(1, min(16, (256 * 1024) // args.value_bytes))
     seed_shards = []
-    seed_report = {"max_rows_per_batch": batch_rows, "shards": seed_shards}
+    seed_report = {"max_rows_per_batch": fixture.seed_batch_rows, "shards": seed_shards}
     report.update(
-        binary_sha256=archive_sha256(args.binary),
+        binary_sha256=binary_sha256,
         backend=args.backend,
+        trials=args.trials,
+        first_archive=args.first_archive,
+        scratchless_plaintext=args.scratchless_plaintext,
         rows=args.rows,
         raw_value_bytes_per_row=args.value_bytes,
+        raw_value_bytes=args.rows * args.value_bytes,
+        server_rss_poll_interval_seconds=SERVER_RSS_INTERVAL_SECONDS,
         replicas_per_shard=3,
         protected_quepaxa_replicas=protect_source,
         protected_quepaxa_restore_replicas=protect_restore,
@@ -413,6 +566,7 @@ def run(args, root, report):
         assert topology, f"Expected three replicated shards of {table}"
         return topology
 
+    check_binary()
     with (
         requests.Session() as session,
         running_cluster(args, root, protect_replicas=protect_source) as cluster,
@@ -424,30 +578,14 @@ def run(args, root, report):
             for item in cluster.last_metadata_snapshots[0]["ranges"]
             if item["table_id"] == table_id
         ]
-        shard_keys = defaultdict(list)
-        for key in documents:
-            (group,) = (
-                item["group_id"]
-                for item in ranges
-                if item["start_key"] <= key
-                and (item["end_key"] is None or key < item["end_key"])
-            )
-            shard_keys[group].append(key)
-        assert shard_keys.keys() == groups, shard_keys.keys()
-        report["rows_per_shard"] = sorted(map(len, shard_keys.values()))
-        markers = []
-        for keys in shard_keys.values():
-            key = keys[0]
-            marker = hashlib.sha256(
-                f"restore benchmark canary {key}".encode()
-            ).hexdigest()
-            documents[key]["protection_canary"] = marker
-            markers.append(marker.encode())
+        shards = list(fixture.shards(ranges))
+        assert {group for group, _ in shards} == groups, shards
+        report["rows_per_shard"] = sorted(size for _, size in shards)
         print(
             f"Seeding {args.rows} rows on {args.backend}", file=sys.stderr, flush=True
         )
         seed_started = time.monotonic()
-        for group, keys in shard_keys.items():
+        for shard, (group, size) in enumerate(shards):
             api_url = None
             if args.backend == "raft":
                 replicated(cluster, source)
@@ -464,10 +602,8 @@ def run(args, root, report):
             verified_uncertain_batches = 0
             identified_retries = 0
             batch_times = []
-            for offset in range(0, len(keys), batch_rows):
-                batch = {
-                    key: documents[key] for key in keys[offset : offset + batch_rows]
-                }
+            offset = 0
+            for batch in fixture.batches(shard=shard):
                 batch_started = time.monotonic()
                 seed_report["pending_batch"] = {
                     "shard": len(seed_shards) + 1,
@@ -493,9 +629,15 @@ def run(args, root, report):
                     seed_report["seconds"] = time.monotonic() - seed_started
                 del seed_report["pending_batch"]
                 batch_times.append(time.monotonic() - batch_started)
+                update_fixture_digest(fixture_digest, batch)
+                offset += len(batch)
+            # Account for the last batch digest as well as the preceding
+            # digests. Per-batch admission latency still excludes hashing.
+            seed_report["seconds"] = time.monotonic() - seed_started
+            assert offset == size, (offset, size)
             ordered_times = sorted(batch_times)
             shard_result = {
-                "rows": len(keys),
+                "rows": size,
                 "seconds": time.monotonic() - shard_started,
                 "batches": len(ordered_times),
                 "batch_completion_seconds": {
@@ -508,39 +650,46 @@ def run(args, root, report):
             if args.identified_seed:
                 shard_result["identified_batch_retries"] = identified_retries
             seed_shards.append(shard_result)
+            del batch, batch_times, ordered_times
             print(
                 json.dumps({"seeded_shard": len(seed_shards), **shard_result}),
                 file=sys.stderr,
                 flush=True,
             )
         verification_started = time.monotonic()
-        _assert_group_local_rows(cluster, replicated(cluster, source), documents)
+        fixture.verify(cluster, replicated(cluster, source))
         report["source_verification"] = {
             "seconds": time.monotonic() - verification_started,
-            "verified_replica_rows": len(documents) * len(cluster.data_procs),
+            "verified_replica_rows": args.rows * len(cluster.data_procs),
         }
+        report["fixture_sha256"] = fixture_digest.hexdigest()
         backup_deadline = (
             ("--deadline-ms", args.backup_deadline_seconds * 1000)
             if args.backup_deadline_seconds is not None
             else ()
         )
-        report["snapshot"] = measure_cli(
-            args.binary,
-            *backup_deadline,
-            "backup",
-            "--table",
-            source,
-            "--backup-id",
-            BACKUP_ID,
-            "--format",
-            "portable",
-            "--connection",
-            BACKUP_CONNECTION,
-            "--location",
-            repository.as_uri(),
-            "--url",
-            coordinator_url(cluster),
-        )
+        check_binary()
+        url = coordinator_url(cluster)
+        with sample_server_rss(cluster) as server_rss:
+            snapshot = measure_cli(
+                args.binary,
+                *backup_deadline,
+                "backup",
+                "--table",
+                source,
+                "--backup-id",
+                BACKUP_ID,
+                "--format",
+                "portable",
+                "--connection",
+                BACKUP_CONNECTION,
+                "--location",
+                repository.as_uri(),
+                "--url",
+                url,
+            )
+        report["snapshot"] = snapshot | server_rss
+        check_binary()
         if protect_source:
             stop_data_voters(cluster)
             source_stores = _assert_quepaxa_table_protection(cluster, groups, markers)
@@ -550,6 +699,7 @@ def run(args, root, report):
             )
             report["source_verified_directory_stores"] = len(source_stores)
 
+    expected_bundle = None
     samples = {"afb": [], "afe": []}
     failed_samples = []
     report.update(samples=samples, failed_samples=failed_samples)
@@ -566,7 +716,7 @@ def run(args, root, report):
                 sample_root = Path(directory)
                 archive = sample_root / f"snapshot.{mode}"
                 recovery_key = (
-                    keyring(sample_root / "archive-key.json", "wrapping")
+                    keyring(sample_root / "archive-key.json", ARCHIVE_KEY_ID)
                     if mode == "afe"
                     else None
                 )
@@ -576,6 +726,7 @@ def run(args, root, report):
                     scratch.mkdir()
                 else:
                     scratch = staging
+                check_binary()
                 export = measure_cli(
                     args.binary,
                     "backup",
@@ -589,10 +740,42 @@ def run(args, root, report):
                     *key_args,
                     *(["--cipher", "aes256-gcm"] if mode == "afe" else []),
                 )
+                check_binary()
                 # The multi-shard bundle encloses its manifest in either format.
+                check_archive = generation_guard(
+                    [archive, recovery_key] if recovery_key else [archive],
+                    "exported archive or recovery key",
+                )
                 size = archive.stat().st_size
                 incomplete.update(archive_bytes=size, export=export)
                 digest = archive_sha256(archive)
+                with tempfile.TemporaryFile(dir=sample_root) as inventory:
+                    check_binary()
+                    inspection = measure_cli(
+                        args.binary,
+                        "backup",
+                        "inspect",
+                        "--input",
+                        archive,
+                        "--max-input-bytes",
+                        size,
+                        "--staging-dir",
+                        scratch,
+                        *key_args,
+                        stdout=inventory,
+                    )
+                    check_binary()
+                    check_archive()
+                    inventory.seek(0)
+                    expected_bundle, evidence = checked_inspection(
+                        json.load(inventory, object_pairs_hook=unique_fields),
+                        mode,
+                        args.rows,
+                        size,
+                        digest,
+                        expected_bundle,
+                    )
+                incomplete.update(inspect=inspection, **evidence)
                 restore_repository = sample_root / "restored"
                 with running_cluster(
                     args, sample_root, protect_replicas=protect_restore
@@ -602,6 +785,8 @@ def run(args, root, report):
                         restore=True,
                         non_owner=args.exercise_restore_owner_handoff,
                     )
+                    check_binary()
+                    check_archive()
                     with (
                         tempfile.TemporaryFile(dir=sample_root) as receipt,
                         sample_server_rss(cluster) as server_rss,
@@ -619,6 +804,7 @@ def run(args, root, report):
                                 receipt,
                             )
                         except subprocess.CalledProcessError as exc:
+                            incomplete["restore_server_rss"] = server_rss
                             exc.add_note(f"{mode.upper()} archive size: {size} bytes")
                             coordinators = dict.fromkeys(
                                 (url, *cluster.metadata_admin_urls)
@@ -639,7 +825,9 @@ def run(args, root, report):
                                 "Owner rejection was not exercised"
                             )
                         receipt.seek(0)
-                        job = json.load(receipt)
+                        job = json.load(receipt, object_pairs_hook=unique_fields)
+                    check_binary()
+                    check_archive()
                     assert job["phase"] == "succeeded", job
                     assert job["published_table_count"] == 1, job
                     assert job["completed_table_count"] == 1, job
@@ -660,16 +848,19 @@ def run(args, root, report):
                             "portable restore reused a previous directory store ID"
                         )
                         seen_store_ids.update(restored_stores.values())
+                    check_archive()
                     archive.unlink()
                     if recovery_key is not None:
                         recovery_key.unlink()
                     shutil.rmtree(restore_repository)
+                    check_binary()
                     started = time.monotonic()
                     cluster.restart_crashed_nodes(metadata=False, indices=range(3))
                     assert replicated(cluster, restored) == topology
                     cold_recovery_seconds = time.monotonic() - started
-                    _assert_group_local_rows(cluster, topology, documents)
-                    verified_replica_rows = len(documents) * len(cluster.data_procs)
+                    fixture.verify(cluster, topology)
+                    check_binary()
+                    verified_replica_rows = args.rows * len(cluster.data_procs)
                     if protect_restore:
                         stop_data_voters(cluster)
                         cold_stores = _assert_quepaxa_table_protection(
@@ -681,7 +872,9 @@ def run(args, root, report):
                 sample = {
                     "trial": trial + 1,
                     "archive_bytes": size,
+                    **evidence,
                     "export": export,
+                    "inspect": inspection,
                     "restore": restore | server_rss,
                     "cold_recovery_seconds": cold_recovery_seconds,
                     "verified_replica_rows": verified_replica_rows,
@@ -702,6 +895,10 @@ def run(args, root, report):
                 )
     if failed_samples:
         raise SystemExit(f"{len(failed_samples)} restore trial(s) failed")
+    check_binary()
+    if archive_sha256(args.binary) != binary_sha256:
+        raise ValueError("cluster benchmark executable digest changed")
+    check_binary()
     report["archive_operation_costs"] = archive_operation_costs(
         samples, args.rows, args.value_bytes
     )

@@ -1543,6 +1543,20 @@ pub const Runtime = struct {
                     std.log.info("cuda_prefill_kv_reservation prompt_tokens={d} capacity_tokens={d}", .{ request.prompt_tokens, limit });
                 }
             }
+        } else if (cb.kind() == .cuda and self.forward.context.kv_dtype == .f16 and request.generated_tokens > 0 and
+            !request.has_prompt_cache and !request.prompt_cache_enabled and !request.has_draft and
+            !request.speculation_requested and request.prefilled_tokens == 0)
+        {
+            // A replayed request (`preparePagedReplay`) reserves its pages
+            // as its rows arrive, so without this its global layers grow by
+            // doubling through the prompt and keep every retired plane until
+            // the sequence is released: three times the request's KV at
+            // its peak. Reserving the last step's pages first gives each
+            // layer one allocation.
+            var execution_scope = try self.setup_execution.acquireScope();
+            defer if (execution_scope) |*scope| scope.deinit();
+            const reserved = try self.state.reserveFreshReplayKvCapacity(request.prompt_tokens + @as(usize, @intCast(request.generated_tokens)));
+            if (reserved != 0) std.log.info("cuda_prefill_kv_reservation prompt_tokens={d} capacity_tokens={d} source=replay", .{ request.prompt_tokens, reserved });
         }
         try self.resetRecurrentPrompt();
     }

@@ -267,14 +267,18 @@ fn require(buffer: DeviceBuffer, minimum: usize) !void {
 }
 
 test "EmbeddingGemma2 projection element bounds reject overflow" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expectEqual(@as(usize, 1024), try elementCount(2, 512));
     try std.testing.expectError(error.InvalidEmbeddingGemma2Projection, elementCount(std.math.maxInt(usize), 2));
 }
 
 test "EmbeddingGemma2 projection recognizes exact normal power-of-two scales" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try std.testing.expect(isNormalPowerOfTwo(2));
     try std.testing.expect(isNormalPowerOfTwo(0.5));
     try std.testing.expect(!isNormalPowerOfTwo(1.3));
     try std.testing.expect(!isNormalPowerOfTwo(0));
     try std.testing.expect(!isNormalPowerOfTwo(std.math.inf(f32)));
 }
+
+const built_architectures = @import("../architectures/built.zig");

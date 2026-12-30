@@ -23,6 +23,77 @@ const FsStore = @import("../serverless/artifacts/fs_store.zig").FsStore;
 
 pub const Role = @import("../storage/workflow_directory.zig").Role;
 
+pub const NodeDirectory = struct {
+    root: []const u8,
+    issuer: enum { metadata, data },
+};
+
+/// Repair and reprocessing use disjoint prefixes in one issuer journal, as
+/// they do in standalone mode. A stable address lets both stores share the
+/// first open even if the API server moves during initialization. The
+/// reprocessing store owns the journal until all API jobs have drained.
+pub const IssuerJournal = struct {
+    alloc: std.mem.Allocator,
+    storage: Context,
+    path: []u8,
+    opened: ?OpenedStore,
+    mutex: std.atomic.Mutex = .unlocked,
+
+    pub fn create(a: std.mem.Allocator, dir: NodeDirectory, storage: Context) !*IssuerJournal {
+        const journal = try a.create(IssuerJournal);
+        errdefer a.destroy(journal);
+        const path = try std.fs.path.join(a, &.{ dir.root, switch (dir.issuer) {
+            .metadata => "metadata-api-artifact-reprocess-jobs",
+            .data => "api-artifact-reprocess-jobs",
+        } });
+        errdefer a.free(path);
+        journal.* = .{
+            .alloc = a,
+            .storage = storage,
+            .path = path,
+            .opened = try storage.reopenIfPresent(a, .artifact_reprocess, path),
+        };
+        return journal;
+    }
+
+    pub fn ensureOpen(self: *IssuerJournal) !*OpenedStore {
+        @import("antfly_platform").sync.lockYielding(&self.mutex);
+        defer self.mutex.unlock();
+        if (self.opened == null)
+            self.opened = try self.storage.open(self.alloc, .artifact_reprocess, self.path);
+        return &self.opened.?;
+    }
+
+    pub fn destroy(self: *IssuerJournal) void {
+        if (self.opened) |*opened| opened.deinit();
+        self.alloc.free(self.path);
+        self.alloc.destroy(self);
+    }
+};
+
+pub const ReservedJobId = struct { job_id: u64, next_job_id: u64 };
+
+pub fn issuerSeed(io: std.Io) u52 {
+    var seed: u64 = undefined;
+    io.random(std.mem.asBytes(&seed));
+    return @truncate(seed);
+}
+
+/// Each distributed gateway has independent counters. Seed a new sequence
+/// once so retries at another issuer cannot predictably select its first
+/// job. Keep at least 2^51 exact JSON integers above the largest seed.
+/// The caller holds its store lock and commits the counter with the job.
+pub fn reserveJobId(next: *u64, issuer_seed: ?u52) !ReservedJobId {
+    if (issuer_seed) |seed| {
+        const first: u64 = 1 << 51;
+        if (next.* < first) next.* = first + seed;
+        if (next.* > std.math.maxInt(u53)) return error.JobIdExhausted;
+    }
+    const id = next.*;
+    next.* = std.math.add(u64, id, 1) catch return error.JobIdExhausted;
+    return .{ .job_id = id, .next_job_id = next.* };
+}
+
 pub const Context = struct {
     session: ?Managed,
 

@@ -401,6 +401,7 @@ fn mappedStagingPeak(header: *const safetensors.Header, live_metadata: usize, pe
 pub const metal_load_metadata_bytes = 64 * 1024 * 1024;
 
 test "Metal mapped checkpoint staging counts one live transfer and the parser high water" {
+    try built_architectures.skipUnless(.inkling2);
     const a = std.testing.allocator;
     var header: safetensors.Header = .{ .allocator = a, .tensors = .empty, .metadata = .empty };
     defer header.tensors.deinit(a);
@@ -503,3 +504,5 @@ pub const Checkpoint = struct {
         return self.reader.rawTensorBytes(try layerName(&buf, layer, suffix));
     }
 };
+
+const built_architectures = @import("built.zig");

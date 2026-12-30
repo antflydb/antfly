@@ -22,6 +22,7 @@ const wire_values = @import("../../../pgwire/values.zig");
 const storage_schema = @import("antfly_local_sources").storage_schema;
 const http = @import("../../http_server.zig");
 const execution = @import("../execution/execution.zig");
+const TemporaryOwner = @import("../catalog/relation_lifetimes.zig").Owner;
 const compiler = @import("antfly_local_sources").sql_compiler;
 const plans = @import("../../../sql/plan_cache.zig");
 const describe_sql = @import("antfly_local_sources").sql_describe;
@@ -128,7 +129,10 @@ pub const Listener = struct {
             .max_session_bytes = config.max_session_bytes,
             .max_retained_bytes = config.max_retained_bytes,
             .transaction_wait_timeout_ms = config.transaction_wait_timeout_ms,
-            .limits = .{ .idle_transaction_timeout_ms = config.idle_transaction_timeout_ms },
+            .limits = .{
+                .idle_timeout_ms = config.idle_timeout_ms,
+                .idle_transaction_timeout_ms = config.idle_transaction_timeout_ms,
+            },
             .allow_insecure_non_loopback = config.externally_protected_transport,
         });
         return self;
@@ -1681,9 +1685,7 @@ pub const Adapter = struct {
             if (admitted.live_user_manager == null or admitted.user_instance_id == null) return;
         }
         var job: Job = .{ .adapter = self, .alloc = a, .credential = credential, .request = request, .kind = .notification_connect };
-        // Notification discovery reads the catalog before ReadyForQuery.
-        // A missing quorum here cannot have run a client statement.
-        self.dispatch(&job) catch |err| return @import("antfly_local_sources").sql_errors.commandAdmissionError(err);
+        try self.dispatch(&job);
     }
 
     fn hasNotifications(_: *anyopaque, identity: wire.Identity) bool {
@@ -2043,32 +2045,38 @@ pub const Adapter = struct {
                 const producer = @import("../session/command_producer.zig");
                 const store = job.server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
                 const principal = job.credential.sessionPrincipal();
+                const cleanup = @import("../session/session.zig").cleanupContext(.{});
                 // The authenticated socket already owns this exact connection.
                 // Closing must remain possible after credential revocation.
                 for (0..16) |_| {
-                    var record = (try producer.load(store, job.server.alloc, job.connection)) orelse {
-                        try job.closeLogical();
+                    try cleanup.ensureActive();
+                    var record = (try producer.loadControlled(store, job.server.alloc, job.connection, cleanup)) orelse {
+                        try job.closeLogical(cleanup);
                         return;
                     };
                     defer record.deinit();
                     if (record.value.phase == .retired) {
-                        try job.closeLogical();
+                        try job.closeLogical(cleanup);
                         return;
                     }
                     if (!record.value.recovery) {
-                        producer.requestRecovery(store, principal, record.value) catch |err| switch (err) {
+                        producer.requestRecovery(store, principal, record.value, cleanup) catch |err| switch (err) {
                             error.SqlConnectionChanged => continue,
                             else => return err,
                         };
-                    } else try producer.advanceConnection(job.server, job.server.alloc, job.connection, .none);
+                    } else {
+                        var pass = cleanup;
+                        pass.deadline_ns = @min(cleanup.deadline_ns.?, @import("antfly_platform").time.monotonicNs() +| std.time.ns_per_s);
+                        try producer.advanceConnectionWithContext(job.server, job.server.alloc, job.connection, pass);
+                    }
                 }
                 // The source recovery marker is durable. Existing bounded
                 // upkeep owns unfinished decisions and release after this cut.
                 return error.SqlConnectionBusy;
             }
-            fn closeLogical(job: *@This()) !void {
+            fn closeLogical(job: *@This(), cleanup: operation.RequestContext) !void {
                 const store = job.server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
-                _ = @import("../session/connections.zig").mutate(store, .{ .close = job.connection }, job.credential.sessionPrincipal(), job.server.localSessionNodeId(), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms) catch |err| switch (err) {
+                _ = @import("../session/connections.zig").mutateControlled(store, .{ .close = job.connection }, job.credential.sessionPrincipal(), job.server.localSessionNodeId(), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, cleanup) catch |err| switch (err) {
                     error.SqlConnectionNotFound => 0,
                     else => return err,
                 };
@@ -2642,6 +2650,7 @@ const OwnedRead = struct {
         self.authority.request.session_id = self.session_id;
         try request.read_requirements.validate(.sql);
         self.native_adapter = .{ .sequence_state = request.sequence_state, .server = server, .identity = &self.identity, .context = try self.authority.context(), .database = self.authority.request.database.?, .namespace = self.authority.request.namespace.?, .session_id = self.session_id, .read_requirements = request.read_requirements, .shared_receipt_wait_budget = request.read_receipt_budget, .lake_visibility = if (request.read_requirements.visibility) |visibility| if (visibility == .accepted) .accepted else .committed else @fromBackingInt(@intCast(@backingInt(request.lake_visibility))), .setting_overlay = self.authority.request.setting_overlay, .setting_overlay_source = .connection, .expected_setting_epoch = self.authority.request.setting_epoch };
+        try credential.bindReadOwner(&self.native_adapter);
         if (request.session_id == null and request.capture_cursor_authority == .none and request.retained_result_allocator == null)
             @import("../execution/managed_relation.zig").configurePlaintextRead(&self.native_adapter, plan.compiled().statement);
         self.native_adapter.prepared_bindings = try viewBindings(arena, self.authority.request.binding_guard);
@@ -2818,7 +2827,6 @@ const OwnedRead = struct {
     fn validateCursor(self: *OwnedRead, alloc: std.mem.Allocator, request: wire.Request) !void {
         try request.check();
         try self.authority.credential.validate();
-        try self.validateViewBindings(alloc, request);
         var admission: ?http.RequestAdmission.Lease = if (self.detached) try self.adapter.server.acquireSqlExecution(false) else null;
         defer if (admission) |*lease| lease.release();
         const original = self.authority.request;
@@ -2830,11 +2838,12 @@ const OwnedRead = struct {
         // Resolve definitions only: never reacquire or rerun the row snapshot.
         var current: ?http.AuthenticatedIdentity = try self.authority.credential.identity(self.adapter.server.alloc);
         defer current.?.deinit(self.adapter.server.alloc);
-        for (self.view_authorities) |value| try @import("../execution/read_authority.zig").validateGrants(alloc, value);
-        try self.validateSqlPolicies(alloc, request, current.?);
-        try validatePolicies(self.adapter.server.alloc, &current.?, self.identity.?, self.policies);
         var authority: Authority = .{ .credential = self.authority.credential, .identity = &current, .request = request };
-        var adapter: execution.Adapter = .{ .server = self.adapter.server, .identity = &current, .context = try authority.context(), .database = original.database.?, .namespace = original.namespace.? };
+        const context = try self.validationContext(alloc, &authority);
+        for (self.view_authorities) |value| try @import("../execution/read_authority.zig").validateGrants(alloc, value);
+        try self.validateSqlPolicies(alloc, context, current.?);
+        try validatePolicies(self.adapter.server.alloc, &current.?, self.identity.?, self.policies);
+        var adapter: execution.Adapter = .{ .server = self.adapter.server, .identity = &current, .context = context, .database = original.database.?, .namespace = original.namespace.? };
         const catalog_backend = adapter.backend();
         for (self.policies) |policy| if (policy.name) |name| {
             var scoped = adapter;
@@ -2850,7 +2859,7 @@ const OwnedRead = struct {
             const table = try resolver.vtable.resolve(resolver.ptr, alloc, name, .read);
             if (table.id != policy.id or table.schema_version != policy.schema_version or !std.mem.eql(u8, table.physical_name, policy.resource)) return error.CatalogGenerationChanged;
         };
-        try self.retained.check(alloc, self.authority.credential, request, false);
+        try self.retained.checkInContext(alloc, self.authority.credential, request, false, context);
     }
 
     fn next(raw: *anyopaque, alloc: std.mem.Allocator, request: wire.Request, limit: u32) !wire.StreamPage {
@@ -2866,7 +2875,6 @@ const OwnedRead = struct {
         // later Execute messages carry a newer per-request deadline.
         try self.authority.request.check();
         try self.authority.credential.validate();
-        try self.validateViewBindings(alloc, request);
         if (self.session_id) |id_hex| {
             const id = try @import("../../distributed_txn.zig").parseTxnIdHex(id_hex);
             if (try self.adapter.server.txn_sessions.principalAccess(self.adapter.server.alloc, id, self.authority.credential.sessionPrincipal()) != .allowed) return error.SqlTransactionNotActive;
@@ -2876,7 +2884,7 @@ const OwnedRead = struct {
             self.native_adapter.active_subtransaction = state.current_subtransaction;
         }
         const revision = self.authority.credential.readRevision();
-        try self.checkPageAccess(alloc, request);
+        try self.checkPageAccess(alloc, request, null);
         return self.publishPage(alloc, request, revision, try self.stream.nextBatch(limit));
     }
 
@@ -2885,7 +2893,7 @@ const OwnedRead = struct {
         errdefer page.deinit();
         // Pulling a page can wait on spill or a remote source. Revalidate
         // while the page is still owned here, before exposing any cells.
-        try self.checkPagePublication(alloc, request, revision);
+        try self.checkPageAccess(alloc, request, revision);
         const owner = try alloc.create(PageOwner);
         owner.* = .{ .alloc = alloc, .page = page };
         return .{ .exhausted = page.exhausted, .result = .{
@@ -2896,50 +2904,54 @@ const OwnedRead = struct {
         } };
     }
 
-    fn checkPagePublication(self: *OwnedRead, alloc: std.mem.Allocator, request: wire.Request, revision: ReadRevision) !void {
+    // Reacquire TEMP authority for each validation, including after a blocking
+    // pull. View, SQL privilege and cursor checks share that exact owner.
+    fn validationContext(self: *OwnedRead, alloc: std.mem.Allocator, authority: *Authority) !operation.RequestContext {
+        var context = try authority.context();
+        if (self.adapter.server.cfg.user_manager != authority.credential.manager) return error.Unauthorized;
+        try self.retained.requireTemporaryOwner(authority.credential, authority.request, &context);
+        try self.validateViewBindings(alloc, context);
+        return context;
+    }
+
+    fn checkPageAccess(self: *OwnedRead, alloc: std.mem.Allocator, request: wire.Request, before_pull: ?ReadRevision) !void {
         try self.authority.request.check();
-        try request.check();
-        try self.validateViewBindings(alloc, request);
-        const credential = self.authority.credential;
-        if (self.adapter.server.cfg.user_manager != credential.manager) return error.Unauthorized;
+        var authority = self.authority;
+        authority.request = request;
+        const context = try self.validationContext(alloc, &authority);
+        const credential = authority.credential;
         // Only plain native grants and filters share this revision. Views,
         // SQL privileges and trusted identities retain their own authorities.
-        const native_only = for (self.policies) |policy| {
-            if (policy.sql_authorization != null or policy.authority_table != null) break false;
-        } else true;
-        if (native_only and self.view_authorities.len == 0 and credential.trusted_identity == null and
-            credential.manager != null and
-            std.meta.eql(revision, credential.readRevision()))
-        {
-            try credential.validate();
-            // A serving owner's row policies and transaction tenure can
-            // change independently of native grants, including on older owners.
-            try self.checkRetainedPage(alloc, request);
-            if (std.meta.eql(revision, credential.readRevision())) return;
+        if (before_pull) |revision| {
+            const native_only = for (self.policies) |policy| {
+                if (policy.sql_authorization != null or policy.authority_table != null) break false;
+            } else true;
+            if (native_only and self.view_authorities.len == 0 and credential.trusted_identity == null and
+                credential.manager != null and std.meta.eql(revision, credential.readRevision()))
+            {
+                // A serving owner's row policies and transaction tenure can
+                // change independently of native grants, including on older owners.
+                try self.checkRetainedPage(alloc, request, context);
+                if (std.meta.eql(revision, credential.readRevision())) return;
+            }
         }
-        try self.checkPageAccess(alloc, request);
-    }
-
-    fn checkPageAccess(self: *OwnedRead, alloc: std.mem.Allocator, request: wire.Request) !void {
-        try self.authority.request.check();
-        try request.check();
-        var fresh = try self.authority.credential.identity(alloc);
+        var fresh = try credential.identity(alloc);
         defer fresh.deinit(alloc);
         for (self.view_authorities) |value| try @import("../execution/read_authority.zig").validateGrants(alloc, value);
-        try self.validateSqlPolicies(alloc, request, fresh);
+        try self.validateSqlPolicies(alloc, context, fresh);
         try validatePolicies(alloc, &fresh, self.identity.?, self.policies);
-        try self.checkRetainedPage(alloc, request);
+        try self.checkRetainedPage(alloc, request, context);
     }
 
-    fn checkRetainedPage(self: *OwnedRead, alloc: std.mem.Allocator, request: wire.Request) !void {
+    fn checkRetainedPage(self: *OwnedRead, alloc: std.mem.Allocator, request: wire.Request, context: operation.RequestContext) !void {
         var attached = request;
         attached.session_id = self.session_id;
-        try self.retained.check(alloc, self.authority.credential, attached, false);
+        try self.retained.checkInContext(alloc, self.authority.credential, attached, false, context);
         try self.authority.request.check();
         try request.check();
     }
 
-    fn validateViewBindings(self: *OwnedRead, alloc: std.mem.Allocator, request: wire.Request) !void {
+    fn validateViewBindings(self: *OwnedRead, alloc: std.mem.Allocator, context: operation.RequestContext) !void {
         if (self.view_bindings.len == 0) return;
         const sources = @import("antfly_local_sources");
         const domain = sources.system_catalog_domain;
@@ -2948,9 +2960,7 @@ const OwnedRead = struct {
         const a = arena.allocator();
         const lookups = try a.alloc(domain.SqlSourceLookup, self.view_bindings.len);
         for (self.view_bindings, lookups) |binding, *lookup| lookup.* = .{ .view_id = binding.id };
-        var authority = self.authority;
-        authority.request = request;
-        const bytes = try self.adapter.server.source.systemCatalog(a, try authority.context(), .{ .resolve_many = .{ .sql_sources = lookups } });
+        const bytes = try self.adapter.server.source.systemCatalog(a, context, .{ .resolve_many = .{ .sql_sources = lookups } });
         const current = try std.json.parseFromSliceLeaky(domain.ResolvedMany, a, bytes, .{ .allocate = .alloc_always });
         if (!current.sql_sources_resolved or current.sql_sources.len != lookups.len) return error.CatalogGenerationChanged;
         for (self.view_bindings, current.sql_sources) |binding, resolved| {
@@ -2970,7 +2980,7 @@ const OwnedRead = struct {
         }
     }
 
-    fn validateSqlPolicies(self: *OwnedRead, alloc: std.mem.Allocator, request: wire.Request, fresh: http.AuthenticatedIdentity) !void {
+    fn validateSqlPolicies(self: *OwnedRead, alloc: std.mem.Allocator, context: operation.RequestContext, fresh: http.AuthenticatedIdentity) !void {
         const sessions = @import("../../transactions.zig");
         var region = std.heap.ArenaAllocator.init(alloc);
         defer region.deinit();
@@ -2984,9 +2994,7 @@ const OwnedRead = struct {
             try bindings.append(a, .{ .logical = logical, .physical = policy.resource });
         };
         if (tables.items.len == 0) return;
-        var authority = self.authority;
-        authority.request = request;
-        _ = try @import("../execution/authorization_runtime.zig").TransactionScope.init(self.adapter.server, fresh, try authority.context(), a, .{ .tables = tables.items, .catalog_bindings = bindings });
+        _ = try @import("../execution/authorization_runtime.zig").TransactionScope.init(self.adapter.server, fresh, context, a, .{ .tables = tables.items, .catalog_bindings = bindings });
     }
 
     fn validatePolicies(alloc: std.mem.Allocator, fresh: *http.AuthenticatedIdentity, admitted: http.AuthenticatedIdentity, policies: []const Policy) !void {
@@ -3203,6 +3211,7 @@ const RetainedRead = struct {
     policies: []const OwnedRead.Policy,
     bindings: []const Domain.CursorBinding,
     validated: ReadRevision,
+    temporary_owner: ?TemporaryOwner = null,
     lease_epoch: ?u128 = null,
     validated_stamp: ?wire.CatalogStamp = null,
     role_digest: ?[32]u8 = null,
@@ -3217,7 +3226,12 @@ const RetainedRead = struct {
         const policies = try out.alloc(OwnedRead.Policy, tables.count());
         const bindings = try out.alloc(Domain.CursorBinding, tables.count());
         var binding_count: usize = 0;
+        var temporary_owner: ?TemporaryOwner = null;
         for (tables.values(), policies) |table, *policy| {
+            if (table.sql_persistence) |descriptor| if (descriptor.kind == .temporary) {
+                try descriptor.requireConnectionOwner(context.sql_relation_owner);
+                temporary_owner = context.sql_relation_owner;
+            };
             policy.* = try OwnedRead.Policy.capture(out, identity, table);
             if (policy.managed_relational != null) {
                 if (tables.count() != 1 and policy.managed_private_projections.len != 0 and binding.relation == null) return error.SqlStatementSnapshotRequired;
@@ -3233,7 +3247,7 @@ const RetainedRead = struct {
         // the native subset against that same catalog revision.
         if (binding_count != 0 and binding_count != policies.len and binding.relation == null)
             return error.SqlStatementSnapshotRequired;
-        var result: RetainedRead = .{ .adapter = adapter, .policies = policies, .bindings = bindings[0..binding_count], .validated = admitted, .cut = undefined };
+        var result: RetainedRead = .{ .adapter = adapter, .policies = policies, .bindings = bindings[0..binding_count], .validated = admitted, .temporary_owner = temporary_owner, .cut = undefined };
         result.cut = try result.readCut(temp.allocator(), context, revision, null);
         if (result.cut.policies.protected) result.role_digest = try usermgr.UserManager.roleDigest(temp.allocator(), identity.roles);
         result.validated = try result.validateAccess(temp.allocator(), credential);
@@ -3391,17 +3405,32 @@ const RetainedRead = struct {
         return adapter.revision orelse return error.InvalidSqlBackendResponse;
     }
 
+    fn requireTemporaryOwner(self: *const RetainedRead, credential: *const Credential, request: wire.Request, context: *operation.RequestContext) !void {
+        const expected = self.temporary_owner orelse return;
+        const current = try credential.readOwner(self.adapter.server, context.*, request.database orelse "default") orelse return error.SqlTemporaryRelationNotOwned;
+        if (!current.eql(expected)) return error.SqlTemporaryRelationNotOwned;
+        context.sql_relation_owner = current;
+    }
+
     fn check(self: *RetainedRead, a: std.mem.Allocator, credential: *Credential, request: wire.Request, materialized: bool) !void {
         try request.check();
         try credential.validate();
         if (self.adapter.server.cfg.user_manager != credential.manager) return error.Unauthorized;
+        var context = try requestContext(credential, &request).platformDeadline();
+        try self.requireTemporaryOwner(credential, request, &context);
+        try self.checkInContext(a, credential, request, materialized, context);
+    }
+
+    fn checkInContext(self: *RetainedRead, a: std.mem.Allocator, credential: *Credential, request: wire.Request, materialized: bool, admitted: operation.RequestContext) !void {
+        try request.check();
+        if (!std.meta.eql(self.temporary_owner, admitted.sql_relation_owner)) return error.SqlTemporaryRelationNotOwned;
         if (request.session_id) |encoded| {
             const id = try @import("../../distributed_txn.zig").parseTxnIdHex(encoded);
             const epoch = try self.adapter.server.txn_sessions.sqlReaderTenure(a, id, credential.sessionPrincipal(), self.adapter.server.localSessionNodeId());
             if (epoch != self.lease_epoch) return error.SessionLeaseLost;
         }
         const revision = try self.validateAccess(a, credential);
-        var context = try requestContext(credential, &request).platformDeadline();
+        var context = admitted;
         if (self.validated_stamp orelse self.cut.stamp) |stamp| context.bound_catalog_incarnation = stamp.relation_epoch.incarnation;
         const managed_revision = try self.validateManaged(a, credential, context);
         const expected = if (materialized) self.cut.revision else null;
@@ -3479,6 +3508,8 @@ const RetainedMutation = struct {
 };
 
 const StreamJob = struct {
+    var stream_diagnostic_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
+
     mutation: ?*RetainedMutation = null,
     buffered: ?*RetainedRead = null,
     materialized: bool = false,
@@ -3508,13 +3539,35 @@ const StreamJob = struct {
         defer self.done.set(self.request.io);
         self.runInner() catch |err| {
             self.failure = err;
+            const safe = execution.diagnostic(err);
+            if (std.mem.eql(u8, safe.code, "XX000") and
+                stream_diagnostic_gate.admit(@import("antfly_platform").time.monotonicNs()))
+                std.log.warn("pgwire stream validation failed buffered={} mutation={} err={s}", .{ self.buffered != null, self.mutation != null, @errorName(err) });
             if (self.request.diagnostics) |diagnostic| {
-                const safe = execution.diagnostic(err);
                 var message: [256]u8 = undefined;
                 diagnostic.set(safe.code, execution.diagnosticMessage(err, &message), null, safe.retryable);
             }
         };
     }
+
+    // The rows already belong to this portal. Repeat only the authorization
+    // read, with the original policy cut, incarnation and statement deadline.
+    // RETURNING uses RetainedMutation and never enters this path.
+    fn recheckBuffered(self: *StreamJob, buffered: *RetainedRead) !void {
+        var retries: u8 = 0;
+        while (true) {
+            try self.request.check();
+            const failure = check: {
+                var admission = try self.adapter.server.acquireSqlExecution(false);
+                defer admission.release();
+                buffered.check(self.alloc, self.credential, self.request, self.materialized) catch |err| break :check err;
+                return;
+            };
+            try self.request.waitForCatalogReadRetry(failure, retries);
+            retries += 1;
+        }
+    }
+
     fn runInner(self: *StreamJob) !void {
         if (self.namespace_only) {
             const server = self.adapter.server;
@@ -3537,11 +3590,7 @@ const StreamJob = struct {
             return;
         }
         if (self.mutation) |mutation| return mutation.check(self);
-        if (self.buffered) |buffered| {
-            var admission = try self.adapter.server.acquireSqlExecution(false);
-            defer admission.release();
-            return buffered.check(self.alloc, self.credential, self.request, self.materialized);
-        }
+        if (self.buffered) |buffered| return self.recheckBuffered(buffered);
         if (self.validate_only) return self.owner.?.validateCursor(self.alloc, self.request);
         if (self.owner) |owner| self.page = try owner.pull(self.alloc, self.request, self.limit) else self.opened = try OwnedRead.open(self.adapter, self.alloc, self.credential, self.request);
     }
@@ -3587,6 +3636,29 @@ const Credential = struct {
     notification_interest: bool = false,
     notification_observation: @import("../notifications/hub.zig").Observation = .{},
 
+    fn readOwner(self: *const Credential, server: *http.ApiHttpServer, context: operation.RequestContext, database: []const u8) !?TemporaryOwner {
+        const id = self.native_connection orelse return null;
+        const read: @import("../session/connections.zig").WireTemporaryRead = .{
+            .id = id,
+            .principal = self.sessionPrincipal(),
+            .node = server.localSessionNodeId(),
+            .instance = try server.sql_connection_admission.executionInstance(server.embedding_provider_runtime.io),
+            .database = database,
+            .now_ms = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms,
+        };
+        return read.capture(server.txn_sessions.durable orelse return error.SqlConnectionUnavailable, server.alloc, context);
+    }
+
+    /// Read-only binding can precede command admission. Join the existing
+    /// socket's TEMP namespace without creating a connection or taking a ticket.
+    fn bindReadOwner(self: *const Credential, adapter: *execution.Adapter) !void {
+        const owner = try self.readOwner(adapter.server, adapter.context, adapter.database) orelse return;
+        adapter.context.sql_relation_owner = owner;
+        adapter.connection_id = owner.connection_id;
+        adapter.connection_generation = owner.connection_generation;
+        adapter.connection_mutation = self.transaction_guard;
+    }
+
     fn ensureNativeConnection(self: *Credential, server: *http.ApiHttpServer, identity_value: ?http.AuthenticatedIdentity, request: wire.Request) !?[32]u8 {
         // Startup, notifications, DISCARD and ordinary commands all acquire
         // or renew the same wire identity before executing their own work.
@@ -3596,7 +3668,7 @@ const Credential = struct {
         if (!server.source.supports(.sql_command_ownership)) return null;
         if (self.native_connection) |id| {
             const store = server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
-            @import("../session/connections.zig").keepWireAlive(store, server.alloc, id, http.transactionPrincipal(identity_value) orelse return error.Unauthorized, server.localSessionNodeId(), try server.sql_connection_admission.executionInstance(server.embedding_provider_runtime.io), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, server.cfg.session_ttl_ns) catch |err| return admissionError(err);
+            @import("../session/connections.zig").keepWireAliveControlled(store, server.alloc, id, http.transactionPrincipal(identity_value) orelse return error.Unauthorized, server.localSessionNodeId(), try server.sql_connection_admission.executionInstance(server.embedding_provider_runtime.io), @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms, server.cfg.session_ttl_ns, requestContext(self, &request)) catch |err| return admissionError(err);
             return id;
         }
         const store = server.txn_sessions.durable orelse return error.SqlConnectionUnavailable;
@@ -3606,7 +3678,9 @@ const Credential = struct {
         const id = @import("../execution/resource_routing.zig").encode(server.localSessionNodeId(), random);
         const principal = http.transactionPrincipal(identity_value) orelse return error.Unauthorized;
         const now_ms = @import("antfly_platform").time.realtimeNs() / std.time.ns_per_ms;
-        _ = @import("../session/connections.zig").mutate(store, .{ .create = .{
+        try request.check();
+        const context = requestContext(self, &request).platformDeadline() catch |err| return requestError(request, err);
+        @import("../session/connections.zig").createWire(store, .{
             .id = id,
             .principal = principal,
             .owner_node_id = server.localSessionNodeId(),
@@ -3616,7 +3690,7 @@ const Credential = struct {
             .namespace = request.namespace orelse "public",
             .baseline = request.setting_baseline orelse &.{},
             .principal_instance = try http.sqlPrincipalInstance(server, identity_value),
-        } }, principal, server.localSessionNodeId(), now_ms) catch |err| return admissionError(err);
+        }, now_ms, context) catch |err| return admissionError(err);
         self.native_connection = id;
         return id;
     }
@@ -4010,7 +4084,33 @@ fn resolvePublicationMembers(
     return members;
 }
 
+// A later session or encoding failure can already have installed a wire
+// diagnostic. Override any retry hint after a write receipt, retaining the
+// original reconciliation identity and connection state.
+fn markManagedCompletionLost(diagnostic: *wire.Diagnostic, tracked: bool) void {
+    diagnostic.set("40003", if (tracked)
+        "Managed write completion was lost. Observe the original ticket."
+    else
+        "Managed write completion was lost. Do not replay this statement.", diagnostic.transaction_id, false);
+}
+
+test "managed write recovery requires read-specific retry evidence on the wire after a receipt" {
+    const id: [32]u8 = @splat('1');
+    for ([_]bool{ false, true }) |tracked| {
+        var diagnostic: wire.Diagnostic = .{ .transaction_status = .idle };
+        diagnostic.set("53300", "statement read unavailable", id, true);
+        markManagedCompletionLost(&diagnostic, tracked);
+        try std.testing.expectEqualStrings("40003", &diagnostic.code.?);
+        try std.testing.expectEqual(@as(?bool, false), diagnostic.retryable);
+        try std.testing.expectEqual(@as(?[32]u8, id), diagnostic.transaction_id);
+        try std.testing.expectEqual(wire.TransactionStatus.idle, diagnostic.transaction_status.?);
+        try std.testing.expectEqual(tracked, std.mem.indexOf(u8, diagnostic.message[0..diagnostic.message_len], "ticket") != null);
+    }
+}
+
 const Job = struct {
+    var receipt_diagnostic_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
+    var enrollment_diagnostic_gate: @import("antfly_local_sources").api_bounded_diagnostic_gate.Gate = .{};
     adapter: *Adapter,
     alloc: std.mem.Allocator,
     credential: *Credential,
@@ -4024,6 +4124,8 @@ const Job = struct {
     failure: ?anyerror = null,
     compile_diagnostic: compiler.Diagnostic = .{},
     compile_diagnostic_valid: bool = false,
+    managed_write_applied: bool = false,
+    managed_stage: enum { preparation, connection, admission, binding, receipt, execution, completion } = .preparation,
     done: std.Io.Event = .unset,
 
     fn run(self: *Job) void {
@@ -4061,7 +4163,9 @@ const Job = struct {
         };
     }
 
-    fn runNotificationConnect(self: *Job) !void {
+    const EnrollmentPhase = enum { discovery, connection, command, notification, finish };
+
+    fn runNotificationConnect(self: *Job, phase: *EnrollmentPhase) !void {
         const server = self.adapter.server;
         var user: ?http.AuthenticatedIdentity = try self.credential.identity(server.alloc);
         defer user.?.deinit(server.alloc);
@@ -4070,23 +4174,37 @@ const Job = struct {
         const locks = @import("../../../system_catalog/lock_authority.zig");
         var native_port: @import("../session/command_producer.zig").NativePort = .{ .server = server, .context = context };
         const actor = try @import("../recovery/authorization_recovery.zig").actor(server, user);
-        const bytes = try native_port.port().call(native_port.port().ptr, self.alloc, .{ .sql_lock_read = .{ .incarnation = @splat(0), .standalone = server.cfg.deployment_mode == .standalone, .actor = actor, .database = 0, .discovery = self.request.database orelse "default" } });
+        const port = native_port.port();
+        const query: locks.Query = .{ .incarnation = @splat(0), .standalone = server.cfg.deployment_mode == .standalone, .actor = actor, .database = 0, .discovery = self.request.database orelse "default" };
+        var retries: u8 = 0;
+        const bytes = while (true) : (retries += 1) {
+            break port.call(port.ptr, self.alloc, .{ .sql_lock_read = query }) catch |err| {
+                try self.request.waitForCatalogReadRetry(err, retries);
+                continue;
+            };
+        };
         defer self.alloc.free(bytes);
         var cut = try std.json.parseFromSlice(locks.Snapshot, self.alloc, bytes, .{});
         defer cut.deinit();
         if (!cut.value.notification_capable) return;
+        phase.* = .connection;
         const id = (try self.credential.ensureNativeConnection(server, user, self.request)) orelse return;
         const io = server.embedding_provider_runtime.io;
         var lease = try server.sql_connection_admission.acquire(server.alloc, io, .init(id, self.credential.sessionPrincipal()));
         defer lease.release(io);
         var command: @import("../session/command_execution.zig").Request = .{};
-        var finished = false;
-        defer if (!finished) command.finish() catch {};
+        phase.* = .command;
         if (!try command.start(server, context, user, &lease, .{ .native_backend_identity = self.request.backend_pid })) return error.SqlConnectionUnavailable;
-        var root: execution.Adapter = .{ .server = server, .identity = &user, .context = command.attach(context), .database = self.request.database orelse "default", .namespace = self.request.namespace orelse "public", .connection_id = id, .backend_pid = self.request.backend_pid };
-        if (try @import("../notifications/execution.zig").bindIdentity(&root, self.alloc) == null) return error.TableTopologyProtocolUpgradeRequired;
+        {
+            // start cleans up its own errors. Only a failed bind needs this
+            // cleanup; never repeat FINISH after losing its acknowledgement.
+            errdefer command.finish() catch {};
+            var root: execution.Adapter = .{ .server = server, .identity = &user, .context = command.attach(context), .database = self.request.database orelse "default", .namespace = self.request.namespace orelse "public", .connection_id = id, .backend_pid = self.request.backend_pid };
+            phase.* = .notification;
+            if (try @import("../notifications/execution.zig").bindWireIdentity(&root, self.alloc) == null) return error.TableTopologyProtocolUpgradeRequired;
+        }
+        phase.* = .finish;
         try command.finish();
-        finished = true;
     }
 
     fn runNotifications(self: *Job) !void {
@@ -4150,21 +4268,52 @@ const Job = struct {
                 !std.mem.eql(u8, self.request.namespace orelse "public", "public")) return error.Forbidden;
         }
         if (self.kind == .discard_connection) return self.runDiscard();
-        if (self.kind == .notification_connect) return self.runNotificationConnect();
+        if (self.kind == .notification_connect) {
+            // Discovery reads the catalog before ReadyForQuery. Classify a
+            // refusal before Job.run captures the diagnostic for the wire.
+            var phase: EnrollmentPhase = .discovery;
+            self.runNotificationConnect(&phase) catch |err| {
+                const failure = @import("antfly_local_sources").sql_errors.commandAdmissionError(err);
+                // A startup deadline can expire before the first statement,
+                // including during receipt recovery on a new connection.
+                if (!@import("builtin").is_test and (failure == error.SqlMutationOutcomeUnknown or failure == error.DeadlineExceeded) and
+                    enrollment_diagnostic_gate.admit(@import("antfly_platform").time.monotonicNs()))
+                    std.log.warn("pgwire enrollment unresolved phase={s} class={s}", .{ @tagName(phase), @errorName(err) });
+                return failure;
+            };
+            return;
+        }
         if (self.kind == .notifications) return self.runNotifications();
         // Every SQL completion boundary, including streamed/routine execution
         // and errors, must observe incoming messages beyond an older cache cut.
         if (self.kind == .execute) self.credential.notification_observation.revision = null;
         try validateRequest(self.request);
         if (self.kind == .probe) {
-            self.catalog_stamp = try catalogStamp(self.adapter.server, self.alloc, self.credential, self.request);
+            // Extended protocol can revalidate the description before we
+            // enter the statement, including before a ticketed EXECUTE.
+            self.catalog_stamp = catalogStamp(self.adapter.server, self.alloc, self.credential, self.request) catch |err|
+                return @import("antfly_local_sources").sql_errors.catalogReadError(err);
             return;
         }
         const managed_write = try @import("../../../pgwire/session_commands.zig").managedWrite(self.alloc, self.request.statement);
         self.runStatement(managed_write) catch |err| {
-            if (managed_write) |request| if (request.returnsReceipt())
-                return @import("../execution/managed_relation.zig").receiptReadError(err);
-            return err;
+            const mapped = @import("../execution/managed_relation.zig").commandError(err, .{
+                .tracked = managed_write != null,
+                .applied = self.managed_write_applied,
+            });
+            if (self.managed_write_applied) {
+                if (self.request.diagnostics) |diagnostic| markManagedCompletionLost(diagnostic, managed_write != null);
+            }
+            if (managed_write) |request| {
+                // Report the failing boundary without logging statement text,
+                // credentials, parameters or a replayable ticket.
+                if ((mapped == error.InvalidSqlBackendResponse or mapped == error.SqlStatementReadUnavailable or mapped == error.SqlCommandAdmissionUnavailable or
+                    mapped == error.SqlMutationOutcomeUnknown or mapped == error.SqlWriteCapacityUnavailable or mapped == error.SqlConnectionChanged or
+                    mapped == error.SqlConnectionBusy or mapped == error.ActiveSqlTransaction) and
+                    receipt_diagnostic_gate.admit(@import("antfly_platform").time.monotonicNs()))
+                    std.log.warn("managed SQL {s} action={s} stage={s} err={s}", .{ if (mapped == error.InvalidSqlBackendResponse) "failed" else "deferred", @tagName(request.action), @tagName(self.managed_stage), @errorName(err) });
+            }
+            return mapped;
         };
     }
 
@@ -4318,7 +4467,7 @@ const Job = struct {
                 const deadline = @import("antfly_platform").time.monotonicNs() +| @as(u64, ms) * std.time.ns_per_ms;
                 context.deadline_ns = @min(context.deadline_ns orelse deadline, deadline);
             }
-            const before = try tenant_grants.capture(self.alloc, server, identity.?, context);
+            const before = try tenant_grants.captureForAdmission(self.alloc, server, identity.?, context);
             if ((writable_begin or block != null) and !before.sql_transactions) return error.Forbidden;
             if (self.request.session_id != null) {
                 const pin = self.credential.tenant_transaction orelse return error.Forbidden;
@@ -4337,15 +4486,18 @@ const Job = struct {
         errdefer if (command_scope.failed(identity, null) catch true) {
             if (self.request.diagnostics) |diagnostic| diagnostic.transaction_status = .failed;
         };
+        self.managed_stage = .connection;
         const native_connection = if (self.kind == .execute and profile == null)
             try self.credential.ensureNativeConnection(server, identity, self.request)
         else
             null;
         if (native_connection) |id| {
+            self.managed_stage = .admission;
             connection_lease = try server.sql_connection_admission.acquire(server.alloc, server.embedding_provider_runtime.io, .init(id, self.credential.sessionPrincipal()));
             if (try command_scope.start(server, context, identity, &connection_lease.?, .{ .statement = self.request.statement, .parameters = self.request.parameters, .database = self.request.database }))
                 context = command_scope.attach(context);
         }
+        self.managed_stage = .binding;
         var native_adapter = execution.Adapter{
             .tenant_policies = if (grant != null) &tenant_policies else null,
             .backend_pid = self.request.backend_pid,
@@ -4374,6 +4526,7 @@ const Job = struct {
             .setting_overlay_source = .connection,
             .expected_setting_epoch = self.request.setting_epoch,
         };
+        if (self.kind == .describe and profile == null and !cleanup) try self.credential.bindReadOwner(&native_adapter);
         if (self.request.session_id == null and self.request.capture_cursor_authority == .none) {
             if (explain_read or self.request.retained_result_allocator == null)
                 managed_relation.configurePlaintextRead(&native_adapter, compiled.statement);
@@ -4387,6 +4540,7 @@ const Job = struct {
             managed_relation.configureMaterializedRead(&native_adapter, compiled.statement);
         if (managed_write != null) native_adapter.managed_point_write = managed_relation.pointWrite(compiled.statement);
         defer native_adapter.releaseExecutionOwners();
+        errdefer self.managed_write_applied = native_adapter.managed_operation_affected != null;
         var commit: tenant_block.Commit = undefined;
         if (block) |active| {
             if (compiled.statement != .rollback) {
@@ -4577,6 +4731,7 @@ const Job = struct {
         execution_backend.setting_capture = setting_capture;
         if (managed_write) |request| {
             if (try self.admitManagedWrite(&native_adapter, compiled, request)) |managed_result| {
+                self.managed_stage = .completion;
                 command_scope.finish() catch |err| {
                     if (request.action != .execute) return err;
                     // Admission recovered an existing commit. A failed session
@@ -4589,6 +4744,7 @@ const Job = struct {
                 self.result = managed_result;
                 return;
             }
+            self.managed_stage = .execution;
         }
         const result_allocator = self.request.retained_result_allocator orelse self.request.scratch_allocator orelse self.alloc;
         var limits: native.Limits = .{
@@ -4736,6 +4892,7 @@ const Job = struct {
             .values = self.request.parameter_cells orelse &.{},
             .types = self.request.parameter_types,
         } });
+        self.managed_stage = .receipt;
         switch (request.action) {
             .prepare => {
                 const ticket = try bound.prepare(adapter, self.alloc);
@@ -4760,8 +4917,7 @@ const Job = struct {
                 };
             },
             .execute => {
-                const existing = (try bound.admit(adapter, self.alloc, request.ticket.?)) orelse return null;
-                const count = try managed_relation.TrackedWrite.resultCount(existing);
+                const count = (try bound.recoverCount(adapter, self.alloc, request.ticket.?)) orelse return null;
                 const tag = switch (bound.action) {
                     .insert => "INSERT",
                     .update => "UPDATE",
@@ -6258,6 +6414,102 @@ test "SQL pgwire view manifests retain durable identities and reject malformed g
     try std.testing.expect((try viewBindings(arena.allocator(), "legacy-table-guard")) == null);
 }
 
+test "SQL pgwire native prepared streams resolve pg_temp only for the exact connection" {
+    const Fixture = struct {
+        namespace: []const u8,
+        fn read(raw: *anyopaque, _: std.mem.Allocator, name: ast.Name) !catalog.ReadRelation {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const scope = name.namespace orelse "public";
+            if (std.mem.eql(u8, scope, self.namespace)) return .{ .table = .{ .id = 42, .physical_name = "temporary", .schema_version = 1, .columns = &.{} } };
+            if (std.mem.eql(u8, scope, "public")) return .{ .table = .{ .id = 7, .physical_name = "permanent", .schema_version = 1, .columns = &.{} } };
+            return error.TableNotFound;
+        }
+        fn backend(self: *@This(), owner: ?TemporaryOwner) catalog.Backend {
+            return .{ .temporary_relation_owner = owner, .ptr = self, .vtable = &.{ .resolve_read = read, .resolve = undefined, .scan = undefined, .mutate = undefined, .checkpoint = undefined } };
+        }
+    };
+    const a = std.testing.allocator;
+    const owner: TemporaryOwner = .{ .issuer_node_id = 0, .connection_id = @splat(1), .wire_epoch = @splat(2), .execution_instance = @splat(2), .connection_generation = 1, .principal_digest = @splat(3) };
+    var private: [72]u8 = undefined;
+    var source: Fixture = .{ .namespace = try owner.namespace(&private) };
+    var peer = owner;
+    peer.connection_id[0] ^= 1;
+    var successor = owner;
+    successor.connection_generation += 1;
+    const qualified: ast.Name = .{ .namespace = "pg_temp", .table = "scoped_items" };
+    const unqualified: ast.Name = .{ .table = "scoped_items" };
+    try std.testing.expectEqual(@as(u64, 42), (try resolveReadOnPath(source.backend(owner), a, qualified, null)).table.id);
+    try std.testing.expectEqual(@as(u64, 42), (try resolveReadOnPath(source.backend(owner), a, unqualified, null)).table.id);
+    for ([_]?TemporaryOwner{ null, peer, successor }) |other| {
+        try std.testing.expectError(error.TableNotFound, resolveReadOnPath(source.backend(other), a, qualified, null));
+        try std.testing.expectEqual(@as(u64, 7), (try resolveReadOnPath(source.backend(other), a, unqualified, null)).table.id);
+    }
+}
+
+test "SQL pgwire native prepared streams retain the TEMP owner for SQL privilege revalidation" {
+    const t = std.testing;
+    const a = t.allocator;
+    const lifetimes = @import("../catalog/relation_lifetimes.zig");
+    const sql = @import("antfly_local_sources").system_catalog_privileges;
+    const domain = @import("antfly_local_sources").system_catalog_domain;
+    const Fixture = struct {
+        persistence: lifetimes.Descriptor,
+        rights: u16 = sql.Access.bit(.select),
+
+        fn resolve(raw: *anyopaque, alloc: std.mem.Allocator, context: operation.RequestContext, call: @import("../../../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (call == .policy_publication_status) return alloc.dupe(u8, "null");
+            if (call != .resolve_many) return error.UnexpectedCatalogCall;
+            const lookup = call.resolve_many;
+            try t.expect(context.setting_admin);
+            try t.expectEqual(@as(usize, 1), lookup.targets.len);
+            var buffer: [72]u8 = undefined;
+            try t.expectEqualStrings(try self.persistence.owner.?.namespace(&buffer), lookup.targets[0].namespace);
+            try t.expectEqualStrings("items", lookup.targets[0].table);
+            return std.json.Stringify.valueAlloc(alloc, domain.ResolvedMany{
+                .revision = 7,
+                .tables = &.{.{ .table_id = 9, .name = "table:9", .sql_persistence = self.persistence, .sql_access = .{ .rights = self.rights, .grant_options = 0 } }},
+                .sql_authority = .{ .principal = lookup.sql_principal orelse return error.UnexpectedCatalogCall, .roles = &.{} },
+            }, .{});
+        }
+    };
+    const owner: TemporaryOwner = .{ .issuer_node_id = 0, .connection_id = @splat(1), .wire_epoch = @splat(2), .execution_instance = @splat(2), .connection_generation = 1, .principal_digest = @splat(3) };
+    var fixture: Fixture = .{ .persistence = (try lifetimes.descriptor(.temporary, .preserve_rows, 7, 11, owner.execution_instance, 1, owner)).? };
+    var store = usermgr.MemoryStore.init(a);
+    defer store.deinit();
+    var casbin = @import("antfly_casbin").MemoryAdapter.init(a);
+    defer casbin.deinit();
+    var manager = try usermgr.UserManager.init(a, store.iface(), try usermgr.initDefaultEnforcer(a, casbin.iface()));
+    defer manager.deinit();
+    var user = try manager.createUser("reader", "secret", &.{});
+    defer user.deinit(a);
+    const credential = try Credential.authenticate(a, &manager, "reader", "secret");
+    defer Credential.release(credential, a);
+    var fresh = try credential.identity(a);
+    defer fresh.deinit(a);
+    var server = http.ApiHttpServer.init(a, .{ .auth_enabled = true, .user_manager = &manager }, .{ .ptr = &fixture, .vtable = &.{ .status = undefined, .system_catalog = Fixture.resolve, .supports_sql_authorization = true } }, null, null);
+    defer server.deinit();
+    var adapter: Adapter = .{ .server = &server };
+    var buffer: [72]u8 = undefined;
+    var read: OwnedRead = undefined;
+    read.adapter = &adapter;
+    read.policies = &.{.{
+        .resource = "table:9",
+        .filter = null,
+        .schema_version = 3,
+        .name = .{ .database = "default", .namespace = try owner.namespace(&buffer), .table = "items" },
+        .sql_authorization = .{ .row_filter_digest = @splat(0), .principal_instance = user.instance_id, .table_id = 9, .required = sql.Access.bit(.select), .native_rights = 0 },
+    }};
+    const admitted: operation.RequestContext = .{ .sql_relation_owner = owner };
+    try read.validateSqlPolicies(a, admitted, fresh);
+    try t.expectError(error.SqlTemporaryRelationNotOwned, read.validateSqlPolicies(a, .{}, fresh));
+    var successor = owner;
+    successor.connection_generation += 1;
+    try t.expectError(error.SqlTemporaryRelationNotOwned, read.validateSqlPolicies(a, .{ .sql_relation_owner = successor }, fresh));
+    fixture.rights = 0;
+    try t.expectError(error.Forbidden, read.validateSqlPolicies(a, admitted, fresh));
+}
+
 test "SQL pgwire view resolver preserves search path and stops on authority errors" {
     const search_path = @import("../../../pgwire/search_path.zig");
     const Fixture = struct {
@@ -7271,10 +7523,10 @@ test "SQL pgwire native COPY originals stream PostgreSQL byte contracts over dur
                     var region: std.heap.ArenaAllocator = .init(std.heap.smp_allocator);
                     defer region.deinit();
                     const revision = credential.readRevision();
-                    try owner.checkPageAccess(region.allocator(), req);
+                    try owner.checkPageAccess(region.allocator(), req, null);
                     var batch = try owner.stream.nextBatch(size);
                     defer batch.deinit();
-                    if (variant == 1) try owner.checkPagePublication(region.allocator(), req, revision);
+                    if (variant == 1) try owner.checkPageAccess(region.allocator(), req, revision);
                     count += batch.values.len();
                     if (batch.exhausted) break;
                 }
@@ -7880,11 +8132,17 @@ test "SQL pgwire retained reads track the serving policy even without a catalog 
         compact: bool = false,
         calls: usize = 0,
         binding_lookups: usize = 0,
+        failures: usize = 0,
+        failure: anyerror = error.MetadataSnapshotUnavailable,
         withdraw: ?*usermgr.UserManager = null,
         fn call(raw: *anyopaque, a: std.mem.Allocator, ctx: operation.RequestContext, input: @import("../../../system_catalog/server_call.zig").Call) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
             try std.testing.expect(ctx.row_policy_install_authority);
+            if (self.failures != 0) {
+                self.failures -= 1;
+                return self.failure;
+            }
             const stamp: Stamp = .{ .table_id = 7, .schema_version = 1, .catalog_epoch = self.generation, .generation = self.generation, .phase = .active };
             return switch (input) {
                 .policy_publication_status => std.json.Stringify.valueAlloc(a, stamp, .{}),
@@ -7953,6 +8211,30 @@ test "SQL pgwire retained reads track the serving policy even without a catalog 
     const session_id = std.fmt.bytesToHex(session.txn_id, .lower);
     var attached = req;
     attached.session_id = &session_id;
+    // A buffered SELECT may have fetched the row just before the catalog
+    // owner changed. Reauthorize that same row, preserving the portal cut.
+    var job: StreamJob = .{ .adapter = &adapter, .alloc = a, .credential = credential, .request = req, .buffered = &retained, .materialized = true };
+    fake.failures = 1;
+    try job.runInner();
+    try std.testing.expectEqual(@as(usize, 0), fake.failures);
+    try std.testing.expectEqualDeep(original, retained.cut);
+    var diagnostic: wire.Diagnostic = .{};
+    job.request.diagnostics = &diagnostic;
+    fake.failure = error.QuorumUnavailable;
+    fake.failures = 4;
+    job.run();
+    try std.testing.expectEqual(error.SqlStatementReadUnavailable, job.failure.?);
+    try std.testing.expectEqualStrings("53300", &diagnostic.code.?);
+    try std.testing.expect(diagnostic.retryable.?);
+    try std.testing.expectEqual(@as(usize, 1), fake.failures);
+    fake.failure = error.CatalogGenerationChanged;
+    try std.testing.expectError(error.CatalogGenerationChanged, job.runInner());
+    fake.failures = 1;
+    fake.failure = error.MetadataMutationOutcomeUnknown;
+    try std.testing.expectError(error.SqlMutationOutcomeUnknown, job.runInner());
+    cancel.store(true, .release);
+    try std.testing.expectError(error.QueryCanceled, job.runInner());
+    cancel.store(false, .release);
     try retained.check(a, credential, attached, true);
     try std.testing.expect(api.txn_sessions.remove(a, session.txn_id));
     try std.testing.expectError(error.SqlTransactionNotActive, retained.check(a, credential, attached, false));

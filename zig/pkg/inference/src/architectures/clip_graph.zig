@@ -452,6 +452,7 @@ fn buildEosIndices(allocator: std.mem.Allocator, input_ids: []const i64, batch: 
 }
 
 test "clip graph eos indices use first highest token id" {
+    try built_architectures.skipUnless(.clip);
     const allocator = std.testing.allocator;
     const ids = [_]i64{
         49406, 111, 49407, 49407, 0,
@@ -532,3 +533,5 @@ fn bindI64AsF32(cb: *const ComputeBackend, allocator: std.mem.Allocator, data: [
     for (data, 0..) |v, i| f32_buf[i] = @floatFromInt(v);
     return cb.fromFloat32Shape(f32_buf, &.{@intCast(data.len)});
 }
+
+const built_architectures = @import("built.zig");

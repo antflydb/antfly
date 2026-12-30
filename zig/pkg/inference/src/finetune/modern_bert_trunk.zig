@@ -321,6 +321,7 @@ fn testInputs(b: *B, cfg: modern.Config, l: Layout) !Inputs {
 }
 
 test "modern bert trunk keeps Hugging Face parameter names and differentiates every weight" {
+    try built_architectures.skipUnless(.modern_bert);
     const a = std.testing.allocator;
     var graph = ml.Graph.init(a);
     defer graph.deinit();
@@ -366,6 +367,7 @@ test "modern bert trunk keeps Hugging Face parameter names and differentiates ev
 }
 
 test "modern bert trunk rejects unsupported layouts and counts attention scores" {
+    try built_architectures.skipUnless(.modern_bert);
     var bad = test_config;
     bad.checkpoint_layout = .separate_qkv_with_bias;
     try std.testing.expectError(error.InvalidModernBertTrainingLayout, validate(bad, .{ .batch = 1, .sequence = 8 }));
@@ -377,6 +379,7 @@ test "modern bert trunk rejects unsupported layouts and counts attention scores"
 }
 
 test "modern bert trunk padding biases mask keys and the local window" {
+    try built_architectures.skipUnless(.modern_bert);
     const a = std.testing.allocator;
     var cfg = test_config;
     cfg.local_attention_window = 4; // +-2 positions
@@ -398,3 +401,5 @@ test "modern bert trunk padding biases mask keys and the local window" {
     try std.testing.expectEqual(@as(f32, 0), at(planes[0], 1, 0, 3, 0));
     try std.testing.expectError(error.InvalidModernBertTrainingLayout, paddingBiases(a, cfg, .{ .batch = 1, .sequence = 6 }, &valid));
 }
+
+const built_architectures = @import("../architectures/built.zig");

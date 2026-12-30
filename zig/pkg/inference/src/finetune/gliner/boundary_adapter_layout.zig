@@ -184,6 +184,7 @@ pub fn init(a: Allocator, backbone: model.Backbone, config: peft.Config, limits:
 }
 
 test "GLiNER2.5 model adapter layout is stable across aliases variants and absent task graphs" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     for ([_]model.Backbone{ .base, .multi, .small }) |backbone| {
         var layout = try init(a, backbone, .{ .kind = .dora, .rank = 2, .targets = &.{ "encoder", "all_task_heads" } }, .{});
@@ -234,6 +235,7 @@ fn allocationCheck(a: Allocator) !void {
 }
 
 test "GLiNER2.5 model adapter layout rejects invalid nonlinears resources and cleans allocation failures" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     try std.testing.expectError(error.BoundaryPeftTargetNotResolved, init(a, .small, .{ .rank = 2, .targets = &.{"encoder.embeddings.word_embeddings"} }, .{}));
     try std.testing.expectError(error.BoundaryPeftTargetNotResolved, init(a, .small, .{ .rank = 2, .targets = &.{"missing"} }, .{}));
@@ -241,3 +243,5 @@ test "GLiNER2.5 model adapter layout rejects invalid nonlinears resources and cl
     try std.testing.expectError(error.BoundaryPeftLimitExceeded, init(a, .small, .{ .rank = 2 }, .{ .max_adapter_bytes = 1 }));
     try @import("antfly_platform").allocator.checkAllAllocationFailures(a, allocationCheck, .{});
 }
+
+const built_architectures = @import("../../architectures/built.zig");

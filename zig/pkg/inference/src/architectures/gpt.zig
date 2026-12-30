@@ -325,6 +325,7 @@ const ReservedHiddenCarrier = struct {
 };
 
 test "ReservedHiddenCarrier does not free carrier slots during replacement" {
+    try built_architectures.skipUnless(.gpt);
     const front: CT = @ptrFromInt(0x1000);
     const back: CT = @ptrFromInt(0x2000);
     const external: CT = @ptrFromInt(0x3000);
@@ -1174,6 +1175,7 @@ pub const DecodeContext = struct {
 };
 
 test "GPT plain KV cache steps match full recomputation, eager and through a plan" {
+    try built_architectures.skipUnless(.gpt);
     const helper = @import("../ops/media_residency_test.zig");
     try helper.onNative(@import("../execution/testing/decoder.zig").populate, checkPlainKvSteps);
 }
@@ -1219,11 +1221,13 @@ fn checkPlainKvSteps(cb: ComputeBackend, reference: ComputeBackend) !void {
 }
 
 test "GPT greedy planned steps choose the eager argmax with and without the fused head" {
+    try built_architectures.skipUnless(.gpt);
     const helper = @import("../ops/media_residency_test.zig");
     try helper.onNative(@import("../execution/testing/decoder.zig").populate, checkGreedyTokenSteps);
 }
 
 test "GPT greedy planned steps choose the eager argmax with and without the fused head on CUDA" {
+    try built_architectures.skipUnless(.gpt);
     const helper = @import("../ops/media_residency_test.zig");
     try helper.onCuda(@import("../execution/testing/decoder.zig").populate, checkGreedyTokenSteps);
 }
@@ -1272,16 +1276,19 @@ fn checkGreedyTokenSteps(cb: ComputeBackend, reference: ComputeBackend) !void {
 }
 
 test "GPT plain KV caches step several sequences as one batch" {
+    try built_architectures.skipUnless(.gpt);
     const helper = @import("../ops/media_residency_test.zig");
     try helper.onNative(@import("../execution/testing/decoder.zig").populate, checkPlainKvBatchSteps);
 }
 
 test "GPT plain KV caches step several sequences as one batch on Metal" {
+    try built_architectures.skipUnless(.gpt);
     const helper = @import("../ops/media_residency_test.zig");
     try helper.onMetal(@import("../execution/testing/decoder.zig").populate, checkPlainKvBatchSteps);
 }
 
 test "GPT plain KV caches step several sequences as one batch on CUDA" {
+    try built_architectures.skipUnless(.gpt);
     const helper = @import("../ops/media_residency_test.zig");
     try helper.onCuda(@import("../execution/testing/decoder.zig").populate, checkPlainKvBatchSteps);
 }
@@ -1415,6 +1422,7 @@ fn checkHeadNormRopeRewriteOnDevice(cb: ComputeBackend, reference: ComputeBacken
 }
 
 test "GPT head norm and RoPE of one row run as the fused kernel through a Metal plan" {
+    try built_architectures.skipUnless(.gpt);
     const helper = @import("../ops/media_residency_test.zig");
     try helper.onMetal(populateHeadNorm, checkHeadNormRopeRewriteOnDevice);
 }
@@ -1474,16 +1482,19 @@ fn checkHeadNormRopeKeepsHostWeight(cb: ComputeBackend, reference: ComputeBacken
 }
 
 test "GPT head norm keeps one device copy of a host weight rebuilt every step on Metal" {
+    try built_architectures.skipUnless(.gpt);
     const helper = @import("../ops/media_residency_test.zig");
     try helper.onMetal(populateHeadNorm, checkHeadNormRopeKeepsHostWeight);
 }
 
 test "GPT head norm and RoPE of one row run as the fused kernel through a CUDA plan" {
+    try built_architectures.skipUnless(.gpt);
     const helper = @import("../ops/media_residency_test.zig");
     try helper.onCuda(populateHeadNorm, checkHeadNormRopeRewrite);
 }
 
 test "Gemma4LayerSpecCache matches only exact spec shape" {
+    try built_architectures.skipUnless(.gpt);
     var layers: [35]backend_contracts.DecoderRuntimeLayerSpec = undefined;
     var cache = Gemma4LayerSpecCache{
         .layers = layers[0..],
@@ -2841,6 +2852,7 @@ pub fn cudaDecodeGraphReplayPrefersGraph(cb: *const ComputeBackend) bool {
 }
 
 test "Gemma4 CUDA request replay reaches architecture capture without global flags" {
+    try built_architectures.skipUnless(.gpt);
     const Probe = struct {
         fn kind(_: *anyopaque) ops.BackendKind {
             return .cuda;
@@ -2883,6 +2895,7 @@ test "Gemma4 CUDA request replay reaches architecture capture without global fla
 }
 
 test "cuda decode graph replay mode parsing requires replay for unknown values" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expectEqual(CudaDecodeGraphReplayMode.off, cudaDecodeGraphReplayModeFromValue(null));
     try std.testing.expectEqual(CudaDecodeGraphReplayMode.required, cudaDecodeGraphReplayModeFromValue("unknown"));
     try std.testing.expectEqual(CudaDecodeGraphReplayMode.required, cudaDecodeGraphReplayModeFromValue(""));
@@ -2892,6 +2905,7 @@ test "cuda decode graph replay mode parsing requires replay for unknown values" 
 }
 
 test "null greedy capture retries eagerly unless replay is required" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expectEqual(GreedyCaptureAbortAction.retry_eager, greedyCaptureAbortAction(false));
     try std.testing.expectEqual(GreedyCaptureAbortAction.fail_required, greedyCaptureAbortAction(true));
 }
@@ -3954,6 +3968,7 @@ fn sharedKvPrefillContextEligible(dc: DecodeContext) bool {
 }
 
 test "functional shared KV prefill admits traced one-head donor geometry" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var trace = @import("../graph/tracing_compute.zig").TracingCompute.init(allocator);
     defer trace.deinit();
@@ -3989,6 +4004,7 @@ fn preparedSharedKvPrefillEligible(config: Config, overrides: Layer0DecoderOverr
 }
 
 test "Metal E2B shared KV prefill requires dense geometry and an unmasked text suffix" {
+    try built_architectures.skipUnless(.gpt);
     var config: Config = .{
         .family = .gemma,
         .gemma4_channel_protocol = true,
@@ -4033,6 +4049,7 @@ test "Metal E2B shared KV prefill requires dense geometry and an unmasked text s
 }
 
 test "E4B shared KV prefill prepared rows preserve context and decline other consumers" {
+    try built_architectures.skipUnless(.gpt);
     const config: Config = .{
         .family = .gemma,
         .hidden_size = 2560,
@@ -4097,6 +4114,7 @@ fn sharedKvLastRowContext(dc: DecodeContext) DecodeContext {
 }
 
 test "E4B shared KV prefill excludes query capture and unsupported contexts" {
+    try built_architectures.skipUnless(.gpt);
     const config: Config = .{
         .family = .gemma,
         .hidden_size = 2560,
@@ -4161,6 +4179,7 @@ test "E4B shared KV prefill excludes query capture and unsupported contexts" {
 }
 
 test "E4B shared KV last row retains absolute positions and full donor KV extent" {
+    try built_architectures.skipUnless(.gpt);
     const ids = [_]i64{ 11, 22, 33 };
     const dc: DecodeContext = .{
         .attention_mode = .paged_prefill,
@@ -4336,6 +4355,7 @@ fn prefillStackFrameLayers(layers: usize, rows: usize) usize {
 }
 
 test "Metal prefill stack frames shrink with chunks above the qualified rows" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expectEqual(@as(usize, 30), prefillStackFrameLayers(30, 19));
     try std.testing.expectEqual(@as(usize, 30), prefillStackFrameLayers(30, 896));
     try std.testing.expectEqual(@as(usize, 15), prefillStackFrameLayers(30, 1792));
@@ -5047,6 +5067,7 @@ fn lightOnPrefillSplitEligible(config: Config, batch: usize, query: usize, paged
 }
 
 test "LightOnOCR3 prefill streaming preserves prompt and frame eligibility" {
+    try built_architectures.skipUnless(.gpt);
     inline for (.{ "../models/testdata/lightonocr3/config.json", "../models/testdata/lightonocr3/config-4b.json" }) |path| {
         var config = try gpt_config.parseConfig(std.testing.allocator, @embedFile(path));
         try std.testing.expect(!lightOnPrefillSplitEligible(config, 1, 512, true, true, 8));
@@ -5080,6 +5101,7 @@ fn lightOnStreamBoundary(completed_layers: usize, total_layers: usize, first_lay
 }
 
 test "LightOnOCR3 rolling chunks omit empty final frames and preserve prefix mode" {
+    try built_architectures.skipUnless(.gpt);
     var boundaries: [32]usize = undefined;
     var count: usize = 0;
     for (0..33) |completed| {
@@ -7176,6 +7198,7 @@ fn deepSeekV4MoeContext(decode_context: ?*const DecodeContext) deepseek_v4.MoeCo
 }
 
 test "deepseek v4 dispatch rejects unsupported non-sliding attention kinds" {
+    try built_architectures.skipUnless(.gpt);
     var csa = Config{ .family = .deepseek_v4 };
     csa.deepseek_v4_attention_schedule_len = 1;
     csa.deepseek_v4_attention_schedule[0] = .compressed_sparse_attention;
@@ -7188,6 +7211,7 @@ test "deepseek v4 dispatch rejects unsupported non-sliding attention kinds" {
 }
 
 test "deepseek v4 cached compressed attention rows match full prefix rows" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const seq_len: usize = 3;
     const num_heads: usize = 2;
@@ -7385,6 +7409,7 @@ fn putDenseTestWeight(
 }
 
 test "deepseek v4 compressed attention dispatches resident backend request and fails closed after device ownership" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var store = native_compute_mod.WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
     defer deinitDenseTestWeightStore(allocator, &store);
@@ -8269,12 +8294,14 @@ fn decoderBlockImpl(
                 break :blk .{ .q = qkv.first, .k = qkv.second, .v = qkv.third };
             }
         }
-        // CUDA can stage the shared activation once for the three native
-        // no-bias Q/K/V projections. Qwen3-VL has the same projection
-        // contract as Gemma here, so keep it on the existing BF16/Q4-aware
-        // triple route instead of converting the activation three times.
-        const use_cuda_qkv = config.family == .gemma or config.family == .qwen3_vl;
-        if ((cb.kind() == .cuda or cb.kind() == .graph) and use_cuda_qkv and !shares_kv and !config.layerOmitsVProj(layer) and q_projection_dim == q_dim) {
+        // A backend with a fused Q/K/V entry (CUDA stages the shared
+        // activation once; Metal projects one row through the three slots in
+        // one kernel) takes the three no-bias projections together. Qwen3-VL
+        // has the same projection contract as Gemma here, so keep it on the
+        // existing BF16/Q4-aware triple route instead of converting the
+        // activation three times.
+        const use_fused_qkv = config.family == .gemma or config.family == .qwen3_vl;
+        if ((cb.kind() == .cuda or cb.kind() == .graph or cb.vtable.linearNoBiasQkv != null) and use_fused_qkv and !shares_kv and !config.layerOmitsVProj(layer) and q_projection_dim == q_dim) {
             const q_name = std.fmt.bufPrint(&name_buf, "model.layers.{d}.self_attn.q_proj.weight", .{layer}) catch return error.NameTooLong;
             const q_w = try getModelWeight(cb, config, q_name);
             defer freeTensorWithCleanup(cb, q_w, raw_overrides.cleanup);
@@ -8448,10 +8475,54 @@ fn decoderBlockImpl(
 
     // Gemma 4: apply bare RMS normalization to V (no weight, matching HF v_norm with_scale=False).
     // Use all-ones weight since bare RMS norm is rmsNorm(x, ones, dim, eps).
+    // One token's Q and K head norms + RoPE and V's bare norm, as one entry
+    // where the backend has it (Metal's fused head kernel in a plan frame).
+    var fused_qkv_q: ?CT = null;
+    var fused_qkv_k: ?CT = null;
     const V_normed = blk: {
         if (paged_heads != null or config.global_head_dim == 0 or shares_kv) break :blk V;
         defer if (!v_omitted) freeTensorWithCleanup(cb, V, raw_overrides.cleanup);
         const v_dim: usize = head_dim;
+        if (!v_omitted and total == 1 and batch == 1 and trace_sink == null and cb.vtable.rmsNormQkvHeadsRope != null and
+            config.family == .gemma and config.position_encoding == .rope and config.rope_layout != .consecutive_pairs and
+            !(decode_context != null and decode_context.?.plain_kv_batch != null) and !projected.prepared_rope)
+        qkv: {
+            const q_name = std.fmt.bufPrint(&name_buf, "model.layers.{d}.self_attn.q_norm.weight", .{layer}) catch return error.NameTooLong;
+            const q_base = getModelWeight(cb, config, q_name) catch |err| switch (err) {
+                error.MissingWeight, error.WeightNotFound => break :qkv,
+                else => return err,
+            };
+            defer cb.free(q_base);
+            const q_w = try adjustDecoderNormWeight(cb, allocator, config, q_base, head_dim, .query);
+            defer if (q_w != q_base) cb.free(q_w);
+            const k_name = std.fmt.bufPrint(&name_buf, "model.layers.{d}.self_attn.k_norm.weight", .{layer}) catch return error.NameTooLong;
+            const k_base = getModelWeight(cb, config, k_name) catch |err| switch (err) {
+                error.MissingWeight, error.WeightNotFound => break :qkv,
+                else => return err,
+            };
+            defer cb.free(k_base);
+            const k_w = try adjustDecoderNormWeight(cb, allocator, config, k_base, head_dim, .key);
+            defer if (k_w != k_base) cb.free(k_w);
+            const fused = (try cb.rmsNormQkvHeadsRope(&.{
+                .q = Q,
+                .k = K,
+                .v = V,
+                .q_weight = q_w,
+                .k_weight = k_w,
+                .heads = num_heads,
+                .kv_heads = num_kv_heads,
+                .head_dim = head_dim,
+                .rope_dim = config.layerRopeActiveDim(layer),
+                .eps = config.norm_eps,
+                .theta = config.layerRopeEffectiveTheta(layer),
+                .freq_scale = config.rope_freq_scale,
+                .position_offset = positionOffset(seq_len, total, decode_context),
+                .q_scale = if (config.global_head_dim != 0) @sqrt(@as(f32, @floatFromInt(head_dim))) else 1.0,
+            })) orelse break :qkv;
+            fused_qkv_q = fused.first;
+            fused_qkv_k = fused.second;
+            break :blk fused.third;
+        }
         if (try cb.reshape2d(V, total * num_kv_heads, v_dim)) |reshaped| {
             defer freeTensorWithCleanup(cb, reshaped, raw_overrides.cleanup);
             if (try cb.rmsNormBare(reshaped, v_dim, config.norm_eps)) |normed_flat| {
@@ -8492,18 +8563,22 @@ fn decoderBlockImpl(
     try maybeCaptureActivationTrace(trace_sink, cb, allocator, "k_raw", layer, K, num_kv_heads * head_dim);
     try maybeCaptureActivationTrace(trace_sink, cb, allocator, "v_norm", layer, V_normed, num_kv_heads * head_dim);
 
-    var qk_already_roped = paged_heads != null or projected.prepared_rope;
-    var fused_q_rope: ?CT = null;
-    var fused_k_rope: ?CT = null;
-    // A Gemma 4 assistant's layers read their keys from the target's donor
-    // layers: only the queries take the fused norm, RoPE and scale. Without
-    // it each layer reshapes its normed queries through the host and scales
-    // them in a call of its own, two segment breaks a layer under a plan.
-    // Planned steps only (`plain_kv`), which read the donor rows and take
-    // no keys.
-    const fuse_queries_only = shares_kv and config.gemma4_mtp_assistant and
+    var qk_already_roped = paged_heads != null or projected.prepared_rope or fused_qkv_q != null;
+    var fused_q_rope: ?CT = fused_qkv_q;
+    var fused_k_rope: ?CT = fused_qkv_k;
+    // A layer that reads its keys from a donor layer (Gemma 4's shared-KV
+    // layers, and an assistant's layers reading the target's) normalizes,
+    // rotates and scales only its queries, in the fused kernel. Without it
+    // each layer normalizes and rotates its queries and a zero key apart and
+    // scales the queries in a call of its own. Planned steps only
+    // (`plain_kv`), which read the donor rows and take no keys.
+    const fuse_queries_only = shares_kv and
         decode_context != null and decode_context.?.plain_kv != null;
-    if (paged_heads == null and (!shares_kv or fuse_queries_only) and config.family == .gemma and config.position_encoding == .rope and batch == 1) fused_blk: {
+    // A row-batched plain-KV step (a speculative verify, even of one row)
+    // rotates each row at its own position (`plainKvBatchAttention`); the
+    // fused norm and RoPE take one offset from the decode context.
+    const row_batched = decode_context != null and decode_context.?.plain_kv_batch != null;
+    if (fused_qkv_q == null and paged_heads == null and !row_batched and (!shares_kv or fuse_queries_only) and config.family == .gemma and config.position_encoding == .rope and batch == 1) fused_blk: {
         const rope_dim = config.layerRopeActiveDim(layer);
         const rope_theta = config.layerRopeEffectiveTheta(layer);
         const offset = positionOffset(seq_len, total, decode_context);
@@ -9867,6 +9942,7 @@ fn shouldEvalDecoderLayer(eval_stride: usize, layer: usize, num_hidden_layers: u
 }
 
 test "a row-batched plain-KV decode step is recognized as decode, same as a single plain-KV step" {
+    try built_architectures.skipUnless(.gpt);
     const fixture = @import("../execution/testing/decoder.zig");
     const dense_cfg = fixture.config();
     try std.testing.expect(!dense_cfg.usesMoe());
@@ -11544,6 +11620,7 @@ const DeltaHeadStream = struct {
 const qwen35DeltaHead = @import("../ops/gated_delta_recurrence.zig").head;
 
 test "four-tap gated delta head streams match materialized prefill and continuation" {
+    try built_architectures.skipUnless(.gpt);
     const alloc = std.testing.allocator;
     const heads = 3;
     const dim = 128;
@@ -11595,6 +11672,7 @@ test "four-tap gated delta head streams match materialized prefill and continuat
 }
 
 test "gated delta parallel head streams preserve prefill and continuation" {
+    try built_architectures.skipUnless(.gpt);
     const alloc = std.testing.allocator;
     const rows = 65;
     const heads = 3;
@@ -11629,6 +11707,7 @@ test "gated delta parallel head streams preserve prefill and continuation" {
 }
 
 test "LightOnOCR3 Metal recurrent core matches CPU prefill continuation and reset without readbacks" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     const metal_runtime = @import("../backends/metal_runtime.zig");
     if (!metal_runtime.metalDeviceAvailable()) return error.SkipZigTest;
@@ -11798,6 +11877,7 @@ test "LightOnOCR3 Metal recurrent core matches CPU prefill continuation and rese
 }
 
 test "LightOnOCR3 SIMD recurrent update matches scalar reference with tails and cached state" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     for ([_]usize{ 1, 7, 8, 13, 128 }) |value_dim| {
         const key_dim = 5;
@@ -11888,6 +11968,7 @@ fn softplus(x: f32) f32 {
 }
 
 test "qwen3.5 causal depthwise conv updates rolling state" {
+    try built_architectures.skipUnless(.gpt);
     const input = [_]f32{ 1, 2, 3 };
     const weight = [_]f32{ 1, 10 };
     var state = [_]f32{ 0, 0 };
@@ -11912,6 +11993,7 @@ test "qwen3.5 causal depthwise conv updates rolling state" {
 }
 
 test "LightOnOCR3 causal convolution short initial prefixes preserve contiguous and split execution after reset" {
+    try built_architectures.skipUnless(.gpt);
     const channels = 3;
     const kernel = 4;
     const count = 9;
@@ -11957,6 +12039,7 @@ test "LightOnOCR3 causal convolution short initial prefixes preserve contiguous 
 }
 
 test "qwen3.5 recurrent gated delta rule updates state" {
+    try built_architectures.skipUnless(.gpt);
     // conv layout per token: [q, k, v] for one key head and one value head.
     const conv_out = [_]f32{
         2, 3, 2,
@@ -12937,6 +13020,11 @@ pub fn applyAttentionResidualWithCleanup(
     // positions. Qwen3-VL must route through applyAttentionWithSink so both Q
     // and K consume the explicit three-axis position tensor.
     if (config.isQwen3Vl()) return null;
+    // A row-batched plain-KV step (a speculative verify) attends each row
+    // through its own cache view (`plainKvBatchAttention`); the fused path
+    // reads only the decode context, whose lengths stand for one row, and
+    // would attend a row to itself and write no cache rows.
+    if (decode_context) |dc| if (dc.plain_kv_batch != null) return null;
     var attention = attentionContext(seq_len, decode_context);
     attention.layer_index = kv_layer_index;
     attention.skip_kv_write = skip_kv_write;
@@ -13032,6 +13120,9 @@ pub fn applyPreparedAttentionResidual(
     post_linear_rms_norm_slot: ?usize,
     decode_context: ?*const DecodeContext,
 ) !?CT {
+    // As `applyAttentionResidualWithCleanup`: a row-batched plain-KV step
+    // attends through its rows' own cache views.
+    if (decode_context) |dc| if (dc.plain_kv_batch != null) return null;
     var attention = attentionContext(seq_len, decode_context);
     attention.layer_index = kv_layer_index;
     attention.skip_kv_write = skip_kv_write;
@@ -13173,6 +13264,7 @@ fn createZeroCT(cb: *const ComputeBackend, allocator: std.mem.Allocator, rows: u
 }
 
 test "shared KV placeholder rows preserve BF16 rotary capture geometry" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     var tracer = @import("../graph/tracing_compute.zig").TracingCompute.init(a);
     defer tracer.deinit();
@@ -13206,6 +13298,7 @@ fn setLayerAttentionWindow(attention: *ops.AttentionContext, config: Config, lay
 }
 
 test "Gemma 4 frame visibility is omitted only on global layers" {
+    try built_architectures.skipUnless(.gpt);
     const cfg = Config{ .family = .gemma, .gemma4_channel_protocol = true, .sliding_window = 1024, .sliding_window_pattern = 2 };
     const mask = [_]u8{ 0, 1, 0, 0 };
     var decode = DecodeContext{ .total_sequence_len = 2, .query_sequence_len = 2, .kv_sequence_len = 2, .attn_or_mask = &mask };
@@ -13223,6 +13316,7 @@ test "Gemma 4 frame visibility is omitted only on global layers" {
 }
 
 test "Gemma 4 visible spans travel to sliding layers' attention calls only" {
+    try built_architectures.skipUnless(.gpt);
     const cfg = Config{ .family = .gemma, .gemma4_channel_protocol = true, .sliding_window = 1024, .sliding_window_pattern = 2 };
     const spans = [_][2]u32{ .{ 3, 9 }, .{ 12, 20 } };
     const decode = DecodeContext{ .total_sequence_len = 24, .query_sequence_len = 24, .kv_sequence_len = 24, .visible_spans = &spans };
@@ -13474,6 +13568,22 @@ fn feedForwardWithCleanup(
                     .activation = decoderRuntimeActivationKind(config.activation),
                 })) |fused| return fused;
             }
+            // One row: a backend with a fused gated FFN for the weights'
+            // format (Metal's Q4_0 gate/up + activation kernel into the down
+            // projection) runs the block; it declines every other format.
+            // CUDA's single-row FFN keeps its qualified pair route.
+            if (total == 1 and cb.kind() != .cuda) {
+                if (try cb.gatedFfnNoBias(&.{
+                    .input = input,
+                    .gate_weight = gate_w,
+                    .up_weight = up_w,
+                    .down_weight = down_w,
+                    .rows = 1,
+                    .hidden_size = hidden_size,
+                    .intermediate_size = inter_size,
+                    .activation = decoderRuntimeActivationKind(config.activation),
+                })) |fused| return fused;
+            }
             debug_timing_stats.ffn_project_pair_calls += 1;
             const gate_up = try cb.linearNoBiasPair(input, gate_w, up_w, total, hidden_size, inter_size);
             const gate_proj = gate_up.first;
@@ -13693,8 +13803,9 @@ fn moeFeedForwardInner(
 
     // Backends own the exact activation/geometry qualification for this
     // optional whole-MoE contract. In particular, qualified Gemma A4B uses
-    // gelu_new rather than SiLU.
-    if (cb.kind() != .graph and cb.vtable.moeRoutedExperts != null) {
+    // gelu_new rather than SiLU. The graph backend records the pair as
+    // nodes the interpreter runs on the real backend.
+    if (cb.vtable.moeRoutedExperts != null) {
         const trace_moe_weights = total > 1 and cb.kind() == .metal and getenvBool("ANTFLY_INFERENCE_METAL_TRACE_ROUTED_PREFILL_HOST");
         const weights_start = if (trace_moe_weights) monotonicNowNs() else 0;
         const w1 = try optionalMoeExpertWeight(cb, config, layer, 0, "w1", name_buf);
@@ -15412,6 +15523,7 @@ fn tracedOmittedValueProjection(config: *const Config, name: []const u8, buf: *[
 }
 
 test "traced weight adapter preserves tied heads optional scales and declared projection aliases" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     var store = native_compute_mod.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
     defer deinitDenseTestWeightStore(a, &store);
@@ -15521,6 +15633,7 @@ fn modelPrefixStrippedName(name: []const u8) ?[]const u8 {
 }
 
 test "model weight fallback strips model prefix for bare Jina/Qwen backbones" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expectEqualStrings("embed_tokens.weight", modelPrefixStrippedName("model.embed_tokens.weight") orelse return error.MissingFallback);
     try std.testing.expectEqualStrings("layers.0.self_attn.q_proj.weight", modelPrefixStrippedName("model.layers.0.self_attn.q_proj.weight") orelse return error.MissingFallback);
     try std.testing.expect(modelPrefixStrippedName("embed_tokens.weight") == null);
@@ -16182,6 +16295,7 @@ fn applyReluSquared(cb: *const ComputeBackend, input: CT) !CT {
 // --- Embedding weight helper ---
 
 test "Gemma4 PLE context normalization preserves projection scale with nonzero epsilon" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     var store = native_compute_mod.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
     defer deinitDenseTestWeightStore(a, &store);
@@ -16224,6 +16338,7 @@ test "Gemma4 PLE context normalization preserves projection scale with nonzero e
 }
 
 test "gemma4 q attention scale is not duplicated for rope attention" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expect(attentionQueryRopeScale(0, 256) == null);
     try std.testing.expectEqual(@as(f32, 16.0), attentionQueryRopeScale(256, 256).?);
 
@@ -16244,6 +16359,7 @@ test "gemma4 q attention scale is not duplicated for rope attention" {
 }
 
 test "final logit softcap greedy argmax fast path policy is Gemma-only" {
+    try built_architectures.skipUnless(.gpt);
     const uncapped: Config = .{};
     try std.testing.expect(canUseFastGreedyArgmaxForConfig(uncapped));
 
@@ -16264,6 +16380,7 @@ test "final logit softcap greedy argmax fast path policy is Gemma-only" {
 }
 
 test "Qwen 3.5 decode RoPE rotates each head's leading channels as the prompt's partial M-RoPE does" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var store = native_compute_mod.WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
     defer deinitDenseTestWeightStore(allocator, &store);
@@ -16341,6 +16458,7 @@ test "Qwen 3.5 decode RoPE rotates each head's leading channels as the prompt's 
 }
 
 test "uniform batched RoPE restarts positions for each item" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var store = native_compute_mod.WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
     defer deinitDenseTestWeightStore(allocator, &store);
@@ -16377,6 +16495,7 @@ test "uniform batched RoPE restarts positions for each item" {
 }
 
 test "Gemma 4 router independently RMS-normalizes and hidden-scales its source" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var store = native_compute_mod.WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
     defer deinitDenseTestWeightStore(allocator, &store);
@@ -16416,6 +16535,7 @@ test "Gemma 4 router independently RMS-normalizes and hidden-scales its source" 
 }
 
 test "Qwen3-VL attention requires and consumes explicit M-RoPE positions" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var store = native_compute_mod.WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
     defer deinitDenseTestWeightStore(allocator, &store);
@@ -16479,6 +16599,7 @@ test "Qwen3-VL attention requires and consumes explicit M-RoPE positions" {
 }
 
 test "Qwen3-VL DeepStack adds features only to visual rows" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var store = native_compute_mod.WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
     defer deinitDenseTestWeightStore(allocator, &store);
@@ -16513,6 +16634,7 @@ test "Qwen3-VL DeepStack adds features only to visual rows" {
 }
 
 test "host grouped MoE result is accumulated once with and without request routing state" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var store = native_compute_mod.WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
     defer deinitDenseTestWeightStore(allocator, &store);
@@ -16567,6 +16689,7 @@ test "host grouped MoE result is accumulated once with and without request routi
 }
 
 test "selectTopExperts picks correct top-k from 8 experts" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const logits = [_]f32{ 1.0, 3.0, 0.5, 2.0, 4.0, 0.1, 0.2, 1.5 };
     const sel = try selectTopExperts(allocator, &logits, 2, 1.0);
@@ -16579,6 +16702,7 @@ test "selectTopExperts picks correct top-k from 8 experts" {
 }
 
 test "selectTopExperts applies a deferred positive router-logit scale" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const logits = [_]f32{ 0.0, 2.0, 1.0 };
     const sel = try selectTopExperts(allocator, &logits, 2, 0.5);
@@ -16590,6 +16714,7 @@ test "selectTopExperts applies a deferred positive router-logit scale" {
 }
 
 test "host top-k keeps tie order across stack and heap workspace sizes" {
+    try built_architectures.skipUnless(.gpt);
     const logits: [129]f32 = @splat(0);
     for ([_]usize{ 128, 129 }) |count| {
         const selected = try selectTopExperts(std.testing.allocator, logits[0..count], 8, 0.25);
@@ -16601,6 +16726,7 @@ test "host top-k keeps tie order across stack and heap workspace sizes" {
 }
 
 test "selectTopExperts handles 128 experts with top_k=8" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var logits: [128]f32 = undefined;
     for (&logits, 0..) |*v, i| {
@@ -16772,6 +16898,7 @@ const DenseQwen3PrefillProbe = struct {
 };
 
 test "Qwen3 prepared prefill retains tensors through compact batched tail completion" {
+    try built_architectures.skipUnless(.gpt);
     var probe = DenseQwen3PrefillProbe{};
     const table = DenseQwen3PrefillProbe.vtable();
     const cb = ComputeBackend{ .ptr = &probe, .vtable = &table };
@@ -16789,6 +16916,7 @@ test "Qwen3 prepared prefill retains tensors through compact batched tail comple
 }
 
 test "Qwen3 prepared prefill compact head supports a backend without optional slot preparation" {
+    try built_architectures.skipUnless(.gpt);
     var probe = DenseQwen3PrefillProbe{};
     var table = DenseQwen3PrefillProbe.vtable();
     table.regions.decoder.ensureLinearSlot = null;
@@ -16803,6 +16931,7 @@ test "Qwen3 prepared prefill compact head supports a backend without optional sl
 }
 
 test "Qwen3 prepared prefill declines and errors cancel before release then recover" {
+    try built_architectures.skipUnless(.gpt);
     const table = DenseQwen3PrefillProbe.vtable();
     inline for (.{ .decline_execute, .decline_gather, .tail_oom, .submit_error, .cancel_execute }) |failure| {
         var probe = DenseQwen3PrefillProbe{ .failure = failure };
@@ -16836,6 +16965,7 @@ test "Qwen3 prepared prefill declines and errors cancel before release then reco
 }
 
 test "Qwen3 prepared prefill forwards cold preparation cancellation and recovers" {
+    try built_architectures.skipUnless(.gpt);
     var probe = DenseQwen3PrefillProbe{ .failure = .cancel_prepare };
     const table = DenseQwen3PrefillProbe.vtable();
     const cb = ComputeBackend{
@@ -16856,6 +16986,7 @@ test "Qwen3 prepared prefill forwards cold preparation cancellation and recovers
 }
 
 test "Qwen3 prepared prefill rejects incompatible semantics masks and selected rows" {
+    try built_architectures.skipUnless(.gpt);
     const base = DenseQwen3PrefillProbe.config;
     try std.testing.expect(denseQwen3PrefillEligible(base));
     inline for (.{ "num_attention_heads", "hidden_size", "num_hidden_layers", "intermediate_size" }) |field| {
@@ -16889,6 +17020,7 @@ test "Qwen3 prepared prefill rejects incompatible semantics masks and selected r
 }
 
 test "Qwen3 reranker compact head scores unequal right-padded rows independently" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var store = native_compute_mod.WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
     defer deinitDenseTestWeightStore(allocator, &store);
@@ -16906,6 +17038,7 @@ test "Qwen3 reranker compact head scores unequal right-padded rows independently
 }
 
 test "Qwen3-VL reranker selects only right-padded final active rows" {
+    try built_architectures.skipUnless(.gpt);
     const mask = [_]i64{
         1, 1, 1, 0,
         1, 1, 0, 0,
@@ -16947,6 +17080,7 @@ test "Qwen3-VL reranker selects only right-padded final active rows" {
 }
 
 test "Qwen3 reranker prefers converted two-row classifier head" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var store = native_compute_mod.WeightStore{ .allocator = allocator, .resident_weights = .{}, .lazy_weights = .{} };
     defer deinitDenseTestWeightStore(allocator, &store);
@@ -16988,6 +17122,7 @@ pub fn getLmHeadWeight(cb: *const ComputeBackend, config: Config) !CT {
 }
 
 test "LightOnOCR3 DeltaNet gated norm uses its scale directly without a plus-one shift" {
+    try built_architectures.skipUnless(.gpt);
     var data = [_]f32{ 3, 4 };
     const gate = [_]f32{ 1, 2 };
     const weight = [_]f32{ 0.5, 2 };
@@ -16998,6 +17133,7 @@ test "LightOnOCR3 DeltaNet gated norm uses its scale directly without a plus-one
 }
 
 test "LightOnOCR3 batched DeltaNet projections match independent histories across decode and retirement" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     var store = native_compute_mod.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
     defer deinitDenseTestWeightStore(a, &store);
@@ -17108,6 +17244,7 @@ test "LightOnOCR3 batched DeltaNet projections match independent histories acros
 }
 
 test "LightOnOCR3 device recurrent cache omits CPU matrices and refuses host fallback" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const cfg = Config{ .family = .qwen3_5, .hidden_size = 4, .num_hidden_layers = 5, .qwen35_has_linear_attention = true, .recurrent_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 1, .qwen35_linear_num_value_heads = 1, .qwen35_linear_key_head_dim = 2, .qwen35_linear_value_head_dim = 2, .qwen35_linear_conv_kernel_dim = 4 };
     var cache = try RecurrentStateCache.init(a, cfg);
@@ -17151,6 +17288,7 @@ test "LightOnOCR3 device recurrent cache omits CPU matrices and refuses host fal
 }
 
 test "LightOnOCR3 device recurrent cache unwinds descriptor allocation failure" {
+    try built_architectures.skipUnless(.gpt);
     const Check = struct {
         fn run(allocator: std.mem.Allocator) !void {
             var cache = try RecurrentStateCache.init(allocator, .{ .family = .qwen3_5, .num_hidden_layers = 5, .qwen35_has_linear_attention = true, .recurrent_device_only_state = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 1, .qwen35_linear_num_value_heads = 1, .qwen35_linear_key_head_dim = 2, .qwen35_linear_value_head_dim = 2, .qwen35_linear_conv_kernel_dim = 4 });
@@ -17161,6 +17299,7 @@ test "LightOnOCR3 device recurrent cache unwinds descriptor allocation failure" 
 }
 
 test "LightOnOCR3 page cache initialization releases every earlier layer on allocation failure" {
+    try built_architectures.skipUnless(.gpt);
     const Check = struct {
         fn run(allocator: std.mem.Allocator) !void {
             var cache = try RecurrentStateCache.init(allocator, .{ .family = .qwen3_5, .num_hidden_layers = 5, .qwen35_has_linear_attention = true, .qwen35_full_attention_interval = 4, .qwen35_linear_num_key_heads = 1, .qwen35_linear_num_value_heads = 1, .qwen35_linear_key_head_dim = 2, .qwen35_linear_value_head_dim = 2, .qwen35_linear_conv_kernel_dim = 4 });
@@ -17171,6 +17310,7 @@ test "LightOnOCR3 page cache initialization releases every earlier layer on allo
 }
 
 test "LightOnOCR3 forward prefix streaming only splits owned batched decode frames" {
+    try built_architectures.skipUnless(.gpt);
     inline for (.{ "../models/testdata/lightonocr3/config.json", "../models/testdata/lightonocr3/config-4b.json" }) |path| {
         const config = try gpt_config.parseConfig(std.testing.allocator, @embedFile(path));
         try std.testing.expect(lightOnForwardSplitEligible(config, 2, true, true, 4));
@@ -17189,6 +17329,7 @@ test "LightOnOCR3 forward prefix streaming only splits owned batched decode fram
 }
 
 test "packed terminal FFN selects only ordered final page rows" {
+    try built_architectures.skipUnless(.gpt);
     const lengths = [_]usize{ 256, 1, 127, 1 };
     try (PackedTerminalRows{ .indices = &.{ 256, 383, 384 } }).validate(&lengths, 385);
     try (PackedTerminalRows{ .indices = &.{}, .discard_output = true }).validate(&lengths, 385);
@@ -17201,6 +17342,7 @@ test "packed terminal FFN selects only ordered final page rows" {
 }
 
 test "LightOnOCR3 Metal terminal discard completes owned writes and preserves borrowed frames" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -17234,6 +17376,7 @@ test "LightOnOCR3 Metal terminal discard completes owned writes and preserves bo
 }
 
 test "Metal packed terminal rows retire full hidden banks after selection or discard" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -17268,6 +17411,7 @@ test "Metal packed terminal rows retire full hidden banks after selection or dis
 }
 
 test "LightOnOCR3 packed query bounds reject empty zero overflowing and oversized groups" {
+    try built_architectures.skipUnless(.gpt);
     var lengths: [64]usize = @splat(1);
     lengths[0] = 554;
     try std.testing.expectEqual(@as(usize, 617), try packedQueryRowCount(&lengths));
@@ -17283,6 +17427,7 @@ test "LightOnOCR3 packed query bounds reject empty zero overflowing and oversize
 }
 
 test "LightOnOCR3 CUDA terminal packed queries retain full prefix KV for discarded and selected pages" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !build_options.enable_cuda) return error.SkipZigTest;
     const cuda = @import("../ops/cuda/cuda_compute.zig");
     const a = std.testing.allocator;
@@ -17400,6 +17545,7 @@ test "LightOnOCR3 CUDA terminal packed queries retain full prefix KV for discard
 }
 
 test "LightOnOCR3 packed full attention preserves causal page boundaries" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     var store = native_compute_mod.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
     defer deinitDenseTestWeightStore(a, &store);
@@ -17443,6 +17589,7 @@ test "LightOnOCR3 packed full attention preserves causal page boundaries" {
 }
 
 test "LightOnOCR3 packed metadata rejects aliases and malformed later pages before execution" {
+    try built_architectures.skipUnless(.gpt);
     var manager = runtime.kv.manager.KvManager.init(std.testing.allocator);
     defer manager.deinit();
     // Metadata validation never dereferences a layer cache or a KV block.
@@ -17472,6 +17619,7 @@ test "LightOnOCR3 packed metadata rejects aliases and malformed later pages befo
 }
 
 test "LightOnOCR3 packed decode attention grouping preserves independent KV writes" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     var weights = native_compute_mod.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
     defer deinitDenseTestWeightStore(a, &weights);
@@ -17534,6 +17682,7 @@ test "LightOnOCR3 packed decode attention grouping preserves independent KV writ
 }
 
 test "LightOnOCR3 CUDA recurrent core preserves continuation reset and device residency" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !build_options.enable_cuda) return error.SkipZigTest;
     const cuda = @import("../ops/cuda/cuda_compute.zig");
     const a = std.testing.allocator;
@@ -17680,6 +17829,7 @@ test "LightOnOCR3 CUDA recurrent core preserves continuation reset and device re
 }
 
 test "LightOnOCR3 CUDA sampler downloads IDs and preserves suppression and lowest-index ties" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !build_options.enable_cuda) return error.SkipZigTest;
     const cuda = @import("../ops/cuda/cuda_compute.zig");
     const a = std.testing.allocator;
@@ -17710,14 +17860,17 @@ test "LightOnOCR3 CUDA sampler downloads IDs and preserves suppression and lowes
 }
 
 test "LightOnOCR3 CUDA packed recurrent groups preserve ragged continuations and permuted page ownership" {
+    try built_architectures.skipUnless(.gpt);
     try checkCudaPackedRecurrent(false, false);
 }
 
 test "LightOnOCR3 CUDA compact recurrent batch preserves fresh resets and ragged independent page ownership" {
+    try built_architectures.skipUnless(.gpt);
     try checkCudaPackedRecurrent(true, false);
 }
 
 test "LightOnOCR3 CUDA fully fused mixed GDN decode preserves fresh resets and permuted page ownership" {
+    try built_architectures.skipUnless(.gpt);
     try checkCudaPackedRecurrent(true, true);
 }
 
@@ -17899,6 +18052,7 @@ fn checkCudaPackedRecurrent(ragged: bool, fused_decode: bool) !void {
 }
 
 test "LightOnOCR3 default CUDA dispatch keeps admitted recurrent histories on device" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !build_options.enable_cuda) return error.SkipZigTest;
     if (!qwen35_execution.cudaCoreEnabled()) return error.SkipZigTest;
     const cuda = @import("../ops/cuda/cuda_compute.zig");
@@ -17953,6 +18107,7 @@ test "LightOnOCR3 default CUDA dispatch keeps admitted recurrent histories on de
 }
 
 test "LightOnOCR3 CUDA uncached hidden and logits forwards own admitted temporary recurrence" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !build_options.enable_cuda) return error.SkipZigTest;
     const cuda = @import("../ops/cuda/cuda_compute.zig");
     const Tensor = @import("../backends/tensor.zig").Tensor;
@@ -18128,6 +18283,7 @@ const EncoderLoraTestModel = struct {
 };
 
 test "encoder LoRA at run time equals the merged q/v weights and leaves the plain forward unchanged" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const M = EncoderLoraTestModel;
     const cfg = M.config();
@@ -18216,6 +18372,7 @@ const FailingFfnTestBackend = struct {
 };
 
 test "dense decoder block releases its attention residual when the FFN fails" {
+    try built_architectures.skipUnless(.gpt);
     // A Qwen3-shaped layer on the native backend whose FFN projections fail
     // after the attention residual exists. Plan 8.28: on CUDA a span batch
     // exhausted its device budget in the FFN, the residual leaked and the
@@ -18266,6 +18423,7 @@ test "dense decoder block releases its attention residual when the FFN fails" {
 }
 
 test "Qwen explicit cleanup refuses absent authority before backend or model access" {
+    try built_architectures.skipUnless(.gpt);
     const cleanup_mod = @import("../execution/cleanup_context.zig");
     const sink_mod = @import("../execution/retirement_sink.zig");
     var unused_context: u8 = 0;
@@ -18361,6 +18519,7 @@ const WeightLookupProbe = struct {
 };
 
 test "GPT weight lookup aliases propagate real failure without alternate lookup or math" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const table = WeightLookupProbe.table();
     const input: CT = @ptrFromInt(8);
@@ -18417,6 +18576,7 @@ test "GPT weight lookup aliases propagate real failure without alternate lookup 
 }
 
 test "GPT weight lookup missing aliases tying and optional bias preserve exact lookup order and owners" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const table = WeightLookupProbe.table();
     const input: CT = @ptrFromInt(8);
@@ -18469,6 +18629,7 @@ test "GPT weight lookup missing aliases tying and optional bias preserve exact l
 }
 
 test "decoder cleanup fallback preserves explicit override authority" {
+    try built_architectures.skipUnless(.gpt);
     const supplied = @import("../execution/cleanup_context.zig").Context{ .outside_execution = true };
     // Only pointer presence/selection is inspected; this aligned fixture is
     // never read and cannot authorize an operation or epoch retirement.
@@ -18484,6 +18645,7 @@ test "decoder cleanup fallback preserves explicit override authority" {
 }
 
 test "forward env scope reads a switch once per forward and live outside one" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime is_freestanding) return error.SkipZigTest;
     const c = struct {
         extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
@@ -18517,6 +18679,7 @@ test "forward env scope reads a switch once per forward and live outside one" {
 }
 
 test "gated delta step carries conv and recurrent state across chunks exactly" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     var store = native_compute_mod.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
     defer deinitDenseTestWeightStore(a, &store);
@@ -18620,6 +18783,7 @@ test "gated delta step carries conv and recurrent state across chunks exactly" {
 }
 
 test "gated delta step with tiled heads and sigmoid gate carries state across chunks exactly" {
+    try built_architectures.skipUnless(.gpt);
     // Qwen4's recurrent layers use head_map=.tiled (value head h reads key
     // head h % key_heads, so value_heads is a multiple of key_heads, unlike
     // the .grouped default) and gate=.sigmoid (not .silu). Neither is
@@ -18729,3 +18893,5 @@ test "gated delta step with tiled heads and sigmoid gate carries state across ch
     try Run.chunks(&cb, a, &.{ 5, 1, 1, 1 }, inputs, &stepped);
     try std.testing.expectEqualSlices(f32, &whole, &stepped);
 }
+
+const built_architectures = @import("built.zig");

@@ -94,6 +94,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 
     const test_fn_list = builtin.test_functions;
+    // A `-Dtest-architectures` binary carries this marker test (see
+    // src/architectures/built.zig); gates must run every family's tests.
+    if (getenvSpan("ANTFLY_GATE") != null) for (test_fn_list) |test_fn| {
+        if (std.mem.indexOf(u8, test_fn.name, "-Dtest-architectures pruned build") != null) {
+            std.debug.print("ANTFLY_GATE is set but this test binary was built with -Dtest-architectures; gates need the full test binary\n", .{});
+            std.process.exit(2);
+        }
+    };
     const list_tests_path = getenvSpan("ANTFLY_INFERENCE_TEST_LIST_FILE");
     if (list_tests_path) |path| {
         try writeSelectedRuntimeTests(path, test_fn_list, filters.items, skip_filters.items);

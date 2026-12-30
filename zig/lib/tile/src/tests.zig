@@ -328,6 +328,15 @@ test "GEMM gate/up input and residual are independent in the CPU lowering" {
 
 test {
     _ = @import("attention_tests.zig");
+    _ = @import("boundary_operators.zig");
+    _ = @import("quant_wgsl.zig");
+    _ = @import("source_boundary.zig");
+    _ = @import("metal_param_abi.zig");
+    _ = @import("quant_dispatch.zig");
+    _ = @import("quant_kernel_op.zig");
+    _ = @import("quant_kernel_schedule.zig");
+    _ = @import("training_attention_replay.zig");
+    _ = @import("metal_attention_phases.zig");
     _ = @import("native_math.zig");
     _ = @import("decode_attention.zig");
     _ = @import("row_gemv.zig");
@@ -360,6 +369,13 @@ test {
     _ = @import("gated_delta_recurrence.zig");
     _ = @import("grouped_q4_0_projection.zig");
     _ = @import("q4_0_ordered_pair.zig");
+    _ = @import("q4_0_gated_pair_q8_1.zig");
+    _ = @import("q4_0_q8_1_dot.zig");
+    _ = @import("q4_0_projection_rows.zig");
+    _ = @import("quant_format.zig");
+    _ = @import("quant_recipe.zig");
+    _ = @import("quant_metal_small_batch.zig");
+    _ = @import("quant_cpu.zig");
     _ = @import("dense_bf16_projection.zig");
     _ = @import("dense_q4_0_i8_projection.zig");
     _ = @import("sequence_training.zig");

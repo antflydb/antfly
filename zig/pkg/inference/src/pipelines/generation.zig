@@ -26,6 +26,7 @@ const decoder_prefill = @import("../execution/decoder_prefill.zig");
 const lookup = @import("prompt_lookup.zig");
 const speculative_activation = @import("../execution/speculative_activation.zig");
 const planned_speculation = @import("../execution/planned_speculation.zig");
+const speculative_round = @import("../execution/speculative_round.zig");
 const decoder_storage = @import("../execution/decoder_storage.zig");
 const decoder_forward = @import("../execution/decoder_forward.zig");
 const std = @import("std");
@@ -497,6 +498,12 @@ pub const GenerationConfig = struct {
     planned_speculation: bool = false,
     /// Production policy for speculative decoding when a draft model is present.
     speculation_policy: SpeculationPolicy = .auto,
+    /// Measurement and tests: adaptive planned rounds start from zero
+    /// acceptance, so the request alternates plain steps and probe rounds.
+    speculation_plain_first: bool = false,
+    /// Measurement: planned rounds run one at a time instead of launching
+    /// the next before the current one is read.
+    speculation_unpipelined: bool = false,
     /// Explicit calibration state for auto speculative decoding. Unknown Gemma4
     /// MTP buckets stay target-only unless callers opt into probing or provide
     /// a previously positive calibration result.
@@ -1028,6 +1035,13 @@ pub const SpeculativeDecodeStats = struct {
 
     speculation_policy: SpeculationPolicy = .auto,
     speculation_calibration: SpeculationCalibration = .none,
+    /// Tokens planned rounds left to plain planned greedy steps, where the
+    /// adaptive draft length found drafting slower.
+    planned_plain_tokens: usize = 0,
+    /// Planned rounds launched behind another round whose prediction (every
+    /// draft kept) held, and that did not.
+    planned_pipeline_hits: usize = 0,
+    planned_pipeline_misses: usize = 0,
     speculation_policy_decision: PolicyDecision = .inactive,
     draft_source: []const u8 = "model",
     lookup_attempts: usize = 0,
@@ -3389,16 +3403,24 @@ pub const NativeGenerationPipeline = struct {
         const draft_requested = loaded_draft_requested or config.speculation_requested;
         try validateSpeculativeK(draft_requested or config.prompt_lookup, config.speculative_k);
         const speculation_policy = config.speculation_policy;
+        // Planned rounds choose their draft length from measured round and
+        // plain-step times (`speculative_round.Adaptive`), down to plain
+        // planned greedy steps, so the unplanned rounds' auto gates do not
+        // apply to them.
+        const adaptive_planned_rounds = config.planned_speculation and plannedSpeculationOptIn();
         const mtp_auto_uncalibrated =
             speculation_policy == .auto and
+            !adaptive_planned_rounds and
             draft_is_gemma4_mtp and
             config.speculation_calibration == .none;
         const mtp_auto_too_short =
             speculation_policy == .auto and
+            !adaptive_planned_rounds and
             draft_is_gemma4_mtp and
             requested_max_tokens < gemma4MtpAutoMinGenerationTokens();
         const mtp_metal_auto_disabled =
             speculation_policy == .auto and
+            !adaptive_planned_rounds and
             draft_is_gemma4_mtp and
             self.cb.kind() == .metal and
             !gemma4MtpMetalAutoEnabled();
@@ -4422,7 +4444,8 @@ pub const NativeGenerationPipeline = struct {
                 try self.makePlannedMtp(&draft_pipeline.cb, draft_gpt_config, &mtp_activation)
             else
                 null;
-            defer if (planned_mtp) |planned| {
+            defer if (planned_mtp) |*planned| {
+                if (planned.pending != null) if (self.plain_kv) |plain| self.dropPendingRound(planned, plain.plan, decode_state);
                 if (planned.activation) |t| self.cb.free(t);
                 _ = self.cb.attachCompanionWeights(planned_speculation.companion_prefix, null) catch false;
             };
@@ -4473,19 +4496,94 @@ pub const NativeGenerationPipeline = struct {
                 else
                     0;
                 var mtp_acceptance_gate_checked = false;
+                // Planned rounds choose their draft length from measured
+                // round and plain-step times; a draft length of 0 runs
+                // pipelined planned greedy steps until the next probe.
+                var deferred_k: ?usize = null;
+                var planned_policy: ?speculative_round.Adaptive = if (planned_mtp != null and speculation_policy == .auto)
+                    speculative_round.Adaptive.init(@min(mtp_policy_max_k, planned_speculation.maxDrafts(self.gpt_config)))
+                else
+                    null;
+                if (planned_policy) |*policy| if (config.speculation_plain_first) {
+                    policy.acceptance = 0;
+                    policy.plain_streak = policy.probe_after;
+                };
                 while (tokens_generated < max_tokens) {
                     if (self.failure_trace) |trace| trace.decoded_tokens = tokens_generated;
                     if (self.execution_control) |control| try control.update(.executing, @intCast(tokens_generated), @intCast(max_tokens));
                     const remaining = max_tokens - tokens_generated;
-                    const step_k = if (use_gemma4_mtp)
+                    // The policy's choice; a round that drafts after prefill or
+                    // plain steps first needs a round without drafts to seed
+                    // its activation, and takes the choice after it.
+                    const chosen_k: usize = if (planned_mtp != null and planned_mtp.?.pending != null)
+                        planned_mtp.?.pending.?.k
+                    else if (deferred_k) |k| deferred: {
+                        deferred_k = null;
+                        break :deferred k;
+                    } else if (planned_policy) |*policy|
+                        policy.choose(remaining)
+                    else
+                        0;
+                    const seeding = planned_policy != null and chosen_k > 0 and planned_mtp.?.pending == null and planned_mtp.?.activation == null;
+                    if (seeding) deferred_k = chosen_k;
+                    const step_k = if (planned_policy != null)
+                        (if (seeding) 0 else chosen_k)
+                    else if (use_gemma4_mtp)
                         mtp_adaptive_k.nextK(remaining)
                     else
                         @min(@as(usize, @intCast(config.speculative_k)), remaining);
 
+                    if (planned_policy) |*policy| if (step_k == 0 and !seeding) {
+                        // The rounds' frames are finished and the plan steps
+                        // unpipelined, as the plain steps begin from it.
+                        if (self.plain_kv) |plain| try plain.plan.setPipelined(false);
+                        try accountNewestForPlainSteps(decode_state, seq_len);
+                        const plain_tokens = @min(remaining, policy.probe_after);
+                        const plain_started_at = mtpProfileTimestamp(true, self.io);
+                        var plain_prefill_logits: ?[]f32 = null;
+                        defer if (plain_prefill_logits) |logits| allocator.free(logits);
+                        var plain_greedy_token: ?usize = null;
+                        const plain = try self.standardDecode(
+                            token_ids,
+                            &seq_len,
+                            decode_state,
+                            &selected_request,
+                            null,
+                            config,
+                            &plain_prefill_logits,
+                            &plain_greedy_token,
+                            &penalty_state,
+                            if (token_table) |*tt| tt else null,
+                            &json_grammar,
+                            if (gbnf_grammar != null) &(gbnf_grammar.?) else null,
+                            tokens_generated,
+                            tokens_generated + plain_tokens,
+                            prompt_token_count,
+                            if (stream_enabled) on_token_fn else null,
+                            if (stream_enabled) on_token_ctx else null,
+                            if (stream_enabled) &streaming_text else null,
+                            native_work_enabled,
+                        );
+                        const stepped = plain.tokens_generated - tokens_generated;
+                        const plain_ns = mtpProfileElapsedNs(true, self.io, plain_started_at);
+                        if (enableGemma4MtpVerifyTrace()) std.debug.print("mtp-plain-trace: tokens={d} us={d} probe_after={d}\n", .{ stepped, plain_ns / std.time.ns_per_us, policy.probe_after });
+                        policy.observePlain(stepped, @as(f64, @floatFromInt(plain_ns)) / std.time.ns_per_s);
+                        speculative_stats.planned_plain_tokens += stepped;
+                        tokens_generated = plain.tokens_generated;
+                        // The next round seeds itself from the newest token.
+                        if (planned_mtp.?.activation) |activation| self.cb.free(activation);
+                        planned_mtp.?.activation = null;
+                        if (std.mem.eql(u8, plain.finish_reason, "stop") or stepped == 0) {
+                            finish_reason = plain.finish_reason;
+                            break;
+                        }
+                        continue;
+                    };
+
                     const round_trace = enableGemma4MtpVerifyTrace();
-                    const round_started_at = mtpProfileTimestamp(round_trace, self.io);
+                    const round_started_at = mtpProfileTimestamp(round_trace or planned_policy != null, self.io);
                     const result = if (planned_mtp) |*planned|
-                        try self.speculativeDecodeGemma4MtpPlanned(planned, token_ids, &seq_len, decode_state, config, step_k, remaining, &penalty_state)
+                        try self.speculativeDecodeGemma4MtpPlanned(planned, token_ids, &seq_len, decode_state, config, step_k, remaining, &penalty_state, if (planned_policy) |*policy| policy else null)
                     else if (use_gemma4_mtp)
                         try self.speculativeDecodeGemma4Mtp(
                             &draft_pipeline,
@@ -4528,6 +4626,13 @@ pub const NativeGenerationPipeline = struct {
                                 result.had_bonus,
                             },
                         );
+                    }
+                    if (planned_policy) |*policy| if (result.drafted > 0) {
+                        policy.observe(result.drafted, result.matched_drafts, @as(f64, @floatFromInt(mtpProfileElapsedNs(true, self.io, round_started_at))) / std.time.ns_per_s);
+                    };
+                    if (planned_mtp) |planned| {
+                        speculative_stats.planned_pipeline_hits = planned.pipeline_hits;
+                        speculative_stats.planned_pipeline_misses = planned.pipeline_misses;
                     }
                     speculative_stats.rounds += 1;
                     speculative_stats.drafted_tokens += result.drafted;
@@ -4580,6 +4685,7 @@ pub const NativeGenerationPipeline = struct {
                     else
                         (speculative_stats.accepted_tokens * 1000) / speculative_stats.rounds;
                     const mtp_cost_gate_should_fallback = use_gemma4_mtp and
+                        planned_policy == null and
                         speculation_policy == .auto and
                         mtp_auto_cost_probe_rounds > 0 and
                         mtp_auto_min_accepted_per_round_milli > 0 and
@@ -4588,6 +4694,7 @@ pub const NativeGenerationPipeline = struct {
                         mtp_accepted_per_round_milli < mtp_auto_min_accepted_per_round_milli;
 
                     const mtp_acceptance_gate_should_fallback = use_gemma4_mtp and
+                        planned_policy == null and
                         speculation_policy == .auto and
                         tokens_generated < max_tokens and
                         if (mtp_adaptive_k.enabled)
@@ -4664,7 +4771,7 @@ pub const NativeGenerationPipeline = struct {
                         break;
                     }
 
-                    if (use_gemma4_mtp and speculation_policy == .auto and mtp_effective_zero_match_fallback_rounds > 0 and mtp_zero_match_rounds >= mtp_effective_zero_match_fallback_rounds and tokens_generated < max_tokens) {
+                    if (use_gemma4_mtp and planned_policy == null and speculation_policy == .auto and mtp_effective_zero_match_fallback_rounds > 0 and mtp_zero_match_rounds >= mtp_effective_zero_match_fallback_rounds and tokens_generated < max_tokens) {
                         speculative_stats.adaptive_fallbacks += 1;
                         speculative_stats.speculation_policy_decision = .disabled_zero_match;
                         try self.flushPendingGemma4MtpMaterialize(
@@ -6724,6 +6831,11 @@ pub const NativeGenerationPipeline = struct {
 
     const PlainKvOutput = union(enum) { logits: []f32, token: u32 };
 
+    /// Reruns of a planned step whose recording assumed an optional entry
+    /// would answer and it declined; each rerun asks the entries that
+    /// declined so far.
+    const plain_kv_assumed_retries = 8;
+
     /// The logits for the last of `ids`, from a planned step over views of
     /// the sequence's paged KV.
     fn plainKvLogits(self: *NativeGenerationPipeline, allocator: std.mem.Allocator, ids: []const i64, decode_state: *NativeDecodeState) ![]f32 {
@@ -6764,6 +6876,14 @@ pub const NativeGenerationPipeline = struct {
             errdefer cache.deinit(&self.cb);
             var options = plan_mod.optionsFor(&self.cb);
             options.adopt_foreign = true;
+            // The first step records as a guided one would, in frames,
+            // instead of asking each optional entry at once with the device
+            // idle between asks (Gemma 4 E2B on Metal: ~23 asks, 14 ms of a
+            // 256-token request). An entry that declines diverges the step,
+            // which then reruns asking it (`plain_kv_assumed_retries`). A
+            // recurrent state would advance twice over a rerun, so a
+            // recurrent model's first step still asks.
+            options.assume_optional_answers = self.gpt_config.family != .qwen3_5;
             made.* = .{ .cache = cache, .plan = try plan_mod.PlanCompute.create(self.allocator, self.cb, options), .sequence_id = sequence_id, .owner = owner };
             // The backend's arena layouts outlive this sequence's plan; the
             // step's scratch and block tables follow the sequence's reserved
@@ -6830,7 +6950,7 @@ pub const NativeGenerationPipeline = struct {
                 };
                 plan.abandon();
                 if (plan.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) continue;
-                if (failure == error.PlanDiverged and attempt == 0) continue;
+                if (failure == error.PlanDiverged and attempt < plain_kv_assumed_retries) continue;
                 return failure;
             }
         };
@@ -6981,7 +7101,7 @@ pub const NativeGenerationPipeline = struct {
             plan.abandon();
             _ = plan.takeTokenStaged();
             if (plan.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) continue;
-            if (failure == error.PlanDiverged and attempt == 0) continue;
+            if (failure == error.PlanDiverged and attempt < plain_kv_assumed_retries) continue;
             debugGenerationStage("plain kv pipelined step failed at length={d}: {s}", .{ length, @errorName(failure) });
             return failure;
         }
@@ -7883,7 +8003,55 @@ pub const NativeGenerationPipeline = struct {
         activation: ?ops.CT,
         /// `ANTFLY_INFERENCE_SPECULATION_CHECK_ROWS` ran on a round.
         checked_rows: bool = false,
+        /// The round launched behind the last one, predicted to follow it
+        /// keeping every draft; its frame may still be in flight.
+        pending: ?PendingRound = null,
+        /// Alternates the token slots of rounds in flight.
+        parity: usize = 0,
+        /// Rounds launched behind another that held, and that did not.
+        pipeline_hits: usize = 0,
+        pipeline_misses: usize = 0,
     };
+
+    /// Whether planned rounds can run pipelined on `cb`: a round's frame is
+    /// submitted before the one ahead of it is read, as planned greedy
+    /// steps are (`PlainKvDecode.pipelines`).
+    fn pipelinedRounds(cb: *const ComputeBackend, config: GenerationConfig) bool {
+        return PlainKvDecode.pipelines(cb, false) and !config.speculation_unpipelined;
+    }
+
+    /// Plain planned steps inside speculative decode: the newest token
+    /// (`token_ids[seq_len - 1]`, chosen by the prefill or a round) is in the
+    /// sequence but, straight after the prefill, not yet accounted in its KV;
+    /// a round accounts it before it writes the row, and plain steps, which
+    /// account the token after each one they choose, would otherwise run one
+    /// row past the sequence's reserved capacity (KvCapacityTooSmall).
+    fn accountNewestForPlainSteps(decode_state: *NativeDecodeState, seq_len: usize) !void {
+        if (decode_state.total_tokens + 1 == seq_len) try decode_state.appendGeneratedToken();
+        if (decode_state.total_tokens != seq_len) return error.InvalidSpeculativeState;
+    }
+
+    const PendingRound = struct {
+        round: planned_speculation.Round,
+        k: usize,
+        start: usize,
+        /// Its inputs, held until its frame has finished: the round ahead's
+        /// last choice and a view of the row that chose it.
+        newest: ops.CT,
+        activation: ops.CT,
+    };
+
+    /// Free a pending round once its frame has finished, and give back the
+    /// rows it accounted.
+    fn dropPendingRound(self: *NativeGenerationPipeline, planned: *PlannedMtp, plan: *plan_mod.PlanCompute, decode_state: *NativeDecodeState) void {
+        var pending = planned.pending orelse return;
+        planned.pending = null;
+        plan.waitSubmitted() catch {};
+        planned_speculation.discard(&self.cb, &pending.round);
+        self.cb.free(pending.newest);
+        self.cb.free(pending.activation);
+        decode_state.truncateTokens(pending.k + 1) catch platform.inference_process_supervisor.restartWorker();
+    }
 
     /// Speculative rounds take planned draft and verify steps where the
     /// target decodes through planned steps (`plainKvEnabled`) and the
@@ -7973,26 +8141,91 @@ pub const NativeGenerationPipeline = struct {
         k: usize,
         remaining: usize,
         penalty_state: *SamplingPenaltyState,
+        /// The adaptive draft length: with it, the round after this one is
+        /// launched before this one is read (`pipelinedRounds`).
+        policy: ?*speculative_round.Adaptive,
     ) !SpeculativeRoundResult {
         const allocator = self.allocator;
         if (remaining == 0) return error.InvalidSpeculativeState;
-        const count = if (planned.activation == null) 0 else @min(@min(k, planned_speculation.maxDrafts(self.gpt_config)), remaining - 1);
         const start = seq_len.* - 1;
-        if (start + count + 1 > token_ids.len) return error.InvalidSpeculativeState;
-        if (decode_state.total_tokens + 1 == seq_len.*) try decode_state.appendGeneratedToken();
-        if (decode_state.total_tokens != seq_len.*) return error.InvalidSpeculativeState;
         const plain = try self.plainKvState(decode_state, seq_len.*);
-        plain.drain(&self.cb);
-        try plain.plan.setPipelined(false);
-        if (platform.env.getenvBool("ANTFLY_INFERENCE_SPECULATION_COMPARE_DRAFT")) self.compareCompanionDraft(planned, plain, decode_state, token_ids[start], start) catch |err| std.debug.print("speculation compare failed: {s}\n", .{@errorName(err)});
+        const suppress = self.gpt_config.suppressTokenIds();
+        var count: usize = undefined;
+        var preappend = false;
+        var launched: planned_speculation.Round = undefined;
+        if (planned.pending) |pending| {
+            // Launched behind the last round, which kept every draft: its
+            // rows (the newest token and its drafts) are accounted.
+            planned.pending = null;
+            if (pending.start != start or decode_state.total_tokens != seq_len.* + pending.k) return error.InvalidSpeculativeState;
+            self.cb.free(pending.newest);
+            self.cb.free(pending.activation);
+            launched = pending.round;
+            count = pending.k;
+            preappend = count > 0;
+        } else {
+            count = if (planned.activation == null) 0 else @min(@min(k, planned_speculation.maxDrafts(self.gpt_config)), remaining - 1);
+            if (start + count + 1 > token_ids.len) return error.InvalidSpeculativeState;
+            if (decode_state.total_tokens + 1 == seq_len.*) try decode_state.appendGeneratedToken();
+            if (decode_state.total_tokens != seq_len.*) return error.InvalidSpeculativeState;
+            plain.drain(&self.cb);
+            try plain.plan.setPipelined(policy != null and pipelinedRounds(&self.cb, config));
+            if (platform.env.getenvBool("ANTFLY_INFERENCE_SPECULATION_COMPARE_DRAFT")) self.compareCompanionDraft(planned, plain, decode_state, token_ids[start], start) catch |err| std.debug.print("speculation compare failed: {s}\n", .{@errorName(err)});
 
-        // The verify writes rows start..start+count: account them first, as
-        // the paged views read through the sequence's token count, and give
-        // back the rejected ones after.
-        const preappend = count > 0 and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_SPECULATION_PREAPPEND", true);
-        if (preappend) try decode_state.appendGeneratedTokens(count);
-        const verified = planned_speculation.round(plain.plan, &self.cb, allocator, &self.gpt_config, &planned.assistant, &plain.cache, token_ids[start], start, count, planned.activation, self.gpt_config.suppressTokenIds()) catch |err| {
-            if (preappend) decode_state.truncateTokens(count) catch platform.inference_process_supervisor.restartWorker();
+            // The verify writes rows start..start+count: account them first, as
+            // the paged views read through the sequence's token count, and give
+            // back the rejected ones after.
+            preappend = count > 0 and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_SPECULATION_PREAPPEND", true);
+            if (preappend) try decode_state.appendGeneratedTokens(count);
+            const slot_base = if (plain.plan.pipelined) planned_speculation.roundSlotBase(planned.parity) else null;
+            planned.parity +%= 1;
+            launched = planned_speculation.launch(plain.plan, &self.cb, allocator, &self.gpt_config, &planned.assistant, &plain.cache, .{ .id = token_ids[start] }, start, count, planned.activation, suppress, slot_base) catch |err| {
+                if (preappend) decode_state.truncateTokens(count) catch platform.inference_process_supervisor.restartWorker();
+                return err;
+            };
+        }
+        var launched_live = true;
+        errdefer if (launched_live) {
+            plain.plan.waitSubmitted() catch {};
+            planned_speculation.discard(&self.cb, &launched);
+        };
+
+        // The next round, launched now as if this one keeps every draft:
+        // the host encodes it while the device runs this one.
+        const next_start = start + count + 1;
+        const after = remaining -| (count + 1);
+        const next_k: usize = if (policy) |adaptive| if (plain.plan.pipelined and launched.staged and preappend and after > 1 and
+            next_start + after <= token_ids.len)
+            @min(@min(adaptive.choose(after), planned_speculation.maxDrafts(self.gpt_config)), after - 1)
+        else
+            0 else 0;
+        if (next_k > 0) launch_next: {
+            const inputs = (planned_speculation.predictedNext(&self.cb, allocator, self.gpt_config, &launched, count) catch break :launch_next) orelse break :launch_next;
+            // The next round's rows: its newest token (this round's last
+            // choice) and its drafts.
+            decode_state.appendGeneratedTokens(next_k + 1) catch {
+                self.cb.free(inputs.activation);
+                break :launch_next;
+            };
+            const slot_base = planned_speculation.roundSlotBase(planned.parity);
+            planned.parity +%= 1;
+            const next = planned_speculation.launch(plain.plan, &self.cb, allocator, &self.gpt_config, &planned.assistant, &plain.cache, .{ .device = inputs.newest }, next_start, next_k, inputs.activation, suppress, slot_base) catch |err| {
+                self.cb.free(inputs.activation);
+                decode_state.truncateTokens(next_k + 1) catch platform.inference_process_supervisor.restartWorker();
+                if (err == error.PlanDiverged) break :launch_next;
+                return err;
+            };
+            // The newest token stays the device's until the next round's
+            // frame has finished.
+            launched.choice_tokens[count] = null;
+            planned.pending = .{ .round = next, .k = next_k, .start = next_start, .newest = inputs.newest, .activation = inputs.activation };
+        }
+        // The next round's frame waited for this one's before it went to the
+        // device; without one, wait here.
+        if (planned.pending == null and plain.plan.pipelined) try plain.plan.waitSubmitted();
+        launched_live = false;
+        const verified = planned_speculation.finish(&self.cb, allocator, self.gpt_config, &launched, count) catch |err| {
+            self.dropPendingRound(planned, plain.plan, decode_state);
             return err;
         };
         if (planned.activation) |t| self.cb.free(t);
@@ -8014,16 +8247,32 @@ pub const NativeGenerationPipeline = struct {
         }
         var round_penalties = try penalty_state.clone(allocator);
         defer round_penalties.deinit(allocator);
-        const result = try self.acceptVerifiedDraftTokenChoicesGreedy(token_ids, seq_len.*, verified.drafts[0..count], verified.choices[0 .. count + 1], &round_penalties, true, config);
-        if (!result.hit_eos and result.matched_drafts != verified.matched) return error.InvalidSpeculativeState;
-
-        const accounted: usize = if (preappend) count else 0;
-        if (result.accepted > accounted) {
-            try decode_state.appendGeneratedTokens(result.accepted - accounted);
-        } else if (result.accepted < accounted) {
-            try decode_state.truncateTokens(accounted - result.accepted);
+        const result = self.acceptVerifiedDraftTokenChoicesGreedy(token_ids, seq_len.*, verified.drafts[0..count], verified.choices[0 .. count + 1], &round_penalties, true, config) catch |err| {
+            self.dropPendingRound(planned, plain.plan, decode_state);
+            return err;
+        };
+        if (!result.hit_eos and result.matched_drafts != verified.matched) {
+            self.dropPendingRound(planned, plain.plan, decode_state);
+            return error.InvalidSpeculativeState;
         }
-        if (decode_state.total_tokens != seq_len.* + result.accepted) return error.InvalidSpeculativeState;
+
+        // The pending round holds if this one kept every draft and the
+        // target's token after them: then its rows follow this round's.
+        const ahead: usize = if (planned.pending) |pending| ahead: {
+            if (!result.hit_eos and result.accepted == count + 1) break :ahead pending.k;
+            self.dropPendingRound(planned, plain.plan, decode_state);
+            break :ahead 0;
+        } else 0;
+        if (planned.pending == null) {
+            planned.pipeline_misses += @intFromBool(next_k > 0);
+            const accounted: usize = if (preappend) count else 0;
+            if (result.accepted > accounted) {
+                try decode_state.appendGeneratedTokens(result.accepted - accounted);
+            } else if (result.accepted < accounted) {
+                try decode_state.truncateTokens(accounted - result.accepted);
+            }
+        } else planned.pipeline_hits += 1;
+        if (decode_state.total_tokens != seq_len.* + result.accepted + ahead) return error.InvalidSpeculativeState;
         plain.cache.positions = seq_len.* + result.accepted - 1;
         const round_start = seq_len.*;
         seq_len.* += result.accepted;
@@ -9733,6 +9982,24 @@ test "completed streaming fallback emits full text exactly once when callback st
     try std.testing.expect(!emitCompletedStreamingText(&ctx, CallbackContext.onToken, ctx.expected));
     try std.testing.expectEqual(@as(usize, 1), ctx.calls);
     try std.testing.expect(ctx.matched);
+}
+
+test "plain steps after a speculative prefill account the newest token once" {
+    var manager = runtime.kv.manager.KvManager.init(std.testing.allocator);
+    defer manager.deinit();
+    const pool = try manager.addPool(.{ .backend = .native, .dtype = .f16, .page_size_tokens = 4, .num_kv_heads = 1, .head_dim = 2 });
+    var state = NativeDecodeState.initPaged(std.testing.allocator, &manager, pool, null);
+    defer state.deinit();
+    // The prefill accounts the prompt; its chosen token makes the sequence
+    // one longer, unaccounted.
+    try state.notePrefill(5);
+    try NativeGenerationPipeline.accountNewestForPlainSteps(&state, 6);
+    try std.testing.expectEqual(@as(usize, 6), state.total_tokens);
+    try std.testing.expect(try manager.reservedTokenCapacity(state.sequence_id.?) >= 6);
+    // After a round the newest token is accounted already: nothing changes.
+    try NativeGenerationPipeline.accountNewestForPlainSteps(&state, 6);
+    try std.testing.expectEqual(@as(usize, 6), state.total_tokens);
+    try std.testing.expectError(error.InvalidSpeculativeState, NativeGenerationPipeline.accountNewestForPlainSteps(&state, 9));
 }
 
 test "first token callback cancellation prevents speculative entry" {

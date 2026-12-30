@@ -1460,6 +1460,19 @@ pub const Detail = enum(c_int) {
     replication_cutover_authority_lost = 1328,
     invalid_replication_cutover_intent = 1329,
     join_worker_owned_locally = 1330,
+    apply_storage_full = 1331,
+    invalid_index_activation_target = 1332,
+    conflicting_index_activation_target = 1333,
+    index_activation_target_conflict = 1334,
+    stale_index_activation_target = 1335,
+    runtime_status_publication_fenced = 1336,
+    storage_kernel_owner_transition_required = 1337,
+    enrichment_in_use = 1338,
+    prefix_changed = 1339,
+    placement_identity_mismatch = 1340,
+    placement_not_voter = 1341,
+    membership_entry_unavailable = 1342,
+    placement_not_ready = 1343,
 };
 
 test "SQL relation persistence callback failures preserve exact identity and behavior" {
@@ -1544,6 +1557,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.IndexAliasPreconditionRequired => status(.conflict, .index_alias_precondition_required),
         error.IndexAliasPreconditionFailed => status(.conflict, .index_alias_precondition_failed),
         error.IndexReferencedByAlias => status(.conflict, .index_referenced_by_alias),
+        error.EnrichmentInUse => status(.conflict, .enrichment_in_use),
         error.IndexAliasGraphConflict => status(.conflict, .index_alias_graph_conflict),
         error.CatalogChanged => status(.conflict, .catalog_changed),
         error.SqlStatementReadUnavailable => status(.retryable, .sql_statement_read_unavailable),
@@ -2051,6 +2065,7 @@ pub fn statusFromError(err: anyerror) Status {
         error.LockOwnerBusy => status(.retryable, .lock_owner_busy),
         error.PrivateIndexTargetValidationRequired => status(.retryable, .private_index_target_validation_required),
         error.SplitBootstrapIncomplete => status(.retryable, .split_bootstrap_incomplete),
+        error.PrefixChanged => status(.conflict, .prefix_changed),
         error.SplitReplicationSequenceGap => status(.retryable, .split_replication_sequence_gap),
         error.RowPolicyTopologyUnsupported => status(.unsupported, .row_policy_topology_unsupported),
         error.MetadataSnapshotHeadMismatch => status(.retryable, .metadata_snapshot_head_mismatch),
@@ -2265,6 +2280,10 @@ pub fn statusFromError(err: anyerror) Status {
         error.SecretNotFound => status(.not_found, .secret_not_found),
         error.UserNotFound => status(.not_found, .user_not_found),
         error.UnknownGroup => status(.not_found, .unknown_group),
+        error.PlacementIdentityMismatch => status(.conflict, .placement_identity_mismatch),
+        error.PlacementNotVoter => status(.conflict, .placement_not_voter),
+        error.MembershipEntryUnavailable => status(.conflict, .membership_entry_unavailable),
+        error.PlacementNotReady => status(.retryable, .placement_not_ready),
         error.TxnNotFound => status(.not_found, .txn_not_found),
         error.Conflict => status(.conflict, .conflict),
         error.TransactionPrepareAbortedUnavailable => status(.retryable, .transaction_prepare_aborted_unavailable),
@@ -2315,6 +2334,13 @@ pub fn statusFromError(err: anyerror) Status {
         error.WriteOutcomeUnknown => status(.retryable, .write_outcome_unknown),
         error.RaftBatchWriteOutcomeUnknown => status(.retryable, .raft_batch_write_outcome_unknown),
         error.RaftApplyWriterUnavailable => status(.retryable, .raft_apply_writer_unavailable),
+        error.ApplyStorageFull => status(.retryable, .apply_storage_full),
+        error.InvalidIndexActivationTarget => status(.invalid_argument, .invalid_index_activation_target),
+        error.ConflictingIndexActivationTarget => status(.conflict, .conflicting_index_activation_target),
+        error.IndexActivationTargetConflict => status(.conflict, .index_activation_target_conflict),
+        error.StaleIndexActivationTarget => status(.conflict, .stale_index_activation_target),
+        error.RuntimeStatusPublicationFenced => status(.retryable, .runtime_status_publication_fenced),
+        error.StorageKernelOwnerTransitionRequired => status(.retryable, .storage_kernel_owner_transition_required),
         error.SqlDatabaseInUse => status(.conflict, .sql_database_in_use),
         error.InvalidSqlRelationPersistence => status(.invalid_argument, .invalid_sql_relation_persistence),
         error.SqlRelationOwnerChanged => status(.conflict, .sql_relation_owner_changed),
@@ -3100,6 +3126,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .index_alias_precondition_required => "IndexAliasPreconditionRequired",
         .index_alias_precondition_failed => "IndexAliasPreconditionFailed",
         .index_referenced_by_alias => "IndexReferencedByAlias",
+        .enrichment_in_use => "EnrichmentInUse",
         .index_alias_graph_conflict => "IndexAliasGraphConflict",
         .hierarchy_cursor_stale => "HierarchyCursorStale",
         .read_transient_failure => "ReadTransientFailure",
@@ -3435,6 +3462,7 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .lock_owner_busy => "LockOwnerBusy",
         .private_index_target_validation_required => "PrivateIndexTargetValidationRequired",
         .split_bootstrap_incomplete => "SplitBootstrapIncomplete",
+        .prefix_changed => "PrefixChanged",
         .split_replication_sequence_gap => "SplitReplicationSequenceGap",
         .row_policy_topology_unsupported => "RowPolicyTopologyUnsupported",
         .metadata_snapshot_head_mismatch => "MetadataSnapshotHeadMismatch",
@@ -3692,6 +3720,10 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .secret_not_found => "SecretNotFound",
         .user_not_found => "UserNotFound",
         .unknown_group => "UnknownGroup",
+        .placement_identity_mismatch => "PlacementIdentityMismatch",
+        .placement_not_voter => "PlacementNotVoter",
+        .membership_entry_unavailable => "MembershipEntryUnavailable",
+        .placement_not_ready => "PlacementNotReady",
         .txn_not_found => "TxnNotFound",
         .conflict => "Conflict",
         .decision_conflict => "DecisionConflict",
@@ -3817,6 +3849,13 @@ fn detailErrorName(comptime detail: Detail) []const u8 {
         .leader_unavailable => "LeaderUnavailable",
         .raft_batch_write_outcome_unknown => "RaftBatchWriteOutcomeUnknown",
         .raft_apply_writer_unavailable => "RaftApplyWriterUnavailable",
+        .apply_storage_full => "ApplyStorageFull",
+        .invalid_index_activation_target => "InvalidIndexActivationTarget",
+        .conflicting_index_activation_target => "ConflictingIndexActivationTarget",
+        .index_activation_target_conflict => "IndexActivationTargetConflict",
+        .stale_index_activation_target => "StaleIndexActivationTarget",
+        .runtime_status_publication_fenced => "RuntimeStatusPublicationFenced",
+        .storage_kernel_owner_transition_required => "StorageKernelOwnerTransitionRequired",
         .sql_database_in_use => "SqlDatabaseInUse",
         .invalid_sql_relation_persistence => "InvalidSqlRelationPersistence",
         .sql_relation_owner_changed => "SqlRelationOwnerChanged",
@@ -5039,6 +5078,18 @@ test "native locking callback admission preserves retryable ordered apply identi
     try std.testing.expectEqual(@as(c_int, 1182), @backingInt(Detail.raft_apply_writer_unavailable));
 }
 
+test "replicated work retains a full projection separately from a busy writer" {
+    const wire = statusFromError(error.ApplyStorageFull);
+    try std.testing.expectEqual(@backingInt(Code.retryable), wire.code);
+    try std.testing.expectEqual(@as(c_int, 1331), wire.detail);
+    try std.testing.expectEqual(error.ApplyStorageFull, errorFromStatus(wire));
+    try std.testing.expectEqual(error.ApplyStorageFull, errorFromStableName("ApplyStorageFull").?);
+    try std.testing.expectEqual(error.RuntimeBoundaryFailure, errorFromStatus(.{
+        .code = @backingInt(Code.internal),
+        .detail = wire.detail,
+    }));
+}
+
 test "scope retirement callback descriptors preserve exact lifecycle conflict and limit identities" {
     const cases = .{
         .{ error.SqlDatabaseInUse, Code.conflict, Detail.sql_database_in_use },
@@ -5276,6 +5327,34 @@ test "history RPC request and receipt errors retain stable boundary identities" 
         };
         try std.testing.expectEqual(@backingInt(expected), transported.code);
     }
+}
+
+test "replica placement failures preserve distinct outcomes across runtime callbacks" {
+    const failures = [_]anyerror{
+        error.PrefixChanged,
+        error.PlacementIdentityMismatch,
+        error.PlacementNotVoter,
+        error.MembershipEntryUnavailable,
+        error.PlacementNotReady,
+    };
+    for (failures, 1339..) |failure, detail| {
+        const result = statusFromError(failure);
+        const expected: Code = if (failure == error.PlacementNotReady) .retryable else .conflict;
+        try std.testing.expectEqual(@backingInt(expected), result.code);
+        try std.testing.expectEqual(@as(c_int, @intCast(detail)), result.detail);
+        try std.testing.expectEqual(failure, errorFromStatus(result));
+    }
+}
+
+test "a producer in use remains a definite conflict across runtime callbacks" {
+    const result = statusFromError(error.EnrichmentInUse);
+    try std.testing.expectEqual(@backingInt(Code.conflict), result.code);
+    try std.testing.expectEqual(@as(c_int, 1338), result.detail);
+    try std.testing.expectEqual(error.EnrichmentInUse, errorFromStatus(result));
+    try std.testing.expectEqual(error.RuntimeBoundaryFailure, errorFromStatus(.{
+        .code = @backingInt(Code.retryable),
+        .detail = result.detail,
+    }));
 }
 
 test "index dependency conflicts preserve identity across owner callbacks" {

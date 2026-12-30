@@ -282,6 +282,15 @@ pub const MatrixTile = struct {
     /// products' B fragments read with `ldmatrix` (x4, transposed for the
     /// values). The fragments hold the same values; sums are unchanged.
     ldmatrix: bool = false,
+    /// `warp_rows`: 16-row MMA tiles each warp owns (`query_rows = 16 *
+    /// row_tiles * warps`). Every B fragment read from shared memory feeds
+    /// `row_tiles` products; each row's arithmetic is unchanged.
+    row_tiles: u32 = 1,
+    /// `warp_rows` with `vector = 4` and `ldmatrix`: two shared K/V buffers.
+    /// The next key tile is loaded into registers while the current one is
+    /// multiplied, then written to the other buffer: one barrier per tile.
+    /// The staged values are unchanged.
+    prefetch: bool = false,
 };
 
 /// One workgroup per `queries` query rows of one head, `queries * keys`
@@ -500,7 +509,14 @@ pub fn validate(att: Attention) ValidationError!void {
             if (att.split != null) return error.MatrixSplit;
             if (m.accumulate == .registers and (att.storage.operand != .f16 or m.warps != 2 * (m.query_rows / 16) or att.head_dim % 32 != 0))
                 return error.RegistersShape;
-            if (m.accumulate == .warp_rows and (att.storage.operand != .f16 or m.query_rows != 16 * m.warps or m.key_cols % 16 != 0))
+            if (m.accumulate == .warp_rows and (att.storage.operand != .f16 or m.row_tiles == 0 or m.query_rows != 16 * m.row_tiles * m.warps or m.key_cols % 16 != 0))
+                return error.WarpRowsShape;
+            // Several row tiles and prefetch are rendered for the ldmatrix
+            // form only, with the scale on the query and no bias, causality
+            // or window (key padding is kept).
+            if ((m.row_tiles != 1 or m.prefetch) and (m.accumulate != .warp_rows or m.vector != 4 or !m.ldmatrix or att.scale.apply != .query or
+                att.bias != .none or att.mask.causal != .none or att.mask.window or att.mask.segments or att.mask.query_padding or att.mask.ragged or
+                (m.key_cols * matrixHeadDim(att) / 4) % (32 * m.warps) != 0))
                 return error.WarpRowsShape;
             if (m.accumulate == .simd_rows and (att.storage.operand != .f16 or m.query_rows == 0 or m.query_rows % 8 != 0 or (8 * m.warps) % m.query_rows != 0 or
                 !std.math.isPowerOfTwo(8 * m.warps / m.query_rows) or 8 * m.warps / m.query_rows > 8 or m.key_cols % 32 != 0 or m.key_cols % (8 * (8 * m.warps / m.query_rows)) != 0 or
@@ -613,7 +629,8 @@ pub fn matrixShared(comptime att: Attention) MatrixShared {
         // Keys row-major (pitch head + skew), values transposed (pitch keys + 8).
         const v_off = align32(m.key_cols * pitch * 2);
         const v_bytes = if (m.ldmatrix) m.key_cols * pitch * 2 else matrixHeadDim(att) * (m.key_cols + 8) * 2;
-        const total = align32(v_off + v_bytes);
+        // With prefetch a second key/value pair follows the first.
+        const total = align32(v_off + v_bytes) * @as(u32, if (m.prefetch) 2 else 1);
         return .{ .pitch = pitch, .q = 0, .k = 0, .v = v_off, .probabilities = total, .scores = total, .output = total, .maximum = total, .denominator = total, .alpha = total, .total = total };
     }
     const prob_pitch: u32 = switch (m.accumulate) {

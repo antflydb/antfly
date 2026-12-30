@@ -39,6 +39,7 @@ from .index_controls import (
     IndexPayloads,
     SecondaryWal,
     checkpoint_members,
+    generation_target,
     native_member,
     posting_authority,
     posting_index_name,
@@ -206,6 +207,53 @@ def _payload_files(lane):
         yield path
 
 
+def _empty_locator(store, pointer):
+    # Opening a published index may leave empty WAL/run directories at the
+    # original location. Any other member still requires full store checks.
+    return stat.S_ISDIR(store.lstat().st_mode) and all(
+        path == pointer
+        or (
+            path.name in ("wal", "runs")
+            and stat.S_ISDIR(path.lstat().st_mode)
+            and not any(path.iterdir())
+        )
+        for path in store.iterdir()
+    )
+
+
+def _serving_index_root(verify, primary, name, scope, roots, *, native_v2=False):
+    """Select from verified payloads, never from retained generation age."""
+    canonical = primary / "indexes" / name
+    pointer = canonical / ROOT_POINTER
+    if path_absent(pointer):
+        if canonical not in roots:
+            raise ValueError(f"missing {scope} data at canonical index: {canonical}")
+        return canonical
+
+    def receipt(path, kind):
+        if not path.is_file() or not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError(f"missing active index control: {path}")
+        report = verify("index-artifact", path, kind, "0", name)
+        _require_fields(
+            report,
+            path,
+            format="directory_index_artifact",
+            kind=kind,
+            artifact_id=0,
+            index_cipher="aes256-gcm",
+            native_v2=native_v2,
+        )
+        return report.get("target_sha256")
+
+    target = receipt(pointer, "active_index_root")
+    for root in roots:
+        if target and generation_target(primary, root, name) == target:
+            if receipt(root / GENERATION, "index_generation") == target:
+                return root
+            raise ValueError(f"mismatched active index generation: {root}")
+    raise ValueError(f"missing authenticated active index data: {pointer}")
+
+
 def index_lsm_stores(primary, name, subdir=""):
     """Enumerate the live primary and its repair shadows, excluding frozen roots."""
     return [
@@ -219,12 +267,17 @@ def index_lsm_stores(primary, name, subdir=""):
 
 def _verify_index_lsm(binary, primary, owner, ring, name, scope, subdir):
     verify = partial(_verify_index_file, binary, primary, owner, ring, name)
+    canonical = primary / "indexes" / name
+    pointer = canonical / ROOT_POINTER
+    published = not path_absent(pointer)
     stores = index_lsm_stores(primary, name, subdir)
     if not stores:
         raise ValueError(f"missing {scope} index store: {primary}")
     verified = set()
     # A cold follower may have flushed all WAL segments into immutable runs.
     for store in stores:
+        if published and store == canonical / subdir and _empty_locator(store, pointer):
+            continue
         if not (store / "wal.protection").is_file():
             raise ValueError(f"missing WAL protection: {store}")
         # A physical probe can cover only one index. Classify its WAL with
@@ -299,7 +352,8 @@ def _verify_index_lsm(binary, primary, owner, ring, name, scope, subdir):
             verified.add(store)
     if not verified:
         raise ValueError(f"no authenticated {scope} index data: {primary}")
-    return verified
+    roots = {store.parent if subdir else store for store in verified}
+    return _serving_index_root(verify, primary, name, scope, roots)
 
 
 def _require_fields(report, path, **expected):
@@ -484,7 +538,7 @@ def verify_dense_postings(
     active = set()
     controls = {}
     descriptors = {}
-    postings = set()
+    postings = {}
     for path, identity in files.items():
         if identity["format"] != "directory_index_control":
             continue
@@ -507,13 +561,29 @@ def verify_dense_postings(
             else:
                 descriptors[member] = descriptor
         if index:
-            postings.add(index)
+            authority = path.with_name("AUTHORITY")
+            if path_absent(authority):
+                if "authority_sha256" in control:
+                    raise ValueError(f"missing posting authority: {path}")
+            elif control.get("authority_sha256") != digest_pinned(pin_file(authority)):
+                raise ValueError(f"posting authority differs from control: {path}")
+            postings.setdefault(index, set()).add(path.parent.parent)
     if (
-        not {name, *additional} <= postings
+        not {name, *additional} <= postings.keys()
         or not descriptors.keys() <= files.keys()
         or not committed.keys() <= files.keys()
     ):
         raise ValueError("incomplete vector checkpoint membership")
+
+    for index in sorted({name, *additional}):
+        verify = partial(_verify_index_file, binary, primary, owner, ring, index)
+        selected = _serving_index_root(
+            verify, primary, index, "dense", postings[index], native_v2=True
+        )
+        if selected != primary / "indexes" / index and path_absent(
+            selected / "posting-segments" / "AUTHORITY"
+        ):
+            raise ValueError(f"missing published posting authority: {selected}")
 
     for path, identity in files.items():
         if identity["format"] == "directory_source_control":
@@ -597,13 +667,13 @@ def verify_dense_postings(
 
 @_stable_index_scan
 def verify_graph_files(binary, primary, owner, ring, name="links"):
-    roots = []
-    for direction in ("forward", "reverse"):
-        stores = _verify_index_lsm(
+    forward, reverse = (
+        _verify_index_lsm(
             binary, primary, owner, ring, name, f"graph_{direction}", direction
         )
-        roots.append({store.parent for store in stores})
-    if roots[0].isdisjoint(roots[1]):
+        for direction in ("forward", "reverse")
+    )
+    if forward != reverse:
         raise ValueError("graph directions belong to different generations")
 
 
@@ -799,8 +869,8 @@ def _leann_selected(primary, name, filename, control):
     return selected / filename
 
 
-def verify_active_leann(binary, primary, owner, ring, name, *, replicated):
-    """Authenticate the serving graph without freezing unrelated live files."""
+def verify_active_leann(binary, primary, owner, ring, name, *, replicated, poll=False):
+    """Authenticate one serving graph. A live poll can discard a superseded probe."""
     filename = "leann.replica" if replicated else "leann.store"
     pins = [*pin_file(binary), *pin_file(ring)]
 
@@ -820,11 +890,42 @@ def verify_active_leann(binary, primary, owner, ring, name, *, replicated):
         return None
     if path.parent == primary / "indexes" / name:
         pins.append((path.with_name(ROOT_POINTER), None))
+    # A live index sync atomically replaces its graph. The native receipt and
+    # the independent digest must refer to the same inode. Never retry a
+    # change to the verifier, key material, or authenticated selection.
+    controls = tuple(pins)
     pin(path)
-    _leann_probe(
-        binary, primary, owner, ring, name, path, "leann_graph", LEANN_FILES[filename]
-    )
+    observed = pins[-1][1]
+
+    def republished():
+        if not poll:
+            return False
+        current = path.lstat()
+        return (
+            stat.S_ISREG(current.st_mode)
+            and current.st_dev == observed[0]
+            and current.st_ino != observed[1]
+            and current_generations(controls)
+        )
+
+    try:
+        _leann_probe(
+            binary,
+            primary,
+            owner,
+            ring,
+            name,
+            path,
+            "leann_graph",
+            LEANN_FILES[filename],
+        )
+    except (FileNotFoundError, ValueError, subprocess.CalledProcessError):
+        if republished():
+            return None
+        raise
     if not current_generations(pins):
+        if republished():
+            return None
         raise ValueError("active LEANN generation changed during verification")
     return path
 
@@ -939,20 +1040,10 @@ def verify_text_segments(binary, primary, owner, ring, name="full_text_index_v0"
     segments = text_segments(primary, name)
     if not segments:
         raise ValueError(f"missing text segments: {primary}")
+    verify = partial(_verify_index_file, binary, primary, owner, ring, name)
     for path in segments:
         segment_id = int(path.stem)
-        report = _verify_index_file(
-            binary,
-            primary,
-            owner,
-            ring,
-            name,
-            "index-artifact",
-            path,
-            "text_segment",
-            str(segment_id),
-            name,
-        )
+        report = verify("index-artifact", path, "text_segment", str(segment_id), name)
         _require_fields(
             report,
             path,
@@ -960,3 +1051,6 @@ def verify_text_segments(binary, primary, owner, ring, name="full_text_index_v0"
             artifact_id=segment_id,
             index_cipher="aes256-gcm",
         )
+    _serving_index_root(
+        verify, primary, name, "text", {path.parent.parent for path in segments}
+    )

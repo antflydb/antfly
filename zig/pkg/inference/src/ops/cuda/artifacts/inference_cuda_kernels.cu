@@ -10106,7 +10106,7 @@ __device__ __forceinline__ antfly_q4_0_centered_i8x4_pair antfly_pack_q4_0_low_h
     return packed;
 }
 
-// quant-kernel-codegen:begin Q4 Q8 packed-pair dot (do not edit; run: zig build quant-kernel-codegen -- --write)
+// tile-codegen:begin quant_cuda.q4_0_q8_1_pair_dot family (do not edit; run: zig build tile-kernel-codegen -- --write)
 __device__ __forceinline__ float antfly_q4_0_q8_1_partial_mmvq2(
     const unsigned char* bp,
     float q8_d,
@@ -10128,7 +10128,7 @@ __device__ __forceinline__ float antfly_q4_0_q8_1_partial_mmvq2(
     sumi = __dp4a(packed1.high, q8_high1, sumi);
     return q4_d * q8_d * (float)sumi;
 }
-// quant-kernel-codegen:end Q4 Q8 packed-pair dot
+// tile-codegen:end quant_cuda.q4_0_q8_1_pair_dot family
 
 // tile-codegen:begin quant_cuda.quantize_q8_1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 __device__ __forceinline__ void antfly_q8_1_store_block(unsigned char* bp, unsigned int lane, float x) {
@@ -12321,7 +12321,12 @@ static __device__ __forceinline__ void antfly_route_best(thread_float &score, th
         if (other > score || (other == score && other_id < id)) { score = other; id = other_id; }
     }
 }
-template<bool BiasedSigmoid> static __device__ __forceinline__ void antfly_route_select_row(const float *logits, const float *bias, const float *expert_scale, unsigned int *ids, float *weights, unsigned int row, unsigned int experts, unsigned int top_k, float logit_scale, float route_scale, unsigned int lane) {
+// Round to the nearest BF16 value, ties to even (finite inputs).
+static __device__ __forceinline__ float antfly_route_bf16_value(float x) {
+    unsigned int u = __float_as_uint(x); u += 0x7fffu + ((u >> 16) & 1u); u &= 0xffff0000u;
+    return __uint_as_float(u);
+}
+template<bool BiasedSigmoid, bool Bf16Logits> static __device__ __forceinline__ void antfly_route_select_row(const float *logits, const float *bias, const float *expert_scale, unsigned int *ids, float *weights, unsigned int row, unsigned int experts, unsigned int top_k, float logit_scale, float route_scale, unsigned int lane) {
     const float *l = logits + (unsigned long long)row * experts;
     unsigned int chosen[8]; float chosen_score[8];
     for (unsigned int slot = 0u; slot < top_k; ++slot) {
@@ -12330,7 +12335,7 @@ template<bool BiasedSigmoid> static __device__ __forceinline__ void antfly_route
             bool taken = false;
             for (unsigned int p = 0u; p < slot; ++p) taken = taken || chosen[p] == e;
             if (taken) continue;
-            const float s = BiasedSigmoid ? 1.0f / (1.0f + exp(-l[e])) + bias[e] : l[e] * logit_scale;
+            const float s = BiasedSigmoid ? 1.0f / (1.0f + exp(-l[e])) + bias[e] : (Bf16Logits ? antfly_route_bf16_value(l[e]) : l[e]) * logit_scale;
             if (s > best || (s == best && e < best_id)) { best = s; best_id = e; }
         }
         antfly_route_best(best, best_id);
@@ -12366,11 +12371,15 @@ static __device__ __forceinline__ void antfly_route_reduce_value(const float *ro
 #undef thread_uint
 extern "C" __global__ void antfly_route_select_softmax(const float *logits, const float *bias, const float *expert_scale, unsigned int *ids, float *weights, unsigned int rows, unsigned int experts, unsigned int top_k, float logit_scale, float route_scale) {
     if (blockIdx.x >= rows || top_k == 0u || top_k > 8u || top_k > experts) return;
-    antfly_route_select_row<false>(logits, bias, expert_scale, ids, weights, blockIdx.x, experts, top_k, logit_scale, route_scale, threadIdx.x & 31u);
+    antfly_route_select_row<false, false>(logits, bias, expert_scale, ids, weights, blockIdx.x, experts, top_k, logit_scale, route_scale, threadIdx.x & 31u);
 }
 extern "C" __global__ void antfly_route_select_biased_sigmoid(const float *logits, const float *bias, const float *expert_scale, unsigned int *ids, float *weights, unsigned int rows, unsigned int experts, unsigned int top_k, float logit_scale, float route_scale) {
     if (blockIdx.x >= rows || top_k == 0u || top_k > 8u || top_k > experts) return;
-    antfly_route_select_row<true>(logits, bias, expert_scale, ids, weights, blockIdx.x, experts, top_k, logit_scale, route_scale, threadIdx.x & 31u);
+    antfly_route_select_row<true, false>(logits, bias, expert_scale, ids, weights, blockIdx.x, experts, top_k, logit_scale, route_scale, threadIdx.x & 31u);
+}
+extern "C" __global__ void antfly_route_select_softmax_bf16_logits(const float *logits, const float *bias, const float *expert_scale, unsigned int *ids, float *weights, unsigned int rows, unsigned int experts, unsigned int top_k, float logit_scale, float route_scale) {
+    if (blockIdx.x >= rows || top_k == 0u || top_k > 8u || top_k > experts) return;
+    antfly_route_select_row<false, true>(logits, bias, expert_scale, ids, weights, blockIdx.x, experts, top_k, logit_scale, route_scale, threadIdx.x & 31u);
 }
 extern "C" __global__ void antfly_route_reduce(const float *route_output, const float *weights, float *output, unsigned int rows, unsigned int top_k, unsigned int dim) {
     antfly_route_reduce_value(route_output, weights, nullptr, nullptr, output, rows, top_k, dim, blockIdx.x * blockDim.x + threadIdx.x);
@@ -13995,7 +14004,7 @@ extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w
     const unsigned char* weight_up,
     unsigned int activation
 ) {
-// quant-kernel-codegen:begin cuda e4b ffn single (do not edit; run: zig build quant-kernel-codegen -- --write)
+// tile-codegen:begin quant_cuda.gated_pair_q8_1.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 const unsigned int group_cols = 4u;
 const unsigned int groups_per_wave = 4u;
 const unsigned int waves = 2u;
@@ -14076,7 +14085,7 @@ if (warp == 0u) {
 float x = activated[lane];
 antfly_q8_1_store_block(dst_q8 + global_q8_out_block * 36u, lane, x);
 }
-// quant-kernel-codegen:end cuda e4b ffn single
+// tile-codegen:end quant_cuda.gated_pair_q8_1.0 family
 }
 
 extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows2(
@@ -14087,7 +14096,7 @@ extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w
     unsigned int rows,
     unsigned int activation
 ) {
-// quant-kernel-codegen:begin cuda e4b ffn pair (do not edit; run: zig build quant-kernel-codegen -- --write)
+// tile-codegen:begin quant_cuda.gated_pair_q8_1.1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 const unsigned int group_cols = 4u;
 const unsigned int groups_per_wave = 4u;
 const unsigned int waves = 2u;
@@ -14205,7 +14214,7 @@ unsigned int row = row0 + warp;
 float x = activated[warp][lane];
 antfly_q8_1_store_block(dst_q8 + (row * out_row_blocks + q8_out_block) * 36u, lane, x);
 }
-// quant-kernel-codegen:end cuda e4b ffn pair
+// tile-codegen:end quant_cuda.gated_pair_q8_1.1 family
 }
 
 extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows4(
@@ -14216,7 +14225,7 @@ extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w
     unsigned int rows,
     unsigned int activation
 ) {
-// quant-kernel-codegen:begin cuda e4b ffn columns_first (do not edit; run: zig build quant-kernel-codegen -- --write)
+// tile-codegen:begin quant_cuda.gated_pair_q8_1.2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 const unsigned int group_cols = 4u;
 const unsigned int groups_per_wave = 4u;
 const unsigned int waves = 2u;
@@ -14333,7 +14342,7 @@ unsigned int row = row_base + warp;
 float x = activated[warp][lane];
 antfly_store_q8_1_zero_sum_warp(dst_q8, row, out_row_blocks, q8_out_block, lane, x);
 }
-// quant-kernel-codegen:end cuda e4b ffn columns_first
+// tile-codegen:end quant_cuda.gated_pair_q8_1.2 family
 }
 
 extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows8_c2(
@@ -14344,7 +14353,7 @@ extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w
     unsigned int rows,
     unsigned int activation
 ) {
-// quant-kernel-codegen:begin cuda e4b ffn rows_first (do not edit; run: zig build quant-kernel-codegen -- --write)
+// tile-codegen:begin quant_cuda.gated_pair_q8_1.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 const unsigned int group_cols = 2u;
 const unsigned int groups_per_wave = 4u;
 const unsigned int waves = 4u;
@@ -14445,7 +14454,7 @@ unsigned int row = row_base + warp;
 float x = activated[warp][lane];
 antfly_store_q8_1_zero_sum_warp(dst_q8, row, out_row_blocks, q8_out_block, lane, x);
 }
-// quant-kernel-codegen:end cuda e4b ffn rows_first
+// tile-codegen:end quant_cuda.gated_pair_q8_1.3 family
 }
 
 extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w5_e4b_ffn_rows16_c1(
@@ -14456,7 +14465,7 @@ extern "C" __global__ void antfly_linear_q4_0_pair_activation_q8_1_q8_1_tile32_w
     unsigned int rows,
     unsigned int activation
 ) {
-// quant-kernel-codegen:begin cuda e4b ffn packed_weights_first (do not edit; run: zig build quant-kernel-codegen -- --write)
+// tile-codegen:begin quant_cuda.gated_pair_q8_1.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 const unsigned int groups_per_wave = 4u;
 const unsigned int warps_per_group = 4u;
 const unsigned int waves = 8u;
@@ -14561,7 +14570,7 @@ unsigned int row = row_base + warp;
 float x = activated[warp][lane];
 antfly_q8_1_store_block(dst_q8 + (row * out_row_blocks + q8_out_block) * 36u, lane, x);
 }
-// quant-kernel-codegen:end cuda e4b ffn packed_weights_first
+// tile-codegen:end quant_cuda.gated_pair_q8_1.4 family
 }
 
 // tile-codegen:begin projection.direct.12 family (do not edit; run: zig build tile-kernel-codegen -- --write)
@@ -17572,7 +17581,7 @@ extern "C" __global__ void antfly_bf16_to_f16_in_place(unsigned short* data, uns
 }
 // tile-codegen:end tensor.layout.direct.44 family
 
-// quant-kernel-codegen:begin generated CUDA promoted matmul kernels (do not edit; run: zig build quant-kernel-codegen -- --write)
+// tile-codegen:begin quant_cuda.q4_0_projection_rows family (do not edit; run: zig build tile-kernel-codegen -- --write)
 // One of two 16-value contributions for a Q4_0/Q8_1 block. Keeping Q4
 // nibbles unsigned removes four packed-byte centering instructions; each
 // contribution applies half of the block-wide -8*sum correction.
@@ -17986,9 +17995,9 @@ extern "C" __global__ void antfly_q4_0_down_q8_1_mmv_v1(ANTFLY_Q4_Q8_DOWN_PARAMS
     antfly_q4_q8_down<256u, 4u, antfly_q8_legacy>(ANTFLY_Q4_Q8_DOWN_ARGS);
 }
 
-// quant-kernel-codegen:end generated CUDA promoted matmul kernels
+// tile-codegen:end quant_cuda.q4_0_projection_rows family
 
-// quant-kernel-codegen:begin generated CUDA runtime-wired dev matmul candidates (do not edit; run: zig build quant-kernel-codegen -- --write)
+// tile-codegen:begin quant_cuda.q4_0_q8_1_candidates family (do not edit; run: zig build tile-kernel-codegen -- --write)
 // Runtime-owned llama.cpp CUDA block_q8_1 support; generated, never hand-edited.
 
 extern "C" __global__ void antfly_quantize_f32_ggml_q8_1_rows_v1(
@@ -18332,7 +18341,9 @@ extern "C" __global__ void antfly_q4_0_q8_1_argmax_rows_stage1_tile8_v1(
     partial_values[global_tile] = best_value;
     partial_indices[global_tile] = best_index;
 }
+// tile-codegen:end quant_cuda.q4_0_q8_1_candidates family
 
+// quant-kernel-codegen:begin generated CUDA runtime-wired dev matmul candidates (do not edit; run: zig build quant-kernel-codegen -- --write)
 // Opt-in runtime-wired generated CUDA matmul candidate from graph/quant_kernel_compiler.zig.
 // kernel_id=antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1 plan_id=cuda/q6_k/rows_1/argmax/mmv
 static __device__ __forceinline__ int antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1_q6_k_pack4(

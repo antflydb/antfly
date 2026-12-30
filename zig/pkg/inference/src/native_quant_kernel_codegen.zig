@@ -15,23 +15,10 @@
 
 const std = @import("std");
 const quant_kernel_compiler = @import("graph/quant_kernel_compiler.zig");
-const cuda_ffn_renderer = @import("graph/quant_kernel_cuda_ffn_renderer.zig");
 const cuda_renderer = @import("graph/quant_kernel_cuda_renderer.zig");
-const cpu_q8_renderer = @import("graph/quant_kernel_cpu_q8_renderer.zig");
-const cpu_k_projection_renderer = @import("graph/quant_kernel_cpu_k_projection_renderer.zig");
 const source_regions = @import("graph/quant_kernel_source_regions.zig");
-const gpu_training_renderer = @import("graph/quant_kernel_gpu_training_attention_renderer.zig");
-const gpu_operator_renderer = @import("graph/quant_kernel_gpu_operator_renderer.zig");
-const metal_attention_phases = @import("graph/quant_kernel_metal_attention_phases.zig");
-const metal_param_abi = @import("graph/quant_kernel_metal_param_abi.zig");
+const metal_param_abi = @import("antfly_tile").metal_param_abi;
 const wgsl_renderer = @import("graph/quant_kernel_wgsl_renderer.zig");
-const cpu_activation_renderer = @import("graph/quant_kernel_cpu_activation_pipeline_renderer.zig");
-const cpu_q8_dot_renderer = @import("graph/quant_kernel_cpu_q8_dot_renderer.zig");
-const cpu_panel_dot_renderer = @import("graph/quant_kernel_cpu_panel_dot_renderer.zig");
-const cpu_legacy_renderer = @import("graph/quant_kernel_cpu_legacy_renderer.zig");
-const cpu_grouped_renderer = @import("graph/quant_kernel_cpu_grouped_renderer.zig");
-const cpu_renderer = @import("graph/quant_kernel_cpu_renderer.zig");
-const cpu_schedule_renderer = @import("graph/quant_kernel_cpu_schedule_renderer.zig");
 const quant_kernel_compiler_renderer = @import("graph/quant_kernel_metal_renderer.zig");
 const quant_kernel_model_catalog = @import("graph/quant_kernel_model_catalog.zig");
 
@@ -175,13 +162,6 @@ const cuda_runtime_source_path = "src/ops/cuda/artifacts/inference_cuda_kernels.
 const cuda_shared_helpers_begin = "// quant-kernel-codegen:begin shared CUDA helpers (do not edit; run: zig build quant-kernel-codegen -- --write)";
 const cuda_shared_helpers_end = "// quant-kernel-codegen:end shared CUDA helpers";
 
-const cuda_production_matmul_begin = "// quant-kernel-codegen:begin generated CUDA promoted matmul kernels (do not edit; run: zig build quant-kernel-codegen -- --write)";
-const cuda_production_matmul_end = "// quant-kernel-codegen:end generated CUDA promoted matmul kernels";
-
-const cpu_source_owner_types = cpu_renderer.owners ++
-    .{ cpu_renderer.Q6ProjectionOwner, cpu_renderer.Q8KProjectionOwner } ++
-    cpu_renderer.q4_triple_owners ++ cpu_schedule_renderer.owners ++
-    cpu_grouped_renderer.owners ++ cpu_k_projection_renderer.owners ++ cpu_q8_renderer.owners ++ cpu_legacy_renderer.owners ++ cpu_panel_dot_renderer.owners ++ cpu_q8_dot_renderer.owners ++ cpu_activation_renderer.owners;
 const NativeSourceOwner = struct {
     begin: []const u8,
     render: *const fn (std.mem.Allocator) anyerror![]u8,
@@ -200,33 +180,24 @@ fn nativeSourceOwners(comptime owner_types: anytype) [owner_types.len]NativeSour
     for (owner_types, 0..) |Owner, index| result[index] = nativeSourceOwner(Owner.begin, Owner.end, Owner.render);
     return result;
 }
-const cpu_source_owners = nativeSourceOwners(cpu_source_owner_types);
-const metal_source_owners = nativeSourceOwners(.{ gpu_operator_renderer.owners[0], metal_attention_phases.Owner } ++ gpu_training_renderer.metal_owners) ++ [_]NativeSourceOwner{
+const metal_source_owners = [_]NativeSourceOwner{
     .{ .begin = metal_runtime_region_begin_marker, .render = quant_kernel_compiler.renderMetalRuntimeQuantRegion, .split = splitMetalRuntimeRegion, .validate = checkMetalRuntimeExternalHelpers },
     nativeSourceOwner("           // quant-kernel-codegen:begin compatibility Metal attention (do not edit; run: zig build quant-kernel-codegen -- --write)", "           // quant-kernel-codegen:end compatibility Metal attention", quant_kernel_compiler.renderMetalRuntimeCompatibilityAttentionRegion),
-    .{ .begin = metal_launch_region_begin_marker, .render = quant_kernel_compiler.renderMetalLaunchShapeRegion, .split = splitMetalLaunchRegion },
 };
-const cuda_boundary_source_owners = nativeSourceOwners(.{gpu_operator_renderer.owners[1]});
-const cuda_training_source_owners = nativeSourceOwners(gpu_training_renderer.cuda_owners);
 fn validateCudaAttentionHelpers(_: std.mem.Allocator, split: SourceRegion) !void {
     try quant_kernel_compiler.validateCudaRuntimeAttentionExternalHelpers(split.prefix);
 }
 fn validateCudaDevMatmulHelpers(_: std.mem.Allocator, split: SourceRegion) !void {
     try quant_kernel_compiler.validateCudaRuntimeDevMatmulExternalHelpers(split.prefix);
 }
-const cuda_runtime_source_owners = nativeSourceOwners(cuda_ffn_renderer.owners) ++ [_]NativeSourceOwner{
+const cuda_runtime_source_owners = [_]NativeSourceOwner{
     nativeSourceOwner(cuda_shared_helpers_begin, cuda_shared_helpers_end, cuda_renderer.renderRuntimeSharedHelpers),
-    nativeSourceOwner("// quant-kernel-codegen:begin Q4 Q8 packed-pair dot (do not edit; run: zig build quant-kernel-codegen -- --write)", "// quant-kernel-codegen:end Q4 Q8 packed-pair dot", cuda_renderer.renderQ4Q8PackedPairHelper),
-    nativeSourceOwner(cuda_production_matmul_begin, cuda_production_matmul_end, quant_kernel_compiler.renderCudaRuntimeProductionMatmulRegion),
     .{ .begin = cuda_runtime_attention_region_begin_marker, .render = quant_kernel_compiler.renderCudaRuntimeAttentionRegion, .split = splitCudaRuntimeAttentionRegion, .validate = validateCudaAttentionHelpers },
     .{ .begin = cuda_runtime_dev_matmul_region_begin_marker, .render = quant_kernel_compiler.renderCudaRuntimeDevMatmulRegion, .split = splitCudaRuntimeDevMatmulRegion, .validate = validateCudaDevMatmulHelpers },
 };
 const native_source_files = [_]struct { path: []const u8, owners: []const NativeSourceOwner }{
     .{ .path = "src/ops/cuda/artifacts/inference_cuda_kernels.cu", .owners = &cuda_runtime_source_owners },
-    .{ .path = "src/ops/native_compute.zig", .owners = &cpu_source_owners },
     .{ .path = "src/backends/metal_kernels.m", .owners = &metal_source_owners },
-    .{ .path = "src/ops/cuda/kernels/ragged_boundary_programs.cuh", .owners = &cuda_boundary_source_owners },
-    .{ .path = "src/ops/cuda/kernels/relative_attention_training.cuh", .owners = &cuda_training_source_owners },
 };
 fn nativeOwnedRegionCount() usize {
     var count: usize = 0;
@@ -269,7 +240,22 @@ fn renderOwnershipInventory(allocator: std.mem.Allocator) ![]u8 {
         errdefer allocator.free(hash);
         try entries.append(allocator, .{ .family_region = file.path, .output = file.path, .bytes = file.data.len, .sha256 = hash, .owner = .generated_file });
     }
-    return inventory.render(allocator, &@import("tile/families.zig").regions, entries.items);
+    const tile_rendered = try @import("tile/codegen_main.zig").renderedFiles(allocator);
+    defer {
+        for (tile_rendered) |file| allocator.free(file.data);
+        allocator.free(tile_rendered);
+    }
+    for (tile_rendered) |file| {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(file.data, &digest, .{});
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        const hash = try allocator.dupe(u8, &hex);
+        errdefer allocator.free(hash);
+        try entries.append(allocator, .{ .family_region = file.path, .output = file.path, .bytes = file.data.len, .sha256 = hash, .owner = .generated_file });
+    }
+    const tile_regions = try @import("tile/families.zig").allRegions(allocator);
+    defer @import("tile/families.zig").freeRegions(allocator, tile_regions);
+    return inventory.render(allocator, tile_regions, entries.items);
 }
 
 fn processNativeOwnedSources(allocator: std.mem.Allocator, io: std.Io, write: bool) !void {
@@ -374,19 +360,6 @@ fn cudaRuntimeDevMatmulRegionIsCurrent(contents: []const u8, expected: []const u
     return std.mem.eql(u8, split.region, expected);
 }
 
-// The generated launch-shape table + lookup in metal_kernels.m lives between
-// these markers (file scope, no indentation). Rendered from the compiler's
-// metal_production_schedules table.
-const metal_launch_region_begin_marker = "// quant-kernel-codegen:begin generated launch-shape table (do not edit; run: zig build quant-kernel-codegen -- --write)";
-const metal_launch_region_end_marker = "// quant-kernel-codegen:end generated launch-shape table";
-
-fn splitMetalLaunchRegion(contents: []const u8) !SourceRegion {
-    return splitSourceRegion(contents, metal_launch_region_begin_marker, metal_launch_region_end_marker) catch |err| switch (err) {
-        error.SourceRegionMarkerDuplicate => error.MetalLaunchRegionMarkerDuplicate,
-        else => error.MetalLaunchRegionMarkerMissing,
-    };
-}
-
 fn parseMode(args: []const []const u8) !Mode {
     return (try parseOptions(args)).mode;
 }
@@ -426,8 +399,7 @@ fn printUsage() void {
 fn generatedFiles(allocator: std.mem.Allocator) ![]GeneratedFile {
     try quant_kernel_compiler.validateGeneratedArtifactRegistry();
     const source_count = generatedSourceFileCount();
-    const wgsl_count = wgsl_renderer.formats.len * 2;
-    const files = try allocator.alloc(GeneratedFile, source_count + 5 + wgsl_count);
+    const files = try allocator.alloc(GeneratedFile, source_count + 4);
     @memset(files, .{ .path = "", .data = "" });
     errdefer freeGeneratedFiles(allocator, files);
     var index: usize = 0;
@@ -441,8 +413,7 @@ fn generatedFiles(allocator: std.mem.Allocator) ![]GeneratedFile {
         index += 1;
     }
     if (index != source_count) return error.GeneratedQuantKernelSourceCountMismatch;
-    files[index] = .{ .path = metal_param_abi.header_path, .data = try metal_param_abi.renderHeader(allocator), .owned = true };
-    var manifest_index = index + 1;
+    var manifest_index = index;
     files[manifest_index] = .{
         .path = quant_kernel_compiler.first_spec_manifest_path,
         .data = try quant_kernel_compiler.specManifestJson(allocator),
@@ -467,12 +438,6 @@ fn generatedFiles(allocator: std.mem.Allocator) ![]GeneratedFile {
         .owned = true,
     };
     manifest_index += 1;
-    inline for (wgsl_renderer.formats) |format| {
-        inline for (.{ wgsl_renderer.Kind.gemm, .mmv }) |kind| {
-            files[manifest_index] = .{ .path = wgsl_renderer.path(format, kind), .data = try wgsl_renderer.render(allocator, format, kind), .owned = true };
-            manifest_index += 1;
-        }
-    }
     return files;
 }
 
@@ -826,30 +791,8 @@ test "quant kernel codegen CUDA dev matmul runtime region matches the checked-in
     const split = try splitCudaRuntimeDevMatmulRegion(contents);
     try std.testing.expectEqualStrings(expected, split.region);
     try quant_kernel_compiler.validateCudaRuntimeDevMatmulExternalHelpers(split.prefix);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, expected, "extern \"C\" __global__ void antfly_q4_0_q8_1_argmax_rows_stage1_tile8_v1("));
-}
-
-test "quant kernel codegen splits the Metal launch-shape region on marker lines" {
-    const contents = "prefix\n" ++
-        metal_launch_region_begin_marker ++ "\n" ++
-        "static const int x = 1;\n" ++
-        metal_launch_region_end_marker ++ "\n" ++
-        "suffix\n";
-    const split = try splitMetalLaunchRegion(contents);
-    try std.testing.expectEqualStrings("static const int x = 1;\n", split.region);
-    try std.testing.expect(std.mem.startsWith(u8, split.suffix, metal_launch_region_end_marker));
-    try std.testing.expectError(error.MetalLaunchRegionMarkerMissing, splitMetalLaunchRegion("no markers"));
-    try std.testing.expectError(error.MetalLaunchRegionMarkerDuplicate, splitMetalLaunchRegion(contents ++ metal_launch_region_begin_marker ++ "\n"));
-    try std.testing.expectError(error.MetalLaunchRegionMarkerDuplicate, splitMetalLaunchRegion(metal_launch_region_end_marker ++ "\n" ++ contents));
-}
-
-test "quant kernel codegen Metal launch-shape region matches the checked-in runtime source" {
-    const expected = try quant_kernel_compiler.renderMetalLaunchShapeRegion(std.testing.allocator);
-    defer std.testing.allocator.free(expected);
-    const contents = try readMetalRuntimeSource(std.testing.allocator, std.testing.io);
-    defer std.testing.allocator.free(contents);
-    const split = try splitMetalLaunchRegion(contents);
-    try std.testing.expectEqualStrings(expected, split.region);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, expected, "extern \"C\" __global__ void antfly_q6_k_q8_1_argmax_rows1_k2560_tile8_v1("));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, expected, "antfly_q4_0_"));
 }
 
 test "quant kernel codegen defaults to check mode" {
@@ -878,9 +821,10 @@ test "quant kernel codegen sources map to compiler artifacts" {
     const sources = try generatedFiles(std.testing.allocator);
     defer freeGeneratedFiles(std.testing.allocator, sources);
 
-    // The header and four manifests follow the sources; the WGSL kernels trail them.
-    try std.testing.expectEqual(generatedSourceFileCount() + 5 + wgsl_renderer.formats.len * 2, sources.len);
-    const manifests = sources[generatedSourceFileCount() + 1 ..][0..4];
+    // The four manifests follow the sources. The Metal parameter header and the
+    // WGSL kernels are written by tile-kernel-codegen.
+    try std.testing.expectEqual(generatedSourceFileCount() + 4, sources.len);
+    const manifests = sources[generatedSourceFileCount()..][0..4];
     for (quant_kernel_compiler.first_generated_artifacts, sources[0..quant_kernel_compiler.first_generated_artifacts.len]) |artifact, source| {
         try std.testing.expectEqualStrings(artifact.source_path, source.path);
         try std.testing.expect(source.data.len != 0);
@@ -1044,8 +988,8 @@ test "quant kernel codegen emits a self-contained microkernel source per microke
             },
         }
     }
-    // The manifests follow the header.
-    try std.testing.expectEqualStrings(quant_kernel_compiler.first_spec_manifest_path, sources[generatedSourceFileCount() + 1].path);
+    // The manifests follow the sources.
+    try std.testing.expectEqualStrings(quant_kernel_compiler.first_spec_manifest_path, sources[generatedSourceFileCount()].path);
 }
 
 test "quant kernel codegen resolves package-root source paths" {
@@ -1115,16 +1059,4 @@ test "quant kernel codegen shared CUDA helper region fails closed and owns each 
         defer std.testing.allocator.free(source);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, contents, source));
     }
-}
-
-test "quant kernel codegen owns the promoted CUDA matmul bodies without source drift" {
-    const contents = try readCudaRuntimeSource(std.testing.allocator, std.testing.io);
-    defer std.testing.allocator.free(contents);
-    const split = try splitSourceRegion(contents, cuda_production_matmul_begin, cuda_production_matmul_end);
-    const expected = try quant_kernel_compiler.renderCudaRuntimeProductionMatmulRegion(std.testing.allocator);
-    defer std.testing.allocator.free(expected);
-    try std.testing.expectEqualStrings(expected, split.region);
-    try std.testing.expectEqual(@as(usize, 5), std.mem.count(u8, split.region, "extern \"C\" __global__ void"));
-    try std.testing.expect(std.mem.indexOf(u8, split.region, "antfly_q4_0_mmv_f32_v1(") != null);
-    try std.testing.expect(std.mem.indexOf(u8, split.region, "antfly_q4_0_down_q8_1_mmv_v1(") != null);
 }

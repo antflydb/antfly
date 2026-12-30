@@ -29,7 +29,7 @@ const compute_factory = @import("backends/compute_factory.zig");
 const native = @import("ops/native_compute.zig");
 const checkpoint = @import("architectures/inkling2_checkpoint.zig");
 const inkling2 = @import("architectures/inkling2_ops.zig");
-const vision_ops = @import("architectures/inkling2_vision_ops.zig");
+const vision_ops = @import("architectures/inkling2_vision.zig");
 const prompt_ops = @import("architectures/inkling2_ops_prompt.zig");
 const dspark = @import("architectures/inkling2_dspark_ops.zig");
 const chat = @import("architectures/inkling2_chat.zig");
@@ -54,7 +54,12 @@ pub const Opened = struct {
             store.deinitOwned();
             allocator.destroy(store);
         }
-        if (comptime build_options.enable_metal) if (self.metal_store) |store| compute_factory.closeMetalWeights(allocator, store);
+        if (comptime build_options.enable_metal) {
+            if (self.metal_store) |store| {
+                compute_factory.closeMetalWeights(allocator, store);
+                allocator.destroy(store);
+            }
+        }
     }
 };
 
@@ -108,6 +113,8 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     var repeat: usize = 1;
     var image_paths: std.ArrayList([]const u8) = .empty;
     defer image_paths.deinit(allocator);
+    var adaptive = false;
+    var allow_mismatch = false;
     var i: usize = 2;
     while (i < args.len) {
         if (std.mem.eql(u8, args[i], "--plan")) {
@@ -122,6 +129,16 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         }
         if (std.mem.eql(u8, args[i], "--no-baseline")) {
             baseline = false;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--allow-mismatch")) {
+            allow_mismatch = true;
+            i += 1;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--adaptive")) {
+            adaptive = true;
             i += 1;
             continue;
         }
@@ -261,7 +278,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         for (0..rounds) |round| {
             for ([_]bool{ false, true }) |drafting| {
                 if (!drafting and !baseline) continue;
-                var g = try generate(cb, plan, allocator, &model, if (drafting) &draft else null, prompt.suffix, max_tokens, turn_end, prefill_rows, speculative_k, rowwise);
+                var g = try generate(cb, plan, allocator, &model, if (drafting) &draft else null, prompt.suffix, max_tokens, turn_end, prefill_rows, speculative_k, rowwise, adaptive);
                 std.debug.print("inkling2-ops: backend={s} plan={} round={d} arm={s} prompt_tokens={d} prefill_s={d:.2} generated={d} decode_s={d:.3} decode_tok_per_s={d:.3} passes={d} proposed={d} accepted={d} acceptance={d:.3} tokens_per_pass={d:.3} draft_s={d:.3} target_s={d:.3}\n", .{
                     @tagName(backend), use_plan,   round,      if (drafting) "dspark" else "greedy",                                                                  prompt.suffix.len,                                                                                      g.prefill_s, g.ids.items.len, g.decode_s, @as(f64, @floatFromInt(g.ids.items.len)) / @max(g.decode_s, 1e-9),
                     g.passes,          g.proposed, g.accepted, if (g.proposed == 0) 0 else @as(f64, @floatFromInt(g.accepted)) / @as(f64, @floatFromInt(g.proposed)), if (g.passes == 0) 0 else @as(f64, @floatFromInt(g.ids.items.len)) / @as(f64, @floatFromInt(g.passes)), g.draft_s,   g.target_s,
@@ -278,7 +295,20 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             if (reference) |r| {
                 const same = std.mem.eql(u32, r.ids.items, speculative.ids.items);
                 std.debug.print("inkling2-ops: round={d} dspark_matches_greedy={}\n", .{ round, same });
-                if (!same) return error.Inkling2SpeculativeMismatch;
+                if (!same) {
+                    const shorter = @min(r.ids.items.len, speculative.ids.items.len);
+                    const first = for (0..shorter) |at| {
+                        if (r.ids.items[at] != speculative.ids.items[at]) break at;
+                    } else shorter;
+                    std.debug.print("inkling2-ops: first difference at token {d}: greedy={d} dspark={d} (lengths {d} and {d})\n", .{
+                        first,
+                        if (first < r.ids.items.len) r.ids.items[first] else 0,
+                        if (first < speculative.ids.items.len) speculative.ids.items[first] else 0,
+                        r.ids.items.len,
+                        speculative.ids.items.len,
+                    });
+                }
+                if (!same and !allow_mismatch) return error.Inkling2SpeculativeMismatch;
             }
         }
         std.debug.print("ids:", .{});
@@ -378,8 +408,9 @@ fn hostLogits(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, logit
 
 /// `--check-rows N`: decode greedily one row a step on one sequence, then
 /// feed the same tokens to a second sequence in steps of up to N rows that
-/// commit varying prefixes, and compare every row's logits with the one-row
-/// step's bit for bit. Prints the first mismatches and a summary.
+/// commit varying prefixes, with other tokens in the rows past each prefix,
+/// and compare every kept row's logits with the one-row step's bit for bit.
+/// Prints the first mismatches and a summary.
 fn checkRows(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, model: *const inkling2.Model, prompt: []const i32, max_tokens: usize, rows: u32) !void {
     const vocab: usize = model.text.unpadded_vocab_size;
     const total = prompt.len + max_tokens;
@@ -420,11 +451,19 @@ fn checkRows(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, model:
     position = 0;
     while (position < tokens.items.len) {
         const take: u32 = @intCast(@min(rows, tokens.items.len - position));
-        var pending = try inkling2.stepRows(cb, allocator, model, &multi, tokens.items[position..][0..take], null);
+        const keep_options = [_]u32{ 1, rows, rows -| 1, rows / 2, 2 };
+        const keep: u32 = @max(1, @min(take, keep_options[pattern % keep_options.len]));
+        pattern += 1;
+        // Rows past the kept prefix carry other tokens, as a rejected
+        // speculative block does: what they leave behind must not reach the
+        // kept rows or later steps.
+        var fed: [inkling2.max_step_rows]u32 = undefined;
+        for (fed[0..take], tokens.items[position..][0..take], 0..) |*t, id, r| t.* = if (r < keep) id else (id + 1 + @as(u32, @intCast(r))) % @as(u32, @intCast(vocab));
+        var pending = try inkling2.stepRows(cb, allocator, model, &multi, fed[0..take], null);
         defer pending.deinit();
         const values = try hostLogits(cb, allocator, pending.logits.?);
         defer allocator.free(values);
-        for (0..take) |r| {
+        for (0..keep) |r| {
             const expected = reference.items[position + r];
             const got = values[r * vocab ..][0..vocab];
             compared_rows += 1;
@@ -443,9 +482,6 @@ fn checkRows(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, model:
             if (best_a != best_b) argmax_mismatches += 1;
             max_diff = @max(max_diff, row_diff);
         }
-        const keep_options = [_]u32{ 1, rows, rows -| 1, rows / 2, 2 };
-        const keep: u32 = @max(1, @min(take, keep_options[pattern % keep_options.len]));
-        pattern += 1;
         try pending.commit(keep);
         position += keep;
     }
@@ -469,6 +505,21 @@ const Generated = struct {
     }
 };
 
+/// Each row's greedy token, chosen on the device where the backend can
+/// (one id a row read back instead of the rows' logits).
+fn bestRows(cb: *const ops.ComputeBackend, allocator: std.mem.Allocator, logits: ops.CT, rows: u32, vocab: usize) ![inkling2.max_step_rows]u32 {
+    var best: [inkling2.max_step_rows]u32 = undefined;
+    if (try cb.argmaxRows(logits, 0, rows, vocab, allocator)) |ids| {
+        defer allocator.free(ids);
+        @memcpy(best[0..rows], ids[0..rows]);
+        return best;
+    }
+    const values = try cb.toFloat32(logits, allocator);
+    defer allocator.free(values);
+    for (best[0..rows], 0..) |*id, r| id.* = greedyRow(values, r, vocab);
+    return best;
+}
+
 fn greedyRow(values: []const f32, row: usize, vocab: usize) u32 {
     const logits = values[row * vocab ..][0..vocab];
     var best: usize = 0;
@@ -484,7 +535,57 @@ fn greedyRow(values: []const f32, row: usize, vocab: usize) u32 {
 /// confirmed prefix and the target's own next token. Without a drafter
 /// every pass is a one-row step. The prompt runs in steps of
 /// `prefill_rows` rows on both arms.
-fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const inkling2.Model, draft: ?*dspark.Draft, prompt: []const i32, max_tokens: usize, turn_end: u32, prefill_rows: u32, k: u32, rowwise: bool) !Generated {
+/// Chooses each pass's proposal count from the measured acceptance and the
+/// measured time of a pass of each size: the count with the most expected
+/// tokens per second, zero (a plain step) when drafting does not pay, with
+/// a two-token probe every sixteen plain steps to keep the estimate fresh.
+const Adaptive = struct {
+    enabled: bool,
+    max_k: u32,
+    acceptance: f64 = 0.6,
+    pass_s: [dspark.proposal_rows + 1]f64 = @splat(0),
+    plain_steps: u32 = 0,
+
+    fn cost(self: *const Adaptive, k: usize) f64 {
+        if (self.pass_s[k] > 0) return self.pass_s[k];
+        const base = if (self.pass_s[0] > 0) self.pass_s[0] else 0.06;
+        return base * (1 + 0.47 * @as(f64, @floatFromInt(k)));
+    }
+
+    fn choose(self: *Adaptive) u32 {
+        if (!self.enabled) return self.max_k;
+        var best: u32 = 0;
+        var best_rate = 1 / self.cost(0);
+        var expected: f64 = 1;
+        var term: f64 = 1;
+        for (1..self.max_k + 1) |k| {
+            term *= self.acceptance;
+            expected += term;
+            const rate = expected / self.cost(k);
+            if (rate > best_rate) {
+                best_rate = rate;
+                best = @intCast(k);
+            }
+        }
+        if (best == 0 and self.plain_steps >= 16) {
+            self.plain_steps = 0;
+            return @min(2, self.max_k);
+        }
+        return best;
+    }
+
+    fn observe(self: *Adaptive, k: usize, accepted: usize, seconds: f64) void {
+        self.pass_s[k] = if (self.pass_s[k] == 0) seconds else 0.7 * self.pass_s[k] + 0.3 * seconds;
+        if (k == 0) {
+            self.plain_steps += 1;
+            return;
+        }
+        const rate = @as(f64, @floatFromInt(accepted)) / @as(f64, @floatFromInt(k));
+        self.acceptance = 0.7 * self.acceptance + 0.3 * rate;
+    }
+};
+
+fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocator: std.mem.Allocator, model: *const inkling2.Model, draft: ?*dspark.Draft, prompt: []const i32, max_tokens: usize, turn_end: u32, prefill_rows: u32, k: u32, rowwise: bool, adaptive_policy: bool) !Generated {
     const vocab: usize = model.text.unpadded_vocab_size;
     const progress = @import("antfly_platform").env.getenvBool("ANTFLY_INKLING2_OPS_PROGRESS");
     const max_rows: u32 = if (draft != null) inkling2.max_step_rows else prefill_rows;
@@ -510,30 +611,38 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
         if (draft) |d| try stageDraft(cb, plan, d, @intCast(position), @intCast(take));
         position += take;
         if (position == prompt.len) {
-            const values = try cb.toFloat32(step.logits.?, allocator);
-            defer allocator.free(values);
-            pending_token = greedyRow(values, take - 1, vocab);
+            const best = try bestRows(cb, allocator, step.logits.?, @intCast(take), vocab);
+            pending_token = best[take - 1];
         }
     }
     const prefilled = now();
     result.prefill_s = @as(f64, @floatFromInt(prefilled - started)) / 1e9;
+    // Eager drafting stages a pass's context and drafts the next block in
+    // one frame (`prepared`).
+    var prepared: u32 = 0;
+    var adapt: Adaptive = .{ .enabled = adaptive_policy and draft != null, .max_k = k };
     outer: while (result.ids.items.len < max_tokens) {
         const remaining = max_tokens - result.ids.items.len;
         tokens[0] = pending_token;
         var rows: usize = 1;
         const pass_started = now();
-        if (draft) |d| if (remaining > 1) {
-            const count: u32 = @intCast(@min(k, remaining - 1));
-            if (plan) |p| {
+        const chosen: u32 = if (prepared != 0) prepared else @intCast(@min(adapt.choose(), remaining -| 1));
+        if (draft) |d| if (remaining > 1 and chosen > 0) {
+            const count: u32 = chosen;
+            if (prepared != 0) {
+                // Drafted at the end of the previous pass.
+            } else if (plan) |p| {
                 // The drafter's block through the plan: its position is the
                 // step value (rotary start, live keys, cache rows).
                 const at: usize = d.position;
                 var attempt: usize = 0;
                 while (true) : (attempt += 1) {
-                    p.beginStepWithExtra(plan_mod.key("inkling2-dspark-propose", &.{count}), at, at + dspark.block_rows, &.{at -| d.window});
+                    // Extra step values: the local layers' first key and
+                    // the anchor's Markov table row.
+                    p.beginStepWithExtra(plan_mod.key("inkling2-dspark-propose", &.{count}), at, at + dspark.block_rows, &.{ at -| d.window, pending_token });
                     var forward = p.backend();
                     const failure: anyerror = blk: {
-                        d.propose(&forward, pending_token, count) catch |err| break :blk err;
+                        d.propose(&forward, cb, pending_token, count) catch |err| break :blk err;
                         p.end() catch |err| break :blk err;
                         break;
                     };
@@ -544,14 +653,17 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
             } else {
                 const framed = try cb.decoderRuntimeBeginFrame();
                 errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
-                try d.propose(cb, pending_token, count);
+                try d.propose(cb, cb, pending_token, count);
                 if (framed) try cb.decoderRuntimeSubmitAndWaitFrame();
             }
-            const proposal = try d.readProposal(cb, count);
-            @memcpy(tokens[1..][0..count], proposal[0..count]);
-            rows += count;
-            result.proposed += count;
+            const drafted = if (prepared != 0) prepared else count;
+            prepared = 0;
+            const proposal = try d.readProposal(cb, drafted);
+            @memcpy(tokens[1..][0..drafted], proposal[0..drafted]);
+            rows += drafted;
+            result.proposed += drafted;
         };
+        var deferred_stage: ?[2]u32 = null;
         const proposed_at = now();
         result.draft_s += @as(f64, @floatFromInt(proposed_at - pass_started)) / 1e9;
         var context_ns: u64 = 0;
@@ -563,31 +675,33 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
             while (kept < rows) {
                 var step = if (plan) |p| try inkling2.stepRowsPlanned(cb, p, allocator, model, &seq, tokens[kept..][0..1], features) else try inkling2.stepRows(cb, allocator, model, &seq, tokens[kept..][0..1], features);
                 defer step.deinit();
-                const values = try cb.toFloat32(step.logits.?, allocator);
-                defer allocator.free(values);
+                const best = try bestRows(cb, allocator, step.logits.?, 1, vocab);
                 try step.commit(1);
                 if (draft) |d| {
                     const staged = now();
                     try stageDraft(cb, plan, d, @intCast(seq.position() - 1), 1);
                     context_ns += now() - staged;
                 }
-                pending_token = greedyRow(values, 0, vocab);
+                pending_token = best[0];
                 kept += 1;
                 if (kept == rows or pending_token != tokens[kept]) break;
             }
         } else {
             var step = if (plan) |p| try inkling2.stepRowsPlanned(cb, p, allocator, model, &seq, tokens[0..rows], features) else try inkling2.stepRows(cb, allocator, model, &seq, tokens[0..rows], features);
             defer step.deinit();
-            const values = try cb.toFloat32(step.logits.?, allocator);
-            defer allocator.free(values);
-            while (kept < rows and greedyRow(values, kept - 1, vocab) == tokens[kept]) kept += 1;
+            const best = try bestRows(cb, allocator, step.logits.?, @intCast(rows), vocab);
+            while (kept < rows and best[kept - 1] == tokens[kept]) kept += 1;
             try step.commit(@intCast(kept));
             if (draft) |d| {
-                const staged = now();
-                try stageDraft(cb, plan, d, @intCast(seq.position() - kept), @intCast(kept));
-                context_ns += now() - staged;
+                if (plan == null) {
+                    deferred_stage = .{ @intCast(seq.position() - kept), @intCast(kept) };
+                } else {
+                    const staged = now();
+                    try stageDraft(cb, plan, d, @intCast(seq.position() - kept), @intCast(kept));
+                    context_ns += now() - staged;
+                }
             }
-            pending_token = greedyRow(values, kept - 1, vocab);
+            pending_token = best[kept - 1];
         }
         result.passes += 1;
         result.accepted += kept - 1;
@@ -598,6 +712,21 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
             try result.ids.append(allocator, t);
             if (t == turn_end or result.ids.items.len == max_tokens) break :outer;
         }
+        if (deferred_stage) |stage| if (draft) |d| {
+            const staged = now();
+            const next_remaining = max_tokens - result.ids.items.len;
+            const framed = try cb.decoderRuntimeBeginFrame();
+            errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
+            try d.stageContext(cb, stage[0], stage[1]);
+            adapt.observe(rows - 1, kept - 1, @as(f64, @floatFromInt(now() - pass_started)) / 1e9);
+            const next: u32 = if (next_remaining > 1) @intCast(@min(adapt.choose(), next_remaining - 1)) else 0;
+            if (next > 0) {
+                prepared = next;
+                try d.propose(cb, cb, pending_token, prepared);
+            }
+            if (framed) try cb.decoderRuntimeSubmitAndWaitFrame();
+            result.draft_s += @as(f64, @floatFromInt(now() - staged)) / 1e9;
+        };
     }
     result.decode_s = @as(f64, @floatFromInt(now() - prefilled)) / 1e9;
     return result;
@@ -606,7 +735,14 @@ fn generate(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, allocat
 /// The drafter's context for `count` committed rows, through the plan when
 /// there is one.
 fn stageDraft(cb: *const ops.ComputeBackend, plan: ?*plan_mod.PlanCompute, d: *dspark.Draft, start: u32, count: u32) !void {
-    const p = plan orelse return d.stageContext(cb, start, count);
+    const p = plan orelse {
+        // One frame for the context's projections rather than one per op.
+        const framed = try cb.decoderRuntimeBeginFrame();
+        errdefer if (framed) cb.decoderRuntimeCancelFrame() catch {};
+        try d.stageContext(cb, start, count);
+        if (framed) try cb.decoderRuntimeSubmitAndWaitFrame();
+        return;
+    };
     var attempt: usize = 0;
     while (true) : (attempt += 1) {
         // `stageContext` advances the draft's position only on success.

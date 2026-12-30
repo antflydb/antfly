@@ -157,7 +157,12 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 			}
 			if unitsArtifact == correctedUnits {
 				body["fields"] = append(body["fields"].([]string), "provenance.ocr_output_quality", "provenance.native_text_diagnostics", "provenance.ocr_trigger_reasons")
-				withGrounding = withGrounding || len(comparisons) != 0 && comparisons[0].previewPage > units && comparisons[0].previewPage <= units+pageSize
+				// A failed window has a mandatory preview. For ordinary
+				// comparisons, inspect the lightweight fields first. Avoid
+				// downloading every sibling's frame on an unrelated review.
+				if len(comparisons) != 0 && comparisons[0].previewPage > units && comparisons[0].previewPage <= units+pageSize {
+					withGrounding = withGrounding || comparisons[0].report != nil || expected == 1
+				}
 				if withGrounding {
 					body["fields"] = append(body["fields"].([]string), "provenance.ocr_rendered_width", "provenance.ocr_rendered_height", "provenance.grounded_page_json")
 				}
@@ -209,6 +214,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 									Reasons  []string `json:"reasons"`
 									Status   string   `json:"status"`
 									Verified bool     `json:"human_verified"`
+									Partial  bool     `json:"partial_review"`
 								} `json:"quality"`
 								Method          string          `json:"method"`
 								Regions         json.RawMessage `json:"text_regions"`
@@ -256,9 +262,11 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 		// depends on a suggestion, reread just this batch under the same
 		// snapshot, before visiting any rows or advancing the cursor.
 		if checkAlternate && !withGrounding {
-			for _, hit := range hits {
+			for offset, hit := range hits {
 				p := hit.Source.Provenance
-				if needsAlternate(p.Method, p.Quality.Status, p.Recovery.Outcome) || needsScanProof(p.Method, p.Quality.Status, p.Trigger) {
+				preview := len(comparisons) != 0 && comparisons[0].previewPage == units+offset+1
+				if preview && (slices.Contains(p.Quality.Reasons, "footer_only") || p.Recovery.Outcome == "review" || p.Method == "ocr_retained") ||
+					needsAlternate(p.Method, p.Quality.Status, p.Recovery.Outcome) || needsScanProof(p.Method, p.Quality.Status, p.Trigger) {
 					fetchAlternate = true
 					break
 				}
@@ -352,7 +360,11 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 				} else if state := p.Status; strings.HasPrefix(state, "pending_") || strings.HasPrefix(state, "failed_") {
 					return 0, fmt.Errorf("%s: incomplete extraction on PDF page %d", id, units+1)
 				} else if expectedPDF != "" && !visual && baseline == nil && unitsArtifact != corpusUnits && p.Attempted != nil {
-					reason = incompleteLiteral(*p.Attempted, p.Tasks.OCR, p.Quality.Status, p.Quality.Reasons)
+					var valid bool
+					reason, valid = literalQuality(*p.Attempted, p.Tasks.OCR, p.Quality.Status, p.Quality.Reasons)
+					if !valid {
+						return 0, fmt.Errorf("%s: incomplete literal OCR on PDF page %d (%s)", id, units+1, reason)
+					}
 				}
 				if !visual && (expectedPDF != "" || len(failedPages) > 0) {
 					if p.Attempted == nil || unit.Text == nil || p.Method == "" || strings.HasPrefix(p.Method, "visual_") {
@@ -373,8 +385,9 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 				if unit.Provenance.Page != units+1 {
 					return 0, fmt.Errorf("%s: expected published PDF page %d, got %d", id, units+1, unit.Provenance.Page)
 				}
+				plain := p.Method == "pdf_text" && p.OCRUsed != nil && !*p.OCRUsed && p.Tasks.Native == "completed"
 				if visit != nil {
-					hybrid := false
+					origin := literalOrigin{nativeText: plain}
 					if baseline != nil && (unitsArtifact == corpusUnits || unitsArtifact == secondaryUnits) && p.Method == "ocr_text" && p.Status == "completed" &&
 						p.Attempted != nil && *p.Attempted && p.OCRUsed != nil && *p.OCRUsed && (p.Tasks.OCR == "completed" || p.Tasks.OCR == "partial") {
 						// A completed legacy read can have a partial quality task.
@@ -382,16 +395,17 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 						text = legacyLiteral(text)
 						for token := range strings.SplitSeq(p.Warning, ";") {
 							if strings.TrimSpace(token) == "ocr_numeric_table_hybrid" {
-								hybrid = true
+								origin.legacyHybrid = true
 								break
 							}
 						}
 					}
-					if err := visit(units+1, text, hybrid); err != nil {
+					if err := visit(units+1, text, origin); err != nil {
 						return 0, err
 					}
 				}
 				var proof reviewProof
+				var primaryIssue string
 				nativeReview := false
 				if unitsArtifact == correctedUnits && baseline == nil {
 					// Older generations may have accepted an invisible text layer.
@@ -411,7 +425,7 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 						reason = "unverified_text_layer"
 					}
 					if reason == "" && expectedPDF != "" && p.Method == "pdf_text" && (p.Native.unverified() || p.Trigger == "unverified_text_layer") &&
-						!(p.Native.unverified() && p.Attempted != nil && *p.Attempted && p.OCRUsed != nil && !*p.OCRUsed &&
+						!(p.Native.corroboratable() && p.Attempted != nil && *p.Attempted && p.OCRUsed != nil && !*p.OCRUsed &&
 							p.Tasks.OCR == "completed" && p.Tasks.Native == "completed" && p.Status == "completed_embedded_preferred" &&
 							needsScanProof(p.Method, p.Quality.Status, p.Trigger) &&
 							p.scanConfirmed(p.Receipt, p.Page, p.Digest, text)) {
@@ -436,35 +450,69 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 						return 0, fmt.Errorf("%s: missing published correction", id)
 					}
 					if len(comparisons) > 0 && comparisons[0].secondary != nil {
-						change, binding, err := comparisons[0].assess(units+1, text)
+						if comparisons[0].previewPage == units+1 && !comparisons[0].report.includes(units+1) {
+							if reason == "footer_only" {
+								proof.Detection = p.reviewDetection()
+							}
+							geometry := pageGeometry{alternateEvidence: p.alternateEvidence, Method: p.Method, Quality: p.Receipt}
+							proof.Suggestions, proof.Retained = geometry.reviewSuggestions(id, units+1), geometry.retainedReading()
+							if proof.Retained != nil && geometry.alternateDisagrees(text) {
+								proof.Retained.Disputed = true
+							}
+						}
+						change, binding, issue, err := comparisons[0].assess(units+1, text, plain)
 						if err != nil {
 							return 0, err
 						}
 						report := comparisons[0].report
+						human := p.Quality.Verified || p.Quality.Partial || slices.Contains(p.Quality.Reasons, "partial_review") || slices.Contains(p.Quality.Reasons, "reviewed_transcript")
 						if report != nil && report.preview != nil && comparisons[0].previewPage == units+1 {
 							// A failure may authorize a repair only. It never passes
 							// through the verification callback or public export.
 							report.preview.comparison, report.preview.change = binding, change
 							report.preview.SolidPanel = solidPanelHint(p.Trigger, text)
 							report.preview.Text = text
-							report.preview.Suggestions = p.reviewCandidates()
-							units++
-							continue
+							report.preview.Suggestions = p.reviewSuggestions(id, units+1)
+							if report.includes(units+1) || !report.canVerifySibling {
+								units++
+								continue
+							}
 						}
 						if report.includes(units + 1) {
+							// The normal failed-page checks above require retained, nonempty
+							// native text. Even additions to that text require separate review.
+							if report.canVerifySibling && (human || issue != "" || text != comparisons[0].primary.pages[units]) {
+								report.canVerifySibling = false
+							}
 							// The terminal failure and a possible loss of literal
 							// evidence are independent. Neither is reviewable until
 							// the failed extraction has been repaired.
 							if report.add != nil {
-								report.add(units+1, "failed_ocr", solidPanelHint(p.Trigger, text))
+								failure := ""
+								if _, newFailure := slices.BinarySearch(comparisons[0].primary.newFailures, units+1); newFailure {
+									failure = "new_ocr_failure"
+								}
+								report.add(units+1, "failed_ocr", solidPanelHint(p.Trigger, text), failure)
 								if change != "" {
-									report.add(units+1, change, false)
+									report.add(units+1, change, false, issue)
 								}
 							}
 							units++
 							continue
 						}
 						proof.Comparison = binding
+						proof.primaryIssue = issue
+						// Keep the warnings and the full two-reference proof for
+						// review. Only a checked v1 reading can proceed without
+						// a new decision. Never infer human approval from it.
+						if comparisons[0].availableV1 {
+							primaryIssue = issue
+						}
+						if comparisons[0].availableV1 && reason == "" && human {
+							return 0, fmt.Errorf("%s: inconsistent review metadata on page %d", id, units+1)
+						}
+						proof.allowMissing = comparisons[0].availableV1 && issue == "" &&
+							proof.Correction == nil && !human
 						if change != "" {
 							proof.Change = change
 							if reason == "" {
@@ -475,10 +523,18 @@ func walkLiteralPages(ctx context.Context, client *http.Client, tableURL, id, so
 				}
 				// A review resolves only the exact disputed evidence the
 				// reviewer saw. Source, stamp and structural checks stay hard.
-				if reason != "" {
+				if reason != "" || proof.allowMissing {
 					blocked := fmt.Errorf("%s: incomplete literal OCR on PDF page %d (%s)", id, units+1, reason)
+					if primaryIssue != "" {
+						blocked = fmt.Errorf("%s: page %d failed v1 comparison (%s)", id, units+1, primaryIssue)
+					} else if reason == "" {
+						blocked = fmt.Errorf("%s: review state on PDF page %d", id, units+1)
+					}
 					attemptedReview := p.Attempted != nil && canVerifyLiteral(*p.Attempted, p.Status, p.Tasks.OCR, p.Quality.Status, text)
-					if review == nil || (!nativeReview && !attemptedReview) {
+					// A listed terminal failure has already passed the manifest,
+					// v1 failure inventory and literal evidence checks above.
+					retained := proof.allowMissing && p.Status == "failed_ocr"
+					if review == nil || (reason != "" && !nativeReview && !attemptedReview && !retained) {
 						return 0, blocked
 					}
 					if attemptedReview && p.Quality.Status == "needs_review" && p.Method != "ocr_retained" {
@@ -577,12 +633,31 @@ var figureMarkup = regexp.MustCompile(`(?i)</?(figure|img)\b|!\[image(:| (descri
 
 // Match Antfly's unverified_text_layer for pre-upgrade publications.
 type nativeLayer struct {
-	Policy    string                            `json:"policy"`
-	Coverage  string                            `json:"semantic_coverage"`
-	HasVisual bool                              `json:"has_nontext_visual"`
-	Invisible uint64                            `json:"invisible_runs"`
-	Runs      uint64                            `json:"source_run_count"`
-	Glyphs    struct{ Direct, Fallback uint64 } `json:"glyph_mappings"`
+	Complete     bool                                          `json:"extraction_complete"`
+	Emitted      uint64                                        `json:"emitted_run_count"`
+	Incomplete   bool                                          `json:"actual_text_incomplete"`
+	Unrendered   bool                                          `json:"has_unrendered_annotations"`
+	Outline      bool                                          `json:"outline_fallback"`
+	Outside      uint64                                        `json:"outside_page_runs"`
+	OutsideSpans uint64                                        `json:"outside_page_spans"`
+	Unaligned    uint64                                        `json:"unaligned_runs"`
+	Unordered    uint64                                        `json:"unsupported_ordering_runs"`
+	Unpositioned uint64                                        `json:"unpositioned_spans"`
+	Policy       string                                        `json:"policy"`
+	Coverage     string                                        `json:"semantic_coverage"`
+	HasVisual    bool                                          `json:"has_nontext_visual"`
+	Invisible    uint64                                        `json:"invisible_runs"`
+	Runs         uint64                                        `json:"source_run_count"`
+	Glyphs       struct{ Direct, Fallback, Unresolved uint64 } `json:"glyph_mappings"`
+}
+
+// A legacy suspect layer stays flagged even if it could never have
+// qualified for a fresh proof. Match pdf_corroboration.eligible for
+// the narrower set allowed to clear that flag.
+func (l *nativeLayer) corroboratable() bool {
+	return l.unverified() && l.Complete && !l.Incomplete && !l.Unrendered && !l.Outline &&
+		l.Outside == 0 && l.OutsideSpans == 0 && l.Unaligned == 0 && l.Unordered == 0 && l.Unpositioned == 0 &&
+		l.Emitted == l.Runs && l.Invisible <= l.Runs && l.Glyphs.Unresolved == 0
 }
 
 func (l *nativeLayer) unverified() bool {
@@ -667,27 +742,50 @@ func (g alternateEvidence) scanConfirmed(raw string, page int, pdf, text string)
 // Earlier readers also marked risky transcripts completed. Use the independent
 // quality reasons for those generations. Visual-only defects do not invalidate text.
 func incompleteLiteral(attempted bool, task, quality string, reasons []string) string {
+	reason, _ := literalQuality(attempted, task, quality, reasons)
+	return reason
+}
+
+// Only recognized warnings can be advisory or resolved by attestation.
+// Invalid task state and malformed quality metadata invalidate the page.
+func literalQuality(attempted bool, task, quality string, reasons []string) (string, bool) {
 	if attempted && task != "completed" && task != "partial" {
-		return "missing or incomplete OCR task"
+		return "missing or incomplete OCR task", false
 	}
 	if !attempted && task != "" && task != "not_applicable" && task != "unknown" {
-		return "inconsistent OCR task"
+		return "inconsistent OCR task", false
 	}
 	if quality == "failed" || quality == "unresolved" {
-		return "unresolved page quality"
+		return "unresolved page quality", false
 	}
 	if quality == "needs_review" {
+		// Only an explicitly visual-only flag can pass without a literal
+		// decision. Keep unknown reason strings out of the public export
+		// and the reviewer journal, including when a known flag comes first.
+		if len(reasons) == 0 {
+			return "unspecified literal review", false
+		}
+		first := ""
 		for _, reason := range reasons {
 			switch reason {
-			case "unverified_text_layer", "reviewed_transcript", "redaction_marker", "low_confidence", "literal_disagreement", "footer_only", "garbled_text", "table_fragment", "uncovered_text_regions", "identifier_disagreement", "identifier_unverified", "missing_contact_labels", "partial_review":
-				return reason
+			case "invalid_visual_geometry":
+				continue
+			case "unverified_text_layer", "reviewed_transcript", "redaction_marker", "low_confidence", "literal_disagreement", "footer_only", "garbled_text", "table_fragment", "uncovered_text_regions", "identifier_disagreement", "identifier_unverified", "missing_contact_labels", "partial_review", "generated_figure":
+				if first == "" {
+					first = reason
+				}
+			default:
+				return "unsupported literal review", false
 			}
+		}
+		if first != "" {
+			return first, true
 		}
 	}
 	if task == "partial" {
-		return "partial OCR task"
+		return "partial OCR task", true
 	}
-	return ""
+	return "", true
 }
 
 // Only the native router can record this hint, after checking the solid
@@ -713,8 +811,28 @@ func solidPanelHint(trigger, text string) bool {
 	return box[0] == 0 && box[1] > 0 && box[2] >= 512 && box[3] >= 512 && box[1]+(box[2]+3)/4 == box[3] && box[2]*box[3] <= 4*1024*1024
 }
 
+func standaloneDescription(text string) bool {
+	if !strings.Contains(text, "![") {
+		return false
+	}
+	for len(text) > 0 {
+		line := text
+		text = ""
+		if i := strings.IndexAny(line, "\r\n"); i >= 0 {
+			line, text = line[:i], line[i+1:]
+		}
+		if strings.HasPrefix(strings.TrimSpace(line), "![") {
+			return true
+		}
+	}
+	return false
+}
+
 func candidateEvidence(id string, page int, text string) error {
-	if figureMarkup.MatchString(text) {
+	// Grounded readers also emit bare ![description] lines without a
+	// Markdown target or an "Image" prefix. These cannot supply literal
+	// evidence. Keep inline punctuation and legacy source readings intact.
+	if figureMarkup.MatchString(text) || standaloneDescription(text) {
 		return fmt.Errorf("%s: generated figure in literal PDF text on page %d", id, page)
 	}
 	parts := stampedWindow.FindStringSubmatch(id)

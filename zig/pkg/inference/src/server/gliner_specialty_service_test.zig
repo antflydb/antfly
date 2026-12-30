@@ -484,21 +484,27 @@ fn qualify(comptime profile: qualification.Profile, comptime backend: Backend) !
 }
 
 test "GLiNER specialty PII public HTTP native" {
+    try built_architectures.skipUnless(.gliner);
     try qualify(.pii, .native);
 }
 test "GLiNER specialty PII public HTTP CUDA" {
+    try built_architectures.skipUnless(.gliner);
     try qualify(.pii, .cuda);
 }
 test "GLiNER specialty PII public HTTP Metal" {
+    try built_architectures.skipUnless(.gliner);
     try qualify(.pii, .metal);
 }
 test "GLiNER specialty GLiGuard public HTTP native" {
+    try built_architectures.skipUnless(.gliner);
     try qualify(.gliguard, .native);
 }
 test "GLiNER specialty GLiGuard public HTTP CUDA" {
+    try built_architectures.skipUnless(.gliner);
     try qualify(.gliguard, .cuda);
 }
 test "GLiNER specialty GLiGuard public HTTP Metal" {
+    try built_architectures.skipUnless(.gliner);
     try qualify(.gliguard, .metal);
 }
 
@@ -549,8 +555,12 @@ fn qualifyPrivacyWindowBatches(comptime backend: Backend) !void {
 }
 
 test "privacy windowed PII physical batches Metal" {
+    try built_architectures.skipUnless(.gliner);
     try qualifyPrivacyWindowBatches(.metal);
 }
 test "privacy windowed PII physical batches CUDA" {
+    try built_architectures.skipUnless(.gliner);
     try qualifyPrivacyWindowBatches(.cuda);
 }
+
+const built_architectures = @import("../architectures/built.zig");

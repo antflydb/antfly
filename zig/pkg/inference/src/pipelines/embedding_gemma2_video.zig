@@ -1221,6 +1221,7 @@ pub const ContainerInput = union(enum) {
     }
 };
 test "gemma4 video container routing checks cancellation while scanning top-level boxes" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Cancel = struct {
         calls: usize = 0,
         fn check(raw: ?*const anyopaque) !void {
@@ -1457,6 +1458,7 @@ pub const PixelInspection = struct {
 };
 
 test "embeddinggemma2 video sampling variants retain the clip index and match independent plans" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const window: Sampling = .{ .timestamps = .{ .max_frames = 2 } };
     inline for (.{ "codecs/h264.mp4", "h264-paff-adaptive-packets-8-1.mp4", "codecs/hevc-hvc1.mp4", "codecs/av1.mp4", "vp9.webm", "closed.ts" }) |fixture| {
         const bytes = @embedFile("../testdata/video/" ++ fixture);
@@ -1486,6 +1488,7 @@ test "embeddinggemma2 video sampling variants retain the clip index and match in
 }
 
 test "embeddinggemma2 video direct inspections share encoded clips across sampling policies" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     inline for (.{ "h264-paff-adaptive-packets-8-1.mp4", "vp9.webm", "codecs/av1.mp4", "closed.ts" }) |name| {
         const bytes = @embedFile("../testdata/video/" ++ name);
@@ -1511,6 +1514,7 @@ test "embeddinggemma2 video direct inspections share encoded clips across sampli
 }
 
 test "embeddinggemma2 video reader timestamps and cache binding survive independent window scopes" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const bytes = @embedFile("../testdata/video/vp9.webm");
     var source = media.source.Source{ .allocator = a, .identity = "indexed", .storage = .{ .borrowed = bytes } };
@@ -1777,6 +1781,7 @@ test "embeddinggemma2 video reader timestamps and cache binding survive independ
 }
 
 test "embeddinggemma2 video optional WebM projection cache leaves range budget for decoding" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const bytes = @embedFile("../testdata/video/vp9.webm");
     var inspected = PixelInspection{};
     defer inspected.deinit();
@@ -1797,6 +1802,7 @@ test "embeddinggemma2 video optional WebM projection cache leaves range budget f
     try std.testing.expectEqual(entry.plan.commands, planned.commands);
 }
 test "embeddinggemma2 video replay shares indexes and gives each encoded clip occurrence independent read credits" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     inline for (.{ "codecs/h264.mp4", "closed.ts", "vp9.webm" }) |name| {
         const bytes = @embedFile("../testdata/video/" ++ name);
         var item = PixelInspection{};
@@ -1819,6 +1825,7 @@ test "embeddinggemma2 video replay shares indexes and gives each encoded clip oc
 }
 
 test "embeddinggemma2 video pixel admission keeps distinct AV1 clips out of each other's projection cache" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const bytes = @embedFile("../testdata/video/codecs/av1.mp4");
     var inspection = PixelInspection{};
@@ -1841,6 +1848,7 @@ test "embeddinggemma2 video pixel admission keeps distinct AV1 clips out of each
 }
 
 test "embeddinggemma2 video pixel admission retains the execution packet reader" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const bytes = @embedFile("../testdata/video/codecs/av1.mp4");
     var inspection = PixelInspection{};
     defer inspection.deinit();
@@ -1860,12 +1868,14 @@ test "embeddinggemma2 video pixel admission retains the execution packet reader"
 }
 
 test "embeddinggemma2 video contract pixel inspection admits CUDA MP4 codecs without portable decoding" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     inline for (.{ "hevc-hvc1.mp4", "hevc-hev1.mp4", "hevc-hev1-inband.mp4", "av1.mp4" }) |name| {
         try std.testing.expectEqual(@as(u64, 4 * 192 * 192), try inspectPixels(@embedFile("../testdata/video/codecs/" ++ name), .{}));
     }
 }
 
 test "HEVC output planning and preparation share the bitstream's aspect" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var source = media.source.Source{ .allocator = a, .storage = .{ .borrowed = @embedFile("../testdata/video/codecs/hevc-sar-nopasp.mp4") }, .identity = "sar" };
     var reader = try media.mp4.Reader.init(a, &source, video.mp4_coded.limits);
@@ -1883,6 +1893,7 @@ test "HEVC output planning and preparation share the bitstream's aspect" {
 }
 
 test "An explicit square pasp wins over a stream's SAR" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var source = media.source.Source{ .allocator = a, .storage = .{ .borrowed = @embedFile("../testdata/video/codecs/hevc-sar-pasp-square.mp4") }, .identity = "square" };
     var reader = try media.mp4.Reader.init(a, &source, video.mp4_coded.limits);
@@ -1894,6 +1905,7 @@ test "An explicit square pasp wins over a stream's SAR" {
 }
 
 test "embeddinggemma2 video contract pixels follow the first decodable track on both routes" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const bytes = @embedFile("../testdata/video/codecs/hevc-avc-tracks.mp4");
     var pool = media.admission.Pool{ .limits = .{ .host_bytes = 512 * 1024 * 1024 } };
     const portable = try inspectPlan(std.testing.allocator, bytes, .{}, .reference, &pool, false);
@@ -4407,6 +4419,7 @@ const Capture = struct {
 };
 
 test "embeddinggemma2 video sampling maps presentation order and uniform long clips" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var source = media.source.Source{ .allocator = a, .storage = .{ .borrowed = @embedFile("../testdata/video/mjpeg.mov") }, .identity = "original-mjpeg-fixture" };
     var reader = try media.mp4.Reader.init(a, &source, .{});
@@ -4431,6 +4444,7 @@ test "embeddinggemma2 video sampling maps presentation order and uniform long cl
 }
 
 test "embeddinggemma2 video repeated samples reuse projection and validate color declarations" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const output = try a.alloc(f32, 3 * 140 * 512);
     defer a.free(output);
@@ -4462,6 +4476,7 @@ test "embeddinggemma2 video repeated samples reuse projection and validate color
 }
 
 test "embeddinggemma2 model VFR qualification preserves pinned average FPS indices and compressed pixels" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var original_source = media.source.Source{ .allocator = a, .storage = .{ .borrowed = @embedFile("../testdata/video/mjpeg.mov") }, .identity = "cfr" };
     var original = try media.mp4.Reader.init(a, &original_source, .{});
@@ -4496,6 +4511,7 @@ test "embeddinggemma2 model VFR qualification preserves pinned average FPS indic
 }
 
 test "embeddinggemma2 video HDR rendering requires consistent gamut and transfer" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var source = media.source.Source{ .allocator = a, .storage = .{ .borrowed = @embedFile("../testdata/video/mjpeg.mov") }, .identity = "HDR policy" };
     var reader = try media.mp4.Reader.init(a, &source, .{});
@@ -4515,6 +4531,7 @@ test "embeddinggemma2 video HDR rendering requires consistent gamut and transfer
 }
 
 test "embeddinggemma2 video WebM inspection uses decoded visible picture sampling" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     inline for (.{ "vp8.webm", "vp9.webm", "av1.webm" }) |name| {
         const bytes = @embedFile("../testdata/video/" ++ name);
@@ -4533,6 +4550,7 @@ test "embeddinggemma2 video WebM inspection uses decoded visible picture samplin
 }
 
 test "embeddinggemma2 video logical field partition selection and timestamp windows" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     inline for (.{ "h264-paff-adaptive-packets-8-1", "h264-jm-partitions" }) |name| {
         const bytes = @embedFile("../testdata/video/" ++ name ++ ".mp4");
@@ -4555,6 +4573,7 @@ test "embeddinggemma2 video logical field partition selection and timestamp wind
 }
 
 test "embeddinggemma2 video admission rejects all container paths before model execution" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     inline for (.{ "mjpeg.mov", "vp8.webm", "vp9.webm", "av1.webm", "closed.ts", "h264-paff-adaptive-packets-8-1.mp4" }) |name| {
         var pool = media.admission.Pool{ .limits = .{ .host_bytes = 1 } };
@@ -4565,6 +4584,7 @@ test "embeddinggemma2 video admission rejects all container paths before model e
 }
 
 test "embeddinggemma2 video preflight bounds temporary owners and plans geometry instead of maximum slots" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const bytes = @embedFile("../testdata/video/mjpeg.mov");
     var denied = media.admission.Pool{ .limits = .{ .host_bytes = 1 } };
@@ -4598,10 +4618,12 @@ fn preflightAllocationRun(backing: std.mem.Allocator) !void {
     }
 }
 test "embeddinggemma2 video preflight allocation failures release metadata decoder and admission owners" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try platform.allocator.checkAllAllocationFailures(std.testing.allocator, preflightAllocationRun, .{});
 }
 
 test "embeddinggemma2 video producer prepares before model gate and drains an abandoned full queue" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var bounded = @import("../runtime/bounded_allocator.zig").BoundedAllocator{ .backing = std.testing.allocator, .limit = 512 * 1024 * 1024 };
     var pool = media.admission.Pool{ .limits = .{ .host_bytes = 512 * 1024 * 1024 } };
     const producer = try Prefetch.start(bounded.allocator(), std.testing.io, null, @embedFile("../testdata/video/mjpeg.mov"), .{}, .reference, &pool);
@@ -4622,6 +4644,7 @@ test "embeddinggemma2 video producer prepares before model gate and drains an ab
 }
 
 test "embeddinggemma2 video producer failure preserves error and releases partial owners" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var pool = media.admission.Pool{ .limits = .{ .host_bytes = 1 } };
     const producer = try Prefetch.start(a, std.testing.io, null, @embedFile("../testdata/video/vp9.webm"), .{}, .reference, &pool);
@@ -4632,6 +4655,7 @@ test "embeddinggemma2 video producer failure preserves error and releases partia
 }
 
 test "embeddinggemma2 video producer allocation failure drains metadata and prepared patches" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Campaign = struct {
         fn run(backing: std.mem.Allocator) !void {
             // Producer ArrayList resize depends on heap placement. Exercise
@@ -4657,6 +4681,7 @@ test "embeddinggemma2 video producer allocation failure drains metadata and prep
 }
 
 test "embeddinggemma2 video cancellation before consumer entry joins and drains producer" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Cancel = struct {
         value: std.atomic.Value(bool) = .init(false),
         fn cancelled(raw: ?*anyopaque) bool {
@@ -4685,6 +4710,7 @@ test "embeddinggemma2 video cancellation before consumer entry joins and drains 
 }
 
 test "embeddinggemma2 WebM HDR planning combines sparse container and indexed AV1 colour" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var source = media.source.Source{ .allocator = a, .storage = .{ .borrowed = &.{} }, .identity = "synthetic HDR WebM" };
     var reader = media.webm.Reader{
@@ -4709,6 +4735,7 @@ test "embeddinggemma2 WebM HDR planning combines sparse container and indexed AV
 }
 
 test "embeddinggemma2 video WebM presentation and container colour reach model preparation" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var track = media.webm.Track{ .number = 1, .codec = .vp9, .width = 26, .height = 16, .presentation = .{ .crop = .{ .left = 1, .top = 1, .right = 3, .bottom = 2 }, .display_width = 16, .display_height = 9, .display_unit = 3, .roll = 90 }, .colour = .{ .matrix = 1, .primaries = 1, .transfer = 1, .range = 1, .bits_per_channel = 8 } };
     const options = try webmPolicy(track, 26, 16, .{ .matrix = 1 });
     try std.testing.expectEqual(video.preparation.Rotation.clockwise270, options.rotation);
@@ -4734,6 +4761,7 @@ test "embeddinggemma2 video WebM presentation and container colour reach model p
 }
 
 test "embeddinggemma2 video native TS sampling and preflight preserve MP4 pictures" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     inline for (.{ "closed", "bframes" }) |name| {
         const ts = @embedFile("../testdata/video/" ++ name ++ ".ts");
@@ -4759,6 +4787,7 @@ test "embeddinggemma2 video native TS sampling and preflight preserve MP4 pictur
 }
 
 test "embeddinggemma2 video TS producer preserves prepared MP4 patches and drains owners" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const CapturePatches = struct {
         fn run(bytes: []const u8) ![][32]u8 {
             const a = std.testing.allocator;
@@ -4800,6 +4829,7 @@ test "embeddinggemma2 video TS producer preserves prepared MP4 patches and drain
 }
 
 test "embeddinggemma2 video cache producer skips fully cached decode and preparation for every container" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var marker: u8 = 0;
     const session = @import("../backends/session.zig").Session{ .ptr = &marker, .vtable = &.{ .run = undefined, .inputInfo = undefined, .outputInfo = undefined, .backend = undefined, .close = undefined } };
@@ -4857,6 +4887,7 @@ test "embeddinggemma2 video cache producer skips fully cached decode and prepara
     }
 }
 test "embeddinggemma2 video cache abandoned producer restores borrowed entries under backpressure" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var marker: u8 = 0;
     const session = @import("../backends/session.zig").Session{ .ptr = &marker, .vtable = &.{ .run = undefined, .inputInfo = undefined, .outputInfo = undefined, .backend = undefined, .close = undefined } };
@@ -4919,6 +4950,7 @@ fn preparedReaderHash(a: std.mem.Allocator, producer: *Prefetch) ![32]u8 {
     return output;
 }
 test "embeddinggemma2 video borrowed packet preparation matches container and accounts physical reads" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const bytes = @embedFile("../testdata/video/mjpeg.mov");
     var source = media.source.Source{ .allocator = a, .storage = .{ .borrowed = bytes }, .identity = "borrowed-window" };
@@ -4947,6 +4979,7 @@ test "embeddinggemma2 video borrowed packet preparation matches container and ac
 }
 
 test "embeddinggemma2 Metal video borrowed reader preparation matches container on completed device work" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     if (!build_options.enable_metal) return error.SkipZigTest;
     const metal = @import("../ops/metal_compute.zig");
     const hosted = @import("../ops/gpu_hosted_store.zig");
@@ -4981,6 +5014,7 @@ test "embeddinggemma2 Metal video borrowed reader preparation matches container 
 }
 
 test "embeddinggemma2 video source sampling preserves VFR picture identity after preroll eviction" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const bytes = @embedFile("../testdata/video/mjpeg.mov");
     var source = media.source.Source{ .allocator = a, .storage = .{ .borrowed = bytes }, .identity = "source-sampling" };
@@ -5006,6 +5040,7 @@ test "embeddinggemma2 video source sampling preserves VFR picture identity after
 }
 
 test "embeddinggemma2 video source sampling excludes unfinished future fields" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const bytes = @embedFile("../testdata/video/h264-paff-adaptive-packets-8-1.mp4");
     var source = media.source.Source{ .allocator = a, .storage = .{ .borrowed = bytes }, .identity = "future-fields" };
@@ -5033,6 +5068,7 @@ test "embeddinggemma2 video source sampling excludes unfinished future fields" {
 }
 
 test "embeddinggemma2 video bound selection reuses logical metadata without decoder admission" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var pool = media.admission.Pool{ .limits = .{ .host_bytes = 256 * 1024 * 1024 } };
     defer std.debug.assert(pool.snapshot().host_bytes == 0);
@@ -5064,6 +5100,7 @@ test "embeddinggemma2 video bound selection reuses logical metadata without deco
 }
 
 test "embeddinggemma2 video bound selection rejects payload timing geometry and policy changes" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const bytes = try a.dupe(u8, @embedFile("../testdata/video/h264-paff-adaptive-packets-8-1.mp4"));
     defer a.free(bytes);
@@ -5116,9 +5153,11 @@ fn selectionPreparationParity(a: std.mem.Allocator, device: ?*anyopaque) !void {
     try std.testing.expectEqual(expected, try preparedReaderHash(a, bound));
 }
 test "embeddinggemma2 video source bound preparation preserves native field patches" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try selectionPreparationParity(std.testing.allocator, null);
 }
 test "embeddinggemma2 Metal video source bound preparation preserves field patches" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const metal = @import("../ops/metal_compute.zig");
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     const hosted = @import("../ops/gpu_hosted_store.zig");
@@ -5149,10 +5188,12 @@ fn selectionAllocationRun(a: std.mem.Allocator) !void {
     defer selection.deinit();
 }
 test "embeddinggemma2 video source bound selection releases admission on allocation failure" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try platform.allocator.checkAllAllocationFailures(std.testing.allocator, selectionAllocationRun, .{});
 }
 
 test "embeddinggemma2 video reader projection prefixes survive append and bind field completion" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const bytes = @embedFile("../testdata/video/h264-paff-adaptive-packets-8-1.mp4");
     const owned = try a.dupe(u8, bytes);
@@ -5192,6 +5233,7 @@ test "embeddinggemma2 video reader projection prefixes survive append and bind f
     try std.testing.expect(!std.mem.eql(u8, &later.projection_keys[0].clip, &display.projection_keys[0].clip));
 }
 test "embeddinggemma2 video projection keys survive IDR preroll eviction and payload relocation" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const owned = try a.dupe(u8, @embedFile("../testdata/video/closed.mp4"));
     defer a.free(owned);
@@ -5261,6 +5303,7 @@ test "embeddinggemma2 video projection keys survive IDR preroll eviction and pay
     try std.testing.expect(!std.mem.eql(u8, &dynamic_full[0].clip, &dynamic_suffix[0].clip));
 }
 test "embeddinggemma2 video projection reset requires complete metadata without crossing assemblies" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var entries = [_]video.h264.Picture{
         .{ .first_packet = 2, .last_packet = 2, .pts = 0, .duration = 1, .width = 16, .height = 16, .bit_depth = 8, .chroma_format = 1 },
@@ -5282,6 +5325,7 @@ test "embeddinggemma2 video projection reset requires complete metadata without 
     try std.testing.expect(!boundaries[2].eligible);
 }
 test "embeddinggemma2 video cached borrowed reader producer skips native reconstruction and restores tickets" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const bytes = @embedFile("../testdata/video/h264-paff-adaptive-packets-8-1.mp4");
     var source = media.source.Source{ .allocator = a, .storage = .{ .borrowed = bytes }, .identity = "cached-reader" };
@@ -5319,6 +5363,7 @@ test "embeddinggemma2 video cached borrowed reader producer skips native reconst
 }
 
 test "embeddinggemma2 video preflight includes native chroma reconstruction scratch" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const bytes = @embedFile("../testdata/video/av1-chroma-12.webm");
     const plan = try inspectPlan(a, bytes, .{}, .reference, null, true);
@@ -5343,6 +5388,7 @@ test "embeddinggemma2 video preflight includes native chroma reconstruction scra
 }
 
 test "embeddinggemma2 video scalable AV1 sampling uses highest spatial presentation layer" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const bytes = @embedFile("../testdata/video/av1-svc.webm");
     var source = media.source.Source{ .allocator = a, .storage = .{ .borrowed = bytes }, .identity = "model-scalable-presentation" };
@@ -5395,6 +5441,7 @@ test "embeddinggemma2 video scalable AV1 sampling uses highest spatial presentat
 }
 
 test "embeddinggemma2 video identity GBR declarations select native RGB compatibility" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     inline for (.{ "av1-gbr-10-127", "vp9-gbr-12-128" }) |name| {
         const bytes = @embedFile("../testdata/video/" ++ name ++ ".webm");
@@ -5480,15 +5527,19 @@ fn qualifyApplePreparation(bytes: []const u8) !void {
     try std.testing.expectEqual(@as(usize, 1), stats.apple_hardware.load(.acquire) + stats.apple_software.load(.acquire));
 }
 test "embeddinggemma2 video Apple H264 CPU preparation preserves portable model inputs" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try qualifyApplePreparation(@embedFile("../testdata/video/closed.mp4"));
 }
 test "embeddinggemma2 video Apple VP9 CPU preparation preserves portable model inputs" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try qualifyApplePreparation(@embedFile("../testdata/video/vp9.webm"));
 }
 test "embeddinggemma2 video Apple AV1 CPU preparation preserves portable model inputs" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try qualifyApplePreparation(@embedFile("../testdata/video/av1.webm"));
 }
 test "embeddinggemma2 video decoder policy isolates cached projections and fallback cannot replay consumers" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const automatic = projectionKey(null, @splat(1), &.{0}, 0, .automatic);
     const portable = projectionKey(null, @splat(1), &.{0}, 0, .portable);
@@ -5509,6 +5560,7 @@ test "embeddinggemma2 video decoder policy isolates cached projections and fallb
 }
 
 test "embeddinggemma2 video continuation preserves reference pictures across windows" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Oracle = struct {
         hashes: [32][32]u8 = undefined,
         count: usize = 0,
@@ -5557,6 +5609,7 @@ test "embeddinggemma2 video continuation preserves reference pictures across win
 }
 
 test "embeddinggemma2 video Apple continuation drains windows while preserving native references" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     const a = std.testing.allocator;
     const bytes = @embedFile("../testdata/video/closed.mp4");
@@ -5597,6 +5650,7 @@ test "embeddinggemma2 video Apple continuation drains windows while preserving n
 }
 
 test "embeddinggemma2 video retained WebM preparation matches independent windows" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     inline for (.{ "vp8", "vp9", "av1" }) |name| {
         var request_pool = media.admission.Pool{ .limits = .{ .host_bytes = 512 * 1024 * 1024 } };
@@ -5633,6 +5687,7 @@ test "embeddinggemma2 video retained WebM preparation matches independent window
 }
 
 test "embeddinggemma2 video retained Apple WebM preparation drains temporary window owners" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try qualifyRetainedAppleWebm(null);
 }
 fn qualifyRetainedAppleWebm(device: ?*anyopaque) !void {
@@ -5677,6 +5732,7 @@ fn qualifyRetainedAppleWebm(device: ?*anyopaque) !void {
 }
 
 test "embeddinggemma2 Metal video retained Apple WebM preparation preserves request admission" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     if (!build_options.enable_metal) return error.SkipZigTest;
     const metal = @import("../ops/metal_compute.zig");
     const hosted = @import("../ops/gpu_hosted_store.zig");
@@ -5695,6 +5751,7 @@ test "embeddinggemma2 Metal video retained Apple WebM preparation preserves requ
 }
 
 test "embeddinggemma2 video Metal projection assembly preserves duplicates and variable frame rows without downloads" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     if (!build_options.enable_metal) return error.SkipZigTest;
     const metal = @import("../ops/metal_compute.zig");
     const hosted = @import("../ops/gpu_hosted_store.zig");
@@ -5727,6 +5784,7 @@ test "embeddinggemma2 video Metal projection assembly preserves duplicates and v
 }
 
 test "embeddinggemma2 video range reader preparation matches borrowed packets without materialization" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const bytes = @embedFile("../testdata/video/mjpeg.mov");
     const Provider = struct {
@@ -5760,6 +5818,7 @@ test "embeddinggemma2 video range reader preparation matches borrowed packets wi
 }
 
 test "embeddinggemma2 video cohort capacity adapts to geometry and scratch budget" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const small = try projector.embeddingGemma2VideoBatchCapacity(48, 48, 256 * 1024 * 1024);
     try std.testing.expectEqual(@as(usize, 8), small);
     const scratch = try projector.embeddingGemma2VideoScratch(480, 480);
@@ -5770,6 +5829,7 @@ test "embeddinggemma2 video cohort capacity adapts to geometry and scratch budge
 }
 
 test "embeddinggemma2 video queue capacity reserves a producer beside queued and executing work" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var pool = media.admission.Pool{ .limits = .{ .commands = 1 } };
     try std.testing.expectEqual(@as(usize, 1), queueCapacity(&pool, null));
     try std.testing.expectEqual(@as(usize, 1), queueCapacity(&pool, 1));
@@ -5781,6 +5841,7 @@ test "embeddinggemma2 video queue capacity reserves a producer beside queued and
 }
 
 test "embeddinggemma2 prepared video admits eight full frames without dense score estimates" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const capacity = try projector.embeddingGemma2VideoPreparedCapacity(480, 480, 768 * 1024 * 1024);
     try std.testing.expectEqual(@as(usize, 8), capacity);
     try std.testing.expectEqual(@as(usize, 3), try projector.embeddingGemma2VideoBatchCapacity(480, 480, 768 * 1024 * 1024));
@@ -5792,6 +5853,7 @@ test "embeddinggemma2 prepared video admits eight full frames without dense scor
 }
 
 test "embeddinggemma2 video phase denial precedes projector access" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Hook = struct {
         observed: usize = 0,
         fn reserve(raw: *anyopaque, bytes: ?usize) anyerror!void {
@@ -5817,6 +5879,7 @@ test "embeddinggemma2 video phase denial precedes projector access" {
 }
 
 test "embeddinggemma2 vision admission shrinks before consuming preparations and preserves terminal failures" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Hook = struct {
         limit: usize,
         attempts: usize = 0,
@@ -5856,6 +5919,7 @@ test "embeddinggemma2 vision admission shrinks before consuming preparations and
 }
 
 test "embeddinggemma2 final patch spans require one contiguous allocation with checked offsets" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var marker: [2]u8 = undefined;
     const buffers = [_]*anyopaque{ &marker[0], &marker[0], &marker[0] };
     try std.testing.expect(contiguousPreparationSpans(&buffers, &.{ 128, 192, 256 }, 64));
@@ -5866,6 +5930,7 @@ test "embeddinggemma2 final patch spans require one contiguous allocation with c
 }
 
 test "embeddinggemma2 Metal final patch slab imports contiguous frames and nonzero singleton spans without copying" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     if (!build_options.enable_metal) return error.SkipZigTest;
     const metal = @import("../ops/metal_compute.zig");
     const hosted = @import("../ops/gpu_hosted_store.zig");
@@ -5932,6 +5997,7 @@ test "embeddinggemma2 Metal final patch slab imports contiguous frames and nonze
 }
 
 test "embeddinggemma2 video completed preparations return staging and command credit before tower admission" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     if (!build_options.enable_metal) return error.SkipZigTest;
     const metal = @import("../ops/metal_compute.zig");
     const hosted = @import("../ops/gpu_hosted_store.zig");
@@ -5999,6 +6065,7 @@ test "embeddinggemma2 video completed preparations return staging and command cr
 }
 
 test "embeddinggemma2 video cache admission removes only pinned unique preparation misses" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var marker: u8 = 0;
     const session = @import("../backends/session.zig").Session{ .ptr = &marker, .vtable = &.{ .run = undefined, .inputInfo = undefined, .outputInfo = undefined, .backend = undefined, .close = undefined } };
@@ -6107,6 +6174,7 @@ test "embeddinggemma2 video cache admission removes only pinned unique preparati
 }
 
 test "embeddinggemma2 video verified range binding avoids payload IO and unverified ranges remain content bound" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const bytes = @embedFile("../testdata/video/mjpeg.mov");
     var source = media.source.Source{ .allocator = a, .identity = "binding-test", .storage = .{ .borrowed = bytes } };
@@ -6149,6 +6217,7 @@ test "embeddinggemma2 video verified range binding avoids payload IO and unverif
 }
 
 test "embeddinggemma2 Metal preparation resource bounds distinguish imported uploaded and slab outputs" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const preparation = video.preparation;
     const options = preparation.Options{ .width = 480, .height = 480, .matrix = .bt601, .rgb_rounding = .q13_reconstructed };
     const g = try preparation.geometry(1920, 1080, options);
@@ -6170,6 +6239,7 @@ test "embeddinggemma2 Metal preparation resource bounds distinguish imported upl
 }
 
 test "embeddinggemma2 Metal fully pinned video needs no preparer device credit or queue" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     if (!build_options.enable_metal) return error.SkipZigTest;
     const metal = @import("../ops/metal_compute.zig");
     const hosted = @import("../ops/gpu_hosted_store.zig");
@@ -6218,6 +6288,7 @@ test "embeddinggemma2 Metal fully pinned video needs no preparer device credit o
 }
 
 test "embeddinggemma2 video immutable inspections preserve every container and decoder allocation ownership" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     inline for (.{ "mjpeg.mov", "vp8.webm", "vp9.webm", "av1.webm", "closed.ts", "h264-paff-adaptive-packets-8-1.mp4" }) |name| {
         const bytes = @embedFile("../testdata/video/" ++ name);
@@ -6245,6 +6316,7 @@ test "embeddinggemma2 video immutable inspections preserve every container and d
 }
 
 test "embeddinggemma2 video inspected cached range performs no additional packet reads" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const bytes = @embedFile("../testdata/video/mjpeg.mov");
     const Fake = struct {
@@ -6313,10 +6385,12 @@ fn inspectionAllocationRun(a: std.mem.Allocator) !void {
     _ = try inspectConfiguredPlan(a, @embedFile("../testdata/video/mjpeg.mov"), null, .{}, .{ .inspection_scope = &scope }, true);
 }
 test "embeddinggemma2 video inspection allocation failures release complete metadata ownership" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     try platform.allocator.checkAllAllocationFailures(std.testing.allocator, inspectionAllocationRun, .{});
 }
 
 test "embeddinggemma2 video borrowed dynamic registry keeps metadata immutable during replay" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const bytes = @embedFile("../testdata/video/closed.mp4");
     var input = media.source.Source{ .allocator = a, .identity = "registry-replay", .storage = .{ .borrowed = bytes } };
@@ -6339,6 +6413,7 @@ test "embeddinggemma2 video borrowed dynamic registry keeps metadata immutable d
 }
 
 test "embeddinggemma2 shared Metal coefficients survive request teardown eviction and cancellation" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     if (!build_options.enable_metal) return error.SkipZigTest;
     const metal = @import("../ops/metal_compute.zig");
     const hosted = @import("../ops/gpu_hosted_store.zig");
@@ -6463,6 +6538,7 @@ test "embeddinggemma2 shared Metal coefficients survive request teardown evictio
 }
 
 test "embeddinggemma2 shared Metal chroma and HDR LUTs are immutable across concurrent preparers" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     if (!build_options.enable_metal) return error.SkipZigTest;
     const metal = @import("../ops/metal_compute.zig");
     const hosted = @import("../ops/gpu_hosted_store.zig");
@@ -6536,6 +6612,7 @@ test "embeddinggemma2 shared Metal chroma and HDR LUTs are immutable across conc
 }
 
 test "embeddinggemma2 immutable packet binding memo is request local and revalidates changed content" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const bytes = try a.dupe(u8, @embedFile("../testdata/video/mjpeg.mov"));
     defer a.free(bytes);
@@ -6565,6 +6642,7 @@ test "embeddinggemma2 immutable packet binding memo is request local and revalid
 }
 
 test "embeddinggemma2 video Apple sparse continuation seeks beyond dependency bound" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
     const a = std.testing.allocator;
     var source = media.source.Source{ .allocator = a, .identity = "sparse-apple", .storage = .{ .borrowed = @embedFile("../testdata/video/closed.mp4") } };
@@ -6599,6 +6677,7 @@ test "embeddinggemma2 video Apple sparse continuation seeks beyond dependency bo
 }
 
 test "embeddinggemma2 video partial validated frame reuse preserves preparation slots" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var source = media.source.Source{ .allocator = a, .identity = "partial-validated", .storage = .{ .borrowed = @embedFile("../testdata/video/closed.mp4") } };
     var reader = try media.mp4.Reader.init(a, &source, .{});
@@ -6664,6 +6743,7 @@ test "embeddinggemma2 video partial validated frame reuse preserves preparation 
 }
 
 test "embeddinggemma2 video cohort header failure drains a blocked preparation producer" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const first = try a.create(Prefetch);
     first.* = .{ .a = a, .io = std.testing.io, .bytes = &.{}, .control = .{}, .sampling = .reference, .pool = null, .device = null };
@@ -6703,6 +6783,7 @@ test "embeddinggemma2 video cohort header failure drains a blocked preparation p
 }
 
 test "embeddinggemma2 video ordered cohort publishes headers before waiting for a full predecessor" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var source = media.source.Source{ .allocator = a, .storage = .{ .borrowed = @embedFile("../testdata/video/mjpeg.mov") }, .identity = "ordered-cohort" };
     var reader = try media.mp4.Reader.init(a, &source, .{});
@@ -6764,6 +6845,7 @@ test "embeddinggemma2 video ordered cohort publishes headers before waiting for 
 }
 
 test "embeddinggemma2 video cohort body failure releases already dequeued jobs from other rows" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     var producers: [2]*Prefetch = undefined;
     for (&producers, 0..) |*entry, index| {
@@ -6796,6 +6878,7 @@ test "embeddinggemma2 video cohort body failure releases already dequeued jobs f
 }
 
 test "embeddinggemma2 video native calibration counts only remaining unique projections" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var counts = [_]usize{ 0, 0, 0, 0 };
     var capture = Capture{ .a = std.testing.allocator, .cb = undefined, .track = undefined, .control = .{}, .output = &.{}, .frame_tokens = &counts, .selected = &.{ 3, 1, 3, 2 } };
     try std.testing.expectEqual(@as(usize, 3), capture.remainingSelections());
@@ -6806,6 +6889,7 @@ test "embeddinggemma2 video native calibration counts only remaining unique proj
 }
 
 test "embeddinggemma2 video streaming rows compose independently and transfer host projection ownership" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Runner = struct {
         fn run(a: std.mem.Allocator) !void {
             const values = try a.alloc(f32, 3 * 140 * 512);
@@ -6847,6 +6931,7 @@ test "embeddinggemma2 video streaming rows compose independently and transfer ho
 }
 
 test "embeddinggemma2 video cohort readiness accepts another row or terminal error before model admission" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var first = Prefetch{ .a = std.testing.allocator, .io = std.testing.io, .bytes = &.{}, .control = .{}, .sampling = .reference, .pool = null, .device = null };
     var second = first;
     var wake: std.Io.Event = .unset;
@@ -6866,6 +6951,7 @@ test "embeddinggemma2 video cohort readiness accepts another row or terminal err
 }
 
 test "embeddinggemma2 video admission follows pinned prepared raw and decoder paths and restores bounds" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const Fixture = struct {
         fn options(_: media.mp4.Track, _: *const video.h264.Frame) !video.preparation.Options {
@@ -6950,6 +7036,7 @@ test "embeddinggemma2 video admission follows pinned prepared raw and decoder pa
 }
 
 test "embeddinggemma2 video ready selection skips unfinished work and batches mixed nonadjacent sources" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const landscape = video.preparation.Options{ .width = 96, .height = 48, .matrix = .bt709 };
     const portrait = video.preparation.Options{ .width = 48, .height = 96, .matrix = .bt709 };
     const jobs = [_]Prefetch.Job{
@@ -6971,6 +7058,7 @@ test "embeddinggemma2 video ready selection skips unfinished work and batches mi
 }
 
 test "embeddinggemma2 video decoder dependency uses continuation identity and waiter cancellation" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var first: DecoderContinuation = undefined;
     var other: DecoderContinuation = undefined;
     const selection = ReaderSelection{ .allocator = std.testing.allocator, .selected = &.{}, .projection_keys = &.{}, .binding = @splat(0), .continuation = &first };
@@ -6990,6 +7078,7 @@ test "embeddinggemma2 video decoder dependency uses continuation identity and wa
 }
 
 test "embeddinggemma2 video idle CPU batch executes without waiting for another producer" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const Fake = struct {
         fn upload(_: *anyopaque, _: []const f32, _: []const i32) !CT {
@@ -7013,6 +7102,7 @@ test "embeddinggemma2 video idle CPU batch executes without waiting for another 
 }
 
 test "embeddinggemma2 video owned CPU patches preserve producer allocator through failed projection" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Budget = @import("../runtime/bounded_allocator.zig").BoundedAllocator;
     var producer = Budget{ .backing = std.testing.allocator, .limit = 128 * 1024 };
     var consumer = Budget{ .backing = std.testing.allocator, .limit = 128 * 1024 };
@@ -7036,6 +7126,7 @@ test "embeddinggemma2 video owned CPU patches preserve producer allocator throug
 }
 
 test "model aware media frame observer shares original decoder surfaces before model execution" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const native = @import("../ops/native_compute.zig");
     var store = native.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
@@ -7072,6 +7163,7 @@ test "model aware media frame observer shares original decoder surfaces before m
 }
 
 test "HEVC borrowed readers and inspection scopes share active SPS geometry" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     const bytes = @embedFile("../testdata/video/codecs/hevc-multi-sps.mp4");
     var source = media.source.Source{ .allocator = a, .storage = .{ .borrowed = bytes }, .identity = "borrowed-multi-sps" };
@@ -7095,6 +7187,7 @@ test "HEVC borrowed readers and inspection scopes share active SPS geometry" {
 }
 
 test "video inspection shares timestamps and decode metadata and honors cancellation" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const a = std.testing.allocator;
     inline for (.{ "hevc-multi-sps.mp4", "av1.mp4", "h264.mp4" }) |name| {
         const bytes = @embedFile("../testdata/video/codecs/" ++ name);
@@ -7151,6 +7244,7 @@ test "video inspection shares timestamps and decode metadata and honors cancella
 }
 
 test "gemma4 video AVC stream aspect applies unless the container declares pasp" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var track = media.mp4.Track{ .id = 1, .timescale = 1000, .width = 720, .height = 576, .avcc = &.{}, .nal_length_bytes = 4, .display_matrix = .{ 65536, 0, 0, 0, 65536, 0, 0, 0, 1073741824 } };
     const signal = video.h264.Color{ .sar = .{ 16, 15 } };
     const anamorphic = try policySignal(track, 720, 576, signal);
@@ -7159,3 +7253,5 @@ test "gemma4 video AVC stream aspect applies unless the container declares pasp"
     const square = try policySignal(track, 720, 576, signal);
     try std.testing.expectEqual(@as(u32, 720), square.presentation_width);
 }
+
+const built_architectures = @import("../architectures/built.zig");

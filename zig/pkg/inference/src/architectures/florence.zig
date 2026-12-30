@@ -186,6 +186,7 @@ pub const DecoderSelfCache = struct {
 };
 
 test "Florence cache preparation cancels between layers and releases partial tensors" {
+    try built_architectures.skipUnless(.florence);
     const Probe = struct {
         allocations: usize = 0,
         frees: usize = 0,
@@ -543,6 +544,7 @@ fn compactPreallocatedDecoderIncrementalCacheInPlace(
 }
 
 test "Florence compaction publishes active shapes and preserves borrowed backing through repeated EOS" {
+    try built_architectures.skipUnless(.florence);
     try testCompactedCrossViews(std.testing.allocator);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, testCompactedCrossViews, .{});
 }
@@ -786,6 +788,7 @@ fn encoderForwardTensorMicrobatched(
 }
 
 test "LightOnOCR3 CUDA Florence encoder microbatch keeps backend and cohort limits isolated" {
+    try built_architectures.skipUnless(.florence);
     try std.testing.expectEqual(@as(usize, 64), cudaEncoderMicrobatchSize(.metal, 64, 4));
     try std.testing.expectEqual(@as(usize, 64), cudaEncoderMicrobatchSize(.native, 64, 4));
     try std.testing.expectEqual(@as(usize, 64), cudaEncoderMicrobatchSize(.cuda, 64, null));
@@ -933,6 +936,7 @@ fn runTextEncoderLayersTensor(
 }
 
 test "Florence text layer cancellation releases its owned input" {
+    try built_architectures.skipUnless(.florence);
     const Probe = struct {
         frees: usize = 0,
         fn kind(_: *anyopaque) ops.BackendKind {
@@ -1558,6 +1562,7 @@ fn checkFlorenceCrossCacheMetalFrameReuse(cb: ComputeBackend, reference: Compute
 }
 
 test "Florence Metal cross cache preserves per-layer dense projections across frame reuse" {
+    try built_architectures.skipUnless(.florence);
     const fixture = @import("../ops/media_residency_test.zig");
     try fixture.onMetal(populateFlorenceCrossCacheTestWeights, checkFlorenceCrossCacheMetalFrameReuse);
 }
@@ -3782,6 +3787,7 @@ fn compactSelfCacheRowsDevice(cb: *const ComputeBackend, slab: CT, batch: usize,
 }
 
 test "LightOnOCR3 CUDA Florence packed self KV preserves page prefixes and returned ownership" {
+    try built_architectures.skipUnless(.florence);
     if (comptime !build_options.enable_cuda) return error.SkipZigTest;
     const CudaCompute = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
     const allocator = std.testing.allocator;
@@ -4028,6 +4034,7 @@ fn florenceExactGelu(cb: *const ComputeBackend, input: CT) !CT {
 }
 
 test "Florence GELU preserves exact-erf values without approximate fallback" {
+    try built_architectures.skipUnless(.florence);
     const Probe = struct {
         exact_calls: usize = 0,
         approximate_calls: usize = 0,
@@ -4993,6 +5000,7 @@ pub const PreparedSingleToken = struct {
 };
 
 test "Florence private held tuple supplies exact original roles without a repeated provider lookup" {
+    try built_architectures.skipUnless(.florence);
     var layer: PreparedSingleToken.Layer = undefined;
     inline for (@typeInfo(PreparedSingleToken.Layer).@"struct".field_names, 0..) |field, i| {
         @field(layer, field) = .{ .w = @ptrFromInt(0x1000 + i * 32), .b = @ptrFromInt(0x1010 + i * 32) };
@@ -5011,3 +5019,5 @@ test "Florence private held tuple supplies exact original roles without a repeat
         try std.testing.expectEqual(@field(layer, entry[1]), pair);
     }
 }
+
+const built_architectures = @import("built.zig");

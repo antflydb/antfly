@@ -22,6 +22,7 @@ const record = @import("transaction_session_record.zig");
 const wire = @import("transaction_session_wire.zig");
 const A = std.mem.Allocator;
 const RoutingContext = local.api_operation.RequestContext;
+const WorkToken = local.api_operation.GroupWorkToken;
 /// The Raft journal admits a comparison against a pinned session read and
 /// verifies the exact result at the observed proposal. Ordinary commands are
 /// dispatched by the catalog service before reaching this protocol hook.
@@ -79,10 +80,21 @@ pub const Host = struct {
     controlled_read: ?*const fn (*anyopaque, A, RoutingContext) anyerror!erased.ReadTxn = null,
     term: ?*const fn (*anyopaque, RoutingContext) anyerror!?u64 = null,
     propose: ?*const fn (*anyopaque, []const u8, u64, *bool, RoutingContext) anyerror!bool = null,
+    owned: ?Owned = null,
     remote: ?Remote = null,
 
+    /// An owner-aware snapshot carries the authority established by the
+    /// consistent read. Compare must validate that assignment at the exact
+    /// admission cut. A read-only transaction has no proposal to check it.
+    pub const Owned = struct {
+        open: *const fn (*anyopaque, A, RoutingContext) anyerror!OwnedSnapshot,
+        current: *const fn (*anyopaque, WorkToken, RoutingContext) anyerror!bool,
+        compare: *const fn (*anyopaque, []const u8, WorkToken, *bool, RoutingContext) anyerror!bool,
+    };
+    pub const OwnedSnapshot = struct { txn: erased.ReadTxn, owner: WorkToken };
+
     pub const Remote = struct {
-        open: *const fn (*anyopaque, A, RoutingContext) anyerror!Snapshot,
+        open: *const fn (*anyopaque, A, RoutingContext, []const []const u8) anyerror!Snapshot,
         contains: ?*const fn (*anyopaque, []const u8) anyerror!bool = null,
         compare: *const fn (*anyopaque, []const u8, wire.Identity, *bool, RoutingContext) anyerror!bool,
     };
@@ -105,10 +117,10 @@ pub const Store = struct {
         return .{ .reverse_ranges = true, .max_atomic_compare_write_bytes = cast(ptr).max_compare_bytes };
     }
     fn beginRead(a: A, ptr: *anyopaque) !erased.ReadTxn {
-        return readControlled(ptr, a, .{});
+        return readControlled(ptr, a, .{}, &.{});
     }
-    pub fn readControlled(ptr: *anyopaque, a: A, context: RoutingContext) !erased.ReadTxn {
-        const read = try Read.createControlled(a, cast(ptr), context);
+    pub fn readControlled(ptr: *anyopaque, a: A, context: RoutingContext, keys: []const []const u8) !erased.ReadTxn {
+        const read = try Read.createControlled(a, cast(ptr), context, keys);
         return .{ .allocator = a, .ptr = read, .vtable = &.{ .abort = Read.abort, .get = Read.get, .open_cursor = Read.cursor, .open_read_scope = Read.scope, .count_prefix = Read.countPrefix, .read_prefix_page = Read.prefixPage } };
     }
     fn beginProbe(a: A, ptr: *anyopaque) !erased.ProbeTxn {
@@ -117,27 +129,39 @@ pub const Store = struct {
     }
 
     fn beginWrite(a: A, ptr: *anyopaque) !erased.WriteTxn {
-        return beginWriteControlled(a, cast(ptr), .{});
+        return beginWriteControlled(a, cast(ptr), .{}, &.{});
     }
 
-    pub fn writeControlled(ptr: *anyopaque, a: A, context: RoutingContext) !erased.WriteTxn {
+    pub fn writeControlled(ptr: *anyopaque, a: A, context: RoutingContext, keys: []const []const u8) !erased.WriteTxn {
         const self = cast(ptr);
+        return self.writeThrough(self, a, context, keys);
+    }
+
+    /// A hosted issuer and its maintenance tasks share one namespace.
+    /// Routing a fresh compare to a different journal must not change the
+    /// serialization gate advertised by the issuer's erased Store.
+    pub fn writeThrough(self: *Store, journal: *Store, a: A, context: RoutingContext, keys: []const []const u8) !erased.WriteTxn {
         while (!self.gate.tryLock()) {
             try context.ensureActive();
             @import("antfly_platform").time.yieldBriefly();
         }
         errdefer self.gate.unlock();
-        var txn = try beginWriteControlled(a, self, context);
+        var txn = try beginWriteControlled(a, journal, context, keys);
         txn.write_gate = &self.gate;
         return txn;
     }
 
-    fn beginWriteControlled(a: A, self: *Store, context: RoutingContext) !erased.WriteTxn {
+    fn beginWriteControlled(a: A, self: *Store, context: RoutingContext, keys: []const []const u8) !erased.WriteTxn {
         try context.ensureActive();
         const term: ?u64 = if (self.host.term) |get| (try get(self.host.ptr, context)) orelse return error.NotLeader else null;
+        // Ownership may have moved after the caller validated the full
+        // assignment. Never attach its edit to a later local generation.
+        if (self.host.owned == null) if (context.metadata_work) |owner| {
+            if (owner.group != self.group or owner.generation != term) return error.NotLeader;
+        };
         const write = try a.create(Write);
         errdefer a.destroy(write);
-        const read = try Read.createControlled(a, self, context);
+        const read = try Read.createControlled(a, self, context, keys);
         errdefer read.destroy(a);
         if (self.host.term) |get| if ((try get(self.host.ptr, context)) != term) return error.NotLeader;
         const epoch = if (read.cut) |cut| cut.epoch else try record.readEpoch(&read.physical, read.arena.allocator(), read.group);
@@ -156,26 +180,53 @@ const Read = struct {
     prefix: []const u8,
     group: u64,
     cut: ?wire.Cut,
+    owner: ?WorkToken = null,
     refs: std.atomic.Value(usize) = .init(1),
     fn cast(ptr: *anyopaque) *Read {
         return @ptrCast(@alignCast(ptr));
     }
     fn create(a: A, store: *Store) !*Read {
-        return createControlled(a, store, .{});
+        return createControlled(a, store, .{}, &.{});
     }
-    fn createControlled(a: A, store: *Store, context: RoutingContext) !*Read {
+    fn createControlled(a: A, store: *Store, context: RoutingContext, keys: []const []const u8) !*Read {
         try context.ensureActive();
         const self = try a.create(Read);
         errdefer a.destroy(self);
         var arena = std.heap.ArenaAllocator.init(a);
         errdefer arena.deinit();
         var buf: [96]u8 = undefined;
-        const remote = if (store.host.remote) |source| try source.open(store.host.ptr, a, context) else null;
-        var physical = if (remote) |view| view.txn else if (store.host.controlled_read) |controlled| try controlled(store.host.ptr, a, context) else try store.host.read.?(store.host.ptr, a);
+        var cut: ?wire.Cut = null;
+        var owner: ?WorkToken = null;
+        var physical = if (store.host.remote) |source| blk: {
+            const view = try source.open(store.host.ptr, a, context, keys);
+            cut = view.cut;
+            break :blk view.txn;
+        } else if (store.host.owned) |source| blk: {
+            const view = try source.open(store.host.ptr, a, context);
+            owner = view.owner;
+            break :blk view.txn;
+        } else if (store.host.controlled_read) |controlled|
+            try controlled(store.host.ptr, a, context)
+        else
+            try store.host.read.?(store.host.ptr, a);
         errdefer physical.abort();
-        const group = if (remote) |view| view.cut.identity.group else store.group;
+        if (owner) |actual| {
+            if (actual.group != store.group or actual.generation == 0) return error.NotLeader;
+            if (context.metadata_work) |expected| {
+                if (!std.meta.eql(expected, actual)) return error.NotLeader;
+            }
+        }
+        const group = if (cut) |view| view.identity.group else store.group;
         const prefix = try arena.allocator().dupe(u8, try record.prefixForGroup(&buf, group));
-        self.* = .{ .store = store, .physical = physical, .arena = arena, .prefix = prefix, .group = group, .cut = if (remote) |view| view.cut else null };
+        self.* = .{
+            .store = store,
+            .physical = physical,
+            .arena = arena,
+            .prefix = prefix,
+            .group = group,
+            .cut = cut,
+            .owner = owner,
+        };
         return self;
     }
     fn destroy(self: *Read, _: A) void {
@@ -426,11 +477,29 @@ const Write = struct {
         };
     }
 
+    fn stillCurrent(self: *Write) !bool {
+        const host = self.read.store.host;
+        if (self.read.owner) |owner| {
+            // Every nonempty transaction goes through the conditional compare
+            // below, including a compare with only observation keys.
+            if (self.changes.items.len != 0) return true;
+            return host.owned.?.current(host.ptr, owner, self.context);
+        }
+        if (host.term) |read_term| return try read_term(host.ptr, self.context) == self.term;
+        return true;
+    }
+
     fn commit(a: A, ptr: *anyopaque) !void {
         const self = cast(ptr);
         if (self.refs.load(.acquire) != 1) return error.TransactionCursorActive;
         const store = self.read.store;
-        if (store.host.term) |read_term| if ((try read_term(store.host.ptr, self.context)) != self.term) return error.SessionWriteNotLeaderBeforeProposal;
+        // No session change has been submitted while validating this fence.
+        const current = self.stillCurrent() catch |err| switch (err) {
+            error.NotLeader => return error.SessionWriteNotLeaderBeforeProposal,
+            error.OutOfMemory => return error.SessionWriteOutOfMemoryBeforeProposal,
+            else => return if (@import("authority.zig").isRetryableError(err)) error.SessionWriteUnavailableBeforeProposal else err,
+        };
+        if (!current) return error.SessionWriteNotLeaderBeforeProposal;
         if (self.changes.items.len != 0) {
             const bytes = self.encodeChanges() catch |err| return switch (err) {
                 error.OutOfMemory => error.SessionWriteOutOfMemoryBeforeProposal,
@@ -441,6 +510,8 @@ const Write = struct {
             var submitted = false;
             const proposed = if (store.host.remote) |remote|
                 remote.compare(store.host.ptr, bytes, self.read.cut.?.identity, &submitted, self.context)
+            else if (store.host.owned) |owned|
+                owned.compare(store.host.ptr, bytes, self.read.owner.?, &submitted, self.context)
             else
                 store.host.propose.?(store.host.ptr, bytes, self.term.?, &submitted, self.context);
             const applied = proposed catch |err| {
@@ -569,10 +640,105 @@ const Cursor = struct {
         return cast(ptr).position(key, false, true);
     }
 };
+test "replicated session adapter retains cuts with one ownership read and a fenced compare" {
+    const Fixture = struct {
+        physical: *erased.Store,
+        token: WorkToken = .{ .group = 7, .node = 2, .generation = 5, .incarnation = @splat(8), .engine = .quepaxa },
+        opens: usize = 0,
+        checks: usize = 0,
+        compares: usize = 0,
+        submissions: usize = 0,
+        lose_ack: bool = false,
+
+        fn open(ptr: *anyopaque, _: A, _: RoutingContext) !Host.OwnedSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.opens += 1;
+            return .{ .txn = try self.physical.beginRead(), .owner = self.token };
+        }
+
+        fn current(ptr: *anyopaque, expected: WorkToken, _: RoutingContext) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.checks += 1;
+            return std.meta.eql(self.token, expected);
+        }
+
+        fn compare(ptr: *anyopaque, bytes: []const u8, expected: WorkToken, submitted: *bool, _: RoutingContext) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.compares += 1;
+            if (!std.meta.eql(self.token, expected)) return error.NotLeader;
+            submitted.* = true;
+            self.submissions += 1;
+            var txn = try self.physical.beginWrite();
+            const applied = apply: {
+                errdefer txn.abort();
+                const matched = try record.apply(&txn, std.testing.allocator, expected.group, bytes);
+                try txn.commit();
+                break :apply matched;
+            };
+            if (self.lose_ack) return error.MetadataSnapshotUnavailable;
+            return applied;
+        }
+    };
+    const a = std.testing.allocator;
+    var backend = local.storage_mem_backend.Backend.init(a, .{});
+    defer backend.close();
+    var physical = try backend.runtimeStore(a, .{ .name = "metadata" });
+    defer physical.deinit();
+    var fixture: Fixture = .{ .physical = &physical };
+    var store: Store = .{ .host = .{
+        .ptr = &fixture,
+        .owned = .{ .open = Fixture.open, .current = Fixture.current, .compare = Fixture.compare },
+    }, .group = 7 };
+    var logical = store.runtime(a);
+    defer logical.deinit();
+    {
+        var txn = try logical.beginWrite();
+        errdefer txn.abort();
+        try txn.put("receipt", "accepted");
+        try txn.commit();
+    }
+    try std.testing.expectEqual(@as(usize, 1), fixture.opens);
+    try std.testing.expectEqual(@as(usize, 1), fixture.compares);
+    try std.testing.expectEqual(@as(usize, 0), fixture.checks);
+    {
+        var txn = try logical.beginWrite();
+        defer txn.abort();
+        try txn.put("receipt", "stale");
+        // Another node acquired ownership, then this node acquired it again.
+        fixture.token.generation += 2;
+        try std.testing.expectError(error.SessionWriteNotLeaderBeforeProposal, txn.commit());
+        try std.testing.expectEqual(@as(usize, 1), fixture.submissions);
+    }
+    {
+        const before_restore = fixture.token;
+        var txn = try logical.beginWrite();
+        fixture.token.incarnation[0] += 1;
+        try std.testing.expectError(error.SessionWriteNotLeaderBeforeProposal, txn.commit());
+        try std.testing.expectEqual(@as(usize, 1), fixture.checks);
+        txn.abort();
+        try std.testing.expectError(error.NotLeader, Store.writeControlled(&store, a, .{ .metadata_work = before_restore }, &.{}));
+    }
+    {
+        var txn = try logical.beginWrite();
+        defer txn.abort();
+        try std.testing.expectEqualStrings("accepted", try txn.get("receipt"));
+        try txn.put("receipt", "lost reply");
+        fixture.lose_ack = true;
+        try std.testing.expectError(error.SessionWriteOutcomeUnknown, txn.commit());
+        try std.testing.expectEqual(@as(usize, 2), fixture.submissions);
+        try std.testing.expectEqual(@as(usize, 3), fixture.compares);
+    }
+    var read = try logical.beginRead();
+    defer read.abort();
+    try std.testing.expectEqualStrings("lost reply", try read.get("receipt"));
+}
+
 test "replicated session adapter retains cuts, merges cursors, fences terms and handles lost acknowledgements" {
     const Fixture = struct {
         physical: *erased.Store,
         current_term: u64 = 1,
+        term_error: ?anyerror = null,
+        submissions: usize = 0,
         reject_before_proposal: ?anyerror = null,
         lose_ack: ?anyerror = null,
         last_frame: u8 = 0,
@@ -583,6 +749,7 @@ test "replicated session adapter retains cuts, merges cursors, fences terms and 
             return cast(ptr).physical.beginRead();
         }
         fn term(ptr: *anyopaque, _: RoutingContext) !?u64 {
+            if (cast(ptr).term_error) |err| return err;
             return cast(ptr).current_term;
         }
         fn propose(ptr: *anyopaque, bytes: []const u8, expected: u64, submitted: *bool, _: RoutingContext) !bool {
@@ -591,6 +758,7 @@ test "replicated session adapter retains cuts, merges cursors, fences terms and 
             if (self.reject_before_proposal) |err| return err;
             self.last_frame = bytes[0];
             submitted.* = true;
+            self.submissions += 1;
             var txn = try self.physical.beginWrite();
             var active = true;
             defer if (active) txn.abort();
@@ -646,6 +814,16 @@ test "replicated session adapter retains cuts, merges cursors, fences terms and 
         try std.testing.expectError(error.SessionWriteNotLeaderBeforeProposal, txn.commit());
         txn.abort();
     }
+    for ([_]anyerror{ error.MetadataSnapshotUnavailable, error.MetadataSnapshotHeadMismatch, error.MetadataLinearizableReadTimeout }) |err| {
+        var txn = try logical.beginWrite();
+        defer txn.abort();
+        try txn.put("receipt", "must not commit");
+        fixture.term_error = err;
+        defer fixture.term_error = null;
+        const before = fixture.submissions;
+        try std.testing.expectError(error.SessionWriteUnavailableBeforeProposal, txn.commit());
+        try std.testing.expectEqual(before, fixture.submissions);
+    }
     {
         var txn = try logical.beginWrite();
         defer txn.abort();
@@ -654,11 +832,13 @@ test "replicated session adapter retains cuts, merges cursors, fences terms and 
         defer fixture.reject_before_proposal = null;
         try std.testing.expectError(error.TransactionTooLarge, txn.commit());
     }
-    {
+    for ([_]anyerror{ error.DeadlineExceeded, error.ReadSlotUnavailable, error.MetadataSnapshotUnavailable }, [_][]const u8{ "deadline", "quorum repair", "acknowledgement lost" }) |err, value| {
         var txn = try logical.beginWrite();
-        try txn.put("receipt", "acknowledgement lost");
-        fixture.lose_ack = error.DeadlineExceeded;
+        try txn.put("receipt", value);
+        fixture.lose_ack = err;
+        const before = fixture.submissions;
         try std.testing.expectError(error.SessionWriteOutcomeUnknown, txn.commit());
+        try std.testing.expectEqual(before + 1, fixture.submissions);
         txn.abort();
         fixture.lose_ack = null;
     }

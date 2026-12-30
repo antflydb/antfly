@@ -14,5 +14,8 @@
 // limitations under the License.
 
 test "entity cleanup GLiNER cache declarations compile" {
+    try built_architectures.skipUnless(.gliner);
     _ = @import("inference_internal").finetune.entity_cleanup_gliner_cache;
 }
+
+const built_architectures = @import("inference_internal").architectures.built;

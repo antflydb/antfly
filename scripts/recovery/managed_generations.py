@@ -250,6 +250,12 @@ def selector_cut(row, *, required):
     return cut
 
 
+def _managed_table_file(path):
+    # Retained copies can keep the serving basename in a different
+    # directory or move to a new name beside the serving primary.
+    return path.name.endswith(".aflite") and "managed-tables" in path.parts
+
+
 def track_managed_member(path):
     """Pin controls even when the generic envelope walk skips regular files."""
     return (
@@ -258,6 +264,7 @@ def track_managed_member(path):
         or path.name == CHECKPOINT_STAGING
         or path.parent.name == CHECKPOINT_STAGING
         or path.parent.name in GENERATION_DIRS
+        or _managed_table_file(path)
         or path.name
         in (
             "primary.aflite",
@@ -308,10 +315,7 @@ def require_idle(path, generation, *, allow_payload=False):
 def register(receipts, path, item, audit):
     """Only authenticated, non-destroyed rows can cover a present artifact."""
     fmt = item["format"]
-    if "disposition" in item or audit.get("status") in (
-        "unverified",
-        "destruction_confirmed",
-    ):
+    if "disposition" in item or audit.get("status") not in VERIFIED_STATUSES:
         return
     if fmt == "directory_key" and "managed_checkpoint_journal" in item:
         # The operator chooses its own directory. Bind lock ownership to
@@ -522,7 +526,7 @@ def check_managed_generations(generations, receipts):
             )
             if desc["group"] != group:
                 raise ManagedCoverageError("managed_generation_identity_mismatch")
-        elif name == "primary.aflite" and parent.parent.name == "managed-tables":
+        elif _managed_table_file(path):
             _required(
                 receipts, path, MANAGED_PRIMARY_FORMAT, "unverified_managed_primary"
             )

@@ -106,6 +106,7 @@ fn runMode(ctx: *Context, blas: *Blas, kernels: *Kernels, workspace: Buffer, out
 }
 
 test "GLiNER FP32 attention groups bound scratch independently of batch" {
+    try built_architectures.skipUnless(.gliner);
     for ([_]usize{ 1, 8 }) |batch| for ([_]usize{ 1, 31, 128, 129, 511, 512 }) |sequence| for ([_]usize{ 2, 12, 16 }) |heads| {
         const p = plan(batch, sequence, heads, 64, 1023).?;
         try std.testing.expect(p.workspace_bytes <= workspace_limit);
@@ -119,6 +120,7 @@ test "GLiNER FP32 attention groups bound scratch independently of batch" {
 }
 
 test "GLiNER FP32 attention CUDA compact and legacy masks match CPU" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     // This dedicated test requires a live GPU; unavailable hardware is failure.
@@ -227,6 +229,7 @@ test "GLiNER FP32 attention CUDA compact and legacy masks match CPU" {
 }
 
 test "GLiNER FP32 attention projection workspace preserves FP32 and reuses plans" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var ctx = Context.initDefault() catch |err| {
@@ -299,3 +302,5 @@ test "GLiNER FP32 attention projection workspace preserves FP32 and reuses plans
         std.debug.print("gliner_fp32_projection rows={} width={} columns={} zero_workspace_us={} workspace32_us={} iterations=64 alternating_blocks=4\n", .{ rows, width, columns, times[0], times[1] });
     }
 }
+
+const built_architectures = @import("../../../../architectures/built.zig");

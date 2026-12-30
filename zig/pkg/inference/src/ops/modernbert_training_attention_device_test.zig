@@ -43,6 +43,7 @@ fn expectClose(expected: []const f32, actual: []const f32, tolerance: f32) !void
 }
 
 test "modernbert training attention Metal forward and packed gradient match the CPU reference" {
+    try built_architectures.skipUnless(.modern_bert);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -112,3 +113,5 @@ test "modernbert training attention Metal forward and packed gradient match the 
         try std.testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got_backward)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(repeated)));
     }
 }
+
+const built_architectures = @import("../architectures/built.zig");

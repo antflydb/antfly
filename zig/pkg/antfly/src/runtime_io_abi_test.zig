@@ -19,6 +19,48 @@ extern fn runtime_io_abi_test_borrow(*bridge.Borrow) callconv(.c) void;
 extern fn runtime_io_abi_test_inject(bool) callconv(.c) void;
 extern fn runtime_io_abi_test_destroy(*const bridge.Borrow) callconv(.c) void;
 
+extern fn runtime_io_abi_test_connect_borrow(output: *bridge.Borrow, custom: bool) callconv(.c) void;
+
+test "executor archive boundary keeps threaded connects interruptible and honors custom connectors" {
+    switch (@import("builtin").os.tag) {
+        .windows, .wasi => return error.SkipZigTest,
+        else => {},
+    }
+    var listener = try (try std.Io.net.IpAddress.parse("127.0.0.1", 0)).listen(std.testing.io, .{});
+    defer listener.deinit(std.testing.io);
+    const address = listener.socket.address;
+    // A deadline deterministically distinguishes the nonblocking connector
+    // from Threaded's blocking retry after an interrupted connect.
+    const options: std.Io.net.IpAddress.ConnectOptions = .{
+        .mode = .stream,
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    };
+    var borrow: bridge.Borrow = undefined;
+    runtime_io_abi_test_connect_borrow(&borrow, false);
+    var receiver = try borrow.receive();
+    const io = receiver.io();
+    try std.testing.expectError(error.Timeout, address.connect(io, .{
+        .mode = .stream,
+        .timeout = .{ .deadline = .now(io, .awake) },
+    }));
+    const stream = try address.connect(io, options);
+    defer stream.close(io);
+    const posix = std.posix;
+    const fd = stream.socket.handle;
+    const flags = posix.system.fcntl(fd, posix.F.GETFL, @as(usize, 0));
+    try std.testing.expectEqual(posix.E.SUCCESS, posix.errno(flags));
+    try std.testing.expect(flags & (1 << @bitOffsetOf(posix.O, "NONBLOCK")) == 0);
+    const fd_flags = posix.system.fcntl(fd, posix.F.GETFD, @as(usize, 0));
+    try std.testing.expectEqual(posix.E.SUCCESS, posix.errno(fd_flags));
+    try std.testing.expect(fd_flags & posix.FD_CLOEXEC != 0);
+    const peer = try listener.accept(std.testing.io);
+    defer peer.close(std.testing.io);
+
+    runtime_io_abi_test_connect_borrow(&borrow, true);
+    var custom = try borrow.receive();
+    try std.testing.expectError(error.NetworkDown, address.connect(custom.io(), options));
+}
+
 test "executor archive boundary cancels futures and drains group ownership" {
     var borrow: bridge.Borrow = undefined;
     runtime_io_abi_test_borrow(&borrow);

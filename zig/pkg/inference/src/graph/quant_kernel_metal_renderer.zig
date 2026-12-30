@@ -29,11 +29,11 @@
 
 const std = @import("std");
 const compiler = @import("quant_kernel_compiler.zig");
-const quant_kernel_op = @import("quant_kernel_op.zig");
+const quant_kernel_op = @import("antfly_tile").quant_kernel_op;
 const quant_matmul = @import("quant_matmul.zig");
-const attention_phases = @import("quant_kernel_metal_attention_phases.zig");
+const attention_phases = @import("antfly_tile").metal_attention_phases;
 const CausalWindow = @import("antfly_tile").native_attention.CausalWindow;
-const param_abi = @import("quant_kernel_metal_param_abi.zig");
+const param_abi = @import("antfly_tile").metal_param_abi;
 
 const Epilogue = compiler.Epilogue;
 const KernelSchedule = compiler.KernelSchedule;
@@ -45,43 +45,20 @@ const quant_recipe = @import("quant_recipe.zig");
 pub const MicrokernelKind = quant_kernel_op.MicrokernelKind;
 pub const AttentionKind = quant_kernel_op.AttentionKind;
 
-/// A shared MSL vocabulary helper (dedup of the per-format v1 copies).
-pub const HelperFragment = struct {
-    name: []const u8,
-    msl: []const u8,
-};
+const small_batch = @import("antfly_tile").quant_metal_small_batch;
 
-/// A packed block recipe plus target vocabulary. Arithmetic is shared with
-/// CPU evaluation and CUDA generation; this renderer owns only MSL schedules.
-pub const FormatDecoder = struct {
-    format: quant_matmul.Format,
-    weight_param: []const u8,
-    lane_decode_fn: []const u8,
-    recipe: quant_recipe.Recipe,
-    helpers: []const HelperFragment,
-};
+/// A shared MSL vocabulary helper (dedup of the per-format v1 copies).
+pub const HelperFragment = small_batch.Helper;
+
+/// A packed block recipe plus target vocabulary (lib/tile quant_metal_small_batch).
+pub const FormatDecoder = small_batch.Decoder;
 
 // ---- Shared vocabulary helpers -------------------------------------------
 
-pub const helper_qk_half_le_to_float = HelperFragment{
-    .name = "antfly_qk_half_le_to_float",
-    .msl = "inline float antfly_qk_half_le_to_float(device const uchar *p) { ushort bits = (ushort(p[0]) | (ushort(p[1]) << 8)); return float(as_type<half>(bits)); }",
-};
-
-pub const helper_qk_f32_le_to_float = HelperFragment{
-    .name = "antfly_qk_f32_le_to_float",
-    .msl = "inline float antfly_qk_f32_le_to_float(device const uchar *p) { uint bits = uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16) | (uint(p[3]) << 24); return as_type<float>(bits); }",
-};
-
-pub const helper_qk_u32_le = HelperFragment{
-    .name = "antfly_qk_u32_le",
-    .msl = "inline uint antfly_qk_u32_le(device const uchar *p) { return uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16) | (uint(p[3]) << 24); }",
-};
-
-pub const helper_qk_gelu = HelperFragment{
-    .name = "antfly_qk_gelu",
-    .msl = kernel_math.guardedGeluSource(kernel_math.metal, "inline", "antfly_qk_gelu", true),
-};
+pub const helper_qk_half_le_to_float = small_batch.helper_half_le_to_float;
+pub const helper_qk_f32_le_to_float = small_batch.helper_f32_le_to_float;
+pub const helper_qk_u32_le = small_batch.helper_u32_le;
+pub const helper_qk_gelu = small_batch.helper_gelu;
 
 // ---- Attention helper fragments ------------------------------------------
 // The generated decode-attention kernel is self-contained: it emits its own
@@ -116,44 +93,54 @@ const helper_paged_decode_native = HelperFragment{
     .msl = @embedFile("templates/metal_paged_decode_native.metal"),
 };
 
-fn formatDecoder(comptime format: quant_matmul.Format) FormatDecoder {
+pub const decoder_q4_0 = small_batch.decoder(.q4_0);
+pub const decoder_q4_1 = small_batch.decoder(.q4_1);
+pub const decoder_q5_0 = small_batch.decoder(.q5_0);
+pub const decoder_q5_1 = small_batch.decoder(.q5_1);
+pub const decoder_q8_0 = small_batch.decoder(.q8_0);
+pub const decoder_q8_1 = small_batch.decoder(.q8_1);
+pub const decoder_q8_k = small_batch.decoder(.q8_k);
+pub const decoder_q2_k = small_batch.decoder(.q2_k);
+pub const decoder_q3_k = small_batch.decoder(.q3_k);
+pub const decoder_q4_k = small_batch.decoder(.q4_k);
+pub const decoder_q5_k = small_batch.decoder(.q5_k);
+pub const decoder_q6_k = small_batch.decoder(.q6_k);
+pub const all_decoders = small_batch.decoders;
+
+pub fn decoderFor(format: quant_matmul.Format) ?FormatDecoder {
+    return small_batch.decoderFor(format);
+}
+
+/// Appends through the `print`/`writeAll` interface the lib/tile renderers use.
+const ListWriter = struct {
+    allocator: std.mem.Allocator,
+    out: *std.ArrayListUnmanaged(u8),
+
+    pub fn print(self: ListWriter, comptime fmt: []const u8, args: anytype) !void {
+        try appendFmt(self.allocator, self.out, fmt, args);
+    }
+    pub fn writeAll(self: ListWriter, bytes: []const u8) !void {
+        try self.out.appendSlice(self.allocator, bytes);
+    }
+};
+
+fn smallBatchSchedule(schedule: KernelSchedule) small_batch.Schedule {
     return .{
-        .format = format,
-        .weight_param = "weight_" ++ @tagName(format),
-        .lane_decode_fn = "antfly_" ++ @tagName(format) ++ "_dequant_lane_v2",
-        .recipe = quant_recipe.forFormat(format),
-        .helpers = switch (format) {
-            .q8_k => &.{helper_qk_f32_le_to_float},
-            .q5_0, .q5_1 => &.{ helper_qk_half_le_to_float, helper_qk_u32_le },
-            else => &.{helper_qk_half_le_to_float},
-        },
+        .threads_per_threadgroup = schedule.threads_per_threadgroup,
+        .cols_per_threadgroup = schedule.cols_per_threadgroup,
+        .reduction = schedule.reduction,
+        .rows_per_threadgroup = schedule.rows_per_threadgroup,
     };
 }
 
-pub const decoder_q4_0 = formatDecoder(.q4_0);
-pub const decoder_q4_1 = formatDecoder(.q4_1);
-pub const decoder_q5_0 = formatDecoder(.q5_0);
-pub const decoder_q5_1 = formatDecoder(.q5_1);
-pub const decoder_q8_0 = formatDecoder(.q8_0);
-pub const decoder_q8_1 = formatDecoder(.q8_1);
-pub const decoder_q8_k = formatDecoder(.q8_k);
-pub const decoder_q2_k = formatDecoder(.q2_k);
-pub const decoder_q3_k = formatDecoder(.q3_k);
-pub const decoder_q4_k = formatDecoder(.q4_k);
-pub const decoder_q5_k = formatDecoder(.q5_k);
-pub const decoder_q6_k = formatDecoder(.q6_k);
-
-pub const all_decoders = [_]FormatDecoder{
-    decoder_q4_0, decoder_q4_1, decoder_q5_0, decoder_q5_1,
-    decoder_q8_0, decoder_q8_1, decoder_q8_k, decoder_q2_k,
-    decoder_q3_k, decoder_q4_k, decoder_q5_k, decoder_q6_k,
-};
-
-pub fn decoderFor(format: quant_matmul.Format) ?FormatDecoder {
-    for (all_decoders) |d| {
-        if (d.format == format) return d;
-    }
-    return null;
+fn smallBatchEpilogue(epilogue: Epilogue) !small_batch.Epilogue {
+    return switch (epilogue) {
+        .none => .none,
+        .bias => .bias,
+        .bias_gelu => .bias_gelu,
+        .relu => .relu,
+        else => error.UnsupportedEpilogue,
+    };
 }
 
 // ---- Renderer ------------------------------------------------------------
@@ -838,9 +825,14 @@ pub fn renderFlorenceNr4Compatibility(allocator: std.mem.Allocator) ![]u8 {
 /// exactly once, in first-use order), followed by every kernel body. This is the
 /// single source of truth for both the `.metal` files and the metal_kernels.m
 /// runtime region — the renderer, not any frozen constant.
+/// `skip` holds names already written ahead of the region (the lib/tile Q4_0
+/// small-batch region); when it holds the native projection schedules too,
+/// they are not repeated.
 pub fn renderRuntimeRegion(
     allocator: std.mem.Allocator,
     kernels: []const RegionKernel,
+    skip: EmittedNames,
+    projection_native_written: bool,
 ) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(allocator);
@@ -849,7 +841,7 @@ pub fn renderRuntimeRegion(
     // in the order they are first referenced across the routes. Microkernels
     // carry no dequant decoder; they share the same dedup set so any future
     // microkernel helper joins the matmul vocabulary without duplication.
-    var emitted_names = EmittedNames{};
+    var emitted_names = skip;
     for (kernels) |k| {
         switch (k.op_kind) {
             .small_batch_matmul => {
@@ -876,12 +868,12 @@ pub fn renderRuntimeRegion(
         }
     }
 
-    for (kernels) |k| {
+    if (!projection_native_written) for (kernels) |k| {
         if (k.op_kind == .small_batch_matmul) {
             try out.appendSlice(allocator, projection_native_source);
             break;
         }
-    }
+    };
 
     // Pass 2: emit every kernel body.
     for (kernels) |k| {
@@ -898,29 +890,7 @@ pub fn renderRuntimeRegion(
     return out.toOwnedSlice(allocator);
 }
 
-/// Tracks the helper names already emitted so the shared vocabulary is written
-/// exactly once. Backed by a fixed buffer (no allocation) so `renderKernel` and
-/// `renderRuntimeRegion` stay usable at comptime — the checked-in `.metal`
-/// sources render this way (a heap `ArrayList([]const u8)` would need pointer
-/// alignment via `@intFromPtr`, which comptime cannot evaluate). The region has
-/// ~18 distinct helper names across all routes; 64 leaves ample headroom.
-const EmittedNames = struct {
-    names: [64][]const u8 = undefined,
-    len: usize = 0,
-
-    fn contains(self: *const EmittedNames, name: []const u8) bool {
-        for (self.names[0..self.len]) |n| {
-            if (std.mem.eql(u8, n, name)) return true;
-        }
-        return false;
-    }
-
-    fn add(self: *EmittedNames, name: []const u8) void {
-        std.debug.assert(self.len < self.names.len);
-        self.names[self.len] = name;
-        self.len += 1;
-    }
-};
+const EmittedNames = small_batch.EmittedNames;
 
 fn emitHelper(
     allocator: std.mem.Allocator,
@@ -928,10 +898,7 @@ fn emitHelper(
     emitted: *EmittedNames,
     helper: HelperFragment,
 ) !void {
-    if (emitted.contains(helper.name)) return;
-    emitted.add(helper.name);
-    try out.appendSlice(allocator, helper.msl);
-    try out.append(allocator, '\n');
+    try small_batch.emitHelper(ListWriter{ .allocator = allocator, .out = out }, emitted, helper);
 }
 
 fn validateEpilogueSchedule(schedule: KernelSchedule, epilogue: Epilogue) !void {
@@ -975,20 +942,17 @@ fn renderBody(
     block_values: usize,
     block_bytes: usize,
 ) !void {
-    const has_bias = epilogue == .bias or epilogue == .bias_gelu;
+    _ = block_values;
+    _ = block_bytes;
+    try small_batch.emitKernel(ListWriter{ .allocator = allocator, .out = out }, kernel_id, decoder, smallBatchSchedule(schedule), try smallBatchEpilogue(epilogue));
+}
 
-    // Signature. Buffer layout: input=0, weight=1, [bias=2], output, rows,
-    // in_dim, out_dim; bias shifts output and the scalars up by one slot.
-    const bias_param = if (has_bias) "device const float *bias [[buffer(2)]], " else "";
-    const out_idx: u8 = if (has_bias) 3 else 2;
-    const simd_params = if (schedule.reduction == .hybrid_simd or schedule.reduction == .simdgroup_tiled or schedule.reduction == .simdgroup_matrix)
-        ", ushort lane_id [[thread_index_in_simdgroup]], ushort simdgroup_id [[simdgroup_index_in_threadgroup]]"
-    else
-        "";
-    try appendFmt(allocator, out, "kernel void {s}(device const float *input [[buffer(0)]], device const uchar *{s} [[buffer(1)]], {s}device float *output [[buffer({d})]], constant int &rows [[buffer({d})]], constant int &in_dim [[buffer({d})]], constant int &out_dim [[buffer({d})]], uint3 thread_pos [[thread_position_in_threadgroup]], uint3 group_pos [[threadgroup_position_in_grid]]{s}) {{\n", .{ kernel_id, decoder.weight_param, bias_param, out_idx, out_idx + 1, out_idx + 2, out_idx + 3, simd_params });
-
-    try renderMatmulComputation(allocator, out, decoder, schedule, epilogue, block_values, block_bytes);
-    try out.appendSlice(allocator, "}\n");
+/// One small-batch kernel's text exactly as a region writes it.
+pub fn renderSmallBatchBodyAlloc(allocator: std.mem.Allocator, kernel_id: []const u8, decoder: FormatDecoder, schedule: KernelSchedule, epilogue: Epilogue) ![]u8 {
+    var out = std.ArrayListUnmanaged(u8).empty;
+    errdefer out.deinit(allocator);
+    try renderBody(allocator, &out, kernel_id, decoder, schedule, epilogue, 0, 0);
+    return out.toOwnedSlice(allocator);
 }
 
 fn renderQkvBody(
@@ -1021,74 +985,13 @@ fn renderMatmulComputation(
 ) !void {
     _ = block_values;
     _ = block_bytes;
-    const policy = try std.fmt.allocPrint(allocator, "antfly_projection_decode_{s}", .{@tagName(decoder.format)});
-    defer allocator.free(policy);
-    const ep = switch (epilogue) {
-        .none => "antfly_projection_plain",
-        .bias => "antfly_projection_bias",
-        .bias_gelu => "antfly_projection_bias_gelu",
-        .relu => "antfly_projection_relu",
-        else => return error.UnsupportedEpilogue,
-    };
-    const bias = if (epilogue == .bias or epilogue == .bias_gelu) "bias" else "nullptr";
-    const groups = schedule.threads_per_threadgroup / 32;
-    const columns = schedule.cols_per_threadgroup / @as(u8, @intCast(groups));
-    switch (schedule.reduction) {
-        .simdgroup_matrix => {
-            const scalar_bytes: usize = if (decoder.format == .q6_k) 4 else 2;
-            const shared_bytes = @max((2048 + @as(usize, schedule.rows_per_threadgroup) * 32) * scalar_bytes, @as(usize, schedule.rows_per_threadgroup) * 64 * 4);
-            try appendFmt(allocator, out, "    threadgroup uchar shared[{d}];\n    antfly_projection_matrix<{s}, {d}u, {d}u>(input, {s}, output, rows, in_dim, out_dim, thread_pos, group_pos, simdgroup_id, shared);\n", .{ shared_bytes, policy, schedule.rows_per_threadgroup, schedule.threads_per_threadgroup, decoder.weight_param });
-        },
-        .simdgroup_tiled => if (decoder.format == .q4_0) {
-            try appendFmt(allocator, out, "    antfly_projection_q4_packed_tile<{d}u, {d}u>(input, {s}, output, rows, in_dim, out_dim, lane_id, simdgroup_id, group_pos);\n", .{ groups, columns, decoder.weight_param });
-        } else {
-            try appendFmt(allocator, out, "    antfly_projection_k_tile<{s}, {s}, {d}u, {d}u, {d}u>(input, {s}, {s}, output, rows, in_dim, out_dim, lane_id, simdgroup_id, group_pos);\n", .{ policy, ep, groups, columns, schedule.rows_per_threadgroup, decoder.weight_param, bias });
-        },
-        else => if (schedule.cols_per_threadgroup == 2) {
-            try appendFmt(allocator, out, "    antfly_projection_two_columns<{s}, {s}>(input, {s}, {s}, output, rows, in_dim, out_dim, thread_pos, group_pos);\n", .{ policy, ep, decoder.weight_param, bias });
-        } else {
-            const reduction: u8 = switch (schedule.reduction) {
-                .simd_sum => 0,
-                .threadgroup_tree => 1,
-                .hybrid_simd => 2,
-                else => unreachable,
-            };
-            if (reduction != 0) try appendFmt(allocator, out, "    threadgroup float partial[{d}];\n", .{if (reduction == 1) schedule.threads_per_threadgroup else @as(u16, 32)});
-            try appendFmt(allocator, out, "    antfly_projection_column<{s}, {s}, {d}u, {d}u>(input, {s}, {s}, output, rows, in_dim, out_dim, thread_pos, group_pos, {s}, {s}, {s});\n", .{ policy, ep, schedule.threads_per_threadgroup, reduction, decoder.weight_param, bias, if (reduction == 2) "lane_id" else "0", if (reduction == 2) "simdgroup_id" else "0", if (reduction != 0) "partial" else "nullptr" });
-        },
-    }
+    try small_batch.emitComputation(ListWriter{ .allocator = allocator, .out = out }, decoder, smallBatchSchedule(schedule), try smallBatchEpilogue(epilogue));
 }
 
-/// Packed Q4_0 register tile for an exact two-row projection. Each simdgroup
-/// owns 2, 4, or 8 output columns and reuses their packed ushort weights across
-/// both input rows.
-/// One register-tile schedule for K-family projections. Format-specific
-/// decoding keeps Q4_K's scale/min hoisting and Q6_K's eight-value scale reuse;
-/// grid mapping, row tails, activation loads, accumulation and writes are shared.
-const projection_native_source = @embedFile("templates/metal_projection_native.metal");
+const projection_native_source = small_batch.projection_native;
 
-// Keep the decoder policy transparent to Metal's inliner: omitting the
-// attribute regresses Q4_K 64-thread tree/hybrid reductions by about 9%.
 fn emitProjectionPolicy(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), decoder: FormatDecoder) !void {
-    try appendFmt(allocator, out, "struct antfly_projection_decode_{s} {{\n    enum : int {{ values = {d}, bytes = {d}, shift = {d} }};\n    __attribute__((always_inline)) static float decode(device const uchar* block, int lane) {{ return {s}(block, lane); }}\n", .{ @tagName(decoder.format), decoder.format.valuesPerBlock().?, decoder.format.bytesPerBlock().?, log2Usize(decoder.format.valuesPerBlock().?), decoder.lane_decode_fn });
-    switch (decoder.format) {
-        .q4_k => try out.appendSlice(allocator,
-            \\    using Scalar = half; using Matrix = simdgroup_half8x8; using Scale = float2;
-            \\    enum : uint { sub_shift = 2u, sub_mask = 3u, sub_values = 32u };
-            \\    static Scale scale(device const uchar* block, uint sub) { float raw_scale = 0.0f; float raw_min = 0.0f; antfly_qk_unpack_scale_min_6bit(block + 4u, int(sub), raw_scale, raw_min); return float2(antfly_qk_half_le_to_float(block) * raw_scale, antfly_qk_half_le_to_float(block + 2u) * raw_min); }
-            \\    static float value(device const uchar* block, Scale scale, uint sub, uint j0, uint i) { const uint chunk = sub >> 1; const bool high = (sub & 1u) != 0u; device const uchar* qs = block + 16u + chunk * 32u + j0; uchar packed = qs[i]; return scale.x * float(high ? packed >> 4 : packed & 0x0fu) - scale.y; }
-            \\
-        ),
-        .q6_k => try out.appendSlice(allocator,
-            \\    using Scalar = float; using Matrix = simdgroup_float8x8; using Scale = float;
-            \\    enum : uint { sub_shift = 1u, sub_mask = 1u, sub_values = 16u };
-            \\    static Scale scale(device const uchar* block, uint sub) { return antfly_qk_q6_k_scale(block, int(sub * 16u)); }
-            \\    static float value(device const uchar* block, Scale scale, uint sub, uint j0, uint i) { return scale * antfly_qk_q6_k_value(block, int(sub * 16u + j0 + i)); }
-            \\
-        ),
-        else => {},
-    }
-    try out.appendSlice(allocator, "};\n");
+    try small_batch.emitProjectionPolicy(ListWriter{ .allocator = allocator, .out = out }, decoder);
 }
 
 // ---- Tests ---------------------------------------------------------------
@@ -1549,32 +1452,7 @@ test "metal renderer emits the low-memory head-dim-512 flash prefill specializat
 }
 
 fn emitDecoder(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), names: *EmittedNames, decoder: FormatDecoder) !void {
-    if (decoder.format == .q4_k) {
-        inline for (.{ false, true }) |minimum| {
-            const name = if (minimum) "antfly_qk_header_min" else "antfly_qk_header_scale";
-            const helper_source = try quant_recipe.render(allocator, quant_recipe.scaleMinHeader(minimum), .metal, name);
-            defer allocator.free(helper_source);
-            try emitHelper(allocator, out, names, .{ .name = name, .msl = helper_source });
-        }
-        try emitHelper(allocator, out, names, .{
-            .name = "antfly_qk_unpack_scale_min_6bit",
-            .msl = "inline void antfly_qk_unpack_scale_min_6bit(device const uchar *scales, int sub, thread float &scale, thread float &min_v) { scale = antfly_qk_header_scale(scales, sub); min_v = antfly_qk_header_min(scales, sub); }",
-        });
-    }
-    if (decoder.format == .q6_k) {
-        for ([_]struct { name: []const u8, id: quant_recipe.Id }{
-            .{ .name = "antfly_qk_q6_k_scale", .id = decoder.recipe.scale_component.? },
-            .{ .name = "antfly_qk_q6_k_value", .id = decoder.recipe.value_component.? },
-        }) |part| {
-            const component = decoder.recipe.component(part.id);
-            const source = try quant_recipe.render(allocator, component, .metal, part.name);
-            defer allocator.free(source);
-            try emitHelper(allocator, out, names, .{ .name = part.name, .msl = source });
-        }
-    }
-    const source = try quant_recipe.render(allocator, decoder.recipe, .metal, decoder.lane_decode_fn);
-    defer allocator.free(source);
-    try emitHelper(allocator, out, names, .{ .name = decoder.lane_decode_fn, .msl = source });
+    try small_batch.emitDecoder(ListWriter{ .allocator = allocator, .out = out }, names, decoder);
 }
 
 test "metal renderer compatibility attention retains standalone ABI and legacy precision policies" {

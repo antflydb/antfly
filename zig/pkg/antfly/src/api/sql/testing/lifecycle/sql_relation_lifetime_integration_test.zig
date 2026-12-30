@@ -526,7 +526,7 @@ const ExplicitNativePrimaryKey = struct {
                 } else if (observed.schema_version == expected_version and observed.state == .enforced) {
                     // The status route is logical. Rejoin the immutable table
                     // ID from the admitted receipt before accepting readiness.
-                    try std.testing.expectEqual(expected_table, try requireNativeDefinition(ctx));
+                    try std.testing.expectEqual(expected_table, try requireNativeDefinition(ctx, deadline));
                     return;
                 }
             } else if (response.status != 503 and response.status != 504) {
@@ -539,7 +539,7 @@ const ExplicitNativePrimaryKey = struct {
         return error.NativePrimaryKeyActivationTimeout;
     }
 
-    fn requireNativeDefinition(ctx: *fixture.Context) !u64 {
+    fn requireNativeDefinition(ctx: *fixture.Context, deadline: u64) !u64 {
         const domain = local.system_catalog_domain;
         const source = @import("../../../http_server.zig").StatusSource.fromMetadataHttpService(ctx.metadata.server.svc);
         const request: domain.ResolveMany = .{ .relations = &.{.{ .database = "default", .namespace = "public", .name = "native_explicit_pk" }}, .include_query_definitions = true };
@@ -552,12 +552,12 @@ const ExplicitNativePrimaryKey = struct {
         const native = relation.table.sql_persistence orelse return error.MissingNativeRelationDescriptor;
         try std.testing.expectEqual(.unlogged, native.kind);
         const definition = relation.table.query_definition orelse return error.InvalidSqlBackendResponse;
-        try std.testing.expect(std.meta.eql(definition.sql_persistence, relation.table.sql_persistence));
+        try std.testing.expectEqualDeep(relation.table.sql_persistence, definition.sql_persistence);
         try std.testing.expectEqual(relation.owner.table_id, definition.table_id);
         var schema = try local.schema_mod.parseValidatedTableSchema(ctx.alloc, definition.schema_json);
         defer schema.deinit(ctx.alloc);
         try std.testing.expectEqual(relation.owner.schema_version, schema.version);
-        try std.testing.expect((schema.unique_constraints orelse return error.MissingNativePrimaryKey).value.len != 0);
+        if ((schema.unique_constraints orelse return error.MissingNativePrimaryKey).value.len == 0) return error.MissingNativePrimaryKey;
         // A metadata initialized receipt alone is insufficient for control
         // routing. Require the genuinely published native runtime component.
         var snapshot = (try source.adminSnapshot()) orelse return error.IntegrityCatalogUnavailable;
@@ -570,13 +570,30 @@ const ExplicitNativePrimaryKey = struct {
             };
             break :one found orelse return error.UnknownGroup;
         };
-        const report_bytes = try source.systemCatalog(ctx.alloc, .{ .setting_admin = true }, .{ .sql_relation_boot_read = .{ .node = native.owner_node_id, .report_group = owner_group } });
-        defer ctx.alloc.free(report_bytes);
-        var reported = try std.json.parseFromSlice(@import("../../../../metadata/sql/relation_lifecycle/boots.zig").Observation, ctx.alloc, report_bytes, .{});
-        defer reported.deinit();
-        _ = try reported.value.requireReady();
-        try std.testing.expect(reported.value.report_digest != null);
-        return relation.owner.table_id;
+        // A ready boot and its group status are published independently.
+        // Observe only the missing component for this exact owner. Never
+        // repeat CREATE or accept a new boot while waiting for the report.
+        const kernel = ctx.data.kernel_owner_source orelse return error.StorageKernelOwnerUnavailable;
+        const instance = try kernel.nativeExecutionInstance();
+        const time = @import("antfly_platform").time;
+        var polls: usize = 0;
+        while (time.monotonicNs() < deadline) {
+            try ctx.checkDrivers();
+            const report_bytes = try source.systemCatalog(ctx.alloc, .{ .setting_admin = true, .deadline_ns = deadline }, .{ .sql_relation_boot_read = .{ .node = native.owner_node_id, .report_group = owner_group } });
+            defer ctx.alloc.free(report_bytes);
+            var reported = try std.json.parseFromSlice(@import("../../../../metadata/sql/relation_lifecycle/boots.zig").Observation, ctx.alloc, report_bytes, .{});
+            defer reported.deinit();
+            const boot = try reported.value.requireReady();
+            if (boot.node_id != native.owner_node_id or boot.identity.store_id != native.owner_store_id or
+                !std.mem.eql(u8, &boot.instance, &instance)) return error.SqlRelationOwnerChanged;
+            if (reported.value.report_digest != null) {
+                if (polls != 0) std.debug.print("native explicit PK runtime report converged group={} pending_reads={}\n", .{ owner_group, polls });
+                return relation.owner.table_id;
+            }
+            polls += 1;
+            try ctx.io.sleep(.fromMilliseconds(20), .awake);
+        }
+        return error.NativePrimaryKeyReportTimeout;
     }
 
     pub fn beforeRestart(self: *@This(), ctx: *fixture.Context) !void {
@@ -599,7 +616,7 @@ const ExplicitNativePrimaryKey = struct {
             // never replay DDL to complete a pending activation receipt.
             try awaitCreation(ctx, receipt);
         }
-        _ = try requireNativeDefinition(ctx);
+        _ = try requireNativeDefinition(ctx, @import("antfly_platform").time.monotonicNs() +| 30 * std.time.ns_per_s);
         try self.sql.rows(ctx, "SELECT id FROM native_explicit_pk", &.{}, &.{20});
         try self.statementOnce(ctx, "BEGIN");
         try self.statementOnce(ctx, "INSERT INTO native_explicit_pk VALUES (18)");
@@ -617,7 +634,7 @@ const ExplicitNativePrimaryKey = struct {
         ctx.headers = ctx.admin_headers;
         try awaitRegisteredNativeOwner(ctx);
         self.sql.connection = try Campaign.open(ctx);
-        _ = try requireNativeDefinition(ctx);
+        _ = try requireNativeDefinition(ctx, @import("antfly_platform").time.monotonicNs() +| 30 * std.time.ns_per_s);
         try self.sql.rows(ctx, "SELECT id FROM native_explicit_pk", &.{&.{"18"}}, &.{20});
     }
 };

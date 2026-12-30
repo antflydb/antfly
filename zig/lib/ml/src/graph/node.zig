@@ -783,6 +783,35 @@ pub const MoeSelectRoutesAttrs = struct {
     top_k: u32,
 };
 
+/// Device route selection (`moeSelectRoutesTensor`). Inputs: router
+/// logits, then the optional per-expert scale and route bias (a null input
+/// when absent). The node's value is the route ids; the interpreter holds
+/// the route weights and keeps its inputs alive while the routes are.
+pub const MoeSelectRoutesTensorAttrs = struct {
+    layer_index: u32 = 0,
+    rows: u32,
+    num_experts: u32,
+    top_k: u32,
+    logit_scale: f32 = 1.0,
+    route_scale: f32 = 1.0,
+    biased_sigmoid: bool = false,
+    bf16_logits: bool = false,
+};
+
+/// Routed experts (`moeRoutedExperts`) over the routes of a
+/// `fused_moe_select_routes_tensor` node and the banks of a
+/// `fused_moe_expert_bank` node. Inputs: activations, routes, bank.
+pub const MoeRoutedExpertsAttrs = struct {
+    layer_index: u32 = 0,
+    rows: u32,
+    hidden_size: u32,
+    inter_size: u32,
+    num_experts: u32,
+    top_k: u32,
+    /// `DecoderRuntimeActivationKind` as its integer.
+    activation: u8,
+};
+
 pub const EmbeddingAttrs = struct {
     total: u32,
     dim: u32,
@@ -950,6 +979,11 @@ pub const OpCode = union(enum) {
     fused_moe_linear_no_bias_pair: MoeLinearAttrs,
     fused_moe_scatter_add: MoeScatterAddAttrs,
     fused_moe_select_routes: MoeSelectRoutesAttrs,
+    fused_moe_select_routes_tensor: MoeSelectRoutesTensorAttrs,
+    /// Gate, up and down expert banks (inputs), held for a routed-experts
+    /// node: its inputs stay alive while it does. The value is a placeholder.
+    fused_moe_expert_bank: void,
+    fused_moe_routed_experts: MoeRoutedExpertsAttrs,
     fused_take_rows: FusedTakeRowsAttrs,
     fused_from_float32: void,
     fused_to_float32: void,
@@ -980,6 +1014,16 @@ pub const OpCode = union(enum) {
     fused_hard_activation: HardActivationAttrs,
     fused_conv2d_post: ConvPostAttrs,
     fused_channel_residual: ChannelResidualAttrs,
+
+    /// Whether the interpreter keeps borrowed handles of this node's inputs
+    /// for its consumers (MoE routes and expert banks), so liveness must
+    /// keep those inputs alive while the node is.
+    pub fn holdsInputs(self: OpCode) bool {
+        return switch (self) {
+            .fused_moe_select_routes_tensor, .fused_moe_expert_bank => true,
+            else => false,
+        };
+    }
 
     pub fn isFused(self: OpCode) bool {
         return switch (self) {

@@ -202,6 +202,7 @@ pub const GradCacheKey = struct {
 };
 
 test "EmbeddingGemma2 CUDA cache identity includes optimizer epoch and objective" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var a = GradCacheKey{ .base_model = @splat(1), .adapter_identity = @splat(2), .optimizer_step = 3, .microbatch_step = 4, .token_digest = @splat(5), .mask_digest = @splat(6), .objective_digest = @splat(7), .sequence = 128, .batch = 2 };
     var b = a;
     try std.testing.expect(a.eql(b));
@@ -214,3 +215,5 @@ test "EmbeddingGemma2 CUDA cache identity includes optimizer epoch and objective
     b.objective_digest[0] ^= 1;
     try std.testing.expect(!a.eql(b));
 }
+
+const built_architectures = @import("../architectures/built.zig");

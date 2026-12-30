@@ -12080,23 +12080,11 @@ pub const ProvisionedTableWriteSource = struct {
             // Validate transition state and the route on one cut while holding
             // the group and table gates through Raft index assignment.
             var budget = self.catalog.budget(admission_deadline_ns);
-            const CancellationPair = struct {
-                request: db_mod.types.CancellationToken,
-                admission: db_mod.types.CancellationToken,
-
-                fn check(ptr: *const anyopaque) !void {
-                    const pair: *const @This() = @ptrCast(@alignCast(ptr));
-                    try pair.request.check();
-                    try pair.admission.check();
-                }
-
-                fn cancelled(ptr: *const anyopaque) bool {
-                    const pair: *const @This() = @ptrCast(@alignCast(ptr));
-                    return pair.request.isCancelled() or pair.admission.isCancelled();
-                }
+            const pair: @import("antfly_local_sources").api_routing_budget.AdmissionCancellation = .{
+                .request = cancellation,
+                .admission = fence.admission_cancellation,
             };
-            const pair: CancellationPair = .{ .request = cancellation, .admission = fence.admission_cancellation };
-            budget.cancellation = if (pair.admission.ptr == null or std.meta.eql(pair.request, pair.admission)) pair.request else if (pair.request.ptr == null) pair.admission else .{ .ptr = &pair, .check_fn = CancellationPair.check, .is_cancelled_fn = CancellationPair.cancelled };
+            budget.cancellation = pair.token();
             table_catalog.validateRaftDecision(self.catalog, table_name, fence, budget) catch |err| switch (err) {
                 error.TableNotFound, error.TopologyChanged => return error.DecisionNotProposed,
                 else => return err,
@@ -16483,13 +16471,14 @@ pub const ProvisionedTableWriteSource = struct {
         const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
         defer alloc.free(path);
         const io = if (self.backend_runtime) |runtime| runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable else std.Options.debug_io;
-        _ = try Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false });
         var locks = WriteCacheTransitionLocks.init(self, true, true);
         defer locks.deinit();
         if (locks.first) |cache| if (cache.hasRetiredOrClosingEntryForGroupTableAssumeLifecycleLocked(group_id, table_name)) return error.HASeedSnapshotRuntimeBusy;
         if (locks.second) |cache| if (cache.hasRetiredOrClosingEntryForGroupTableAssumeLifecycleLocked(group_id, table_name)) return error.HASeedSnapshotRuntimeBusy;
         locks.releaseStateLocks();
-        var db = try db_mod.DB.open(alloc, path, .{ .backend_runtime = self.backend_runtime, .start_index_workers = false, .start_optional_runtimes = false });
+        const TablePath = @import("../storage/replica_protection.zig").TablePath;
+        if (!try TablePath.coldRestoreDirectoryPresent(io, path, false)) return error.FileNotFound;
+        var db = try db_mod.DB.open(alloc, path, TablePath.coldOptions(db_mod.OpenOptions, self.backend_runtime, true));
         defer db.close();
         var marker = (try db.restoreStagingStatus(alloc)) orelse return error.RestoreStagingScopeChanged;
         defer marker.deinit();
@@ -21201,6 +21190,7 @@ pub const ProvisionedTableWriteSource = struct {
                 .finish_bulk_ingest = finishBulkIngest,
                 .abort_bulk_ingest = abortBulkIngest,
                 .batch_group_local = batchGroupLocal,
+                .batch_group_local_with_cancellation = batchGroupLocalWithCancellation,
                 .batch_group_local_routed = batchGroupLocalRouted,
                 .replicated_batch_group_local = replicatedPolicyControlGroupLocal,
                 .txn_begin_group_local = txnBeginGroupLocal,
@@ -21249,6 +21239,14 @@ pub const ProvisionedTableWriteSource = struct {
     }
 
     fn sqlMaintenanceGroupRouted(ptr: *anyopaque, alloc: std.mem.Allocator, fence: metadata_api.CatalogRouteFence, group_id: u64, table_name: []const u8, body: []const u8, cancellation: db_mod.types.CancellationToken) !?[]u8 {
+        const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
+        // A data gateway's kernel serves only its own replica roots. The
+        // hosted source dispatches on the captured node and store, then
+        // calls the local-only entry point at the receiver.
+        if (fence.route.execution == .native_local) {
+            if (self.routed_maintenance_source) |routed|
+                return routed.sqlMaintenanceGroupRouted(alloc, fence, group_id, table_name, body, cancellation);
+        }
         return sqlMaintenanceGroupLocalRouted(ptr, alloc, fence, group_id, table_name, body, cancellation);
     }
 
@@ -23614,9 +23612,8 @@ pub const ProvisionedTableWriteSource = struct {
             sync_level,
             if (comptime build_options.with_tla) tracing.stderrAntflyTraceWriter() else null,
             .{
-                .transaction_protocol = if (live_catalog and attempt == .ephemeral and self.replicated_batcher != null and
-                    self.replicated_batcher.?.vtable.transaction_protocol_ready != null and tables.len == 1 and
-                    tables[0].source_producer == .ordinary)
+                .transaction_protocol = if (live_catalog and self.replicated_batcher != null and
+                    self.replicated_batcher.?.vtable.transaction_protocol_ready != null)
                     .{ .ptr = self, .probe = transactionProtocolReady }
                 else
                     null,
@@ -23678,8 +23675,7 @@ pub const ProvisionedTableWriteSource = struct {
         const txn_io: ?Io = if (self.backend_runtime) |runtime| runtime.io() else null;
         const txn_id = nextTxnId(txn_io);
         return self.commitTransactionInCatalog(self.catalog, alloc, txn_id, nextTxnTimestamp(txn_io), tables, sync_level, .ephemeral, context, null) catch |err| {
-            if (err == error.CommitDecisionUnknown)
-                public_table_http.setLastAmbiguousBatchTxnId(distributed_txn.encodeTxnIdHex(txn_id));
+            observeBatchDecisionFailure(context, txn_id, err);
             return err;
         };
     }
@@ -23943,22 +23939,43 @@ pub const ProvisionedTableWriteSource = struct {
         table_name: []const u8,
         req: db_mod.types.BatchRequest,
     ) !?void {
+        return batchGroupLocalWithCancellation(ptr, alloc, group_id, table_name, req, .none);
+    }
+
+    fn batchGroupLocalWithCancellation(
+        ptr: *anyopaque,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        req: db_mod.types.BatchRequest,
+        cancellation: db_mod.types.CancellationToken,
+    ) !?void {
+        try cancellation.check();
         const self: *ProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         if (self.replicated_batcher) |batcher| {
             try enforceReplicationWriteGateOptional(self.replication_write_gate);
             if (req.transaction != null and req.restore_staging_scope != null) {
                 // Resolve and acknowledge share private descriptor admission
                 // with begin and prepare, including local native targets.
-                try batcher.batchGroupLocalWithPreDecisionContext(alloc, group_id, table_name, req, .{});
+                try batcher.batchGroupLocalWithPreDecisionContext(alloc, group_id, table_name, req, .{ .cancellation = cancellation });
+            } else if (cancellation.ptr != null) {
+                try batcher.batchGroupLocalWithCancellation(alloc, group_id, table_name, req, cancellation);
             } else try batcher.batchGroupLocal(alloc, group_id, table_name, req);
             return {};
         }
-        if (comptime control_only_storage_sources) {
-            const owner = self.groupLocalWriteSource() orelse
-                return error.StorageKernelOwnerUnavailable;
-            return try owner.batchGroupLocal(alloc, group_id, table_name, req);
+        if (self.groupLocalWriteSource()) |owner| {
+            // A deadline changes the transport, not the group admission
+            // required by txnAcknowledgeGroupLocal. Keep that admission
+            // cancellable while a split or a restore owns the group.
+            const ack = try req.validateLocalParticipantAcknowledgement();
+            if (ack) {
+                try enforceReplicationWriteGateOptional(self.replication_write_gate);
+                try self.beginDecisionOperation(table_name, group_id, cancellation);
+            }
+            defer if (ack) self.endGroupOperation(table_name, group_id);
+            return try owner.batchGroupLocalWithCancellation(alloc, group_id, table_name, req, cancellation);
         }
-        if (self.groupLocalWriteSource()) |owner| return try owner.batchGroupLocal(alloc, group_id, table_name, req);
+        if (comptime control_only_storage_sources) return error.StorageKernelOwnerUnavailable;
         try enforceReplicationWriteGateOptional(self.replication_write_gate);
         return try self.applyReplicatedBatchGroupLocal(alloc, group_id, table_name, req);
     }
@@ -24775,11 +24792,9 @@ pub const ProvisionedTableWriteSource = struct {
         const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
         defer alloc.free(path);
         const io = if (self.backend_runtime) |runtime| runtime.filesystemIo() orelse return error.BackendRuntimeIoUnavailable else std.Options.debug_io;
-        _ = Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound => return null,
-            else => return err,
-        };
-        var db = try db_mod.DB.open(alloc, path, .{ .backend_runtime = self.backend_runtime, .open_mode = .query_readonly, .primary_only_readonly = true, .start_index_workers = false, .start_optional_runtimes = false });
+        const TablePath = @import("../storage/replica_protection.zig").TablePath;
+        if (!try TablePath.coldRestoreDirectoryPresent(io, path, false)) return null;
+        var db = try db_mod.DB.open(alloc, path, TablePath.coldOptions(db_mod.OpenOptions, self.backend_runtime, false));
         defer db.close();
         if (db.core.identity_namespace.table_id != table_id) return error.RestoreStagingScopeChanged;
         return db.readRestoreStagingBootstrap(alloc);
@@ -27434,6 +27449,7 @@ pub const HostedProvisionedTableWriteSource = struct {
                 .restore_table = restoreTable,
                 .batch = batch,
                 .batch_group_local = batchGroupLocal,
+                .batch_group_local_with_cancellation = batchGroupLocalWithCancellation,
                 .batch_group_local_routed = batchGroupLocalRouted,
                 .txn_begin_group_local = txnBeginGroupLocal,
                 .txn_begin_group_local_with_pre_decision_context = txnBeginGroupLocalWithPreDecisionContext,
@@ -27542,7 +27558,11 @@ pub const HostedProvisionedTableWriteSource = struct {
         const self: *HostedProvisionedTableWriteSource = @ptrCast(@alignCast(ptr));
         try cancellation.check();
         if (fence.route.group_id != group_id) return error.TopologyChanged;
-        var target = (try table_router.resolveCapturedGroupRoute(alloc, self.catalog, self.router, fence, .prefer_leader)) orelse return error.LeaderUnavailable;
+        const router = self.router.withBudget(.{
+            .clock = .{ .deadline_ns = fence.admission_deadline_ns, .io = fence.admission_deadline_io },
+            .cancellation = cancellation,
+        });
+        var target = (try table_router.resolveCapturedGroupRoute(alloc, self.catalog, router, fence, .prefer_leader)) orelse return error.LeaderUnavailable;
         defer target.deinit(alloc);
         return switch (target) {
             .local => sqlMaintenanceGroupLocalRouted(ptr, alloc, fence, group_id, table_name, body, cancellation),
@@ -28240,7 +28260,10 @@ pub const HostedProvisionedTableWriteSource = struct {
         if (try distributed_txn.executeNativeAtomicBatch(alloc, self.catalog, .{ .ptr = self, .apply = nativeAtomicApply }, tables, nextTxnTimestamp(atomic_io), sync_level, context)) |outcome| return outcome;
         const txn_io: ?Io = if (self.backend_runtime) |runtime| runtime.io() else null;
         const txn_id = nextTxnId(txn_io);
-        return try commitHostedTransaction(self, alloc, txn_id, nextTxnTimestamp(txn_io), tables, sync_level, .ephemeral, context);
+        return commitHostedTransaction(self, alloc, txn_id, nextTxnTimestamp(txn_io), tables, sync_level, .ephemeral, context) catch |err| {
+            observeBatchDecisionFailure(context, txn_id, err);
+            return err;
+        };
     }
 
     fn batchGroupLocalRouted(ptr: *anyopaque, alloc: std.mem.Allocator, group: u64, table: []const u8, request: db_mod.types.BatchRequest, route: metadata_api.CatalogRouteFence) !?void {
@@ -28715,6 +28738,10 @@ pub const HostedProvisionedTableWriteSource = struct {
         return try batchGroupLocalFenced(ptr, alloc, group_id, table_name, req, 0);
     }
 
+    fn batchGroupLocalWithCancellation(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, req: db_mod.types.BatchRequest, cancellation: db_mod.types.CancellationToken) !?void {
+        return batchGroupLocalFencedWithCancellation(ptr, alloc, group_id, table_name, req, 0, cancellation);
+    }
+
     fn batchGroupLocalFenced(
         ptr: *anyopaque,
         alloc: std.mem.Allocator,
@@ -28761,7 +28788,7 @@ pub const HostedProvisionedTableWriteSource = struct {
                 return local_source.txnResolveGroupLocalWithCancellation(alloc, group_id, table_name, decision.txn_id, decision.status, decision.commit_version, topology_epoch, req.sync_level, context.cancellation);
             };
             if (topology_epoch != 0) try table_catalog.validateTransactionTopologyEpoch(alloc, self.catalog, table_name, topology_epoch);
-            return try local_source.batchGroupLocal(alloc, group_id, table_name, req);
+            return try local_source.batchGroupLocalWithCancellation(alloc, group_id, table_name, req, context.cancellation);
         }
         const path = try metadata_mod.groupDbPathFromReplicaRoot(alloc, self.replica_root_dir, group_id);
         defer alloc.free(path);
@@ -29885,6 +29912,12 @@ fn appendJsonString(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), 
 const nextTxnTimestamp = @import("antfly_local_sources").api_local_table_writes.nextTxnTimestamp;
 
 const nextTxnId = @import("antfly_local_sources").api_local_table_writes.nextTxnId;
+
+fn observeBatchDecisionFailure(context: @import("antfly_local_sources").api_operation.RequestContext, txn_id: db_mod.types.TxnId, err: anyerror) void {
+    const failure = context.batch_failure orelse return;
+    if (err == error.CommitDecisionUnknown or err == error.AbortDecisionNotDurable)
+        failure.transaction_id = distributed_txn.encodeTxnIdHex(txn_id);
+}
 
 fn commitStatelessBatchWithRetries(
     source: anytype,
@@ -35032,16 +35065,16 @@ const HostedStructuralReconcileTestRouter = struct {
         return if (self.active_group_id == group_id) .active else .absent;
     }
 
-    fn groupLeaderNodeId(ptr: *anyopaque, group_id: u64) ?u64 {
+    fn groupLeaderNodeId(ptr: *anyopaque, group_id: u64, _: table_router.RouteBudget) ?u64 {
         return if (localStatus(ptr, group_id) == .active) 1 else null;
     }
 
-    fn nodeStatus(ptr: *anyopaque, node_id: u64, group_id: u64) raft_mod.HostedReplicaStatus {
+    fn nodeStatus(ptr: *anyopaque, node_id: u64, group_id: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
         if (node_id != 1) return .absent;
         return localStatus(ptr, group_id);
     }
 
-    fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+    fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
         return null;
     }
 };
@@ -36199,6 +36232,18 @@ fn consumerTests() type {
             try std.testing.expectEqual(std.time.ns_per_ms, statelessBatchRetryDelayNs(0));
             try std.testing.expectEqual(2 * std.time.ns_per_ms, statelessBatchRetryDelayNs(1));
             try std.testing.expectEqual(@as(u8, 3), stateless_batch_max_attempts);
+
+            const operation = @import("antfly_local_sources").api_operation;
+            var first: operation.BatchFailure = .{};
+            var second: operation.BatchFailure = .{};
+            const id: db_mod.types.TxnId = @splat(0xac);
+            observeBatchDecisionFailure(.{ .batch_failure = &first }, id, error.CommitDecisionUnknown);
+            observeBatchDecisionFailure(.{ .batch_failure = &second }, @splat(0x17), error.PreDispatchDecisionAdmissionUnavailable);
+            try std.testing.expectEqual(distributed_txn.encodeTxnIdHex(id), first.transaction_id.?);
+            try std.testing.expect(second.transaction_id == null);
+            observeBatchDecisionFailure(.{ .batch_failure = &second }, @splat(0x17), error.AbortDecisionNotDurable);
+            try std.testing.expectEqual(distributed_txn.encodeTxnIdHex(@splat(0x17)), second.transaction_id.?);
+            try std.testing.expectEqual(distributed_txn.encodeTxnIdHex(id), first.transaction_id.?);
         }
 
         test "shared stateless batch retries borrow IO and preserve unknown outcomes" {
@@ -41086,16 +41131,16 @@ fn consumerTests() type {
                     return if (group_id == 7001) .active else .absent;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, group_id: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, group_id: u64, _: table_router.RouteBudget) ?u64 {
                     return if (group_id == 7001) 1 else null;
                 }
 
-                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     _ = node_id;
                     return if (group_id == 7001) .active else .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
                     return null;
                 }
             };
@@ -42607,15 +42652,15 @@ fn consumerTests() type {
                     return .absent;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, group_id: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, group_id: u64, _: table_router.RouteBudget) ?u64 {
                     return if (group_id == 7001) 2 else null;
                 }
 
-                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     return if (node_id == 2 and group_id == 7001) .active else .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, allocator: std.mem.Allocator, node_id: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, allocator: std.mem.Allocator, node_id: u64, _: table_router.RouteBudget) !?[]u8 {
                     if (node_id != 2) return null;
                     return try allocator.dupe(u8, "http://data-node");
                 }
@@ -42845,15 +42890,15 @@ fn consumerTests() type {
                     return .absent;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, group_id: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, group_id: u64, _: table_router.RouteBudget) ?u64 {
                     return if (group_id == 7001) 2 else null;
                 }
 
-                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     return if (node_id == 2 and group_id == 7001) .active else .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, inner_alloc: std.mem.Allocator, node_id: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, inner_alloc: std.mem.Allocator, node_id: u64, _: table_router.RouteBudget) !?[]u8 {
                     if (node_id != 2) return null;
                     return try inner_alloc.dupe(u8, "http://data-node.test");
                 }
@@ -65471,16 +65516,16 @@ fn implementationTests() type {
                     return if (group_id == 7001) .active else .absent;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, group_id: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, group_id: u64, _: table_router.RouteBudget) ?u64 {
                     return if (group_id == 7001) 1 else null;
                 }
 
-                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     _ = node_id;
                     return if (group_id == 7001) .active else .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
                     return null;
                 }
             };
@@ -65693,17 +65738,17 @@ fn implementationTests() type {
                     return if (group_id == 7001) .active else .absent;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, group_id: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, group_id: u64, _: table_router.RouteBudget) ?u64 {
                     if (scenario == .parked_documents) return 2;
                     return if (group_id == 7001) 1 else null;
                 }
 
-                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     if (scenario == .parked_documents) return if (node_id == 2) .active else .absent;
                     return if (group_id == 7001) .active else .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, alloc_inner: std.mem.Allocator, node_id: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, alloc_inner: std.mem.Allocator, node_id: u64, _: table_router.RouteBudget) !?[]u8 {
                     if (scenario == .parked_documents and node_id == 2) return try alloc_inner.dupe(u8, "http://remote");
                     return null;
                 }
@@ -66035,16 +66080,16 @@ fn implementationTests() type {
                     return if (group_id == 7001) .active else .absent;
                 }
 
-                fn groupLeaderNodeId(_: *anyopaque, group_id: u64) ?u64 {
+                fn groupLeaderNodeId(_: *anyopaque, group_id: u64, _: table_router.RouteBudget) ?u64 {
                     return if (group_id == 7001) 1 else null;
                 }
 
-                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64) raft_mod.HostedReplicaStatus {
+                fn nodeStatus(_: *anyopaque, node_id: u64, group_id: u64, _: table_router.RouteBudget) raft_mod.HostedReplicaStatus {
                     _ = node_id;
                     return if (group_id == 7001) .active else .absent;
                 }
 
-                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64) !?[]u8 {
+                fn nodeBaseUri(_: *anyopaque, _: std.mem.Allocator, _: u64, _: table_router.RouteBudget) !?[]u8 {
                     return null;
                 }
             };

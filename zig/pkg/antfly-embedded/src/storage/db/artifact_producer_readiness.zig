@@ -39,6 +39,8 @@ const State = struct {
     raw: []u8,
     authority: publication.Authority,
     root: u128,
+    // Enrollment high-water mark at the start of a verification sweep.
+    // This is a scheduling hint only. Each witness still fences its own row.
     revision: u64,
     baseline: bool,
     requirements: []const u8,
@@ -169,6 +171,21 @@ pub fn matchesDurableCatalog(txn: anytype, plan: *const Manager.WritePlanSnapsho
 
 fn register(alloc: std.mem.Allocator, store_handle: anytype, root: u128, plan: *const Manager.WritePlanSnapshot) !void {
     const requirements = if (plan.completion_plan) |*value| value else return;
+    // A steady-state witness page needs no writer to rediscover an immutable
+    // enrollment. Recheck authority and the pinned catalog in the same cut,
+    // and repeat the checks under the writer when enrollment is needed.
+    {
+        var read = try store_handle.beginReadTxnWithBlockCacheAdmission(.transient);
+        defer read.abort();
+        const authority = (try publication.authority(&read)) orelse return;
+        if (try loadAt(alloc, &read, enrollment_key)) |current| {
+            defer current.deinit(alloc);
+            if (std.meta.eql(current.authority, authority) and current.root == root) {
+                if (!try matchesDurableCatalog(&read, plan, authority)) return error.ArtifactCatalogDrift;
+                return;
+            }
+        }
+    }
     var txn = try store_handle.beginWriteTxn();
     errdefer txn.abort();
     const authority = (try publication.authority(&txn)) orelse {
@@ -299,7 +316,29 @@ pub fn collectLegacyPage(alloc: std.mem.Allocator, store_handle: anytype) !void 
     try write.commit();
 }
 
+fn sweepRevision(txn: anytype, state: State) !u64 {
+    if (state.work_cursor.len != 0) return state.revision;
+    return count(txn, &scopedPrefix(revision_prefix, state.authority, state.root));
+}
+
+fn advanceSweep(txn: anytype, state: *State, start: u64, next: []const u8) !bool {
+    state.work_cursor = next;
+    state.revision = start;
+    if (next.len != 0) return true;
+    // mark() may have re-enrolled a row behind the cursor, including while
+    // the final page was being verified. Give it another sweep without
+    // waiting for the idle poll. A stable, unresolved sweep still backs off.
+    return try sweepRevision(txn, state.*) != start;
+}
+
 pub fn advance(alloc: std.mem.Allocator, store_handle: anytype, root: u128, plan: *const Manager.WritePlanSnapshot) !bool {
+    return advanceWithUnitTurn(alloc, store_handle, root, plan, null);
+}
+
+/// Verification already discovers which documents are waiting for another
+/// unit control page. Hand at most one key to the full maintenance turn
+/// without retaining a witness, transaction or catalog reference.
+pub fn advanceWithUnitTurn(alloc: std.mem.Allocator, store_handle: anytype, root: u128, plan: *const Manager.WritePlanSnapshot, unit_turn: ?*@import("artifact_producer_scheduler.zig").Scheduler.UnitTurn) !bool {
     {
         var read = try store_handle.beginReadTxn();
         defer read.abort();
@@ -321,11 +360,16 @@ pub fn advance(alloc: std.mem.Allocator, store_handle: anytype, root: u128, plan
     var items: std.ArrayList(Item) = .empty;
     defer for (items.items) |*item| if (item.witness) |*witness| witness.deinit();
     var before: State = undefined;
+    var start_revision: u64 = undefined;
     var next: []const u8 = "";
+    var blocked: [32][]const u8 = undefined;
+    var blocked_count: usize = 0;
     {
         var read = try store_handle.beginReadTxnWithBlockCacheAdmission(.transient);
         defer read.abort();
         before = (try load(a, &read)) orelse return false;
+        if (before.root != root or !std.meta.eql(try publication.authority(&read), @as(?publication.Authority, before.authority))) return error.ArtifactCatalogDrift;
+        start_revision = try sweepRevision(&read, before);
         const prefix = scopedPrefix(pending_prefix, before.authority, before.root);
         var cursor = try read.openPhysicalCursorAdapter();
         defer cursor.close();
@@ -341,7 +385,7 @@ pub fn advance(alloc: std.mem.Allocator, store_handle: anytype, root: u128, plan
                 entry = null;
                 break;
             }
-            if (items.items.len != 0 and (items.items.len >= 32 or bytes >= 64 * 1024 or @import("antfly_platform").time.monotonicNs() >= deadline)) break;
+            if (items.items.len != 0 and (items.items.len >= blocked.len or bytes >= 64 * 1024 or @import("antfly_platform").time.monotonicNs() >= deadline)) break;
             if (row.key.len < prefix.len + 32) return error.ArtifactCatalogCorrupt;
             const id = row.key[prefix.len..][0..32];
             const node = for (requirements.nodes) |*node| {
@@ -366,6 +410,10 @@ pub fn advance(alloc: std.mem.Allocator, store_handle: anytype, root: u128, plan
                 else => return err,
             };
             try items.append(a, .{ .key = selected, .revision = revision, .witness = witness });
+            if (unit_turn != null and verifier.blocked_unit != null) {
+                blocked[blocked_count] = selected[prefix.len + 32 ..];
+                blocked_count += 1;
+            }
             next = selected;
             bytes +|= row.key.len;
             entry = try cursor.next();
@@ -376,7 +424,7 @@ pub fn advance(alloc: std.mem.Allocator, store_handle: anytype, root: u128, plan
     var txn = try store_handle.beginWriteTxn();
     errdefer txn.abort();
     var current = (try load(a, &txn)) orelse return error.ArtifactCatalogDrift;
-    if (!std.meta.eql(current.authority, before.authority) or !std.meta.eql((try publication.authority(&txn)), @as(?publication.Authority, current.authority))) return error.ArtifactCatalogDrift;
+    if (current.root != root or !std.meta.eql(current.authority, before.authority) or !std.meta.eql((try publication.authority(&txn)), @as(?publication.Authority, current.authority))) return error.ArtifactCatalogDrift;
     var settled = false;
     for (items.items) |item| if (item.witness) |witness| {
         if (try optionalRevision(&txn, item.key) != item.revision) continue;
@@ -389,10 +437,13 @@ pub fn advance(alloc: std.mem.Allocator, store_handle: anytype, root: u128, plan
         };
         settled = (try settle(&txn, current.authority, current.root, item.key, item.revision)) or settled;
     };
-    current.work_cursor = next;
+    const more = try advanceSweep(&txn, &current, start_revision, next);
     try store(a, &txn, current);
     try txn.commit();
-    return settled or next.len != 0 or !current.baseline;
+    // The keys live in this page's arena. Copy a hint only after the
+    // mandatory bookkeeping has committed and released the writer.
+    if (unit_turn) |turn| turn.capture(alloc, before.authority, blocked[0..blocked_count]);
+    return settled or more or !current.baseline;
 }
 
 pub fn pending(alloc: std.mem.Allocator, store_handle: anytype, root: u128) !bool {
@@ -409,7 +460,28 @@ pub fn pending(alloc: std.mem.Allocator, store_handle: anytype, root: u128) !boo
     return false;
 }
 
-// Only advance() may call this after revalidating a native completion witness.
+/// A receiver can observe a pending row in the same snapshot as a stream
+/// witness. Its key and revision stay local to the prepared page. Neither the
+/// proposer nor a previous receiver can supply evidence for this root.
+pub const PendingRow = struct {
+    key: []const u8,
+    revision: u64,
+
+    pub fn capture(arena: std.mem.Allocator, txn: anytype, authority: publication.Authority, root: u128, requirement: [32]u8, document: []const u8) !?PendingRow {
+        const prefix = scopedPrefix(pending_prefix, authority, root);
+        const key = try std.mem.concat(arena, u8, &.{ &prefix, &requirement, document });
+        const revision = (try optionalRevision(txn, key)) orelse return null;
+        return .{ .key = key, .revision = revision };
+    }
+
+    /// The caller has checked every witness against this writer. A concurrent
+    /// enrollment leaves its new debt for the next local verification page.
+    pub fn settleVerified(self: PendingRow, txn: anytype, authority: publication.Authority, root: u128) !bool {
+        return settle(txn, authority, root, self.key, self.revision);
+    }
+};
+
+// Call only after revalidating a native completion witness.
 fn settle(txn: anytype, authority: publication.Authority, root: u128, selected: []const u8, revision: u64) !bool {
     return removePending(txn, authority, root, selected, revision);
 }
@@ -932,7 +1004,7 @@ pub const LocalCoverage = struct {
                 try result.add(plan, entry.config, source, 1);
             } else {
                 // Legacy default full-text indexes have only an aggregate.
-                for (manager.enrichments.items) |producer| if (producer.full_text_index)
+                for (manager.enrichments.items) |*producer| if (try producer.declaresDefaultText(manager.alloc))
                     try result.add(plan, entry.config, producer.name, 0);
             }
         }
@@ -1036,9 +1108,92 @@ fn localSourceOwner(plan: *const @import("artifact_completion_plan.zig").Plan, s
     return if (child.parent_template != null) child.upstream else source;
 }
 
+test "ordered artifact inventory pending units rotate without moving the dispatch or retry cursors" {
+    const a = std.testing.allocator;
+    const obligations = @import("artifact_producer_obligations.zig");
+    const Scheduler = @import("artifact_producer_scheduler.zig").Scheduler;
+    var scheduler: Scheduler = .{};
+    defer scheduler.deinit(a);
+    var records: TestStore = .{};
+    defer records.deinit();
+    const authority: publication.Authority = .{ .namespace = @splat(1), .epoch = 2, .catalog_digest = @splat(3) };
+    try publication.stageAuthority(&records, .{ .mode = .activate, .namespace = authority.namespace, .authority_epoch = authority.epoch, .catalog_digest = authority.catalog_digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) });
+    try obligations.begin(a, &records, authority);
+    const waiting_docs = [_][]const u8{ "row9", "row96" };
+    for (waiting_docs) |doc| {
+        try std.testing.expect(try obligations.mark(a, &records, authority, doc, null));
+        const item = (try obligations.lookupWork(a, &records, authority, doc)).?;
+        try std.testing.expect(try obligations.stageDispatch(a, &records, authority, item, 1, .{ .next_template = 1, .complete = true }));
+    }
+    // A normal sweep has a long suffix. Both units need another control
+    // page even though every data record has already been replayed.
+    try std.testing.expect(scheduler.beginUnitTurn() == null);
+    scheduler.commitCursor(a, authority, try a.dupe(u8, "row100"));
+    scheduler.startRound(authority, 7);
+    for (waiting_docs, 0..) |expected, index| {
+        // A hint that fits the remaining budget must not need a second
+        // key allocation to validate dispatch in the new transaction.
+        var one_key = std.testing.FailingAllocator.init(a, .{ .fail_index = 1 });
+        const scratch = one_key.allocator();
+        var turn = scheduler.beginUnitTurn().?;
+        defer turn.deinit(scratch);
+        turn.capture(scratch, authority, &waiting_docs);
+        const snapshot = (try obligations.loadMetadata(&records)).?;
+        const before = records.reads;
+        try std.testing.expectEqualStrings(expected, (try scheduler.selectUnit(&records, authority, snapshot, turn)).?);
+        try std.testing.expectEqual(before + 1, records.reads);
+        try std.testing.expect(!one_key.has_induced_failure);
+        // Simulate an admission refusal. The next page still visits normal
+        // work and a single hot document cannot hide the other candidate.
+        scheduler.completePage(a, false, false, 42);
+        try std.testing.expect(scheduler.active(42));
+        try std.testing.expectEqualStrings(if (index == 0) "row100" else "row101", scheduler.cursor.?.document);
+        try std.testing.expect(scheduler.beginUnitTurn() == null);
+        // A writer can interrupt readiness before the normal page gets
+        // to scan. Retrying that page must not hand it back to a hot unit.
+        scheduler.interruptedReadiness(.full);
+        try std.testing.expect(scheduler.beginUnitTurn() == null);
+        try std.testing.expectEqual(@as(u64, 7), scheduler.retry_round.?.number);
+        scheduler.commitCursor(a, authority, try a.dupe(u8, if (index == 0) "row101" else "row102"));
+    }
+    try std.testing.expectEqual(@as(u64, 2), (try obligations.loadMetadata(&records)).?.pending_documents);
+    var oversized = scheduler.beginUnitTurn().?;
+    defer oversized.deinit(a);
+    const large_key: [64 * 1024 + 1]u8 = @splat(0);
+    oversized.capture(a, authority, &.{&large_key});
+    try std.testing.expect(oversized.candidate == null);
+    oversized.capture(std.testing.failing_allocator, authority, &waiting_docs);
+    try std.testing.expect(oversized.candidate == null);
+    oversized.rotation = 1;
+    oversized.capture(a, authority, &.{ "row9", &large_key });
+    try std.testing.expectEqualStrings("row9", oversized.candidate.?.document());
+
+    // The readiness snapshot can predate a write or catalog transition.
+    var stale = scheduler.beginUnitTurn().?;
+    defer stale.deinit(a);
+    stale.capture(a, authority, &.{"row9"});
+    try std.testing.expect(try obligations.mark(a, &records, authority, "row9", null));
+    const snapshot = (try obligations.loadMetadata(&records)).?;
+    try std.testing.expect(try scheduler.selectUnit(&records, authority, snapshot, stale) == null);
+    var changed = authority;
+    changed.catalog_digest[0] ^= 1;
+    const before = records.reads;
+    try std.testing.expect(try scheduler.selectUnit(&records, changed, snapshot, stale) == null);
+    var sealed = snapshot;
+    sealed.sealed_attempt = @as([32]u8, @splat(1));
+    try std.testing.expectError(error.ArtifactCatalogDrift, scheduler.selectUnit(&records, authority, sealed, stale));
+    try std.testing.expectEqual(before, records.reads);
+    var behind = snapshot;
+    behind.work_revision = 0;
+    try std.testing.expectError(error.ArtifactCatalogCorrupt, scheduler.selectUnit(&records, authority, behind, stale));
+    try std.testing.expect(!scheduler.resume_sweep);
+}
+
 const TestStore = struct {
     entries: std.StringHashMapUnmanaged([]u8) = .empty,
+    reads: usize = 0,
     pub fn get(self: *@This(), key: []const u8) anyerror![]const u8 {
+        self.reads += 1;
         return self.entries.get(key) orelse error.NotFound;
     }
     pub fn put(self: *@This(), key: []const u8, value: []const u8) !void {
@@ -1070,6 +1225,32 @@ const TestStore = struct {
         self.entries.deinit(std.testing.allocator);
     }
 };
+
+test "privacy ordered artifact inventory producer readiness revisits enrollment behind a persisted cursor exactly once" {
+    const a = std.testing.allocator;
+    const authority: publication.Authority = .{ .namespace = @splat(1), .epoch = 1, .catalog_digest = @splat(2) };
+    const id: [32]u8 = @splat(3);
+    var memory: TestStore = .{};
+    defer memory.deinit();
+    var state: State = .{ .raw = &.{}, .authority = authority, .root = 1, .revision = 0, .baseline = true, .requirements = &id, .cursor = "", .work_cursor = "", .bound = "" };
+    try storeEnrollment(a, &memory, state);
+    try putNumber(&memory, &scopedPrefix(revision_prefix, authority, 1), 0);
+    try putNumber(&memory, &counterKey(authority, 1, id), 0);
+    try mark(a, &memory, authority, "z");
+    const start = try sweepRevision(&memory, state);
+    try std.testing.expect(try advanceSweep(&memory, &state, start, "z"));
+    try store(a, &memory, state);
+    try mark(a, &memory, authority, "a");
+    var resumed = (try load(a, &memory)).?;
+    defer resumed.deinit(a);
+    try std.testing.expect(try advanceSweep(&memory, &resumed, try sweepRevision(&memory, resumed), ""));
+    try std.testing.expect(!try advanceSweep(&memory, &resumed, try sweepRevision(&memory, resumed), ""));
+    // A single-page sweep can also race with a fresh publication.
+    const last = try sweepRevision(&memory, resumed);
+    try mark(a, &memory, authority, "a");
+    try std.testing.expect(try advanceSweep(&memory, &resumed, last, ""));
+    try std.testing.expectEqual(@as(u64, 2), try count(&memory, &counterKey(authority, 1, id)));
+}
 
 test "ordered artifact inventory rollback withdraws only retained producer readiness" {
     const a = std.testing.allocator;

@@ -26,6 +26,20 @@ const Program = embedded.EmbeddedModule(struct {
 }, catalog.residual_block_mix_entries);
 const block_dim = 128;
 
+/// Threads of a row in the row-of-eight schedule (`residual.cuda_row8_source`):
+/// one per eight values, rounded up to whole warps. Null where a row is not
+/// whole 16-byte groups or exceeds 8,192 values.
+pub fn row8Threads(width: u32) ?u32 {
+    if (width == 0 or width % 8 != 0 or width > 8192) return null;
+    return std.mem.alignForward(u32, width / 8, 32);
+}
+
+/// Every buffer starts on a 16-byte boundary (unset buffers pass).
+fn aligned16(buffers: []const DeviceBuffer) bool {
+    for (buffers) |b| if (b.ptr % 16 != 0) return false;
+    return true;
+}
+
 pub const Shape = struct {
     rows: u32 = 1,
     width: u32,
@@ -47,6 +61,11 @@ pub const RowGroup = struct {
 
 pub const Module = struct {
     training_schedule: ?TrainingSchedule = null,
+    /// False keeps the 128-thread kernels (tests compare the two orders).
+    /// Off by default: the row-of-eight kernels give wrong Inkling 2 answers
+    /// on 2,304-row appends (eager and planned alike); see plan-execution.md
+    /// "Inkling 2 CUDA residual ops in one pass". Turn back on once fixed.
+    row8: bool = false,
     training_convert: Convert = .{},
     program: Program = .{},
 
@@ -290,6 +309,7 @@ pub const Module = struct {
             return;
         }
         try self.program.init(ctx);
+        if (self.mixRow8(ctx, shape, blocks, last, addend, sources, query, .{}, 0, output)) return;
         var addresses = [5]u64{ output.ptr, blocks.ptr, last.ptr, addend.ptr, query.ptr };
         var rows = shape.rows;
         var width = shape.width;
@@ -311,6 +331,7 @@ pub const Module = struct {
             return self.trainingNormMixed(ctx, shape, mixed, gamma, epsilon, output);
         }
         try self.program.init(ctx);
+        if (self.mixRow8(ctx, shape, blocks, last, addend, sources, query, gamma, epsilon, output)) return;
         var ptrs = [_]u64{ output.ptr, blocks.ptr, last.ptr, addend.ptr, query.ptr, gamma.ptr };
         var rows = shape.rows;
         var width = shape.width;
@@ -319,6 +340,144 @@ pub const Module = struct {
         var norm_epsilon = epsilon;
         var args = [_]?*anyopaque{ &ptrs[0], &ptrs[1], &ptrs[2], &ptrs[3], &ptrs[4], &ptrs[5], &rows, &width, &source_count, &mix_epsilon, &norm_epsilon };
         try self.program.launch(ctx, .mix_norm, rows, 1, block_dim, &args);
+    }
+
+    /// The row-of-eight depth mix: F32 out, or RMS-normalized BF16 out with
+    /// `gamma`. False where the schedule does not admit the row.
+    fn mixRow8(self: *Module, ctx: *Context, shape: Shape, blocks: DeviceBuffer, last: DeviceBuffer, addend: DeviceBuffer, sources: u32, query: DeviceBuffer, gamma: DeviceBuffer, epsilon: f32, output: DeviceBuffer) bool {
+        const threads = row8Threads(shape.width) orelse return false;
+        if (!self.row8 or !aligned16(&.{ blocks, last, addend, query, gamma, output })) return false;
+        var ptrs = [_]u64{ output.ptr, blocks.ptr, last.ptr, addend.ptr, query.ptr, gamma.ptr };
+        var rows = shape.rows;
+        var width = shape.width;
+        var source_count = sources;
+        var mix_epsilon: f32 = 1e-6;
+        var norm_epsilon = epsilon;
+        var args = [_]?*anyopaque{ &ptrs[0], &ptrs[1], &ptrs[2], &ptrs[3], &ptrs[4], &ptrs[5], &rows, &width, &source_count, &mix_epsilon, &norm_epsilon };
+        self.program.launch(ctx, .mix_row8, rows, 1, threads, &args) catch return false;
+        return true;
+    }
+
+    /// A gated low-rank controller in three launches of the row-of-eight
+    /// schedule: the bank mix, its RMS pair and the rank projection; the
+    /// gain and forget projections with the blend; the RMS norm.
+    pub const Controller = struct {
+        shape: Shape,
+        rank: u32,
+        first: DeviceBuffer,
+        second: DeviceBuffer,
+        query: DeviceBuffer,
+        /// F32 rows.
+        destination: DeviceBuffer,
+        /// `[rank, 2 * width]` BF16.
+        down: DeviceBuffer,
+        /// `[2, width, rank]` BF16.
+        gates: DeviceBuffer,
+        gamma: DeviceBuffer,
+        epsilon: f32,
+        /// Scratch: BF16 `[rows, rank]`, F32 `[rows, width]` twice.
+        rank_rows: DeviceBuffer,
+        message: DeviceBuffer,
+        blended: DeviceBuffer,
+        /// BF16 rows.
+        output: DeviceBuffer,
+    };
+
+    const pair_outputs = 2;
+    const gate_threads = 256;
+
+    pub fn controllerAdmits(width: u32, rank: u32) bool {
+        if (row8Threads(width) == null) return false;
+        if (rank == 0 or rank % 8 != 0) return false;
+        const lanes = rank / 8;
+        return lanes <= 32 and std.math.isPowerOfTwo(lanes);
+    }
+
+    pub fn controller(self: *Module, ctx: *Context, c: Controller) !void {
+        if (!self.row8) return error.InvalidShape;
+        const count: usize = try c.shape.values();
+        if (!controllerAdmits(c.shape.width, c.rank) or !std.math.isFinite(c.epsilon) or c.epsilon <= 0) return error.InvalidShape;
+        const rank_values = @as(usize, c.shape.rows) * c.rank;
+        const row_bytes = @as(usize, c.shape.width) * 2;
+        try buffer.validateRegions(11, .{ c.first, c.second, c.query, c.destination, c.down, c.gates, c.gamma, c.rank_rows, c.message, c.blended, c.output }, .{
+            count * 2, count * 2,       @as(usize, c.shape.width) * 4, count * 4, @as(usize, c.rank) * row_bytes * 2, @as(usize, c.rank) * row_bytes * 2,
+            row_bytes, rank_values * 2, count * 4,                     count * 4, count * 2,
+        }, .{ 2, 2, 4, 4, 2, 2, 2, 2, 4, 4, 2 }, 7);
+        if (!aligned16(&.{ c.first, c.second, c.query, c.destination, c.down, c.gates, c.gamma, c.rank_rows, c.message, c.blended, c.output })) return error.InvalidShape;
+        try self.program.init(ctx);
+        const threads = row8Threads(c.shape.width).?;
+        var rows = c.shape.rows;
+        var width = c.shape.width;
+        var rank = c.rank;
+        var pair_epsilon: f32 = 1e-6;
+        var pair_ptrs = [_]u64{ c.rank_rows.ptr, c.message.ptr, 0, c.destination.ptr, c.first.ptr, c.second.ptr, c.query.ptr, c.down.ptr };
+        var pair_args = [_]?*anyopaque{ &pair_ptrs[0], &pair_ptrs[1], &pair_ptrs[2], &pair_ptrs[3], &pair_ptrs[4], &pair_ptrs[5], &pair_ptrs[6], &pair_ptrs[7], &rows, &width, &rank, &pair_epsilon };
+        try self.program.launch(ctx, .pair_down_row8, std.math.divCeil(u32, rank, pair_outputs) catch unreachable, rows, threads, &pair_args);
+        var gate_ptrs = [_]u64{ c.blended.ptr, c.rank_rows.ptr, c.gates.ptr, c.destination.ptr, c.message.ptr };
+        var gate_args = [_]?*anyopaque{ &gate_ptrs[0], &gate_ptrs[1], &gate_ptrs[2], &gate_ptrs[3], &gate_ptrs[4], &rows, &width, &rank };
+        const columns_per_block = gate_threads / (rank / 8);
+        try self.program.launch(ctx, .gates_blend, std.math.divCeil(u32, width, columns_per_block) catch unreachable, 1, gate_threads, &gate_args);
+        var norm_ptrs = [_]u64{ c.output.ptr, c.blended.ptr, c.gamma.ptr };
+        var norm_epsilon = c.epsilon;
+        var norm_args = [_]?*anyopaque{ &norm_ptrs[0], &norm_ptrs[1], &norm_ptrs[2], &width, &norm_epsilon };
+        try self.program.launch(ctx, .norm_row8_f32, rows, 1, threads, &norm_args);
+    }
+
+    /// Three one-row controllers over one bank row and one destination row,
+    /// each computing the bits `controller` gives it alone, in three
+    /// launches for all three.
+    pub const ControllerThree = struct {
+        width: u32,
+        rank: u32,
+        first: DeviceBuffer,
+        second: DeviceBuffer,
+        destination: DeviceBuffer,
+        queries: [3]DeviceBuffer,
+        downs: [3]DeviceBuffer,
+        gates: [3]DeviceBuffer,
+        gammas: [3]DeviceBuffer,
+        epsilon: f32,
+        /// Scratch: BF16 `[3, rank]`, F32 `[3, width]` twice.
+        rank_rows: DeviceBuffer,
+        messages: DeviceBuffer,
+        blended: DeviceBuffer,
+        /// BF16 `[3, width]`.
+        output: DeviceBuffer,
+    };
+
+    pub fn controllerThree(self: *Module, ctx: *Context, c: ControllerThree) !void {
+        if (!self.row8) return error.InvalidShape;
+        if (!controllerAdmits(c.width, c.rank) or !std.math.isFinite(c.epsilon) or c.epsilon <= 0) return error.InvalidShape;
+        const width: usize = c.width;
+        const matrix_bytes = @as(usize, c.rank) * width * 4;
+        inline for (0..3) |i| {
+            try buffer.validateRegions(4, .{ c.queries[i], c.downs[i], c.gates[i], c.gammas[i] }, .{ width * 4, matrix_bytes, matrix_bytes, width * 2 }, .{ 4, 2, 2, 2 }, 4);
+            if (!aligned16(&.{ c.queries[i], c.downs[i], c.gates[i], c.gammas[i] })) return error.InvalidShape;
+        }
+        try buffer.validateRegions(7, .{ c.first, c.second, c.destination, c.rank_rows, c.messages, c.blended, c.output }, .{
+            width * 2, width * 2, width * 4, @as(usize, c.rank) * 6, width * 12, width * 12, width * 6,
+        }, .{ 2, 2, 4, 2, 4, 4, 2 }, 3);
+        if (!aligned16(&.{ c.first, c.second, c.destination, c.rank_rows, c.messages, c.blended, c.output })) return error.InvalidShape;
+        try self.program.init(ctx);
+        const threads = row8Threads(c.width).?;
+        var w = c.width;
+        var rank = c.rank;
+        var pair_epsilon: f32 = 1e-6;
+        var queries = [3]u64{ c.queries[0].ptr, c.queries[1].ptr, c.queries[2].ptr };
+        var downs = [3]u64{ c.downs[0].ptr, c.downs[1].ptr, c.downs[2].ptr };
+        var gates = [3]u64{ c.gates[0].ptr, c.gates[1].ptr, c.gates[2].ptr };
+        var gammas = [3]u64{ c.gammas[0].ptr, c.gammas[1].ptr, c.gammas[2].ptr };
+        var pair_ptrs = [_]u64{ c.rank_rows.ptr, c.messages.ptr, c.destination.ptr, c.first.ptr, c.second.ptr };
+        var pair_args = [_]?*anyopaque{ &pair_ptrs[0], &pair_ptrs[1], &pair_ptrs[2], &pair_ptrs[3], &pair_ptrs[4], &queries, &downs, &w, &rank, &pair_epsilon };
+        try self.program.launch(ctx, .pair_down_three_row8, std.math.divCeil(u32, rank, pair_outputs) catch unreachable, 3, threads, &pair_args);
+        var gate_ptrs = [_]u64{ c.blended.ptr, c.rank_rows.ptr, c.destination.ptr, c.messages.ptr };
+        var gate_args = [_]?*anyopaque{ &gate_ptrs[0], &gate_ptrs[1], &gates, &gate_ptrs[2], &gate_ptrs[3], &w, &rank };
+        const columns_per_block = gate_threads / (rank / 8);
+        try self.program.launch(ctx, .gates_blend_three, std.math.divCeil(u32, w, columns_per_block) catch unreachable, 3, gate_threads, &gate_args);
+        var norm_ptrs = [_]u64{ c.output.ptr, c.blended.ptr };
+        var norm_epsilon = c.epsilon;
+        var norm_args = [_]?*anyopaque{ &norm_ptrs[0], &norm_ptrs[1], &gammas, &w, &norm_epsilon };
+        try self.program.launch(ctx, .norm_three_row8_f32, 3, 1, threads, &norm_args);
     }
 
     pub const InputAdjoint = struct {
@@ -390,6 +549,9 @@ pub const Module = struct {
         var mix_epsilon: f32 = 1e-6;
         var norm_epsilon = r.epsilon;
         var args = [_]?*anyopaque{ &ptrs[0], &ptrs[1], &ptrs[2], &ptrs[3], &ptrs[4], &ptrs[5], &ptrs[6], &rows, &width, &sources, &mix_epsilon, &norm_epsilon };
+        // The adjoint of the forward `mixRow8` takes, in its order.
+        if (row8Threads(width)) |threads| if (self.row8 and aligned16(&.{ r.blocks, r.last, r.addend, r.query, r.gamma, r.upstream, r.output }))
+            return self.program.launch(ctx, .mix_input_vjp_row8, rows, 1, threads, &args);
         try self.program.launch(ctx, .mix_input_vjp, rows, 1, block_dim, &args);
     }
 
@@ -399,10 +561,16 @@ pub const Module = struct {
             count * 2, count * 2, @as(usize, shape.width) * 4, count * 4, count * 4, count * 4,
         }, .{ 2, 2, 4, 4, 4, 2 }, 4);
         try self.program.init(ctx);
-        var ptrs = [_]u64{ pair_output.ptr, message.ptr, destination.ptr, first.ptr, second.ptr, query.ptr };
         var rows = shape.rows;
         var width = shape.width;
         var epsilon: f32 = 1e-6;
+        if (row8Threads(width)) |threads| if (self.row8 and aligned16(&.{ first, second, query, destination, message, pair_output })) {
+            var rank: u32 = 0;
+            var pair_ptrs = [_]u64{ 0, message.ptr, pair_output.ptr, destination.ptr, first.ptr, second.ptr, query.ptr, 0 };
+            var pair_args = [_]?*anyopaque{ &pair_ptrs[0], &pair_ptrs[1], &pair_ptrs[2], &pair_ptrs[3], &pair_ptrs[4], &pair_ptrs[5], &pair_ptrs[6], &pair_ptrs[7], &rows, &width, &rank, &epsilon };
+            return self.program.launch(ctx, .pair_down_row8, 1, rows, threads, &pair_args);
+        };
+        var ptrs = [_]u64{ pair_output.ptr, message.ptr, destination.ptr, first.ptr, second.ptr, query.ptr };
         var args = [_]?*anyopaque{ &ptrs[0], &ptrs[1], &ptrs[2], &ptrs[3], &ptrs[4], &ptrs[5], &rows, &width, &epsilon };
         try self.program.launch(ctx, .mix_pair, rows, 1, block_dim, &args);
     }
@@ -444,6 +612,8 @@ pub const Module = struct {
         var width = shape.width;
         var eps = epsilon;
         var args = [_]?*anyopaque{ &addresses[0], &addresses[1], &addresses[2], &addresses[3], &addresses[4], &addresses[5], &width, &eps };
+        if (row8Threads(width)) |threads| if (self.row8 and aligned16(&.{ output, input, message, gain, forget, gamma }))
+            return self.program.launch(ctx, .blend_row8, shape.rows, 1, threads, &args);
         const entry: Program.Entry = if (shape.width == 2304 and shape.rows >= 128 and
             ctx.info.compute_major == 12 and ctx.info.compute_minor == 1) .blend_w2304 else .blend;
         try self.program.launch(ctx, entry, shape.rows, 1, block_dim, &args);
@@ -473,6 +643,8 @@ pub const Module = struct {
         var args = [_]?*anyopaque{ &dst[0], &dst[1], &dst[2], &dst[3], &src[0], &src[1], &src[2], &src[3], &src[4], &src[5], &width, &epsilon };
         try self.program.init(ctx);
         const training = self.training_schedule != null;
+        if (!training) if (row8Threads(width)) |threads| if (self.row8 and aligned16(&([_]DeviceBuffer{ r.input, r.message, r.gain, r.forget, r.gamma, r.upstream } ++ r.output)))
+            return self.program.launch(ctx, .blend_input_vjp_row8, r.shape.rows, 1, threads, &args);
         try self.program.launch(ctx, if (training) .blend_input_vjp_training else .blend_input_vjp, r.shape.rows, 1, if (training) reductionThreads(r.shape.rows) else block_dim, &args);
     }
 
@@ -488,6 +660,8 @@ pub const Module = struct {
         var args = [_]?*anyopaque{ &dst[0], &dst[1], &src[0], &src[1], &src[2], &width, &epsilon };
         try self.program.init(ctx);
         const training = self.training_schedule != null;
+        if (!training) if (row8Threads(width)) |threads| if (self.row8 and aligned16(&(input ++ [_]DeviceBuffer{upstream} ++ output)))
+            return self.program.launch(ctx, .pair_input_vjp_row8, shape.rows, 2, threads, &args);
         try self.program.launch(ctx, if (training) .pair_input_vjp_training else .pair_input_vjp, shape.rows, 2, if (training) reductionThreads(shape.rows) else block_dim, &args);
     }
 

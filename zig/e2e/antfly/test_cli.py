@@ -425,7 +425,8 @@ def test_restore_cli_checks_encrypted_policy_through_completion(mismatch):
         assert "succeeded" not in result.stdout
 
 
-def test_restore_cli_reconciles_admitted_job_after_wait_timeout():
+@pytest.mark.parametrize("wait", ["expired", "sleep", "late-response"])
+def test_restore_cli_reconciles_admitted_job_after_wait_timeout(wait):
     binary = resolve_binary_path(os.environ.get("ANTFLY_BIN", str(DEFAULT_ANTFLY_BIN)))
     job_id = "9007199254740993"
     request_key = "encrypted-drill-1"
@@ -444,10 +445,12 @@ def test_restore_cli_reconciles_admitted_job_after_wait_timeout():
         "updated_at_ms": 1,
     }
     calls = []
+    late_response = threading.Event()
+    exceeded_request_budget = threading.Event()
 
     class Handler(BaseHTTPRequestHandler):
-        def send_job(self, status):
-            body = json.dumps(job).encode()
+        def send_job(self, status, response=None):
+            body = json.dumps(response if response is not None else job).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -461,6 +464,16 @@ def test_restore_cli_reconciles_admitted_job_after_wait_timeout():
 
         def do_GET(self):
             calls.append((self.command, self.path, None))
+            if wait == "late-response" and len(calls) == 2:
+                # Hold a successful terminal response until after the CLI
+                # has returned. The HTTP request must use the poll budget.
+                if not late_response.wait(6):
+                    exceeded_request_budget.set()
+                try:
+                    self.send_job(200, dict(job, phase="succeeded"))
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
             self.send_job(200)
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
@@ -497,12 +510,25 @@ def test_restore_cli_reconciles_admitted_job_after_wait_timeout():
                 "--idempotency-key",
                 request_key,
                 "--wait-timeout",
-                "0",
+                "0" if wait == "expired" else "1",
             )
+            late_response.set()
+            assert not exceeded_request_budget.is_set()
             assert submission.returncode != 0
             assert "RestoreWaitTimeout" in submission.stderr
             assert parse_json(submission.stdout)["job_id"] == job_id
             assert parse_json(submission.stdout)["idempotency_key"] == request_key
+            assert parse_json(submission.stdout)["phase"] == "running"
+            lookup = ("GET", f"/db/v1/restore/jobs/{job_id}", None)
+            expected = [("POST", "/db/v1/restore", request_key)]
+            if wait != "expired":
+                expected.append(lookup)
+            assert calls == expected
+
+            expired = restore("--job-id", job_id, "--wait-timeout", "0")
+            assert expired.returncode != 0
+            assert "RestoreWaitTimeout" in expired.stderr
+            assert calls == expected
 
             invalid = restore("--job-id", job_id, "--backup-id", "another-copy")
             assert invalid.returncode != 0
@@ -517,12 +543,9 @@ def test_restore_cli_reconciles_admitted_job_after_wait_timeout():
             assert result["phase"] == "succeeded"
             assert result["completed_table_count"] == 1
             assert result["job_id"] == job_id
-            assert calls == [
-                ("POST", "/db/v1/restore", request_key),
-                ("GET", f"/db/v1/restore/jobs/{job_id}", None),
-                ("GET", f"/db/v1/restore/jobs/{job_id}", None),
-            ]
+            assert calls == [*expected, lookup]
         finally:
+            late_response.set()
             server.shutdown()
             worker.join(timeout=5)
 

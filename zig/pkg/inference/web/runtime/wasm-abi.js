@@ -29,7 +29,7 @@ const FALLIBLE_EXPORTS = new Set([
   'gpt_vision_encode', 'gpt_projector_vision_encode', 'gpt_projector_image_encode', 'gpt_projector_audio_encode',
   'gpt_forward_multimodal', 'gpt_forward_cached_multimodal', 'gpt_forward_multimodal_gemma4',
   'gpt_forward_cached_multimodal_gemma4', 'extraction_create', 'extraction_tokenizer',
-  'extraction_glide_readout', 'extraction_weight', 'extraction_finalize', 'extraction_run', 'inference_run',
+  'extraction_weight', 'extraction_finalize', 'extraction_run', 'inference_run',
 ]);
 
 export function serializeWasmError(error) {

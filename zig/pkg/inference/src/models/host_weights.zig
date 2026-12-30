@@ -19,7 +19,7 @@
 const std = @import("std");
 const BackendType = @import("../backends/backends.zig").BackendType;
 const platform = @import("antfly_platform");
-const glide_mod = @import("glide.zig");
+const decider_mod = @import("decider.zig");
 const bert = @import("bert.zig");
 const gpt_mod = @import("gpt.zig");
 const deberta_mod = @import("deberta.zig");
@@ -1634,12 +1634,15 @@ pub fn preservesMappedF32(arch: ArchConfig, mf: manifest_mod.ModelManifest) bool
     if (!mf.jina_adapter_selection_captured or usesJinaRetrievalAdapter(mf, .native)) return false;
     return switch (arch) {
         .gpt => |config| config.family != .gpt2 and !config.usesMoe(),
-        .modern_bert, .gliner_modern_bert => |config| config.laya == null,
+        .modern_bert => |config| config.laya == null,
+        .gliner_modern_bert => |config| config.laya == null,
         .bert, .nomic_bert, .embedding_gemma2, .deberta, .t5, .whisper, .florence, .clip, .clap, .gliner, .gliner_boundary, .layoutlmv3 => true,
     };
 }
 
 test "PJRT admission mapped F32 preservation excludes rewriting architectures" {
+    try built_architectures.skipUnlessPayload(.bert);
+    try built_architectures.skipUnlessPayload(.modern_bert);
     var mf = manifest_mod.ModelManifest{ .allocator = std.testing.allocator };
     try std.testing.expect(!preservesMappedF32(.{ .modern_bert = .{} }, mf));
     mf.jina_adapter_selection_captured = true;
@@ -1919,7 +1922,7 @@ pub fn prepare(allocator: std.mem.Allocator, model_path: []const u8, loaded_mode
 
     // Detect architecture from config.json
     var arch_config = loaded_model.architecture;
-    try requireGlideBackend(mf, if (preparation.intent == .device_upload) .cuda else .native);
+    try requireDeciderBackend(mf, if (preparation.intent == .device_upload) .cuda else .native);
     // Determine weight prefix for the native backend (strip from source tensor names)
     var store = loaded_model.takeWeights();
     var store_owned = true;
@@ -2289,6 +2292,7 @@ test "Jina legacy adapter discovery owns incomplete pair cleanup" {
 }
 
 fn inspectionReportNameOwnershipScenario(allocator: std.mem.Allocator) !void {
+    try built_architectures.skipUnlessPayload(.gpt);
     var dimensions = [_]u64{ 32, 32 };
     var tensors = [_]gguf_mod.format.TensorInfo{
         .{ .name = "token_embd.weight", .dimensions = &dimensions, .tensor_type = .{ .known = .F32 }, .offset = 0, .data_offset = 0 },
@@ -2329,38 +2333,32 @@ fn inspectionReportNameOwnershipScenario(allocator: std.mem.Allocator) !void {
 }
 
 test "GGUF inspection report owns names across container growth and duplicate normalized keys" {
+    try built_architectures.skipUnlessPayload(.gpt);
     try inspectionReportNameOwnershipScenario(std.testing.allocator);
 }
 
 test "GGUF inspection report unwinds every owned name and container allocation failure" {
+    try built_architectures.skipUnlessPayload(.gpt);
     try platform.allocator.checkAllAllocationFailures(std.testing.allocator, inspectionReportNameOwnershipScenario, .{});
 }
 
-pub fn requireGlideBackend(mf: manifest_mod.ModelManifest, backend: BackendType) !void {
-    if (!mf.glide_declared) return;
-    if (mf.glide_unsupported) return error.UnsupportedGlideCheckpoint;
-    if (mf.decider_joint and backend != .cuda and backend != .metal) return error.UnsupportedGlideBackend;
-    if (mf.glide_midloop and backend != .cuda) return error.UnsupportedGlideLoopedCheckpoint;
-    if (mf.glide_backbone == .decoder and backend != .metal and backend != .cuda) return error.GlideDecoderRequiresGpu;
+pub fn requireDeciderBackend(mf: manifest_mod.ModelManifest, backend: BackendType) !void {
+    if (!mf.decider_declared) return;
+    if (mf.decider_unsupported) return error.UnsupportedDeciderCheckpoint;
+    if (backend != .metal and backend != .cuda) return error.DeciderRequiresGpu;
 }
 
-pub fn loadGlideHead(allocator: std.mem.Allocator, mf: manifest_mod.ModelManifest, model_path: []const u8, arch_config: ArchConfig, backend: BackendType) !?*glide_mod.Head {
-    if (!mf.glide_declared) return null;
-    try requireGlideBackend(mf, backend);
+pub fn loadDeciderHead(allocator: std.mem.Allocator, mf: manifest_mod.ModelManifest, model_path: []const u8, arch_config: ArchConfig, backend: BackendType) !?*decider_mod.Head {
+    if (!mf.decider_declared) return null;
+    try requireDeciderBackend(mf, backend);
     const hidden_size: usize = switch (arch_config) {
-        .modern_bert => |cfg| if (mf.glide_backbone == .encoder) cfg.hidden_size else return error.UnsupportedGlideBackbone,
-        .gpt => |cfg| if (mf.glide_backbone == .decoder and cfg.isQwen35()) cfg.hidden_size else return error.UnsupportedGlideBackbone,
-        else => return error.UnsupportedGlideBackbone,
+        .gpt => |cfg| if (cfg.isQwen35()) cfg.hidden_size else return error.UnsupportedDeciderBackbone,
+        else => return error.UnsupportedDeciderBackbone,
     };
-    const head = try glide_mod.loadHead(allocator, model_path, hidden_size);
-    errdefer destroyGlideHead(allocator, head);
-    if (head.config.joint != mf.decider_joint) return error.UnsupportedGlideCheckpoint;
-    if (head.config.midloop and (backend != .cuda or std.meta.activeTag(arch_config) != .gpt or arch_config.gpt.num_hidden_layers != 64 or hidden_size != 5120))
-        return error.UnsupportedGlideLoopedCheckpoint;
-    return head;
+    return decider_mod.loadHead(allocator, model_path, hidden_size);
 }
 
-pub fn destroyGlideHead(allocator: std.mem.Allocator, head: *glide_mod.Head) void {
+pub fn destroyDeciderHead(allocator: std.mem.Allocator, head: *decider_mod.Head) void {
     head.deinit();
     allocator.destroy(head);
 }
@@ -2381,6 +2379,9 @@ pub fn cudaPleHostBytesForPolicy(allocator: std.mem.Allocator, model_path: []con
     defer file.deinit(allocator);
     try gguf_mod.format.validateTensorDataRanges(&file, mapped.data.len);
     const arch = try model_definition.detectArchitectureWithGgufFile(allocator, model_path, manifest, &file);
+    if (comptime !model_definition.hasPayload(.gpt)) return 0;
     if (std.meta.activeTag(arch) != .gpt or !ple.eligibleConfig(arch.gpt)) return 0;
     return ple.estimateParsedBytes(&file);
 }
+
+const built_architectures = @import("../architectures/built.zig");

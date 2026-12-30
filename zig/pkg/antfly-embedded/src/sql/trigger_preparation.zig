@@ -238,7 +238,7 @@ pub const Owner = struct {
         var keys = nulls.keyIterator();
         var ordinal: usize = 0;
         while (keys.next()) |name| : (ordinal += 1) names[ordinal] = name.*;
-        std.mem.sort([]const u8, names, {}, struct {
+        std.mem.sortUnstable([]const u8, names, {}, struct {
             fn less(_: void, x: []const u8, y: []const u8) bool {
                 return std.mem.order(u8, x, y) == .lt;
             }

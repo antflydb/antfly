@@ -273,6 +273,7 @@ fn addNativeGlinerGruTestWeight(store: *NativeWeightStore, name: []const u8, val
 }
 
 test "metal_compute: GLiNER v1 position-zero GRU and projector stay resident and match native" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
 
@@ -579,9 +580,13 @@ fn exerciseLegacyGlinerMps(mode: enum { parity, allocation }) !void {
 }
 
 test "metal_compute: legacy immutable F32 MPS pair and MLP dispatch stays resident across geometry changes" {
+    try built_architectures.skipUnless(.gliner);
     try exerciseLegacyGlinerMps(.parity);
 }
 
 test "metal_compute: legacy immutable F32 MPS allocation failures retire slots and outputs" {
+    try built_architectures.skipUnless(.gliner);
     try exerciseLegacyGlinerMps(.allocation);
 }
+
+const built_architectures = @import("../../../architectures/built.zig");

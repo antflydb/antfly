@@ -514,13 +514,81 @@ pub fn snapshot() Stats {
     stats.cpu_available = cpu.available;
     stats.user_cpu_ns = cpu.user_ns;
     stats.system_cpu_ns = cpu.system_ns;
-    if (!stats.available or builtin.os.tag != .macos) return stats;
+    if (!stats.available) return stats;
+    if (comptime is_glibc) {
+        if (Glibc.resolve()) |mallinfo2| Glibc.record(&stats, mallinfo2());
+    }
+    if (builtin.os.tag != .macos) return stats;
 
     const malloc_stats = darwin.mallocStats();
     stats.malloc_available = malloc_stats.available;
     stats.malloc_allocated_bytes = malloc_stats.allocated_bytes;
     stats.malloc_zone_bytes = malloc_stats.zone_bytes;
     return stats;
+}
+
+const is_glibc = builtin.os.tag == .linux and builtin.link_libc and builtin.abi.isGnu();
+
+const Glibc = struct {
+    const Info = extern struct {
+        arena: usize,
+        ordblks: usize,
+        smblks: usize,
+        hblks: usize,
+        hblkhd: usize,
+        usmblks: usize,
+        fsmblks: usize,
+        uordblks: usize,
+        fordblks: usize,
+        keepcost: usize,
+    };
+
+    const Mallinfo2 = *const fn () callconv(.c) Info;
+    var cached = std.atomic.Value(?Mallinfo2).init(null);
+    var resolved = std.atomic.Value(bool).init(false);
+
+    // Release binaries target glibc 2.28. Resolve the 2.33 addition in the
+    // default symbol scope at runtime, caching misses too. Concurrent first
+    // samples may perform the same lookup without blocking on a new lock.
+    fn resolve() ?Mallinfo2 {
+        if (!resolved.load(.acquire)) {
+            const symbol = std.c.dlsym(null, "mallinfo2");
+            cached.store(@ptrCast(@alignCast(symbol)), .monotonic);
+            resolved.store(true, .release);
+        }
+        return cached.load(.monotonic);
+    }
+
+    fn record(stats: *Stats, info: Info) void {
+        // The arena total includes free chunks. Direct mmaps are separate.
+        // Neither number measures physical residency.
+        stats.malloc_available = true;
+        stats.malloc_allocated_bytes = @as(u64, info.uordblks) +| info.hblkhd;
+        stats.malloc_zone_bytes = @as(u64, info.arena) +| info.hblkhd;
+    }
+};
+
+test "glibc totals include direct mappings once and exclude free chunks from usage" {
+    var info = std.mem.zeroes(Glibc.Info);
+    info.arena = 100;
+    info.uordblks = 60;
+    info.fordblks = 40;
+    info.hblkhd = 20;
+    var stats = Stats{};
+    Glibc.record(&stats, info);
+    try std.testing.expect(stats.malloc_available);
+    try std.testing.expectEqual(80, stats.malloc_allocated_bytes);
+    try std.testing.expectEqual(120, stats.malloc_zone_bytes);
+}
+
+test "Linux allocator sampling is optional and confined to full snapshots" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    try std.testing.expect(!pressureSnapshot().malloc_available);
+    const stats = snapshot();
+    if (!stats.available) return error.SkipZigTest;
+    const supported = is_glibc and std.c.dlsym(null, "mallinfo2") != null;
+    try std.testing.expectEqual(supported, stats.malloc_available);
+    try std.testing.expect(stats.malloc_zone_bytes >= stats.malloc_allocated_bytes);
 }
 
 const CpuStats = struct {

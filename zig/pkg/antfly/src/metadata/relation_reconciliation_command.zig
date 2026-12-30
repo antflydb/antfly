@@ -31,8 +31,8 @@ pub const Command = union(enum(u8)) {
     adopt: protocol.Activation = 1,
     start: struct { next: r.State, prior: ?r.State = null } = 2,
     /// One bounded step from an already durable cut. Producers must observe
-    /// its committed successor before submitting another step; chained future
-    /// cuts inside the same Raft apply batch are deliberately not admitted.
+    /// its committed successor before submitting another step. A catching-up
+    /// voter may receive several such steps in one delivery.
     advance: r.State = 3,
     garbage: r.Retirement = 4,
     publish: Publication = 5,

@@ -630,7 +630,19 @@ pub const managed_checkpoint_successor_version: u16 = 390;
 pub const split_vector_bootstrap_version: u16 = 391;
 /// Version 2 merge records seal base vector producers before snapshotting.
 pub const guarded_vector_merge_version: u16 = 392;
-pub const current_version: u16 = guarded_vector_merge_version;
+/// SQL index publication and retirement retain the originating command
+/// fence in the plan or catalog journal and record its effect at admission.
+/// TEMP and UNLOGGED owner proofs also require the initialized physical
+/// image verifier, including UNLOGGED work admitted without a SQL fence.
+pub const index_command_fence_version: u16 = 393;
+/// A superseding native boot can record lost native work before its old
+/// owner is retired. Every metadata voter must understand the loss record.
+pub const lost_native_settlement_version: u16 = 394;
+pub const current_version: u16 = lost_native_settlement_version;
+
+pub fn indexPublicationBeginVersion(scoped: bool) u16 {
+    return if (scoped) index_command_fence_version else index_publication_head_version;
+}
 
 pub const activation_prefix = "\x00\x00__metadata__:topology_activation_v1:";
 
@@ -733,14 +745,42 @@ pub const max_legacy_reconciliation_commands: usize =
 /// unbounded second allocation during apply.
 pub const max_legacy_drop_range_count: usize = max_transition_command_bytes / @sizeOf(u64);
 
+/// Physical creates advance the table transition fence. A scoped CREATE
+/// returns the committed system catalog revision in its mutation result.
+pub const CreationFence = union(enum) {
+    transition: u64,
+    catalog: u64,
+};
+
+pub const CreateReceipt = struct {
+    table_id: u64,
+    fence: CreationFence,
+
+    pub fn dropTarget(self: CreateReceipt, name: []const u8) DropTarget {
+        return .{ .name = name, .expected_table_id = self.table_id, .creation_fence = self.fence };
+    }
+};
+
 /// Physical binding captured by public name resolution before forwarding.
 pub const DropTarget = struct {
     name: []const u8,
     expected_table_id: ?u64 = null,
+    creation_fence: ?CreationFence = null,
 
     pub fn check(self: DropTarget, actual: u64) !void {
+        if (self.creation_fence != null and self.expected_table_id == null) return error.TableGenerationChanged;
         if (self.expected_table_id) |expected| {
             if (expected == 0 or expected != actual) return error.TableGenerationChanged;
+        }
+    }
+
+    /// A legacy physical name can yield the same table ID after recreation.
+    /// Never compensate a create on the strength of that ID alone.
+    pub fn checkCreation(self: DropTarget, transition: u64, catalog: ?u64) !void {
+        const fence = self.creation_fence orelse return;
+        switch (fence) {
+            .transition => |expected| if (expected == 0 or expected != transition) return error.TableDropBindingChanged,
+            .catalog => |expected| if (expected == 0 or expected != catalog) return error.TableDropBindingChanged,
         }
     }
 };

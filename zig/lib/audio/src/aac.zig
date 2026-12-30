@@ -1332,9 +1332,11 @@ const aac_bits11 = [_]u8{
 
 const AAC_SPECTRAL_LOOKUP_BITS = 12;
 
-const AacSpectralLookup = struct {
-    index: u16 = std.math.maxInt(u16),
-    bits: u8 = 0,
+// Each of the eleven 4096-entry tables stores only short codes.
+// A zero bit count sends the decoder to the full codebook.
+const AacSpectralLookup = packed struct(u16) {
+    index: u12 = 0,
+    bits: u4 = 0,
 };
 
 fn buildAacSpectralLookup(comptime codes: anytype, comptime bits: anytype) [1 << AAC_SPECTRAL_LOOKUP_BITS]AacSpectralLookup {
@@ -1349,7 +1351,7 @@ fn buildAacSpectralLookup(comptime codes: anytype, comptime bits: anytype) [1 <<
         for (0..count) |suffix| {
             table[start + suffix] = .{
                 .index = @intCast(i),
-                .bits = bit_len,
+                .bits = @intCast(bit_len),
             };
         }
     }

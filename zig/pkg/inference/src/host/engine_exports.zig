@@ -135,22 +135,18 @@ fn command(kind: engine.Command, init: *const std.process.Init, allocator: memor
         .classify => try inference.native_classify.main(alloc, io, args),
         .generate => try inference.native_generate.main(alloc, io, args),
         .chat => try inference.native_chat.main(alloc, io, args),
-        .compile_artifact => try inference.native_compile.main(alloc, io, args),
         .export_model => try inference.native_export.main(alloc, io, args),
         .quantize => try inference.native_quantize.main(alloc, io, args),
-        .run_artifact => try inference.native_run_artifact.main(alloc, io, args),
         .transcribe => try inference.native_transcribe.main(alloc, io, args),
         .read => try inference.native_read.main(alloc, io, args),
         .extract => try inference.native_extract.main(alloc, io, args),
-        .compare => try inference.compare_generate.main(alloc, io, args),
         .finetune => try inference.finetune_cli.main(local_init, args),
         .cuda_info => try inference.cuda_info.main(alloc, io, args),
-        .smoke => try inference.native_smoke.main(alloc, io, args),
         .convert => try inference.tabular.cli.convertMain(alloc, io, args),
         .rerank => try inference.native_rerank.main(alloc, io, args),
         .decisions => try inference.native_decide.main(alloc, io, args, false),
         .extract_v2 => try inference.native_decide.main(alloc, io, args, true),
-        .metal_info => inference.printMetalInfo(),
+        .a4b_pack => try inference.native_a4b_pack.main(alloc, io, args),
     }
 }
 fn pullPredictor(allocator: memory.Allocator, executor: io_abi.Borrow, args: []const []const u8, ml_dir: []const u8) !void {

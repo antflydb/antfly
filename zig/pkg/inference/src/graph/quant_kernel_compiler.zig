@@ -27,8 +27,9 @@ const backend_contracts = @import("backend_contracts.zig");
 const quant_matmul = @import("quant_matmul.zig");
 const quant_codec = @import("../gguf/quant_codec.zig");
 const tensor_types = @import("../gguf/tensor_types.zig");
-const quant_kernel_op = @import("quant_kernel_op.zig");
+const quant_kernel_op = @import("antfly_tile").quant_kernel_op;
 const kernel_jit = @import("kernel_jit.zig");
+const small_batch = @import("antfly_tile").quant_metal_small_batch;
 const cuda_renderer = @import("quant_kernel_cuda_renderer.zig");
 const cuda_kernel_fold = @import("cuda_kernel_fold.zig");
 const metal_renderer = @import("quant_kernel_metal_renderer.zig");
@@ -543,206 +544,14 @@ pub const QuantKernelPlanId = struct {
     dispatch: quant_matmul.DispatchKind,
 };
 
-/// How a small-batch quant kernel reduces the per-thread partial sums into the
-/// final per-column result.
-pub const ReductionKind = enum(u8) {
-    /// Single simdgroup (32 threads); reduce with `simd_sum` only.
-    simd_sum,
-    /// Multiple simdgroups; reduce a `partial[threads]` array with a
-    /// threadgroup-barrier tree.
-    threadgroup_tree,
-    /// Multiple simdgroups; `simd_sum` per simdgroup into `partial[32]`, then a
-    /// final `simd_sum` (needs `lane_id`/`simdgroup_id`).
-    hybrid_simd,
-    /// Independent simdgroups each produce a register tile. There is no
-    /// cross-simdgroup reduction; `cols_per_threadgroup` is the sum of the
-    /// columns produced by all simdgroups in the threadgroup.
-    simdgroup_tiled,
-    /// Five or eight simdgroups cooperatively stage a 40x32x64 or 64x32x64
-    /// half tile and accumulate it with Metal simdgroup matrix operations.
-    simdgroup_matrix,
-};
-
-/// The launch/loop schedule of one generated Metal small-batch quant kernel.
-/// This is the single source of truth for the dispatch grid (threads/cols),
-/// replacing the launch-shape switch in metal_kernels.m and the ad-hoc
-/// `metalGeneratedThreadsPerThreadgroup`/`Cols` helpers.
-pub const KernelSchedule = struct {
-    threads_per_threadgroup: u16,
-    cols_per_threadgroup: u8,
-    reduction: ReductionKind,
-    rows_per_threadgroup: u8 = 1,
-
-    /// Attention-only schedule knobs (`op_kind == .attention`). Defaulted so
-    /// every matmul/microkernel `KernelSchedule` literal (which omits them) stays
-    /// byte-identical and the matmul renderer/validate/fingerprint paths ignore
-    /// them entirely. Read only by the flash-prefill attention body:
-    ///  - `key_chunk`: KV tokens staged + scored per flash chunk (32 or 64). The
-    ///    shmem layout and the Q·K^T/score/P·V tile counts derive from this.
-    ///  - `skip_rescale`: guard the online-softmax O-accumulator rescale behind a
-    ///    "did any row's running max change this chunk" flag (an identity multiply
-    ///    otherwise). ALU-only; layout-neutral.
-    key_chunk: u16 = 32,
-    skip_rescale: bool = false,
-    attention_serial_threads_per_threadgroup: u16 = 0,
-    attention_stage2_threads_per_threadgroup: u16 = 0,
-    attention_tiled64_threads_per_threadgroup: u16 = 0,
-    attention_kv_splits: u8 = 1,
-    attention_query_heads_per_kv_head: u8 = 1,
-    attention_split_kv_min_tokens: u16 = 0,
-    attention_max_kv_tokens: u16 = 0,
-    attention_tiled64_max_kv_tokens: u16 = 0,
-    attention_query_tile: u16 = 0,
-    attention_key_tile: u16 = 0,
-    attention_page_size_tokens: u16 = 0,
-    attention_dynamic_shared_memory_bytes: u32 = 0,
-    attention_required_compute_major: u8 = 0,
-    attention_required_compute_minor: u8 = 0,
-    attention_query_length_policy: ?cuda_renderer.FlashPrefillQueryLengthPolicy = null,
-    attention_storage: AttentionStorage = .f32,
-    attention_key_storage: AttentionStorage = .f32,
-    attention_value_storage: AttentionStorage = .f32,
-
-    /// A block's lanes are processed strided across threads when the block has
-    /// more values than the threadgroup has threads.
-    pub fn strided(self: KernelSchedule, block_values: usize) bool {
-        return block_values > self.threads_per_threadgroup;
-    }
-
-    pub fn validate(self: KernelSchedule, block_values: usize) !void {
-        if (self.threads_per_threadgroup % 32 != 0 or self.threads_per_threadgroup == 0 or self.threads_per_threadgroup > 1024) {
-            return error.InvalidThreadCount;
-        }
-        switch (self.reduction) {
-            .simd_sum => {
-                if (self.rows_per_threadgroup != 1) return error.InvalidRowCount;
-                if (self.cols_per_threadgroup != 1 and self.cols_per_threadgroup != 2) return error.InvalidColCount;
-                if (self.threads_per_threadgroup != 32) return error.SimdSumNeeds32Threads;
-            },
-            .threadgroup_tree => {
-                if (self.rows_per_threadgroup != 1) return error.InvalidRowCount;
-                if (self.cols_per_threadgroup != 1 and self.cols_per_threadgroup != 2) return error.InvalidColCount;
-                if (self.threads_per_threadgroup < 64) return error.MultiSimdgroupNeeds64Threads;
-                if (!std.math.isPowerOfTwo(self.threads_per_threadgroup)) return error.TreeReductionNeedsPowerOfTwoThreads;
-            },
-            .hybrid_simd => {
-                if (self.rows_per_threadgroup != 1) return error.InvalidRowCount;
-                if (self.cols_per_threadgroup != 1 and self.cols_per_threadgroup != 2) return error.InvalidColCount;
-                if (self.threads_per_threadgroup < 64) return error.MultiSimdgroupNeeds64Threads;
-            },
-            .simdgroup_tiled => {
-                if (block_values != 32 and block_values != 256) return error.TiledReductionRequiresQuantBlock;
-                if (self.rows_per_threadgroup != 2 and
-                    (block_values != 256 or (self.rows_per_threadgroup != 4 and self.rows_per_threadgroup != 8)))
-                {
-                    return error.TiledReductionRequiresSupportedRows;
-                }
-                if (self.threads_per_threadgroup > 256) return error.TiledReductionTooManyThreads;
-                const simdgroups: u8 = @intCast(self.threads_per_threadgroup / 32);
-                if (self.cols_per_threadgroup % simdgroups != 0) return error.InvalidColCount;
-                const cols_per_simdgroup = self.cols_per_threadgroup / simdgroups;
-                if (cols_per_simdgroup != 2 and cols_per_simdgroup != 4 and cols_per_simdgroup != 8) {
-                    return error.InvalidColCount;
-                }
-            },
-            .simdgroup_matrix => {
-                if (block_values != 256) return error.MatrixReductionRequiresKBlock;
-                const tile_40 = self.threads_per_threadgroup == 160 and self.rows_per_threadgroup == 40;
-                const tile_64 = self.threads_per_threadgroup == 256 and self.rows_per_threadgroup == 64;
-                if (self.cols_per_threadgroup != 64 or (!tile_40 and !tile_64)) {
-                    return error.InvalidMatrixTile;
-                }
-            },
-        }
-        if (block_values == 0 or (block_values & (block_values - 1)) != 0) {
-            return error.BlockValuesNotPowerOfTwo;
-        }
-    }
-};
-
-pub const AttentionStorage = enum {
-    f32,
-    f16,
-    bf16,
-    paged_f16,
-    paged_f16_or_polar4,
-    paged_f16_or_f32,
-};
-
-test "quant kernel compiler rejects unsafe Metal reduction thread counts" {
-    const non_power_of_two_tree = KernelSchedule{ .threads_per_threadgroup = 96, .cols_per_threadgroup = 1, .reduction = .threadgroup_tree };
-    try std.testing.expectError(error.TreeReductionNeedsPowerOfTwoThreads, non_power_of_two_tree.validate(256));
-
-    const oversized_hybrid = KernelSchedule{ .threads_per_threadgroup = 1056, .cols_per_threadgroup = 1, .reduction = .hybrid_simd };
-    try std.testing.expectError(error.InvalidThreadCount, oversized_hybrid.validate(256));
-}
-
-/// One (format, row_bucket, epilogue) -> schedule mapping. The
-/// `metal_production_schedules` table below enumerates every currently
-/// generated Metal small-batch route.
-pub const MetalRouteSchedule = struct {
-    format: quant_matmul.Format,
-    row_bucket: quant_matmul.RowBucket,
-    epilogue: Epilogue,
-    schedule: KernelSchedule,
-};
-
-/// The dispatch schedule of every generated Metal small-batch quant route.
-/// Threads/cols here MUST match the dispatch grid used at runtime; this table
-/// generates both the runtime launch-shape lookup (metal_kernels.m) and the
-/// benchmark CheckCase shapes. Reduction records the body's reduction strategy
-/// (consumed by the renderer; the launch table needs only threads/cols).
-///
-/// Transcribed from the v1 kernel bodies + the launch-shape switch. Note:
-/// `metalGeneratedColsPerThreadgroup` historically reported cols=1 for
-/// q8_0/bias_gelu while the kernel and dispatch use cols=2 — this table carries
-/// the correct cols=2, fixing that latent under-count.
-pub const metal_production_schedules = [_]MetalRouteSchedule{
-    // 32-value blocks, single simdgroup.
-    .{ .format = .q4_0, .row_bucket = .rows_2_8, .epilogue = .none, .schedule = .{ .threads_per_threadgroup = 32, .cols_per_threadgroup = 1, .reduction = .simd_sum } },
-    .{ .format = .q4_1, .row_bucket = .rows_2_8, .epilogue = .none, .schedule = .{ .threads_per_threadgroup = 32, .cols_per_threadgroup = 2, .reduction = .simd_sum } },
-    .{ .format = .q5_0, .row_bucket = .rows_2_8, .epilogue = .none, .schedule = .{ .threads_per_threadgroup = 32, .cols_per_threadgroup = 1, .reduction = .simd_sum } },
-    .{ .format = .q5_1, .row_bucket = .rows_2_8, .epilogue = .none, .schedule = .{ .threads_per_threadgroup = 32, .cols_per_threadgroup = 2, .reduction = .simd_sum } },
-    .{ .format = .q8_0, .row_bucket = .rows_2_8, .epilogue = .none, .schedule = .{ .threads_per_threadgroup = 32, .cols_per_threadgroup = 2, .reduction = .simd_sum } },
-    .{ .format = .q8_0, .row_bucket = .rows_2_8, .epilogue = .bias, .schedule = .{ .threads_per_threadgroup = 32, .cols_per_threadgroup = 1, .reduction = .simd_sum } },
-    .{ .format = .q8_0, .row_bucket = .rows_2_8, .epilogue = .bias_gelu, .schedule = .{ .threads_per_threadgroup = 32, .cols_per_threadgroup = 2, .reduction = .simd_sum } },
-    .{ .format = .q8_0, .row_bucket = .rows_2_8, .epilogue = .relu, .schedule = .{ .threads_per_threadgroup = 32, .cols_per_threadgroup = 1, .reduction = .simd_sum } },
-    .{ .format = .q8_1, .row_bucket = .rows_2_8, .epilogue = .none, .schedule = .{ .threads_per_threadgroup = 32, .cols_per_threadgroup = 1, .reduction = .simd_sum } },
-    // 256-value blocks reduced on a single simdgroup (strided lanes).
-    .{ .format = .q8_k, .row_bucket = .rows_2_8, .epilogue = .none, .schedule = .{ .threads_per_threadgroup = 64, .cols_per_threadgroup = 1, .reduction = .hybrid_simd } },
-    .{ .format = .q2_k, .row_bucket = .rows_2_8, .epilogue = .none, .schedule = .{ .threads_per_threadgroup = 128, .cols_per_threadgroup = 1, .reduction = .hybrid_simd } },
-    .{ .format = .q2_k, .row_bucket = .rows_2_8, .epilogue = .bias, .schedule = .{ .threads_per_threadgroup = 32, .cols_per_threadgroup = 1, .reduction = .simd_sum } },
-    .{ .format = .q2_k, .row_bucket = .rows_2_8, .epilogue = .bias_gelu, .schedule = .{ .threads_per_threadgroup = 32, .cols_per_threadgroup = 1, .reduction = .simd_sum } },
-    .{ .format = .q3_k, .row_bucket = .rows_2_8, .epilogue = .none, .schedule = .{ .threads_per_threadgroup = 32, .cols_per_threadgroup = 1, .reduction = .simd_sum } },
-    .{ .format = .q3_k, .row_bucket = .rows_2_8, .epilogue = .bias, .schedule = .{ .threads_per_threadgroup = 32, .cols_per_threadgroup = 1, .reduction = .simd_sum } },
-    .{ .format = .q3_k, .row_bucket = .rows_2_8, .epilogue = .bias_gelu, .schedule = .{ .threads_per_threadgroup = 32, .cols_per_threadgroup = 1, .reduction = .simd_sum } },
-    // Q4_K shares weights across two rows and activations across sixteen columns.
-    .{ .format = .q4_k, .row_bucket = .rows_2_8, .epilogue = .none, .schedule = .{ .threads_per_threadgroup = 128, .cols_per_threadgroup = 16, .rows_per_threadgroup = 2, .reduction = .simdgroup_tiled } },
-    .{ .format = .q4_k, .row_bucket = .rows_2_8, .epilogue = .bias, .schedule = .{ .threads_per_threadgroup = 128, .cols_per_threadgroup = 16, .rows_per_threadgroup = 2, .reduction = .simdgroup_tiled } },
-    .{ .format = .q4_k, .row_bucket = .rows_2_8, .epilogue = .bias_gelu, .schedule = .{ .threads_per_threadgroup = 128, .cols_per_threadgroup = 16, .rows_per_threadgroup = 2, .reduction = .simdgroup_tiled } },
-    .{ .format = .q5_k, .row_bucket = .rows_2_8, .epilogue = .none, .schedule = .{ .threads_per_threadgroup = 256, .cols_per_threadgroup = 1, .reduction = .hybrid_simd } },
-    .{ .format = .q5_k, .row_bucket = .rows_2_8, .epilogue = .bias, .schedule = .{ .threads_per_threadgroup = 128, .cols_per_threadgroup = 1, .reduction = .hybrid_simd } },
-    .{ .format = .q5_k, .row_bucket = .rows_2_8, .epilogue = .bias_gelu, .schedule = .{ .threads_per_threadgroup = 128, .cols_per_threadgroup = 1, .reduction = .hybrid_simd } },
-    // Q6_K uses the same two-row by sixteen-column register tile as Q4_K.
-    .{ .format = .q6_k, .row_bucket = .rows_2_8, .epilogue = .none, .schedule = .{ .threads_per_threadgroup = 128, .cols_per_threadgroup = 16, .rows_per_threadgroup = 2, .reduction = .simdgroup_tiled } },
-    .{ .format = .q6_k, .row_bucket = .rows_2_8, .epilogue = .bias, .schedule = .{ .threads_per_threadgroup = 128, .cols_per_threadgroup = 16, .rows_per_threadgroup = 2, .reduction = .simdgroup_tiled } },
-    .{ .format = .q6_k, .row_bucket = .rows_2_8, .epilogue = .bias_gelu, .schedule = .{ .threads_per_threadgroup = 128, .cols_per_threadgroup = 16, .rows_per_threadgroup = 2, .reduction = .simdgroup_tiled } },
-};
-
-/// Look up a route's schedule in `metal_production_schedules`. Returns null for
-/// routes without a generated Metal small-batch kernel.
-pub fn metalRouteScheduleFor(
-    format: quant_matmul.Format,
-    row_bucket: quant_matmul.RowBucket,
-    epilogue: Epilogue,
-) ?KernelSchedule {
-    for (metal_production_schedules) |entry| {
-        if (entry.format == format and entry.row_bucket == row_bucket and entry.epilogue == epilogue) {
-            return entry.schedule;
-        }
-    }
-    return null;
-}
+/// Schedules and route schedule tables live in lib/tile quant_kernel_schedule.zig.
+const kernel_schedule = @import("antfly_tile").quant_kernel_schedule;
+pub const ReductionKind = kernel_schedule.ReductionKind;
+pub const KernelSchedule = kernel_schedule.KernelSchedule;
+pub const AttentionStorage = kernel_schedule.AttentionStorage;
+pub const MetalRouteSchedule = kernel_schedule.MetalRouteSchedule;
+pub const metal_production_schedules = kernel_schedule.metal_production_schedules;
+pub const metalRouteScheduleFor = kernel_schedule.metalRouteScheduleFor;
 
 pub const metal_schedule_candidate_capacity = kernel_jit.maximum_candidates;
 
@@ -5323,34 +5132,15 @@ pub fn validateCudaRuntimeAttentionExternalHelpers(prefix: []const u8) !void {
     }
 }
 
-/// Promoted matmul bodies use the same renderer as their byte-qualified
-/// standalone artifacts. Only the runtime ABI's byte type aliases differ.
-pub fn renderCudaRuntimeProductionMatmulRegion(allocator: std.mem.Allocator) ![]u8 {
-    var out = std.ArrayListUnmanaged(u8).empty;
-    errdefer out.deinit(allocator);
-    // Define shared precision policies and native schedules before every
-    // production/dev instantiation that borrows them.
-    for (cuda_renderer.q8_projection_runtime_owned_helpers) |helper| {
-        try out.appendSlice(allocator, helper.source);
-        if (helper.source.len == 0 or helper.source[helper.source.len - 1] != '\n') try out.append(allocator, '\n');
+/// Runtime-wired dev CUDA candidates still rendered into the quant-owned
+/// region: the Q4_0 candidates (and the q8_1 row quantizer) are the lib/tile
+/// family quant_cuda.q4_0_q8_1_candidates.
+fn cudaDevRegionArtifact(artifact: GeneratedMatmulArtifact) bool {
+    if (artifact.backend != .cuda or artifact.production_enabled or !artifactRuntimeWired(artifact)) return false;
+    for (@import("antfly_tile").q4_0_projection_rows.candidates) |entry| {
+        if (std.mem.eql(u8, entry.kernel_id, artifact.kernel_id)) return false;
     }
-    var emitted: usize = 0;
-    for (first_generated_matmul_artifacts) |artifact| {
-        if (artifact.backend != .cuda or !artifact.production_enabled) continue;
-        const plan = cudaRenderPlanForArtifact(artifact) orelse return error.MissingCudaRenderPlan;
-        const plan_id = try cuda_renderer.planId(plan, allocator);
-        defer allocator.free(plan_id);
-        const body = try cuda_renderer.renderBodyAlloc(allocator, plan);
-        defer allocator.free(body);
-        const normalized = try normalizeCudaBundleTypes(allocator, body);
-        defer allocator.free(normalized);
-        try appendFmt(allocator, &out, "// Production generated CUDA matmul route from graph/quant_kernel_compiler.zig.\n// kernel_id={s} plan_id={s}\n", .{ plan.kernel_id, plan_id });
-        try out.appendSlice(allocator, normalized);
-        try out.append(allocator, '\n');
-        emitted += 1;
-    }
-    if (emitted == 0) return error.MissingCudaRenderPlan;
-    return out.toOwnedSlice(allocator);
+    return true;
 }
 
 /// Renders runtime-wired CUDA matmul candidates that remain dev-only. These
@@ -5359,15 +5149,9 @@ pub fn renderCudaRuntimeProductionMatmulRegion(allocator: std.mem.Allocator) ![]
 pub fn renderCudaRuntimeDevMatmulRegion(allocator: std.mem.Allocator) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, "// Runtime-owned llama.cpp CUDA block_q8_1 support; generated, never hand-edited.\n");
-    const quantize_body = try cuda_renderer.renderGgmlQ8_1QuantizeRowsBodyAlloc(allocator);
-    defer allocator.free(quantize_body);
-    try out.append(allocator, '\n');
-    try out.appendSlice(allocator, quantize_body);
-    if (quantize_body.len == 0 or quantize_body[quantize_body.len - 1] != '\n') try out.append(allocator, '\n');
     var emitted: usize = 0;
     for (first_generated_matmul_artifacts) |artifact| {
-        if (artifact.backend != .cuda or artifact.production_enabled or !artifactRuntimeWired(artifact)) continue;
+        if (!cudaDevRegionArtifact(artifact)) continue;
         const plan = cudaRenderPlanForArtifact(artifact) orelse return error.MissingCudaRenderPlan;
         const plan_id = try cuda_renderer.planId(plan, allocator);
         defer allocator.free(plan_id);
@@ -5394,7 +5178,7 @@ pub fn renderCudaRuntimeDevMatmulRegion(allocator: std.mem.Allocator) ![]u8 {
 pub fn validateCudaRuntimeDevMatmulExternalHelpers(prefix: []const u8) !void {
     var checked_candidates: usize = 0;
     for (first_generated_matmul_artifacts) |artifact| {
-        if (artifact.backend != .cuda or artifact.production_enabled or !artifactRuntimeWired(artifact)) continue;
+        if (!cudaDevRegionArtifact(artifact)) continue;
         const plan = cudaRenderPlanForArtifact(artifact) orelse return error.MissingCudaRenderPlan;
         for (cuda_renderer.supportFor(plan.lowering).helpers) |helper| {
             var storage: [32768]u8 = undefined;
@@ -5438,6 +5222,8 @@ pub fn renderMetalRuntimeQuantRegion(allocator: std.mem.Allocator) ![]u8 {
         if (artifact.backend != .metal) continue;
         switch (artifact.op) {
             .small_batch_matmul => |op| {
+                // The Q4_0 route is the lib/tile family quant_metal.q4_0_small_batch.
+                if (std.mem.eql(u8, artifact.kernel_id, small_batch.q4_0_kernel_id)) continue;
                 const decoder = metal_renderer.decoderFor(op.format) orelse return error.MissingDecoder;
                 const schedule = metalRouteScheduleFor(op.format, op.row_bucket, op.epilogue) orelse
                     return error.MissingMetalRouteSchedule;
@@ -5462,7 +5248,7 @@ pub fn renderMetalRuntimeQuantRegion(allocator: std.mem.Allocator) ![]u8 {
             }),
         }
     }
-    const body = try metal_renderer.renderRuntimeRegion(arena, kernels.items);
+    const body = try metal_renderer.renderRuntimeRegion(arena, kernels.items, small_batch.q4_0_region_names, true);
     const florence = try metal_renderer.renderFlorenceNr4Compatibility(arena);
     return encodeMetalRuntimeSource(allocator, try std.mem.concat(arena, u8, &.{ body, florence }));
 }
@@ -5479,65 +5265,6 @@ fn encodeMetalRuntimeSource(allocator: std.mem.Allocator, body: []const u8) ![]u
     const result = try allocator.alloc(u8, encoding.metalEncodedSize(body, "           ", policy));
     encoding.encodeMetal(result, body, "           ", policy);
     return result;
-}
-
-/// Renders the C launch-shape table + lookup for metal_kernels.m from
-/// `metal_production_schedules`. Single source of truth for the dispatch grid:
-/// the generated `antfly_metal_generated_quant_launch_shape_for` replaces the
-/// hand-written switch. Indented 8 spaces to match the surrounding @autoreleasepool
-/// scope style is unnecessary — this is file scope, no indentation.
-pub fn renderMetalLaunchShapeRegion(allocator: std.mem.Allocator) ![]u8 {
-    var out = std.ArrayListUnmanaged(u8).empty;
-    errdefer out.deinit(allocator);
-    try out.appendSlice(allocator,
-        \\typedef struct antfly_metal_generated_quant_launch_entry {
-        \\    uint32_t format;
-        \\    antfly_metal_generated_quant_epilogue epilogue;
-        \\    NSUInteger threads_per_threadgroup;
-        \\    NSUInteger cols_per_threadgroup;
-        \\    NSUInteger rows_per_threadgroup;
-        \\} antfly_metal_generated_quant_launch_entry;
-        \\
-        \\static const antfly_metal_generated_quant_launch_entry antfly_metal_generated_quant_launch_table[] = {
-        \\
-    );
-    for (metal_production_schedules) |entry| {
-        const format_c = metalRuntimeQuantFormatConstant(entry.format) orelse return error.MissingMetalFormatConstant;
-        const epilogue_c = metalRuntimeGeneratedEpilogueConstant(entry.epilogue) orelse return error.MissingMetalEpilogueConstant;
-        try appendFmt(allocator, &out, "    {{ {s}, {s}, {d}u, {d}u, {d}u }},\n", .{
-            format_c,
-            epilogue_c,
-            entry.schedule.threads_per_threadgroup,
-            entry.schedule.cols_per_threadgroup,
-            entry.schedule.rows_per_threadgroup,
-        });
-    }
-    try out.appendSlice(allocator,
-        \\};
-        \\
-        \\static bool antfly_metal_generated_quant_launch_shape_for(
-        \\    uint32_t format,
-        \\    antfly_metal_generated_quant_epilogue epilogue,
-        \\    size_t rows,
-        \\    antfly_metal_generated_quant_launch_shape *shape
-        \\) {
-        \\    const bool extended_rows = format == ANTFLY_METAL_QUANT_FORMAT_Q4_K || format == ANTFLY_METAL_QUANT_FORMAT_Q6_K;
-        \\    if (shape == NULL || rows < 2u || rows > (extended_rows ? 64u : 8u)) return false;
-        \\    const size_t entry_count = sizeof(antfly_metal_generated_quant_launch_table) / sizeof(antfly_metal_generated_quant_launch_table[0]);
-        \\    for (size_t i = 0; i < entry_count; ++i) {
-        \\        const antfly_metal_generated_quant_launch_entry *entry = &antfly_metal_generated_quant_launch_table[i];
-        \\        if (entry->format == format && entry->epilogue == epilogue) {
-        \\            shape->threads_per_threadgroup = entry->threads_per_threadgroup;
-        \\            shape->cols_per_threadgroup = entry->cols_per_threadgroup;
-        \\            shape->rows_per_threadgroup = entry->rows_per_threadgroup;
-        \\            return true;
-        \\        }
-        \\    }
-        \\    return false;
-        \\}
-        \\
-    );
-    return out.toOwnedSlice(allocator);
 }
 
 const MetalSmallBatchHeader = struct {
@@ -8122,6 +7849,50 @@ fn normalizeCudaBundleTypes(allocator: std.mem.Allocator, source: []const u8) ![
     return std.mem.replaceOwned(u8, allocator, uint8_normalized, "uint16_t", "unsigned short");
 }
 
+test "quant kernel compiler promoted CUDA artifacts are the lib/tile promoted Q4_0 projections" {
+    const promoted = @import("antfly_tile").q4_0_projection_rows.promoted;
+    var index: usize = 0;
+    for (first_generated_matmul_artifacts) |artifact| {
+        if (artifact.backend != .cuda or !artifact.production_enabled) continue;
+        try std.testing.expect(index < promoted.len);
+        const plan = cudaRenderPlanForArtifact(artifact) orelse return error.MissingCudaRenderPlan;
+        const plan_id = try cuda_renderer.planId(plan, std.testing.allocator);
+        defer std.testing.allocator.free(plan_id);
+        try std.testing.expectEqualStrings(promoted[index].kernel_id, plan.kernel_id);
+        try std.testing.expectEqualStrings(promoted[index].plan_id, plan_id);
+        const body = try cuda_renderer.renderBodyAlloc(std.testing.allocator, plan);
+        defer std.testing.allocator.free(body);
+        const normalized = try normalizeCudaBundleTypes(std.testing.allocator, body);
+        defer std.testing.allocator.free(normalized);
+        inline for (promoted) |entry| if (std.mem.eql(u8, entry.kernel_id, plan.kernel_id)) {
+            try std.testing.expectEqualStrings(comptime @import("antfly_tile").q4_0_projection_rows.kernelSource(entry.kernel_id, entry.kernel, "unsigned char"), normalized);
+        };
+        index += 1;
+    }
+    try std.testing.expectEqual(promoted.len, index);
+}
+
+test "quant kernel compiler runtime-wired Q4_0 CUDA candidates are the lib/tile candidates" {
+    const rows = @import("antfly_tile").q4_0_projection_rows;
+    var index: usize = 0;
+    for (first_generated_matmul_artifacts) |artifact| {
+        if (artifact.backend != .cuda or artifact.production_enabled or !artifactRuntimeWired(artifact) or cudaDevRegionArtifact(artifact)) continue;
+        try std.testing.expect(index < rows.candidates.len);
+        const plan = cudaRenderPlanForArtifact(artifact) orelse return error.MissingCudaRenderPlan;
+        const plan_id = try cuda_renderer.planId(plan, std.testing.allocator);
+        defer std.testing.allocator.free(plan_id);
+        try std.testing.expectEqualStrings(rows.candidates[index].kernel_id, plan.kernel_id);
+        try std.testing.expectEqualStrings(rows.candidates[index].plan_id, plan_id);
+        const body = try cuda_renderer.renderBodyAlloc(std.testing.allocator, plan);
+        defer std.testing.allocator.free(body);
+        inline for (rows.candidates) |entry| if (std.mem.eql(u8, entry.kernel_id, plan.kernel_id)) {
+            try std.testing.expectEqualStrings(comptime rows.candidateSource(entry), body);
+        };
+        index += 1;
+    }
+    try std.testing.expectEqual(rows.candidates.len, index);
+}
+
 test "quant kernel compiler promoted CUDA renderer fragments stay in sync with the production bundle" {
     const bundle = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/ops/cuda/artifacts/inference_cuda_kernels.cu", std.testing.allocator, .limited(4 * 1024 * 1024));
     defer std.testing.allocator.free(bundle);
@@ -8250,7 +8021,7 @@ test "quant kernel compiler renders runtime-wired dev CUDA matmul candidates det
 
     var runtime_dev_count: usize = 0;
     for (first_generated_matmul_artifacts) |artifact| {
-        if (artifact.backend != .cuda or artifact.production_enabled or !artifactRuntimeWired(artifact)) continue;
+        if (!cudaDevRegionArtifact(artifact)) continue;
         runtime_dev_count += 1;
         const plan = cudaRenderPlanForArtifact(artifact) orelse return error.MissingCudaRenderPlan;
         const plan_id = try cuda_renderer.planId(plan, std.testing.allocator);
@@ -8266,8 +8037,9 @@ test "quant kernel compiler renders runtime-wired dev CUDA matmul candidates det
         defer std.testing.allocator.free(declaration);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, first, declaration));
     }
-    try std.testing.expectEqual(@as(usize, 15), runtime_dev_count);
-    try std.testing.expect(!std.mem.containsAtLeast(u8, first, 1, first_general_cuda_q4_0_mmv_kernel_id));
+    // The other 13 runtime-wired candidates are lib/tile quant_cuda.q4_0_q8_1_candidates.
+    try std.testing.expectEqual(@as(usize, 2), runtime_dev_count);
+    try std.testing.expect(!std.mem.containsAtLeast(u8, first, 1, "antfly_q4_0_"));
 }
 
 test "quant kernel compiler CUDA attention candidate stays in sync with the runtime bundle" {
@@ -11990,7 +11762,10 @@ test "quant kernel compiler Metal runtime renderer covers the unified registry" 
         if (artifact.backend != .metal) continue;
         const declaration = try std.fmt.allocPrint(std.testing.allocator, "kernel void {s}(", .{artifact.kernel_id});
         defer std.testing.allocator.free(declaration);
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, region, declaration));
+        // The Q4_0 small-batch kernel is the lib/tile region ahead of this one.
+        const in_tile_region = std.mem.eql(u8, artifact.kernel_id, small_batch.q4_0_kernel_id);
+        try std.testing.expectEqual(@as(usize, if (in_tile_region) 0 else 1), std.mem.count(u8, region, declaration));
+        if (in_tile_region) try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, small_batch.q4_0_region, declaration));
     }
 }
 
@@ -13014,6 +12789,31 @@ fn metalRuntimeGeneratedEpilogueConstant(epilogue: Epilogue) ?[]const u8 {
         .relu => "ANTFLY_METAL_GENERATED_QUANT_EPILOGUE_RELU",
         else => null,
     };
+}
+
+test "quant kernel compiler Metal small-batch kernels keep their text by name across the quant and tile regions" {
+    const contents = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "src/backends/metal_kernels.m", std.testing.allocator, .limited(8 * 1024 * 1024));
+    defer std.testing.allocator.free(contents);
+    var checked: usize = 0;
+    for (first_generated_artifacts) |artifact| {
+        if (artifact.backend != .metal) continue;
+        const op = switch (artifact.op) {
+            .small_batch_matmul => |value| value,
+            else => continue,
+        };
+        const decoder = metal_renderer.decoderFor(op.format) orelse return error.MissingDecoder;
+        const schedule = metalRouteScheduleFor(op.format, op.row_bucket, op.epilogue) orelse return error.MissingMetalRouteSchedule;
+        const body = try metal_renderer.renderSmallBatchBodyAlloc(std.testing.allocator, artifact.kernel_id, decoder, schedule, op.epilogue);
+        defer std.testing.allocator.free(body);
+        const encoded = try encodeMetalRuntimeSource(std.testing.allocator, body);
+        defer std.testing.allocator.free(encoded);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, contents, encoded));
+        const declaration = try std.fmt.allocPrint(std.testing.allocator, "\"kernel void {s}(", .{artifact.kernel_id});
+        defer std.testing.allocator.free(declaration);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, contents, declaration));
+        checked += 1;
+    }
+    try std.testing.expectEqual(metal_production_schedules.len, checked);
 }
 
 test "quant kernel compiler production Metal source includes only runtime-wired generated kernels" {

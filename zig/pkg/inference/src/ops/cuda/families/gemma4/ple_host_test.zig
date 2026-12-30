@@ -27,6 +27,7 @@ fn tensorFromCt(value: CT) *@import("../../cuda_compute.zig").CudaTensor {
 }
 
 test "Gemma4 CUDA host PLE preserves prefill device tokens and captured fused decode" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = CudaCompute.init(a) catch |err| return @import("../../testing/device.zig").unavailable(err);
@@ -147,6 +148,7 @@ test "Gemma4 CUDA host PLE preserves prefill device tokens and captured fused de
 }
 
 test "Gemma4 CUDA host PLE failed physical free survives complete compute teardown" {
+    try built_architectures.skipUnless(.gpt);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const memory = @import("../../../../runtime/tier/memory.zig");
     const retirement = @import("../../host_retirement.zig");
@@ -186,3 +188,5 @@ test "Gemma4 CUDA host PLE failed physical free survives complete compute teardo
     try std.testing.expectEqual(@as(usize, 2), FailOnce.calls);
     try std.testing.expectEqual(memory.AdmissionAmounts{}, controller.snapshot());
 }
+
+const built_architectures = @import("../../../../architectures/built.zig");

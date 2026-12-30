@@ -18,7 +18,7 @@ set -euo pipefail
 
 usage() {
   printf 'usage: %s [--check|--write|--check-source-policy] [--portable|--fatbin|--sm89|--all]\n' "$0"
-  printf 'Set NVCC to CUDA 13.2.86. For --all or --sm89, set GLINER_NVCC to CUDA 13.2.78.\n'
+  printf 'Set NVCC to CUDA 13.2.86.\n'
   printf 'Fatbin uses fast compression (format floor CUDA 12.4); deployment requires CUDA 13 native / 13.2 PTX driver support.\n'
 }
 
@@ -122,10 +122,6 @@ check_source_policy() {
 
 check_source_policy
 if [ "$source_policy_only" = "true" ]; then
-  python3 "$script_dir/regen-gliner25-fast-f32.py" --check-source-policy
-  python3 "$script_dir/regen-gliner25-bf16.py" --check-source-policy
-fi
-if [ "$source_policy_only" = "true" ]; then
   printf 'CUDA artifact source policy passes: %s (%s compiler-managed dev-only runtime-wired candidates included)\n' \
     "$src" "$CUDA_RUNTIME_WIRED_DEV_CANDIDATE_COUNT"
   exit 0
@@ -185,24 +181,6 @@ case "$version" in
     exit 1
     ;;
 esac
-
-# The checked-in GLiNER cubins use a different pinned toolkit. Check it
-# before generating or publishing any artifact in an aggregate run.
-if [ "$artifact_mode" = "all" ] || [ "$artifact_mode" = "sm89" ]; then
-  gliner_nvcc="$(command -v "${GLINER_NVCC:-}" 2>/dev/null || true)"
-  if [ -z "$gliner_nvcc" ]; then
-    printf 'error: set GLINER_NVCC to the CUDA 13.2.78 nvcc for the GLiNER cubins.\n' >&2
-    exit 1
-  fi
-  gliner_version="$("$gliner_nvcc" --version)"
-  case "$gliner_version" in
-    *"release 13.2, V13.2.78"*) ;;
-    *)
-      printf 'error: expected GLINER_NVCC from CUDA 13.2.78.\n%s\n' "$gliner_version" >&2
-      exit 1
-      ;;
-  esac
-fi
 
 cuobjdump=""
 if [ -n "${CUOBJDUMP:-}" ]; then
@@ -279,12 +257,9 @@ required_symbols=(
   antfly_rms_channel_source_finish_bf16_values_f32_kernel
   antfly_source_sinusoidal_bf16_values_f32_kernel
   antfly_source_clamp_bf16_values_f32_kernel
-  antfly_embedding_gemma2_rms_norm_input_vjp_f32
   antfly_embedding_gemma2_training_rms_norm_input_vjp_f32
   antfly_embedding_gemma2_training_pack_bhsd_bf16
   antfly_embedding_gemma2_training_unpack_bhsd_bf16
-  antfly_embedding_gemma2_rope_bf16
-  antfly_embedding_gemma2_rope_vjp_f32
   antfly_embedding_gemma2_training_rope_bf16
   antfly_embedding_gemma2_training_rope_vjp_f32
   antfly_embedding_gemma2_attention_bf16
@@ -304,9 +279,6 @@ required_symbols=(
   antfly_embedding_gemma2_scale_device_bf16
   antfly_embedding_gemma2_residual_bf16
   antfly_embedding_gemma2_residual_vjp_f32
-  antfly_embedding_gemma2_contrastive_prob_f32
-  antfly_embedding_gemma2_contrastive_query_vjp_f32
-  antfly_embedding_gemma2_contrastive_candidate_vjp_f32
   antfly_embedding_gemma2_training_contrastive_ce_f32
   antfly_embedding_gemma2_training_softmax_f32
   antfly_embedding_gemma2_training_softmax_vjp_f32
@@ -317,10 +289,6 @@ required_symbols=(
   antfly_prefix_l2_accumulate_vjp_f32
   antfly_embedding_gemma2_mrl_normalize_f32
   antfly_embedding_gemma2_mrl_normalize_vjp_f32
-  antfly_embedding_gemma2_pack_bshd_bf16_f32
-  antfly_embedding_gemma2_pack_bshd_f32
-  antfly_embedding_gemma2_unpack_bhsd_f32
-  antfly_embedding_gemma2_unpack_bhsd_f32_bf16
   antfly_embedding_gemma2_scale_device_f32_bf16
   antfly_embedding_gemma2_accumulate_f32
   antfly_embedding_gemma2_accumulate_bf16_boundary_f32
@@ -338,13 +306,6 @@ required_symbols=(
   antfly_gliner_boundary_attention_f32
   antfly_gliner25_attention_softmax_f32_v2
   antfly_gliner25_attention_pointer_views_f32_v1
-  antfly_gliner25_attention_stage_bf16_v1
-  antfly_gliner25_attention_pointer_views_bf16_v2
-  antfly_gliner25_attention_softmax_bf16_v2
-  antfly_gliner25_ffn_bias_gelu_bf16_v1
-  antfly_gliner25_boundary_parallel_f32_v1
-  antfly_gliner25_boundary_banded_f32_v1
-  antfly_gliner25_norm_bf16_mirror_v1
   antfly_gliner_boundary_attention_tc_f16
   antfly_gliner_boundary_attention_tc_f16_m64
   antfly_gliner_boundary_attention_tc_f16_compact
@@ -664,7 +625,9 @@ check_required_symbols() {
       fi
       # Raw byte searches cannot inspect compressed images. Decode the symbol
       # table once and match exact exported kernel entry names.
-      symbols="$("$cuobjdump" --dump-elf-symbols "$file" | awk '$1 == "STT_FUNC" && ($2 == "STB_GLOBAL" || $2 == "STB_WEAK") && $3 == "STO_ENTRY" {print $NF}' | sort -u)"
+      # CUDA 13.2 prints "STT_FUNC STB_GLOBAL STO_ENTRY name", CUDA 13.5
+      # "FUNC GLOBAL DEFAULT ENTRY name".
+      symbols="$("$cuobjdump" --dump-elf-symbols "$file" | awk '($1 == "STT_FUNC" || $1 == "FUNC") && ($2 ~ /^(STB_)?(GLOBAL|WEAK)$/) && ($3 == "STO_ENTRY" || $4 == "ENTRY") {print $NF}' | sort -u)"
       ;;
   esac
   for symbol in "${required_symbols[@]}"; do
@@ -765,8 +728,6 @@ build_sm89() {
       exit 1
     fi
   fi
-  NVCC="$gliner_nvcc" python3 "$script_dir/regen-gliner25-fast-f32.py" "--$mode"
-  NVCC="$gliner_nvcc" python3 "$script_dir/regen-gliner25-bf16.py" "--$mode"
   write_or_check "$tmp_sm89" "$sm89_dst" "sm89"
 }
 

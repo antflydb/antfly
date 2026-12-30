@@ -155,6 +155,11 @@ pub fn main() !void {
         .warmup_iterations = 100,
         .rounds = 5,
     });
+    try runTypedCase(struct { plain: u32, custom: antjson.Value }, "typed_dynamic_field", custom_subtree_raw, .{
+        .iterations = 1_200,
+        .warmup_iterations = 80,
+        .rounds = 5,
+    });
     try runTypedCase(CustomWrappedPayload, "typed_custom_subtree", custom_subtree_raw, .{
         .iterations = 1_200,
         .warmup_iterations = 80,

@@ -18,8 +18,6 @@ import os
 import os
 import pathlib
 import re
-import runpy
-import struct
 import subprocess
 import tempfile
 import unittest
@@ -34,70 +32,31 @@ FLASH_SYMBOLS = (
 
 
 class RegenCudaArtifactsTest(unittest.TestCase):
-    def test_aggregate_generation_validates_both_toolkits_before_building(self):
+    def test_every_mode_reaches_compilation_with_the_canonical_toolkit(self):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
             zig = root / "zig"
             zig.write_text("#!/bin/sh\nexit 0\n")
             zig.chmod(0o755)
-            for version in ("78", "86"):
-                nvcc = root / f"nvcc-{version}"
-                nvcc.write_text(
-                    "#!/bin/sh\n"
-                    f'if [ "$1" = "--version" ]; then echo "release 13.2, V13.2.{version}"; exit 0; fi\n'
-                    'echo "canonical compilation reached" >&2\nexit 2\n'
-                )
-                nvcc.chmod(0o755)
-            env = {**os.environ, "ZIG_BIN": str(zig), "NVCC": str(root / "nvcc-86")}
-            for mode, gliner, expected, builds in (
-                ("--all", "", "set GLINER_NVCC", False),
-                ("--sm89", "nvcc-86", "expected GLINER_NVCC from CUDA 13.2.78", False),
-                ("--all", "nvcc-78", "canonical compilation reached", True),
-                ("--portable", "", "canonical compilation reached", True),
-            ):
-                with self.subTest(mode=mode, gliner=gliner):
+            nvcc = root / "nvcc-86"
+            nvcc.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = "--version" ]; then echo "release 13.2, V13.2.86"; exit 0; fi\n'
+                'echo "canonical compilation reached" >&2\nexit 2\n'
+            )
+            nvcc.chmod(0o755)
+            env = {**os.environ, "ZIG_BIN": str(zig), "NVCC": str(nvcc)}
+            for mode in ("--all", "--sm89", "--portable"):
+                with self.subTest(mode=mode):
                     result = subprocess.run(
                         ["bash", str(SCRIPT), "--check", mode],
-                        env={
-                            **env,
-                            "GLINER_NVCC": str(root / gliner) if gliner else "",
-                        },
+                        env=env,
                         capture_output=True,
                         text=True,
                         timeout=10,
                     )
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertIn(expected, result.stderr)
-                    self.assertEqual(
-                        builds, "canonical compilation reached" in result.stderr
-                    )
-
-    def test_gliner_fast_f32_allows_only_path_hash_changes(self) -> None:
-        normalize = runpy.run_path(str(SCRIPT.with_name("regen-gliner25-fast-f32.py")))[
-            "normalize_cubin_path_hashes"
-        ]
-        image = (ARTIFACTS / "gliner25_fast_f32_sm89.cubin").read_bytes()
-        path_hash = re.search(rb"_INTERNAL_([0-9a-f]{8})_\d+_", image)[1]
-        relocated = image.replace(path_hash, b"89abcdef")
-        self.assertNotEqual(image, relocated)
-        self.assertEqual(normalize(image), normalize(relocated))
-
-        section_offset = struct.unpack_from("<Q", image, 40)[0]
-        section_size, section_count, names_index = struct.unpack_from("<HHH", image, 58)
-        names_offset = struct.unpack_from(
-            "<Q", image, section_offset + names_index * section_size + 24
-        )[0]
-        for index in range(section_count):
-            header = section_offset + index * section_size
-            name_offset = names_offset + struct.unpack_from("<I", image, header)[0]
-            if image.startswith(b".nv.constant4\0", name_offset):
-                constant_offset = struct.unpack_from("<Q", image, header + 24)[0]
-                changed = bytearray(relocated)
-                changed[constant_offset] ^= 1
-                self.assertNotEqual(normalize(image), normalize(changed))
-                break
-        else:
-            self.fail("test cubin has no constant section")
+                    self.assertIn("canonical compilation reached", result.stderr)
 
     def test_deployment_driver_floors_match_the_artifact_compiler(self) -> None:
         # A future toolkit bump must update PTX admission instead of accepting

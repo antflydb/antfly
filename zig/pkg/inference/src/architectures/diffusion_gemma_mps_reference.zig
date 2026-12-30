@@ -502,6 +502,7 @@ fn chunkLaneSquareSum(part: []const f32, lane: usize) f32 {
 }
 
 test "split RMS lane keeps the MPS four-accumulator rounding boundary" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     var part: [129]f32 = @splat(1);
     part[0] = 4096;
     try std.testing.expectEqual(@as(f32, 16777216), chunkLaneSquareSum(part[0..96], 0));
@@ -697,6 +698,7 @@ pub fn stableTopEight(scores: *const [128]f32) [8]u32 {
 }
 
 test "stable eight-expert selection preserves tied cutoff and rank order" {
+    try built_architectures.skipUnless(.diffusion_gemma);
     var scores: [128]f32 = undefined;
     for ([_]usize{ 1, 2, 7, 8, 9, 31, 127 }, 0..) |modulus, offset| {
         for (&scores, 0..) |*score, i| score.* = @floatFromInt((i * 37 + offset) % modulus);
@@ -732,3 +734,5 @@ pub fn sumRanked(contributions: []const f32, result: []f32, rows: usize, width: 
         for (dest) |*sum| sum.* = round(sum.*);
     }
 }
+
+const built_architectures = @import("built.zig");

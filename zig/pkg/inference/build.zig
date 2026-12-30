@@ -116,7 +116,7 @@ fn configureNativeTool(
 
 pub fn build(b: *std.Build) void {
     const support = b.lazyImport(@This(), "cache_records") orelse return;
-    defer support.cache_records.add(b);
+    defer support.cache_records.automatic(b, "../../tools/zig_cache_gc.py");
     const product_licenses = b.lazyImport(@This(), "product_licenses") orelse return;
     b.getInstallStep().dependOn(product_licenses.installApache(b, b.path("../../.."), "antfly-inference", "share/licenses/antfly-inference"));
     defer @import("antfly_platform").finalizeMacosSdk(b);
@@ -209,6 +209,7 @@ pub fn build(b: *std.Build) void {
 
     const openapi_build = b.lazyImport(@This(), "openapi") orelse return;
     const inference_api_source = runtime_build.addInferenceApiOverride(b, openapi_build, b.path(b.pathJoin(&.{ shared_lib_root, "../scripts" })), null);
+    const architecture_selection = architectureSelection(b);
     const runtime_config: runtime_build.Config = .{
         .shared = .{
             .build_info_mod = build_info.module,
@@ -248,7 +249,8 @@ pub fn build(b: *std.Build) void {
             .link_libc = link_libc,
             .skip_openapi = skip_openapi,
             .enable_native_quant_dispatch_stats = enable_native_quant_dispatch_stats,
-            .dev_architectures = b.option([]const u8, "dev-architectures", "Development only: comma-separated architecture families compiled into antfly-inference-dev (default all; tests ignore it)") orelse "all",
+            .dev_architectures = architecture_selection.dev,
+            .test_architectures = architecture_selection.@"test",
         },
     };
     const runtime_graph = runtime_build.create(runtime_config);
@@ -1783,47 +1785,17 @@ pub fn build(b: *std.Build) void {
     const qwen3_embedding_e2e_bench_step = b.step("bench-qwen3-embedding-e2e", "Run pretokenized Qwen3-Embedding encoder E2E benchmarks");
     qwen3_embedding_e2e_bench_step.dependOn(&run_qwen3_embedding_e2e_bench.step);
 
-    const glide_bench_exe = b.addExecutable(.{
-        .name = "antfly-inference-glide-bench",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/bench/glide_bench.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
-    });
-    glide_bench_exe.root_module.addImport("build_options", build_options_mod);
-    glide_bench_exe.root_module.addImport("ml", ml_mod);
-    if (pjrt_mod) |pjrt| glide_bench_exe.root_module.addImport("pjrt", pjrt);
-    glide_bench_exe.root_module.addImport("inference_linalg", inference_linalg_mod);
-    glide_bench_exe.root_module.addImport("inference_hf_tokenizer", inference_hf_tokenizer_mod);
-    glide_bench_exe.root_module.addImport("antfly_image", antfly_image_mod);
-    glide_bench_exe.root_module.addImport("inference_audio", inference_audio_mod);
-    glide_bench_exe.root_module.addImport("protobuf", protobuf_mod);
-    glide_bench_exe.root_module.addImport("onnx_graph", onnx.graph);
-    glide_bench_exe.root_module.addImport("onnx_data", onnx.data);
-    glide_bench_exe.root_module.addImport("inference_internal", inference_internal_mod);
-    runtime_graph.identities.addImports(glide_bench_exe.root_module);
-    configureNativeTool(b, glide_bench_exe, target, enable_system_blas, blas_root, false);
-    const install_glide_bench = b.addInstallArtifact(glide_bench_exe, .{});
-    glide_bench_exe.root_module.strip = strip;
-    const glide_bench_install_step = b.step("glide-bench", "Build the GLiDE parity/throughput benchmark");
-    glide_bench_install_step.dependOn(&install_glide_bench.step);
-    const run_glide_bench = b.addRunArtifact(glide_bench_exe);
-    run_glide_bench.addPassthruArgs();
-    const glide_bench_step = b.step("bench-glide", "Run GLiDE decision backbone parity/throughput benchmark over a reference fixture");
-    glide_bench_step.dependOn(&run_glide_bench.step);
     // The real-checkpoint parity test links the complete session loader.
     // Keep it out of the smaller operator regression test closure.
     inline for (.{
-        .{ "glide-cuda", "GLiDE CUDA", 8, "Run focused GLiDE CUDA qualification and operator regressions" },
-        .{ "decider-cuda", "Decider CUDA", 12, "Check Perplexity Decider CUDA against an upstream text fixture" },
+        .{ "decider-cuda", "Decider CUDA", 12, "Run focused Decider CUDA qualification, operator regressions and the upstream text fixture check" },
         .{ "decider-metal", "Decider Metal", 12, "Check Perplexity Decider on Metal against an upstream text fixture" },
         .{ "lightonocr3", "LightOnOCR3", 12, "Check the LightOnOCR-3 tower, reader and plan paths (build with install-test-lightonocr3, run under the GPU lock)" },
     }) |suite| {
         const cuda_tests = b.addTest(.{
             .name = suite[0] ++ "-tests",
             .max_rss = suite[2] * 1024 * 1024 * 1024,
-            .filters = if (std.mem.eql(u8, suite[0], "glide-cuda"))
+            .filters = if (std.mem.eql(u8, suite[0], "decider-cuda"))
                 &.{ suite[1], "CUDA gated projection", "cuDNN dense grouped text attention" }
             else if (std.mem.eql(u8, suite[0], "decider-metal"))
                 &.{ suite[1], "Metal packed depthwise gated delta" }
@@ -1832,7 +1804,7 @@ pub fn build(b: *std.Build) void {
             else
                 &.{suite[1]},
             .root_module = b.createModule(.{
-                .root_source_file = b.path("src/test_glide_cuda.zig"),
+                .root_source_file = b.path("src/test_decider_cuda.zig"),
                 .target = target,
                 .optimize = optimize,
                 .link_libc = true,
@@ -1847,24 +1819,24 @@ pub fn build(b: *std.Build) void {
         // Build without running, for a run under a host's GPU lock.
         b.step("install-test-" ++ suite[0], "Install the " ++ suite[1] ++ " test binary").dependOn(&b.addInstallArtifact(cuda_tests, .{}).step);
     }
-    // GLiDE config, prompt, token-wrap and public-contract tests without the
-    // model runtime. ANTFLY_GLIDE_REFERENCE enables reference prompt/id parity.
-    const glide_tests = b.addTest(.{
-        .filters = &.{ "models.glide.test.", "finetune.glide_merge.test.", "architectures.glide_residual.test.", "pipelines.glide_prompt.test.", "pipelines.glide_parity_test.test." },
+    // Decider config, prompt, token and public-contract tests without the
+    // model runtime.
+    const decider_tests = b.addTest(.{
+        .filters = &.{ "models.decider.test.", "finetune.decider_merge.test.", "architectures.decider_residual.test.", "pipelines.decider_prompt.test." },
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/test_glide.zig"),
+            .root_source_file = b.path("src/test_decider.zig"),
             .target = target,
             .optimize = optimize,
             .link_libc = true,
         }),
     });
-    glide_tests.root_module.addImport("inference_tokenizer", inference_tokenizer_mod);
-    glide_tests.root_module.addImport("inference_hf_tokenizer", inference_hf_tokenizer_mod);
-    glide_tests.root_module.addImport("antfly_platform", configured_platform_mod);
-    glide_tests.root_module.addImport("antfly_runtime_abi", runtime_graph.runtime_abi_mod);
-    glide_tests.root_module.addImport("antfly_document_runs", runtime_graph.document_runs_mod);
-    glide_tests.root_module.addImport("antfly_decisions", b.modules.get("antfly_decisions").?);
-    b.step("test-glide", "Run GLiDE prompt/token parity and decision contract tests").dependOn(&b.addRunArtifact(glide_tests).step);
+    decider_tests.root_module.addImport("inference_tokenizer", inference_tokenizer_mod);
+    decider_tests.root_module.addImport("inference_hf_tokenizer", inference_hf_tokenizer_mod);
+    decider_tests.root_module.addImport("antfly_platform", configured_platform_mod);
+    decider_tests.root_module.addImport("antfly_runtime_abi", runtime_graph.runtime_abi_mod);
+    decider_tests.root_module.addImport("antfly_document_runs", runtime_graph.document_runs_mod);
+    decider_tests.root_module.addImport("antfly_decisions", b.modules.get("antfly_decisions").?);
+    b.step("test-decider", "Run Decider prompt/token parity and decision contract tests").dependOn(&b.addRunArtifact(decider_tests).step);
 
     const nomic_e2e_bench_exe = b.addExecutable(.{
         .name = "antfly-inference-nomic-e2e-bench",
@@ -1953,6 +1925,7 @@ pub fn build(b: *std.Build) void {
         .name = "antfly-quant-recipe-bench",
         .root_module = b.createModule(.{ .root_source_file = b.path("src/bench_quant_recipe.zig"), .target = target, .optimize = .ReleaseFast }),
     });
+    quant_recipe_bench.root_module.addImport("antfly_tile", tileModule(b, tile_source, target, .ReleaseFast));
     b.step("bench-quant-recipes", "Compare shared SIMD decoding with the frozen scalar decoder").dependOn(&b.addRunArtifact(quant_recipe_bench).step);
     const quant_recipe_fixtures = b.addExecutable(.{
         .name = "antfly-quant-recipe-fixtures",
@@ -2040,8 +2013,9 @@ pub fn build(b: *std.Build) void {
         .test_runner = .{ .path = b.path("src/test_runner_filter.zig"), .mode = .simple },
     });
     b.step("test-memory-admission", "Run memory-policy, contention and recovery contracts without server discovery").dependOn(&b.addRunArtifact(memory_admission_tests).step);
-    b.step("test-embeddinggemma2", "Run the filtered inference suite for EmbeddingGemma 2 qualification").dependOn(&suite.run_tests.step);
-    b.step("install-embeddinggemma2-tests", "Install the filtered EmbeddingGemma2 suite for execution on another host").dependOn(&b.addInstallArtifact(tests, .{ .dest_sub_path = "embeddinggemma2-tests" }).step);
+    // The main inference suite alone (no companion roots); `test-bin` installs
+    // the same binary as zig-out/bin/antfly-inference-tests for another host.
+    b.step("test-inference", "Run the main inference test binary (honors -Dtest-architectures and test filters)").dependOn(&suite.run_tests.step);
     const video_model_root = b.createModule(.{ .root_source_file = b.path("src/inference_internal.zig"), .target = target, .optimize = optimize });
     var video_imports = inference_internal_mod.import_table.iterator();
     while (video_imports.next()) |entry| video_model_root.addImport(entry.key_ptr.*, entry.value_ptr.*);
@@ -2127,7 +2101,7 @@ pub fn build(b: *std.Build) void {
         }
         for (training_commands) |command| {
             const name = command.executable.name;
-            if (std.mem.eql(u8, name, "train-glide") or std.mem.eql(u8, name, "merge-glide") or
+            if (std.mem.eql(u8, name, "train-decider") or std.mem.eql(u8, name, "merge-decider") or
                 std.mem.eql(u8, name, "train-embeddinggemma2") or std.mem.eql(u8, name, "train-gliner25"))
                 install.dependOn(&b.addInstallArtifact(command.executable, .{}).step);
         }
@@ -2169,7 +2143,7 @@ pub fn build(b: *std.Build) void {
     const install_tests = b.addInstallArtifact(tests, .{
         .dest_sub_path = "antfly-inference-tests",
     });
-    const test_bin_step = b.step("test-bin", "Build unit test binary without running");
+    const test_bin_step = b.step("test-bin", "Install the main inference test binary as zig-out/bin/antfly-inference-tests without running it (honors -Dtest-architectures)");
     test_bin_step.dependOn(&install_tests.step);
 
     const wasm_compute_tests = b.addTest(.{
@@ -2789,4 +2763,18 @@ fn buildArguments(b: *std.Build) ?[]const []const u8 {
         .list => |values| values.items,
         else => null,
     };
+}
+
+/// Development-only architecture narrowing. `-Ddev-architectures` prunes
+/// antfly-inference-dev; `-Dtest-architectures` prunes the test binaries
+/// (see src/architectures/built.zig). Gates and CI must build every family:
+/// with `CI` or `ANTFLY_GATE` set in the environment, either option fails
+/// the build, and a pruned test binary refuses to run under ANTFLY_GATE=1.
+fn architectureSelection(b: *std.Build) struct { dev: []const u8, @"test": []const u8 } {
+    const dev = b.option([]const u8, "dev-architectures", "Development only: comma-separated architecture families compiled into antfly-inference-dev (default all; tests ignore it)") orelse "all";
+    const tests = b.option([]const u8, "test-architectures", "Development only: comma-separated architecture families compiled into the test binaries (default all; independent of -Ddev-architectures)") orelse "all";
+    const gate = b.graph.environ_map.get("ANTFLY_GATE") != null or b.graph.environ_map.get("CI") != null;
+    if (gate and !(std.mem.eql(u8, dev, "all") and std.mem.eql(u8, tests, "all")))
+        std.debug.panic("-Ddev-architectures / -Dtest-architectures are development-only; a gate or CI build (CI or ANTFLY_GATE set) must build every family (got dev={s} test={s})", .{ dev, tests });
+    return .{ .dev = dev, .@"test" = tests };
 }

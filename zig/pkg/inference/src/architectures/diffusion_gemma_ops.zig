@@ -121,11 +121,18 @@ const StreamedBanks = struct {
 pub const LayerCache = struct {
     key: ?CT = null,
     value: ?CT = null,
+    /// The same rows as the F16 attention operands
+    /// (`groupedAttentionKeysF16`), made once at encode: every refinement
+    /// pass reads them in place. Null where the backend has no such form.
+    key16: ?CT = null,
+    value16: ?CT = null,
     kept: usize = 0,
 
     pub fn deinit(self: *LayerCache, cb: *const ComputeBackend) void {
         if (self.key) |t| cb.free(t);
         if (self.value) |t| cb.free(t);
+        if (self.key16) |t| cb.free(t);
+        if (self.value16) |t| cb.free(t);
         self.* = .{};
     }
 };
@@ -459,23 +466,23 @@ pub const Planned = struct {
         }
         // The retained keys and values stay plan tensors until the forward
         // is recorded, then leave the plan together.
-        const pending = try self.allocator.alloc([2]?CT, text.layers.len);
+        const pending = try self.allocator.alloc([4]?CT, text.layers.len);
         defer self.allocator.free(pending);
-        @memset(pending, .{ null, null });
+        @memset(pending, .{ null, null, null, null });
         defer for (pending) |pair| for (pair) |maybe| if (maybe) |t| f.free(t);
         for (text.layers, prior.layers, made.layers, pending, 0..) |layer, entry, *out, *pair, i| {
             // The retained prefix is a new tensor every chunk and request:
             // named by its layer, every chunk of a shape reads the same, so
             // one recording guides them all.
-            var adopted = entry;
-            if (entry.key) |k| adopted.key = try self.plan.adoptAs(k, prefixRole(i, 0));
-            defer if (adopted.key != null and entry.key != null) f.free(adopted.key.?);
-            if (entry.value) |v| adopted.value = try self.plan.adoptAs(v, prefixRole(i, 1));
-            defer if (adopted.value != null and entry.value != null) f.free(adopted.value.?);
+            const adopted = try self.adoptPrefix(entry, i);
+            defer self.freeAdopted(f, entry, adopted);
             const result = try self.layerForward(f, layer, i, hidden, ids.len, real, prior.positions, adopted, .encoder, spans, i + 1 < text.layers.len);
             f.free(hidden);
             hidden = result.hidden;
-            pair.* = .{ result.key, result.value };
+            pair.* = .{ result.key, result.value, null, null };
+            // The F16 operands of the retained rows, once per encode.
+            pair[2] = try f.groupedAttentionKeysF16(result.key);
+            if (pair[2] != null) pair[3] = try f.groupedAttentionKeysF16(result.value);
             out.kept = result.kept;
         }
         for (made.layers, pending) |*out, *pair| {
@@ -483,6 +490,12 @@ pub const Planned = struct {
             pair[0] = null;
             out.value = try self.plan.detach(pair[1].?);
             pair[1] = null;
+            if (pair[2] != null and pair[3] != null) {
+                out.key16 = try self.plan.detach(pair[2].?);
+                pair[2] = null;
+                out.value16 = try self.plan.detach(pair[3].?);
+                pair[3] = null;
+            }
         }
     }
 
@@ -492,7 +505,30 @@ pub const Planned = struct {
     const soft_role: u64 = 0x6467_736f_6674; // "dgsoft"
 
     fn prefixRole(layer: usize, plane: u64) u64 {
-        return 0x6467_7072_0000_0000 | (@as(u64, layer) << 1) | plane; // "dgpr"
+        return 0x6467_7072_0000_0000 | (@as(u64, layer) << 2) | plane; // "dgpr"
+    }
+
+    /// The retained prefix of layer `index` adopted by role: it is a new
+    /// tensor every chunk, block and request, so named by its layer every
+    /// forward of a shape reads the same and one recording guides them all.
+    fn adoptPrefix(self: *Planned, entry: LayerCache, index: usize) !LayerCache {
+        var adopted = entry;
+        adopted.key = null;
+        adopted.value = null;
+        adopted.key16 = null;
+        adopted.value16 = null;
+        const backend = self.plan.backend();
+        errdefer self.freeAdopted(&backend, entry, adopted);
+        if (entry.key) |t| adopted.key = try self.plan.adoptAs(t, prefixRole(index, 0));
+        if (entry.value) |t| adopted.value = try self.plan.adoptAs(t, prefixRole(index, 1));
+        if (entry.key16) |t| adopted.key16 = try self.plan.adoptAs(t, prefixRole(index, 2));
+        if (entry.value16) |t| adopted.value16 = try self.plan.adoptAs(t, prefixRole(index, 3));
+        return adopted;
+    }
+
+    fn freeAdopted(_: *Planned, f: *const ComputeBackend, entry: LayerCache, adopted: LayerCache) void {
+        _ = entry;
+        inline for (.{ "key", "value", "key16", "value16" }) |name| if (@field(adopted, name)) |t| f.free(t);
     }
 
     pub fn refine(self: *Planned, ids: []const i64, cache: *const Cache, soft: ?CT) !CT {
@@ -540,11 +576,8 @@ pub const Planned = struct {
             if (entry.key == null or entry.value == null) return error.InvalidCheckpoint;
             // Named by layer, as the prompt chunks name it: every request's
             // passes at one position read the same.
-            var adopted = entry;
-            adopted.key = try self.plan.adoptAs(entry.key.?, prefixRole(i, 0));
-            defer f.free(adopted.key.?);
-            adopted.value = try self.plan.adoptAs(entry.value.?, prefixRole(i, 1));
-            defer f.free(adopted.value.?);
+            const adopted = try self.adoptPrefix(entry, i);
+            defer self.freeAdopted(f, entry, adopted);
             const result = try self.layerForward(f, layer, i, hidden, rows, rows, cache.positions, adopted, .decoder, &.{}, true);
             f.free(hidden);
             hidden = result.hidden;
@@ -629,8 +662,9 @@ pub const Planned = struct {
         var values: [2]CT = undefined;
         var segments: usize = 0;
         if (prefix.key) |k| {
-            keys[0] = k;
-            values[0] = prefix.value.?;
+            // The F16 operands when the encode made them: read in place.
+            keys[0] = prefix.key16 orelse k;
+            values[0] = if (prefix.key16 != null) prefix.value16.? else prefix.value.?;
             segments = 1;
         }
         keys[segments] = key;

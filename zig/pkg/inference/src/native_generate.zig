@@ -86,6 +86,14 @@ fn shouldSkipAutoMtpDraftLoad(opts: Options, draft_cfg: gpt_mod.Config) bool {
     return requested_max_tokens < generation.gemma4MtpAutoMinGenerationTokens();
 }
 
+/// Opted-in planned rounds of a Gemma 4 assistant take auto speculation on
+/// their own (an adaptive draft length, down to plain planned greedy steps):
+/// the unplanned rounds' auto gates do not skip loading the assistant.
+fn adaptivePlannedRounds(draft_cfg: gpt_mod.Config) bool {
+    return draft_cfg.gemma4_mtp_assistant and generation.plannedSpeculationOptIn() and
+        std.mem.eql(u8, platform.env.getenv("ANTFLY_GPT_PLAIN_KV") orelse "", "1");
+}
+
 /// A Gemma 4 assistant on the planned route (`generation.plannedSpeculationRequested`)
 /// drafts only as opted-in planned rounds; otherwise the request decodes as planned
 /// greedy steps and the assistant is not loaded at all.
@@ -117,6 +125,11 @@ const Options = struct {
     prompt_lookup: bool = false,
     speculative_k: u32 = 4,
     speculation_policy: generation.SpeculationPolicy = .auto,
+    /// Measurement: adaptive rounds start from zero acceptance, so the
+    /// request alternates plain steps and probe rounds.
+    speculation_plain_first: bool = false,
+    /// Measurement: planned rounds one at a time (no pipelined next round).
+    speculation_unpipelined: bool = false,
     speculation_calibration: generation.SpeculationCalibration = .none,
     no_chat_template: bool = false,
     enable_thinking: ?bool = null,
@@ -446,7 +459,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         var draft_manifest = manifest_mod.loadFromDir(allocator, draft_model_dir) catch |err| if (metal_auto) return err else break :blk draft_model_dir;
         defer draft_manifest.deinit();
         const draft_cfg = session_factory.loadGptConfigFromModelDir(allocator, draft_model_dir, draft_manifest) catch |err| if (metal_auto) return err else break :blk draft_model_dir;
-        if ((metal_auto and (shouldSkipAutoMtpDraftLoad(opts, draft_cfg) or shouldSkipMetalAutoDraftLoad(opts, draft_cfg.gemma4_mtp_assistant))) or
+        if ((metal_auto and !adaptivePlannedRounds(draft_cfg) and (shouldSkipAutoMtpDraftLoad(opts, draft_cfg) or shouldSkipMetalAutoDraftLoad(opts, draft_cfg.gemma4_mtp_assistant))) or
             shouldSkipPlannedRouteDraftLoad(opts, draft_cfg))
         {
             preflight_draft_gpt_config = draft_cfg;
@@ -532,6 +545,8 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         .speculative_k = opts.speculative_k,
         .speculation_requested = opts.draft_model != null and opts.speculation_policy != .off,
         .speculation_policy = opts.speculation_policy,
+        .speculation_plain_first = opts.speculation_plain_first,
+        .speculation_unpipelined = opts.speculation_unpipelined,
         .speculation_calibration = opts.speculation_calibration,
         .cache_compaction_ratio = opts.cache_compaction_ratio,
         .ignore_eos = opts.ignore_eos,
@@ -650,7 +665,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
             var draft_manifest = try manifest_mod.loadFromDir(allocator, draft_model_dir);
             defer draft_manifest.deinit();
             const draft_cfg = try session_factory.loadGptConfigFromModelDir(allocator, draft_model_dir, draft_manifest);
-            if (shouldSkipAutoMtpDraftLoad(opts, draft_cfg) or shouldSkipMetalAutoDraftLoad(opts, draft_cfg.gemma4_mtp_assistant)) {
+            if (!adaptivePlannedRounds(draft_cfg) and (shouldSkipAutoMtpDraftLoad(opts, draft_cfg) or shouldSkipMetalAutoDraftLoad(opts, draft_cfg.gemma4_mtp_assistant))) {
                 draft_gpt_config = draft_cfg;
                 break :blk null;
             }
@@ -6767,7 +6782,7 @@ fn runLiveWholeModelExecutorReuseProbe(
             .seq_len = chunk_end,
             .query_seq_len = chunk_end - processed,
             .attention_mode = .paged_prefill,
-            .max_inflight_tokens = if (allow_swa_ring) @max(prefill_chunk_size, 1) else 0,
+            .max_inflight_tokens = if (allow_swa_ring) runtime.tier.memory.generationMaxInflightTokens(prefill_chunk_size) else 0,
             .allow_swa_ring = allow_swa_ring,
             .kv_only = chunk_end < prompt_ids.len,
             .force_host_logits = forcePrefillHostLogits(),
@@ -6966,7 +6981,7 @@ fn tryRunLiveWholeModelExecutorGenerate(
                 .seq_len = chunk_end,
                 .query_seq_len = chunk_end - processed,
                 .attention_mode = .paged_prefill,
-                .max_inflight_tokens = if (allow_swa_ring) prefill_chunk_size else 0,
+                .max_inflight_tokens = if (allow_swa_ring) runtime.tier.memory.generationMaxInflightTokens(prefill_chunk_size) else 0,
                 .allow_swa_ring = allow_swa_ring,
                 .kv_backing_capacity_hint = if (processed == 0) kv_backing_capacity_hint else 0,
                 .kv_only = chunk_end < prompt_ids.len,
@@ -7957,6 +7972,10 @@ fn parseArgs(args: []const []const u8) !Options {
             if (opts.speculative_k == 0 or opts.speculative_k > runtime.tier.memory.generation_max_speculative_k) {
                 return error.InvalidSpeculativeK;
             }
+        } else if (std.mem.eql(u8, arg, "--speculation-plain-first")) {
+            opts.speculation_plain_first = true;
+        } else if (std.mem.eql(u8, arg, "--speculation-unpipelined")) {
+            opts.speculation_unpipelined = true;
         } else if (std.mem.eql(u8, arg, "--speculation-policy")) {
             i += 1;
             if (i >= args.len) return error.InvalidArguments;
@@ -8213,7 +8232,7 @@ fn printSpeculativeStats(result: *const generation.GenerationResult) void {
         print("prompt_lookup attempts={d} hits={d} lookup_ns={d} verification_ns={d} fallback={s}\n", .{ stats.lookup_attempts, stats.lookup_hits, stats.lookup_ns, stats.verification_ns, stats.fallback_reason orelse "none" });
     }
     print(
-        "speculative: policy={s} calibration={s} decision={s} rounds={d} drafted={d} matched={d} rejected={d} accepted={d} corrections={d} bonus={d} adaptive_fallbacks={d} mtp_enabled={} mtp_graph_replay={s} mtp_acceptance_permille={d} mtp_acceptance_gate_fallbacks={d}",
+        "speculative: policy={s} calibration={s} decision={s} rounds={d} drafted={d} matched={d} rejected={d} accepted={d} corrections={d} bonus={d} adaptive_fallbacks={d} planned_plain={d} planned_pipeline={d}/{d} mtp_enabled={} mtp_graph_replay={s} mtp_acceptance_permille={d} mtp_acceptance_gate_fallbacks={d}",
         .{
             stats.speculation_policy.name(),
             stats.speculation_calibration.name(),
@@ -8226,6 +8245,9 @@ fn printSpeculativeStats(result: *const generation.GenerationResult) void {
             stats.correction_tokens,
             stats.bonus_tokens,
             stats.adaptive_fallbacks,
+            stats.planned_plain_tokens,
+            stats.planned_pipeline_hits,
+            stats.planned_pipeline_hits + stats.planned_pipeline_misses,
             stats.mtp_enabled,
             stats.mtp_graph_replay_status,
             stats.acceptancePermille(),
@@ -9317,7 +9339,7 @@ test "video CLI accepts one clip and rejects conflicting inputs" {
 
 fn printUsage() void {
     print(
-        \\usage: antfly inference generate <model-dir|model> <prompt|--prompt-file path> [--server http://host:port] [--require-server] [--stream] [--image path]... [--audio path] [--video clip] [--backend auto|native|metal|cuda|xla|webgpu] [--mode eager|compiled] [--compiled-target partitioned|whole-model] [--max-tokens N] [--temperature V] [--top-p V] [--top-k N] [--repetition-penalty V] [--prefill-chunk-size N] [--draft-model path | --prompt-lookup] [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-calibration none|probe|positive] [--cache-dtype f16|f32|int8|fp8|int4|polar4|turbo3] [--host-budget-mb N] [--backend-budget-mb N] [--combined-budget-mb N] [--kv-budget-mb N] [--scratch-budget-mb N] [--artifact-dir <path>] [--no-chat-template] [--enable-thinking|--disable-thinking] [--raw-prompt] [--no-bos] [--raw-decode-bench] [--ignore-eos] [--debug-mtp] [--debug-gemma4-target] [--disable-gemma-embedding-scale] [--print-finish-reason] [--print-token-count] [--print-token-ids] [--print-prompt-token-ids] [--print-prompt] [--print-chat-template-status] [--print-timing] [--json-timing path] [--qwen3vl-parity-json path] [--qwen3vl-parity-patch-f32le path] [--qwen3vl-parity-logits-f32le path] [--kernel-jit-mode off|shadow|on|required] [--kernel-jit-cache-dir path] [--kernel-jit-max-cache-mb N] [--kernel-jit-preload-budget-ms N] [--kernel-jit-profile-out path] [--kernel-jit-qualified-profile path] [--kernel-jit-draft-profile-out path] [--kernel-jit-draft-qualified-profile path]
+        \\usage: antfly inference generate <model-dir|model> <prompt|--prompt-file path> [--server http://host:port] [--require-server] [--stream] [--image path]... [--audio path] [--video clip] [--backend auto|native|metal|cuda|xla|webgpu] [--mode eager|compiled] [--compiled-target partitioned|whole-model] [--max-tokens N] [--temperature V] [--top-p V] [--top-k N] [--repetition-penalty V] [--prefill-chunk-size N] [--draft-model path | --prompt-lookup] [--speculative-k N] [--speculation-policy auto|force|off] [--speculation-calibration none|probe|positive] [--speculation-plain-first] [--speculation-unpipelined] [--cache-dtype f16|f32|int8|fp8|int4|polar4|turbo3] [--host-budget-mb N] [--backend-budget-mb N] [--combined-budget-mb N] [--kv-budget-mb N] [--scratch-budget-mb N] [--artifact-dir <path>] [--no-chat-template] [--enable-thinking|--disable-thinking] [--raw-prompt] [--no-bos] [--raw-decode-bench] [--ignore-eos] [--debug-mtp] [--debug-gemma4-target] [--disable-gemma-embedding-scale] [--print-finish-reason] [--print-token-count] [--print-token-ids] [--print-prompt-token-ids] [--print-prompt] [--print-chat-template-status] [--print-timing] [--json-timing path] [--qwen3vl-parity-json path] [--qwen3vl-parity-patch-f32le path] [--qwen3vl-parity-logits-f32le path] [--kernel-jit-mode off|shadow|on|required] [--kernel-jit-cache-dir path] [--kernel-jit-max-cache-mb N] [--kernel-jit-preload-budget-ms N] [--kernel-jit-profile-out path] [--kernel-jit-qualified-profile path] [--kernel-jit-draft-profile-out path] [--kernel-jit-draft-qualified-profile path]
         \\  Loads a native GGUF/SafeTensors model and prints generated text to stdout.
         \\  --a4b-worker HOST BIN GGUF END_LAYER repeats contiguous Gemma 4 A4B Metal stages over SSH. Use - for the positional GGUF and local for a local worker.
         \\  --a4b-timeout-seconds SECONDS sets an optional deadline for the whole distributed request.

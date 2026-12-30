@@ -615,7 +615,18 @@
       "antfly_residual_training_select_three",
       "antfly_residual_training_normalize_controller_pair",
       "antfly_residual_training_controller_value",
-      "antfly_residual_training_plain_rms"
+      "antfly_residual_training_plain_rms",
+      "antfly_mix_residual_blocks_row8_bf16",
+      "antfly_controller_pair_down_row8_bf16",
+      "antfly_controller_gates_blend_f32",
+      "antfly_rms_norm_row8_f32_bf16",
+      "antfly_controller_blend_rms_row8_f32_bf16",
+      "antfly_mix_residual_blocks_input_vjp_row8_bf16_f32",
+      "antfly_controller_blend_rms_input_vjp_row8_f32",
+      "antfly_normalized_pair_accumulate_input_vjp_row8_f32",
+      "antfly_controller_pair_down_three_row8_bf16",
+      "antfly_controller_gates_blend_three_f32",
+      "antfly_rms_norm_three_row8_f32_bf16"
     ],
     "nvcc_flags": [
       "--fmad=false",
@@ -702,6 +713,8 @@
       "antfly_routed_e2m1_e4m3_routes64_cols64_band16_bf16_sm120",
       "antfly_routed_e4m3_e8m0_routes64_cols48_compact8_swiglu_bf16_sm120",
       "antfly_routed_e2m1_e4m3_routes64_cols64_compact8_swiglu_bf16_sm120",
+      "antfly_routed_e2m1_e4m3_routes64_cols128_band16_bf16_sm120",
+      "antfly_routed_e2m1_e4m3_routes64_cols128_compact8_swiglu_bf16_sm120",
       "antfly_routed_e2m1_e4m3_routes64_cols32_k64_bf16_sm120",
       "antfly_routed_e4m3_e8m0_routes64_cols32_k32_bf16_sm120"
     ],
@@ -810,7 +823,19 @@
       "antfly_bf16_rows_projection_f32_split32",
       "antfly_bf16_rows_projection_bf16_split8",
       "antfly_bf16_rows_projection_bf16_split8_tiles4",
-      "antfly_bf16_rows_projection_bf16_split32"
+      "antfly_bf16_rows_projection_bf16_split32",
+      "antfly_bf16_rows_projection_f32_split8_rows16",
+      "antfly_bf16_rows_projection_f32_split8_rows24",
+      "antfly_bf16_rows_projection_f32_split8_tiles4_rows16",
+      "antfly_bf16_rows_projection_f32_split8_tiles4_rows24",
+      "antfly_bf16_rows_projection_f32_split32_rows16",
+      "antfly_bf16_rows_projection_f32_split32_rows24",
+      "antfly_bf16_rows_projection_bf16_split8_rows16",
+      "antfly_bf16_rows_projection_bf16_split8_rows24",
+      "antfly_bf16_rows_projection_bf16_split8_tiles4_rows16",
+      "antfly_bf16_rows_projection_bf16_split8_tiles4_rows24",
+      "antfly_bf16_rows_projection_bf16_split32_rows16",
+      "antfly_bf16_rows_projection_bf16_split32_rows24"
     ],
     "nvcc_flags": [
       "--fmad=false",
@@ -939,36 +964,6 @@
     "bf16": false
   },
   {
-    "family": "bidirectional_delta_training",
-    "file": "bidirectional_delta_training.ptx",
-    "entry": "row_norm_f32_vjp",
-    "producer": "bidirectional_delta_training.cu",
-    "exports": [
-      "row_norm_f32_vjp",
-      "activation_product_f32_vjp",
-      "add_low_rank_bf16",
-      "rotary_grouped_heads_f32",
-      "softmax_rows_scaled_f32_vjp",
-      "causal_depthwise4_l2_f32_vjp",
-      "causal_depthwise4_f32_adjoint",
-      "delta_gates_f32",
-      "delta128_innovation_f32",
-      "delta128_value_adjoint_f32",
-      "delta128_key_adjoint_f32",
-      "delta128_gate_adjoint_f32"
-    ],
-    "nvcc_flags": [
-      "--fmad=false",
-      "-std=c++17"
-    ],
-    "target": 80,
-    "threads": 0,
-    "shared": 0,
-    "hidden": 0,
-    "wide": 0,
-    "bf16": false
-  },
-  {
     "family": "relative_score_softmax_f32",
     "file": "relative_score_softmax_f32.ptx",
     "entry": "antfly_attention_relative_score_softmax_f32_warp32",
@@ -1034,10 +1029,9 @@
   {
     "family": "bf16_logit_heads",
     "file": "bf16_logit_heads.ptx",
-    "entry": "antfly_route_select_softmax_bf16_logits",
+    "entry": "antfly_softcap_bf16_logits_f32",
     "producer": "bf16_logit_heads.cu",
     "exports": [
-      "antfly_route_select_softmax_bf16_logits",
       "antfly_softcap_bf16_logits_f32"
     ],
     "nvcc_flags": [
@@ -1104,7 +1098,9 @@
       "antfly_dense_q4_0_i8_projection_m64n48",
       "antfly_dense_q4_0_i8_projection_m80n32",
       "antfly_gated_pair_q4_0_i8_row_tiles_m16",
-      "antfly_gated_pair_q4_0_i8_row_tiles_m64"
+      "antfly_gated_pair_q4_0_i8_row_tiles_m64",
+      "antfly_routed_q8_1_records",
+      "antfly_routed_q4_0_q8_1_records_m32n128"
     ],
     "nvcc_flags": [
       "--fmad=false",

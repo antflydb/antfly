@@ -720,6 +720,7 @@ fn splitBlock(block_data: *const [block_bytes]u8, values: *[32]u8, scales: *[4]u
 }
 
 test "Inkling GGUF projection storage accounts for packed and mixed attention groups" {
+    try built_architectures.skipUnless(.inkling2);
     var dimensions = [2]u64{ 128, 2 };
     const q8: gguf.format.TensorInfo = .{
         .name = "blk.1.attn_q.weight",
@@ -742,6 +743,7 @@ test "Inkling GGUF projection storage accounts for packed and mixed attention gr
 }
 
 test "Inkling GGUF decoder inventory rejects an unsupported expert encoding" {
+    try built_architectures.skipUnless(.inkling2);
     const platform = @import("antfly_platform");
     const dir = platform.env.getenv("ANTFLY_INKLING2_GGUF_DIR") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -760,6 +762,7 @@ test "Inkling GGUF decoder inventory rejects an unsupported expert encoding" {
 }
 
 test "Inkling GGUF vision tensor validation rejects a malformed nonterminal weight" {
+    try built_architectures.skipUnless(.inkling2);
     var name: [80]u8 = undefined;
     const spec = try visionLayerTensor(&name, 4, .q);
     var dims = [2]u64{ vision.width, vision.width };
@@ -786,6 +789,7 @@ test "Inkling GGUF vision tensor validation rejects a malformed nonterminal weig
 }
 
 test "Inkling GGUF NVFP4 split blocks retain the decoded weights" {
+    try built_architectures.skipUnless(.inkling2);
     var block_data: [block_bytes]u8 = undefined;
     block_data[0..4].* = .{ 0x01, 0x38, 0x7e, 0x7f };
     for (block_data[4..], 0..) |*byte, i| byte.* = @truncate(i * 29);
@@ -822,3 +826,5 @@ pub fn interleaveQ8Blocks(a: std.mem.Allocator, raw: []const u8, width: usize) !
     }
     return result;
 }
+
+const built_architectures = @import("built.zig");

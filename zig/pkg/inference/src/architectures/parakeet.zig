@@ -2430,6 +2430,7 @@ pub fn transcribeFeaturesWithOptions(cb: *const ComputeBackend, allocator: std.m
 }
 
 test "parakeet argmax matches the scalar scan with ties, NaN and ragged lengths" {
+    try built_architectures.skipUnless(.parakeet);
     const Scalar = struct {
         fn argmax(values: []const f32) usize {
             var best: usize = 0;
@@ -2465,6 +2466,7 @@ test "parakeet argmax matches the scalar scan with ties, NaN and ragged lengths"
 }
 
 test "row argmax on the device matches the host, ties included, inside a plan" {
+    try built_architectures.skipUnless(.parakeet);
     const plan_mod = @import("../plan/root.zig");
     const a = std.testing.allocator;
     var native = try plan_mod.TestBackend.init(a);
@@ -2502,6 +2504,7 @@ test "row argmax on the device matches the host, ties included, inside a plan" {
 }
 
 test "relative positions interleave sin and cos from T-1 down to -(T-1)" {
+    try built_architectures.skipUnless(.parakeet);
     const a = std.testing.allocator;
     const table = try relativePositions(a, 3, 4);
     defer a.free(table);
@@ -2515,6 +2518,7 @@ test "relative positions interleave sin and cos from T-1 down to -(T-1)" {
 }
 
 test "parakeet uses online tiles above the dense score budget" {
+    try built_architectures.skipUnless(.parakeet);
     const dense = relativeAttentionTile(750, 8);
     try std.testing.expectEqual(@as(usize, 750), dense.queries);
     try std.testing.expectEqual(@as(usize, 750), dense.keys);
@@ -2526,6 +2530,7 @@ test "parakeet uses online tiles above the dense score budget" {
 }
 
 test "parakeet batched relative shift matches per-head reference" {
+    try built_architectures.skipUnless(.parakeet);
     const a = std.testing.allocator;
     const native = @import("../ops/native_compute.zig");
     var store = native.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
@@ -2537,6 +2542,7 @@ test "parakeet batched relative shift matches per-head reference" {
 }
 
 test "parakeet Metal relative tiling works without generated score kernels" {
+    try built_architectures.skipUnless(.parakeet);
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     const metal = @import("../ops/metal_compute.zig");
@@ -2589,6 +2595,7 @@ fn checkRelativeAttention(cb: *const ComputeBackend) !void {
 }
 
 test "position cache preserves resident shorter views and its byte budget" {
+    try built_architectures.skipUnless(.parakeet);
     const a = std.testing.allocator;
     const native = @import("../ops/native_compute.zig");
     var store = native.WeightStore{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
@@ -2630,3 +2637,5 @@ test "position cache preserves resident shorter views and its byte budget" {
     try std.testing.expectEqual(@as(usize, 0), cache.frames);
     try std.testing.expectEqual(@as(usize, 0), cache.layers.len);
 }
+
+const built_architectures = @import("built.zig");

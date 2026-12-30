@@ -399,6 +399,7 @@ fn resolveMediaPaths(
 }
 
 test "load legacy prompt response into chat messages" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -420,6 +421,7 @@ test "load legacy prompt response into chat messages" {
 }
 
 test "load tool chat example" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -442,6 +444,7 @@ test "load tool chat example" {
 }
 
 test "load multimodal chat example records media placeholders and paths" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -467,6 +470,7 @@ test "load multimodal chat example records media placeholders and paths" {
 }
 
 test "load chat example rejects malformed content parts" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -489,3 +493,5 @@ fn tmpPathAlloc(allocator: std.mem.Allocator, tmp: *std.testing.TmpDir, sub_path
     const len = try std.Io.Dir.cwd().realPathFile(compat.testingIo(), relative, &buffer);
     return allocator.dupe(u8, buffer[0..len]);
 }
+
+const built_architectures = @import("../architectures/built.zig");

@@ -73,6 +73,7 @@ pub fn expandDiffusionVideoPrompt(allocator: std.mem.Allocator, prompt: []const 
 }
 
 test "gemma4 video prompt preserves timestamps and frame boundaries" {
+    try built_architectures.skipUnless(.gpt);
     const a = std.testing.allocator;
     const result = try expandVideoPromptText(a, "User: <|video|> summarize", &.{ 0, 1_500_000, 59_000_000 }, .none);
     defer a.free(result);
@@ -227,6 +228,7 @@ pub fn frameVisibilityMask(allocator: std.mem.Allocator, ids: []const i32, image
 }
 
 test "unified vision visibility grants peers only within a single soft frame" {
+    try built_architectures.skipUnless(.gpt);
     try std.testing.expectError(error.MemoryBudgetExceeded, frameVisibilityMaskBytes(65_536));
     const ids = [_]i32{ 1, 2, 2, 3, 2, 2, 2, 4 };
     const mask = try frameVisibilityMask(std.testing.allocator, &ids, 2);
@@ -269,6 +271,7 @@ pub fn frameVisibleSpans(allocator: std.mem.Allocator, ids: []const i32, image_i
 }
 
 test "visible spans are the runs the frame visibility mask joins" {
+    try built_architectures.skipUnless(.gpt);
     const ids = [_]i32{ 1, 2, 2, 3, 2, 2, 2, 4, 2, 5 };
     const spans = try frameVisibleSpans(std.testing.allocator, &ids, 2);
     defer std.testing.allocator.free(spans);
@@ -284,6 +287,7 @@ test "visible spans are the runs the frame visibility mask joins" {
 }
 
 test "image visibility on sliding layers follows the layout without per-layer embeddings" {
+    try built_architectures.skipUnless(.gpt);
     const a4b = gpt_mod.Config{ .family = .gemma, .gemma4_channel_protocol = true, .sliding_window = 1024 };
     try std.testing.expect(imageVisibilityOnSlidingLayers(a4b));
     var e4b = a4b;
@@ -515,6 +519,7 @@ fn getEmbeddingWeight(cb: *const ComputeBackend, config: gpt_mod.Config) !ops.CT
 }
 
 test "gemma4 expands dynamic image token sequence" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const expanded = try expandPromptText(allocator, "a <|image|> b", &.{3}, &.{});
     defer allocator.free(expanded);
@@ -522,6 +527,7 @@ test "gemma4 expands dynamic image token sequence" {
 }
 
 test "gemma4 expands fallback image marker alias" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const expanded = try expandPromptText(allocator, "a <start_of_image> b", &.{2}, &.{});
     defer allocator.free(expanded);
@@ -529,6 +535,7 @@ test "gemma4 expands fallback image marker alias" {
 }
 
 test "gemma4 expands dynamic audio token sequence" {
+    try built_architectures.skipUnless(.gpt);
     const allocator = std.testing.allocator;
     const expanded = try expandPromptText(allocator, "a <|audio|> b", &.{}, &.{2});
     defer allocator.free(expanded);
@@ -536,6 +543,7 @@ test "gemma4 expands dynamic audio token sequence" {
 }
 
 test "Metal assembles host-projected Gemma media directly on device" {
+    try built_architectures.skipUnless(.gpt);
     const helpers = @import("../ops/media_residency_test.zig");
     const Fixture = struct {
         fn weights(store: *@import("../ops/native_compute.zig").WeightStore) !void {
@@ -578,3 +586,5 @@ test "Metal assembles host-projected Gemma media directly on device" {
     };
     try helpers.onMetal(Fixture.weights, Fixture.check);
 }
+
+const built_architectures = @import("built.zig");

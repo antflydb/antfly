@@ -962,8 +962,16 @@ pub const RaftApplyStore = struct {
         return self.resolveSystemCatalogIdentitiesWithContext(alloc, group_id, request, .{});
     }
 
-    pub fn resolveSystemCatalogIdentitiesWithContext(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, request: system_catalog.ResolveMany, context: @import("antfly_local_sources").api_operation.RequestContext) !system_catalog.ResolvedMany {
+    fn resolveManyProjection(request: system_catalog.ResolveMany, context: @import("antfly_local_sources").api_operation.RequestContext) !contract.CatalogProjectionRequest {
         try context.ensureActive();
+        if ((request.include_storage_policy_status or request.storage_definition_ids.len != 0) and !context.row_policy_install_authority) return error.Forbidden;
+        try request.validateStoragePolicyRequest();
+        if (request.include_storage_policy_status) return .{ .catalog_storage_policy_status = request };
+        return .{ .catalog_resolve_many = request };
+    }
+
+    pub fn resolveSystemCatalogIdentitiesWithContext(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, request: system_catalog.ResolveMany, context: @import("antfly_local_sources").api_operation.RequestContext) !system_catalog.ResolvedMany {
+        const selected = try resolveManyProjection(request, context);
         const deadline = (@import("antfly_local_sources").api_routing_budget.RoutingBudget{}).deadlineFrom(.{ .deadline_ns = context.deadline_ns, .io = context.deadline_io });
         const Callback = struct {
             fn cancelled(ptr: ?*anyopaque) callconv(.c) u8 {
@@ -971,7 +979,7 @@ pub const RaftApplyStore = struct {
                 return @intFromBool(token.isCancelled());
             }
         };
-        const bytes = try std.json.Stringify.valueAlloc(alloc, contract.CatalogProjectionRequest{ .catalog_resolve_many = request }, .{});
+        const bytes = try std.json.Stringify.valueAlloc(alloc, selected, .{});
         defer alloc.free(bytes);
         const result = try self.projectionWithAllocator(system_catalog.ResolvedMany, alloc, .{
             .kind = .system_catalog,
@@ -2006,10 +2014,10 @@ pub const RaftApplyStore = struct {
     pub fn pendingResolverNamespaceSources(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64) ![]metadata.TableRecord {
         return self.projectionWithAllocator([]metadata.TableRecord, alloc, .{ .kind = .resolver_namespace_work, .group_id = group_id, .arg0 = 1 });
     }
-    pub fn tableDefinitionReplacementRejected(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, term: u64, index: u64, expected: metadata.TableRecord, replacement: metadata.TableRecord) !bool {
+    pub fn tableDefinitionReplacementOutcome(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, term: u64, index: u64, expected: metadata.TableRecord, replacement: metadata.TableRecord) !metadata_table_manager.TableDefinitionApplyOutcome {
         const bytes = try std.json.Stringify.valueAlloc(alloc, .{ .current = expected, .replacement = replacement, .term = term, .index = index }, .{});
         defer alloc.free(bytes);
-        return self.projectionWithAllocator(bool, alloc, .{ .kind = .resolver_namespace_replacement_matches, .group_id = group_id, .arg0 = 1, .key = .fromSlice(bytes) });
+        return self.projectionWithAllocator(metadata_table_manager.TableDefinitionApplyOutcome, alloc, .{ .kind = .resolver_namespace_replacement_matches, .group_id = group_id, .arg0 = 1, .key = .fromSlice(bytes) });
     }
     pub fn resolverNamespaceReplacementMatches(self: *RaftApplyStore, alloc: std.mem.Allocator, group_id: u64, current: metadata.TableRecord, replacement: metadata.TableRecord) !bool {
         const bytes = try std.json.Stringify.valueAlloc(alloc, .{ .current = current, .replacement = replacement }, .{});
@@ -2481,6 +2489,69 @@ fn consumerTests() type {
     const implementation_only = @hasDecl(@import("antfly_source_root"), "implementation_tests_only") and @import("antfly_source_root").implementation_tests_only;
     if (!(@import("builtin").is_test and !implementation_only)) return struct {};
     const Suite = struct {
+        test "system catalog storage policy status crosses only the dedicated storage owner projection" {
+            const a = std.testing.allocator;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/storage-policy-cabi", .{tmp.sub_path});
+            defer a.free(root);
+            var store = try RaftApplyStore.init(a, .{ .root_dir = root });
+            defer store.deinit();
+            const group = @import("antfly_local_sources").common_group_ids.main_metadata_group_id;
+            const activation: topology_protocol.Activation = .{ .version = topology_protocol.current_version, .incarnation = @splat('7'), .member_count = 1, .membership_fingerprint = @splat(7) };
+            try store.applyStandaloneCommand(group, .{ .initialize_metadata_incarnation = activation.incarnation });
+            const enabled = try std.json.Stringify.valueAlloc(a, activation, .{});
+            defer a.free(enabled);
+            try store.applyStandaloneCommand(group, .{ .activate_topology_protocol = enabled });
+            var adoption = activation;
+            adoption.version = topology_protocol.constraint_occupancy_version;
+            const tracking = try (@import("../metadata/relation_reconciliation_command.zig").Command{ .adopt = adoption }).encodeAlloc(a);
+            defer a.free(tracking);
+            try store.applyStandaloneCommand(group, .{ .apply_relation_reconciliation = tracking });
+            try store.applyStandaloneCommand(group, .{ .upsert_table = .{ .table_id = 7, .name = "rows", .schema_json = "{\"version\":1}" } });
+
+            const request: system_catalog.ResolveMany = .{
+                .include_storage_policy_status = true,
+                .include_storage_bindings = true,
+                .include_source_epoch = true,
+                .storage_names = &.{"rows"},
+                .storage_definition_ids = &.{7},
+            };
+            try std.testing.expectError(error.Forbidden, store.resolveSystemCatalogIdentities(a, group, request));
+            try std.testing.expectError(error.Forbidden, store.resolveSystemCatalogIdentitiesWithContext(a, group, request, .{ .setting_admin = true }));
+            const grant: @import("antfly_local_sources").api_operation.RequestContext = .{ .row_policy_install_authority = true };
+            const cut = try store.resolveSystemCatalogIdentitiesWithContext(a, group, request, grant);
+            defer cut.deinit(a);
+            try std.testing.expectEqual(@as(u64, 7), cut.storage_tables[0].?.query_definition.?.table_id);
+            try std.testing.expect(cut.storage_policy_status[0].?.inactive);
+            try std.testing.expectEqual(@as(u64, 7), cut.storage_policy_status[0].?.table_id);
+            var ordinary = request;
+            ordinary.include_storage_policy_status = false;
+            try std.testing.expectError(error.InvalidCatalogMutation, store.resolveSystemCatalogIdentitiesWithContext(a, group, ordinary, grant));
+            ordinary.storage_definition_ids = &.{};
+            const plain = try store.resolveSystemCatalogIdentitiesWithContext(a, group, ordinary, grant);
+            defer plain.deinit(a);
+            try std.testing.expect(plain.storage_tables[0].?.query_definition == null);
+            try std.testing.expectEqual(@as(usize, 0), plain.storage_policy_status.len);
+
+            // Exercise the packaged receiver directly. Sending the private
+            // fields on the ordinary tag cannot confer policy authority, and
+            // a mismatched or malformed private projection cannot run.
+            const wrong_tag = try std.json.Stringify.valueAlloc(a, contract.CatalogProjectionRequest{ .catalog_resolve_many = request }, .{});
+            defer a.free(wrong_tag);
+            const wrong_mode = try std.json.Stringify.valueAlloc(a, contract.CatalogProjectionRequest{ .catalog_storage_policy_status = ordinary }, .{});
+            defer a.free(wrong_mode);
+            const mixed =
+                \\{"catalog_storage_policy_status":{"storage_names":["rows"],"include_storage_policy_status":true,"include_storage_bindings":true,"include_source_epoch":true,"name_allocation":true}}
+            ;
+            for ([_][]const u8{ wrong_tag, wrong_mode, mixed }) |raw| {
+                var result: abi.OwnedBytes = .{};
+                defer abi.antfly_storage_owner_buffer_destroy(&result);
+                try std.testing.expectEqual(.invalid_argument, abi.antfly_metadata_apply_store_projection(store.handle, &.{ .kind = .system_catalog, .group_id = group, .key = .fromSlice(raw) }, &result));
+                try std.testing.expectEqual(@as(usize, 0), result.slice().len);
+            }
+        }
+
         test "SQL extension native adapter preserves control rejection identities and owned cold receipts" {
             const a = std.testing.allocator;
             var arena = std.heap.ArenaAllocator.init(a);

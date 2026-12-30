@@ -18,6 +18,7 @@ const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const EmbeddingFields = @import("embedding_fields.zig").EmbeddingFields;
 const View = @import("json_view.zig").View;
+const span_writer = @import("json_span_writer.zig");
 const native_array = @import("native_array.zig");
 const plan_mod = @import("json_projection_plan.zig");
 
@@ -813,9 +814,8 @@ const StreamContext = struct {
     measuring: bool = false,
     work: Allocator,
     scanners: std.heap.ArenaAllocator,
-    keys: @import("antfly-json").ObjectKeyWorkspace(FrameState),
+    keys: span_writer.Keys,
     resources: Resources,
-    const FrameState = struct { object: bool, key: bool = true, count: usize = 0 };
     fn init(scratch: Allocator) StreamContext {
         const work = @import("antfly_platform").allocator.reclaimingScratch(scratch);
         return .{ .work = work, .scanners = .init(work), .keys = .init(work), .resources = .init(work) };
@@ -836,112 +836,8 @@ const StreamContext = struct {
         try self.writeValue(writer, &scanner, raw.len, parse_numbers, proof);
         if (try scanner.next() != .end_of_document) return error.SyntaxError;
     }
-    /// The scanner owns escape and surrogate validation. Coalesce its decoded
-    /// chunks into fixed scratch, then use the standard encoder for canonical
-    /// escaping. No scalar-sized buffer or private scanner state is needed.
-    fn writeString(writer: *std.Io.Writer, scanner: *std.json.Scanner) !void {
-        var buffer: [4096]u8 = undefined;
-        var used: usize = 0;
-        try writer.writeByte('"');
-        while (true) {
-            const token = try scanner.next();
-            switch (token) {
-                .string => |chunk| {
-                    try stringChunk(writer, &buffer, &used, chunk);
-                    try std.json.Stringify.encodeJsonStringChars(buffer[0..used], .{}, writer);
-                    try writer.writeByte('"');
-                    return;
-                },
-                .partial_string => |chunk| try stringChunk(writer, &buffer, &used, chunk),
-                .partial_string_escaped_1 => |chunk| try stringChunk(writer, &buffer, &used, &chunk),
-                .partial_string_escaped_2 => |chunk| try stringChunk(writer, &buffer, &used, &chunk),
-                .partial_string_escaped_3 => |chunk| try stringChunk(writer, &buffer, &used, &chunk),
-                .partial_string_escaped_4 => |chunk| try stringChunk(writer, &buffer, &used, &chunk),
-                else => return error.SyntaxError,
-            }
-        }
-    }
-    fn stringChunk(writer: *std.Io.Writer, buffer: []u8, used: *usize, chunk: []const u8) !void {
-        if (chunk.len >= buffer.len or chunk.len > buffer.len - used.*) {
-            try std.json.Stringify.encodeJsonStringChars(buffer[0..used.*], .{}, writer);
-            used.* = 0;
-        }
-        if (chunk.len >= buffer.len) return std.json.Stringify.encodeJsonStringChars(chunk, .{}, writer);
-        @memcpy(buffer[used.*..][0..chunk.len], chunk);
-        used.* += chunk.len;
-    }
     fn writeValue(self: *StreamContext, writer: *std.Io.Writer, scanner: *std.json.Scanner, max_len: usize, parse_numbers: bool, proof: ?*const View.ValidatedRanges.Ref) !void {
-        errdefer self.keys.deinit();
-        var root_seen = false;
-        // Reuse arenas across siblings, but keep each live ancestor's duplicate
-        // keys until its object ends. Retention is capped at every reuse.
-        var depth: usize = 0;
-        while (!root_seen or depth != 0) {
-            const expecting_key = depth != 0 and self.keys.stack.items[depth - 1].state.object and self.keys.stack.items[depth - 1].state.key;
-            // Keep decoded scalar strings out of the token arena. Object names
-            // still need owned bytes until their duplicate-key frame ends.
-            const string_value = !expecting_key and try scanner.peekNextTokenType() == .string;
-            const token = if (string_value)
-                std.json.Token{ .string = "" }
-            else if (expecting_key)
-                try self.keys.nextKey(depth - 1, scanner, max_len)
-            else
-                try scanner.next();
-            if (token == .end_of_document) {
-                if (!root_seen or depth != 0) return error.SyntaxError;
-                break;
-            }
-            if (token == .object_end or token == .array_end) {
-                try writer.writeByte(if (token == .object_end) '}' else ']');
-                if (depth == 0) return error.SyntaxError;
-                depth -= 1;
-                try self.keys.finishFrame(depth);
-                continue;
-            }
-            if (depth == 0) {
-                if (root_seen) return error.SyntaxError;
-                root_seen = true;
-            }
-            if (depth != 0) {
-                const frame = &self.keys.stack.items[depth - 1].state;
-                if (frame.object and frame.key) {
-                    const name = switch (token) {
-                        .string, .allocated_string => |s| s,
-                        else => return error.SyntaxError,
-                    };
-                    try self.keys.remember(depth - 1, name, false);
-                    if (frame.count != 0) try writer.writeByte(',');
-                    try std.json.Stringify.value(name, .{}, writer);
-                    try writer.writeByte(':');
-                    frame.count += 1;
-                    frame.key = false;
-                    continue;
-                }
-                if (frame.object) {
-                    frame.key = true;
-                } else {
-                    if (frame.count != 0) try writer.writeByte(',');
-                    frame.count += 1;
-                }
-            }
-            switch (token) {
-                .object_begin, .array_begin => {
-                    try writer.writeByte(if (token == .object_begin) '{' else '[');
-                    try self.keys.enter(depth, .{ .object = token == .object_begin });
-                    depth += 1;
-                },
-                .string, .allocated_string => |s| if (string_value) {
-                    const copied = if (proof) |validated| try validated.copyCanonicalString(scanner, writer) else false;
-                    if (!copied) try writeString(writer, scanner);
-                } else try std.json.Stringify.value(s, .{}, writer),
-                .number, .allocated_number => |s| try std.json.Stringify.value(if (parse_numbers) Value.parseFromNumberSlice(s) else Value{ .number_string = s }, .{}, writer),
-                .true => try writer.writeAll("true"),
-                .false => try writer.writeAll("false"),
-                .null => try writer.writeAll("null"),
-                else => return error.SyntaxError,
-            }
-        }
-        self.keys.finishValue();
+        try span_writer.writeValue(&self.keys, writer, scanner, max_len, parse_numbers, proof);
     }
 };
 

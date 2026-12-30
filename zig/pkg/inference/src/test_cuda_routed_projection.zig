@@ -587,3 +587,120 @@ test "CUDA routed block scaled projection full Inkling MoE adjoint" {
         std.debug.print("Routed input adjoint: layer {d} {s}, gradient L2 {d:.6}\n", .{ layer_index, @tagName(layer.format), @sqrt(norm) });
     }
 }
+
+test "CUDA routed block scaled projection wide expert tile matches the 64-column tile" {
+    const allocator = std.testing.allocator;
+    var ctx = Context.initDefault() catch return error.SkipZigTest;
+    defer ctx.deinit();
+    if (ctx.info.compute_major != 12 or ctx.info.compute_minor != 1) return error.SkipZigTest;
+    var module: projection.Module = .{};
+    defer module.deinit(&ctx);
+    // A pipelined prompt chunk at Inkling 2's expert geometry: 1,152 rows
+    // (9,216 routes) over 32 experts, so every expert has several full
+    // route groups and a partial one.
+    const rows: u32 = 1152;
+    const hidden: u32 = 2304;
+    const intermediate: u32 = 1152;
+    const experts: u32 = 32;
+    const topk: u32 = 8;
+    var prng = std.Random.DefaultPrng.init(2105);
+    const random = prng.random();
+    const gate_up_values = try allocator.alloc(u8, @as(usize, experts) * 2 * intermediate * hidden / 2);
+    defer allocator.free(gate_up_values);
+    const gate_up_scales = try allocator.alloc(u8, @as(usize, experts) * 2 * intermediate * hidden / 16);
+    defer allocator.free(gate_up_scales);
+    const down_values = try allocator.alloc(u8, @as(usize, experts) * hidden * intermediate / 2);
+    defer allocator.free(down_values);
+    const down_scales = try allocator.alloc(u8, @as(usize, experts) * hidden * intermediate / 16);
+    defer allocator.free(down_scales);
+    random.bytes(gate_up_values);
+    random.bytes(down_values);
+    for ([_][]u8{ gate_up_scales, down_scales }) |scales| for (scales) |*bits| {
+        bits.* = 40 + random.uintLessThan(u8, 16);
+    };
+    var amax: [experts]f32 = undefined;
+    for (&amax) |*value| value.* = 1 + random.float(f32);
+    const denominator = [_]f32{2688};
+    const input = try allocator.alloc(u16, @as(usize, rows) * hidden);
+    defer allocator.free(input);
+    for (input) |*value| value.* = bf16(random.floatNorm(f64) * 0.5);
+    const route_ids = try allocator.alloc(u32, @as(usize, rows) * topk);
+    defer allocator.free(route_ids);
+    const route_weights = try allocator.alloc(f32, route_ids.len);
+    defer allocator.free(route_weights);
+    for (0..rows) |row| {
+        var taken: [experts]bool = @splat(false);
+        for (0..topk) |slot| {
+            var expert = random.uintLessThan(u32, experts);
+            while (taken[expert]) expert = (expert + 1) % experts;
+            taken[expert] = true;
+            route_ids[row * topk + slot] = expert;
+            route_weights[row * topk + slot] = 0.05 + random.float(f32) * 0.2;
+        }
+    }
+    var gate_up: projection.PackedWeights = .{ .values = try upload(&ctx, gate_up_values), .scales = try upload(&ctx, gate_up_scales) };
+    defer gate_up.values.free(&ctx);
+    defer gate_up.scales.free(&ctx);
+    var down: projection.PackedWeights = .{ .values = try upload(&ctx, down_values), .scales = try upload(&ctx, down_scales) };
+    defer down.values.free(&ctx);
+    defer down.scales.free(&ctx);
+    try module.interleaveWeights(&ctx, &gate_up, .nvfp4, hidden, 2 * intermediate, experts);
+    try module.interleaveWeights(&ctx, &down, .nvfp4, intermediate, hidden, experts);
+    if (!gate_up.interleaved or !down.interleaved) return error.SkipZigTest;
+    var amax_device = try upload(&ctx, std.mem.sliceAsBytes(&amax));
+    defer amax_device.free(&ctx);
+    var denominator_device = try upload(&ctx, std.mem.sliceAsBytes(&denominator));
+    defer denominator_device.free(&ctx);
+    gate_up.amax = amax_device;
+    gate_up.denominator = denominator_device;
+    down.amax = amax_device;
+    down.denominator = denominator_device;
+    var input_device = try upload(&ctx, std.mem.sliceAsBytes(input));
+    defer input_device.free(&ctx);
+    var ids_device = try upload(&ctx, std.mem.sliceAsBytes(route_ids));
+    defer ids_device.free(&ctx);
+    var weights_device = try upload(&ctx, std.mem.sliceAsBytes(route_weights));
+    defer weights_device.free(&ctx);
+    var output = try buffer.DeviceBuffer.alloc(&ctx, @as(usize, rows) * hidden * 2);
+    defer output.free(&ctx);
+    var readback = try buffer.HostBuffer.alloc(&ctx, output.len);
+    defer readback.free(&ctx);
+    const results = try allocator.alloc(u8, 2 * output.len);
+    defer allocator.free(results);
+    // The frozen 64-column tiles, then the wide tile.
+    for (0..2) |variant| {
+        var request: projection.FfnRequest = .{
+            .use_pipelined_projection = true,
+            .format = .nvfp4,
+            .input = input_device,
+            .logits = .{},
+            .router_bias = .{},
+            .gate_up = gate_up,
+            .down = down,
+            .output = output,
+            .scratch = .{},
+            .rows = rows,
+            .hidden = hidden,
+            .intermediate = intermediate,
+            .experts = experts,
+            .topk = topk,
+            .route_scale = 1,
+            .gate_cap = 7,
+            .up_cap = 7,
+            .selected = .{ .ids = ids_device, .weights = weights_device },
+        };
+        module.use_narrow_expert_tiles = variant == 0;
+        var scratch = try buffer.DeviceBuffer.alloc(&ctx, try projection.ffnScratchBytes(request));
+        defer scratch.free(&ctx);
+        request.scratch = scratch;
+        try module.runFfn(&ctx, request);
+        try output.copyToHost(&ctx, readback.bytes());
+        try ctx.synchronize();
+        @memcpy(results[variant * output.len ..][0..output.len], readback.constBytes());
+    }
+    const narrow = results[0..output.len];
+    var nonzero = false;
+    for (std.mem.bytesAsSlice(u16, narrow)) |bits| nonzero = nonzero or (bits & 0x7fff) != 0;
+    try std.testing.expect(nonzero);
+    try std.testing.expectEqualSlices(u8, narrow, results[output.len..][0..output.len]);
+}

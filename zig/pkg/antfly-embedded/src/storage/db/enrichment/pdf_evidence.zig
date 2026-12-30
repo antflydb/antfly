@@ -170,6 +170,166 @@ pub fn legacyLiteral(a: Allocator, text: []u8) ![]u8 {
     return out.items;
 }
 
+/// A plain review reader can return a filename grid with generated
+/// attachment targets. Remove only entire placeholder cells or standalone
+/// placeholder lines within table cells. Keep all cell boundaries and
+/// intervening text. This projection is never a publication candidate.
+pub fn suggestionGrid(a: Allocator, raw: []const u8) !?[]u8 {
+    if (raw.len > 8192 or std.mem.indexOf(u8, raw, "![") == null or
+        !extraction.hasNumberedPhotoLabels(raw) or hasFigure(raw)) return null;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    var copied: usize = 0;
+    var rest = raw;
+    var cells: usize = 0;
+    while (std.mem.indexOf(u8, rest, "<td>")) |i| {
+        rest = rest[i + 4 ..];
+        const end = std.mem.indexOf(u8, rest, "</td>") orelse return null;
+        if (std.mem.indexOf(u8, rest[0..end], "<td>") != null) return null;
+        // Copy every delimiter verbatim, including both bytes of CRLF.
+        var lines = std.mem.splitAny(u8, rest[0..end], "\r\n");
+        while (lines.next()) |line| {
+            if (!attachmentLine(line)) continue;
+            const offset = @intFromPtr(line.ptr) - @intFromPtr(raw.ptr);
+            try out.appendSlice(a, raw[copied..offset]);
+            copied = offset + line.len;
+            cells += 1;
+        }
+        rest = rest[end + 5 ..];
+    }
+    if (cells == 0) return null;
+    try out.appendSlice(a, raw[copied..]);
+    if (hasImageMarkup(out.items) or !extraction.hasNumberedPhotoLabels(out.items)) return null;
+    return try out.toOwnedSlice(a);
+}
+
+test "content aware OCR projects attachments only in private filename suggestions" {
+    const a = std.testing.allocator;
+    const img = "![image](image_3.png)";
+    const labels = "<td>01.JPG</td><td>02.JPG</td><td>03.JPG</td><td>04.JPG</td>";
+    const grid = "<table><tr><td>" ++ img ++ "</td><td>\n  " ++ img ++ "\n<br />\n05.JPG\n</td></tr><tr>" ++ labels ++ "</tr></table>";
+    const clean = (try suggestionGrid(a, grid)).?;
+    defer a.free(clean);
+    try std.testing.expectEqualStrings("<table><tr><td></td><td>\n\n<br />\n05.JPG\n</td></tr><tr>" ++ labels ++ "</tr></table>", clean);
+    const mixed = "<td>05.JPG\r\n" ++ img ++ "\r\n06.JPG\r" ++ img ++ "\r07.JPG</td>";
+    const kept = (try suggestionGrid(a, labels ++ mixed)) orelse return error.TestUnexpectedResult;
+    defer a.free(kept);
+    try std.testing.expectEqualStrings(labels ++ "<td>05.JPG\r\n\r\n06.JPG\r\r07.JPG</td>", kept);
+    for ([_][]const u8{ grid ++ img, grid ++ "<td>" ++ img ++ " text</td>", grid ++ "<td>![image](x.png)</td>", "<td>" ++ img ++ "</td>", grid ++ "<figure>photo</figure>" }) |invalid|
+        try std.testing.expect(try suggestionGrid(a, invalid) == null);
+}
+
+/// A legacy contact sheet may alternate rows of generated placeholders and
+/// printed filenames. Preserve the complete grid only for a strict, ordered
+/// subset of those labels. Never splice a new label or title into old text.
+pub fn frozenContactGrid(a: Allocator, before: []const u8, after: []const u8) !?[]u8 {
+    const tag = "<table>";
+    const start = std.mem.indexOf(u8, before, tag) orelse return null;
+    if (std.mem.indexOf(u8, before, "<td>![image](image_") == null or
+        std.mem.indexOfAny(u8, before[0..start], "<>!|") != null or
+        std.mem.indexOfAny(u8, after, "<>!|") != null) return null;
+    const stamp = nativeStamp(after) orelse return null;
+    if (!std.mem.endsWith(u8, std.mem.trimEnd(u8, after, &std.ascii.whitespace), stamp)) return null;
+    if (extraction.identifiersConflict(stamp, before)) return null;
+    var rest = before[start + tag.len ..];
+    var labels = std.mem.tokenizeAny(u8, after, &std.ascii.whitespace);
+    // The witness supplies an entire reading. Dropping or normalizing a
+    // heading is a substitution even if every remaining filename matches.
+    var prefix = std.mem.tokenizeAny(u8, before[0..start], &std.ascii.whitespace);
+    while (prefix.next()) |word| {
+        if (extraction.footerIdentifier(word) or extraction.numberedLabel(word) or
+            !std.mem.eql(u8, word, labels.next() orelse return null)) return null;
+    }
+    var requested = labels.next() orelse return null;
+    if (!extraction.numberedLabel(requested)) return null;
+    var candidate_footer: ?[]const u8 = null;
+    var matched: usize = 0;
+    var total: usize = 0;
+    var copied: usize = 0;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    while (consumeTag(&rest, "<tr>")) {
+        var width: usize = 0;
+        while (consumeTag(&rest, "<td>")) {
+            const end = std.mem.indexOfScalar(u8, rest, '<') orelse return null;
+            const placeholder = rest[0..end];
+            if (!attachmentLine(placeholder) or std.mem.indexOfAny(u8, placeholder, &std.ascii.whitespace) != null) return null;
+            const offset = before.len - rest.len;
+            try out.appendSlice(a, before[copied..offset]);
+            copied = offset + end;
+            rest = rest[end..];
+            if (!consumeTag(&rest, "</td>")) return null;
+            width += 1;
+        }
+        if (width == 0 or !consumeTag(&rest, "</tr>") or !consumeTag(&rest, "<tr>")) return null;
+        for (0..width) |_| {
+            if (!consumeTag(&rest, "<td>")) return null;
+            const end = std.mem.indexOfScalar(u8, rest, '<') orelse return null;
+            const label = std.mem.trim(u8, rest[0..end], &std.ascii.whitespace);
+            if (!extraction.numberedLabel(label) or std.mem.indexOfAny(u8, label, " \t\r\n/\\:!|") != null) return null;
+            if (std.mem.eql(u8, requested, label)) {
+                matched += 1;
+                const next = labels.next() orelse return null;
+                if (extraction.numberedLabel(next)) {
+                    requested = next;
+                } else {
+                    candidate_footer = next;
+                    requested = "";
+                }
+            }
+            total += 1;
+            rest = rest[end..];
+            if (!consumeTag(&rest, "</td>")) return null;
+        }
+        if (!consumeTag(&rest, "</tr>")) return null;
+    }
+    if (requested.len != 0 or total < 4 or matched == total or !consumeTag(&rest, "</table>")) return null;
+    // Accept a page number before the shared identifier, on the same or
+    // a separate line. Other trailing content needs independent review.
+    var footer = std.mem.tokenizeAny(u8, rest, &std.ascii.whitespace);
+    const first = footer.next() orelse return null;
+    if (!std.mem.eql(u8, first, candidate_footer orelse return null)) return null;
+    if (!std.mem.eql(u8, first, stamp)) {
+        for (first) |byte| if (!std.ascii.isDigit(byte)) return null;
+        if (!std.mem.eql(u8, footer.next() orelse return null, stamp) or
+            !std.mem.eql(u8, labels.next() orelse return null, stamp)) return null;
+    }
+    if (footer.next() != null or labels.next() != null) return null;
+    try out.appendSlice(a, before[copied..]);
+    return try out.toOwnedSlice(a);
+}
+
+fn consumeTag(input: *[]const u8, tag: []const u8) bool {
+    const rest = std.mem.trimStart(u8, input.*, &std.ascii.whitespace);
+    if (!std.mem.startsWith(u8, rest, tag)) return false;
+    input.* = rest[tag.len..];
+    return true;
+}
+
+test "content aware OCR protects contact sheet cells only on bound ordered filename loss" {
+    const a = std.testing.allocator;
+    const tile = "<td>![image](image_1.png)</td>";
+    const grid = "<table><tr>" ++ tile ++ tile ++ tile ++ tile ++ "</tr><tr><td>01.JPG</td><td>02.JPG</td><td>03.JPG</td><td>04.JPG</td></tr></table>\n7 TEST000012";
+    const current = "01.JPG\n03.JPG\n7\nTEST000012";
+    const result = (try frozenContactGrid(a, grid, current)).?;
+    defer a.free(result);
+    try std.testing.expectEqualStrings("<table><tr>" ++ "<td></td>" ++ "<td></td>" ++ "<td></td>" ++ "<td></td>" ++ "</tr><tr><td>01.JPG</td><td>02.JPG</td><td>03.JPG</td><td>04.JPG</td></tr></table>\n7 TEST000012", result);
+    const titled = "Plate A-7\n\n" ++ grid;
+    const agreed = (try frozenContactGrid(a, titled, "Plate\tA-7\r\n" ++ current)).?;
+    defer a.free(agreed);
+    try std.testing.expect(std.mem.startsWith(u8, agreed, "Plate A-7\n\n<table>"));
+    for ([_][]const u8{ current, "Plate A-8\n" ++ current, "Plate a-7\n" ++ current, "Plate A-7\nextra\n" ++ current, "Plate A-7 00.J\n" ++ current }) |changed|
+        try std.testing.expect(try frozenContactGrid(a, titled, changed) == null);
+    try std.testing.expect(try frozenContactGrid(a, grid, "New heading\n" ++ current) == null);
+    for ([_][]const u8{ "TEST000012", "01.JPG\n7 TEST000013", "01.JPG 02.JPG 03.JPG 04.JPG\n7\nTEST000012", "03.JPG 01.JPG\n7\nTEST000012", "03.JPG 33.JPG\n7\nTEST000012", "02.JPG 02.JPG\n7\nTEST000012", "02.JPG 03partial\n7\nTEST000012", "01.JPG\n8\nTEST000012", "01.JPG\n7\nTEST000013" }) |v|
+        try std.testing.expect(try frozenContactGrid(a, grid, v) == null);
+    for ([_][]const u8{ "image_1.pnX", "x1.png", "http://1.png", "image_1.png) word", "image_1.png)![image](image_1.png" }) |bad| {
+        const mixed = try std.mem.replaceOwned(u8, a, grid, "image_1.png", bad);
+        defer a.free(mixed);
+        try std.testing.expect(try frozenContactGrid(a, mixed, current) == null);
+    }
+}
+
 /// A frozen witness must be safe to publish as literal text. Unlike
 /// ordinary parsing, unknown image syntax makes the whole witness ineligible.
 pub fn hasImageMarkup(text: []const u8) bool {

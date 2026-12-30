@@ -64,10 +64,12 @@ fn bindingFor(bound: encoder.BoundInputs, id: ml.NodeId) !encoder.Binding {
 }
 
 test "GLiNER2.5 routed encoder cotangents sum repeated word query classification relation uses" {
+    try built_architectures.skipUnless(.gliner);
     try routedOracle(false);
 }
 
 test "GLiNER2.5 resident Metal routed encoder sums repeated typed routes and all cotangents" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime.metalDeviceAvailable()) return error.SkipZigTest;
     try routedOracle(true);
@@ -193,3 +195,5 @@ fn routedOracle(comptime resident: bool) !void {
         try resident_fixture.expectValues(a, &gpu, actual.gradients.?.outputs[0], &gradients, 1e-6, 1e-6, "repeated route VJP");
     }
 }
+
+const built_architectures = @import("../../architectures/built.zig");

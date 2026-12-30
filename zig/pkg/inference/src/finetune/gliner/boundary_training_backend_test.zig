@@ -56,6 +56,7 @@ fn graph(a: Allocator) !ml.Graph {
 }
 
 test "boundary training backend metadata preflight validates selection and rejects unadmitted payloads" {
+    try built_architectures.skipUnless(.gliner);
     const cpu = try backend.estimate(&originals, &selected, .native, .{});
     try std.testing.expectEqual(@as(usize, 1), cpu.frozen_parameters);
     try std.testing.expectEqual(@as(usize, 0), cpu.frozen_device_bytes);
@@ -124,6 +125,7 @@ fn cpuExercise(a: Allocator) !void {
 }
 
 test "boundary training backend preserves native strict math source lifetime and empty frozen leases" {
+    try built_architectures.skipUnless(.gliner);
     try cpuExercise(std.testing.allocator);
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, cpuExercise, .{});
 }
@@ -138,6 +140,7 @@ const Cancel = struct {
     }
 };
 test "boundary training backend native cancellation leaves the source owner intact" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var store = try source(a);
     defer store.deinitOwned();
@@ -154,6 +157,7 @@ fn deviceAvailable() !void {
 }
 
 test "boundary training backend Metal uploads frozen weights once and owns temporary selection metadata" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     try deviceAvailable();
     const a = std.testing.allocator;
@@ -206,6 +210,7 @@ fn bindAllocation(a: Allocator, owner: *backend.Owner, g: *const ml.Graph) !void
 }
 
 test "boundary training backend Metal validates bindings and recovers cancellation and allocation failures" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     try deviceAvailable();
     const a = std.testing.allocator;
@@ -243,6 +248,7 @@ test "boundary training backend Metal validates bindings and recovers cancellati
 }
 
 test "boundary training backend Metal preflight finite checks and cancelled initialization release uploads" {
+    try built_architectures.skipUnless(.gliner);
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     try deviceAvailable();
     const a = std.testing.allocator;
@@ -266,3 +272,5 @@ test "boundary training backend Metal preflight finite checks and cancelled init
     try std.testing.expectEqual(@as(usize, 2), owner.receipt.upload_tensors);
     try std.testing.expectEqual(@as(usize, 16), owner.receipt.upload_bytes);
 }
+
+const built_architectures = @import("../../architectures/built.zig");

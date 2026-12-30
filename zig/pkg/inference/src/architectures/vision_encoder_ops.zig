@@ -1,0 +1,463 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! The shared vision encoder block on `ComputeBackend` ops: pre-norm ViT
+//! layers (attention through `visionAttention`, an MLP, optional per-column
+//! layer scales), a two-layer projector and the planned encode that records
+//! a tower once per image shape. A model supplies its weights as `Layer`
+//! values, its geometry as `Config` and its embedding stage; nothing here is
+//! named after a model.
+//!
+//! Two precisions share the layer:
+//! - BF16 rows (`Precision.bf16`) run on the patch transformer's norm and
+//!   scaled-residual stages, `bf16Linear` and `visionAttention`, whose head
+//!   width, scale and rotary positions come from `Config`, so a backend
+//!   picks its attention tiles by shape.
+//! - F32 rows (`Precision.f32`) run on `layerNorm`, `linear` (in row chunks
+//!   above the backend's `projection_row_limit`), `add`, a fused QKV split
+//!   with two-axis rotary positions and the unmasked vision attention. CUDA's
+//!   plan rewrites match this chain (`families/qwen35/lightonocr`), so its
+//!   order is part of the contract.
+
+const std = @import("std");
+const ops = @import("../ops/ops.zig");
+const plan_mod = @import("../plan/root.zig");
+
+const ComputeBackend = ops.ComputeBackend;
+const CT = ops.CT;
+
+/// A BF16 projection `[out, in]` with an optional BF16 `[out]` bias.
+pub const Linear = struct { weight: CT, bias: ?CT = null };
+
+/// A LayerNorm's scale and bias (`[width]` each).
+pub const Norm = struct { gamma: CT, beta: CT };
+
+/// One pre-norm encoder layer: `h += s1 * out(attn(norm1(h)))`, then
+/// `h += s2 * down(act(up(norm2(h))))`. BF16 layers take separate Q, K and V
+/// projections and both per-column scales; F32 layers one fused `qkv`
+/// (`[3 * width, width]`, biased) and no scales.
+pub const Layer = struct {
+    attention_norm: Norm,
+    q: ?Linear = null,
+    k: ?Linear = null,
+    v: ?Linear = null,
+    qkv: ?Linear = null,
+    out: Linear,
+    /// Per-column scale of the attention update (`[width]`).
+    attention_scale: ?CT = null,
+    mlp_norm: Norm,
+    up: Linear,
+    down: Linear,
+    /// Per-column scale of the MLP update (`[width]`).
+    mlp_scale: ?CT = null,
+};
+
+pub const Precision = enum { bf16, f32 };
+
+/// The F32 MLP's GELU: tanh-approximated, or exact erf where the backend has
+/// it (tanh otherwise).
+pub const Gelu = enum { tanh, exact };
+
+pub const Config = struct {
+    width: u32,
+    heads: u32,
+    head_dim: u32,
+    /// MLP width.
+    inner: u32,
+    epsilon: f32,
+    precision: Precision = .bf16,
+    /// The BF16 MLP's activation, applied to the up projection's output.
+    activation: ops.Bf16LinearActivation = .gelu,
+    /// The F32 MLP's activation.
+    gelu: Gelu = .tanh,
+    /// BF16 attention's rotary positions; F32 rows always take two-axis
+    /// positions (`Shape.positions`) at `rope_theta`.
+    rotary: ops.VisionAttentionRotary = .none,
+    rope_theta: f32 = 0,
+
+    fn scale(self: Config) f32 {
+        return 1.0 / @sqrt(@as(f32, @floatFromInt(self.head_dim)));
+    }
+};
+
+/// The rows of one encode: `rows` hidden rows, of which `lead_rows` (class
+/// rows) come before a `grid_x` by `grid_y` patch grid.
+pub const Shape = struct {
+    rows: u32,
+    grid_x: u32 = 0,
+    grid_y: u32 = 0,
+    lead_rows: u32 = 0,
+    /// Images of equal geometry packed in `rows` (F32 rows).
+    images: u32 = 1,
+    /// Two-axis rotary positions, `[2][rows]` (F32 rows).
+    positions: []const u32 = &.{},
+};
+
+/// Where an encode's time goes, for a model's stage profile.
+pub const Stage = enum { projections, attention, other };
+pub const Marker = ?*const fn (cb: *const ComputeBackend, stage: Stage) void;
+
+/// Called with each layer's output rows (`layer` from 0) as `layers` makes
+/// them, for per-layer reference checks; the rows stay the encoder's.
+pub const Capture = struct {
+    context: *anyopaque,
+    call: *const fn (context: *anyopaque, layer: usize, hidden: CT) anyerror!void,
+};
+
+pub const Encoder = struct {
+    cb: *const ComputeBackend,
+    config: Config,
+    shape: Shape,
+    marker: Marker = null,
+    capture: ?Capture = null,
+    /// Host scratch of the F32 reshapes, splits and row chunks.
+    allocator: std.mem.Allocator = std.heap.page_allocator,
+
+    fn mark(self: Encoder, stage: Stage) void {
+        if (self.marker) |m| m(self.cb, stage);
+    }
+
+    pub fn patchStage(self: Encoder, request: ops.PatchTransformerStageRequest) !CT {
+        var r = request;
+        r.grid_x = self.shape.grid_x;
+        r.grid_y = self.shape.grid_y;
+        return (try self.cb.patchTransformerStage(&r)) orelse error.UnsupportedOperation;
+    }
+
+    pub fn linear(self: Encoder, input: CT, projection: Linear, rows: u32, in_width: u32, out_width: u32, activation: ops.Bf16LinearActivation) !CT {
+        return (try self.cb.bf16Linear(&.{ .input = input, .weight = projection.weight, .bias = projection.bias, .rows = rows, .in_width = in_width, .out_width = out_width, .activation = activation })) orelse error.UnsupportedOperation;
+    }
+
+    pub fn norm(self: Encoder, input: CT, n: Norm, rows: u32) !CT {
+        return self.patchStage(.{ .stage = .norm, .input = input, .second = n.gamma, .third = n.beta, .rows = rows, .width = self.config.width, .epsilon = self.config.epsilon });
+    }
+
+    fn scaledResidual(self: Encoder, hidden: CT, update: CT, scale: CT) !CT {
+        return self.patchStage(.{ .stage = .residual, .input = hidden, .second = update, .third = scale, .rows = self.shape.rows, .width = self.config.width });
+    }
+
+    fn attention(self: Encoder, q: CT, k: CT, v: CT) !CT {
+        const c = self.config;
+        return (try self.cb.visionAttention(&.{
+            .query = q,
+            .keys = k,
+            .values = v,
+            .rows = self.shape.rows,
+            .heads = c.heads,
+            .head_dim = c.head_dim,
+            .scale = c.scale(),
+            .rotary = c.rotary,
+            .grid_x = self.shape.grid_x,
+            .grid_y = self.shape.grid_y,
+            .lead_rows = self.shape.lead_rows,
+        })) orelse error.UnsupportedOperation;
+    }
+
+    /// One layer; consumes `hidden`.
+    pub fn layer(self: Encoder, hidden: CT, l: *const Layer) !CT {
+        return self.layerOwned(hidden, l, true);
+    }
+
+    fn layerOwned(self: Encoder, hidden: CT, l: *const Layer, consume: bool) !CT {
+        return switch (self.config.precision) {
+            .bf16 => if (consume) self.layerBf16(hidden, l) else error.InvalidShape,
+            .f32 => self.layerF32(hidden, l, consume),
+        };
+    }
+
+    fn layerBf16(self: Encoder, hidden: CT, l: *const Layer) !CT {
+        if (l.q == null or l.k == null or l.v == null or l.attention_scale == null or l.mlp_scale == null) return error.InvalidShape;
+        const cb = self.cb;
+        const rows = self.shape.rows;
+        const w = self.config.width;
+        var normalized = try self.norm(hidden, l.attention_norm, rows);
+        self.mark(.other);
+        var q: ?CT = null;
+        var k: ?CT = null;
+        var v: ?CT = null;
+        defer for ([_]?CT{ q, k, v }) |t| if (t) |x| cb.free(x);
+        {
+            defer cb.free(normalized);
+            q = try self.linear(normalized, l.q.?, rows, w, w, .none);
+            k = try self.linear(normalized, l.k.?, rows, w, w, .none);
+            v = try self.linear(normalized, l.v.?, rows, w, w, .none);
+        }
+        self.mark(.projections);
+        const attended = try self.attention(q.?, k.?, v.?);
+        self.mark(.attention);
+        for ([_]*?CT{ &q, &k, &v }) |slot| {
+            cb.free(slot.*.?);
+            slot.* = null;
+        }
+        const update = blk: {
+            defer cb.free(attended);
+            break :blk try self.linear(attended, l.out, rows, w, w, .none);
+        };
+        self.mark(.projections);
+        const after_attention = blk: {
+            defer cb.free(update);
+            defer cb.free(hidden);
+            break :blk try self.scaledResidual(hidden, update, l.attention_scale.?);
+        };
+        errdefer cb.free(after_attention);
+        normalized = try self.norm(after_attention, l.mlp_norm, rows);
+        self.mark(.other);
+        const wide = blk: {
+            defer cb.free(normalized);
+            break :blk try self.linear(normalized, l.up, rows, w, self.config.inner, self.config.activation);
+        };
+        const down = blk: {
+            defer cb.free(wide);
+            break :blk try self.linear(wide, l.down, rows, self.config.inner, w, .none);
+        };
+        self.mark(.projections);
+        defer cb.free(down);
+        defer cb.free(after_attention);
+        defer self.mark(.other);
+        return self.scaledResidual(after_attention, down, l.mlp_scale.?);
+    }
+
+    /// Every layer in order. Consumes `hidden` when `consume` is set (BF16
+    /// rows always do); otherwise the caller keeps it.
+    pub fn layers(self: Encoder, hidden: CT, all: []const Layer, consume: bool) !CT {
+        var h = hidden;
+        for (all, 0..) |*l, index| {
+            try self.cb.checkExecutionControl();
+            h = try self.layerOwned(h, l, consume or index != 0);
+            if (self.capture) |c| try c.call(c.context, index, h);
+        }
+        return h;
+    }
+
+    // F32 rows.
+
+    fn chunkRows(self: Encoder) usize {
+        const limit = self.cb.traits().projection_row_limit;
+        return if (limit == 0 or !self.cb.supportsCopyRows2D()) std.math.maxInt(usize) else limit;
+    }
+
+    /// A biased F32 projection; above the backend's row limit, in chunks of
+    /// that many rows.
+    pub fn linearRows(self: Encoder, input: CT, projection: Linear, rows: usize, depth: usize, columns: usize) !CT {
+        const cb = self.cb;
+        const bias = projection.bias orelse return error.InvalidShape;
+        const chunk = self.chunkRows();
+        if (rows <= chunk) return cb.linear(input, projection.weight, bias, rows, depth, columns);
+        const output = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(columns) })) orelse return error.UnsupportedOperation;
+        errdefer cb.free(output);
+        var start: usize = 0;
+        while (start < rows) : (start += chunk) {
+            const count = @min(chunk, rows - start);
+            const part = try cb.sliceRows2D(std.heap.page_allocator, input, start, count, depth);
+            defer cb.free(part);
+            const projected = try cb.linear(part, projection.weight, bias, count, depth, columns);
+            defer cb.free(projected);
+            if (!try cb.copyRows2D(std.heap.page_allocator, output, start, projected, 0, count, columns)) return error.UnsupportedOperation;
+        }
+        return output;
+    }
+
+    /// `layerNorm`, fused QKV, two-axis rotary, attention, `out` and the
+    /// residual, then the MLP (`mlpF32`). Consumes `x` once the layer's
+    /// output exists.
+    fn layerF32(self: Encoder, x: CT, l: *const Layer, consume: bool) !CT {
+        if (l.qkv == null or l.attention_scale != null or l.mlp_scale != null) return error.InvalidShape;
+        defer if (consume) self.cb.free(x);
+        const cb = self.cb;
+        const c = self.config;
+        const hidden_size: usize = c.width;
+        const rows: usize = self.shape.rows;
+        const head_dim: usize = c.head_dim;
+        const positions = self.shape.positions;
+        const normed = try cb.layerNorm(x, l.attention_norm.gamma, l.attention_norm.beta, hidden_size, c.epsilon);
+        const qkv = qkv: {
+            defer cb.free(normed);
+            break :qkv try self.linearRows(normed, l.qkv.?, rows, hidden_size, 3 * hidden_size);
+        };
+        const planes = planes: {
+            defer cb.free(qkv);
+            if (try cb.splitRotaryQkv(qkv, rows, hidden_size, head_dim, c.rope_theta, positions)) |rotated| break :planes rotated;
+            // One three-plane split where the backend has it; slices
+            // otherwise (its generic split goes through the host).
+            const split: ops.SplitLastDim3Result = if (cb.vtable.splitLastDim3 != null)
+                try cb.splitLastDim3(self.allocator, qkv, rows, hidden_size)
+            else sliced: {
+                const first = try cb.sliceLastDim(qkv, 0, hidden_size);
+                errdefer cb.free(first);
+                const second = try cb.sliceLastDim(qkv, hidden_size, 2 * hidden_size);
+                errdefer cb.free(second);
+                break :sliced .{ .first = first, .second = second, .third = try cb.sliceLastDim(qkv, 2 * hidden_size, 3 * hidden_size) };
+            };
+            const q_plane = split.first;
+            defer cb.free(q_plane);
+            const k_plane = split.second;
+            defer cb.free(k_plane);
+            const v_plane = split.third;
+            errdefer cb.free(v_plane);
+            const q = (try cb.visionRope(q_plane, rows, head_dim, c.rope_theta, positions)) orelse return error.UnsupportedVisionRopeBackend;
+            errdefer cb.free(q);
+            const k = (try cb.visionRope(k_plane, rows, head_dim, c.rope_theta, positions)) orelse return error.UnsupportedVisionRopeBackend;
+            break :planes ops.SplitLastDim3Result{ .first = q, .second = k, .third = v_plane };
+        };
+        self.mark(.projections);
+        const images: usize = self.shape.images;
+        const attended = attended: {
+            defer cb.free(planes.first);
+            defer cb.free(planes.second);
+            defer cb.free(planes.third);
+            break :attended try cb.scaledDotProductAttentionQwen3VlVision(planes.first, planes.second, planes.third, images, rows / images, c.heads, head_dim);
+        };
+        self.mark(.attention);
+        const projected = projected: {
+            defer cb.free(attended);
+            break :projected try self.linearRows(attended, l.out, rows, hidden_size, hidden_size);
+        };
+        const residual = residual: {
+            defer cb.free(projected);
+            break :residual try cb.add(x, projected);
+        };
+        defer cb.free(residual);
+        defer self.mark(.projections);
+        if (rows > self.chunkRows()) return self.mlpF32Chunked(residual, l, rows);
+        return self.mlpF32(residual, l, rows);
+    }
+
+    /// `residual + down(act(up(layerNorm(residual))))`.
+    fn mlpF32(self: Encoder, residual: CT, l: *const Layer, rows: usize) !CT {
+        const cb = self.cb;
+        const c = self.config;
+        const hidden_size: usize = c.width;
+        const intermediate: usize = c.inner;
+        const normed = try cb.layerNorm(residual, l.mlp_norm.gamma, l.mlp_norm.beta, hidden_size, c.epsilon);
+        const up = up: {
+            defer cb.free(normed);
+            break :up try self.linearRows(normed, l.up, rows, hidden_size, intermediate);
+        };
+        const activated = activated: {
+            defer cb.free(up);
+            break :activated switch (c.gelu) {
+                .tanh => try cb.gelu(up),
+                .exact => (try cb.geluExact(up)) orelse try cb.gelu(up),
+            };
+        };
+        const down = down: {
+            defer cb.free(activated);
+            break :down try self.linearRows(activated, l.down, rows, intermediate, hidden_size);
+        };
+        defer cb.free(down);
+        return cb.add(residual, down);
+    }
+
+    fn mlpF32Chunked(self: Encoder, residual: CT, l: *const Layer, rows: usize) !CT {
+        const cb = self.cb;
+        const hidden_size: usize = self.config.width;
+        const output = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(hidden_size) })) orelse return error.UnsupportedOperation;
+        errdefer cb.free(output);
+        const chunk = self.chunkRows();
+        var start: usize = 0;
+        while (start < rows) : (start += chunk) {
+            const count = @min(chunk, rows - start);
+            const part = try cb.sliceRows2D(self.allocator, residual, start, count, hidden_size);
+            defer cb.free(part);
+            const sum = try self.mlpF32(part, l, count);
+            defer cb.free(sum);
+            if (!try cb.copyRows2D(self.allocator, output, start, sum, 0, count, hidden_size)) return error.UnsupportedOperation;
+        }
+        return output;
+    }
+};
+
+/// The F32 spatial merger: `out(gelu_exact(in(merge(layerNorm(h)))))`, where
+/// `merge` packs each `merge * merge` run of consecutive patch rows into one
+/// row (the patches arrive in merge-block order).
+pub const SpatialMerger = struct {
+    norm: Norm,
+    in: Linear,
+    out: Linear,
+    merge: u32,
+    out_width: u32,
+
+    /// Consumes `hidden` once its norm exists.
+    pub fn project(self: SpatialMerger, e: Encoder, hidden: CT, merged_rows: usize) !CT {
+        const cb = e.cb;
+        const c = e.config;
+        const normed = blk: {
+            defer cb.free(hidden);
+            break :blk try cb.layerNorm(hidden, self.norm.gamma, self.norm.beta, c.width, c.epsilon);
+        };
+        defer cb.free(normed);
+        const merged_width: usize = @as(usize, c.width) * self.merge * self.merge;
+        const merged = try cb.reshape2D(e.allocator, normed, e.shape.rows, c.width, merged_rows, merged_width);
+        defer cb.free(merged);
+        const first = try e.linearRows(merged, self.in, merged_rows, merged_width, merged_width);
+        defer cb.free(first);
+        // The merger keeps its exact-erf GELU whatever the layers use.
+        const activated = (try cb.geluExact(first)) orelse try cb.gelu(first);
+        defer cb.free(activated);
+        return e.linearRows(activated, self.out, merged_rows, merged_width, self.out_width);
+    }
+};
+
+/// `out(act(in(rows)))`, the merged rows into the decoder's width; consumes
+/// nothing.
+pub const Projector = struct {
+    in: Linear,
+    out: Linear,
+    in_width: u32,
+    inner: u32,
+    out_width: u32,
+    activation: ops.Bf16LinearActivation = .gelu,
+
+    pub fn project(self: Projector, e: Encoder, merged: CT, rows: u32) !CT {
+        const wide = try e.linear(merged, self.in, rows, self.in_width, self.inner, self.activation);
+        defer e.cb.free(wide);
+        return e.linear(wide, self.out, rows, self.inner, self.out_width, .none);
+    }
+};
+
+/// The plan key of a tower forward over one image shape: `tower` names the
+/// model's tower, `dims` its shape (grid and pixel size).
+pub fn planKey(comptime tower: []const u8, dims: []const u64) u64 {
+    return plan_mod.key("vision-encoder:" ++ tower, dims);
+}
+
+/// `forward(cb, context)` through a recorded plan under `key`, so a backend
+/// with command frames or stream capture replays the tower. The result
+/// comes back detached to `cb`; the caller frees it on `cb`.
+pub fn encodePlanned(cb: *const ComputeBackend, plan: *plan_mod.PlanCompute, key: u64, context: anytype, comptime forward: fn (*const ComputeBackend, @TypeOf(context)) anyerror!CT) !CT {
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        plan.begin(key);
+        var planned = plan.backend();
+        const failure: anyerror = blk: {
+            const rows = forward(&planned, context) catch |err| break :blk err;
+            const raw = plan.detach(rows) catch |err| {
+                planned.free(rows);
+                break :blk err;
+            };
+            plan.end() catch |err| {
+                cb.free(raw);
+                break :blk err;
+            };
+            return raw;
+        };
+        plan.abandon();
+        if (plan.takeFrameDeclined() and attempt < plan_mod.max_frame_retries) continue;
+        switch (failure) {
+            error.PlanDiverged => if (attempt != 0) return failure,
+            else => return failure,
+        }
+    }
+}

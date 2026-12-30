@@ -304,6 +304,7 @@ fn expectedFor(state: State, specs: []const TensorSpec) Expected {
 }
 
 test "EG2 checkpoint round trips and refuses overwrite" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -324,6 +325,7 @@ test "EG2 checkpoint round trips and refuses overwrite" {
 }
 
 test "EG2 checkpoint rejects checksum corruption and partial directory" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -351,6 +353,7 @@ test "EG2 checkpoint rejects checksum corruption and partial directory" {
 }
 
 test "EG2 checkpoint validates snapshot before publication" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const shape = [_]usize{1};
     const nan = [_]f32{std.math.nan(f32)};
     const tensors = [_]Tensor{.{ .name = "language_model.x.lora_A.weight", .data = &nan, .shape = &shape }};
@@ -361,6 +364,7 @@ test "EG2 checkpoint validates snapshot before publication" {
 }
 
 test "EG2 checkpoint cancellation publishes nothing" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Cancel = struct {
         fn check(_: ?*anyopaque) !void {
             return error.Cancelled;
@@ -379,3 +383,5 @@ test "EG2 checkpoint cancellation publishes nothing" {
     try std.testing.expectError(error.Cancelled, saveAtomic(allocator, path, testState(), &tensors, 1024, .{ .check_fn = Cancel.check }));
     try std.testing.expectError(error.FileNotFound, compat.cwd().access(compat.io(), path, .{}));
 }
+
+const built_architectures = @import("../architectures/built.zig");

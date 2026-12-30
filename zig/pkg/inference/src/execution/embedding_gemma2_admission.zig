@@ -96,6 +96,7 @@ pub fn textCohort(lengths: []const usize, dimensions: usize, compact: bool) erro
 }
 
 test "prepared text cohorts share packet geometry and reserve their actual compact or padded rows" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const compact = try textCohort(&.{ 32, 48 }, 128, true);
     const padded = try textCohort(&.{ 32, 48 }, 128, false);
     try std.testing.expectEqual(@as(usize, 48), compact.padded_sequence);
@@ -113,6 +114,7 @@ test "prepared text cohorts share packet geometry and reserve their actual compa
 }
 
 test "compact text cohorts take a request's short texts in one forward" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const short: [40]usize = @splat(14);
     try std.testing.expectEqual(@as(usize, 32), cohortCount(&short, 32, true));
     try std.testing.expectEqual(@as(usize, 4), cohortCount(&short, 4, true));
@@ -123,6 +125,7 @@ test "compact text cohorts take a request's short texts in one forward" {
 }
 
 test "admission native text groups use token rows within the default CPU scratch envelope" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const memory = @import("../runtime/tier/memory.zig");
     const MiB = 1024 * 1024;
     var controller: memory.AdmissionController = .{};
@@ -144,3 +147,5 @@ test "admission native text groups use token rows within the default CPU scratch
     try std.testing.expectError(error.ResourceLimitExceeded, controller.tryAcquire(.cpu, limits, try admission.estimateRequest(try nativeTextEncoderRequest(4096, 8192, 768), &.{}), false));
     try std.testing.expectError(error.ResourceLimitExceeded, textEncoderWorkspace(std.math.maxInt(usize)));
 }
+
+const built_architectures = @import("../architectures/built.zig");

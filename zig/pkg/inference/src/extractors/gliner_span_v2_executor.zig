@@ -106,6 +106,7 @@ fn spanExtractionProfile(options: Options) ?SpanExtractionProfile {
 }
 
 test "span extraction requires an explicit profile and keeps generic windows opt in" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var request = try wire.parseJson(a,
         \\{"schema_version":2,"model":"m","schema":{"entities":["person"]},"inputs":[{"content":"Ada"}]}
@@ -880,6 +881,7 @@ pub fn maxPlannedSequenceTokens(request_plan: *const Plan) usize {
 }
 
 test "gliner span v2 device scratch bound covers a large 512-token sequence" {
+    try built_architectures.skipUnless(.gliner);
     const large = deberta_mod.Config{ .hidden_size = 1024, .num_hidden_layers = 24, .num_attention_heads = 16, .intermediate_size = 4096 };
     const bytes = try deviceScratchUpperBound(.{ .deberta = large }, 512);
     // Materialized 16-head 512x512 scores alone are 16 MiB per matrix.
@@ -888,6 +890,7 @@ test "gliner span v2 device scratch bound covers a large 512-token sequence" {
 }
 
 test "PII span scratch includes width-eight construction scoring and readback" {
+    try built_architectures.skipUnless(.gliner);
     const config = EncoderConfig{ .deberta = .{
         .hidden_size = 768,
         .num_hidden_layers = 12,
@@ -910,12 +913,14 @@ test "PII span scratch includes width-eight construction scoring and readback" {
 }
 
 test "PII span scratch rejects unsupported geometry and checked overflow" {
+    try built_architectures.skipUnless(.gliner);
     const config = EncoderConfig{ .deberta = .{} };
     try std.testing.expectError(error.InvalidExtractionInput, spanExtractionDeviceScratchUpperBound(config, .{ .tokens = 32, .words = 8, .labels = 4, .max_width = 7 }));
     try std.testing.expectError(error.ResourceLimitExceeded, spanExtractionDeviceScratchUpperBound(config, .{ .tokens = 32, .words = std.math.maxInt(usize), .labels = 4 }));
 }
 
 test "gliner span v2 preserves DeBERTa 512 ceiling and admits Decide 1B context with bounded scratch" {
+    try built_architectures.skipUnless(.gliner);
     const deberta = EncoderConfig{ .deberta = .{ .max_position_embeddings = 512 } };
     const modern = EncoderConfig{ .modern_bert = .{
         .vocab_size = 50378,
@@ -1098,6 +1103,7 @@ pub fn classificationBatchItems(request: *const wire.Request, request_plan: *con
 }
 
 test "GLiNER Decide Metal classification batches respect padded token admission" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var request = try wire.parseJson(a,
         \\{"schema_version":2,"model":"m","schema":{"classifications":[{"name":"intent","labels":["sales","support"]}]},"inputs":[{"content":"a"},{"content":"b"},{"content":"c"},{"content":"d"},{"content":"e"},{"content":"f"},{"content":"g"},{"content":"h"}]}
@@ -1118,6 +1124,7 @@ test "GLiNER Decide Metal classification batches respect padded token admission"
 }
 
 test "gliner span v2 batch admission preserves serial scratch for split tasks" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var request = try wire.parseJson(a,
         \\{"schema_version":2,"model":"m","schema":{"classifications":[{"name":"intent","labels":["sales","support"]}]},"inputs":[{"content":"Help"},{"content":"Buy"}]}
@@ -1287,6 +1294,7 @@ pub fn execute(cb: *const compute.ComputeBackend, allocator: Allocator, config: 
 }
 
 test "gliner span v2 task split is greedy, contiguous and never splits an unreachable budget" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     // Prompt length = text + sum of task costs.
     const Costs = struct {
@@ -1321,6 +1329,7 @@ test "gliner span v2 task split is greedy, contiguous and never splits an unreac
 }
 
 test "gliner span v2 preflight accepts classification and rejects span tasks" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var ok = try wire.parseJson(a,
         \\{"schema_version":2,"model":"decide","schema":{"classifications":[{"name":"intent","labels":["a","b"]}]},"inputs":[{"content":"x"}]}
@@ -1499,11 +1508,13 @@ fn testDecideParity(directory: []const u8, backend: enum { native, metal, cuda }
 }
 
 test "gliner span v2 GLiNER2.5-Decide native parity" {
+    try built_architectures.skipUnless(.gliner);
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_DECIDE_MODEL_DIR") orelse @import("antfly_platform").env.getenv("ANTFLY_GLINER_DECIDE_MODEL") orelse return error.SkipZigTest;
     try testDecideParity(directory, .native, 2e-3);
 }
 
 test "gliner span v2 GLiNER2.5-Decide Metal parity" {
+    try built_architectures.skipUnless(.gliner);
     if (!@import("build_options").enable_metal) return error.SkipZigTest;
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_DECIDE_MODEL_DIR") orelse @import("antfly_platform").env.getenv("ANTFLY_GLINER_DECIDE_MODEL") orelse return error.SkipZigTest;
     try testDecideParity(directory, .metal, 5e-3);
@@ -1512,6 +1523,7 @@ test "gliner span v2 GLiNER2.5-Decide Metal parity" {
 // Span head + CountLSTM v1 parity on upstream's exact entity inputs, which
 // isolates the head from the legacy entity pipeline's prompt construction.
 test "gliner span v2 GLiNER2.5-Decide CountLSTM v1 entity head parity" {
+    try built_architectures.skipUnless(.gliner);
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_DECIDE_MODEL_DIR") orelse @import("antfly_platform").env.getenv("ANTFLY_GLINER_DECIDE_MODEL") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     const factory = @import("../architectures/session_factory.zig");
@@ -1564,11 +1576,13 @@ test "gliner span v2 GLiNER2.5-Decide CountLSTM v1 entity head parity" {
 }
 
 test "gliner span v2 GLiNER2.5-Decide Q8_0 bundle native parity" {
+    try built_architectures.skipUnless(.gliner);
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_DECIDE_Q8_BUNDLE_DIR") orelse return error.SkipZigTest;
     try testDecideParity(directory, .native, 5e-2);
 }
 
 test "gliner span v2 GLiNER2.5-Decide Q8_0 bundle Metal parity" {
+    try built_architectures.skipUnless(.gliner);
     if (!@import("build_options").enable_metal) return error.SkipZigTest;
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_DECIDE_Q8_BUNDLE_DIR") orelse return error.SkipZigTest;
     // Q8_0 encoder weights: decisions must match exactly; probabilities and
@@ -1578,6 +1592,7 @@ test "gliner span v2 GLiNER2.5-Decide Q8_0 bundle Metal parity" {
 
 // Warm Metal latency breakdown: ANTFLY_GLINER25_DECIDE_BENCH=1 plus the model dir.
 test "gliner span v2 GLiNER2.5-Decide Metal latency profile" {
+    try built_architectures.skipUnless(.gliner);
     if (!@import("build_options").enable_metal) return error.SkipZigTest;
     const env = @import("antfly_platform").env;
     const directory = env.getenv("ANTFLY_GLINER25_DECIDE_MODEL_DIR") orelse return error.SkipZigTest;
@@ -1680,6 +1695,7 @@ test "gliner span v2 GLiNER2.5-Decide Metal latency profile" {
 }
 
 test "gliner span v2 GLiNER2.5-Decide splits an over-budget prompt across sequences" {
+    try built_architectures.skipUnless(.gliner);
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_DECIDE_MODEL_DIR") orelse @import("antfly_platform").env.getenv("ANTFLY_GLINER_DECIDE_MODEL") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     const factory = @import("../architectures/session_factory.zig");
@@ -1752,6 +1768,7 @@ test "gliner span v2 GLiNER2.5-Decide splits an over-budget prompt across sequen
 }
 
 test "gliner span v2 GLiNER2.5-Decide execute serves the wire response and enforces limits" {
+    try built_architectures.skipUnless(.gliner);
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER25_DECIDE_MODEL_DIR") orelse @import("antfly_platform").env.getenv("ANTFLY_GLINER_DECIDE_MODEL") orelse return error.SkipZigTest;
     const a = std.testing.allocator;
     const factory = @import("../architectures/session_factory.zig");
@@ -1822,6 +1839,7 @@ fn expectExecuteError(expected: anyerror, result: anyerror![]u8) !void {
 }
 
 test "decide typed envelope retains schema and text admission limits" {
+    try built_architectures.skipUnless(.gliner);
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1839,18 +1857,21 @@ test "decide typed envelope retains schema and text admission limits" {
 }
 
 test "gliner span v2 GLiNER2.5-Decide CUDA classification oracle parity" {
+    try built_architectures.skipUnless(.gliner);
     if (!@import("build_options").enable_cuda) return error.SkipZigTest;
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER_DECIDE_MODEL") orelse return error.SkipZigTest;
     try testDecideParity(directory, .cuda, 2e-3);
 }
 
 test "gliner span v2 GLiNER2.5-Decide Q8 CUDA classification oracle parity" {
+    try built_architectures.skipUnless(.gliner);
     if (!@import("build_options").enable_cuda) return error.SkipZigTest;
     const directory = @import("antfly_platform").env.getenv("ANTFLY_GLINER_DECIDE_Q8_MODEL") orelse return error.SkipZigTest;
     try testDecideParity(directory, .cuda, 5e-2);
 }
 
 test "gliner specialty profiles restrict tasks and preserve overlap omission" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var pii = try wire.parseJson(a,
         \\{"schema_version":2,"model":"pii","schema":{"entities":["email","name"]},"inputs":[{"content":"a@example.com"}]}
@@ -1918,6 +1939,7 @@ const CountingTokenizer = struct {
 };
 
 test "gliner span v2 diagnostics count split sequences and request tokens without model execution" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var tokenizer = CountingTokenizer{};
     var request = try wire.parseJson(a,
@@ -1936,6 +1958,7 @@ test "gliner span v2 diagnostics count split sequences and request tokens withou
 }
 
 test "gliner span v2 partial request diagnostics include prior inputs and flag unencoded suffixes" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var tokenizer = CountingTokenizer{};
     var request = try wire.parseJson(a,
@@ -1958,6 +1981,7 @@ test "gliner span v2 partial request diagnostics include prior inputs and flag u
 }
 
 test "gliner span v2 window admission rejects oversized examples once and recovers" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var json: std.ArrayList(u8) = .empty;
     defer json.deinit(a);
@@ -2003,6 +2027,7 @@ test "gliner span v2 window admission rejects oversized examples once and recove
 }
 
 test "gliner span v2 window retries can advance one source word" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var request = try wire.parseJson(a,
         \\{"schema_version":2,"model":"decide","schema":{"classifications":[{"name":"kind","labels":["yes","no"]}]},"inputs":[{"content":"aaaaaaaa bbbbbbbb."}],"options":{"long_document":{"mode":"window"}}}
@@ -2036,6 +2061,7 @@ test "gliner span v2 window retries can advance one source word" {
 }
 
 test "gliner span v2 disabled task splitting prepares only the composed prompt" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var request = try wire.parseJson(a,
         \\{"schema_version":2,"model":"guard","schema":{"classifications":[{"name":"one","labels":["yes","no"]},{"name":"two","labels":["yes","no"]},{"name":"three","labels":["yes","no"]},{"name":"four","labels":["yes","no"]},{"name":"five","labels":["yes","no"]},{"name":"six","labels":["yes","no"]}]},"inputs":[{"content":"hello world"}]}
@@ -2113,6 +2139,7 @@ test "gliner span v2 disabled task splitting prepares only the composed prompt" 
 }
 
 test "gliner specialty scratch reserves prepared span geometry and every physical classification row" {
+    try built_architectures.skipUnless(.gliner);
     const a = std.testing.allocator;
     var pii = try wire.parseJson(a,
         \\{"schema_version":2,"model":"pii","schema":{"entities":["name"]},"inputs":[{"content":"x"}]}
@@ -2166,3 +2193,5 @@ test "gliner specialty scratch reserves prepared span geometry and every physica
     const generic = try plannedDeviceScratchUpperBound(config, &guard, &request_plan, .{});
     try std.testing.expectEqual(generic + specialty_qualification.cuda_matmul_workspace_bytes, serial);
 }
+
+const built_architectures = @import("../architectures/built.zig");

@@ -400,6 +400,7 @@ fn verifiedRows(proposed: []const u32, choices: []const u32) usize {
 }
 
 test "Qwen4 prompt lookup replay consumes the anchor and matching inputs only" {
+    try built_architectures.skipUnless(.qwen4);
     const proposal = [_]u32{ 3, 4, 5 };
     try std.testing.expectEqual(1, verifiedRows(&proposal, &.{ 0, 4, 5, 6 }));
     try std.testing.expectEqual(2, verifiedRows(&proposal, &.{ 3, 0, 5, 6 }));
@@ -707,6 +708,7 @@ fn finishResult(allocator: std.mem.Allocator, output: *std.ArrayList(u8), though
 }
 
 test "Qwen4 result releases each transferred buffer on allocation failure" {
+    try built_architectures.skipUnless(.qwen4);
     const Case = struct {
         fn check(a: std.mem.Allocator) !void {
             var output: std.ArrayList(u8) = .empty;
@@ -729,3 +731,5 @@ test "Qwen4 result releases each transferred buffer on allocation failure" {
     var no_remap = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
     try platform.allocator.checkAllAllocationFailures(no_remap.allocator(), Case.check, .{});
 }
+
+const built_architectures = @import("built.zig");

@@ -8152,6 +8152,8 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .moeLinearNoBiasPair = null,
     .moeScatterAdd = null,
     .moeSelectRoutes = null,
+    .moeSelectRoutesTensor = &moeSelectRoutesTensorOp,
+    .moeRoutedExperts = &moeRoutedExpertsOp,
     .layerNorm = &layerNormOp,
     .layerNormConsumeInput = &layerNormConsumeInputOp,
     .layerNormBackward = &layerNormBackwardOp,
@@ -12833,6 +12835,110 @@ fn mulMatIdOp(ctx: *anyopaque, request: *const ops.MulMatIdRequest) anyerror!?CT
     return try self.makeBuf(out, true);
 }
 
+/// Routes of each logits row (`lib/tile` `route_select`, the selection the
+/// Metal and CUDA selectors render), the per-expert scale folded into the
+/// weights as on CUDA.
+fn moeSelectRoutesTensorOp(ctx: *anyopaque, request: *const ops.MoeSelectRoutesTensorRequest) anyerror!?ops.MoeRoutes {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    const k = request.top_k;
+    if (request.total == 0 or k == 0 or k > 8 or k > request.num_experts or
+        (request.scoring == .biased_sigmoid and request.route_bias == null) or
+        (request.bf16_logits and request.scoring != .softmax)) return null;
+    const logits = try getDataChecked(request.router_logits);
+    if (logits.len < request.total * request.num_experts) return error.InvalidShape;
+    const bias: []const f32 = if (request.route_bias) |b| try getDataChecked(b) else &.{};
+    if (request.route_bias != null and bias.len < request.num_experts) return error.InvalidShape;
+    const scale: ?[]const f32 = if (request.expert_scale) |sc| try getDataChecked(sc) else null;
+    if (scale) |values| if (values.len < request.num_experts) return error.InvalidShape;
+    const routes = request.total * k;
+    const ids = try self.allocator.alloc(i32, routes);
+    defer self.allocator.free(ids);
+    const weights = try self.allocator.alloc(f32, routes);
+    errdefer self.allocator.free(weights);
+    const scoring: @import("antfly_tile").route_select.Scoring = switch (request.scoring) {
+        .softmax => .softmax,
+        .biased_sigmoid => .biased_sigmoid,
+    };
+    for (0..request.total) |row| {
+        var row_ids: [8]u32 = undefined;
+        var row_weights: [8]f32 = undefined;
+        @import("antfly_tile").route_select.referenceLogits(scoring, request.bf16_logits, logits[row * request.num_experts ..][0..request.num_experts], bias, request.router_logit_scale, request.route_scale, k, row_ids[0..k], row_weights[0..k]);
+        for (0..k) |slot| {
+            const expert = row_ids[slot];
+            ids[row * k + slot] = @intCast(expert);
+            weights[row * k + slot] = row_weights[slot] * (if (scale) |values| values[expert] else 1.0);
+        }
+    }
+    const ids_ct = (try fromInt32ShapeOp(ctx, ids, &.{ @intCast(request.total), @intCast(k) })) orelse return error.InvalidShape;
+    errdefer freeTensor(ctx, ids_ct);
+    return .{ .ids = ids_ct, .weights = try self.makeOwnedBuf(weights) };
+}
+
+/// Routed experts over packed expert banks: each route's input row through
+/// gate and up (`mulMatId`, the expert projections the host-routed MoE
+/// uses), the gated activation, down per route, then each token's sum over
+/// its routes in route order. Route weights already carry any per-expert
+/// scale.
+fn moeRoutedExpertsOp(ctx: *anyopaque, request: *const ops.MoeRoutedExpertsRequest) anyerror!?CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    if (request.block_scaled_format != null or request.packed_gate_up) return null;
+    const activate: *const fn (*anyopaque, CT) anyerror!CT = switch (request.activation) {
+        .silu => &siluOp,
+        .gelu => &geluOp,
+        .gelu_new => &geluNewOp,
+        else => return null,
+    };
+    const k = request.top_k;
+    const routes = request.total * k;
+    if (routes == 0 or k > 8) return null;
+    const route_ids = try getDataChecked(request.route_ids);
+    const route_weights = try getDataChecked(request.route_weights);
+    const input = try getDataChecked(request.input);
+    if (route_ids.len != routes or route_weights.len != routes or input.len < request.total * request.hidden_size) return error.InvalidShape;
+    const expert_ids = try self.allocator.alloc(u32, routes);
+    defer self.allocator.free(expert_ids);
+    for (expert_ids, route_ids) |*id, value| {
+        if (!(value >= 0) or value >= @as(f32, @floatFromInt(request.num_experts))) return error.InvalidPackedExpertTensor;
+        id.* = @intFromFloat(value);
+    }
+    const repeated = try self.allocator.alloc(f32, routes * request.hidden_size);
+    var repeated_live = true;
+    errdefer if (repeated_live) self.allocator.free(repeated);
+    for (0..routes) |route| @memcpy(repeated[route * request.hidden_size ..][0..request.hidden_size], input[(route / k) * request.hidden_size ..][0..request.hidden_size]);
+    repeated_live = false;
+    const rows = try self.makeOwnedBuf(repeated);
+    defer freeTensor(ctx, rows);
+    const project = struct {
+        fn run(c: *anyopaque, x: CT, ids: []const u32, weight: CT, n: usize, in_dim: usize, out_dim: usize) !CT {
+            return (try mulMatIdOp(c, &.{ .input = x, .expert_ids = ids, .weight = weight, .rows = n, .in_dim = in_dim, .out_dim = out_dim })) orelse error.UnsupportedOperation;
+        }
+    }.run;
+    const gate = try project(ctx, rows, expert_ids, request.w1, routes, request.hidden_size, request.inter_size);
+    defer freeTensor(ctx, gate);
+    const up = try project(ctx, rows, expert_ids, request.w3, routes, request.hidden_size, request.inter_size);
+    defer freeTensor(ctx, up);
+    const activated = try activate(ctx, gate);
+    defer freeTensor(ctx, activated);
+    const gated = try multiplyOp(ctx, activated, up);
+    defer freeTensor(ctx, gated);
+    const down = try project(ctx, gated, expert_ids, request.w2, routes, request.inter_size, request.hidden_size);
+    defer freeTensor(ctx, down);
+    const down_values = try getDataChecked(down);
+    if (down_values.len < routes * request.hidden_size) return error.UnexpectedOutputShape;
+    const out = try self.allocator.alloc(f32, request.total * request.hidden_size);
+    errdefer self.allocator.free(out);
+    for (0..request.total) |row| {
+        const dst = out[row * request.hidden_size ..][0..request.hidden_size];
+        @memset(dst, 0);
+        for (0..k) |slot| {
+            const route = row * k + slot;
+            const weight = route_weights[route];
+            for (dst, down_values[route * request.hidden_size ..][0..request.hidden_size]) |*value, projected| value.* += projected * weight;
+        }
+    }
+    return try self.makeOwnedBuf(out);
+}
+
 fn linearPairOp(
     ctx: *anyopaque,
     input: CT,
@@ -13802,7 +13908,7 @@ fn linearNoBiasQuantizedPairWithWorkspace(
                 };
                 const q8_block_size: usize = 292;
                 const q_input_len = rows * row_blocks * q8_block_size;
-                // quant-kernel-codegen:begin CPU activation linearNoBiasQuantizedPair pipeline 1
+                // tile-codegen:begin quant_cpu.activation_linearNoBiasQuantizedPair_pipeline_1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
                 if (activation_workspace) |q_input| {
                     if (q_input.len != q_input_len) return error.InvalidAssignedHostWorkspace;
                     try runPreparedKBlockPairActivation(io, input, q_input, storage_a, storage_b, output_a, output_b, rows, in_dim, out_dim, known);
@@ -13817,7 +13923,7 @@ fn linearNoBiasQuantizedPairWithWorkspace(
                     noteNativeQuantPhase(.q8k_activation_alloc, alloc_start);
                     try runPreparedKBlockPairActivation(io, input, q_input, storage_a, storage_b, output_a, output_b, rows, in_dim, out_dim, known);
                 }
-                // quant-kernel-codegen:end CPU activation linearNoBiasQuantizedPair pipeline 1
+                // tile-codegen:end quant_cpu.activation_linearNoBiasQuantizedPair_pipeline_1 family
                 noteNativeQuantOuterDispatch(.q4_q5_k_q8k_activation_pair, .successful_return);
                 return true;
             }
@@ -13837,7 +13943,7 @@ fn linearNoBiasQuantizedPairWithWorkspace(
                 const use_panel16 = q6KPanel16GroupedEnabledForShape(rows, out_dim, row_blocks, 2);
                 const panel16_a = if (use_panel16) storage_a.preparedBytes(.panel16) else null;
                 const panel16_b = if (use_panel16) storage_b.preparedBytes(.panel16) else null;
-                // quant-kernel-codegen:begin CPU activation linearNoBiasQuantizedPair pipeline 2
+                // tile-codegen:begin quant_cpu.activation_linearNoBiasQuantizedPair_pipeline_2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
                 if (q_input_len <= q8_k_activation_stack_max_bytes) {
                     var q_input_buf: [q8_k_activation_stack_max_bytes]u8 = undefined;
                     const q_input = q_input_buf[0..q_input_len];
@@ -13855,7 +13961,7 @@ fn linearNoBiasQuantizedPairWithWorkspace(
                     noteNativeQuantPhase(.q8k_activation_quant, quant_start);
                     try linearKPreparedQ8KActivationPairDispatch(true, io, q_input, storage_a.preparedBytes(.row_major_blocks).?, storage_a.preparedBytes(.panel4), storage_a.preparedBytes(.panel8), panel16_a, output_a, storage_b.preparedBytes(.row_major_blocks).?, storage_b.preparedBytes(.panel4), storage_b.preparedBytes(.panel8), panel16_b, output_b, rows, in_dim, out_dim, null);
                 }
-                // quant-kernel-codegen:end CPU activation linearNoBiasQuantizedPair pipeline 2
+                // tile-codegen:end quant_cpu.activation_linearNoBiasQuantizedPair_pipeline_2 family
                 return true;
             }
             try linearNoBiasQ6KPrepared(io, input, storage_a.preparedBytes(.row_major_blocks).?, output_a, rows, in_dim, out_dim);
@@ -14235,7 +14341,7 @@ fn linearQuantizedTripleWithCleanup(
             if (usePreparedKBlockQ8KActivation(storage_a.tensor_type.known, rows, out_dim, row_blocks) or (use_packed_qkv_panel16 and packed_qkv_blocks != null)) {
                 const q8_block_size: usize = 292;
                 const q_input_len = rows * row_blocks * q8_block_size;
-                // quant-kernel-codegen:begin CPU activation linearQuantizedTriple pipeline 1
+                // tile-codegen:begin quant_cpu.activation_linearQuantizedTriple_pipeline_1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
                 if (q_input_len <= q8_k_activation_stack_max_bytes) {
                     var q_input_buf: [q8_k_activation_stack_max_bytes]u8 = undefined;
                     const q_input = q_input_buf[0..q_input_len];
@@ -14271,7 +14377,7 @@ fn linearQuantizedTripleWithCleanup(
                         if (bias_c) |bias| addLinearBiasRows(output_c, bias, rows, out_dim);
                     }
                 }
-                // quant-kernel-codegen:end CPU activation linearQuantizedTriple pipeline 1
+                // tile-codegen:end quant_cpu.activation_linearQuantizedTriple_pipeline_1 family
                 noteNativeQuantOuterDispatch(.q4_q5_k_q8k_activation_triple, .successful_return);
                 return true;
             }
@@ -14314,7 +14420,7 @@ fn linearQuantizedTripleWithCleanup(
                 const panel16_a = if (use_panel16) storage_a.preparedBytes(.panel16) else null;
                 const panel16_b = if (use_panel16) storage_b.preparedBytes(.panel16) else null;
                 const panel16_c = if (use_panel16) storage_c.preparedBytes(.panel16) else null;
-                // quant-kernel-codegen:begin CPU activation linearQuantizedTriple pipeline 2
+                // tile-codegen:begin quant_cpu.activation_linearQuantizedTriple_pipeline_2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
                 if (q_input_len <= q8_k_activation_stack_max_bytes) {
                     var q_input_buf: [q8_k_activation_stack_max_bytes]u8 = undefined;
                     const q_input = q_input_buf[0..q_input_len];
@@ -14332,7 +14438,7 @@ fn linearQuantizedTripleWithCleanup(
                     noteNativeQuantPhase(.q8k_activation_quant, quant_start);
                     try linearKPreparedQ8KActivationTripleDispatch(true, io, q_input, storage_a.preparedBytes(.row_major_blocks).?, storage_a.preparedBytes(.panel4), storage_a.preparedBytes(.panel8), panel16_a, null, output_a, storage_b.preparedBytes(.row_major_blocks).?, storage_b.preparedBytes(.panel4), storage_b.preparedBytes(.panel8), panel16_b, null, output_b, storage_c.preparedBytes(.row_major_blocks).?, storage_c.preparedBytes(.panel4), storage_c.preparedBytes(.panel8), panel16_c, null, false, null, output_c, rows, in_dim, out_dim, null);
                 }
-                // quant-kernel-codegen:end CPU activation linearQuantizedTriple pipeline 2
+                // tile-codegen:end quant_cpu.activation_linearQuantizedTriple_pipeline_2 family
                 if (bias_a) |bias| addLinearBiasRows(output_a, bias, rows, out_dim);
                 if (bias_b) |bias| addLinearBiasRows(output_b, bias, rows, out_dim);
                 if (bias_c) |bias| addLinearBiasRows(output_c, bias, rows, out_dim);
@@ -16794,7 +16900,7 @@ fn quantizedLinearPairWorker(ctx: *QuantizedLinearPairWorkerCtx) void {
     ctx.err = null;
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearNoBiasKPreparedParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearNoBiasKPreparedParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearNoBiasKPreparedParallel(
     comptime kind: gguf_tensor_types.KnownTensorType,
     io: ?std.Io,
@@ -16883,7 +16989,7 @@ fn linearNoBiasKPreparedParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearNoBiasKPreparedParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearNoBiasKPreparedParallel family
 
 fn linearNoBiasQ4KPreparedParallel(
     io: ?std.Io,
@@ -16909,7 +17015,7 @@ fn linearNoBiasQ6KPreparedParallel(
     return linearNoBiasKPreparedParallel(.Q6_K, io, input, prepared_blocks, output, rows, in_dim, out_dim);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearQ4KPreparedTripleParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearQ4KPreparedTripleParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ4KPreparedTripleParallel(
     io: ?std.Io,
     input: []const f32,
@@ -17018,7 +17124,7 @@ fn linearQ4KPreparedTripleParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearQ4KPreparedTripleParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearQ4KPreparedTripleParallel family
 
 // Adapter that turns the format-specialized prepared worker into a
 // `pool.Job.fn_ptr` (`fn(*anyopaque) void`).  Defining one tiny adapter
@@ -17047,7 +17153,7 @@ fn genericQuantPairDotFn(
     };
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearNoBiasQuantizedGenericParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearNoBiasQuantizedGenericParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearNoBiasQuantizedGenericParallel(
     io: ?std.Io,
     input: []const f32,
@@ -17144,13 +17250,13 @@ fn linearNoBiasQuantizedGenericParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearNoBiasQuantizedGenericParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearNoBiasQuantizedGenericParallel family
 
 fn quantizedLinearWorkerJob(raw: *anyopaque) void {
     quantizedLinearWorker(@ptrCast(@alignCast(raw)));
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearNoBiasQuantizedGenericPairParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearNoBiasQuantizedGenericPairParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearNoBiasQuantizedGenericPairParallel(
     io: ?std.Io,
     input: []const f32,
@@ -17256,7 +17362,7 @@ fn linearNoBiasQuantizedGenericPairParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearNoBiasQuantizedGenericPairParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearNoBiasQuantizedGenericPairParallel family
 
 fn quantizedLinearPairWorkerJob(raw: *anyopaque) void {
     quantizedLinearPairWorker(@ptrCast(@alignCast(raw)));
@@ -17744,7 +17850,7 @@ fn linearNoBiasQ4Q5KPreparedPanel(
     }
 }
 
-// quant-kernel-codegen:begin CPU Q4 triple processQ4KTripleRowSingle
+// tile-codegen:begin quant_cpu.Q4_triple_processQ4KTripleRowSingle family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn processQ4KTripleRowSingle(
     input: []const f32,
     prepared_blocks_a: []const u8,
@@ -17856,9 +17962,9 @@ fn processQ4KTripleRowSingle(
         out_c[o] = acc_c + optionalLinearBiasAt(bias_c, o);
     }
 }
-// quant-kernel-codegen:end CPU Q4 triple processQ4KTripleRowSingle
+// tile-codegen:end quant_cpu.Q4_triple_processQ4KTripleRowSingle family
 
-// quant-kernel-codegen:begin CPU Q4 triple processQ4KTripleRowPair
+// tile-codegen:begin quant_cpu.Q4_triple_processQ4KTripleRowPair family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn processQ4KTripleRowPair(
     input: []const f32,
     prepared_blocks_a: []const u8,
@@ -18066,7 +18172,7 @@ fn processQ4KTripleRowPair(
         out_c_r1[o] = acc_c_r1 + bias_c_value;
     }
 }
-// quant-kernel-codegen:end CPU Q4 triple processQ4KTripleRowPair
+// tile-codegen:end quant_cpu.Q4_triple_processQ4KTripleRowPair family
 
 fn linearNoBiasPackedQ4KPrepared(
     input: []const f32,
@@ -18740,7 +18846,7 @@ fn dotI8I8Block16(q_input: *const [16]u8, q_weight: *const [16]u8) i32 {
     return @reduce(.Add, acc);
 }
 
-// quant-kernel-codegen:begin CPU integer dot dotI8I8Block4_16
+// tile-codegen:begin quant_cpu.integer_dot_dotI8I8Block4_16 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn dotI8I8Block4_16(
     q_input: *const [16]u8,
     q_weight0: *const [16]u8,
@@ -18750,9 +18856,9 @@ fn dotI8I8Block4_16(
 ) struct { i32, i32, i32, i32 } {
     return integerDotTile(struct { i32, i32, i32, i32 }, 1, 4, 16, native_aarch64_dotprod, .{q_input}, .{ q_weight0, q_weight1, q_weight2, q_weight3 });
 }
-// quant-kernel-codegen:end CPU integer dot dotI8I8Block4_16
+// tile-codegen:end quant_cpu.integer_dot_dotI8I8Block4_16 family
 
-// quant-kernel-codegen:begin CPU integer dot dotI8I8Block8_16Vec
+// tile-codegen:begin quant_cpu.integer_dot_dotI8I8Block8_16Vec family (do not edit; run: zig build tile-kernel-codegen -- --write)
 inline fn dotI8I8Block8_16Vec(
     q_input: *const [16]u8,
     q_weight0: *const [16]u8,
@@ -18766,7 +18872,7 @@ inline fn dotI8I8Block8_16Vec(
 ) I32x8 {
     return integerDotTile(I32x8, 1, 8, 16, native_aarch64_dotprod, .{q_input}, .{ q_weight0, q_weight1, q_weight2, q_weight3, q_weight4, q_weight5, q_weight6, q_weight7 });
 }
-// quant-kernel-codegen:end CPU integer dot dotI8I8Block8_16Vec
+// tile-codegen:end quant_cpu.integer_dot_dotI8I8Block8_16Vec family
 
 inline fn dotI8I8Block8ContiguousVec16(
     q_input: *const [16]u8,
@@ -18881,7 +18987,7 @@ inline fn dotI8I8Block8MR4RowsContiguousVec16(
     );
 }
 
-// quant-kernel-codegen:begin CPU integer dot dotI8I8Block4MR2_16
+// tile-codegen:begin quant_cpu.integer_dot_dotI8I8Block4MR2_16 family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn dotI8I8Block4MR2_16(
     q_input_r0: *const [16]u8,
     q_input_r1: *const [16]u8,
@@ -18892,7 +18998,7 @@ fn dotI8I8Block4MR2_16(
 ) struct { i32, i32, i32, i32, i32, i32, i32, i32 } {
     return integerDotTile(struct { i32, i32, i32, i32, i32, i32, i32, i32 }, 2, 4, 16, native_aarch64_dotprod, .{ q_input_r0, q_input_r1 }, .{ q_weight0, q_weight1, q_weight2, q_weight3 });
 }
-// quant-kernel-codegen:end CPU integer dot dotI8I8Block4MR2_16
+// tile-codegen:end quant_cpu.integer_dot_dotI8I8Block4MR2_16 family
 
 fn dotI8I8Block4(
     q_input: *const [32]u8,
@@ -18945,7 +19051,7 @@ inline fn dotI8I8Block8ContiguousVec(
     ));
 }
 
-// quant-kernel-codegen:begin CPU integer dot dotI8I8Block4Portable
+// tile-codegen:begin quant_cpu.integer_dot_dotI8I8Block4Portable family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn dotI8I8Block4Portable(
     q_input: *const [32]u8,
     q_weight0: *const [32]u8,
@@ -18955,9 +19061,9 @@ fn dotI8I8Block4Portable(
 ) struct { i32, i32, i32, i32 } {
     return integerDotTile(struct { i32, i32, i32, i32 }, 1, 4, 32, false, .{q_input}, .{ q_weight0, q_weight1, q_weight2, q_weight3 });
 }
-// quant-kernel-codegen:end CPU integer dot dotI8I8Block4Portable
+// tile-codegen:end quant_cpu.integer_dot_dotI8I8Block4Portable family
 
-// quant-kernel-codegen:begin CPU integer dot dotI8I8Block4Aarch64Sdot
+// tile-codegen:begin quant_cpu.integer_dot_dotI8I8Block4Aarch64Sdot family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn dotI8I8Block4Aarch64Sdot(
     q_input: *const [32]u8,
     q_weight0: *const [32]u8,
@@ -18967,7 +19073,7 @@ fn dotI8I8Block4Aarch64Sdot(
 ) struct { i32, i32, i32, i32 } {
     return integerDotTile(struct { i32, i32, i32, i32 }, 1, 4, 32, true, .{q_input}, .{ q_weight0, q_weight1, q_weight2, q_weight3 });
 }
-// quant-kernel-codegen:end CPU integer dot dotI8I8Block4Aarch64Sdot
+// tile-codegen:end quant_cpu.integer_dot_dotI8I8Block4Aarch64Sdot family
 
 fn dotI8I8Block4MR2(
     q_input_r0: *const [32]u8,
@@ -19165,7 +19271,7 @@ inline fn dotI8I8Block8MR4RowsContiguousVec(
     );
 }
 
-// quant-kernel-codegen:begin CPU integer dot dotI8I8Block4MR2Portable
+// tile-codegen:begin quant_cpu.integer_dot_dotI8I8Block4MR2Portable family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn dotI8I8Block4MR2Portable(
     q_input_r0: *const [32]u8,
     q_input_r1: *const [32]u8,
@@ -19176,9 +19282,9 @@ fn dotI8I8Block4MR2Portable(
 ) struct { i32, i32, i32, i32, i32, i32, i32, i32 } {
     return integerDotTile(struct { i32, i32, i32, i32, i32, i32, i32, i32 }, 2, 4, 32, false, .{ q_input_r0, q_input_r1 }, .{ q_weight0, q_weight1, q_weight2, q_weight3 });
 }
-// quant-kernel-codegen:end CPU integer dot dotI8I8Block4MR2Portable
+// tile-codegen:end quant_cpu.integer_dot_dotI8I8Block4MR2Portable family
 
-// quant-kernel-codegen:begin CPU integer dot dotI8I8Block8MR2Aarch64Sdot
+// tile-codegen:begin quant_cpu.integer_dot_dotI8I8Block8MR2Aarch64Sdot family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn dotI8I8Block8MR2Aarch64Sdot(
     q_input_r0: *const [32]u8,
     q_input_r1: *const [32]u8,
@@ -19193,9 +19299,9 @@ fn dotI8I8Block8MR2Aarch64Sdot(
 ) [16]i32 {
     return integerDotTile([16]i32, 2, 8, 32, true, .{ q_input_r0, q_input_r1 }, .{ q_weight0, q_weight1, q_weight2, q_weight3, q_weight4, q_weight5, q_weight6, q_weight7 });
 }
-// quant-kernel-codegen:end CPU integer dot dotI8I8Block8MR2Aarch64Sdot
+// tile-codegen:end quant_cpu.integer_dot_dotI8I8Block8MR2Aarch64Sdot family
 
-// quant-kernel-codegen:begin CPU integer dot dotI8I8Block8MR2RowsVecAarch64Sdot
+// tile-codegen:begin quant_cpu.integer_dot_dotI8I8Block8MR2RowsVecAarch64Sdot family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn dotI8I8Block8MR2RowsVecAarch64Sdot(
     q_input_r0: *const [32]u8,
     q_input_r1: *const [32]u8,
@@ -19210,9 +19316,9 @@ fn dotI8I8Block8MR2RowsVecAarch64Sdot(
 ) DotI8I8Block8MR2RowsVec {
     return integerDotTile(DotI8I8Block8MR2RowsVec, 2, 8, 32, true, .{ q_input_r0, q_input_r1 }, .{ q_weight0, q_weight1, q_weight2, q_weight3, q_weight4, q_weight5, q_weight6, q_weight7 });
 }
-// quant-kernel-codegen:end CPU integer dot dotI8I8Block8MR2RowsVecAarch64Sdot
+// tile-codegen:end quant_cpu.integer_dot_dotI8I8Block8MR2RowsVecAarch64Sdot family
 
-// quant-kernel-codegen:begin CPU integer dot dotI8I8Block8MR2RowsContiguousVecAarch64Sdot
+// tile-codegen:begin quant_cpu.integer_dot_dotI8I8Block8MR2RowsContiguousVecAarch64Sdot family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn dotI8I8Block8MR2RowsContiguousVecAarch64Sdot(
     q_input_r0: *const [32]u8,
     q_input_r1: *const [32]u8,
@@ -19221,9 +19327,9 @@ fn dotI8I8Block8MR2RowsContiguousVecAarch64Sdot(
     std.debug.assert(values.len >= 8 * 32);
     return integerDotTile(DotI8I8Block8MR2RowsVec, 2, 8, 32, true, .{ q_input_r0, q_input_r1 }, .{ values[0..][0..32], values[32..][0..32], values[64..][0..32], values[96..][0..32], values[128..][0..32], values[160..][0..32], values[192..][0..32], values[224..][0..32] });
 }
-// quant-kernel-codegen:end CPU integer dot dotI8I8Block8MR2RowsContiguousVecAarch64Sdot
+// tile-codegen:end quant_cpu.integer_dot_dotI8I8Block8MR2RowsContiguousVecAarch64Sdot family
 
-// quant-kernel-codegen:begin CPU integer dot dotI8I8Block4MR4Aarch64Sdot
+// tile-codegen:begin quant_cpu.integer_dot_dotI8I8Block4MR4Aarch64Sdot family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn dotI8I8Block4MR4Aarch64Sdot(
     q_input_r0: *const [32]u8,
     q_input_r1: *const [32]u8,
@@ -19236,7 +19342,7 @@ fn dotI8I8Block4MR4Aarch64Sdot(
 ) [16]i32 {
     return integerDotTile([16]i32, 4, 4, 32, true, .{ q_input_r0, q_input_r1, q_input_r2, q_input_r3 }, .{ q_weight0, q_weight1, q_weight2, q_weight3 });
 }
-// quant-kernel-codegen:end CPU integer dot dotI8I8Block4MR4Aarch64Sdot
+// tile-codegen:end quant_cpu.integer_dot_dotI8I8Block4MR4Aarch64Sdot family
 
 fn dotI8I8Block8MR4RowsVecAarch64Sdot(
     q_input_r0: *const [32]u8,
@@ -19279,7 +19385,7 @@ fn dotI8I8Block8MR4RowsContiguousVecAarch64Sdot(
     };
 }
 
-// quant-kernel-codegen:begin CPU integer dot dotI8I8Block4MR2Aarch64Sdot
+// tile-codegen:begin quant_cpu.integer_dot_dotI8I8Block4MR2Aarch64Sdot family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn dotI8I8Block4MR2Aarch64Sdot(
     q_input_r0: *const [32]u8,
     q_input_r1: *const [32]u8,
@@ -19290,7 +19396,7 @@ fn dotI8I8Block4MR2Aarch64Sdot(
 ) struct { i32, i32, i32, i32, i32, i32, i32, i32 } {
     return integerDotTile(struct { i32, i32, i32, i32, i32, i32, i32, i32 }, 2, 4, 32, true, .{ q_input_r0, q_input_r1 }, .{ q_weight0, q_weight1, q_weight2, q_weight3 });
 }
-// quant-kernel-codegen:end CPU integer dot dotI8I8Block4MR2Aarch64Sdot
+// tile-codegen:end quant_cpu.integer_dot_dotI8I8Block4MR2Aarch64Sdot family
 
 /// Static tile ownership for activation-quantized Q8 projections. Raw and
 /// prepared row-major tails share the panel schedule's arithmetic. MR/NR and
@@ -19627,7 +19733,7 @@ fn quantizeQ8_KActivationRowsDispatch(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
 }
 
-// quant-kernel-codegen:begin CPU Q8K projection rows
+// tile-codegen:begin quant_cpu.Q8K_projection_rows family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ8KQ8KActivationRange(
     q_input: []const u8,
     weight_raw: []const u8,
@@ -20098,7 +20204,7 @@ fn linearQ8KQ8KActivationRange(
         }
     }
 }
-// quant-kernel-codegen:end CPU Q8K projection rows
+// tile-codegen:end quant_cpu.Q8K_projection_rows family
 
 inline fn preparedKPanelBlock(
     panel_blocks: ?[]const u8,
@@ -20118,7 +20224,7 @@ inline fn preparedKPanelBlock(
     return prepared_blocks[row_base..][0..prepared_q4_k_block_bytes];
 }
 
-// quant-kernel-codegen:begin CPU Q6 projection rows
+// tile-codegen:begin quant_cpu.Q6_projection_rows family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ6KPreparedQ8KActivationRange(
     q_input: []const u8,
     prepared_blocks: []const u8,
@@ -20540,9 +20646,9 @@ fn linearQ6KPreparedQ8KActivationRange(
         }
     }
 }
-// quant-kernel-codegen:end CPU Q6 projection rows
+// tile-codegen:end quant_cpu.Q6_projection_rows family
 
-// quant-kernel-codegen:begin CPU grouped projection linearQ6KPreparedQ8KActivationGroupedRange
+// tile-codegen:begin quant_cpu.grouped_projection_linearQ6KPreparedQ8KActivationGroupedRange family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ6KPreparedQ8KActivationGroupedRange(
     comptime projection_count: usize,
     q_input: []const u8,
@@ -20986,7 +21092,7 @@ fn linearQ6KPreparedQ8KActivationGroupedRange(
         }
     }
 }
-// quant-kernel-codegen:end CPU grouped projection linearQ6KPreparedQ8KActivationGroupedRange
+// tile-codegen:end quant_cpu.grouped_projection_linearQ6KPreparedQ8KActivationGroupedRange family
 
 fn linearQ4Q5KPreparedQ8KActivationRange(
     q_input: []const u8,
@@ -21116,7 +21222,7 @@ fn linearQ4Q5KPreparedQ8KActivationRange(
                     }
                 }
             }
-            // quant-kernel-codegen:begin CPU Q4 Q5 direct panel16 rows
+            // tile-codegen:begin quant_cpu.Q4_Q5_direct_panel16_rows family (do not edit; run: zig build tile-kernel-codegen -- --write)
             while (r + 4 <= rows) : (r += 4) {
                 const q_input_row0 = q_input[r * input_row_stride ..][0..input_row_stride];
                 const q_input_row1 = q_input[(r + 1) * input_row_stride ..][0..input_row_stride];
@@ -21363,10 +21469,10 @@ fn linearQ4Q5KPreparedQ8KActivationRange(
                     out_row1[o] = acc1 + bias_value;
                 }
             }
-            // quant-kernel-codegen:end CPU Q4 Q5 direct panel16 rows
+            // tile-codegen:end quant_cpu.Q4_Q5_direct_panel16_rows family
         }
     }
-    // quant-kernel-codegen:begin CPU Q4 Q5 fallback panel rows
+    // tile-codegen:begin quant_cpu.Q4_Q5_fallback_panel_rows family (do not edit; run: zig build tile-kernel-codegen -- --write)
     while (r + 2 <= rows) : (r += 2) {
         const q_input_row0 = q_input[r * input_row_stride ..][0..input_row_stride];
         const q_input_row1 = q_input[(r + 1) * input_row_stride ..][0..input_row_stride];
@@ -21582,7 +21688,7 @@ fn linearQ4Q5KPreparedQ8KActivationRange(
             out_row[o] = acc + optionalLinearBiasAt(bias, o);
         }
     }
-    // quant-kernel-codegen:end CPU Q4 Q5 fallback panel rows
+    // tile-codegen:end quant_cpu.Q4_Q5_fallback_panel_rows family
 }
 
 /// Compile-time projection arity shares one panel schedule without a runtime
@@ -22508,7 +22614,7 @@ fn linearQ4Q5KPreparedQ8KActivationTriplePanel16Range(
         );
         if (mr4_rows > r) r = mr4_rows;
     }
-    // quant-kernel-codegen:begin CPU Q4 Q5 triple panel16 rows
+    // tile-codegen:begin quant_cpu.Q4_Q5_triple_panel16_rows family (do not edit; run: zig build tile-kernel-codegen -- --write)
     while (r + 4 <= rows) : (r += 4) {
         const q_input_row0 = q_input[r * input_row_stride ..][0..input_row_stride];
         const q_input_row1 = q_input[(r + 1) * input_row_stride ..][0..input_row_stride];
@@ -22737,7 +22843,7 @@ fn linearQ4Q5KPreparedQ8KActivationTriplePanel16Range(
             out_c[o] = dotQ4Q5KPreparedQ8KPreparedRow(q_input_row, prepared_row_c, row_blocks) + optionalLinearBiasAt(bias_c, o);
         }
     }
-    // quant-kernel-codegen:end CPU Q4 Q5 triple panel16 rows
+    // tile-codegen:end quant_cpu.Q4_Q5_triple_panel16_rows family
 }
 
 fn linearQ8_0Range(
@@ -23919,7 +24025,7 @@ inline fn dotQ8_0Panel8MR1Vec(
     return (@as(F32x8, @splat(input_scale)) * q8_0Panel8WeightScales(panel_block)) * @as(F32x8, @floatFromInt(dots));
 }
 
-// quant-kernel-codegen:begin CPU Q8 grouped projection linearQ8_0QuantizedInputGroupedRange
+// tile-codegen:begin quant_cpu.Q8_grouped_projection_linearQ8_0QuantizedInputGroupedRange family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ8_0QuantizedInputGroupedRange(
     comptime prepared: bool,
     comptime projection_count: usize,
@@ -24153,9 +24259,9 @@ fn linearQ8_0QuantizedInputGroupedRange(
         }
     }
 }
-// quant-kernel-codegen:end CPU Q8 grouped projection linearQ8_0QuantizedInputGroupedRange
+// tile-codegen:end quant_cpu.Q8_grouped_projection_linearQ8_0QuantizedInputGroupedRange family
 
-// quant-kernel-codegen:begin CPU Q8 grouped projection linearQ8_0QuantizedInputGroupedPanel8Range
+// tile-codegen:begin quant_cpu.Q8_grouped_projection_linearQ8_0QuantizedInputGroupedPanel8Range family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ8_0QuantizedInputGroupedPanel8Range(
     comptime projection_count: usize,
     q_input: []const u8,
@@ -24314,7 +24420,7 @@ fn linearQ8_0QuantizedInputGroupedPanel8Range(
         linearQ8_0QuantizedInputGroupedRange(true, projection_count, q_input, input_scales, weight_blocks, panel_blocks, biases, outputs, rows, in_dim, out_dim, body_end, out_end);
     }
 }
-// quant-kernel-codegen:end CPU Q8 grouped projection linearQ8_0QuantizedInputGroupedPanel8Range
+// tile-codegen:end quant_cpu.Q8_grouped_projection_linearQ8_0QuantizedInputGroupedPanel8Range family
 
 /// The tuned four-column, two-row schedule is specialized at compilation for
 /// each projection arity. Keep weight loads ahead of arithmetic and retain the
@@ -24573,7 +24679,7 @@ inline fn q8KGroupedBias(
     return if (biases[projection_idx]) |bias| bias[out_col] else 0.0;
 }
 
-// quant-kernel-codegen:begin CPU grouped projection linearQ8KQ8KActivationGroupedRange
+// tile-codegen:begin quant_cpu.grouped_projection_linearQ8KQ8KActivationGroupedRange family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ8KQ8KActivationGroupedRange(
     comptime projection_count: usize,
     q_input: []const u8,
@@ -25094,7 +25200,7 @@ fn linearQ8KQ8KActivationGroupedRange(
         }
     }
 }
-// quant-kernel-codegen:end CPU grouped projection linearQ8KQ8KActivationGroupedRange
+// tile-codegen:end quant_cpu.grouped_projection_linearQ8KQ8KActivationGroupedRange family
 
 fn q8KQ8KActivationPairApply(
     q_input: []const u8,
@@ -25515,7 +25621,7 @@ inline fn q8_0ProjectedWorker(comptime projection_count: usize, ctx: *Q8_0Projec
     }
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearNoBiasQ8_0Parallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearNoBiasQ8_0Parallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearNoBiasQ8_0Parallel(
     io: ?std.Io,
     input: []const f32,
@@ -25605,9 +25711,9 @@ fn linearNoBiasQ8_0Parallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearNoBiasQ8_0Parallel
+// tile-codegen:end quant_cpu.worker_schedule_linearNoBiasQ8_0Parallel family
 
-// quant-kernel-codegen:begin CPU worker schedule linearNoBiasQ8_0ActivationParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearNoBiasQ8_0ActivationParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearNoBiasQ8_0ActivationParallel(
     io: ?std.Io,
     q_input: []const u8,
@@ -25708,7 +25814,7 @@ fn linearNoBiasQ8_0ActivationParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearNoBiasQ8_0ActivationParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearNoBiasQ8_0ActivationParallel family
 
 fn linearQ8_0QuantizedInputDispatch(
     io: ?std.Io,
@@ -25742,7 +25848,7 @@ fn linearQ8_0QuantizedInputDispatch(
     }
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearQ8_0QuantizedInputPairParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearQ8_0QuantizedInputPairParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ8_0QuantizedInputPairParallel(
     io: ?std.Io,
     q_values: []const u8,
@@ -25843,7 +25949,7 @@ fn linearQ8_0QuantizedInputPairParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearQ8_0QuantizedInputPairParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearQ8_0QuantizedInputPairParallel family
 
 fn linearQ8_0QuantizedInputPairDispatch(
     io: ?std.Io,
@@ -25869,7 +25975,7 @@ fn linearQ8_0QuantizedInputPairDispatch(
     q8_0ActivationGroupedApply(2, q_values, input_scales, .{ weight_raw_a, weight_raw_b }, .{ prepared_blocks_a, prepared_blocks_b }, .{ prepared_panel_blocks_a, prepared_panel_blocks_b }, .{ prepared_panel8_blocks_a, prepared_panel8_blocks_b }, .{ bias_a, bias_b }, .{ output_a, output_b }, rows, in_dim, out_dim, 0, out_dim);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearQ8_0QuantizedInputTripleParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearQ8_0QuantizedInputTripleParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ8_0QuantizedInputTripleParallel(
     io: ?std.Io,
     q_values: []const u8,
@@ -25988,7 +26094,7 @@ fn linearQ8_0QuantizedInputTripleParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearQ8_0QuantizedInputTripleParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearQ8_0QuantizedInputTripleParallel family
 
 fn linearQ8_0QuantizedInputTripleDispatch(
     io: ?std.Io,
@@ -26020,7 +26126,7 @@ fn linearQ8_0QuantizedInputTripleDispatch(
     q8_0ActivationGroupedApply(3, q_values, input_scales, .{ weight_raw_a, weight_raw_b, weight_raw_c }, .{ prepared_blocks_a, prepared_blocks_b, prepared_blocks_c }, .{ prepared_panel_blocks_a, prepared_panel_blocks_b, prepared_panel_blocks_c }, .{ prepared_panel8_blocks_a, prepared_panel8_blocks_b, prepared_panel8_blocks_c }, .{ bias_a, bias_b, bias_c }, .{ output_a, output_b, output_c }, rows, in_dim, out_dim, 0, out_dim);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearNoBiasQ8KQ8KActivationParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearNoBiasQ8KQ8KActivationParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearNoBiasQ8KQ8KActivationParallel(
     io: ?std.Io,
     q_input: []const u8,
@@ -26111,9 +26217,9 @@ fn linearNoBiasQ8KQ8KActivationParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearNoBiasQ8KQ8KActivationParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearNoBiasQ8KQ8KActivationParallel family
 
-// quant-kernel-codegen:begin CPU worker schedule linearQ8KQ8KActivationPairParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearQ8KQ8KActivationPairParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ8KQ8KActivationPairParallel(
     io: ?std.Io,
     q_input: []const u8,
@@ -26208,7 +26314,7 @@ fn linearQ8KQ8KActivationPairParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearQ8KQ8KActivationPairParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearQ8KQ8KActivationPairParallel family
 
 fn linearQ8KQ8KActivationPairDispatch(
     io: ?std.Io,
@@ -26236,7 +26342,7 @@ fn linearQ8KQ8KActivationPairDispatch(
     q8KQ8KActivationApply(q_input, weight_raw_b, panel_blocks_b, panel8_blocks_b, panel16_blocks_b, output_b, rows, in_dim, out_dim, 0, out_dim);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearQ8KQ8KActivationTripleParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearQ8KQ8KActivationTripleParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ8KQ8KActivationTripleParallel(
     io: ?std.Io,
     q_input: []const u8,
@@ -26355,7 +26461,7 @@ fn linearQ8KQ8KActivationTripleParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearQ8KQ8KActivationTripleParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearQ8KQ8KActivationTripleParallel family
 
 fn linearQ8KQ8KActivationTripleDispatch(
     io: ?std.Io,
@@ -26386,7 +26492,7 @@ fn linearQ8KQ8KActivationTripleDispatch(
     q8KQ8KActivationTripleApply(q_input, weight_raw_a, panel_blocks_a, panel8_blocks_a, panel16_blocks_a, output_a, weight_raw_b, panel_blocks_b, panel8_blocks_b, panel16_blocks_b, output_b, weight_raw_c, panel_blocks_c, panel8_blocks_c, panel16_blocks_c, bias_a, bias_b, bias_c, output_c, rows, in_dim, out_dim, 0, out_dim);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearNoBiasQ6KPreparedQ8KActivationParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearNoBiasQ6KPreparedQ8KActivationParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearNoBiasQ6KPreparedQ8KActivationParallel(
     io: ?std.Io,
     q_input: []const u8,
@@ -26469,9 +26575,9 @@ fn linearNoBiasQ6KPreparedQ8KActivationParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearNoBiasQ6KPreparedQ8KActivationParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearNoBiasQ6KPreparedQ8KActivationParallel family
 
-// quant-kernel-codegen:begin CPU worker schedule linearNoBiasQ4Q5KPreparedQ8KActivationParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearNoBiasQ4Q5KPreparedQ8KActivationParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearNoBiasQ4Q5KPreparedQ8KActivationParallel(
     io: ?std.Io,
     q_input: []const u8,
@@ -26567,7 +26673,7 @@ fn linearNoBiasQ4Q5KPreparedQ8KActivationParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearNoBiasQ4Q5KPreparedQ8KActivationParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearNoBiasQ4Q5KPreparedQ8KActivationParallel family
 
 fn linearQ8_0ProjectedParallel(
     comptime projection_count: usize,
@@ -26771,7 +26877,7 @@ fn linearNoBiasQ8KQ8KActivationPair(
     }
 
     const q_input_len = rows * row_blocks * q8_block_size;
-    // quant-kernel-codegen:begin CPU activation linearNoBiasQ8KQ8KActivationPair pipeline 1
+    // tile-codegen:begin quant_cpu.activation_linearNoBiasQ8KQ8KActivationPair_pipeline_1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     if (q_input_len <= q8_k_activation_stack_max_bytes) {
         var q_input_buf: [q8_k_activation_stack_max_bytes]u8 = undefined;
         const q_input = q_input_buf[0..q_input_len];
@@ -26787,7 +26893,7 @@ fn linearNoBiasQ8KQ8KActivationPair(
     defer allocator.free(q_input);
     try quantizeQ8_KActivationRowsDispatch(io, input, q_input, rows, in_dim, row_blocks);
     try linearQ8KQ8KActivationPairDispatch(io, q_input, weight_raw_a, panel_blocks_a, panel8_blocks_a, panel16_blocks_a, output_a, weight_raw_b, panel_blocks_b, panel8_blocks_b, panel16_blocks_b, output_b, rows, in_dim, out_dim);
-    // quant-kernel-codegen:end CPU activation linearNoBiasQ8KQ8KActivationPair pipeline 1
+    // tile-codegen:end quant_cpu.activation_linearNoBiasQ8KQ8KActivationPair_pipeline_1 family
 }
 
 fn linearQ8KQ8KActivationTriple(
@@ -26852,7 +26958,7 @@ fn linearQ8KQ8KActivationTriple(
     }
 
     const q_input_len = rows * row_blocks * q8_block_size;
-    // quant-kernel-codegen:begin CPU activation linearQ8KQ8KActivationTriple pipeline 1
+    // tile-codegen:begin quant_cpu.activation_linearQ8KQ8KActivationTriple_pipeline_1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     if (q_input_len <= q8_k_activation_stack_max_bytes) {
         var q_input_buf: [q8_k_activation_stack_max_bytes]u8 = undefined;
         const q_input = q_input_buf[0..q_input_len];
@@ -26868,7 +26974,7 @@ fn linearQ8KQ8KActivationTriple(
     defer allocator.free(q_input);
     try quantizeQ8_KActivationRowsDispatch(io, input, q_input, rows, in_dim, row_blocks);
     try linearQ8KQ8KActivationTripleDispatch(io, q_input, weight_raw_a, panel_blocks_a, panel8_blocks_a, panel16_blocks_a, output_a, weight_raw_b, panel_blocks_b, panel8_blocks_b, panel16_blocks_b, output_b, weight_raw_c, panel_blocks_c, panel8_blocks_c, panel16_blocks_c, bias_a, bias_b, bias_c, output_c, rows, in_dim, out_dim);
-    // quant-kernel-codegen:end CPU activation linearQ8KQ8KActivationTriple pipeline 1
+    // tile-codegen:end quant_cpu.activation_linearQ8KQ8KActivationTriple_pipeline_1 family
 }
 
 const q8_k_activation_stack_max_bytes: usize = 96 * 1024;
@@ -26923,7 +27029,7 @@ fn linearNoBiasQ6KPreparedQ8KActivationWithWorkspace(
         try runPreparedKBlockSingleActivation(io, input, scratch, prepared_blocks, panel_blocks, panel8_blocks, panel16_blocks, null, output, rows, in_dim, out_dim, .Q6_K, q_input_len > q8_k_activation_stack_max_bytes);
         return;
     }
-    // quant-kernel-codegen:begin CPU activation linearNoBiasQ6KPreparedQ8KActivation pipeline 1
+    // tile-codegen:begin quant_cpu.activation_linearNoBiasQ6KPreparedQ8KActivation_pipeline_1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     if (q_input_len <= q8_k_activation_stack_max_bytes) {
         var q_input_buf: [q8_k_activation_stack_max_bytes]u8 = undefined;
         const q_input = q_input_buf[0..q_input_len];
@@ -26945,7 +27051,7 @@ fn linearNoBiasQ6KPreparedQ8KActivationWithWorkspace(
     try quantizeQ8_KActivationRowsDispatch(io, input, q_input, rows, in_dim, row_blocks);
     noteNativeQuantPhase(.q8k_activation_quant, quant_start);
     try linearQ6KPreparedQ8KActivationDispatch(io, q_input, prepared_blocks, panel_blocks, panel8_blocks, panel16_blocks, output, rows, in_dim, out_dim);
-    // quant-kernel-codegen:end CPU activation linearNoBiasQ6KPreparedQ8KActivation pipeline 1
+    // tile-codegen:end quant_cpu.activation_linearNoBiasQ6KPreparedQ8KActivation_pipeline_1 family
 }
 
 fn linearQ6KPreparedQ8KActivationDispatch(
@@ -27018,7 +27124,7 @@ fn linearNoBiasQ4Q5KPreparedQ8KActivationWithWorkspace(
         try runPreparedKBlockSingleActivation(io, input, scratch, prepared_blocks, panel_blocks, panel8_blocks, panel16_blocks, bias, output, rows, in_dim, out_dim, known, q_input_len > q8_k_activation_stack_max_bytes);
         return;
     }
-    // quant-kernel-codegen:begin CPU activation linearNoBiasQ4Q5KPreparedQ8KActivation pipeline 1
+    // tile-codegen:begin quant_cpu.activation_linearNoBiasQ4Q5KPreparedQ8KActivation_pipeline_1 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     if (q_input_len <= q8_k_activation_stack_max_bytes) {
         var q_input_buf: [q8_k_activation_stack_max_bytes]u8 = undefined;
         const q_input = q_input_buf[0..q_input_len];
@@ -27030,7 +27136,7 @@ fn linearNoBiasQ4Q5KPreparedQ8KActivationWithWorkspace(
     defer allocator.free(q_input);
     noteNativeQuantPhase(.q8k_activation_alloc, alloc_start);
     try runPreparedKBlockSingleActivation(io, input, q_input, prepared_blocks, panel_blocks, panel8_blocks, panel16_blocks, bias, output, rows, in_dim, out_dim, known, true);
-    // quant-kernel-codegen:end CPU activation linearNoBiasQ4Q5KPreparedQ8KActivation pipeline 1
+    // tile-codegen:end quant_cpu.activation_linearNoBiasQ4Q5KPreparedQ8KActivation_pipeline_1 family
 }
 
 fn runPreparedKBlockSingleActivation(io: ?std.Io, input: []const f32, q_input: []u8, prepared_blocks: []const u8, panel_blocks: ?[]const u8, panel8_blocks: ?[]const u8, panel16_blocks: ?[]const u8, bias: ?[]const f32, output: []f32, rows: usize, in_dim: usize, out_dim: usize, known: gguf_tensor_types.KnownTensorType, dispatch_pack: bool) !void {
@@ -27069,7 +27175,7 @@ fn linearQ4Q5KPreparedQ8KActivationDispatch(
     linearQ4Q5KPreparedQ8KActivationRange(q_input, prepared_blocks, panel_blocks, panel8_blocks, panel16_blocks, bias, output, rows, in_dim, out_dim, 0, out_dim, known);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearKPreparedQ8KActivationPairParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearKPreparedQ8KActivationPairParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearKPreparedQ8KActivationPairParallel(
     q6: bool,
     io: ?std.Io,
@@ -27166,7 +27272,7 @@ fn linearKPreparedQ8KActivationPairParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearKPreparedQ8KActivationPairParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearKPreparedQ8KActivationPairParallel family
 
 fn linearKPreparedQ8KActivationPairDispatch(
     q6: bool,
@@ -27213,7 +27319,7 @@ fn linearKPreparedQ8KActivationPairDispatch(
     kPreparedQ8KActivationApply(q6, q_input, prepared_blocks_b, panel_blocks_b, panel8_blocks_b, panel16_blocks_b, output_b, rows, in_dim, out_dim, 0, out_dim, known);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearKPreparedQ8KActivationTripleParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearKPreparedQ8KActivationTripleParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearKPreparedQ8KActivationTripleParallel(
     q6: bool,
     io: ?std.Io,
@@ -27350,7 +27456,7 @@ fn linearKPreparedQ8KActivationTripleParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearKPreparedQ8KActivationTripleParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearKPreparedQ8KActivationTripleParallel family
 
 fn linearKPreparedQ8KActivationTripleDispatch(
     q6: bool,
@@ -27631,7 +27737,7 @@ inline fn legacyPreparedActivationGroupedLoop(
     const row_blocks = in_dim / values_per_block;
     const row_stride = row_blocks * prepared_legacy_block_bytes;
 
-    // quant-kernel-codegen:begin CPU legacy grouped projection rows
+    // tile-codegen:begin quant_cpu.legacy_grouped_projection_rows family (do not edit; run: zig build tile-kernel-codegen -- --write)
     var r: usize = 0;
     if (use_mr4 and out_start == 0 and out_end == out_dim and (out_dim % prepared_q8_0_panel_nr) == 0) {
         while (r + 4 <= rows) : (r += 4) {
@@ -27820,7 +27926,7 @@ inline fn legacyPreparedActivationGroupedLoop(
             if (projection_count == 3) out_row_c[o] = acc_c;
         }
     }
-    // quant-kernel-codegen:end CPU legacy grouped projection rows
+    // tile-codegen:end quant_cpu.legacy_grouped_projection_rows family
 }
 
 fn legacyPreparedActivationApply(
@@ -27847,7 +27953,7 @@ fn legacyPreparedActivationApply(
     const row_blocks = in_dim / values_per_block;
     const row_stride = row_blocks * prepared_legacy_block_bytes;
 
-    // quant-kernel-codegen:begin CPU legacy range projection rows
+    // tile-codegen:begin quant_cpu.legacy_range_projection_rows family (do not edit; run: zig build tile-kernel-codegen -- --write)
     for (0..rows) |r| {
         const out_row = output[r * out_dim ..][0..out_dim];
         const input_q_row = q_values[r * row_blocks * values_per_block ..][0 .. row_blocks * values_per_block];
@@ -27914,7 +28020,7 @@ fn legacyPreparedActivationApply(
             out_row[o] = acc;
         }
     }
-    // quant-kernel-codegen:end CPU legacy range projection rows
+    // tile-codegen:end quant_cpu.legacy_range_projection_rows family
 }
 
 fn legacyPreparedActivationApplyFullMR2(
@@ -27934,7 +28040,7 @@ fn legacyPreparedActivationApplyFullMR2(
     const row_blocks = in_dim / values_per_block;
     const row_stride = row_blocks * prepared_legacy_block_bytes;
 
-    // quant-kernel-codegen:begin CPU legacy single projection rows
+    // tile-codegen:begin quant_cpu.legacy_single_projection_rows family (do not edit; run: zig build tile-kernel-codegen -- --write)
     var r: usize = 0;
     if (use_mr4) {
         while (r + 4 <= rows) : (r += 4) {
@@ -28173,7 +28279,7 @@ fn legacyPreparedActivationApplyFullMR2(
             out_row[o] = acc;
         }
     }
-    // quant-kernel-codegen:end CPU legacy single projection rows
+    // tile-codegen:end quant_cpu.legacy_single_projection_rows family
 }
 
 fn quantizeLegacyActivation(
@@ -28271,7 +28377,7 @@ fn linearNoBiasLegacyPreparedActivation(
     noteNativeQuantPhase(.legacy_compute, compute_start);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearLegacyPreparedActivationParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearLegacyPreparedActivationParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearLegacyPreparedActivationParallel(
     io: ?std.Io,
     q_values: []const u8,
@@ -28348,7 +28454,7 @@ fn linearLegacyPreparedActivationParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearLegacyPreparedActivationParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearLegacyPreparedActivationParallel family
 
 fn linearLegacyPreparedActivationDispatch(
     io: ?std.Io,
@@ -28993,7 +29099,7 @@ fn linearNoBiasQ1_0PreparedActivation(
     return linearPreparedActivationProjections(.q1, 1, allocator, io, input, .{prepared_blocks}, .{panel_blocks}, @splat(null), @splat(null), .{output}, rows, in_dim, out_dim);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearQ1_0PreparedActivationParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearQ1_0PreparedActivationParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ1_0PreparedActivationParallel(
     io: ?std.Io,
     q_values: []const u8,
@@ -29064,7 +29170,7 @@ fn linearQ1_0PreparedActivationParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearQ1_0PreparedActivationParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearQ1_0PreparedActivationParallel family
 
 fn linearQ1_0PreparedActivationDispatch(
     io: ?std.Io,
@@ -29082,7 +29188,7 @@ fn linearQ1_0PreparedActivationDispatch(
     q1_0PreparedActivationApply(q_values, input_scales, prepared_blocks, panel_blocks, bias, output, rows, in_dim, out_dim, 0, out_dim);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearQ1_0PreparedActivationPairParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearQ1_0PreparedActivationPairParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ1_0PreparedActivationPairParallel(
     io: ?std.Io,
     q_values: []const u8,
@@ -29159,7 +29265,7 @@ fn linearQ1_0PreparedActivationPairParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearQ1_0PreparedActivationPairParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearQ1_0PreparedActivationPairParallel family
 
 fn linearQ1_0PreparedActivationPairDispatch(
     io: ?std.Io,
@@ -29179,7 +29285,7 @@ fn linearQ1_0PreparedActivationPairDispatch(
     q1_0PreparedActivationPairApply(q_values, input_scales, prepared_blocks_a, panel_blocks_a, prepared_blocks_b, panel_blocks_b, output_a, output_b, rows, in_dim, out_dim, 0, out_dim);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearQ1_0PreparedActivationTripleParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearQ1_0PreparedActivationTripleParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ1_0PreparedActivationTripleParallel(
     io: ?std.Io,
     q_values: []const u8,
@@ -29274,7 +29380,7 @@ fn linearQ1_0PreparedActivationTripleParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearQ1_0PreparedActivationTripleParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearQ1_0PreparedActivationTripleParallel family
 
 fn linearQ1_0PreparedActivationTripleDispatch(
     io: ?std.Io,
@@ -29562,7 +29668,7 @@ inline fn dotK16PreparedQ8KBlock4WithSums(
     prepared_block2: []const u8,
     prepared_block3: []const u8,
 ) struct { f32, f32, f32, f32 } {
-    // quant-kernel-codegen:begin CPU panel dot dotK16PreparedQ8KBlock4WithSums
+    // tile-codegen:begin quant_cpu.panel_dot_dotK16PreparedQ8KBlock4WithSums family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const values = k16Block4Rows(1, has_min, .{q8_block}, .{activation_sums}, .{ prepared_block0, prepared_block1, prepared_block2, prepared_block3 });
     return .{
         values[0],
@@ -29570,7 +29676,7 @@ inline fn dotK16PreparedQ8KBlock4WithSums(
         values[2],
         values[3],
     };
-    // quant-kernel-codegen:end CPU panel dot dotK16PreparedQ8KBlock4WithSums
+    // tile-codegen:end quant_cpu.panel_dot_dotK16PreparedQ8KBlock4WithSums family
 }
 
 inline fn dotK16PreparedQ8KBlock4(
@@ -29595,7 +29701,7 @@ inline fn dotK16PreparedQ8KBlock4MR2WithSums(
     prepared_block2: []const u8,
     prepared_block3: []const u8,
 ) struct { f32, f32, f32, f32, f32, f32, f32, f32 } {
-    // quant-kernel-codegen:begin CPU panel dot dotK16PreparedQ8KBlock4MR2WithSums
+    // tile-codegen:begin quant_cpu.panel_dot_dotK16PreparedQ8KBlock4MR2WithSums family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const values = k16Block4Rows(2, has_min, .{ q8_block_r0, q8_block_r1 }, .{ activation_sums_r0, activation_sums_r1 }, .{ prepared_block0, prepared_block1, prepared_block2, prepared_block3 });
     return .{
         values[0],
@@ -29607,7 +29713,7 @@ inline fn dotK16PreparedQ8KBlock4MR2WithSums(
         values[6],
         values[7],
     };
-    // quant-kernel-codegen:end CPU panel dot dotK16PreparedQ8KBlock4MR2WithSums
+    // tile-codegen:end quant_cpu.panel_dot_dotK16PreparedQ8KBlock4MR2WithSums family
 }
 
 inline fn dotK16PreparedQ8KBlock4MR2(
@@ -29637,10 +29743,10 @@ inline fn dotK16PreparedQ8KBlock4MR4WithSums(
     prepared_block2: []const u8,
     prepared_block3: []const u8,
 ) [16]f32 {
-    // quant-kernel-codegen:begin CPU panel dot dotK16PreparedQ8KBlock4MR4WithSums
+    // tile-codegen:begin quant_cpu.panel_dot_dotK16PreparedQ8KBlock4MR4WithSums family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const values = k16Block4Rows(4, has_min, .{ q8_block_r0, q8_block_r1, q8_block_r2, q8_block_r3 }, .{ activation_sums_r0, activation_sums_r1, activation_sums_r2, activation_sums_r3 }, .{ prepared_block0, prepared_block1, prepared_block2, prepared_block3 });
     return values;
-    // quant-kernel-codegen:end CPU panel dot dotK16PreparedQ8KBlock4MR4WithSums
+    // tile-codegen:end quant_cpu.panel_dot_dotK16PreparedQ8KBlock4MR4WithSums family
 }
 
 inline fn q3KNoDmnPanelDsc(panel_block: []const u8, sub: usize) F32x4 {
@@ -29822,10 +29928,10 @@ inline fn q8KDotFour(comptime mr: usize, comptime layout: Q8FourLayout, inputs: 
 }
 
 inline fn dotK16PreparedQ8KPanel8Vec(comptime has_min: bool, q8_block: []const u8, panel_block: []const u8) F32x8 {
-    // quant-kernel-codegen:begin CPU panel dot dotK16PreparedQ8KPanel8Vec
+    // tile-codegen:begin quant_cpu.panel_dot_dotK16PreparedQ8KPanel8Vec family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const rows = k16Panel8Rows(1, has_min, .{q8_block}, panel_block);
     return rows[0];
-    // quant-kernel-codegen:end CPU panel dot dotK16PreparedQ8KPanel8Vec
+    // tile-codegen:end quant_cpu.panel_dot_dotK16PreparedQ8KPanel8Vec family
 }
 
 inline fn dotK16PreparedQ8KPanel8MR2Vec(
@@ -29834,13 +29940,13 @@ inline fn dotK16PreparedQ8KPanel8MR2Vec(
     q8_block_r1: []const u8,
     panel_block: []const u8,
 ) Panel8MR2VecSums {
-    // quant-kernel-codegen:begin CPU panel dot dotK16PreparedQ8KPanel8MR2Vec
+    // tile-codegen:begin quant_cpu.panel_dot_dotK16PreparedQ8KPanel8MR2Vec family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const rows = k16Panel8Rows(2, has_min, .{ q8_block_r0, q8_block_r1 }, panel_block);
     return .{
         .r0 = rows[0],
         .r1 = rows[1],
     };
-    // quant-kernel-codegen:end CPU panel dot dotK16PreparedQ8KPanel8MR2Vec
+    // tile-codegen:end quant_cpu.panel_dot_dotK16PreparedQ8KPanel8MR2Vec family
 }
 
 inline fn dotK16PreparedQ8KPanel8MR4Vec(
@@ -29851,7 +29957,7 @@ inline fn dotK16PreparedQ8KPanel8MR4Vec(
     q8_block_r3: []const u8,
     panel_block: []const u8,
 ) Panel8MR4VecSums {
-    // quant-kernel-codegen:begin CPU panel dot dotK16PreparedQ8KPanel8MR4Vec
+    // tile-codegen:begin quant_cpu.panel_dot_dotK16PreparedQ8KPanel8MR4Vec family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const rows = k16Panel8Rows(4, has_min, .{ q8_block_r0, q8_block_r1, q8_block_r2, q8_block_r3 }, panel_block);
     return .{
         .r0 = rows[0],
@@ -29859,7 +29965,7 @@ inline fn dotK16PreparedQ8KPanel8MR4Vec(
         .r2 = rows[2],
         .r3 = rows[3],
     };
-    // quant-kernel-codegen:end CPU panel dot dotK16PreparedQ8KPanel8MR4Vec
+    // tile-codegen:end quant_cpu.panel_dot_dotK16PreparedQ8KPanel8MR4Vec family
 }
 
 fn validatePreparedK16ActivationBlocks(
@@ -30078,7 +30184,7 @@ fn k16PreparedQ8KActivationQ3NoDmnPanelApply(
     }
 }
 
-// quant-kernel-codegen:begin CPU grouped projection k16PreparedQ8KActivationQ3NoDmnPanelGroupedApply
+// tile-codegen:begin quant_cpu.grouped_projection_k16PreparedQ8KActivationQ3NoDmnPanelGroupedApply family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn k16PreparedQ8KActivationQ3NoDmnPanelGroupedApply(
     comptime projection_count: usize,
     q_input: []const u8,
@@ -30337,7 +30443,7 @@ fn k16PreparedQ8KActivationQ3NoDmnPanelGroupedApply(
         }
     }
 }
-// quant-kernel-codegen:end CPU grouped projection k16PreparedQ8KActivationQ3NoDmnPanelGroupedApply
+// tile-codegen:end quant_cpu.grouped_projection_k16PreparedQ8KActivationQ3NoDmnPanelGroupedApply family
 
 fn k16PreparedQ8KActivationQ3NoDmnPanelPairApply(
     q_input: []const u8,
@@ -30433,7 +30539,7 @@ fn k16PreparedQ8KActivationPanel16Apply(
     const row_blocks = in_dim / values_per_block;
     const prepared_row_stride = row_blocks * prepared_k16_block_bytes;
     const input_row_stride = row_blocks * q8_block_size;
-    // quant-kernel-codegen:begin CPU K16 single panel16 projection rows
+    // tile-codegen:begin quant_cpu.K16_single_panel16_projection_rows family (do not edit; run: zig build tile-kernel-codegen -- --write)
     var r: usize = 0;
     while (r + 4 <= rows) : (r += 4) {
         const q_input_row0 = q_input[r * input_row_stride ..][0..input_row_stride];
@@ -30615,7 +30721,7 @@ fn k16PreparedQ8KActivationPanel16Apply(
             out_row[o] = acc;
         }
     }
-    // quant-kernel-codegen:end CPU K16 single panel16 projection rows
+    // tile-codegen:end quant_cpu.K16_single_panel16_projection_rows family
 }
 
 fn k16PreparedQ8KActivationApply(
@@ -30663,7 +30769,7 @@ inline fn k16PreparedQ8KActivationSchedule(
             return;
         }
     }
-    // quant-kernel-codegen:begin CPU K16 single projection rows
+    // tile-codegen:begin quant_cpu.K16_single_projection_rows family (do not edit; run: zig build tile-kernel-codegen -- --write)
     var r: usize = 0;
     if (panel8_blocks == null) {
         while (r + 4 <= rows) : (r += 4) {
@@ -31077,10 +31183,10 @@ inline fn k16PreparedQ8KActivationSchedule(
             out_row[o] = acc;
         }
     }
-    // quant-kernel-codegen:end CPU K16 single projection rows
+    // tile-codegen:end quant_cpu.K16_single_projection_rows family
 }
 
-// quant-kernel-codegen:begin CPU grouped projection k16PreparedQ8KActivationGroupedApply
+// tile-codegen:begin quant_cpu.grouped_projection_k16PreparedQ8KActivationGroupedApply family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn k16PreparedQ8KActivationGroupedApply(
     comptime has_min: bool,
     comptime projection_count: usize,
@@ -31450,7 +31556,7 @@ fn k16PreparedQ8KActivationGroupedApply(
         }
     }
 }
-// quant-kernel-codegen:end CPU grouped projection k16PreparedQ8KActivationGroupedApply
+// tile-codegen:end quant_cpu.grouped_projection_k16PreparedQ8KActivationGroupedApply family
 
 fn k16PreparedQ8KActivationPairApply(
     comptime has_min: bool,
@@ -31610,7 +31716,7 @@ fn k16RawQ8KActivationApply(
     }
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearK16RawQ8KActivationParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearK16RawQ8KActivationParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearK16RawQ8KActivationParallel(
     comptime has_min: bool,
     io: ?std.Io,
@@ -31676,7 +31782,7 @@ fn linearK16RawQ8KActivationParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearK16RawQ8KActivationParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearK16RawQ8KActivationParallel family
 
 fn linearK16RawQ8KActivationDispatch(
     comptime has_min: bool,
@@ -31721,7 +31827,7 @@ fn linearNoBiasK16RawQ8KActivation(
     try linearK16RawQ8KActivationDispatch(has_min, io, q_input, weight_raw, output, rows, in_dim, out_dim);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearQ3KNoDmnPanelActivationParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearQ3KNoDmnPanelActivationParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ3KNoDmnPanelActivationParallel(
     io: ?std.Io,
     q_input: []const u8,
@@ -31787,7 +31893,7 @@ fn linearQ3KNoDmnPanelActivationParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearQ3KNoDmnPanelActivationParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearQ3KNoDmnPanelActivationParallel family
 
 fn linearQ3KNoDmnPanelActivationDispatch(
     io: ?std.Io,
@@ -31803,7 +31909,7 @@ fn linearQ3KNoDmnPanelActivationDispatch(
     k16PreparedQ8KActivationQ3NoDmnPanelApply(q_input, prepared_blocks, q3_panel_blocks, output, rows, in_dim, out_dim, 0, out_dim);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearQ3KNoDmnPanelActivationPairParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearQ3KNoDmnPanelActivationPairParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ3KNoDmnPanelActivationPairParallel(
     io: ?std.Io,
     q_input: []const u8,
@@ -31878,7 +31984,7 @@ fn linearQ3KNoDmnPanelActivationPairParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearQ3KNoDmnPanelActivationPairParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearQ3KNoDmnPanelActivationPairParallel family
 
 fn linearQ3KNoDmnPanelActivationPairDispatch(
     io: ?std.Io,
@@ -31897,7 +32003,7 @@ fn linearQ3KNoDmnPanelActivationPairDispatch(
     k16PreparedQ8KActivationQ3NoDmnPanelPairApply(q_input, prepared_blocks_a, prepared_blocks_b, q3_panel_blocks_a, q3_panel_blocks_b, output_a, output_b, rows, in_dim, out_dim, 0, out_dim);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearQ3KNoDmnPanelActivationTripleParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearQ3KNoDmnPanelActivationTripleParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearQ3KNoDmnPanelActivationTripleParallel(
     io: ?std.Io,
     q_input: []const u8,
@@ -31990,7 +32096,7 @@ fn linearQ3KNoDmnPanelActivationTripleParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearQ3KNoDmnPanelActivationTripleParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearQ3KNoDmnPanelActivationTripleParallel family
 
 fn linearQ3KNoDmnPanelActivationTripleDispatch(
     io: ?std.Io,
@@ -32110,7 +32216,7 @@ fn linearQ3KNoDmnPanelActivationTriple(
     }
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearK16PreparedQ8KActivationPanel16Parallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearK16PreparedQ8KActivationPanel16Parallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearK16PreparedQ8KActivationPanel16Parallel(
     comptime has_min: bool,
     io: ?std.Io,
@@ -32179,7 +32285,7 @@ fn linearK16PreparedQ8KActivationPanel16Parallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearK16PreparedQ8KActivationPanel16Parallel
+// tile-codegen:end quant_cpu.worker_schedule_linearK16PreparedQ8KActivationPanel16Parallel family
 
 fn linearK16PreparedQ8KActivationPanel16Dispatch(
     comptime has_min: bool,
@@ -32251,7 +32357,7 @@ fn linearNoBiasK16PreparedQ8KActivation(
     try linearK16PreparedQ8KActivationDispatch(has_min, io, q_input, prepared_blocks, panel_blocks, panel8_blocks, null, output, rows, in_dim, out_dim);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearK16PreparedQ8KActivationParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearK16PreparedQ8KActivationParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearK16PreparedQ8KActivationParallel(
     comptime has_min: bool,
     io: ?std.Io,
@@ -32327,7 +32433,7 @@ fn linearK16PreparedQ8KActivationParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearK16PreparedQ8KActivationParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearK16PreparedQ8KActivationParallel family
 
 fn linearK16PreparedQ8KActivationDispatch(
     comptime has_min: bool,
@@ -32346,7 +32452,7 @@ fn linearK16PreparedQ8KActivationDispatch(
     k16PreparedQ8KActivationApply(has_min, q_input, prepared_blocks, panel_blocks, panel8_blocks, bias, output, rows, in_dim, out_dim, 0, out_dim);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearK16PreparedQ8KActivationPairParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearK16PreparedQ8KActivationPairParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearK16PreparedQ8KActivationPairParallel(
     comptime has_min: bool,
     io: ?std.Io,
@@ -32431,7 +32537,7 @@ fn linearK16PreparedQ8KActivationPairParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearK16PreparedQ8KActivationPairParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearK16PreparedQ8KActivationPairParallel family
 
 fn linearK16PreparedQ8KActivationPairDispatch(
     comptime has_min: bool,
@@ -32453,7 +32559,7 @@ fn linearK16PreparedQ8KActivationPairDispatch(
     k16PreparedQ8KActivationPairApply(has_min, q_input, prepared_blocks_a, panel_blocks_a, panel8_blocks_a, prepared_blocks_b, panel_blocks_b, panel8_blocks_b, output_a, output_b, rows, in_dim, out_dim, 0, out_dim);
 }
 
-// quant-kernel-codegen:begin CPU worker schedule linearK16PreparedQ8KActivationTripleParallel
+// tile-codegen:begin quant_cpu.worker_schedule_linearK16PreparedQ8KActivationTripleParallel family (do not edit; run: zig build tile-kernel-codegen -- --write)
 fn linearK16PreparedQ8KActivationTripleParallel(
     comptime has_min: bool,
     io: ?std.Io,
@@ -32559,7 +32665,7 @@ fn linearK16PreparedQ8KActivationTripleParallel(
     try dispatchAndCheckQuantWorkers(io, jobs[0..num_chunks], contexts[0..num_chunks]);
     return true;
 }
-// quant-kernel-codegen:end CPU worker schedule linearK16PreparedQ8KActivationTripleParallel
+// tile-codegen:end quant_cpu.worker_schedule_linearK16PreparedQ8KActivationTripleParallel family
 
 fn linearK16PreparedQ8KActivationTripleDispatch(
     comptime has_min: bool,
@@ -33508,7 +33614,7 @@ inline fn dotQ8KQ8KBlock4FusedSdot(
     q8_weight2: []const u8,
     q8_weight3: []const u8,
 ) struct { f32, f32, f32, f32 } {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KBlock4FusedSdot
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KBlock4FusedSdot family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const values = q8KDotFour(1, .fused, .{q8_input}, .{ q8_weight0, q8_weight1, q8_weight2, q8_weight3 });
     return .{
         values[0],
@@ -33516,7 +33622,7 @@ inline fn dotQ8KQ8KBlock4FusedSdot(
         values[2],
         values[3],
     };
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KBlock4FusedSdot
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KBlock4FusedSdot family
 }
 
 fn dotQ8KQ8KBlock4(
@@ -33526,7 +33632,7 @@ fn dotQ8KQ8KBlock4(
     q8_weight2: []const u8,
     q8_weight3: []const u8,
 ) struct { f32, f32, f32, f32 } {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KBlock4
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KBlock4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const values = q8KDotFour(1, .blocks, .{q8_input}, .{ q8_weight0, q8_weight1, q8_weight2, q8_weight3 });
     return .{
         values[0],
@@ -33534,7 +33640,7 @@ fn dotQ8KQ8KBlock4(
         values[2],
         values[3],
     };
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KBlock4
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KBlock4 family
 }
 
 inline fn dotQ8KQ8KBlock4MR2FusedSdot(
@@ -33545,7 +33651,7 @@ inline fn dotQ8KQ8KBlock4MR2FusedSdot(
     q8_weight2: []const u8,
     q8_weight3: []const u8,
 ) struct { f32, f32, f32, f32, f32, f32, f32, f32 } {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KBlock4MR2FusedSdot
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KBlock4MR2FusedSdot family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const values = q8KDotFour(2, .fused, .{ q8_input0, q8_input1 }, .{ q8_weight0, q8_weight1, q8_weight2, q8_weight3 });
     return .{
         values[0],
@@ -33557,7 +33663,7 @@ inline fn dotQ8KQ8KBlock4MR2FusedSdot(
         values[6],
         values[7],
     };
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KBlock4MR2FusedSdot
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KBlock4MR2FusedSdot family
 }
 
 fn dotQ8KQ8KBlock4MR2(
@@ -33568,7 +33674,7 @@ fn dotQ8KQ8KBlock4MR2(
     q8_weight2: []const u8,
     q8_weight3: []const u8,
 ) struct { f32, f32, f32, f32, f32, f32, f32, f32 } {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KBlock4MR2
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KBlock4MR2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const values = q8KDotFour(2, .blocks, .{ q8_input0, q8_input1 }, .{ q8_weight0, q8_weight1, q8_weight2, q8_weight3 });
     return .{
         values[0],
@@ -33580,7 +33686,7 @@ fn dotQ8KQ8KBlock4MR2(
         values[6],
         values[7],
     };
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KBlock4MR2
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KBlock4MR2 family
 }
 
 inline fn dotQ8KQ8KBlock4MR4FusedSdot(
@@ -33593,10 +33699,10 @@ inline fn dotQ8KQ8KBlock4MR4FusedSdot(
     q8_weight2: []const u8,
     q8_weight3: []const u8,
 ) [16]f32 {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KBlock4MR4FusedSdot
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KBlock4MR4FusedSdot family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const values = q8KDotFour(4, .fused, .{ q8_input0, q8_input1, q8_input2, q8_input3 }, .{ q8_weight0, q8_weight1, q8_weight2, q8_weight3 });
     return values;
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KBlock4MR4FusedSdot
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KBlock4MR4FusedSdot family
 }
 
 fn dotQ8KQ8KBlock4MR4(
@@ -33609,10 +33715,10 @@ fn dotQ8KQ8KBlock4MR4(
     q8_weight2: []const u8,
     q8_weight3: []const u8,
 ) [16]f32 {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KBlock4MR4
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KBlock4MR4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const values = q8KDotFour(4, .blocks, .{ q8_input0, q8_input1, q8_input2, q8_input3 }, .{ q8_weight0, q8_weight1, q8_weight2, q8_weight3 });
     return values;
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KBlock4MR4
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KBlock4MR4 family
 }
 
 inline fn q8KPanel4WeightScale(panel_block: []const u8, comptime lane: usize) f32 {
@@ -33621,10 +33727,10 @@ inline fn q8KPanel4WeightScale(panel_block: []const u8, comptime lane: usize) f3
 }
 
 inline fn dotQ8KQ8KPanel4(q8_input: []const u8, panel_block: []const u8) [4]f32 {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KPanel4
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KPanel4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const values = q8KDotFour(1, .panel, .{q8_input}, panel_block);
     return values;
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KPanel4
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KPanel4 family
 }
 
 inline fn dotQ8KQ8KPanel4MR2(
@@ -33632,10 +33738,10 @@ inline fn dotQ8KQ8KPanel4MR2(
     q8_input1: []const u8,
     panel_block: []const u8,
 ) [8]f32 {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KPanel4MR2
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KPanel4MR2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const values = q8KDotFour(2, .panel, .{ q8_input0, q8_input1 }, panel_block);
     return values;
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KPanel4MR2
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KPanel4MR2 family
 }
 
 inline fn dotQ8KQ8KPanel4MR4(
@@ -33645,10 +33751,10 @@ inline fn dotQ8KQ8KPanel4MR4(
     q8_input3: []const u8,
     panel_block: []const u8,
 ) [16]f32 {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KPanel4MR4
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KPanel4MR4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const values = q8KDotFour(4, .panel, .{ q8_input0, q8_input1, q8_input2, q8_input3 }, panel_block);
     return values;
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KPanel4MR4
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KPanel4MR4 family
 }
 
 inline fn q8KBlock8WeightScales(weights: [8][]const u8) F32x8 {
@@ -33714,10 +33820,10 @@ inline fn q8KDotWide(comptime mr: usize, comptime nr: usize, comptime blocks: bo
 }
 
 inline fn dotQ8KQ8KBlock8Blocks(q8_input: []const u8, weights: [8][]const u8) [8]f32 {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KBlock8Blocks
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KBlock8Blocks family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const result = q8KDotWide(1, 8, true, .{q8_input}, weights);
     return result[0];
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KBlock8Blocks
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KBlock8Blocks family
 }
 
 inline fn dotQ8KQ8KBlock8MR2Blocks(
@@ -33725,13 +33831,13 @@ inline fn dotQ8KQ8KBlock8MR2Blocks(
     q8_input1: []const u8,
     weights: [8][]const u8,
 ) Panel8MR2Sums {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KBlock8MR2Blocks
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KBlock8MR2Blocks family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const result = q8KDotWide(2, 8, true, .{ q8_input0, q8_input1 }, weights);
     return .{
         .r0 = result[0],
         .r1 = result[1],
     };
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KBlock8MR2Blocks
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KBlock8MR2Blocks family
 }
 
 inline fn dotQ8KQ8KBlock8MR4Blocks(
@@ -33741,7 +33847,7 @@ inline fn dotQ8KQ8KBlock8MR4Blocks(
     q8_input3: []const u8,
     weights: [8][]const u8,
 ) Panel8MR4Sums {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KBlock8MR4Blocks
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KBlock8MR4Blocks family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const result = q8KDotWide(4, 8, true, .{ q8_input0, q8_input1, q8_input2, q8_input3 }, weights);
     return .{
         .r0 = result[0],
@@ -33749,7 +33855,7 @@ inline fn dotQ8KQ8KBlock8MR4Blocks(
         .r2 = result[2],
         .r3 = result[3],
     };
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KBlock8MR4Blocks
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KBlock8MR4Blocks family
 }
 
 inline fn q8KPanel8WeightScales(panel_block: []const u8) F32x8 {
@@ -33758,10 +33864,10 @@ inline fn q8KPanel8WeightScales(panel_block: []const u8) F32x8 {
 }
 
 inline fn dotQ8KQ8KBlock8(q8_input: []const u8, panel_block: []const u8) [8]f32 {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KBlock8
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KBlock8 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const result = q8KDotWide(1, 8, false, .{q8_input}, panel_block);
     return result[0];
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KBlock8
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KBlock8 family
 }
 
 inline fn dotQ8KQ8KBlock8MR2(
@@ -33769,13 +33875,13 @@ inline fn dotQ8KQ8KBlock8MR2(
     q8_input1: []const u8,
     panel_block: []const u8,
 ) Panel8MR2Sums {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KBlock8MR2
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KBlock8MR2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const result = q8KDotWide(2, 8, false, .{ q8_input0, q8_input1 }, panel_block);
     return .{
         .r0 = result[0],
         .r1 = result[1],
     };
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KBlock8MR2
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KBlock8MR2 family
 }
 
 inline fn dotQ8KQ8KBlock8MR4(
@@ -33785,7 +33891,7 @@ inline fn dotQ8KQ8KBlock8MR4(
     q8_input3: []const u8,
     panel_block: []const u8,
 ) Panel8MR4Sums {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KBlock8MR4
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KBlock8MR4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const result = q8KDotWide(4, 8, false, .{ q8_input0, q8_input1, q8_input2, q8_input3 }, panel_block);
     return .{
         .r0 = result[0],
@@ -33793,7 +33899,7 @@ inline fn dotQ8KQ8KBlock8MR4(
         .r2 = result[2],
         .r3 = result[3],
     };
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KBlock8MR4
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KBlock8MR4 family
 }
 
 inline fn q8KPanel16WeightScalesLo(panel_block: []const u8) F32x8 {
@@ -33807,10 +33913,10 @@ inline fn q8KPanel16WeightScalesHi(panel_block: []const u8) F32x8 {
 }
 
 inline fn dotQ8KQ8KBlock16(q8_input: []const u8, panel_block: []const u8) [16]f32 {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KBlock16
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KBlock16 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const result = q8KDotWide(1, 16, false, .{q8_input}, panel_block);
     return result[0];
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KBlock16
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KBlock16 family
 }
 
 inline fn dotQ8KQ8KBlock16MR2(
@@ -33818,13 +33924,13 @@ inline fn dotQ8KQ8KBlock16MR2(
     q8_input1: []const u8,
     panel_block: []const u8,
 ) Panel16MR2Sums {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KBlock16MR2
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KBlock16MR2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const result = q8KDotWide(2, 16, false, .{ q8_input0, q8_input1 }, panel_block);
     return .{
         .r0 = result[0],
         .r1 = result[1],
     };
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KBlock16MR2
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KBlock16MR2 family
 }
 
 inline fn dotQ8KQ8KBlock16MR4(
@@ -33834,7 +33940,7 @@ inline fn dotQ8KQ8KBlock16MR4(
     q8_input3: []const u8,
     panel_block: []const u8,
 ) Panel16MR4Sums {
-    // quant-kernel-codegen:begin CPU Q8K dot dotQ8KQ8KBlock16MR4
+    // tile-codegen:begin quant_cpu.Q8K_dot_dotQ8KQ8KBlock16MR4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const result = q8KDotWide(4, 16, false, .{ q8_input0, q8_input1, q8_input2, q8_input3 }, panel_block);
     return .{
         .r0 = result[0],
@@ -33842,7 +33948,7 @@ inline fn dotQ8KQ8KBlock16MR4(
         .r2 = result[2],
         .r3 = result[3],
     };
-    // quant-kernel-codegen:end CPU Q8K dot dotQ8KQ8KBlock16MR4
+    // tile-codegen:end quant_cpu.Q8K_dot_dotQ8KQ8KBlock16MR4 family
 }
 
 fn dotIQ4NLBlock(input_block: []const f32, block: []const u8) f32 {
@@ -34240,11 +34346,11 @@ const Panel8MR4VecSums = struct {
 };
 
 inline fn dotQ6KPreparedQ8KPanel8Vec(q8_block: []const u8, panel_block: []const u8) F32x8 {
-    // quant-kernel-codegen:begin CPU panel dot dotQ6KPreparedQ8KPanel8Vec
+    // tile-codegen:begin quant_cpu.panel_dot_dotQ6KPreparedQ8KPanel8Vec family (do not edit; run: zig build tile-kernel-codegen -- --write)
     if (q6KPanel8FusedSdotEnabled()) return dotQ6KPreparedQ8KPanel8VecFusedSdot(q8_block, panel_block);
     const rows = q6KPanel8Rows(1, false, .{q8_block}, panel_block);
     return rows[0];
-    // quant-kernel-codegen:end CPU panel dot dotQ6KPreparedQ8KPanel8Vec
+    // tile-codegen:end quant_cpu.panel_dot_dotQ6KPreparedQ8KPanel8Vec family
 }
 
 inline fn dotQ6KPreparedQ8KPanel8(q8_block: []const u8, panel_block: []const u8) [8]f32 {
@@ -34252,14 +34358,14 @@ inline fn dotQ6KPreparedQ8KPanel8(q8_block: []const u8, panel_block: []const u8)
 }
 
 inline fn dotQ6KPreparedQ8KPanel8MR2Vec(q8_block_r0: []const u8, q8_block_r1: []const u8, panel_block: []const u8) Panel8MR2VecSums {
-    // quant-kernel-codegen:begin CPU panel dot dotQ6KPreparedQ8KPanel8MR2Vec
+    // tile-codegen:begin quant_cpu.panel_dot_dotQ6KPreparedQ8KPanel8MR2Vec family (do not edit; run: zig build tile-kernel-codegen -- --write)
     if (q6KPanel8FusedSdotEnabled()) return dotQ6KPreparedQ8KPanel8MR2VecFusedSdot(q8_block_r0, q8_block_r1, panel_block);
     const rows = q6KPanel8Rows(2, false, .{ q8_block_r0, q8_block_r1 }, panel_block);
     return .{
         .r0 = rows[0],
         .r1 = rows[1],
     };
-    // quant-kernel-codegen:end CPU panel dot dotQ6KPreparedQ8KPanel8MR2Vec
+    // tile-codegen:end quant_cpu.panel_dot_dotQ6KPreparedQ8KPanel8MR2Vec family
 }
 
 inline fn dotQ6KPreparedQ8KPanel8MR2(q8_block_r0: []const u8, q8_block_r1: []const u8, panel_block: []const u8) Panel8MR2Sums {
@@ -34274,7 +34380,7 @@ inline fn dotQ6KPreparedQ8KPanel8MR4Vec(
     q8_block_r3: []const u8,
     panel_block: []const u8,
 ) Panel8MR4VecSums {
-    // quant-kernel-codegen:begin CPU panel dot dotQ6KPreparedQ8KPanel8MR4Vec
+    // tile-codegen:begin quant_cpu.panel_dot_dotQ6KPreparedQ8KPanel8MR4Vec family (do not edit; run: zig build tile-kernel-codegen -- --write)
     if (q6KPanel8FusedSdotEnabled()) return dotQ6KPreparedQ8KPanel8MR4VecFusedSdot(q8_block_r0, q8_block_r1, q8_block_r2, q8_block_r3, panel_block);
     const rows = q6KPanel8Rows(4, false, .{ q8_block_r0, q8_block_r1, q8_block_r2, q8_block_r3 }, panel_block);
     return .{
@@ -34283,7 +34389,7 @@ inline fn dotQ6KPreparedQ8KPanel8MR4Vec(
         .r2 = rows[2],
         .r3 = rows[3],
     };
-    // quant-kernel-codegen:end CPU panel dot dotQ6KPreparedQ8KPanel8MR4Vec
+    // tile-codegen:end quant_cpu.panel_dot_dotQ6KPreparedQ8KPanel8MR4Vec family
 }
 
 inline fn dotQ6KPreparedQ8KPanel8MR4(
@@ -34339,17 +34445,17 @@ inline fn q6KPanel16Rows(comptime mr: usize, inputs: [mr][]const u8, panel: []co
 }
 
 inline fn dotQ6KPreparedQ8KPanel16(q8_block: []const u8, panel_block: []const u8) [16]f32 {
-    // quant-kernel-codegen:begin CPU panel dot dotQ6KPreparedQ8KPanel16
+    // tile-codegen:begin quant_cpu.panel_dot_dotQ6KPreparedQ8KPanel16 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const acc = q6KPanel16Rows(1, .{q8_block}, panel_block);
     return panel16FromAcc(acc[0][0], acc[1][0]);
-    // quant-kernel-codegen:end CPU panel dot dotQ6KPreparedQ8KPanel16
+    // tile-codegen:end quant_cpu.panel_dot_dotQ6KPreparedQ8KPanel16 family
 }
 
 inline fn dotQ6KPreparedQ8KPanel16MR2(q8_block_r0: []const u8, q8_block_r1: []const u8, panel_block: []const u8) Panel16MR2Sums {
-    // quant-kernel-codegen:begin CPU panel dot dotQ6KPreparedQ8KPanel16MR2
+    // tile-codegen:begin quant_cpu.panel_dot_dotQ6KPreparedQ8KPanel16MR2 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const acc = q6KPanel16Rows(2, .{ q8_block_r0, q8_block_r1 }, panel_block);
     return panel16MR2FromAcc(acc[0][0], acc[1][0], acc[0][1], acc[1][1]);
-    // quant-kernel-codegen:end CPU panel dot dotQ6KPreparedQ8KPanel16MR2
+    // tile-codegen:end quant_cpu.panel_dot_dotQ6KPreparedQ8KPanel16MR2 family
 }
 
 inline fn dotQ6KPreparedQ8KPanel16MR4(
@@ -34359,10 +34465,10 @@ inline fn dotQ6KPreparedQ8KPanel16MR4(
     q8_block_r3: []const u8,
     panel_block: []const u8,
 ) Panel16MR4Sums {
-    // quant-kernel-codegen:begin CPU panel dot dotQ6KPreparedQ8KPanel16MR4
+    // tile-codegen:begin quant_cpu.panel_dot_dotQ6KPreparedQ8KPanel16MR4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
     const acc = q6KPanel16Rows(4, .{ q8_block_r0, q8_block_r1, q8_block_r2, q8_block_r3 }, panel_block);
     return panel16MR4FromAcc(acc[0][0], acc[1][0], acc[0][1], acc[1][1], acc[0][2], acc[1][2], acc[0][3], acc[1][3]);
-    // quant-kernel-codegen:end CPU panel dot dotQ6KPreparedQ8KPanel16MR4
+    // tile-codegen:end quant_cpu.panel_dot_dotQ6KPreparedQ8KPanel16MR4 family
 }
 
 inline fn q8KBlockSum(q8_block: []const u8, sub32: usize) i32 {
@@ -34757,7 +34863,7 @@ inline fn dotQ4Q5KPreparedQ8KPanel16MR2PreparedSums(
     activation_sum1: *const [8]F32x8,
     panel_block: []const u8,
 ) Panel16MR2Sums {
-    // quant-kernel-codegen:begin CPU panel dot dotQ4Q5KPreparedQ8KPanel16MR2PreparedSums
+    // tile-codegen:begin quant_cpu.panel_dot_dotQ4Q5KPreparedQ8KPanel16MR2PreparedSums family (do not edit; run: zig build tile-kernel-codegen -- --write)
     var acc0_lo: F32x8 = @splat(0.0);
     var acc0_hi: F32x8 = @splat(0.0);
     var acc1_lo: F32x8 = @splat(0.0);
@@ -34788,7 +34894,7 @@ inline fn dotQ4Q5KPreparedQ8KPanel16MR2PreparedSums(
         r1[idx + 8] = r1_hi[idx];
     }
     return .{ .r0 = r0, .r1 = r1 };
-    // quant-kernel-codegen:end CPU panel dot dotQ4Q5KPreparedQ8KPanel16MR2PreparedSums
+    // tile-codegen:end quant_cpu.panel_dot_dotQ4Q5KPreparedQ8KPanel16MR2PreparedSums family
 }
 
 inline fn dotQ4Q5KPreparedQ8KPanel16MR4PreparedSums(
@@ -34802,7 +34908,7 @@ inline fn dotQ4Q5KPreparedQ8KPanel16MR4PreparedSums(
     activation_sum3: *const [8]F32x8,
     panel_block: []const u8,
 ) Panel16MR4Sums {
-    // quant-kernel-codegen:begin CPU panel dot dotQ4Q5KPreparedQ8KPanel16MR4PreparedSums
+    // tile-codegen:begin quant_cpu.panel_dot_dotQ4Q5KPreparedQ8KPanel16MR4PreparedSums family (do not edit; run: zig build tile-kernel-codegen -- --write)
     var acc0_lo: F32x8 = @splat(0.0);
     var acc0_hi: F32x8 = @splat(0.0);
     var acc1_lo: F32x8 = @splat(0.0);
@@ -34853,7 +34959,7 @@ inline fn dotQ4Q5KPreparedQ8KPanel16MR4PreparedSums(
         r3[idx + 8] = r3_hi[idx];
     }
     return .{ .r0 = r0, .r1 = r1, .r2 = r2, .r3 = r3 };
-    // quant-kernel-codegen:end CPU panel dot dotQ4Q5KPreparedQ8KPanel16MR4PreparedSums
+    // tile-codegen:end quant_cpu.panel_dot_dotQ4Q5KPreparedQ8KPanel16MR4PreparedSums family
 }
 
 inline fn q4q5KTriplePanel16Block(panel_a: []const u8, panel_b: []const u8, panel_c: []const u8, panel_off: usize) Q4Q5KTriplePanel16Block {
@@ -38492,6 +38598,8 @@ test "Native tiled paged prefill selects strict F32 or a smaller workspace when 
     var weights = WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
     var compute = NativeCompute.init(a, &weights, null);
     defer compute.deinit();
+    // The BF16 schedule is admitted only for decoders that opt into BF16 prefill.
+    compute.bf16_decoder_prefill = true;
     const bytes = @sizeOf(f32) * (2 * v.len + (try linalg.FlashCausalWorkspace.init(n, n, dim)).floats);
     try std.testing.expect(try linalg.attention_bf16.scratchBytes(dim, n, false) > bytes - @sizeOf(f32) * 2 * v.len);
     var budget = run_memory.RunBudget.init(.{ .scratch_limit_bytes = bytes });
@@ -45393,6 +45501,90 @@ test "native grouped Q4 projection preserves expert IDs and fused row offset" {
         })).?;
         defer cb.free(output);
         try std.testing.expectEqualSlices(f32, &.{ 128, 128, 64, 128 }, getData(output));
+    }
+}
+
+test "native routes and routed experts match a host reference" {
+    const allocator = std.testing.allocator;
+    var weight_store = WeightStore{
+        .allocator = allocator,
+        .resident_weights = .{},
+        .lazy_weights = .{},
+    };
+    var compute = NativeCompute.init(allocator, &weight_store, null);
+    defer compute.deinit();
+    var cb = compute.computeBackend();
+    const experts = 4;
+    const hidden = 8;
+    const inter = 6;
+    const total = 3;
+    const top_k = 2;
+    var prng = std.Random.DefaultPrng.init(11);
+    const random = prng.random();
+    var x: [total * hidden]f32 = undefined;
+    var logits: [total * experts]f32 = undefined;
+    var gate_w: [experts * inter * hidden]f32 = undefined;
+    var up_w: [experts * inter * hidden]f32 = undefined;
+    var down_w: [experts * hidden * inter]f32 = undefined;
+    const scale = [experts]f32{ 0.5, 1.5, 1.0, 2.0 };
+    for ([_][]f32{ &x, &logits, &gate_w, &up_w, &down_w }) |values| for (values) |*v| {
+        v.* = random.floatNorm(f32) * 0.5;
+    };
+    const input_ct = try fromFloat32ShapeOp(&compute, &x, &.{ total, hidden });
+    defer freeTensor(&compute, input_ct);
+    const logits_ct = try fromFloat32ShapeOp(&compute, &logits, &.{ total, experts });
+    defer freeTensor(&compute, logits_ct);
+    const scale_ct = try fromFloat32ShapeOp(&compute, &scale, &.{experts});
+    defer freeTensor(&compute, scale_ct);
+    const gate_ct = try fromFloat32ShapeOp(&compute, &gate_w, &.{ experts * inter, hidden });
+    defer freeTensor(&compute, gate_ct);
+    const up_ct = try fromFloat32ShapeOp(&compute, &up_w, &.{ experts * inter, hidden });
+    defer freeTensor(&compute, up_ct);
+    const down_ct = try fromFloat32ShapeOp(&compute, &down_w, &.{ experts * hidden, inter });
+    defer freeTensor(&compute, down_ct);
+    const routes = (try cb.moeSelectRoutesTensor(&.{ .layer_index = 0, .router_logits = logits_ct, .total = total, .num_experts = experts, .top_k = top_k, .expert_scale = scale_ct })).?;
+    defer cb.free(routes.ids);
+    defer cb.free(routes.weights);
+    const out_ct = (try cb.moeRoutedExperts(&.{
+        .layer_index = 0,
+        .input = input_ct,
+        .route_ids = routes.ids,
+        .route_weights = routes.weights,
+        .w1 = gate_ct,
+        .w3 = up_ct,
+        .w2 = down_ct,
+        .expert_scale = scale_ct,
+        .total = total,
+        .hidden_size = hidden,
+        .inter_size = inter,
+        .num_experts = experts,
+        .top_k = top_k,
+        .activation = .silu,
+    })).?;
+    defer cb.free(out_ct);
+    const out = getData(out_ct);
+    const route_select = @import("antfly_tile").route_select;
+    for (0..total) |row| {
+        var ids: [top_k]u32 = undefined;
+        var weights: [top_k]f32 = undefined;
+        route_select.reference(.softmax, logits[row * experts ..][0..experts], &.{}, 1.0, 1.0, top_k, &ids, &weights);
+        for (0..hidden) |col| {
+            var want: f64 = 0;
+            for (ids, weights) |e, w| {
+                var sum: f64 = 0;
+                for (0..inter) |j| {
+                    var g: f64 = 0;
+                    var u: f64 = 0;
+                    for (0..hidden) |i| {
+                        g += @as(f64, gate_w[(e * inter + j) * hidden + i]) * x[row * hidden + i];
+                        u += @as(f64, up_w[(e * inter + j) * hidden + i]) * x[row * hidden + i];
+                    }
+                    sum += @as(f64, down_w[(e * hidden + col) * inter + j]) * (g / (1 + @exp(-g))) * u;
+                }
+                want += sum * w * scale[e];
+            }
+            try std.testing.expectApproxEqAbs(want, out[row * hidden + col], 1e-4);
+        }
     }
 }
 
@@ -58026,7 +58218,9 @@ test "Native aligned source F32 linear borrows weights with unchanged blocked ou
             defer compute.allocator = saved;
             try linearNoBiasSourceTensorChunked(&compute, &input, &aligned, &actual, rows, in_dim, out_dim);
         }
-        try std.testing.expectEqual(@as(usize, if (native.useBlas()) 0 else rows * out_dim * @sizeOf(f32)), counted.allocated_bytes);
+        // Neither route stages: BLAS reads the borrowed matrix in blocks, and
+        // without BLAS one product writes the output in place.
+        try std.testing.expectEqual(@as(usize, 0), counted.allocated_bytes);
         try std.testing.expectEqual(counted.allocated_bytes, counted.freed_bytes);
         try std.testing.expectEqualSlices(f32, &expected, &actual);
     }

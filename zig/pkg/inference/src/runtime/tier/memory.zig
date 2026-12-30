@@ -4129,10 +4129,16 @@ fn geometricTokenCapacityChecked(tokens: usize) !usize {
     return alignForwardChecked(try std.math.add(usize, aligned, growth), 16);
 }
 
-fn generationMaxInflightTokens(prefill_chunk_size: usize) usize {
-    // Generation accepts speculative_k through 16 and writes the proposal
-    // rows plus the verification row into the same live KV span.
-    return @max(@max(prefill_chunk_size, 1), 17);
+/// Rows a sliding layer's ring keeps past its window for writes ahead of
+/// the committed tokens: a speculative round verifies up to
+/// `generation_max_speculative_rows` rows past them, and a pipelined round
+/// in flight behind a round that kept fewer than predicted writes up to as
+/// many again (its rows land past the committed tokens, so they must not
+/// reach a ring slot a live row still holds).
+pub const generation_inflight_rows: usize = 2 * generation_max_speculative_rows;
+
+pub fn generationMaxInflightTokens(prefill_chunk_size: usize) usize {
+    return @max(@max(prefill_chunk_size, 1), generation_inflight_rows);
 }
 
 pub const GenerationKvCapacityPolicy = enum {
@@ -5915,9 +5921,9 @@ test "generation token alignment saturates instead of wrapping below the request
     try std.testing.expectEqual(std.math.maxInt(usize), geometricTokenCapacity(std.math.maxInt(usize)));
 }
 
-test "generation ring estimate covers the maximum speculative verification span" {
-    try std.testing.expectEqual(@as(usize, 17), generationMaxInflightTokens(1));
-    try std.testing.expectEqual(@as(usize, 17), generationMaxInflightTokens(16));
+test "generation ring estimate covers two speculative verification spans in flight" {
+    try std.testing.expectEqual(@as(usize, 34), generationMaxInflightTokens(1));
+    try std.testing.expectEqual(@as(usize, 34), generationMaxInflightTokens(16));
     try std.testing.expectEqual(@as(usize, 128), generationMaxInflightTokens(128));
 }
 
@@ -6000,9 +6006,10 @@ test "gpt generation estimate covers a sliding ring larger than global growth" {
         16,
         .split_swa_ring,
     );
-    // Local ring: 34 pages = 544 tokens of 2 x 256 rows. Global: 17 known
-    // tokens are two pages, four with the slack, of 2 x 512 rows.
-    try std.testing.expectEqual(@as(usize, 544 * 2_048 + 64 * 4_096), estimate.kv_bytes);
+    // Local ring: 34 pages = 544 tokens of 2 x 256 rows. Global: the known
+    // tokens plus generationMaxInflightTokens' 34-row margin (two verify spans
+    // in flight) take 72 rows of 2 x 512 with the slack.
+    try std.testing.expectEqual(@as(usize, 544 * 2_048 + 72 * 4_096), estimate.kv_bytes);
 }
 
 test "a routed-expert Gemma request at its context limit is charged a layer at a time" {

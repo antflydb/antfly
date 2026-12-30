@@ -174,6 +174,7 @@ fn requireString(obj: std.json.ObjectMap, key: []const u8, expected: []const u8)
 }
 
 test "resident config propagates allocation failures from the nested model parser" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const Case = struct {
         fn run(a: std.mem.Allocator) !void {
             const cfg = try parseConfig(a, @embedFile("embedding_gemma2_config.json"));
@@ -182,3 +183,5 @@ test "resident config propagates allocation failures from the nested model parse
     };
     try platform.allocator.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
+
+const built_architectures = @import("built.zig");

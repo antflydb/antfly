@@ -50,7 +50,10 @@ dispatch logic. A standalone `lib-json-test` step in `build.zig` covers this.
 
 A real SIMD stage-1 structural scanner exists under `lib/json`:
 
-- stage 1 masks punctuation inside strings, records quote delimiters
+- on little-endian targets, stage 1 uses 16-byte masks and quote parity to
+  skip punctuation inside strings. Blocks with backslashes, pending escapes
+  and trailing partial blocks use the scalar state machine
+- stage 1 records quote delimiters
   separately, and records whether the input contains any raw control bytes
   inside strings (so plain-string fast paths can skip repeated per-string
   control-byte rescans when the whole input is already known clean)
@@ -96,9 +99,15 @@ Rules:
 
 - `parseFromSlice*` uses backend selection
 - `parseFromTokenSource*` stays a straight pass-through to `std.json`
-- small inputs continue using the scalar path even where SIMD exists
+- small inputs and documents larger than the 32-bit index range use the scalar path
 - unsupported targets always fall back to `stdlib`
 - explicit `.simd` and large-slice `.auto` use the partial SIMD backend
+- typed objects containing dynamic `Value` fields reuse the outer structural
+  index and quote cursor. The dynamic parser consumes exactly one field
+- automatic parsing with `ignore_unknown_fields` uses the scanner for escaped
+  inputs and explicit value-length limits. Plain inputs can use SIMD
+- the SIMD path validates non-ASCII input as UTF-8 and uses the standard
+  scanner at 128 levels of nesting to bound recursive parser stack use
 - auto typed selection stays on `stdlib` for types that contain custom
   `jsonParse` subtrees, because the benchmarked partial SIMD path is slower
   there
@@ -136,16 +145,8 @@ Each backend change keeps these checks in place:
   the SIMD backend by default.
 - String decoding is still the most obvious remaining bottleneck for
   escaped-string-heavy payloads (see Benchmark Findings).
-- A first `skip_tape` integration for ignored unknown composite subtrees was
-  benchmarked and rejected: building whole-input pairing metadata on demand
-  cost more than the current recursive skip on the tested payloads. The tape
-  remains isolated as groundwork, not an active parser path. A second
-  subtree-local validator approach (reusing the current structural index) was
-  also benchmarked and rejected for the same reason. Skip/traversal overhead
-  for ignored-unknown typed payloads is still the next real target;
-  regressions on explicit `.simd` for both plain and escape-heavy
-  ignored-unknown inputs point at composite traversal/skip cost rather than
-  escape decoding alone.
+- Keep measuring ignored composite fields. Earlier attempts to build a
+  skip tape or validate subtrees separately cost more than recursive skips.
 
 ## Risks
 
@@ -156,6 +157,12 @@ Each backend change keeps these checks in place:
   falling back to `stdlib` on unsupported targets).
 
 ## Benchmark Findings
+
+The benchmark also compares typed dynamic fields. For changes to the auto
+policy, compare the same inputs on the same machine with the same
+optimization mode and allocator.
+
+### Historical baseline
 
 The first `zig build json-bench && ./zig-out/bin/json_bench` run on local
 `aarch64-macos` showed:

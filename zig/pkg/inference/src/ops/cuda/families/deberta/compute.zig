@@ -286,6 +286,7 @@ fn debertaAttentionExecutionMode(qualified_span_fp32: bool, qualified_decide_fp3
 }
 
 test "qualified FP32 attention policy cannot be overridden by reduced precision diagnostics" {
+    try built_architectures.skipUnless(.deberta);
     inline for (std.meta.tags(CudaDebertaAttentionMode)) |mode| {
         try std.testing.expectEqual(CudaDebertaAttentionMode.fused_f32, debertaAttentionExecutionMode(true, false, mode));
         try std.testing.expectEqual(CudaDebertaAttentionMode.fused_f32, debertaAttentionExecutionMode(false, true, mode));
@@ -387,7 +388,7 @@ pub fn debertaDisentangledAttentionCompact(ctx: *anyopaque, q_ct: CT, k_ct: CT, 
     var device = try allocDeviceBuffer(self, count * 4);
     errdefer discardUnpublishedDeviceBuffer(self, &device);
     const buffers = [7]buffer_mod.DeviceBuffer{ q.buffer, k.buffer, v.buffer, qr.buffer, kr.buffer, ids_device, mask_device };
-    if (!try tryGliner25GemmAttention(self, device, buffers, batch, sequence, heads, relative, false)) {
+    if (!try tryGliner25GemmAttention(self, device, buffers, batch, sequence, heads, relative)) {
         releaseDeviceBuffer(self, &device);
         self.allocator.free(shape);
         return null;
@@ -430,7 +431,7 @@ pub fn debertaDisentangledAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: C
     // attention: the 128-token transition can change Decide classifications.
     const attention_mode = debertaAttentionExecutionMode(self.qualified_span_fp32, self.qualified_decide_fp32 or self.qualified_decide_q8, cudaDebertaAttentionMode());
     if ((self.qualified_span_fp32 or self.qualified_decide_fp32) and head_dim == 64) {
-        if (try tryGliner25GemmAttention(self, device, .{ q_tensor.buffer, k_tensor.buffer, v_tensor.buffer, q_r_tensor.buffer, k_r_tensor.buffer, .{}, mask_device }, batch, seq_len, num_heads, rel_positions, false)) {
+        if (try tryGliner25GemmAttention(self, device, .{ q_tensor.buffer, k_tensor.buffer, v_tensor.buffer, q_r_tensor.buffer, k_r_tensor.buffer, .{}, mask_device }, batch, seq_len, num_heads, rel_positions)) {
             self.stats.launch_attention += 1;
             return output.intoTensor();
         }
@@ -847,6 +848,7 @@ pub fn debertaDisentangledAttentionBackwardPacked(
 }
 
 test "deberta materialized workspace is aligned bounded and scales linearly with batch" {
+    try built_architectures.skipUnless(.deberta);
     const b8 = try debertaMaterializedWorkspaceLayoutForShape(8, 256, 12, 64);
     const b32 = try debertaMaterializedWorkspaceLayoutForShape(32, 256, 12, 64);
     inline for (.{
@@ -868,12 +870,14 @@ test "deberta materialized workspace is aligned bounded and scales linearly with
 }
 
 test "deberta materialized auto selection follows compiled tensor core support" {
+    try built_architectures.skipUnless(.deberta);
     try std.testing.expectEqual(cuda_artifact.hasBf16WmmaCodeFor(8, 9), debertaMaterializedAutoTarget(8, 9));
     try std.testing.expectEqual(cuda_artifact.hasBf16WmmaCodeFor(8, 0), debertaMaterializedAutoTarget(8, 0));
     try std.testing.expectEqual(cuda_artifact.hasBf16WmmaCodeFor(9, 0), debertaMaterializedAutoTarget(9, 0));
 }
 
 test "deberta attention mode aliases select the advertised routes" {
+    try built_architectures.skipUnless(.deberta);
     try std.testing.expectEqual(CudaDebertaAttentionMode.auto, parseCudaDebertaAttentionMode("auto").?);
     try std.testing.expectEqual(CudaDebertaAttentionMode.generated_tc, parseCudaDebertaAttentionMode("generated").?);
     try std.testing.expectEqual(CudaDebertaAttentionMode.generated_tc, parseCudaDebertaAttentionMode("generated-tc").?);
@@ -882,6 +886,7 @@ test "deberta attention mode aliases select the advertised routes" {
 }
 
 test "deberta generated attention variants parse strictly" {
+    try built_architectures.skipUnless(.deberta);
     try std.testing.expectEqual(CudaDebertaGeneratedTcVariant.auto, parseCudaDebertaGeneratedTcVariant("auto").?);
     try std.testing.expectEqual(CudaDebertaGeneratedTcVariant.m32, parseCudaDebertaGeneratedTcVariant("m32n16").?);
     try std.testing.expectEqual(CudaDebertaGeneratedTcVariant.m16, parseCudaDebertaGeneratedTcVariant("m16").?);
@@ -889,6 +894,7 @@ test "deberta generated attention variants parse strictly" {
 }
 
 test "CUDA materialized relative attention preflights all four GEMMs and never retries after committed work" {
+    try built_architectures.skipUnless(.deberta);
     if (comptime !cuda_enabled) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = try CudaCompute.testing.init(a);
@@ -999,3 +1005,5 @@ test "CUDA materialized relative attention preflights all four GEMMs and never r
         try std.testing.expectApproxEqAbs(expected, actual[(b * seq + qi) * hidden + feature], 0.00001);
     };
 }
+
+const built_architectures = @import("../../../../architectures/built.zig");

@@ -647,6 +647,7 @@ fn getLayerWeight(cb: *const ComputeBackend, layer: usize, suffix: []const u8, b
 }
 
 test "NomicBERT config parses the public embed-text architecture" {
+    try built_architectures.skipUnless(.nomic_bert);
     const config = try parseConfig(std.testing.allocator,
         \\{"model_type":"nomic_bert","n_embd":768,"n_layer":12,"n_head":12,"n_inner":3072,"n_positions":8192,"vocab_size":30528,"type_vocab_size":2,"layer_norm_eps":1e-12,"rotary_emb_base":1000}
     );
@@ -656,3 +657,5 @@ test "NomicBERT config parses the public embed-text architecture" {
     try std.testing.expectEqual(@as(u32, 8192), config.max_position_embeddings);
     try std.testing.expectEqual(@as(f32, 1000.0), config.rope_theta);
 }
+
+const built_architectures = @import("built.zig");

@@ -316,6 +316,9 @@ pub fn runFromArgs(
     // independent and dev-only: they ship in no production CLI.
     if (std.mem.eql(u8, args[0], "quant-kernel-codegen")) return inference.native_quant_kernel_codegen.main(allocator, init.io, args[1..]);
     if (std.mem.eql(u8, args[0], "bench-cuda")) return inference.cuda_microbench.main(allocator, init.io, args[1..]);
+    if (std.mem.eql(u8, args[0], "cuda-check")) return inference.cuda_info.checkMain(allocator, init.io, args[1..]);
+    if (std.mem.eql(u8, args[0], "metal-info")) return inference.printMetalInfo();
+    if (std.mem.eql(u8, args[0], "inspect")) return inference.native_inspect.main(allocator, args[1..]);
     if (comptime inference.dev.all_architectures) return runCommand(init, allocator, usage_name, args);
     if (std.mem.eql(u8, args[0], "version")) return printVersion(usage_name);
     // A -Ddev-architectures build carries only the architecture subcommands:
@@ -386,10 +389,6 @@ fn runCommand(
         try inference.finetune_cli.main(init, command_args);
     } else if (std.mem.eql(u8, command, "cuda-info")) {
         try inference.cuda_info.main(allocator, init.io, command_args);
-    } else if (std.mem.eql(u8, command, "metal-info")) {
-        inference.printMetalInfo();
-    } else if (std.mem.eql(u8, command, "smoke")) {
-        try inference.native_smoke.main(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "list")) {
         try listModels(allocator, init.io, command_args);
     } else if (std.mem.eql(u8, command, "pull")) {
@@ -872,6 +871,16 @@ fn printUsage(usage_name: []const u8) void {
     if (comptime inference.dev.all_architectures) {
         printTaskUsage(usage_name);
         print("\n", .{});
+        // These go through the server's model manager, which reaches every
+        // architecture, so -Ddev-architectures builds leave them out.
+        print(
+            \\Development commands (all-architecture builds):
+            \\  compare <native-model-dir> <reference-model-dir> <prompt> [...]  Compare inference backends or implementations
+            \\  compile-artifact <model-dir> <prompt> [...]                     Compile one or more traced generation artifacts
+            \\  run-artifact <artifact-or-manifest> [<prompt>|--validate] [...]  Run or validate a compiled offline artifact
+            \\
+            \\
+        , .{});
     }
     inference.dev.printUsage(usage_name);
     printArchitectureIndependentUsage();
@@ -883,6 +892,9 @@ fn printArchitectureIndependentUsage() void {
         \\  gguf-merge <first-shard.gguf> <output.gguf>  Merge a split GGUF checkpoint into one file
         \\  quant-kernel-codegen [--check|--write|...]    Verify or rewrite dev-generated quant kernel sources
         \\  bench-cuda [options]                          Benchmark CUDA kernel shapes and record kernel evidence
+        \\  cuda-check <check>...                         CUDA kernel smoke checks and Gemma 4 GGUF/HF weight parity
+        \\  metal-info                                    Inspect Metal build and device availability
+        \\  inspect <model-dir>                           Report GGUF tensor coverage without loading weights
         \\
     , .{});
 }
@@ -899,20 +911,15 @@ fn printTaskUsage(usage_name: []const u8) void {
         \\  rerank    Run native text reranking from the command line
         \\  generate  Run native text generation from the command line
         \\  chat      Interactive chat with a local model (pulls known models on first use)
-        \\  compile-artifact Compile one or more traced generation artifacts
         \\  export    Convert a model artifact to ONNX, GGUF, or safetensors
         \\  quantize  Create a quantized model variant
-        \\  run-artifact Run or validate a compiled offline artifact
         \\  transcribe Run native audio transcription from the command line
         \\  diarize    Run native speaker diarization from the command line
         \\  shots      Run native video shot-boundary detection from the command line
         \\  read      Run image/document reading from the command line
         \\  extract   Run entity extraction or version 2 extraction with --request
-        \\  compare   Compare inference backends or implementations
         \\  finetune  Run fine-tuning recipes, datasets, adapters, train/eval, and workflows
-        \\  smoke     Run a native GGUF/SafeTensors smoke test
         \\  cuda-info Inspect CUDA Driver API availability and optionally run CUDA smoke checks
-        \\  metal-info Inspect Metal device availability
         \\  list      List available models
         \\  pull      Download a HuggingFace model, or pull a hosted tabular_model.json predictor URL
         \\  convert   Convert a native ML model (XGBoost/LightGBM/ONNX) to the antfly tabular IR

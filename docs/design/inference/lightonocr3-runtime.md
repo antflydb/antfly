@@ -67,7 +67,7 @@ and its activation hold one chunk rather than the page, and admission
 charges one chunk. A page whose full size exceeds the scratch budget is
 resized to 4,096 merged tokens.
 
-The tower is one ops forward (`architectures/qwen3vl_vision_ops.zig`) that
+The tower is the shared vision encoder block's F32 rows (`architectures/vision_encoder_ops.zig`, `towerForward` in `qwen3vl_projector.zig`) that
 runs through a plan; CUDA's fused block entries are that plan's rewrites.
 `ANTFLY_QWEN35_VISION_PLAN=0` runs the same forward without a plan. Qualified
 LightOn single-token split attention supports contexts of 192 through 16,384

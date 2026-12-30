@@ -430,6 +430,7 @@ pub const ReadSource = struct {
         row_evidence_ready: *const fn (ptr: *anyopaque, alloc: Allocator) anyerror!bool,
         artifact_input_row_evidence: *const fn (ptr: *anyopaque, alloc: Allocator, table_id: []const u8, key: []const u8, names: []const []const u8) anyerror![]u8,
         inherited_rows_ready: *const fn (ptr: *anyopaque, alloc: Allocator) anyerror!bool,
+        statement_audience_ready: *const fn (ptr: *anyopaque, alloc: Allocator) anyerror!bool,
     };
     const NativeBoundary = @import("../named_callback.zig").Boundary(Methods);
     callback_dispatch: @import("../named_callback.zig").Dispatch = NativeBoundary.local_dispatch,
@@ -445,6 +446,7 @@ pub const ReadSource = struct {
     row_evidence_ready_fn: ?@FieldType(Methods, "row_evidence_ready") = null,
     artifact_input_row_evidence_fn: ?@FieldType(Methods, "artifact_input_row_evidence") = null,
     inherited_rows_ready_fn: ?@FieldType(Methods, "inherited_rows_ready") = null,
+    statement_audience_ready_fn: ?@FieldType(Methods, "statement_audience_ready") = null,
 
     fn lookup(self: ReadSource, alloc: Allocator, table_id: []const u8, key: []const u8) !?[]u8 {
         return NativeBoundary.call("lookup", self.callback_dispatch, self.lookup_fn, .{ self.ptr, alloc, table_id, key });
@@ -488,6 +490,11 @@ pub const ReadSource = struct {
         const ready = self.inherited_rows_ready_fn orelse return false;
         return NativeBoundary.call("inherited_rows_ready", self.callback_dispatch, ready, .{ self.ptr, alloc });
     }
+
+    fn statementAudienceReady(self: ReadSource, alloc: Allocator) !bool {
+        const ready = self.statement_audience_ready_fn orelse return false;
+        return NativeBoundary.call("statement_audience_ready", self.callback_dispatch, ready, .{ self.ptr, alloc });
+    }
 };
 
 /// Resolution reader over a `ReadSource`. Every table, the own one included,
@@ -517,6 +524,7 @@ pub const RemoteReader = struct {
             .row_evidence_ready_fn = if (self.source.row_evidence_ready_fn != null) rowEvidenceReady else null,
             .artifact_input_row_evidence_fn = if (rows) artifactInputRowEvidenceImpl else null,
             .inherited_rows_ready_fn = if (rows) inheritedRowsReady else null,
+            .statement_audience_ready_fn = if (self.source.statement_audience_ready_fn != null) statementAudienceReady else null,
             .row_filter = row_filter,
         };
     }
@@ -536,6 +544,11 @@ pub const RemoteReader = struct {
     fn inheritedRowsReady(ptr: *anyopaque, alloc: Allocator) anyerror!bool {
         const self: *RemoteReader = @ptrCast(@alignCast(ptr));
         return self.source.inheritedRowsReady(alloc);
+    }
+
+    fn statementAudienceReady(ptr: *anyopaque, alloc: Allocator) anyerror!bool {
+        const self: *RemoteReader = @ptrCast(@alignCast(ptr));
+        return self.source.statementAudienceReady(alloc);
     }
 
     fn rowEvidenceReady(ptr: *anyopaque, alloc: Allocator) anyerror!bool {

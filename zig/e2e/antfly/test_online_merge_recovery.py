@@ -1128,6 +1128,56 @@ def test_fault_proxy_tick_override_handles_cli_defaults(explicit):
         assert command[command.index(option) + 1] == "50"
 
 
+class PartitionBirthFault(OwnerLinkFault):
+    """Stop the new child's receipt while allowing setup and late parent retries."""
+
+    def __init__(self, window):
+        super().__init__(window)
+        self.prior_tables = None
+        self.blocked_children = set()
+
+    def hold_next_child(self, prior_tables):
+        with self.lock:
+            self.prior_tables = frozenset(prior_tables)
+
+    def block(self, index, body):
+        if not body.get("_fault_path", "").endswith("/system-catalog"):
+            return False
+        command = body.get("fk_initial_create_mutate", {})
+        if command.get("action") != "child_provisioned":
+            return False
+        child = command["child_table_id"]
+        with self.lock:
+            if self.healed or self.prior_tables is None or child in self.prior_tables:
+                return False
+            self.hits.add(index)
+            self.blocked_children.add(child)
+            return True
+
+    def held(self, child):
+        with self.lock:
+            return self.blocked_children == {child}
+
+
+def test_partition_birth_fault_targets_only_new_child_receipts():
+    fault = PartitionBirthFault("partition_child_receipt")
+    receipt = {
+        "_fault_path": "/internal/system-catalog",
+        "fk_initial_create_mutate": {
+            "action": "child_provisioned",
+            "child_table_id": 23,
+        },
+    }
+    assert not fault.block(0, receipt)
+    fault.hold_next_child([12, 23])
+    assert not fault.block(0, receipt)
+    receipt["fk_initial_create_mutate"]["child_table_id"] = 34
+    assert fault.block(1, receipt)
+    assert fault.held(34)
+    fault.heal()
+    assert not fault.block(2, receipt)
+
+
 class OcrPublicationFault(OwnerLinkFault):
     def __init__(self, window):
         super().__init__(window)
@@ -1807,6 +1857,8 @@ def owner_link_fault(request, monkeypatch):
         "backup_freeze_crash",
     ):
         fault_type = BackupReplyFault
+    elif request.param == "partition_child_receipt":
+        fault_type = PartitionBirthFault
     elif request.param in ("ocr_decoder", "ocr_stage"):
         fault_type = OcrPublicationFault
     elif request.param.startswith("cdc_"):
@@ -1825,6 +1877,7 @@ def owner_link_fault(request, monkeypatch):
         "ocr_stage",
     )
     proxy_catalog = request.param in (
+        "partition_child_receipt",
         "initial_fk_parent_receipt",
         "initial_fk_child_provision",
         "initial_fk_child_receipt",
@@ -2878,11 +2931,23 @@ def test_native_cdc_upload_survives_checkpoint_owner_merge(
             assert leader is not None, cluster.debug_logs()
             return leader - 1
 
-        def snapshot():
-            return cluster.metadata_snapshot(coordinator_index(10), request_timeout_s=3)
+        def topology_during_recovery():
+            # Each poll observes one complete cut from the current worker.
+            # A missed read after a coordinator restart proves no progress.
+            try:
+                return cluster.metadata_snapshot(
+                    coordinator_index(10), request_timeout_s=3
+                )
+            except (requests.ConnectionError, requests.Timeout):
+                cluster.assert_processes_alive()
+                return None
 
-        def checkpoint():
-            for status in snapshot().get("replication_source_statuses", []):
+        def checkpoint(view=None):
+            if view is None:
+                view = topology_during_recovery()
+            if view is None:
+                return None
+            for status in view.get("replication_source_statuses", []):
                 if int(status["table_id"]) == table_id:
                     return status.get("accepted_stream_checkpoint")
             return None
@@ -2920,7 +2985,8 @@ def test_native_cdc_upload_survives_checkpoint_owner_merge(
             )
         owner = fault.original["source_owner"]
         donor = int(owner["group_id"])
-        view = snapshot()
+        view = wait_until(topology_during_recovery, timeout_s=30)
+        assert view, cluster.debug_logs()
         ranges = sorted(
             (row for row in view["ranges"] if int(row["table_id"]) == table_id),
             key=lambda row: row["start_key"],
@@ -2973,12 +3039,6 @@ def test_native_cdc_upload_survives_checkpoint_owner_merge(
         cluster.restart_crashed_node(metadata=True, index=coordinator)
         with fault.lock:
             fault.merge_permitted = True
-
-        def topology_during_recovery():
-            try:
-                return snapshot()
-            except (requests.ConnectionError, requests.Timeout):
-                return None
 
         if fault.window == "cdc_accepted":
 
@@ -3058,7 +3118,9 @@ def test_native_cdc_upload_survives_checkpoint_owner_merge(
         stale_reply = None
 
         def merge_finished():
-            state = snapshot()
+            state = topology_during_recovery()
+            if state is None:
+                return False
             merge_progress["donor_placements"] = [
                 (placement["record"]["local_node_id"], placement["serving_state"])
                 for placement in state["placement_intents"]
@@ -3095,7 +3157,8 @@ def test_native_cdc_upload_survives_checkpoint_owner_merge(
             f"stale replay status={stale_reply}, merge={merge_progress}\n"
             f"{cluster.debug_logs()}"
         )
-        assert checkpoint() == after
+        after_replay = wait_until(topology_during_recovery, timeout_s=20)
+        assert after_replay and checkpoint(after_replay) == after, cluster.debug_logs()
         with fault.lock:
             original_token = fault.upload_token(fault.original)
             original_commits = fault.committed_transactions.get(original_token, set())
@@ -3121,7 +3184,8 @@ def test_native_cdc_upload_survives_checkpoint_owner_merge(
         ), cluster.debug_logs()
 
         if not wait_until(merge_finished, timeout_s=60):
-            state = snapshot()
+            state = topology_during_recovery()
+            assert state, cluster.debug_logs()
             donor_placements = [
                 placement
                 for placement in state["placement_intents"]

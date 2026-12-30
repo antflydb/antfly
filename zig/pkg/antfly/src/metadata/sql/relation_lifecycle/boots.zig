@@ -195,12 +195,14 @@ pub const Observation = struct {
     image_attempt: ?@import("target_images.zig").Attempt = null,
     unpublished_retirement: ?@import("unpublished_retirement.zig").Proof = null,
     unpublished_retirement_committed: bool = false,
+    native_settlement_digest: ?[32]u8 = null,
     retired_group: ?@import("../../native_group_retirement.zig").Record = null,
     native_group_active: bool = false,
     native_retired_image: ?struct { metadata_incarnation: [32]u8, namespace: @import("antfly_local_sources").storage_db_doc_identity_namespace.Namespace, descriptor_fingerprint: [32]u8 } = null,
     lost_generation: ?@import("recovery.zig").RetiredGeneration = null,
 
     pub fn jsonStringify(self: Observation, writer: anytype) !void {
+        if (self.native_settlement_digest != null) return writer.write(.{ .record = self.record, .registration_current = self.registration_current, .native_settlement_digest = self.native_settlement_digest });
         if (self.initial_fk_discovery != null) return writer.write(.{ .record = self.record, .registration_current = self.registration_current, .initial_fk_discovery = self.initial_fk_discovery });
         if (self.published_restore != null) return writer.write(.{ .record = self.record, .registration_current = self.registration_current, .initialized = self.initialized, .attempt = self.attempt, .published_restore = self.published_restore });
         if (self.maintenance != null) return writer.write(.{ .record = self.record, .registration_current = self.registration_current, .initialized = self.initialized, .maintenance = self.maintenance });
@@ -229,7 +231,7 @@ pub const Observation = struct {
 };
 
 /// Immutable source selected by the Boot recovery feed, never by SQL name.
-pub const LostTemporary = struct {
+pub const LostNativeSelection = struct {
     entry: @import("lifetimes.zig").Entry,
     boot: Record,
 };
@@ -237,6 +239,9 @@ pub const LostTemporaryTarget = struct {
     retired: bool = false,
     namespace: ?@import("../../../system_catalog/temporary_namespace_index.zig").Target = null,
     held: ?struct { head: @import("../../retirement/scope/ledger.zig").Head, ordinal: u16 } = null,
+};
+pub const LostNativeWork = struct {
+    settlement: ?@import("lost_native_settlement.zig").Request,
 };
 
 pub const AbandonedTemporaryPage = struct {
@@ -264,29 +269,65 @@ pub const Query = struct {
     unpublished_retirement: ?struct { scope: @import("attestation.zig").CreationScope, table_id: u64 } = null,
     unpublished_group: ?u64 = null,
     lost_generation: ?@import("recovery.zig").Query = null,
-    lost_temporary: ?LostTemporary = null,
+    lost_temporary: ?LostNativeSelection = null,
+    lost_native_work: ?LostNativeSelection = null,
+    native_settlement: ?[32]u8 = null,
     temporary_abandonment: ?struct { after: ?u64 = null } = null,
     report_group: ?u64 = null,
     temporary_namespaces: ?@import("../../../system_catalog/temporary_namespace_index.zig").Selection = null,
     temporary_retirement: ?@import("../../retirement/scope/wire.zig").TemporaryProbe = null,
     creation_scope: ?@import("attestation.zig").CreationScope = null,
 
+    const Selector = std.meta.FieldEnum(Query);
+
+    fn allowed(comptime selection: []const Selector, comptime field: Selector) bool {
+        for (selection) |candidate| if (field == candidate) return true;
+        return false;
+    }
+
+    /// Each operation lists only the selectors it consumes. Future fields
+    /// default to prohibited, even when mixed with a valid recovery query.
+    pub fn requireOnly(self: *const Query, comptime selection: []const Selector) !void {
+        inline for (@typeInfo(Query).@"struct".field_names) |name| {
+            const field = @field(Selector, name);
+            if (comptime field != .limit and !allowed(selection, field)) {
+                if (@field(self, name) != null) return error.InvalidSqlRelationPersistence;
+            }
+        }
+    }
+
     pub fn jsonStringify(self: Query, writer: anytype) !void {
         try writer.beginObject();
-        inline for (@typeInfo(Query).@"struct".field_names) |field| {
-            if (comptime std.mem.eql(u8, field, "initial_fk_replacement") or std.mem.eql(u8, field, "initial_fk_after") or std.mem.eql(u8, field, "published_restore") or std.mem.eql(u8, field, "maintenance") or std.mem.eql(u8, field, "restore_terminal") or std.mem.eql(u8, field, "required_data_version") or std.mem.eql(u8, field, "binding_table") or std.mem.eql(u8, field, "report_group") or std.mem.eql(u8, field, "creation_scope") or std.mem.eql(u8, field, "temporary_namespaces") or std.mem.eql(u8, field, "temporary_retirement") or std.mem.eql(u8, field, "lost_generation") or std.mem.eql(u8, field, "lost_temporary") or std.mem.eql(u8, field, "temporary_abandonment") or std.mem.eql(u8, field, "unpublished_retirement") or std.mem.eql(u8, field, "unpublished_group") or std.mem.eql(u8, field, "recovery_capture") or std.mem.eql(u8, field, "retired_group")) {
-                if (@field(self, field) != null) {
-                    try writer.objectField(field);
-                    try writer.write(@field(self, field));
-                }
-            } else {
-                try writer.objectField(field);
-                try writer.write(@field(self, field));
+        // The original page selectors always appear, including nulls.
+        // Later optional selectors appear only when the caller uses them.
+        inline for (@typeInfo(Query).@"struct".field_names) |name| {
+            const field = @field(Selector, name);
+            const present = if (comptime allowed(&.{ .node, .preferred_node, .after, .limit }, field)) true else @field(self, name) != null;
+            if (present) {
+                try writer.objectField(name);
+                try writer.write(@field(self, name));
             }
         }
         try writer.endObject();
     }
 };
+
+test "SQL relation boot proof preserves original selectors and isolates loss queries" {
+    const a = std.testing.allocator;
+    var query: Query = .{};
+    const original = try std.json.Stringify.valueAlloc(a, query, .{});
+    defer a.free(original);
+    try std.testing.expectEqualStrings(
+        \\{"node":null,"preferred_node":null,"after":null,"limit":128}
+    , original);
+    query.node = 1;
+    query.native_settlement = @splat(1);
+    try query.requireOnly(&.{ .node, .native_settlement });
+    query.after = 0;
+    try std.testing.expectError(error.InvalidSqlRelationPersistence, query.requireOnly(&.{ .node, .native_settlement }));
+    query.after = null;
+    try std.testing.expectError(error.InvalidSqlRelationPersistence, query.requireOnly(&.{.node}));
+}
 
 pub const Claim = struct {
     node_id: u64,

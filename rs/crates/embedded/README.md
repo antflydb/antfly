@@ -138,8 +138,9 @@ application binaries according to the distribution's loader policy.
 
 ### Embedded inference
 
-`libantfly` always links the standalone inference runtime in-process, the
-same as the `antfly` executable. Setting `local_runtime_configured` on
+The default `libantfly` build includes the local inference runtime.
+Build with `-Dlocal-inference=false` to use only remote providers or
+caller-supplied vectors. In the default build, setting `local_runtime_configured` on
 [`OpenOptions`] yields `local_embedded` behavior: an embedded model runtime
 that runs chunker, embedder, and extractor producers configured with
 `"provider": "antfly"` and no `api_url` locally instead of failing or
@@ -328,6 +329,11 @@ Closing a connection does not close another connection to the same file.
   tables. `backup_to_file_json` accepts the table scope used by `backup_json`.
   Both file methods atomically replace the destination and require a library
   exporting `antfly_db_backup_file`.
+- `db.import_backup_file(path, Some(digest))` streams a plaintext `.afb` into
+  an empty database using its mounted storage keys. Pass the trusted SHA-256
+  of the entire file in hex or `None` to omit the external pin. This method
+  requires `antfly_db_import_backup_file`. Keep the archive and keyrings
+  outside the destination directory because import replaces that directory.
 - `Inference::open`/`open_default` (with [`InferenceOptions`]) open an
   embedded inference runtime with no database; `embed`, `rerank`, `chunk`,
   `generate`, `generate_batch`, `rewrite`, `decide`, `extract`, `read`,

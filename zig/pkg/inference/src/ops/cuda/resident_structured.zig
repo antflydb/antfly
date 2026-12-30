@@ -2188,9 +2188,13 @@ test "CUDA boundary retained forward transposes match pinned head dots and gradi
         switch (device.backend.training_blas.?.version) {
             120804 => "37705bbe694699b897492817adce54dc380c2d1d6d508df43bcc43b20d49abc7",
             // Independently reproduced with the maintained oracle against
-            // the exact GB10 cuBLAS 13.4.1.3 library, with TF32 disabled.
-            130101, 130401 => "92c2c0eb8434b3e68cf0da2e376f41ee853ab66b4a66c5a54b8025c28c64ac78",
-            else => return error.UnqualifiedCublasReference,
+            // the exact GB10 cuBLAS 13.4.1.3 and 13.11.0.59 (CUDA 13.5)
+            // libraries, with TF32 disabled.
+            130101, 130401, 131100 => "92c2c0eb8434b3e68cf0da2e376f41ee853ab66b4a66c5a54b8025c28c64ac78",
+            else => {
+                std.debug.print("unqualified GB10 cuBLAS {d}: digest {s}\n", .{ device.backend.training_blas.?.version, std.fmt.bytesToHex(digest, .lower) });
+                return error.UnqualifiedCublasReference;
+            },
         }
     else
         "493ecb9fe8ba5af61a55eabb753ce5858b96c34507a248a30233d30099008251";

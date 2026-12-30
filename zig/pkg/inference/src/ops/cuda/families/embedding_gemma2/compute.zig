@@ -1108,6 +1108,7 @@ pub fn sdpaEmbeddingGemma2Vision(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, 
 }
 
 test "EmbeddingGemma 2 global flash route uses compiled BF16 support and exact document geometry" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     const global = embedding_gemma2_cuda.Attention{ .batch = 32, .seq = 512, .q_heads = 4, .kv_heads = 1, .head_dim = 512, .local_radius = 0 };
     try std.testing.expect(embeddingGemma2GlobalFlashEligible(8, 9, true, global));
     try std.testing.expect(!embeddingGemma2GlobalFlashEligible(8, 9, false, global));
@@ -1122,6 +1123,7 @@ test "EmbeddingGemma 2 global flash route uses compiled BF16 support and exact d
 }
 
 test "embeddinggemma2 CUDA native batched vision matches fallback across partial tiles" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = try CudaCompute.testing.init(a);
@@ -1152,6 +1154,7 @@ test "embeddinggemma2 CUDA native batched vision matches fallback across partial
 }
 
 test "embeddinggemma2 CUDA extended dispatch matches scalar attention across short queries masks and tails" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = try CudaCompute.testing.init(a);
@@ -1201,6 +1204,7 @@ test "embeddinggemma2 CUDA extended dispatch matches scalar attention across sho
 }
 
 test "embeddinggemma2 CUDA constant snapshots preserve bits after mutation eviction and warm reuse" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     var compute = try CudaCompute.testing.init(std.testing.allocator);
     defer compute.deinit();
@@ -1225,6 +1229,7 @@ test "embeddinggemma2 CUDA constant snapshots preserve bits after mutation evict
 }
 
 test "embeddinggemma2 CUDA active audio plan declines recursion and cache reclamation before GPU access" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     var compute = metadataOnlyTestCompute();
 
     compute.runtime_policy = @import("../../runtime_policy.zig").Policy.resolve();
@@ -1246,6 +1251,7 @@ test "embeddinggemma2 CUDA active audio plan declines recursion and cache reclam
 }
 
 test "embeddinggemma2 CUDA generic full batch attention keeps read operands disjoint and repeats exactly" {
+    try built_architectures.skipUnless(.embedding_gemma2);
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     var compute = try CudaCompute.testing.init(a);
@@ -1301,3 +1307,5 @@ test "embeddinggemma2 CUDA generic full batch attention keeps read operands disj
         for (actual) |value| try std.testing.expectEqual(@as(f32, 0), value);
     }
 }
+
+const built_architectures = @import("../../../../architectures/built.zig");

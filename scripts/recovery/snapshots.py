@@ -850,7 +850,7 @@ class MountedGenerations:
     """Keep one scan's metadata until the fleet decision, without copying it."""
 
     def __init__(self):
-        self.roots = ()
+        self.roots = frozenset()
         self.observed = {}
         self.idle_locks = set()
 
@@ -868,16 +868,15 @@ class MountedGenerations:
             raise ValueError("mounted snapshot changed during verification") from error
 
 
-def _discover_restore_sources(pending, max_entries):
-    # A narrow table walk starts below the group directory. An unfinished
-    # materialization lives beside it, potentially with the last copy of
-    # an older key. Pin the group listing so late arrivals invalidate the
-    # fleet cut, without walking independently inventoried voter WALs.
+def _discover_table_siblings(pending, max_entries):
+    # Match table_sibling_snapshot's narrow audit. Staged exchanges, frozen
+    # images and restore sources can each retain the last predecessor key.
+    # Pin the listing without walking independently inventoried voter WALs.
     listings = {}
     roots = {
         path: owner
         for path, owner, _ in pending
-        if live_table_root(path) or path.name.startswith("table-db.restore-source-")
+        if live_table_root(path) or path.name.startswith("table-db.")
     }
     for table, owner in roots.items():
         if not live_table_root(table):
@@ -890,9 +889,7 @@ def _discover_restore_sources(pending, max_entries):
             listings[group] = file_generation(os.fstat(fd))
             with os.scandir(fd) as entries:
                 for child in entries:
-                    # Pending exchange and cleanup trees can still hold
-                    # keys after the canonical source became a tombstone.
-                    if not child.name.startswith("table-db.restore-source-"):
+                    if not child.name.startswith("table-db."):
                         continue
                     path = group / child.name
                     if path in roots:
@@ -929,9 +926,9 @@ def verify_mounted_files(
     scan = MountedGenerations() if generations is None else generations
     if scan.roots or scan.observed:
         raise ValueError("mounted snapshot generations already in use")
-    scan.roots = tuple(path for path, _, _ in pending)
+    scan.roots = frozenset(path for path, _, _ in pending)
     observed = scan.observed
-    listings = _discover_restore_sources(pending, max_entries)
+    listings = _discover_table_siblings(pending, max_entries)
     max_entries -= len(listings)
     restore_sources = {}
     identities = {}
@@ -967,6 +964,7 @@ def verify_mounted_files(
         # separate top-level mounts and ordinary live multi-volume scopes.
         if (
             scope in restored
+            and path not in scan.roots
             and parent in observed
             and observed[parent][0] != generation[0]
         ):
@@ -1064,9 +1062,15 @@ def verify_mounted_files(
                     raise ValueError("mounted directory changed before traversal")
                 with os.scandir(fd) as entries:
                     for entry in entries:
+                        child = path / entry.name
+                        # A newly discovered sibling can contain a separately
+                        # pinned root, e.g. one sealed generation. Its own
+                        # pending entry preserves the approved mount and owner.
+                        if child in scan.roots:
+                            continue
                         if len(observed) + len(pending) >= max_entries:
                             raise ValueError("mounted snapshot scan limit exceeded")
-                        pending.append((path / entry.name, scope, aggregate))
+                        pending.append((child, scope, aggregate))
             finally:
                 os.close(fd)
             continue
